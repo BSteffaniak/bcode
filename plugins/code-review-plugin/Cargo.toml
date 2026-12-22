@@ -28,6 +28,7 @@ bcode_forge                = { workspace = true }
 bcode_forge_models         = { workspace = true }
 bcode_plugin_sdk           = { workspace = true, features = ["tui"] }
 bcode_tool                 = { workspace = true }
+bmux_plugin_sdk            = { workspace = true }
 clap                       = { workspace = true, features = ["derive", "std"], optional = true }
 serde                      = { workspace = true, features = ["derive", "std"] }
 serde_json                 = { workspace = true }
@@ -37,6 +38,7 @@ bcode_agent_policy          = { workspace = true }
 bcode_code_review           = { workspace = true, features = ["testing"] }
 bcode_default_agents_plugin = { workspace = true }
 bcode_page_models           = { workspace = true }
+futures                     = { workspace = true, features = ["executor"] }
 tempfile                    = { workspace = true }
 
 [features]

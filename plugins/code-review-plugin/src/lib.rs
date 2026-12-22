@@ -19,11 +19,17 @@ pub mod tools;
 pub mod tui;
 
 pub use bcode_code_review::{CodeReviewConfig, CodeReviewStateLocation};
+use bcode_code_review_models::{code_review_contract, review_discovery_contract};
 use bcode_command::{
-    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
-    InvokeCommandResponse,
+    CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
+    InvokeCommandRequest, InvokeCommandResponse,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{PluginConfigContext, activation};
+use bcode_tool::{
+    ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
+    ToolPreparationResponse,
+};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 
 /// Local code review plugin.
 #[derive(Default)]
@@ -32,61 +38,80 @@ pub struct CodeReviewPlugin {
     data: bcode_code_review::ReviewData,
 }
 
-impl RustPlugin for CodeReviewPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
-    }
-
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        self.register_commands_concurrent(registrar)
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_service_concurrent(context)
-    }
-}
-
 /// Calls run side by side: the repository read state synchronizes itself, and stored state is
 /// opened per call and written with compare-and-swap, so one session's slow read never waits
 /// on another's (a fan-out's children each read the review at once).
-impl ConcurrentRustPlugin for CodeReviewPlugin {
-    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        registrar
-            .register(&diff_toggle_command())
-            .map_err(|error| PluginError::failed(error.to_string()))
+impl Plugin for CodeReviewPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn bcode_command::contract::v1::Commands>()
+            .provide::<dyn code_review_contract::v1::CodeReview>()
+            .provide::<dyn review_discovery_contract::v1::ReviewDiscovery>()
+            .extend::<activation::point::Point>();
+    }
+}
+
+/// The plugin settings the host resolved for the invocation `cx` serves.
+fn settings(cx: &Call) -> author::Result<PluginConfigContext> {
+    bcode_plugin_sdk::definition::product_invocation(cx)
+        .map(|invocation| invocation.config)
+        .map_err(|error| author::Error::service("unavailable", error.message()))
+}
+
+/// The palette commands, contributed when the plugin activates.
+impl activation::point::Behavior for CodeReviewPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[diff_toggle_command()], &[]))
+    }
+}
+
+/// The review tools.
+impl bcode_tool::contract::v2::Tool for CodeReviewPlugin {
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(tools::list()))
     }
 
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if command_service::is_command_request(&context.request) {
-            return invoke_command_service(&context.request);
-        }
-        if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
-            return tools::invoke_service(&self.data, &context);
-        }
-        if context.request.interface_id
-            == bcode_code_review_models::review_discovery_contract::INTERFACE_ID.as_str()
-        {
-            return service::dispatch_discovery(&context.request);
-        }
-        if context.request.interface_id
-            != bcode_code_review_models::code_review_contract::INTERFACE_ID.as_str()
-        {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported code review plugin service interface",
-            );
-        }
-        if let Some(response) = service::dispatch_data(&self.data, &context.request) {
-            return response;
-        }
-        service::dispatch_store(&context.request, || context.config_or_default()).unwrap_or_else(
-            || {
-                ServiceResponse::error(
-                    "unsupported_operation",
-                    "unsupported code review service operation",
-                )
-            },
+    fn prepare_tool(
+        &self,
+        cx: &Call,
+        request: ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<ToolPreparationResponse>> + Send {
+        std::future::ready(settings(cx).and_then(|settings| {
+            tools::prepare_call(&settings, &request).map_err(author::Error::from)
+        }))
+    }
+
+    fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        _events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
+        std::future::ready(
+            settings(cx).map(|settings| tools::invoke_call(&self.data, &settings, &request)),
         )
+    }
+}
+
+/// The review commands. They are contributed at activation, so nothing lists them.
+impl bcode_command::contract::v1::Commands for CodeReviewPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "unsupported code review command operation",
+        )))
+    }
+
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(invoke_command(&request))
     }
 }
 
@@ -113,21 +138,9 @@ fn diff_toggle_command() -> CommandContribution {
     }
 }
 
-fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported code review command operation",
-        );
-    }
-    let Ok(request) = command_service::decode_invoke(request) else {
-        return ServiceResponse::error(
-            "invalid_request",
-            "invalid code review command invocation request",
-        );
-    };
+fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeCommandResponse> {
     match request.command_id.as_str() {
-        "diff.toggle" => command_service::respond(&InvokeCommandResponse {
+        "diff.toggle" => Ok(InvokeCommandResponse {
             success: true,
             message: None,
             updated_model: None,
@@ -137,7 +150,10 @@ fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
                 surface_id: "diff".to_string(),
             }],
         }),
-        _ => ServiceResponse::error("unknown_command", "unknown code review command"),
+        _ => Err(author::Error::service(
+            "unknown_command",
+            "unknown code review command",
+        )),
     }
 }
 
@@ -151,17 +167,7 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 /// Component capabilities retained by the same shared plugin instance.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            bcode_code_review_models::code_review_contract::INTERFACE_ID,
-            bcode_code_review_models::code_review_contract::SERVICE_CONTRACT,
-            bcode_code_review_models::bpdl::SERVICE_PACKAGES,
-        ))
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            bcode_code_review_models::review_discovery_contract::INTERFACE_ID,
-            bcode_code_review_models::review_discovery_contract::SERVICE_CONTRACT,
-            bcode_code_review_models::bpdl::SERVICE_PACKAGES,
-        ));
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli_registration()),
@@ -171,26 +177,29 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
     registrations
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent CodeReviewPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+bcode_plugin_sdk::declared_plugin!(
+    CodeReviewPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_tool::contract::SERVICE_DESCRIPTOR,
+            bcode_tool::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            code_review_contract::SERVICE_DESCRIPTOR,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            review_discovery_contract::SERVICE_DESCRIPTOR,
+            bcode_code_review_models::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );
-/// Bind host-authorized invocation capabilities to the shared definition.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::concurrent_plugin_definition_with_registrations::<CodeReviewPlugin>(
-        plugin_definition().metadata,
-        product_registrations(),
-        host,
-    )
-}
 
 #[cfg(all(test, feature = "tui"))]
 mod shared_definition_tests {
@@ -213,29 +222,16 @@ mod command_registration_tests {
     use super::*;
 
     #[test]
-    fn code_review_plugin_registers_diff_toggle_from_plugin_code() {
-        extern "C" fn register_command(
-            payload: *const u8,
-            payload_len: usize,
-            user_data: *mut std::ffi::c_void,
-        ) {
-            assert!(!payload.is_null());
-            assert!(!user_data.is_null());
-            let bytes = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-            let contribution = serde_json::from_slice::<CommandContribution>(bytes)
-                .expect("command contribution should decode");
-            let registry = unsafe { &mut *(user_data.cast::<bcode_command::CommandRegistry>()) };
-            registry.register(contribution);
-        }
-
-        let mut plugin = CodeReviewPlugin::default();
+    fn code_review_plugin_contributes_diff_toggle_at_activation() {
+        let contributed = futures::executor::block_on(activation::point::Behavior::contributions(
+            &CodeReviewPlugin::default(),
+            &Call::detached(),
+        ))
+        .expect("contributions");
         let mut registry = bcode_command::CommandRegistry::new();
-        plugin
-            .register_commands(CommandRegistrar::new(
-                Some(register_command),
-                std::ptr::from_mut(&mut registry).cast::<std::ffi::c_void>(),
-            ))
-            .expect("code review plugin should register commands");
+        for command in contributed.commands {
+            registry.register(serde_json::from_value(command).expect("command contribution"));
+        }
 
         let commands = registry.commands_for_surface(&CommandSurface::Palette);
 

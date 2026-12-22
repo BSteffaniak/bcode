@@ -65,7 +65,7 @@ fn complete(harness: &Harness) -> Option<u32> {
 
 #[test]
 fn pages_a_session_writes_become_versions_of_the_reviews_pages_guide() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let path = GitFixture::modified_path(0);
     let line = harness.added_line(&path);
@@ -246,7 +246,7 @@ fn another_sessions_page_with_the_same_id_replaces_its_section() {
     assert!(!version.outline[0].body.contains("First draft"));
 }
 
-fn guides_of(harness: &mut Harness) -> Vec<String> {
+fn guides_of(harness: &Harness) -> Vec<String> {
     let got = harness.json("code_review.guide.get", &json!({}), SESSION);
     if let Some(id) = got["guide"]["guide_id"].as_str() {
         return vec![id.to_owned()];
@@ -290,7 +290,7 @@ fn section_titles(
 
 #[test]
 fn pages_written_at_once_in_one_turn_land_in_one_guide_version() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let root = harness.fixture.root().to_path_buf();
     let store = harness.store();
@@ -317,7 +317,7 @@ fn pages_written_at_once_in_one_turn_land_in_one_guide_version() {
         .filter(|outcome| matches!(outcome, AttachOutcome::Attached { started: true, .. }))
         .count();
     assert_eq!(started, 1, "{outcomes:?}");
-    let guides = guides_of(&mut harness);
+    let guides = guides_of(&harness);
     assert_eq!(guides.len(), 1, "{guides:?}");
     let titles = section_titles(&store, &root, &guides[0]);
     assert_eq!(
@@ -383,12 +383,12 @@ fn pages_written_at_once_in_one_turn_land_in_one_guide_version() {
         ),
         "{next:?}"
     );
-    assert_eq!(guides_of(&mut harness).len(), 1);
+    assert_eq!(guides_of(&harness).len(), 1);
 }
 
 #[test]
 fn guide_status_lists_pages_link_results_and_the_hunks_no_page_links() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let path = GitFixture::modified_path(0);
     let line = harness.added_line(&path);

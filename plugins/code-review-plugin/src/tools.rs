@@ -44,9 +44,12 @@ use bcode_code_review_models::{
     ReviewThreadSeverity,
 };
 use bcode_plugin_sdk::prelude::*;
-use bcode_plugin_sdk::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation};
+use bcode_plugin_sdk::{
+    PluginConfigContext, ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation,
+};
 use bcode_tool::{
     ToolDefinition, ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
+    ToolPreparationRequest, ToolPreparationResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -588,38 +591,49 @@ pub fn access(name: &str) -> Option<Access> {
         .map(|spec| spec.access)
 }
 
-/// Serve a `tool/v2` request.
-pub fn invoke_service(data: &ReviewData, context: &NativeServiceContext) -> ServiceResponse {
-    tool_service::serve(
-        &context.request,
-        || {
-            Ok(ToolList::with_runtime_stable_discovery(
-                definitions(),
-                |tool| ToolDiscoveryPolicy::new(access(&tool.name) == Some(Access::Read)),
-            ))
-        },
-        |preparation| {
-            let settings = context
-                .config_or_default::<ToolSettings>()
-                .unwrap_or_default();
-            let (guide, _) = GuideConfig::from_value(settings.guide.as_ref());
-            prepare_tool(&preparation, definitions(), |request, definition| {
-                prepare(request, definition, &guide)
-            })
-        },
-        |invocation| {
-            let config = context.config_or_default::<CodeReviewConfig>();
-            let settings = context.config_or_default::<ToolSettings>();
-            Ok(match (config, settings) {
-                (Ok(config), Ok(settings)) => {
-                    invoke(data, &ReviewStore::new(config), &settings, &invocation)
-                }
-                (Err(error), _) | (_, Err(error)) => failure(&format!(
-                    "the code review configuration is invalid: {error}"
-                )),
-            })
-        },
-    )
+/// The review tools, for a model's tool list.
+#[must_use]
+pub fn list() -> ToolList {
+    ToolList::with_runtime_stable_discovery(definitions(), |tool| {
+        ToolDiscoveryPolicy::new(access(&tool.name) == Some(Access::Read))
+    })
+}
+
+/// Prepare one review tool call under the plugin configuration.
+///
+/// # Errors
+///
+/// Returns the refusal to answer with for an unknown tool or arguments it does not accept.
+pub fn prepare_call(
+    settings: &PluginConfigContext,
+    request: &ToolPreparationRequest,
+) -> Result<ToolPreparationResponse, ServiceResponse> {
+    let settings = settings
+        .typed_or_default::<ToolSettings>()
+        .unwrap_or_default();
+    let (guide, _) = GuideConfig::from_value(settings.guide.as_ref());
+    prepare_tool(request, definitions(), |request, definition| {
+        prepare(request, definition, &guide)
+    })
+}
+
+/// Run one prepared review tool call under the plugin configuration.
+#[must_use]
+pub fn invoke_call(
+    data: &ReviewData,
+    settings: &PluginConfigContext,
+    invocation: &ToolInvocationRequest,
+) -> ToolInvocationResponse {
+    let config = settings.typed_or_default::<CodeReviewConfig>();
+    let settings = settings.typed_or_default::<ToolSettings>();
+    match (config, settings) {
+        (Ok(config), Ok(settings)) => {
+            invoke(data, &ReviewStore::new(config), &settings, invocation)
+        }
+        (Err(error), _) | (_, Err(error)) => failure(&format!(
+            "the code review configuration is invalid: {error}"
+        )),
+    }
 }
 
 /// Review settings the tools read from the plugin configuration.

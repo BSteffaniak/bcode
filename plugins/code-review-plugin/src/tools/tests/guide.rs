@@ -58,7 +58,7 @@ fn grant(harness: &Harness, session: &str, grant: Option<GuideGrant>) {
 
 /// Start a guide with an outline and write its step with a verified citation; returns the
 /// guide id, the cited path, and the cited line.
-fn started(harness: &mut Harness) -> (String, String, u32) {
+fn started(harness: &Harness) -> (String, String, u32) {
     let path = GitFixture::modified_path(0);
     let line = harness.added_line(&path);
     let quote = line_text(harness, &path, line);
@@ -102,9 +102,9 @@ fn started(harness: &mut Harness) -> (String, String, u32) {
 
 #[test]
 fn guide_and_code_tools_are_listed_with_their_permissions() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let list = harness.list();
+    let list = crate::tools::list();
     for name in GUIDE_TOOLS.iter().chain(&CODE_TOOLS) {
         let tool = list
             .tools
@@ -141,7 +141,7 @@ fn reads_declare_the_paths_they_read_so_deny_rules_apply() {
     let mut harness = Harness::new();
     harness.bind(SESSION);
     let root = harness.fixture.root().to_path_buf();
-    let declared = |harness: &mut Harness, tool: &str, arguments: Value| {
+    let declared = |harness: &Harness, tool: &str, arguments: Value| {
         harness.prepare(tool, &arguments, SESSION).authorization[0].metadata["operation"]
             .to_string()
     };
@@ -163,14 +163,10 @@ fn reads_declare_the_paths_they_read_so_deny_rules_apply() {
             "citations": [{"path": "src/.env", "start_line": 1, "end_line": 1}]}]}),
         ),
     ] {
-        let operation = declared(&mut harness, tool, arguments);
+        let operation = declared(&harness, tool, arguments);
         assert!(operation.contains(&secret), "{tool}: {operation}");
     }
-    let whole = declared(
-        &mut harness,
-        "code_review.search_code",
-        json!({"query": "x"}),
-    );
+    let whole = declared(&harness, "code_review.search_code", json!({"query": "x"}));
     assert!(
         whole.contains(&root.display().to_string()),
         "a search without paths declares the repository: {whole}"
@@ -183,10 +179,7 @@ fn reads_declare_the_paths_they_read_so_deny_rules_apply() {
         ("code_review.diff_hunks", json!({"path": "../outside"})),
     ] {
         assert!(
-            harness
-                .prepare_raw(tool, &arguments, SESSION)
-                .error
-                .is_some(),
+            harness.prepare_raw(tool, &arguments, SESSION).is_err(),
             "{tool} refuses paths outside the repository"
         );
     }
@@ -197,7 +190,7 @@ fn reads_declare_the_paths_they_read_so_deny_rules_apply() {
     harness.guide =
         Some(json!({"context_dirs": ["docs/adr"], "context_files": ["README.guide.md"]}));
     for tool in ["code_review.guide.start", "code_review.guide.plan"] {
-        let operation = declared(&mut harness, tool, json!({}));
+        let operation = declared(&harness, tool, json!({}));
         for file in ["docs/adr/.env", "docs/adr/001.md", "README.guide.md"] {
             assert!(
                 operation.contains(&root.join(file).display().to_string()),
@@ -209,7 +202,7 @@ fn reads_declare_the_paths_they_read_so_deny_rules_apply() {
 
 #[test]
 fn blank_arguments_never_hide_the_paths_a_call_reads() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let secret = harness
         .fixture
@@ -261,10 +254,7 @@ fn blank_arguments_never_hide_the_paths_a_call_reads() {
         ),
     ] {
         assert!(
-            harness
-                .prepare_raw(tool, &arguments, SESSION)
-                .error
-                .is_some(),
+            harness.prepare_raw(tool, &arguments, SESSION).is_err(),
             "{tool} {arguments}: unreadable arguments are refused, not declared as nothing"
         );
     }
@@ -272,7 +262,7 @@ fn blank_arguments_never_hide_the_paths_a_call_reads() {
 
 #[test]
 fn a_call_naming_more_paths_than_are_declared_is_refused() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let mut citations: Vec<Value> = (0..200)
         .map(|index| json!({"path": format!("src/f{index}.rs"), "start_line": 1, "end_line": 1}))
@@ -281,15 +271,14 @@ fn a_call_naming_more_paths_than_are_declared_is_refused() {
     assert!(
         harness
             .prepare_raw("code_review.guide.write", &at_cap, SESSION)
-            .error
-            .is_none(),
+            .is_ok(),
         "200 paths are declared"
     );
     citations.push(json!({"path": "src/.env", "start_line": 1, "end_line": 1}));
     let over = json!({"guide_id": "g", "ops": [{"op": "put_section", "id": "s1", "citations": citations}]});
     let refused = harness.prepare_raw("code_review.guide.write", &over, SESSION);
     assert!(
-        refused.error.is_some(),
+        refused.is_err(),
         "the 201st path is refused, not left undeclared"
     );
     let paths: Vec<String> = (0..201).map(|index| format!("src/f{index}.rs")).collect();
@@ -300,8 +289,7 @@ fn a_call_naming_more_paths_than_are_declared_is_refused() {
                 &json!({"query": "x", "paths": paths}),
                 SESSION
             )
-            .error
-            .is_some()
+            .is_err()
     );
 
     let section: Vec<Value> = (0..101)
@@ -321,9 +309,9 @@ fn a_call_naming_more_paths_than_are_declared_is_refused() {
 
 #[test]
 fn a_guide_is_started_written_read_checked_and_exported() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let (guide, path, line) = started(&mut harness);
+    let (guide, path, line) = started(&harness);
 
     let read = harness.json(
         "code_review.guide.get",
@@ -415,9 +403,9 @@ fn a_guide_is_started_written_read_checked_and_exported() {
 
 #[test]
 fn an_operation_outside_the_grant_is_refused_and_nothing_is_written() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let (guide, _, _) = started(&mut harness);
+    let (guide, _, _) = started(&harness);
     grant(
         &harness,
         SESSION,
@@ -507,9 +495,9 @@ fn an_operation_outside_the_grant_is_refused_and_nothing_is_written() {
 
 #[test]
 fn citation_problems_never_refuse_a_write_and_a_recite_fixes_just_those_citations() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let (guide, path, line) = started(&mut harness);
+    let (guide, path, line) = started(&harness);
     let text = line_text(&harness, &path, line);
     // `strict` is no longer honored as a refusal: the sections are written either way.
     let written = harness.json(
@@ -575,7 +563,7 @@ fn citation_problems_never_refuse_a_write_and_a_recite_fixes_just_those_citation
 
 #[test]
 fn guide_reads_are_bounded_and_name_what_was_cut() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let started = harness.json("code_review.guide.start", &json!({}), SESSION);
     let guide = started["guide_id"].as_str().expect("id").to_owned();
@@ -613,7 +601,7 @@ fn guide_reads_are_bounded_and_name_what_was_cut() {
 
 #[test]
 fn plan_gives_one_agent_for_a_small_review_and_areas_for_a_large_multi_package_one() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let small = harness.json("code_review.guide.plan", &json!({}), SESSION);
     assert_eq!(small["plan"]["strategy"], "single", "{small}");
@@ -659,7 +647,7 @@ fn plan_gives_one_agent_for_a_small_review_and_areas_for_a_large_multi_package_o
         }
     }
     fixture.run(&["commit", "-q", "-am", "change"]);
-    let mut large = Harness::with_fixture(fixture);
+    let large = Harness::with_fixture(fixture);
     large.bind(SESSION);
     let plan = large.json("code_review.guide.plan", &json!({}), SESSION);
     assert_eq!(plan["plan"]["strategy"], "areas", "{plan}");
@@ -680,7 +668,7 @@ fn plan_gives_one_agent_for_a_small_review_and_areas_for_a_large_multi_package_o
 
 #[test]
 fn code_is_searched_and_read_at_the_reviews_revisions() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let path = GitFixture::modified_path(0);
     let line = harness.added_line(&path);
@@ -765,7 +753,7 @@ fn stored_version(
 }
 
 /// The refusal code of a call that failed.
-fn refusal(harness: &mut Harness, tool: &str, arguments: &Value, session: &str) -> String {
+fn refusal(harness: &Harness, tool: &str, arguments: &Value, session: &str) -> String {
     let response = harness.call(tool, arguments, session);
     assert!(response.is_error, "{tool} {arguments}: {}", response.output);
     response.output
@@ -773,7 +761,7 @@ fn refusal(harness: &mut Harness, tool: &str, arguments: &Value, session: &str) 
 
 #[test]
 fn a_review_named_by_id_is_written_under_the_sessions_grant() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let review = harness.json(
         "code_review.create_review",
@@ -823,7 +811,7 @@ fn a_review_named_by_id_is_written_under_the_sessions_grant() {
             json!({"review": review, "guide_id": guide, "ops": [{"op": "put_section", "id": "s1", "body": "Rewritten."}]}),
         ),
     ] {
-        let output = refusal(&mut harness, tool, &arguments, SESSION);
+        let output = refusal(&harness, tool, &arguments, SESSION);
         assert!(output.contains("outside_grant"), "{tool}: {output}");
     }
     let after = stored_version(&harness, &guide, None);
@@ -837,7 +825,7 @@ fn a_review_named_by_id_is_written_under_the_sessions_grant() {
     assert_eq!(expanded["written"], true, "{expanded}");
 
     let output = refusal(
-        &mut harness,
+        &harness,
         "code_review.guide.start",
         &json!({"title": "Another"}),
         SESSION,
@@ -850,9 +838,9 @@ fn a_review_named_by_id_is_written_under_the_sessions_grant() {
 
 #[test]
 fn resuming_takes_over_only_versions_the_session_may_write() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let (guide, _, _) = started(&mut harness);
+    let (guide, _, _) = started(&harness);
     let second = harness.json(
         "code_review.guide.start",
         &json!({"guide_id": guide, "mode": "new_version", "copy": true}),
@@ -873,7 +861,7 @@ fn resuming_takes_over_only_versions_the_session_may_write() {
         json!({"guide_id": guide, "mode": "resume", "version": 2}),
         json!({"guide_id": guide, "mode": "new_version"}),
     ] {
-        let output = refusal(&mut harness, "code_review.guide.start", &arguments, SESSION);
+        let output = refusal(&harness, "code_review.guide.start", &arguments, SESSION);
         assert!(output.contains("version 1"), "{arguments}: {output}");
     }
     let resumed = harness.json(
@@ -895,7 +883,7 @@ fn resuming_takes_over_only_versions_the_session_may_write() {
     let other = "22222222-2222-4333-8444-555555555555";
     harness.bind(other);
     let resume = json!({"guide_id": guide, "mode": "resume", "version": 2});
-    let output = refusal(&mut harness, "code_review.guide.start", &resume, other);
+    let output = refusal(&harness, "code_review.guide.start", &resume, other);
     assert!(
         output.contains("in_use"),
         "a version being written is not taken over: {output}"
@@ -905,7 +893,7 @@ fn resuming_takes_over_only_versions_the_session_may_write() {
         &json!({"guide_id": guide, "version": 2, "ops": [{"op": "set_status", "status": "complete"}]}),
         SESSION,
     );
-    let output = refusal(&mut harness, "code_review.guide.start", &resume, other);
+    let output = refusal(&harness, "code_review.guide.start", &resume, other);
     assert!(
         output.contains("new_version"),
         "a complete version of another conversation is not reopened: {output}"
@@ -928,7 +916,7 @@ fn resuming_takes_over_only_versions_the_session_may_write() {
             .as_deref(),
         Some(other)
     );
-    let output = refusal(&mut harness, "code_review.guide.start", &resume, SESSION);
+    let output = refusal(&harness, "code_review.guide.start", &resume, SESSION);
     assert!(output.contains("in_use"), "{output}");
     harness.json(
         "code_review.guide.write",
@@ -941,7 +929,7 @@ fn resuming_takes_over_only_versions_the_session_may_write() {
 
 #[test]
 fn a_citation_heavy_guide_reads_as_whole_json_within_the_output_bound() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let started = harness.json("code_review.guide.start", &json!({}), SESSION);
     let guide = started["guide_id"].as_str().expect("id").to_owned();
@@ -1036,9 +1024,9 @@ fn a_citation_heavy_guide_reads_as_whole_json_within_the_output_bound() {
 
 #[test]
 fn fan_out_children_write_only_their_area_and_synthesis_reuses_their_citation_ids() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let (guide, path, line) = started(&mut harness);
+    let (guide, path, line) = started(&harness);
     let quote = line_text(&harness, &path, line);
     let store = harness.store();
     let repo = harness.fixture.root().to_path_buf();
@@ -1129,9 +1117,9 @@ fn fan_out_children_write_only_their_area_and_synthesis_reuses_their_citation_id
 
 #[test]
 fn a_layer_child_of_a_second_fan_out_writes_the_current_version_it_is_granted() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let (guide, _, _) = started(&mut harness);
+    let (guide, _, _) = started(&harness);
     let second = harness.json(
         "code_review.guide.start",
         &json!({"guide_id": guide, "mode": "new_version"}),
@@ -1159,7 +1147,7 @@ fn a_layer_child_of_a_second_fan_out_writes_the_current_version_it_is_granted() 
     assert_eq!(written["written"], true, "{written}");
     assert_eq!(written["version"], 2, "{written}");
     let output = refusal(
-        &mut harness,
+        &harness,
         "code_review.guide.write",
         &json!({"guide_id": guide, "version": 1, "ops": [{"op": "set_status", "status": "complete"}]}),
         child,
@@ -1169,9 +1157,9 @@ fn a_layer_child_of_a_second_fan_out_writes_the_current_version_it_is_granted() 
 
 #[test]
 fn a_citation_in_a_series_member_the_view_leaves_out_is_assessed_not_gone() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let (review, source_id) = super::commits_review(&mut harness, &["HEAD~1", "HEAD"], |_| {});
+    let (review, source_id) = super::commits_review(&harness, &["HEAD~1", "HEAD"], |_| {});
     let head = harness
         .fixture
         .git(&["rev-parse", "HEAD"])
@@ -1220,9 +1208,9 @@ fn a_citation_in_a_series_member_the_view_leaves_out_is_assessed_not_gone() {
 
 #[test]
 fn several_guides_read_in_one_call_and_their_citations_are_reused_by_id() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
-    let (parent, path, line) = started(&mut harness);
+    let (parent, path, line) = started(&harness);
     // A guide under it (as a stack guide's layer guide is), written by the same session.
     let summary = harness.json("code_review.summary", &json!({}), SESSION);
     let layer = summary["sources"][0]["id"]
@@ -1314,7 +1302,7 @@ fn several_guides_read_in_one_call_and_their_citations_are_reused_by_id() {
 
 #[test]
 fn a_layers_files_are_listed_with_source_and_member_reads_as_source_when_attached() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let all = harness.json("code_review.list_files", &json!({}), SESSION);
     let files = all["files"].as_array().expect("files");

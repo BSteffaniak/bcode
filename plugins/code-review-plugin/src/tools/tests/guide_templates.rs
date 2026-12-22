@@ -147,7 +147,7 @@ fn a_configured_templates_required_sections_are_enforced_by_lint() {
 
 #[test]
 fn the_freeform_template_accepts_a_purpose_only_guide() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let started = harness.json(
         "code_review.guide.start",
@@ -171,7 +171,7 @@ fn the_freeform_template_accepts_a_purpose_only_guide() {
         "a purpose-only freeform guide is complete"
     );
 
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let started = harness.json(
         "code_review.guide.start",
@@ -194,7 +194,7 @@ fn the_freeform_template_accepts_a_purpose_only_guide() {
 
 #[test]
 fn a_file_set_review_is_explained_with_in_review_and_outside_review_citations() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let shown = GitFixture::modified_path(0);
     let other = GitFixture::modified_path(1);
     bind_kinds(

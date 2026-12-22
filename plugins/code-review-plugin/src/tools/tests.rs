@@ -1,4 +1,4 @@
-//! Review tools driven through the plugin entry point, as the daemon calls them: listed,
+//! Review tools driven through their provider handlers, as the daemon calls them: listed,
 //! prepared with the host's workspace context, and invoked with the preparation's descriptor.
 
 use bcode_code_review::testing::fixture::{FixtureSpec, GitFixture};
@@ -8,14 +8,9 @@ use bcode_code_review_models::{
     REVIEW_ASSISTANT_BINDING_SCHEMA_VERSION, ResolveReviewSourcesRequest, ReviewAssistantBinding,
     ReviewFileHunksRequest, ReviewLineKind, ReviewTarget, ReviewWorkspace,
 };
-use bcode_plugin_sdk::prelude::{RustPlugin as _, ServiceResponse};
-use bcode_plugin_sdk::{decode_endpoint_response, tool_service};
-use bcode_tool::contract::client::{InvokeToolEndpoint, ListToolsEndpoint, PrepareToolEndpoint};
-use bcode_tool::{ToolInvocationResponse, ToolList, ToolPreparationResponse};
-
-const OP_LIST_TOOLS: &str = "list_tools";
-const OP_PREPARE_TOOL: &str = "prepare_tool";
-const OP_INVOKE_TOOL: &str = "invoke_tool";
+use bcode_plugin_sdk::PluginConfigContext;
+use bcode_plugin_sdk::prelude::ServiceResponse;
+use bcode_tool::{ToolInvocationResponse, ToolPreparationResponse};
 use serde_json::{Value, json};
 
 struct Harness {
@@ -55,77 +50,56 @@ impl Harness {
         })
     }
 
-    fn service(&mut self, operation: &str, payload: &Value) -> ServiceResponse {
-        let config = self.config();
-        let request = match operation {
-            OP_LIST_TOOLS => tool_service::list_tools_request(),
-            OP_PREPARE_TOOL => tool_service::prepare_tool_request(
-                serde_json::from_value(payload.clone()).expect("preparation request"),
-            ),
-            _ => tool_service::invoke_tool_request(
-                serde_json::from_value(payload.clone()).expect("invocation request"),
-            ),
+    fn settings(&self) -> PluginConfigContext {
+        PluginConfigContext {
+            config: self.config(),
+            ..PluginConfigContext::default()
         }
-        .expect("request");
-        let mut context: bcode_plugin_sdk::NativeServiceContext = serde_json::from_value(json!({
-            "plugin_id": "bcode.code_review",
-            "request": {"interface_id": "", "operation": "", "payload": []},
-            "config": { "config": config },
+    }
+
+    fn prepare(&self, tool: &str, arguments: &Value, session: &str) -> ToolPreparationResponse {
+        self.prepare_raw(tool, arguments, session)
+            .unwrap_or_else(|response| panic!("{tool}: {:?}", response.error))
+    }
+
+    fn prepare_raw(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        session: &str,
+    ) -> Result<ToolPreparationResponse, ServiceResponse> {
+        let request = serde_json::from_value(json!({
+            "invocation": {"invocation_id": "call-1", "tool_name": tool, "arguments": arguments},
+            "host_context": [{
+                "schema": bcode_tool::TOOL_WORKSPACE_CONTEXT_SCHEMA,
+                "schema_version": bcode_tool::TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION,
+                "payload": {"working_directory": self.fixture.root(), "workspace_id": session},
+            }],
         }))
-        .expect("context");
-        context.request = request;
-        self.plugin.invoke_service(context)
-    }
-
-    fn list(&mut self) -> ToolList {
-        decode_endpoint_response::<ListToolsEndpoint>(&self.service(OP_LIST_TOOLS, &json!({})))
-            .expect("list")
-    }
-
-    fn prepare(&mut self, tool: &str, arguments: &Value, session: &str) -> ToolPreparationResponse {
-        let response = self.prepare_raw(tool, arguments, session);
-        decode_endpoint_response::<PrepareToolEndpoint>(&response)
-            .unwrap_or_else(|error| panic!("{tool}: {error:?}"))
-    }
-
-    fn prepare_raw(&mut self, tool: &str, arguments: &Value, session: &str) -> ServiceResponse {
-        let root = self.fixture.root().to_path_buf();
-        self.service(
-            OP_PREPARE_TOOL,
-            &json!({
-                "invocation": {"invocation_id": "call-1", "tool_name": tool, "arguments": arguments},
-                "host_context": [{
-                    "schema": bcode_tool::TOOL_WORKSPACE_CONTEXT_SCHEMA,
-                    "schema_version": bcode_tool::TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION,
-                    "payload": {"working_directory": root, "workspace_id": session},
-                }],
-            }),
-        )
+        .expect("preparation request");
+        super::prepare_call(&self.settings(), &request)
     }
 
     /// Prepare and invoke `tool` as `session` does.
-    fn call(&mut self, tool: &str, arguments: &Value, session: &str) -> ToolInvocationResponse {
+    fn call(&self, tool: &str, arguments: &Value, session: &str) -> ToolInvocationResponse {
         let prepared = self.prepare(tool, arguments, session);
-        let response = self.service(
-            OP_INVOKE_TOOL,
-            &json!({
-                "tool_call_id": "call-1",
-                "name": tool,
-                "arguments": arguments,
-                "preparation_descriptor": prepared.descriptor,
-            }),
-        );
-        decode_endpoint_response::<InvokeToolEndpoint>(&response)
-            .unwrap_or_else(|error| panic!("{tool}: {error:?}"))
+        let invocation = serde_json::from_value(json!({
+            "tool_call_id": "call-1",
+            "name": tool,
+            "arguments": arguments,
+            "preparation_descriptor": prepared.descriptor,
+        }))
+        .expect("invocation request");
+        super::invoke_call(&self.plugin.data, &self.settings(), &invocation)
     }
 
-    fn ok(&mut self, tool: &str, arguments: &Value, session: &str) -> String {
+    fn ok(&self, tool: &str, arguments: &Value, session: &str) -> String {
         let response = self.call(tool, arguments, session);
         assert!(!response.is_error, "{tool}: {}", response.output);
         response.output
     }
 
-    fn json(&mut self, tool: &str, arguments: &Value, session: &str) -> Value {
+    fn json(&self, tool: &str, arguments: &Value, session: &str) -> Value {
         let output = self.ok(tool, arguments, session);
         serde_json::from_str(&output).unwrap_or_else(|error| panic!("{tool}: {error}: {output}"))
     }
@@ -218,8 +192,8 @@ const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 
 #[test]
 fn reads_are_read_only_and_changes_ask_for_permission() {
-    let mut harness = Harness::new();
-    let list = harness.list();
+    let harness = Harness::new();
+    let list = super::list();
     let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_str()).collect();
     for name in [
         "code_review.list_reviews",
@@ -274,8 +248,7 @@ fn reads_are_read_only_and_changes_ask_for_permission() {
 
 #[test]
 fn the_default_agents_are_offered_every_review_tool_they_may_use() {
-    let mut harness = Harness::new();
-    let list = harness.list();
+    let list = super::list();
     let config = bcode_default_agents_plugin::default_config();
     let active = |agent: &str| {
         bcode_agent_policy::active_tools_for(&bcode_agent_policy::agent_config(&config, agent))
@@ -299,7 +272,7 @@ fn the_default_agents_are_offered_every_review_tool_they_may_use() {
 
 #[test]
 fn a_bound_session_reads_the_review_it_assists() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let path = GitFixture::modified_path(0);
 
@@ -359,7 +332,7 @@ fn a_bound_session_reads_the_review_it_assists() {
 
 #[test]
 fn writes_land_where_the_review_app_reads_them() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let workspace = harness.bind(SESSION);
     let path = GitFixture::modified_path(0);
     let line = harness.added_line(&path);
@@ -468,7 +441,7 @@ fn writes_land_where_the_review_app_reads_them() {
 
 #[test]
 fn publishing_previews_unless_asked_to_submit() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     harness.ok(
         "code_review.add_comment",
@@ -489,7 +462,7 @@ fn publishing_previews_unless_asked_to_submit() {
 
 #[test]
 fn publishing_writes_only_inside_the_working_directory_and_declares_the_file() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let prepared = harness.prepare(
         "code_review.publish",
         &json!({"publisher": "markdown_file", "submit": true, "output_path": "exports/review.md"}),
@@ -517,14 +490,14 @@ fn publishing_writes_only_inside_the_working_directory_and_declares_the_file() {
             &json!({"publisher": "markdown_file", "submit": true, "output_path": output_path}),
             SESSION,
         );
-        assert!(response.error.is_some(), "{output_path} is refused");
+        assert!(response.is_err(), "{output_path} is refused");
     }
     assert!(!outside.exists());
 }
 
 #[test]
 fn file_reads_declare_the_file_so_read_rules_apply() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     for tool in ["code_review.file_diff", "code_review.file_content"] {
         let prepared = harness.prepare(tool, &json!({"path": "src/.env"}), SESSION);
         let operation = &prepared.authorization[0].metadata["operation"];
@@ -540,7 +513,7 @@ fn file_reads_declare_the_file_so_read_rules_apply() {
         );
         let escaping = harness.prepare_raw(tool, &json!({"path": "../secret"}), SESSION);
         assert!(
-            escaping.error.is_some(),
+            escaping.is_err(),
             "{tool} refuses paths outside the repository"
         );
     }
@@ -622,7 +595,7 @@ fn pull_snapshot(replies: usize) -> bcode_code_review_models::ReviewConversation
 
 #[test]
 fn pull_request_threads_are_listed_and_read_from_the_apps_snapshot() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let workspace = harness.bind_sources(SESSION, true);
 
     // Before the app read the pull request threads, there are none, and the listing says why.
@@ -748,7 +721,7 @@ impl Harness {
 
 #[test]
 fn listing_pull_request_threads_by_path_matches_the_whole_file() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let workspace = harness.bind_sources(SESSION, true);
     harness.save_snapshot(&workspace, pull_snapshot(1));
     // By where it was written or where the review shows it.
@@ -774,7 +747,7 @@ fn listing_pull_request_threads_by_path_matches_the_whole_file() {
 
 #[test]
 fn a_large_listing_is_shortened_to_whole_pages_that_continue() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let workspace = harness.bind_sources(SESSION, true);
     let mut snapshot = pull_snapshot(5);
     let template = snapshot.threads[0].clone();
@@ -827,7 +800,7 @@ fn a_large_listing_is_shortened_to_whole_pages_that_continue() {
 
 #[test]
 fn a_long_thread_keeps_its_hunk_and_its_first_and_latest_comments() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let workspace = harness.bind_sources(SESSION, true);
     let mut snapshot = pull_snapshot(20);
     let record = &mut snapshot.threads[0];
@@ -872,7 +845,7 @@ fn a_long_thread_keeps_its_hunk_and_its_first_and_latest_comments() {
 
 #[test]
 fn a_review_without_pull_requests_shows_no_pull_request_threads() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let with_pull = harness.bind_sources(SESSION, true);
     harness.save_snapshot(&with_pull, pull_snapshot(1));
     let summary = harness.json("code_review.summary", &json!({}), SESSION);
@@ -901,7 +874,7 @@ fn a_review_without_pull_requests_shows_no_pull_request_threads() {
 
 #[test]
 fn pull_request_threads_are_not_replied_to_or_resolved_by_the_tools() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     for (tool, arguments) in [
         (
@@ -932,7 +905,7 @@ fn pull_request_threads_are_not_replied_to_or_resolved_by_the_tools() {
 
 #[test]
 fn a_detached_session_must_name_its_review() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let workspace = harness.bind(SESSION);
     let mut binding = harness
         .store()
@@ -967,7 +940,7 @@ fn a_detached_session_must_name_its_review() {
 }
 
 /// Reviews created through the tool, by kind.
-fn created(harness: &mut Harness, arguments: &Value) -> Value {
+fn created(harness: &Harness, arguments: &Value) -> Value {
     harness.json("code_review.create_review", arguments, SESSION)["review"].clone()
 }
 
@@ -987,7 +960,7 @@ fn stored(harness: &Harness, root: &std::path::Path, id: &str) -> ReviewWorkspac
 #[allow(clippy::too_many_lines)]
 fn reviews_are_created_from_every_kind_of_source_and_listed() {
     use bcode_code_review_models::ReviewSourceKind as Kind;
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.fixture.run(&[
         "remote",
         "add",
@@ -995,7 +968,7 @@ fn reviews_are_created_from_every_kind_of_source_and_listed() {
         "https://github.com/acme/widgets.git",
     ]);
     let root = harness.fixture.root().to_path_buf();
-    let kinds = |harness: &mut Harness, arguments: Value| -> (Value, Vec<Kind>) {
+    let kinds = |harness: &Harness, arguments: Value| -> (Value, Vec<Kind>) {
         let review = created(harness, &arguments);
         let id = review["id"].as_str().expect("id").to_owned();
         let kinds = stored(harness, &root, &id)
@@ -1006,7 +979,7 @@ fn reviews_are_created_from_every_kind_of_source_and_listed() {
         (review, kinds)
     };
     let (review, stack) = kinds(
-        &mut harness,
+        &harness,
         json!({"sources": [{"kind": "stack_layers", "layers": [101, 102, 103], "titles": ["Base", "Middle", "Top"]}]}),
     );
     assert_eq!(review["kind"], "stack_step_through");
@@ -1026,7 +999,7 @@ fn reviews_are_created_from_every_kind_of_source_and_listed() {
         "{review}"
     );
     let (review, pull) = kinds(
-        &mut harness,
+        &harness,
         json!({"sources": [{"kind": "pull_request", "url": "https://github.com/o/r/pull/7"}], "title": "Seven"}),
     );
     assert_eq!(
@@ -1042,7 +1015,7 @@ fn reviews_are_created_from_every_kind_of_source_and_listed() {
         }]
     );
     let (_, branch) = kinds(
-        &mut harness,
+        &harness,
         json!({"sources": [{"kind": "branch", "base": "fixture/base", "head": "main"}]}),
     );
     assert!(matches!(
@@ -1053,7 +1026,7 @@ fn reviews_are_created_from_every_kind_of_source_and_listed() {
         }
     ));
     let (_, range) = kinds(
-        &mut harness,
+        &harness,
         json!({"sources": [{"kind": "range", "base": "main~1", "head": "main"}, {"kind": "commits", "revs": ["main"]}]}),
     );
     assert!(matches!(
@@ -1068,7 +1041,7 @@ fn reviews_are_created_from_every_kind_of_source_and_listed() {
     ));
     // Uncommitted changes in a directory: limited to it.
     let (review, scoped) = kinds(
-        &mut harness,
+        &harness,
         json!({"sources": [{"kind": "working_tree"}], "directory": "src/mod_000"}),
     );
     assert_eq!(
@@ -1139,9 +1112,9 @@ fn reviews_are_created_from_every_kind_of_source_and_listed() {
 
 #[test]
 fn reviews_are_renamed_archived_restored_and_deleted_in_batches() {
-    let mut harness = Harness::new();
-    let first = created(&mut harness, &json!({"sources": [{"kind": "last_commit"}]}));
-    let second = created(&mut harness, &json!({"sources": [{"kind": "staged"}]}));
+    let harness = Harness::new();
+    let first = created(&harness, &json!({"sources": [{"kind": "last_commit"}]}));
+    let second = created(&harness, &json!({"sources": [{"kind": "staged"}]}));
     let (first, second) = (
         first["id"].as_str().expect("id").to_owned(),
         second["id"].as_str().expect("id").to_owned(),
@@ -1199,13 +1172,13 @@ fn reviews_are_renamed_archived_restored_and_deleted_in_batches() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn files_are_marked_viewed_by_list_glob_layer_and_unchanged_since_a_pass() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let review = created(
-        &mut harness,
+        &harness,
         &json!({"sources": [{"kind": "range", "base": "fixture/base", "head": "main"}, {"kind": "last_commit"}]}),
     );
     let id = review["id"].as_str().expect("id").to_owned();
-    let files = |harness: &mut Harness| -> Vec<(String, bool)> {
+    let files = |harness: &Harness| -> Vec<(String, bool)> {
         let listed = harness.json("code_review.list_files", &json!({"review": id}), SESSION);
         listed["files"]
             .as_array()
@@ -1219,7 +1192,7 @@ fn files_are_marked_viewed_by_list_glob_layer_and_unchanged_since_a_pass() {
             })
             .collect()
     };
-    let all_files = files(&mut harness);
+    let all_files = files(&harness);
     let first = GitFixture::modified_path(0);
     let listed = harness.json(
         "code_review.mark_viewed",
@@ -1290,7 +1263,7 @@ fn files_are_marked_viewed_by_list_glob_layer_and_unchanged_since_a_pass() {
         &json!({"review": id, "all": true, "viewed": false}),
         SESSION,
     );
-    assert!(files(&mut harness).iter().all(|(_, viewed)| !viewed));
+    assert!(files(&harness).iter().all(|(_, viewed)| !viewed));
     let none = harness.json(
         "code_review.mark_viewed",
         &json!({"review": id, "unchanged_since_look": true}),
@@ -1335,7 +1308,7 @@ fn files_are_marked_viewed_by_list_glob_layer_and_unchanged_since_a_pass() {
 
 #[test]
 fn comments_and_resolutions_are_written_in_batches() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let path = GitFixture::modified_path(0);
     let line = harness.added_line(&path);
@@ -1374,7 +1347,7 @@ fn a_stack_review_named_by_id_resolves_from_the_stack_it_last_opened_with() {
     use bcode_code_review_models::{
         PullRequestSummary, ReviewStack, ReviewStackLayer, ReviewStackSnapshot,
     };
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let fixture = &harness.fixture;
     let oid = |rev: &str| fixture.git(&["rev-parse", rev]).trim().to_owned();
     let branches = bcode_code_review::testing::fixture::STACK_BRANCHES;
@@ -1403,7 +1376,7 @@ fn a_stack_review_named_by_id_resolves_from_the_stack_it_last_opened_with() {
         })
         .collect();
     let review = created(
-        &mut harness,
+        &harness,
         &json!({"sources": [{"kind": "stack_layers", "layers": [101, 102, 103], "repository": "acme/widgets"}]}),
     );
     let id = review["id"].as_str().expect("id").to_owned();
@@ -1475,7 +1448,7 @@ fn a_stack_review_named_by_id_resolves_from_the_stack_it_last_opened_with() {
 
 #[test]
 fn blank_optional_arguments_are_taken_as_not_given() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let path = GitFixture::modified_path(0);
     let line = harness.added_line(&path);
@@ -1505,7 +1478,7 @@ fn blank_optional_arguments_are_taken_as_not_given() {
 
 #[test]
 fn an_empty_replacement_suggests_deleting_the_lines() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     harness.bind(SESSION);
     let path = GitFixture::modified_path(0);
     let line = harness.added_line(&path);
@@ -1523,7 +1496,7 @@ fn an_empty_replacement_suggests_deleting_the_lines() {
 
 #[test]
 fn find_paths_names_a_folder_that_create_review_reviews_as_it_is_now() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let root = harness.fixture.root().to_path_buf();
     for (path, text) in [
         (
@@ -1555,7 +1528,7 @@ fn find_paths_names_a_folder_that_create_review_reviews_as_it_is_now() {
         "{found}"
     );
     let review = created(
-        &mut harness,
+        &harness,
         &json!({"sources": [{"kind": "files", "paths": [best["path"]]}]}),
     );
     assert_eq!(review["kind"], "files", "{review}");
@@ -1598,7 +1571,7 @@ fn find_paths_names_a_folder_that_create_review_reviews_as_it_is_now() {
 
 #[test]
 fn list_files_says_when_a_folder_is_cut_at_the_file_limit() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let root = harness.fixture.root().join("bulk");
     std::fs::create_dir_all(&root).expect("mkdir");
     let limit = bcode_code_review_models::REVIEW_FILES_DEFAULT_MAX_FILES;
@@ -1606,7 +1579,7 @@ fn list_files_says_when_a_folder_is_cut_at_the_file_limit() {
         std::fs::write(root.join(format!("{index:05}.txt")), "x\n").expect("write");
     }
     let review = created(
-        &mut harness,
+        &harness,
         &json!({"sources": [{"kind": "files", "paths": ["bulk/"]}]}),
     );
     let id = review["id"].as_str().expect("id").to_owned();
@@ -1624,7 +1597,7 @@ fn list_files_says_when_a_folder_is_cut_at_the_file_limit() {
 
 #[test]
 fn create_review_can_list_ignored_files_and_find_paths_flags_weak_matches() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let root = harness.fixture.root().to_path_buf();
     for (path, text) in [
         ("oauth-client/src/lib.rs", "//! OAuth.\n"),
@@ -1649,7 +1622,7 @@ fn create_review_can_list_ignored_files_and_find_paths_flags_weak_matches() {
     );
     assert_eq!(found["matches"][0]["path"], "generated/", "{found}");
     let review = created(
-        &mut harness,
+        &harness,
         &json!({"sources": [{"kind": "files", "paths": ["generated/"]}], "show_ignored": true}),
     );
     let id = review["id"].as_str().expect("id").to_owned();
@@ -1672,7 +1645,7 @@ mod guide_templates;
 
 /// A saved review of the selected commits `revs`, with its stored workspace changed by `edit`.
 fn commits_review(
-    harness: &mut Harness,
+    harness: &Harness,
     revs: &[&str],
     edit: impl FnOnce(&mut ReviewWorkspace),
 ) -> (String, String) {
@@ -1696,7 +1669,7 @@ fn commits_review(
     (id, source_id)
 }
 
-fn listed_files(harness: &mut Harness, id: &str) -> Vec<(String, bool, Option<String>)> {
+fn listed_files(harness: &Harness, id: &str) -> Vec<(String, bool, Option<String>)> {
     let listed = harness.json("code_review.list_files", &json!({"review": id}), SESSION);
     listed["files"]
         .as_array()
@@ -1714,19 +1687,19 @@ fn listed_files(harness: &mut Harness, id: &str) -> Vec<(String, bool, Option<St
 
 #[test]
 fn a_selection_whose_aliases_pin_one_commit_is_an_ordinary_source() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let head = harness
         .fixture
         .git(&["rev-parse", "HEAD"])
         .trim()
         .to_owned();
-    let (id, source_id) = commits_review(&mut harness, &["HEAD", &head], |_| {});
+    let (id, source_id) = commits_review(&harness, &["HEAD", &head], |_| {});
     let summary = harness.json("code_review.summary", &json!({"review": id}), SESSION);
     let sources = summary["sources"].as_array().expect("sources");
     assert_eq!(sources.len(), 1, "{summary}");
     assert_eq!(sources[0]["selector"], source_id.as_str());
     let path = GitFixture::modified_path(0);
-    let files = listed_files(&mut harness, &id);
+    let files = listed_files(&harness, &id);
     assert!(
         files.iter().all(|(_, _, source)| source.is_none()),
         "{files:?}"
@@ -1765,15 +1738,15 @@ fn a_selection_whose_aliases_pin_one_commit_is_an_ordinary_source() {
 
 #[test]
 fn marks_saved_before_a_selection_was_a_series_carry_over_once() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let path = GitFixture::modified_path(0);
     // Saved in the ungrouped format of a contiguous selection: one diff, workspace-wide marks.
     let legacy = path.clone();
-    let (id, source_id) = commits_review(&mut harness, &["HEAD~1", "HEAD"], move |workspace| {
+    let (id, source_id) = commits_review(&harness, &["HEAD~1", "HEAD"], move |workspace| {
         bcode_code_review_models::sorted_set::insert(&mut workspace.viewed_files, legacy);
     });
     let combined = bcode_code_review_models::ReviewGroupKey::Combined { source_id }.selector();
-    let files = listed_files(&mut harness, &id);
+    let files = listed_files(&harness, &id);
     let file = files
         .iter()
         .find(|(listed, _, _)| *listed == path)
@@ -1791,7 +1764,7 @@ fn marks_saved_before_a_selection_was_a_series_carry_over_once() {
     assert!(workspace.group_viewed_marks.contains_key(&combined));
     // The legacy mark is still there for ordinary sources, yet is not adopted again.
     assert!(workspace.viewed_files.contains(&path));
-    let files = listed_files(&mut harness, &id);
+    let files = listed_files(&harness, &id);
     assert!(
         files
             .iter()
@@ -1807,7 +1780,7 @@ fn every_stack_representation_stays_addressable_whichever_view_is_saved() {
         PullRequestSummary, ReviewSource, ReviewSourceKind, ReviewStack, ReviewStackLayer,
         ReviewStackSnapshot, ReviewStackView,
     };
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let fixture = &harness.fixture;
     let oid = |rev: &str| fixture.git(&["rev-parse", rev]).trim().to_owned();
     let branches = bcode_code_review::testing::fixture::STACK_BRANCHES;
@@ -1836,7 +1809,7 @@ fn every_stack_representation_stays_addressable_whichever_view_is_saved() {
         })
         .collect();
     let review = created(
-        &mut harness,
+        &harness,
         &json!({"sources": [{"kind": "stack_layers", "layers": [101, 102, 103], "repository": "acme/widgets"}]}),
     );
     let id = review["id"].as_str().expect("id").to_owned();
@@ -1888,7 +1861,7 @@ fn every_stack_representation_stays_addressable_whichever_view_is_saved() {
             .expect("save");
     };
     save(&harness, workspace.clone());
-    let active = |harness: &mut Harness| -> Vec<(String, bool)> {
+    let active = |harness: &Harness| -> Vec<(String, bool)> {
         let summary = harness.json("code_review.summary", &json!({"review": id}), SESSION);
         summary["sources"]
             .as_array()
@@ -1902,7 +1875,7 @@ fn every_stack_representation_stays_addressable_whichever_view_is_saved() {
             })
             .collect()
     };
-    let whole_view = active(&mut harness);
+    let whole_view = active(&harness);
     assert!(
         whole_view.contains(&("whole-stack".to_owned(), true)),
         "{whole_view:?}"
@@ -1926,7 +1899,7 @@ fn every_stack_representation_stays_addressable_whichever_view_is_saved() {
         ..Default::default()
     });
     save(&harness, workspace);
-    let layers_view = active(&mut harness);
+    let layers_view = active(&harness);
     assert!(
         layers_view.contains(&("whole-stack".to_owned(), false)),
         "{layers_view:?}"
