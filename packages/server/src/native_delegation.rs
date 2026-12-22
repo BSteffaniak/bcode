@@ -860,7 +860,7 @@ fn spawn_request(
 // (often a pool), not an account the user later picked for the session. The parent's
 // own turn already verified a caller configuration for its current account selection;
 // the child is spawned under that configuration and revalidates the account against it.
-async fn child_runtime(
+pub async fn child_runtime(
     state: &ServerState,
     parent: SessionId,
     selection: &crate::SessionModelSelection,
@@ -870,7 +870,7 @@ async fn child_runtime(
     };
     let unavailable = |reason: &str| {
         Failure::new(
-            "native_delegation_account_unavailable",
+            ACCOUNT_UNAVAILABLE,
             format!("the parent session pins a provider account, but {reason}"),
         )
     };
@@ -885,8 +885,12 @@ async fn child_runtime(
     }
     // The child pins the account itself, which needs the configuration's launch provenance
     // as well as its contents.
-    let caller = crate::provider_accounts::authorized_account_caller(state, parent)
-        .await
+    let mut caller = crate::provider_accounts::authorized_account_caller(state, parent).await;
+    if caller.is_none() {
+        Box::pin(reauthorize_account(state, parent, selection)).await;
+        caller = crate::provider_accounts::authorized_account_caller(state, parent).await;
+    }
+    let caller = caller
         .ok_or_else(|| {
             unavailable(
                 "no caller configuration has verified that account for the parent's current model selection; run a turn in the parent from a client whose configuration authorizes the account, then delegate again",
@@ -906,6 +910,99 @@ async fn child_runtime(
         .ok_or_else(|| unavailable("the verified configuration could not be passed to the child"))
 }
 
+/// Verify the parent's account selection again with the recorded context of its latest turn.
+///
+/// Which caller verified the account is daemon memory: a restarted daemon has none until the
+/// parent's next turn, although the turn's stored recipe reproduces that caller's configuration.
+/// The usual checks decide whether that configuration still authorizes the current selection.
+async fn reauthorize_account(
+    state: &ServerState,
+    parent: SessionId,
+    selection: &crate::SessionModelSelection,
+) {
+    let Some(descriptor) = Box::pin(crate::stalled_submissions::origin(state, parent))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|origin| origin.descriptor)
+        .filter(|descriptor| {
+            descriptor.account_reference == selection.provider_context.account_reference
+                && Some(&descriptor.provider) == selection.provider_plugin_id.as_ref()
+        })
+    else {
+        return;
+    };
+    let Ok(context) = Box::pin(crate::resolve_submission_context(
+        state,
+        parent,
+        &descriptor,
+    ))
+    .await
+    else {
+        return;
+    };
+    let mut selection = selection.clone();
+    if let Err(reason) = crate::provider_accounts::authorized_turn_config(
+        state,
+        parent,
+        Some(&context),
+        &mut selection,
+        u64::MAX,
+    )
+    .await
+    {
+        tracing::debug!(%parent, reason, "recorded context does not authorize the parent's account");
+    }
+}
+
+/// Check that the child can use the inherited account before anything is created for it.
+///
+/// A child created first and refused after would be left without a turn.
+async fn preflight_account(
+    state: &ServerState,
+    runtime: Option<&crate::ClientRuntimeContext>,
+) -> Result<(), Failure> {
+    let Some((context, account)) = runtime.and_then(|context| {
+        let account = context.provider_context.account_reference.as_deref()?;
+        Some((context, account))
+    }) else {
+        return Ok(());
+    };
+    let refused = |code, reason: &str| {
+        Failure::new(
+            code,
+            format!("the inherited account could not be selected for the child: {reason}"),
+        )
+    };
+    let config = crate::provider_accounts::explicit_config(Some(context))
+        .map_err(|reason| refused("native_delegation_spawn_failed", &reason))?;
+    let model = context.selected_model_id.as_deref().ok_or_else(|| {
+        refused(
+            "native_delegation_spawn_failed",
+            "the parent's model is unknown",
+        )
+    })?;
+    crate::provider_accounts::preflight(
+        state,
+        &config,
+        context.selected_provider_plugin_id.as_deref(),
+        model,
+        account,
+    )
+    .await
+    .map(drop)
+    .map_err(|error| {
+        refused(
+            if error.transient {
+                ACCOUNT_BUSY
+            } else {
+                "native_delegation_spawn_failed"
+            },
+            &error.message,
+        )
+    })
+}
+
 /// The runtime context `child`'s next delegated turn would run with, when `child` is a
 /// delegated child whose parent can supply one.
 pub async fn delegated_child_runtime(
@@ -914,7 +1011,7 @@ pub async fn delegated_child_runtime(
 ) -> Option<crate::ClientRuntimeContext> {
     let (parent, _) = delegation_intent(state, child).await.ok().flatten()?;
     let selection = crate::session_model_selection(state, parent).await;
-    child_runtime(state, parent, &selection)
+    Box::pin(child_runtime(state, parent, &selection))
         .await
         .ok()
         .flatten()
@@ -925,7 +1022,8 @@ pub async fn delegated_child_runtime(
 /// Creation is idempotent by child identity and the initial turn by its admission identity, so
 /// retrying the identical request never creates a second child or turn. Dispatch failures are not
 /// retried: their turn may already be admitted.
-const RECONCILABLE_SPAWN_FAILURES: [&str; 2] = [
+const RECONCILABLE_SPAWN_FAILURES: [&str; 3] = [
+    crate::session_spawning::ACCOUNT_BUSY,
     "session_spawn_creation_failed",
     "session_spawn_admission_failed",
 ];
@@ -969,6 +1067,11 @@ async fn spawn_reconciling(
     }
 }
 
+/// Failure code when the parent's pinned account cannot be passed to a child.
+pub const ACCOUNT_UNAVAILABLE: &str = "native_delegation_account_unavailable";
+/// Failure code when the parent's account cannot be used right now but may be shortly.
+/// Transient: the same request can succeed without anyone changing anything.
+pub const ACCOUNT_BUSY: &str = "native_delegation_account_busy";
 /// Failure code for a worktree that could not be created for a delegated child.
 const WORKTREE_FAILED: &str = "native_delegation_worktree_failed";
 /// Failure code for a child worktree refused because its filesystem is below the free-space
@@ -1162,7 +1265,11 @@ fn spawn_failure(
         })
         .unwrap_or_default();
     Failure::new(
-        "native_delegation_spawn_failed",
+        if failure.code == crate::session_spawning::ACCOUNT_BUSY {
+            ACCOUNT_BUSY
+        } else {
+            "native_delegation_spawn_failed"
+        },
         format!(
             "{} (stage {:?}, code {}){kept}",
             failure.message, failure.stage, failure.code
@@ -1269,7 +1376,11 @@ pub async fn start_child(
     let explicit_model = input.model.is_some();
     let selection = crate::session_model_selection(state, start.parent).await;
     // Resolve the child's credentials before creating anything on disk.
-    let runtime = child_runtime(state, start.parent, &selection).await?;
+    let runtime = Box::pin(child_runtime(state, start.parent, &selection)).await?;
+    // Another model may not use the account; the spawn checks that selection itself.
+    if !explicit_model {
+        Box::pin(preflight_account(state, runtime.as_ref())).await?;
+    }
     let worktree = prepare_child_worktree(state, &parent, &mut input, existing.is_some()).await?;
     let mut request = spawn_request(start, input, &parent, intent.clone(), mode, agent);
     request.admission.execution.reasoning = child_reasoning(&selection, explicit_model);
@@ -1315,7 +1426,7 @@ async fn continue_child(
     let (summary, intent) =
         require_delegated_child(state, caller.session_id, input.session_id).await?;
     let selection = crate::session_model_selection(state, caller.session_id).await;
-    let runtime = child_runtime(state, caller.session_id, &selection).await?;
+    let runtime = Box::pin(child_runtime(state, caller.session_id, &selection)).await?;
     let turn = delegating_turn(state, caller).await;
     let mode = child_permission_mode(
         intent.permissions,

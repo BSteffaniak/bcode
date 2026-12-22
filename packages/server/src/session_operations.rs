@@ -1928,6 +1928,9 @@ pub enum SetModelError {
     /// The selected account is unavailable or incompatible.
     #[error("{0}")]
     Account(String),
+    /// The selected account cannot be used right now, but may be shortly without any change.
+    #[error("{0}")]
+    AccountBusy(String),
     /// An active skill requires retaining its model selection.
     #[error("skill {0} declares a required model; deactivate it before changing the session model")]
     SkillRequiredModelActive(String),
@@ -2092,7 +2095,13 @@ pub async fn set_model_checked(
             account_reference.as_deref().unwrap_or_default(),
         )
         .await
-        .map_err(SetModelError::Account)?,
+        .map_err(|error| {
+            if error.transient {
+                SetModelError::AccountBusy(error.message)
+            } else {
+                SetModelError::Account(error.message)
+            }
+        })?,
         // The same resolution a restored selection uses: the daemon's default provider keeps its
         // default context, and another provider resolves its configured profile.
         None => super::provider_context_for_selection(

@@ -668,6 +668,61 @@ async fn exhausted_delegation_limits_keep_tasks_queued_until_a_child_settles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unavailable_account_keeps_tasks_queued_until_it_works_again() {
+    let fixture = Fixture::new().await;
+    let parent = fixture.coordinator().await;
+    let selection = crate::session_model_selection(&fixture.state, parent).await;
+    let mut pinned = selection.clone();
+    pinned.provider_context.account_reference = Some("work".into());
+    let select = |selection| async {
+        fixture
+            .state
+            .session_model_selections
+            .lock()
+            .await
+            .insert(parent, selection);
+    };
+    select(pinned).await;
+    let queued = fixture
+        .enqueue(
+            parent,
+            vec![
+                task("echo-all first", "first", 0, &[]),
+                task("echo-all second", "second", 0, &["first"]),
+            ],
+        )
+        .await;
+    let first = task_id(&queued, "first");
+    let deferrals = || async {
+        dispatch_notifications(&fixture.state, parent)
+            .await
+            .into_iter()
+            .filter(|key| key.starts_with(&format!("queue:{first}:0:deferred:")))
+            .count()
+    };
+    wait_for("the deferral is reported", || async {
+        deferrals().await == 1
+    })
+    .await;
+    let queue = fixture.queue(parent).await;
+    for key in ["first", "second"] {
+        assert_eq!(state_of(&queue, key), DelegationTaskState::Queued);
+    }
+
+    // Nothing but the dispatcher's own retry follows.
+    select(selection).await;
+    wait_for("both tasks start", || async {
+        state_of(&fixture.queue(parent).await, "second") == DelegationTaskState::Started
+    })
+    .await;
+    assert_eq!(deferrals().await, 1, "one report per episode");
+    fixture
+        .wait_all(parent, &[first, task_id(&queued, "second")])
+        .await;
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)] // One scenario: an episode of low space and its recovery.
 async fn low_disk_space_keeps_worktree_tasks_queued_and_notifies_once_per_episode() {
     const GIB: u64 = 1024 * 1024 * 1024;

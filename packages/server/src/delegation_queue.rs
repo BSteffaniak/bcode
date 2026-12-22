@@ -38,6 +38,11 @@
 //! nothing running can resume dispatch itself. While deferred, the session does not count as
 //! dispatchable work for idle shutdown (nothing happens until someone acts or a child settles),
 //! but its marker stays so the next daemon's startup retries it.
+//!
+//! A task whose parent's provider account cannot be passed on right now (its credentials are being
+//! refreshed, or no caller configuration has verified it yet) is deferred the same way. Every
+//! queued task uses that account, so the pass stops there too. Nothing announces that the account
+//! works again, so the dispatcher also retries by itself with a growing, bounded delay.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -175,9 +180,45 @@ pub struct Queues {
     /// Enqueuing turns that could pass bypass to `inherit` children, by task (never persisted,
     /// so a restarted daemon starts such tasks enforcing).
     bypass: StdMutex<BTreeMap<SessionId, Arc<TurnCancelState>>>,
-    /// Sessions whose dispatch waits for free disk space, with the episode's start in Unix
-    /// milliseconds (part of the deferral notification's idempotency key).
-    low_disk: StdMutex<BTreeMap<SessionId, u64>>,
+    /// Sessions whose dispatch waits for a transient condition to clear.
+    deferrals: StdMutex<BTreeMap<SessionId, Deferral>>,
+}
+
+/// An episode during which a session's dispatch waits for a transient condition.
+#[derive(Debug)]
+struct Deferral {
+    cause: DeferralCause,
+    /// The delay before the next automatic retry.
+    delay: Duration,
+    /// Whether an automatic retry is scheduled.
+    armed: bool,
+}
+
+/// First delay before the dispatcher retries by itself; it doubles up to
+/// [`MAX_ACCOUNT_RETRY_DELAY`].
+const FIRST_ACCOUNT_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Longest delay between automatic retries.
+const MAX_ACCOUNT_RETRY_DELAY: Duration = Duration::from_secs(300);
+
+/// A transient condition that keeps a session's tasks queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferralCause {
+    /// A worktree's filesystem is below the free-space floor.
+    DiskSpace,
+    /// The parent's provider account cannot be passed to a child.
+    Account,
+}
+
+impl DeferralCause {
+    fn of(code: &str) -> Option<Self> {
+        match code {
+            native_delegation::DISK_SPACE_LOW => Some(Self::DiskSpace),
+            native_delegation::ACCOUNT_BUSY | native_delegation::ACCOUNT_UNAVAILABLE => {
+                Some(Self::Account)
+            }
+            _ => None,
+        }
+    }
 }
 
 fn guard<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -223,25 +264,57 @@ impl Queues {
         guard(&self.dispatchable).remove(&session);
         guard(&self.without_queue).remove(&session);
         guard(&self.locks).remove(&session);
-        guard(&self.low_disk).remove(&session);
+        guard(&self.deferrals).remove(&session);
     }
 
-    /// Start a low-space episode for `session`, returning its identity, or `None` when one is
-    /// already open (its notification was sent).
-    fn open_low_disk_episode(&self, session: SessionId) -> Option<u64> {
+    /// Start an episode for `session` waiting on `cause`, returning its identity, or `None` when
+    /// one is already open for it (its notification was sent).
+    fn open_deferral(&self, session: SessionId, cause: DeferralCause) -> Option<u64> {
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
             });
-        match guard(&self.low_disk).entry(session) {
-            std::collections::btree_map::Entry::Occupied(_) => None,
-            std::collections::btree_map::Entry::Vacant(entry) => Some(*entry.insert(started)),
-        }
+        let mut deferrals = guard(&self.deferrals);
+        let armed = match deferrals.get(&session) {
+            Some(open) if open.cause == cause => return None,
+            Some(other) => other.armed,
+            None => false,
+        };
+        deferrals.insert(
+            session,
+            Deferral {
+                cause,
+                delay: FIRST_ACCOUNT_RETRY_DELAY,
+                armed,
+            },
+        );
+        drop(deferrals);
+        Some(started)
     }
 
-    fn close_low_disk_episode(&self, session: SessionId) {
-        guard(&self.low_disk).remove(&session);
+    fn close_deferral(&self, session: SessionId) {
+        guard(&self.deferrals).remove(&session);
+    }
+
+    /// The delay before the session's next automatic retry, unless one is already scheduled.
+    fn arm_retry(&self, session: SessionId) -> Option<Duration> {
+        let mut deferrals = guard(&self.deferrals);
+        let deferral = deferrals
+            .get_mut(&session)
+            .filter(|deferral| !deferral.armed)?;
+        deferral.armed = true;
+        let delay = deferral.delay;
+        deferral.delay = (delay * 2).min(MAX_ACCOUNT_RETRY_DELAY);
+        drop(deferrals);
+        Some(delay)
+    }
+
+    /// Consume a scheduled retry. `false` when the episode it belonged to ended.
+    fn disarm_retry(&self, session: SessionId) -> bool {
+        guard(&self.deferrals)
+            .get_mut(&session)
+            .is_some_and(|deferral| std::mem::take(&mut deferral.armed))
     }
 }
 
@@ -898,7 +971,7 @@ async fn pass(state: &Arc<ServerState>, session: SessionId) -> Result<(), Failur
 enum Attempt {
     /// The task started or became blocked; the queue was updated.
     Recorded(DelegationQueue, DelegationQueueTask, DispatchEvent),
-    /// The task stays queued because its worktree's filesystem is low on space; the pass
+    /// The task stays queued because of a transient condition ([`DeferralCause`]); the pass
     /// stops. Carries the task with the reason (not persisted) and the episode to report, when
     /// this attempt opened one.
     Deferred(DelegationQueueTask, Option<u64>),
@@ -953,17 +1026,20 @@ async fn start_ready(
         return Ok(None);
     }
     if let Err(failure) = &outcome
-        && failure.code == native_delegation::DISK_SPACE_LOW
+        && let Some(cause) = DeferralCause::of(failure.code)
     {
         // Stays queued and stops the pass; see the module documentation.
         drop(held);
         state.delegation_queues.set_dispatchable(session, false);
-        let episode = state.delegation_queues.open_low_disk_episode(session);
+        let episode = state.delegation_queues.open_deferral(session, cause);
+        if cause == DeferralCause::Account {
+            schedule_retry(state, session);
+        }
         let mut deferred = task;
         deferred.reason = Some(reason(&failure.message));
         return Ok(Some(Attempt::Deferred(deferred, episode)));
     }
-    state.delegation_queues.close_low_disk_episode(session);
+    state.delegation_queues.close_deferral(session);
     let mut queue = load(state, session).await?.ok_or_else(damaged)?;
     let Some(recorded) = queue
         .tasks
@@ -993,6 +1069,26 @@ async fn start_ready(
     persist(state, session, &mut queue, Vec::new()).await?;
     drop(held);
     Ok(Some(Attempt::Recorded(queue, recorded, event)))
+}
+
+/// Run a pass for `session` again after its episode's current delay.
+fn schedule_retry(state: &Arc<ServerState>, session: SessionId) {
+    let Some(delay) = state.delegation_queues.arm_retry(session) else {
+        return;
+    };
+    let mut shutdown = state.subscribe_shutdown();
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.recv() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        if let Some(state) = state.upgrade()
+            && state.delegation_queues.disarm_retry(session)
+        {
+            trigger(&state, session);
+        }
+    });
 }
 
 /// Whether an `inherit` task may receive the parent's bypass: the enqueuing turn could pass it,

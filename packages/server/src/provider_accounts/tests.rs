@@ -1084,6 +1084,212 @@ async fn account_recipes_replay_the_same_account_and_are_unavailable_once_it_is_
     state.sessions.shutdown_catalog_updates().await;
 }
 
+/// Run one operation of the host's credential refresh service as the account's provider does.
+fn refresh(
+    config: &bcode_config::BcodeConfig,
+    operation: &str,
+    request: &serde_json::Value,
+) -> serde_json::Value {
+    use bcode_provider_auth_models::host_contract;
+    let methods = [method()];
+    match bcode_provider_auth::operations::resolve_refresh_service_request_with_custody(
+        config,
+        &bcode_config::RuntimeAuthSubscriptions::default(),
+        PROVIDER,
+        |_| {
+            Some(
+                bcode_provider_auth::operations::RegisteredAuthProviderOwner {
+                    plugin_id: PROVIDER,
+                    methods: &methods,
+                },
+            )
+        },
+        bcode_tool::ToolInvocationServiceRequest {
+            request_id: "refresh".into(),
+            invocation_id: "refresh".into(),
+            route_id: None,
+            interface_id: host_contract::INTERFACE_ID_STR.into(),
+            operation: operation.into(),
+            payload: serde_json::json!({ "request": request }),
+        },
+        None,
+    ) {
+        bcode_tool::ToolInvocationServiceResolution::Responded { payload } => payload,
+        other => panic!("{operation} failed: {other:?}"),
+    }
+}
+
+/// Start a refresh of the `go` account's credentials, which fences its vault until the attempt it
+/// returns is committed.
+fn begin_refresh(config: &bcode_config::BcodeConfig) -> String {
+    let begun = refresh(
+        config,
+        bcode_provider_auth_models::host_contract::OP_BEGIN_REFRESH.as_str(),
+        &serde_json::to_value(bcode_provider_auth_models::AuthRefreshBeginRequest {
+            schema_version: 1,
+            provider_id: "opencode-go".into(),
+            profile: "go".into(),
+            credentials: BTreeMap::from([("api_key".into(), Some("fixture-go-secret".into()))]),
+        })
+        .unwrap(),
+    );
+    serde_json::from_value::<bcode_provider_auth_models::AuthRefreshBeginResponse>(begun)
+        .unwrap()
+        .attempt
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_being_refreshed_is_waited_for() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let (state, _, _) = account_recipe_fixture(root.path(), &config).await;
+    let attempt = begin_refresh(&config);
+    let refreshing = config.clone();
+    let finish = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        refresh(
+            &refreshing,
+            bcode_provider_auth_models::host_contract::OP_COMMIT_REFRESH.as_str(),
+            &serde_json::to_value(bcode_provider_auth_models::AuthRefreshCommitRequest {
+                schema_version: 1,
+                provider_id: "opencode-go".into(),
+                profile: "go".into(),
+                attempt,
+                credentials: BTreeMap::from([("api_key".into(), Some("rotated-go-secret".into()))]),
+            })
+            .unwrap(),
+        );
+    });
+    let context = materialize(&state, &config, PROVIDER, "glm-5", "go")
+        .await
+        .unwrap();
+    finish.join().unwrap();
+    assert_eq!(
+        context.auth.unwrap().credentials["api_key"].value,
+        "rotated-go-secret"
+    );
+    state.sessions.shutdown_catalog_updates().await;
+}
+
+#[tokio::test]
+async fn a_child_refused_during_a_refresh_says_why_and_that_it_may_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let (state, session_id, _) = account_recipe_fixture(root.path(), &config).await;
+    begin_refresh(&config);
+    let child = state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    let selection = crate::session_model_selection(&state, session_id).await;
+    let mut runtime = caller(&config);
+    runtime.selected_provider_plugin_id = selection.provider_plugin_id;
+    runtime.selected_model_id = selection.model_id;
+    runtime.provider_context = selection.provider_context;
+    let failure = crate::session_spawning::bind_inherited_account(&state, child, Some(&runtime))
+        .await
+        .unwrap();
+    assert_eq!(failure.code, crate::session_spawning::ACCOUNT_BUSY);
+    assert!(
+        failure.message.contains("credential refresh"),
+        "{}",
+        failure.message
+    );
+    assert!(!failure.message.contains("secret"), "{}", failure.message);
+    assert!(
+        !failure
+            .message
+            .contains(root.path().to_string_lossy().as_ref())
+    );
+    // An account the configuration does not have is not transient.
+    runtime.provider_context.account_reference = Some("not-owned".into());
+    let failure = crate::session_spawning::bind_inherited_account(&state, child, Some(&runtime))
+        .await
+        .unwrap();
+    assert_eq!(failure.code, "session_spawn_selection_unavailable");
+    state.sessions.shutdown_catalog_updates().await;
+}
+
+/// A restarted daemon has no record of who verified the parent's account, but the parent's last
+/// turn stored how to reproduce that configuration.
+#[tokio::test]
+async fn a_restarted_daemon_passes_the_parents_account_on() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let (state, session_id, launch) = account_recipe_fixture(root.path(), &config).await;
+    let selection = crate::session_model_selection(&state, session_id).await;
+    assert_eq!(
+        crate::native_delegation::child_runtime(&state, session_id, &selection)
+            .await
+            .unwrap_err()
+            .code,
+        crate::native_delegation::ACCOUNT_UNAVAILABLE,
+        "no turn has verified the account yet"
+    );
+    let descriptor = crate::capture_submission_execution_descriptor(
+        &state,
+        session_id,
+        &selection,
+        &config,
+        &bcode_session_models::TurnExecutionOptions::default(),
+        Some(&launch),
+    )
+    .await
+    .unwrap();
+    let accepted = state
+        .sessions
+        .accept_submission(
+            session_id,
+            bcode_session_models::PromptSubmission {
+                id: bcode_session_models::SubmissionId("user".into()),
+                client_id: ClientId::new(),
+                text: "work".into(),
+                admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                target: bcode_session_models::SubmissionTarget::OwnTurn {
+                    turn_id: bcode_session_models::TurnId("turn-user".into()),
+                },
+                execution_descriptor: Some(Box::new(descriptor)),
+                redirected_from: None,
+                steering_refusal: None,
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .sessions
+        .activate_submission(session_id, accepted.receipt.submission_id)
+        .await
+        .unwrap();
+    let runtime = crate::native_delegation::child_runtime(&state, session_id, &selection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runtime.provider_context.account_reference.as_deref(),
+        Some("go")
+    );
+    assert!(runtime.config_launch.is_some());
+    // The session's account changed since: the recorded turn does not speak for the new one.
+    state
+        .session_authorized_account_configs
+        .lock()
+        .await
+        .clear();
+    let mut other = selection.clone();
+    other.provider_context.account_reference = Some("work".into());
+    assert_eq!(
+        crate::native_delegation::child_runtime(&state, session_id, &other)
+            .await
+            .unwrap_err()
+            .code,
+        crate::native_delegation::ACCOUNT_UNAVAILABLE
+    );
+    state.sessions.shutdown_catalog_updates().await;
+}
+
 /// The digest builds before default pruning was fixed recorded: every serialized field except
 /// presentation and transport sections. Kept here only as an external compatibility input.
 fn digest_written_by_previous_build(config: &bcode_config::BcodeConfig) -> String {

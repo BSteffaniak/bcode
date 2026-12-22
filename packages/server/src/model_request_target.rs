@@ -251,7 +251,7 @@ async fn resolve_account_route(
         Some(
             provider_accounts::route(state, config, provider, account, Some(model))
                 .await
-                .map_err(ModelRequestTargetError::AccountRoute)?,
+                .map_err(|error| ModelRequestTargetError::AccountRoute(error.message))?,
         )
     } else {
         None

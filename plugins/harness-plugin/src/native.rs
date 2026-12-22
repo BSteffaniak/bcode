@@ -267,6 +267,9 @@ pub fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailu
                 "native_delegation_account_unavailable" => {
                     "Children use this session's provider account, which cannot be passed to a child right now; detail says why. Tell the user what detail says; until the account is available, do the work in this session."
                 }
+                "native_delegation_account_busy" => {
+                    "This session's provider account was busy (for example, its credentials were being refreshed) and no child turn was started; detail says why. Retry the identical delegation shortly."
+                }
                 "native_delegation_disk_space_low" => {
                     "No worktree was created and no child was started because the filesystem for new worktrees is low on space; detail says how much is free. Free space there (remove worktrees whose work is integrated, or build outputs you no longer need) and retry, or delegate without worktree_name. Tell the user if you cannot free space safely."
                 }

@@ -141,7 +141,8 @@ impl<'a> SessionApplicationHandle<'a> {
         }
         session_operations::set_model_checked(self.state, session_id, &config, session_operations::ModelChange { provider_plugin_id, model_id, external_auth_binding, account_reference, expected_revision }).await
         .map_err(|error| match error {
-                session_operations::SetModelError::Account(message) => failure("provider_account_unavailable", &message),
+                session_operations::SetModelError::Account(message)
+                | session_operations::SetModelError::AccountBusy(message) => failure("provider_account_unavailable", &message),
                 session_operations::SetModelError::ProviderUnresolved => failure(
                     "model_provider_unavailable",
                     "no model provider could be resolved for this model; select a provider explicitly",

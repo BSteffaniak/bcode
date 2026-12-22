@@ -186,7 +186,7 @@ pub fn compose_dispatch(
                     .as_deref()
                     .map_or_else(|| "not recorded".to_owned(), |reason| bounded_single_line(reason, FAILURE_BYTES * 2))
             ),
-            "Dispatch retries when a child settles or the queue changes. Free space if you can do so safely (remove worktrees whose work is integrated, or unneeded build outputs), then call harness.dispatch (for example paused false) to retry now; harness.context reports free space. You are not notified again while space stays low.".to_owned(),
+            "Dispatch retries when a child settles or the queue changes, and by itself when the cause is this session's provider account; harness.dispatch (for example paused false) retries now. If disk space is low, free some if you can do so safely (remove worktrees whose work is integrated, or unneeded build outputs) and then retry; harness.context reports free space. If an account problem lasts, tell the user what the reason says. You are not notified again while the cause lasts.".to_owned(),
         ],
     };
     let lane_facts = request

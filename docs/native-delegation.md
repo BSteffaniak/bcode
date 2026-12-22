@@ -186,7 +186,8 @@ omitted.
 Refused operations return a fixed `code` plus a host-authored `detail`: one line of at most 512
 bytes built from fixed text, typed codes and caller-supplied identities, such as the inner
 spawn stage and code of `native_delegation_spawn_failed`, why the parent's account cannot be
-passed to a child for `native_delegation_account_unavailable`, or why a worktree could not be
+passed to a child for `native_delegation_account_unavailable`, what keeps the account busy for
+`native_delegation_account_busy`, or why a worktree could not be
 created for `native_delegation_worktree_failed`. Details never contain provider, child or
 external-agent output, and the plugin forwards them only from the native delegation interface;
 managed external-session failures stay code-only.
@@ -204,7 +205,9 @@ child keeps its transcript, so it resumes rather than restarts. Delegation does 
 turns automatically, because retry interpretation belongs to providers and the provider
 runtime, an automatic resubmission would add an unobserved user turn to the child, and a
 credential problem rarely clears within a short backoff. Spawning itself still retries
-reconcilable creation and admission failures with the identical request.
+reconcilable creation and admission failures with the identical request, and waits up to 10 seconds
+for a credential refresh that is in progress. A parent's account that no caller has verified since
+the daemon started is verified again with the stored context of the parent's latest turn.
 
 ## Outcome notifications
 
@@ -295,10 +298,13 @@ notification with the refusal as its reason); the episode ends when a later star
 space check. The task is retried at the next trigger, and every `harness.dispatch` call triggers a
 pass, so a coordinator that freed space with nothing running retries with `harness.dispatch`
 (for example `paused: false`). A session waiting for space does not keep the daemon from stopping
-for idleness, but its marker stays, so the next startup retries it. A task that cannot start for
-another reason, such as the parent's
-account being unavailable to children (`native_delegation_account_unavailable`) or a worktree
-failure, becomes blocked with that reason instead of being retried. The dispatcher runs after
+for idleness, but its marker stays, so the next startup retries it. A task whose parent's provider
+account cannot be used right now (`native_delegation_account_busy`, for example during a
+credential refresh) or cannot be passed on yet (`native_delegation_account_unavailable`) is
+deferred the same way, and the dispatcher also retries by itself after 2 seconds, doubling to
+5 minutes, because nothing announces that the account works again. A task that cannot start for
+another reason, such as an account the configuration no longer has or a worktree failure, becomes
+blocked with that reason instead of being retried. The dispatcher runs after
 enqueue and dispatch changes, after a delegated child of the session settles (once the child's
 runtime is idle, so the freed lane is visible), when a daemon recovers a session a stopped
 daemon left behind, and at daemon startup for every session marked as holding dispatchable work.

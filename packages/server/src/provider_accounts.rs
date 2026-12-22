@@ -10,6 +10,51 @@ mod tests;
 
 const MAX_ACCOUNTS: usize = 64;
 const MAX_MODELS: usize = 512;
+/// How long materializing an account waits for a credential operation that is in progress.
+/// Refreshing an access token exchanges it with the provider, which usually takes a few seconds.
+const CREDENTIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Delay between tries while a credential operation is in progress.
+const CREDENTIAL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Why an account cannot be used. The message is secret-safe.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct AccountError {
+    /// Secret-safe explanation.
+    pub message: String,
+    /// Whether the same request may succeed shortly without anyone changing anything.
+    pub transient: bool,
+}
+
+impl AccountError {
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: true,
+        }
+    }
+}
+
+impl From<String> for AccountError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            transient: false,
+        }
+    }
+}
+
+impl From<&str> for AccountError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<AccountError> for String {
+    fn from(error: AccountError) -> Self {
+        error.message
+    }
+}
 
 pub async fn caller_config(
     state: &ServerState,
@@ -366,7 +411,7 @@ fn metadata(
 
 type AccountRouteFuture<'a> = std::pin::Pin<
     Box<
-        dyn std::future::Future<Output = Result<(ProviderRequestContext, ModelList), String>>
+        dyn std::future::Future<Output = Result<(ProviderRequestContext, ModelList), AccountError>>
             + Send
             + 'a,
     >,
@@ -394,7 +439,7 @@ async fn route_inner(
     provider: &str,
     account: &str,
     selected_model: Option<&str>,
-) -> Result<(ProviderRequestContext, ModelList), String> {
+) -> Result<(ProviderRequestContext, ModelList), AccountError> {
     let resolved = metadata(state, config, provider, account)?;
     let choices = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -413,8 +458,8 @@ async fn route_inner(
         ),
     )
     .await
-    .map_err(|_| "account model choices timed out")?
-    .map_err(|_| "account model choices are unavailable")?;
+    .map_err(|_| AccountError::transient("account model choices timed out"))?
+    .map_err(|_| AccountError::transient("account model choices are unavailable"))?;
     if choices.choices.len() > MAX_MODELS {
         return Err("account model choices exceed the source limit".into());
     }
@@ -627,7 +672,7 @@ pub async fn validate(
     provider: &str,
     model: &str,
     account: &str,
-) -> Result<ProviderRequestContext, String> {
+) -> Result<ProviderRequestContext, AccountError> {
     let (mut context, catalog) = route(state, config, provider, account, Some(model)).await?;
     let selected = catalog
         .models
@@ -645,7 +690,7 @@ pub fn materialize<'a>(
     provider: &'a str,
     model: &'a str,
     account: &'a str,
-) -> impl std::future::Future<Output = Result<ProviderRequestContext, String>> + Send + 'a {
+) -> impl std::future::Future<Output = Result<ProviderRequestContext, AccountError>> + Send + 'a {
     Box::pin(materialize_inner(state, config, provider, model, account))
 }
 
@@ -655,7 +700,7 @@ async fn materialize_inner(
     provider: &str,
     model: &str,
     account: &str,
-) -> Result<ProviderRequestContext, String> {
+) -> Result<ProviderRequestContext, AccountError> {
     let mut context = validate(state, config, provider, model, account).await?;
     let metadata = metadata(state, config, provider, account)?;
     let registered = state
@@ -670,18 +715,42 @@ async fn materialize_inner(
         .iter()
         .find(|method| Some(method.method_id()) == metadata.profile.scheme.as_deref())
         .ok_or("account method is unavailable")?;
-    context.auth = Some(
-        bcode_provider_auth::lifecycle::AuthVaultLifecycle::new(
+    let deadline = tokio::time::Instant::now() + CREDENTIAL_WAIT;
+    context.auth = Some(loop {
+        let materialized = bcode_provider_auth::lifecycle::AuthVaultLifecycle::new(
             &metadata,
             &metadata.provider_id,
             provider,
             method,
         )
-        .and_then(|lifecycle| lifecycle.materialize_exact())
-        .map_err(|error| credentials_unavailable(provider, account, &error))?,
-    );
+        .and_then(|lifecycle| lifecycle.materialize_exact());
+        match materialized {
+            Ok(auth) => break auth,
+            // Another request is refreshing or replacing this vault's credentials, so they are
+            // unreadable for a moment although the account works.
+            Err(error)
+                if credential_operation_in_progress(&error)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(CREDENTIAL_POLL).await;
+            }
+            Err(error) => {
+                return Err(AccountError {
+                    transient: credential_operation_in_progress(&error),
+                    message: credentials_unavailable(provider, account, &error),
+                });
+            }
+        }
+    });
     bcode_provider_auth::account_routing::validate_required_account(&context, account)?;
     Ok(context)
+}
+
+const fn credential_operation_in_progress(
+    error: &bcode_provider_auth::lifecycle::AuthVaultLifecycleError,
+) -> bool {
+    use bcode_provider_auth::lifecycle::AuthVaultLifecycleError as Error;
+    matches!(error, Error::VaultBusy | Error::RefreshBlocked)
 }
 
 /// A secret-safe explanation of why `account`'s credentials could not be materialized.
@@ -791,7 +860,7 @@ pub async fn preflight(
     provider: Option<&str>,
     model: &str,
     account: &str,
-) -> Result<ProviderRequestContext, String> {
+) -> Result<ProviderRequestContext, AccountError> {
     let provider = provider.ok_or("an explicit provider is required for an account")?;
     // Explicit selection preflights the complete owned credential set, then discards it.
     // Discovery never performs this unlock; no credentials enter the model-change event.

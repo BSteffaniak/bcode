@@ -711,12 +711,19 @@ async fn admit_spawned_session(
     result
 }
 
+/// Failure code of an inherited account that cannot be used right now but may be shortly, for
+/// example while its credentials are being refreshed.
+pub const ACCOUNT_BUSY: &str = "session_spawn_account_busy";
+
 /// Record a child's inherited account as its durable model selection.
 ///
 /// An account reaches a session only through a checked model selection, which turns verify
 /// against the caller configuration. A child inheriting its parent's account runs under the
 /// configuration it was spawned with, so the same selection is recorded with that configuration
 /// before the initial turn; otherwise the child's turns reject the account as changed.
+///
+/// A failure names the secret-safe reason. [`ACCOUNT_BUSY`] marks one that an identical retry may
+/// clear.
 pub async fn bind_inherited_account(
     state: &ServerState,
     child: bcode_session_models::SessionId,
@@ -724,13 +731,19 @@ pub async fn bind_inherited_account(
 ) -> Option<SessionSpawnFailure> {
     let context = runtime?;
     let account = context.provider_context.account_reference.clone()?;
-    let failure = |message: &str| {
-        tracing::warn!(child_id = %child, error = %message, "inherited child account was not bound");
+    let failed = |code: &str, reason: &str| {
+        tracing::warn!(child_id = %child, code, reason, "inherited child account was not bound");
         Some(SessionSpawnFailure {
             stage: SessionSpawnStage::Admission,
-            code: "session_spawn_selection_unavailable".into(),
-            message: "the inherited account could not be selected for the child".into(),
+            code: code.into(),
+            message: format!("the inherited account could not be selected for the child: {reason}"),
         })
+    };
+    let failure = |reason: &str| failed("session_spawn_selection_unavailable", reason);
+    // Storage errors may name paths; the daemon log keeps them.
+    let session_failure = |error: &bcode_session::SessionError| {
+        tracing::warn!(child_id = %child, %error, "child model selection could not be stored");
+        failure("the child's model selection could not be stored")
     };
     let Ok(config) = crate::provider_accounts::explicit_config(Some(context)) else {
         return failure("caller configuration is unavailable");
@@ -740,7 +753,7 @@ pub async fn bind_inherited_account(
     };
     let expected_revision = match state.sessions.session_model_revision(child).await {
         Ok(revision) => revision,
-        Err(error) => return failure(&error.to_string()),
+        Err(error) => return session_failure(&error),
     };
     match session_operations::set_model_checked(
         state,
@@ -757,6 +770,10 @@ pub async fn bind_inherited_account(
     .await
     {
         Ok(_) => None,
+        Err(session_operations::SetModelError::AccountBusy(reason)) => {
+            failed(ACCOUNT_BUSY, &reason)
+        }
+        Err(session_operations::SetModelError::Session(error)) => session_failure(&error),
         Err(error) => failure(&error.to_string()),
     }
 }
