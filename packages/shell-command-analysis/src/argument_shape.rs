@@ -12,8 +12,44 @@ pub fn shape(pieces: &[WordPieceWithSource]) -> ShellArgumentShape {
     if one(pieces, false, &mut prefix, &mut suffix, &mut unknown) {
         ShellArgumentShape::One { prefix, suffix }
     } else {
-        ShellArgumentShape::Many
+        pattern_prefix(pieces).map_or(ShellArgumentShape::Many, |prefix| {
+            ShellArgumentShape::Paths { prefix }
+        })
     }
+}
+
+/// The literal text before the first pattern or brace character of a word that expands only as
+/// a pattern. Every path it matches starts with that text, and so does the word itself, which
+/// stands when nothing matches.
+fn pattern_prefix(pieces: &[WordPieceWithSource]) -> Option<String> {
+    let mut prefix = String::new();
+    let mut pattern = false;
+    for piece in pieces {
+        let text = match &piece.piece {
+            WordPiece::Text(text) => {
+                let literal = text.find(['*', '?', '[', '{']);
+                if !pattern {
+                    prefix.push_str(&text[..literal.unwrap_or(text.len())]);
+                }
+                pattern |= literal.is_some();
+                continue;
+            }
+            WordPiece::SingleQuotedText(text) => text.clone(),
+            WordPiece::EscapeSequence(text) => brush_parser::unquote_str(text),
+            WordPiece::DoubleQuotedSequence(nested) => {
+                let (mut text, mut suffix, mut unknown) = (String::new(), String::new(), false);
+                if !one(nested, true, &mut text, &mut suffix, &mut unknown) || unknown {
+                    return None;
+                }
+                text
+            }
+            _ => return None,
+        };
+        if !pattern {
+            prefix.push_str(&text);
+        }
+    }
+    (pattern && !prefix.is_empty() && !prefix.starts_with('~')).then_some(prefix)
 }
 
 fn one(

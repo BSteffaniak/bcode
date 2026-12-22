@@ -51,8 +51,13 @@ interface shell-analysis {
             /// Literal suffix of every possible value.
             suffix: string,
         },
-        /// Zero or more arbitrary values (splitting, globbing, positional arrays, or unknown
-        /// syntax).
+        /// Zero or more values of an unquoted pattern, all starting with its literal beginning.
+        paths {
+            /// Literal, non-empty prefix of every possible value, up to letter case.
+            prefix: string,
+        },
+        /// Zero or more arbitrary values (splitting, positional arrays, a pattern without a
+        /// literal beginning, or unknown syntax).
         many,
     }
 

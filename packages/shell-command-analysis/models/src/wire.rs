@@ -107,6 +107,7 @@ impl From<ShellArgumentShape> for wire::ShellArgumentShape {
     fn from(value: ShellArgumentShape) -> Self {
         match value {
             ShellArgumentShape::One { prefix, suffix } => Self::One { prefix, suffix },
+            ShellArgumentShape::Paths { prefix } => Self::Paths { prefix },
             ShellArgumentShape::Many => Self::Many,
         }
     }
@@ -116,6 +117,7 @@ impl From<wire::ShellArgumentShape> for ShellArgumentShape {
     fn from(value: wire::ShellArgumentShape) -> Self {
         match value {
             wire::ShellArgumentShape::One { prefix, suffix } => Self::One { prefix, suffix },
+            wire::ShellArgumentShape::Paths { prefix } => Self::Paths { prefix },
             wire::ShellArgumentShape::Many => Self::Many,
         }
     }
@@ -492,6 +494,9 @@ mod tests {
                     dynamic(ShellArgumentShape::One {
                         prefix: "a".to_owned(),
                         suffix: "b".to_owned(),
+                    }),
+                    dynamic(ShellArgumentShape::Paths {
+                        prefix: "src/".to_owned(),
                     }),
                     dynamic(ShellArgumentShape::Many),
                 ],

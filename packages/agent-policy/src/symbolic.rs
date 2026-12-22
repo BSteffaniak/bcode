@@ -34,6 +34,10 @@ pub fn classify(rule: &WordRule, command: &impl CommandWords) -> Match {
                     shape: ShellArgumentShape::One { prefix, suffix },
                     ..
                 } => prefix.len().saturating_add(suffix.len()),
+                ShellWord::Dynamic {
+                    shape: ShellArgumentShape::Paths { prefix },
+                    ..
+                } => prefix.len(),
                 ShellWord::Dynamic { .. } => 0,
             })
             .sum::<usize>()
@@ -117,7 +121,7 @@ fn definite(rule: &WordRule, words: &[&ShellWord]) -> bool {
                 ..
             } => queue.push_back((index + 1, step(rule, &states, None))),
             ShellWord::Dynamic {
-                shape: ShellArgumentShape::Many,
+                shape: ShellArgumentShape::Paths { .. } | ShellArgumentShape::Many,
                 ..
             } => {
                 queue.push_back((index + 1, states.clone()));
@@ -142,6 +146,14 @@ fn could_match(atom: &Atom, word: &ShellWord) -> bool {
             }
             _ => true, // Regex/option intersections are conservative, never permission grants.
         },
+        // The shell may be set to match paths regardless of letter case.
+        ShellWord::Dynamic {
+            shape: ShellArgumentShape::Paths { prefix },
+            ..
+        } => match atom {
+            Atom::Literal(value) => value.to_lowercase().starts_with(&prefix.to_lowercase()),
+            _ => true,
+        },
         ShellWord::Dynamic { .. } => true,
     }
 }
@@ -165,7 +177,7 @@ fn possible(rule: &WordRule, words: &[&ShellWord]) -> bool {
         let many = matches!(
             word,
             Some(ShellWord::Dynamic {
-                shape: ShellArgumentShape::Many,
+                shape: ShellArgumentShape::Paths { .. } | ShellArgumentShape::Many,
                 ..
             })
         );

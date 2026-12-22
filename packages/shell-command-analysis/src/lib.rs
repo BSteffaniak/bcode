@@ -1324,6 +1324,9 @@ mod tests {
 
     #[test]
     fn parser_owned_argument_shapes_preserve_quote_boundaries() {
+        let paths = |prefix: &str| ShellArgumentShape::Paths {
+            prefix: prefix.to_owned(),
+        };
         for (source, expected) in [
             (
                 "cmd \"$value\"",
@@ -1349,6 +1352,14 @@ mod tests {
             ("cmd $value", ShellArgumentShape::Many),
             ("cmd \"$@\"", ShellArgumentShape::Many),
             ("cmd *.rs", ShellArgumentShape::Many),
+            ("cmd {add,x}*", ShellArgumentShape::Many),
+            ("cmd ~/a*", ShellArgumentShape::Many),
+            ("cmd $dir/a*", ShellArgumentShape::Many),
+            ("cmd a*$name", ShellArgumentShape::Many),
+            ("cmd src/a*.rs", paths("src/a")),
+            ("cmd src/{a,b}*", paths("src/")),
+            ("cmd 'my dir'/\"b c\"/a?", paths("my dir/b c/a")),
+            ("cmd a\\*b*", paths("a*b")),
         ] {
             let analysis = analyze(&ShellAnalysisRequest::posix(source)).unwrap();
             let ShellWord::Dynamic { shape, .. } = &analysis.commands[0].arguments[0] else {

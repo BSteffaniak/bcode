@@ -141,3 +141,34 @@ fn legacy_restrictions_and_nested_execution_cannot_be_laundered() {
         assert_eq!(evaluate(&policy, source), AgentDecision::Deny, "{source}");
     }
 }
+
+#[test]
+fn a_pattern_word_restricts_only_what_its_literal_beginning_can_match() {
+    let policy = config(
+        &[("*", Action::Allow)],
+        &[
+            ("git <options>* add ...", Action::Deny),
+            ("git <options>* clean ...", Action::Deny),
+        ],
+    );
+    for source in [
+        "git --no-pager status --short -- src/world/port*",
+        "git --no-pager status --short -- 'my dir'/a?.rs",
+        "git --no-pager log -- src/{add,clean}*",
+    ] {
+        assert_eq!(evaluate(&policy, source), AgentDecision::Allow, "{source}");
+    }
+    for source in [
+        "git ad*",
+        "git --no-pager ad* file",
+        "git AD* file",
+        "git {add,status}* file",
+        "git 'a'* file",
+        "git * file",
+        "git src/* add",
+        "git --no-pager status --short -- *",
+        "git --no-pager status --short -- $path/a*",
+    ] {
+        assert_eq!(evaluate(&policy, source), AgentDecision::Deny, "{source}");
+    }
+}

@@ -26,7 +26,7 @@ pub mod bpdl {
 }
 
 /// Current serialized shell analysis schema version.
-pub const SHELL_ANALYSIS_SCHEMA_VERSION: u32 = 2;
+pub const SHELL_ANALYSIS_SCHEMA_VERSION: u32 = 3;
 
 /// Shell language selected for analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,7 +156,7 @@ pub enum ShellWord {
     },
     /// A word whose complete value is not statically known.
     Dynamic {
-        /// Parser-owned possible expanded argv shape. Required in analysis schema 2.
+        /// Parser-owned possible expanded argv shape. Required since analysis schema 2.
         shape: ShellArgumentShape,
         /// Expansion kinds that make the value dynamic.
         expansions: Vec<ShellExpansionKind>,
@@ -186,7 +186,13 @@ pub enum ShellArgumentShape {
         /// Literal suffix of every possible value.
         suffix: String,
     },
-    /// Zero or more arbitrary values (splitting, globbing, positional arrays, or unknown syntax).
+    /// Zero or more values of an unquoted pattern, all starting with its literal beginning.
+    Paths {
+        /// Literal, non-empty prefix of every possible value, up to letter case.
+        prefix: String,
+    },
+    /// Zero or more arbitrary values (splitting, positional arrays, a pattern without a literal
+    /// beginning, or unknown syntax).
     Many,
 }
 

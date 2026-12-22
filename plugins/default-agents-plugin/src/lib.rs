@@ -653,7 +653,8 @@ fn preview_command_request(
                             ShellWord::Static { .. } => None,
                             ShellWord::Dynamic { shape, .. } => Some(match shape {
                                 bcode_shell_command_analysis_models::ShellArgumentShape::One { .. } => "one",
-                                bcode_shell_command_analysis_models::ShellArgumentShape::Many => "many",
+                                bcode_shell_command_analysis_models::ShellArgumentShape::Paths { .. }
+                                | bcode_shell_command_analysis_models::ShellArgumentShape::Many => "many",
                             }.to_owned()),
                         },
                     })
