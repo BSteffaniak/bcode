@@ -369,6 +369,41 @@ impl<'a> InteractionApplicationHandle<'a> {
         let resolution = controller_resolution(&snapshot.output)?;
         if let Some(resolution) = resolution {
             controllers.remove_exchange(&input.exchange_id);
+            let background = self
+                .state
+                .pending_tool_exchanges
+                .lock()
+                .await
+                .get(&input.exchange_id)
+                .and_then(|pending| {
+                    let background = pending.background.as_ref()?;
+                    Some((
+                        pending.summary.session_id,
+                        bcode_session_models::DurableInteractionKey {
+                            turn_id: background.turn_id.clone(),
+                            invocation_id: pending.summary.request.invocation_id.clone(),
+                            interaction_id: input.exchange_id.clone(),
+                        },
+                    ))
+                });
+            // No invocation waits for an interaction its session owns, so its outcome is only
+            // real once the producer's settlement is committed.
+            if let Some((session_id, key)) = background {
+                drop(controllers);
+                let (_, committed) = Box::pin(crate::durable_interaction::resolve_background(
+                    self.state,
+                    session_id,
+                    &key,
+                    &resolution,
+                    false,
+                ))
+                .await?;
+                return if committed {
+                    Ok(snapshot)
+                } else {
+                    Err(InteractionControllerError::NotPending)
+                };
+            }
             let completed = interaction_operations::complete_tool_exchange_under_controller_lock(
                 self.state,
                 &input.exchange_id,

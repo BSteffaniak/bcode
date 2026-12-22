@@ -2813,9 +2813,9 @@ async fn register_pending_tool_exchange_inner(
     let checkpoint = async {
         match sequences {
             Some(sequences) => {
-                crate::durable_interaction::prepare_wait_before_ready(
+                Box::pin(crate::durable_interaction::prepare_wait_before_ready(
                     state, session_id, request, sequences,
-                )
+                ))
                 .await
             }
             None => Ok(false),
@@ -2864,12 +2864,14 @@ async fn register_exchange_after_checkpoint(
         .and_then(|turn| turn.interaction_route);
     let pending = PendingToolExchange {
         summary: PendingToolExchangeSummary {
+            background: false,
             interaction_route: route.clone(),
             session_id,
             request: request.clone(),
         },
         resolution: Arc::new(Mutex::new(None)),
         notify: Arc::new(tokio::sync::Notify::new()),
+        background: None,
     };
     let resolution = Arc::clone(&pending.resolution);
     let notify = Arc::clone(&pending.notify);
@@ -2893,6 +2895,68 @@ async fn register_exchange_after_checkpoint(
         crate::child_outcome_notifications::waiting_on_user(state, session_id);
     }
     Ok((resolution, notify, durable))
+}
+
+/// Advertise an interaction its session owns. Its canonical record is committed already and no
+/// invocation waits on it. One that is already pending stays as it is.
+pub async fn register_background_exchange(
+    state: &ServerState,
+    session_id: SessionId,
+    request: &bcode_session_models::ToolExchangeRequest,
+    route: Option<bcode_session_models::ExecutionInteractionRoute>,
+    background: crate::background_interactions::BackgroundExchange,
+) {
+    let mut exchanges = state.pending_tool_exchanges.lock().await;
+    let std::collections::btree_map::Entry::Vacant(entry) =
+        exchanges.entry(request.exchange_id.clone())
+    else {
+        return;
+    };
+    entry.insert(PendingToolExchange {
+        summary: PendingToolExchangeSummary {
+            background: true,
+            interaction_route: route.clone(),
+            session_id,
+            request: request.clone(),
+        },
+        resolution: Arc::new(Mutex::new(None)),
+        notify: Arc::new(tokio::sync::Notify::new()),
+        background: Some(background),
+    });
+    drop(exchanges);
+    crate::xray_tools::emit_tool(
+        state,
+        session_id,
+        &request.invocation_id,
+        "exchange_pending",
+        serde_json::json!({
+            "exchange_id": request.exchange_id, "durable": true, "background": true,
+        }),
+    );
+    notify_route_destination(state, route.as_ref());
+    if route.is_some() {
+        crate::child_outcome_notifications::waiting_on_user(state, session_id);
+    }
+}
+
+/// Stop advertising the background interactions of a session that no longer exists.
+pub async fn drop_background_exchanges(state: &ServerState, session_id: SessionId) {
+    let mut controllers = state.interaction_controllers.lock().await;
+    let dropped = state
+        .pending_tool_exchanges
+        .lock()
+        .await
+        .extract_if(.., |_, pending| {
+            pending.summary.session_id == session_id && pending.background.is_some()
+        })
+        .collect::<Vec<_>>();
+    for (id, _) in &dropped {
+        controllers.remove_exchange(id);
+    }
+    drop(controllers);
+    for (_, pending) in dropped {
+        notify_route_destination(state, pending.summary.interaction_route.as_ref());
+    }
 }
 
 /// Resolve pending exchanges that no longer have any compatible connected consumer.
@@ -2925,6 +2989,7 @@ where
         .lock()
         .await
         .values()
+        .filter(|exchange| exchange.background.is_none())
         .map(|exchange| exchange.summary.clone())
         .collect::<Vec<_>>();
     let mut durable_retained = BTreeMap::new();
@@ -2977,9 +3042,11 @@ where
     let (retained, detached): (BTreeMap<_, _>, BTreeMap<_, _>) =
         entries.into_iter().partition(|(_, exchange)| {
             let request = &exchange.summary.request;
+            // An interaction its session owns waits for a consumer, however long that takes.
             // Requests registered while discovery was in flight perform their own
             // consumer admission; this cleanup pass has no evidence about them.
-            if !candidate_ids.contains(&request.exchange_id)
+            if exchange.background.is_some()
+                || !candidate_ids.contains(&request.exchange_id)
                 || durable_retained
                     .get(&request.exchange_id)
                     .is_some_and(|candidate| candidate == &exchange.summary)
@@ -3019,17 +3086,25 @@ where
     drop(controllers);
 }
 
-/// Return the current bounded pending tool-exchange summaries.
+/// Return the current bounded pending tool-exchange summaries: the interactions sessions own,
+/// oldest first, then the ones an invocation is waiting for.
 pub async fn list_pending_tool_exchanges(state: &ServerState) -> Vec<PendingToolExchangeSummary> {
     let mut exchanges = state
         .pending_tool_exchanges
         .lock()
         .await
         .values()
-        .map(|request| request.summary.clone())
+        .map(|pending| {
+            let asked = pending
+                .background
+                .as_ref()
+                .map_or(u64::MAX, |background| background.sequence);
+            (asked, pending.summary.clone())
+        })
         .collect::<Vec<_>>();
-    exchanges.sort_by(|left, right| left.request.exchange_id.cmp(&right.request.exchange_id));
-    exchanges
+    // The registry is ordered by identity, which the stable sort keeps among equals.
+    exchanges.sort_by_key(|(asked, _)| *asked);
+    exchanges.into_iter().map(|(_, summary)| summary).collect()
 }
 
 /// Wait for one pending exchange resolution or abort it when the owning turn is cancelled.
@@ -3069,6 +3144,7 @@ pub async fn wait_for_tool_exchange_resolution(
 /// Callers must await this cleanup before publishing the turn terminal outcome.
 /// This is not a concurrent session cancellation or a cross-session cleanup API.
 /// Registry lock order matches semantic effects: controllers, then pending exchanges.
+/// Interactions the session owns outlive the turn and stay pending.
 pub async fn cancel_session_tool_exchanges(state: &ServerState, session_id: SessionId) {
     let mut observation =
         crate::xray_tools::InteractionObservation::start(state, session_id, "exchange_cleanup");
@@ -3077,7 +3153,9 @@ pub async fn cancel_session_tool_exchanges(state: &ServerState, session_id: Sess
         let mut exchanges = state.pending_tool_exchanges.lock().await;
         let ids = exchanges
             .iter()
-            .filter(|(_, pending)| pending.summary.session_id == session_id)
+            .filter(|(_, pending)| {
+                pending.summary.session_id == session_id && pending.background.is_none()
+            })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         let mut removed = Vec::with_capacity(ids.len());

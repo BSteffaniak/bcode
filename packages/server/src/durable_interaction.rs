@@ -34,6 +34,8 @@ const CANCEL_OPERATION: &str = "host:cancel-recovered:v1";
 const LIVE_CANCEL_OPERATION: &str = "host:cancel-live:v1";
 /// Prefix of a host-committed raw consumer response; the payload digest completes it.
 const RESPOND_OPERATION_PREFIX: &str = "host:respond:";
+/// The session's own withdrawal of a background interaction it no longer needs answered.
+const WITHDRAW_OPERATION: &str = "host:withdraw:v1";
 
 /// Exact canonical original invocation/exchange, read under current execution ownership.
 /// The adapter obtains every field independently of the consumer-supplied binding.
@@ -70,7 +72,15 @@ impl RetainedOperation {
             || self.operation.expected_revision.unwrap_or(0).checked_add(1)
                 != Some(self.receipt.revision)
             || self.receipt.tool_result_event_sequence.is_some()
-                != terminal(&export.view.snapshot.output)
+                != matches!(
+                    self.operation.transition,
+                    DurableInteractionTransition::Complete { .. }
+                )
+            || matches!(
+                self.operation.transition,
+                DurableInteractionTransition::Complete { .. }
+                    | DurableInteractionTransition::Settle { .. }
+            ) != terminal(&export.view.snapshot.output)
         {
             return Err(InteractionControllerError::InvalidContract);
         }
@@ -441,6 +451,78 @@ impl SessionDurableInteractionStore {
         Ok(())
     }
 
+    /// Commit one transition of an interaction the session owns, and publish its settlement.
+    ///
+    /// Runs in a task of its own: a caller that stops waiting neither leaves the controller lock
+    /// held nor loses the publication of an outcome that committed.
+    async fn commit_background(
+        &self,
+        session_id: SessionId,
+        operation: DurableInteractionOperation,
+    ) -> Result<RetainedOperation, InteractionControllerError> {
+        let store = Self::new(&self.state, None);
+        tokio::spawn(async move {
+            let controllers = store.state.interaction_controllers.lock().await;
+            let committed =
+                Box::pin(store.commit_background_under_controller_lock(session_id, operation))
+                    .await;
+            drop(controllers);
+            committed
+        })
+        .await
+        .map_err(|_| InteractionControllerError::Unavailable)?
+    }
+
+    async fn commit_background_under_controller_lock(
+        &self,
+        session_id: SessionId,
+        operation: DurableInteractionOperation,
+    ) -> Result<RetainedOperation, InteractionControllerError> {
+        let ownership = self
+            .state
+            .sessions
+            .acquire_session_ownership(session_id, bcode_session::SessionOwnershipKind::RuntimeWork)
+            .await
+            .map_err(|_| InteractionControllerError::Unauthorized)?;
+        let guard: std::sync::Arc<dyn bcode_session::DurableInteractionCommitGuard> =
+            std::sync::Arc::new(BackgroundCommitGuard {
+                _ownership: ownership,
+            });
+        let committed = self
+            .state
+            .sessions
+            .commit_durable_interaction(session_id, operation.clone(), guard)
+            .await
+            .map_err(|_| InteractionControllerError::Conflict)?;
+        let retained = self
+            .operation(session_id, &operation.key, &operation.operation_id)
+            .await?
+            .ok_or(InteractionControllerError::Unavailable)?;
+        if retained.operation != operation || retained.receipt != committed {
+            return Err(InteractionControllerError::Conflict);
+        }
+        if let DurableInteractionTransition::Settle {
+            exchange_resolution,
+            ..
+        } = &retained.operation.transition
+        {
+            crate::background_interactions::settled(
+                &self.state,
+                session_id,
+                &operation.key,
+                operation.operation_id != WITHDRAW_OPERATION,
+            )
+            .await;
+            crate::interaction_operations::complete_tool_exchange_under_controller_lock(
+                &self.state,
+                &exchange_resolution.exchange_id,
+                exchange_resolution.resolution.clone(),
+            )
+            .await;
+        }
+        Ok(retained)
+    }
+
     async fn admit_source(
         &self,
         session_id: SessionId,
@@ -605,6 +687,20 @@ impl SessionDurableInteractionStore {
             return Err(InteractionControllerError::NotPending);
         }
         Ok(current)
+    }
+}
+
+/// Commit authority over an interaction the session owns. No turn or invocation executes it, so
+/// session ownership held through the commit is what fences it; the storage CAS arbitrates
+/// between competing answers.
+#[derive(Debug)]
+struct BackgroundCommitGuard {
+    _ownership: bcode_session::SessionOwnershipGuard,
+}
+
+impl bcode_session::DurableInteractionCommitGuard for BackgroundCommitGuard {
+    fn validate(&self) -> Result<(), bcode_session::SessionError> {
+        Ok(())
     }
 }
 
@@ -809,6 +905,14 @@ impl DurableInteractionStore for SessionDurableInteractionStore {
         self.validate_commit_source(session_id, source, &operation)
             .await?;
         self.execution(session_id).await?;
+        // Who owns an interaction is settled when it opens, so this holds for the commit too.
+        if self
+            .latest(session_id, &operation.key)
+            .await?
+            .is_some_and(|record| record.background.is_some())
+        {
+            return self.commit_background(session_id, operation).await;
+        }
         // Share the existing semantic-controller completion boundary so an ephemeral
         // resolver cannot terminalize the original wait concurrently with this CAS.
         let _controllers = self.state.interaction_controllers.lock().await;
@@ -1063,6 +1167,21 @@ pub async fn resolve_live_wait(
     source: LiveResolutionSource,
 ) -> Result<Option<(ToolExchangeResolution, bool)>, InteractionControllerError> {
     const ATTEMPTS: usize = 3;
+    if let Some(record) = background_record_for_invocation(state, session_id, invocation_id).await?
+    {
+        return match source {
+            // The invocation left the interaction behind: its ending ends nothing here.
+            LiveResolutionSource::OriginalInvocation => Ok(None),
+            LiveResolutionSource::Consumer
+                if exchange_id.is_none_or(|id| record.key.interaction_id == id) =>
+            {
+                resolve_background(state, session_id, &record.key, resolution, false)
+                    .await
+                    .map(Some)
+            }
+            LiveResolutionSource::Consumer => Err(InteractionControllerError::Conflict),
+        };
+    }
     let committed = || async {
         committed_completion_for_invocation(state, session_id, invocation_id)
             .await?
@@ -1137,10 +1256,188 @@ pub async fn resolve_live_wait(
     }
 }
 
+/// Give an open background interaction its outcome through its producer: a response becomes the
+/// producer's own terminal transition, anything else its cancellation. `withdrawn` marks the
+/// session's own withdrawal, whose caller learns of the outcome directly.
+///
+/// Returns the committed resolution and whether this call committed it (`false` when an earlier
+/// outcome won).
+///
+/// # Errors
+/// Returns the controller error when no outcome could be committed; the interaction then stays
+/// open.
+pub async fn resolve_background(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    key: &DurableInteractionKey,
+    resolution: &ToolExchangeResolution,
+    withdrawn: bool,
+) -> Result<(ToolExchangeResolution, bool), InteractionControllerError> {
+    const ATTEMPTS: usize = 3;
+    let store = SessionDurableInteractionStore::new(state, None);
+    let mut last_error = InteractionControllerError::Conflict;
+    for attempt in 0..=ATTEMPTS {
+        let record = store
+            .latest(session_id, key)
+            .await?
+            .filter(|record| record.background.is_some())
+            .ok_or(InteractionControllerError::NotPending)?;
+        if record.outcome.is_some() {
+            let settled = store
+                .operation(session_id, key, &record.receipt.operation_id)
+                .await?
+                .ok_or(InteractionControllerError::InvalidContract)?;
+            return Ok((settled_resolution(settled)?, false));
+        }
+        if attempt == ATTEMPTS {
+            break;
+        }
+        let binding = CommittedExport::read(&record.checkpoint)?.view.binding;
+        let cancellation = ServiceCancellation::default();
+        let controller = DurableController {
+            store: &store,
+            plugins: &state.plugins,
+            session_id,
+            scope: PluginInvocationScope::session(session_id.to_string())
+                .with_turn_id(&binding.turn_id),
+            cancellation: &cancellation,
+        };
+        let committed = match resolution {
+            ToolExchangeResolution::Responded { payload } => {
+                Box::pin(controller.respond(&binding, payload)).await
+            }
+            _ if withdrawn => {
+                Box::pin(controller.host_terminal(&binding, None, WITHDRAW_OPERATION.to_owned()))
+                    .await
+            }
+            _ => Box::pin(controller.cancel_invocation(&binding)).await,
+        };
+        drop(controller);
+        match committed {
+            Ok(committed) => return Ok((settled_resolution(committed)?, true)),
+            // A concurrent edit moved the revision; a concurrent outcome wins.
+            Err(error) => last_error = error,
+        }
+    }
+    drop(store);
+    Err(last_error)
+}
+
+fn settled_resolution(
+    settled: RetainedOperation,
+) -> Result<ToolExchangeResolution, InteractionControllerError> {
+    match settled.operation.transition {
+        DurableInteractionTransition::Settle {
+            exchange_resolution,
+            ..
+        } => Ok(exchange_resolution.resolution),
+        _ => Err(InteractionControllerError::InvalidContract),
+    }
+}
+
+/// Whether the session itself withdrew this settled background interaction.
+#[must_use]
+pub fn withdrawn_by_session(record: &DurableInteractionRecord) -> bool {
+    record.receipt.operation_id == WITHDRAW_OPERATION
+}
+
+/// The original exchange request of a background interaction, and the tool that asked it.
+///
+/// # Errors
+/// Returns an error when the canonical source cannot be read or does not match the record.
+pub async fn background_source(
+    state: &crate::ServerState,
+    session_id: SessionId,
+    record: &DurableInteractionRecord,
+) -> Result<(bcode_session_models::ToolExchangeRequest, String), InteractionControllerError> {
+    let facts = state
+        .sessions
+        .durable_interaction_facts(
+            session_id,
+            record.request_event_sequence,
+            record.exchange_request_event_sequence,
+        )
+        .await
+        .map_err(|_| InteractionControllerError::InvalidContract)?;
+    match (facts.exchange.kind, facts.invocation.kind) {
+        (
+            bcode_session_models::SessionEventKind::ToolExchangeRequested { request },
+            bcode_session_models::SessionEventKind::PositionedToolCallRequested {
+                tool_name, ..
+            },
+        ) if request.exchange_id == record.key.interaction_id => Ok((request, tool_name)),
+        _ => Err(InteractionControllerError::InvalidContract),
+    }
+}
+
+/// Whether the producer of `schema` can restore, answer and cancel its interactions without the
+/// invocation that asked them, which a background interaction needs.
+pub async fn supports_background(
+    state: &crate::ServerState,
+    session_id: SessionId,
+    producer_id: &str,
+    (schema, schema_version): (&str, u32),
+) -> bool {
+    bcode_plugin::interaction_controller::discover_durable_controller(
+        &state.plugins,
+        producer_id,
+        schema,
+        schema_version,
+        PluginInvocationScope::session(session_id.to_string()),
+        &ServiceCancellation::default(),
+    )
+    .await
+    .is_ok()
+}
+
+/// Commit the initial checkpoint of an interaction the session owns, under the original live
+/// turn. The canonical exchange must already be appended; the interaction is not advertised.
+///
+/// # Errors
+/// Returns the controller error when the source, producer or commit is refused.
+pub async fn open_background(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    invocation_sequence: u64,
+    exchange_sequence: u64,
+    title: &str,
+) -> Result<DurableInteractionView, InteractionControllerError> {
+    open_committed(
+        state,
+        session_id,
+        (invocation_sequence, exchange_sequence),
+        Some(title),
+    )
+    .await
+}
+
+/// The interaction `invocation_id` left to its session, when it left one.
+async fn background_record_for_invocation(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    invocation_id: &str,
+) -> Result<Option<DurableInteractionRecord>, InteractionControllerError> {
+    Ok(any_record_for_invocation(state, session_id, invocation_id)
+        .await?
+        .filter(|record| record.background.is_some()))
+}
+
+/// The durable wait of an invocation itself. An interaction the invocation left to its session
+/// is none: the invocation neither waits for it nor completes with its outcome.
+async fn durable_record_for_invocation(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    invocation_id: &str,
+) -> Result<Option<DurableInteractionRecord>, InteractionControllerError> {
+    Ok(any_record_for_invocation(state, session_id, invocation_id)
+        .await?
+        .filter(|record| record.background.is_none()))
+}
+
 /// The durable interaction an invocation opted into. A session that does not exist or has
 /// no durable storage has none; any other read failure is unverified storage, never an
 /// absence.
-async fn durable_record_for_invocation(
+async fn any_record_for_invocation(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
     invocation_id: &str,
@@ -1536,6 +1833,21 @@ pub async fn checkpoint_before_ready(
     invocation_sequence: u64,
     exchange_sequence: u64,
 ) -> Result<DurableInteractionView, InteractionControllerError> {
+    open_committed(
+        state,
+        session_id,
+        (invocation_sequence, exchange_sequence),
+        None,
+    )
+    .await
+}
+
+async fn open_committed(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    (invocation_sequence, exchange_sequence): (u64, u64),
+    background_title: Option<&str>,
+) -> Result<DurableInteractionView, InteractionControllerError> {
     let facts = state
         .sessions
         .durable_interaction_facts(session_id, invocation_sequence, exchange_sequence)
@@ -1552,7 +1864,7 @@ pub async fn checkpoint_before_ready(
             .with_turn_id(&binding.turn_id),
         cancellation: &cancellation,
     }
-    .open(&binding)
+    .open_as(&binding, background_title)
     .await
 }
 
@@ -1644,8 +1956,10 @@ fn operation_export(
     operation: &DurableInteractionOperation,
 ) -> Result<CommittedExport, InteractionControllerError> {
     let payload = match &operation.transition {
-        DurableInteractionTransition::Checkpoint { payload } => payload,
-        DurableInteractionTransition::Complete { outcome, .. } => outcome,
+        DurableInteractionTransition::Checkpoint { payload }
+        | DurableInteractionTransition::Background { payload, .. } => payload,
+        DurableInteractionTransition::Complete { outcome, .. }
+        | DurableInteractionTransition::Settle { outcome, .. } => outcome,
         DurableInteractionTransition::PublishContinuation { .. } => {
             return Err(InteractionControllerError::InvalidContract);
         }
@@ -1801,6 +2115,15 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         &self,
         binding: &DurableInteractionBinding,
     ) -> Result<DurableInteractionView, InteractionControllerError> {
+        self.open_as(binding, None).await
+    }
+
+    /// Open, creating the interaction as one the session owns when it has a background title.
+    async fn open_as(
+        &self,
+        binding: &DurableInteractionBinding,
+        background_title: Option<&str>,
+    ) -> Result<DurableInteractionView, InteractionControllerError> {
         let source = self.source(binding).await?;
         if let Some(record) = self.store.latest(self.session_id, &source.key()).await? {
             source.validate_record(&record)?;
@@ -1821,14 +2144,21 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         if terminal(&export.view.snapshot.output) {
             return Err(InteractionControllerError::NotPending);
         }
+        let payload = export.payload()?;
         let operation = Self::operation(
             &source,
             OPEN_OPERATION.into(),
             digest(binding)?,
             None,
-            DurableInteractionTransition::Checkpoint {
-                payload: export.payload()?,
-            },
+            background_title.map_or_else(
+                || DurableInteractionTransition::Checkpoint {
+                    payload: payload.clone(),
+                },
+                |title| DurableInteractionTransition::Background {
+                    payload: payload.clone(),
+                    title: title.to_owned(),
+                },
+            ),
         );
         let committed = self
             .store
@@ -1887,6 +2217,7 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         input: &DurableInteractionInput,
         export: &CommittedExport,
         payload: DurableInteractionPayload,
+        background: bool,
     ) -> Result<DurableInteractionTransition, InteractionControllerError> {
         // Host cancellation must be absorbing. A producer that ignores Cancel may
         // not persist another checkpoint or fabricate a cancelled invocation result.
@@ -1897,18 +2228,27 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         {
             return Err(InteractionControllerError::InvalidContract);
         }
-        self.committed_transition(source, &input.operation.operation_id, export, payload)
-            .await
+        self.committed_transition(
+            source,
+            &input.operation.operation_id,
+            export,
+            payload,
+            background,
+        )
+        .await
     }
 
     /// The transition storing this export: a checkpoint, or for a terminal export the
-    /// producer's pure completion together with the original exchange resolution.
+    /// producer's pure completion together with the original exchange resolution. The
+    /// completion is the original invocation's result, or for a `background` interaction,
+    /// whose invocation has its own, the report the session is given.
     async fn committed_transition(
         &self,
         source: &CanonicalSource,
         operation_id: &str,
         export: &CommittedExport,
         payload: DurableInteractionPayload,
+        background: bool,
     ) -> Result<DurableInteractionTransition, InteractionControllerError> {
         Ok(if terminal(&export.view.snapshot.output) {
             let completion = complete_durable_controller(
@@ -1930,6 +2270,21 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
                 InteractionOutput::Cancelled => ToolExchangeResolution::Cancelled,
                 _ => return Err(InteractionControllerError::InvalidContract),
             };
+            let exchange_resolution = ToolExchangeResolutionEvent {
+                invocation_id: source.binding.invocation_id.clone(),
+                exchange_id: source.binding.exchange_id.clone(),
+                resolution,
+            };
+            if background {
+                return Ok(DurableInteractionTransition::Settle {
+                    outcome: payload,
+                    exchange_resolution,
+                    report: crate::background_interactions::bounded_text(
+                        &response.output,
+                        bcode_session_models::MAX_BACKGROUND_INTERACTION_REPORT_BYTES,
+                    ),
+                });
+            }
             DurableInteractionTransition::Complete {
                 outcome: payload,
                 result: Box::new(ToolInvocationResultRecord {
@@ -1940,11 +2295,7 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
                     presentation: source.presentation.clone(),
                     result: response.result.map(crate::service_tool_result_to_session),
                 }),
-                exchange_resolution: ToolExchangeResolutionEvent {
-                    invocation_id: source.binding.invocation_id.clone(),
-                    exchange_id: source.binding.exchange_id.clone(),
-                    resolution,
-                },
+                exchange_resolution,
             }
         } else {
             DurableInteractionTransition::Checkpoint { payload }
@@ -1959,6 +2310,7 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         // Host-originated identities are never consumer input.
         if input.operation.operation_id == OPEN_OPERATION
             || input.operation.operation_id == LIVE_CANCEL_OPERATION
+            || input.operation.operation_id == WITHDRAW_OPERATION
             || input
                 .operation
                 .operation_id
@@ -2028,7 +2380,13 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
             .await?;
         let payload = export.payload()?;
         let transition = self
-            .input_transition(&source, input, &export, payload)
+            .input_transition(
+                &source,
+                input,
+                &export,
+                payload,
+                record.background.is_some(),
+            )
             .await?;
         let operation = Self::operation(
             &source,
@@ -2143,7 +2501,13 @@ impl<S: DurableInteractionStore> DurableController<'_, S> {
         }
         let committed = export.payload()?;
         let transition = self
-            .committed_transition(&source, &operation_id, &export, committed)
+            .committed_transition(
+                &source,
+                &operation_id,
+                &export,
+                committed,
+                record.background.is_some(),
+            )
             .await?;
         let operation = Self::operation(
             &source,

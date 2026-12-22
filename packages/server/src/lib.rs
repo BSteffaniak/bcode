@@ -13,6 +13,7 @@ mod account_lifecycle;
 pub(crate) mod account_routing;
 pub(crate) mod artifact_operations;
 mod auxiliary_generation;
+mod background_interactions;
 mod background_jobs;
 mod bcode_cli;
 mod child_outcome_notifications;
@@ -394,6 +395,8 @@ pub struct ServerState {
     managed_sessions: std::sync::OnceLock<Arc<dyn harness_dispatch::ManagedSessionBackend>>,
     managed_auth: tokio::sync::OnceCell<harness_auth::HarnessAuthService>,
     harness_configuration_views: harness::configuration_views::ConfigurationViews,
+    /// Interactions sessions keep open after the invocation that asked them returned.
+    background_interactions: background_interactions::BackgroundInteractions,
     /// Plugin-owned background jobs this daemon follows for exit notifications.
     background_jobs: background_jobs::BackgroundJobs,
     /// Daemon memory of the delegation work queue dispatcher (see [`delegation_queue`]).
@@ -1637,6 +1640,8 @@ pub struct PendingToolExchange {
     pub summary: bcode_session_models::PendingToolExchangeSummary,
     pub resolution: Arc<Mutex<Option<ToolExchangeResolution>>>,
     pub notify: Arc<Notify>,
+    /// Present when the session owns the interaction and no invocation waits for it.
+    pub background: Option<background_interactions::BackgroundExchange>,
 }
 
 impl std::fmt::Debug for PendingToolExchange {
@@ -1817,6 +1822,7 @@ impl ServerState {
             managed_auth: tokio::sync::OnceCell::new(),
             harness_configuration_views: harness::configuration_views::ConfigurationViews::default(
             ),
+            background_interactions: background_interactions::BackgroundInteractions::default(),
             background_jobs: background_jobs::BackgroundJobs::default(),
             delegation_queues: delegation_queue::Queues::default(),
             disk_space: disk_space::DiskSpace::default(),
@@ -5085,7 +5091,10 @@ async fn recover_abandoned_session_runtime_work_best_effort_inner(
             .or_insert_with(|| Arc::new(Mutex::new(()))),
     );
     let _serialized = lock.lock().await;
-    if let Err(error) = recover_abandoned_session_runtime_work(state, session_id).await {
+    let recovered = recover_abandoned_session_runtime_work(state, session_id).await;
+    // After the abandoned turn settled, so an outcome reported here follows it.
+    Box::pin(background_interactions::restore(state, session_id)).await;
+    if let Err(error) = recovered {
         state
             .metrics
             .increment_counter("server.runtime_work.recovery_error_total");
@@ -32540,6 +32549,11 @@ async fn resolve_server_plugin_bridge_request(
                 native_delegation::invocation(state, caller, request).await,
             )
         }
+        ServiceBridgeRequest::InvokeService(request) if background_interactions::owns(&request) => {
+            let caller = background_interactions::Caller::new(session_id, plugin_id, &call.id);
+            let served = background_interactions::serve(state, caller, request, cancel_state);
+            ServiceBridgeResponse::Service(served.await)
+        }
         ServiceBridgeRequest::InvokeService(request)
             if request.interface_id
                 == bcode_plugin_sdk::background_job::host_contract::INTERFACE_ID_STR =>
@@ -43741,12 +43755,14 @@ library = "test"
 
         let pending = PendingToolExchange {
             summary: bcode_ipc::PendingToolExchangeSummary {
+                background: false,
                 interaction_route: None,
                 session_id: SessionId::new(),
                 request: request.clone(),
             },
             resolution: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
+            background: None,
         };
         let resolution = Arc::clone(&pending.resolution);
         state
@@ -53054,6 +53070,7 @@ library = "test"
     ) -> PendingToolExchange {
         PendingToolExchange {
             summary: bcode_ipc::PendingToolExchangeSummary {
+                background: false,
                 interaction_route: None,
                 session_id: SessionId::new(),
                 request: ToolExchangeRequest {
@@ -53068,6 +53085,7 @@ library = "test"
             },
             resolution: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
+            background: None,
         }
     }
 
@@ -54088,6 +54106,7 @@ library = "test"
         assert_eq!(
             observed,
             vec![bcode_session_models::PendingToolExchangeSummary {
+                background: false,
                 interaction_route: None,
                 session_id,
                 request: request.clone(),
@@ -62996,6 +63015,7 @@ library = "libbcode_shell_plugin.dylib"
                 interaction_id.clone(),
                 PendingToolExchange {
                     summary: bcode_ipc::PendingToolExchangeSummary {
+                        background: false,
                         interaction_route: None,
                         session_id: session.id,
                         request: ToolExchangeRequest {
@@ -63010,6 +63030,7 @@ library = "libbcode_shell_plugin.dylib"
                     },
                     resolution: Arc::clone(&resolution),
                     notify: Arc::new(Notify::new()),
+                    background: None,
                 },
             );
             let mut request = hyperchad::router::RouteRequest::from_path(
@@ -64659,7 +64680,7 @@ library = "libbcode_shell_plugin.dylib"
                 session_id,
                 SessionEventKind::UserMessage {
                     client_id: ClientId::new(),
-                    text: r#"tool-call question {"questions":[{"question":"Proceed?","options":[{"label":"Yes","value":"yes"},{"label":"No","value":"no"}],"required":true}]}"#
+                    text: r#"tool-call question {"wait":true,"questions":[{"question":"Proceed?","options":[{"label":"Yes","value":"yes"},{"label":"No","value":"no"}],"required":true}]}"#
                         .to_owned(),
                     admission: bcode_session_models::TurnAdmissionMetadata::default(),
                 },

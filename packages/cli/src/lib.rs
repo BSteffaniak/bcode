@@ -27713,6 +27713,7 @@ mod json_stream_output_tests {
     fn interaction_lists_preserve_formats_and_propagate_output_failures() {
         let session_id = bcode_session_models::SessionId::new();
         let exchange = bcode_session_models::PendingToolExchangeSummary {
+            background: false,
             interaction_route: None,
             session_id,
             request: bcode_session_models::ToolExchangeRequest {
@@ -28459,6 +28460,7 @@ mod interaction_cli_tests {
         }) if id == selected));
         let make_exchange =
             |session_id, exchange_id: &str| bcode_session_models::PendingToolExchangeSummary {
+                background: false,
                 interaction_route: None,
                 session_id,
                 request: bcode_session_models::ToolExchangeRequest {

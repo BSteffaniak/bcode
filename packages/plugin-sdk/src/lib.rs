@@ -10,6 +10,7 @@ pub mod advisory_selection;
 pub mod application;
 pub mod artifact_resources;
 pub mod auxiliary_generation;
+pub mod background_interaction;
 pub mod background_job;
 pub mod categorization;
 pub mod child_outcome;

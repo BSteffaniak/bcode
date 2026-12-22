@@ -1,0 +1,79 @@
+/// Interactive requests the session keeps open after the invocation that asked them
+/// has returned. An invocation opens one (`open`) and answers its call at once; the
+/// form stays answerable by every client, survives daemon restarts, and the host
+/// delivers its outcome to the session once, as a session notification. The host binds
+/// each interaction to the invoking plugin and the invocation's session: a plugin
+/// neither names a session nor reaches another plugin's interactions. Bounds are
+/// checked by the hand-written helpers in `bcode_plugin_sdk::background_interaction`.
+plugin bcode.background_interaction version 1;
+
+capability BACKGROUND_INTERACTION_HOST = bcode.background_interaction.host;
+
+/// The nested host service, served over the tool-invocation bridge, where it crosses as
+/// JSON.
+@capability(BACKGROUND_INTERACTION_HOST)
+@interface-version(1)
+interface background-interaction-host {
+    /// Open one interaction the current invocation leaves behind. An invocation opens at
+    /// most one. The plugin must serve the durable interaction controller of the schema.
+    @strict
+    record open-request {
+        /// Stable interaction identity: the exchange id clients answer.
+        id: string,
+        /// Plugin-owned exchange schema.
+        schema: string,
+        /// Version of that schema.
+        schema_version: u32,
+        /// What is asked, as people and the model see it named; nonempty, at most 1024
+        /// bytes.
+        title: string,
+        /// Exchange payload in that schema.
+        payload: json,
+        /// Whether the asker needs an answer.
+        required: bool,
+    }
+
+    /// One interaction this plugin opened in this session.
+    @strict
+    record interaction {
+        /// Its identity.
+        id: string,
+        /// What is asked.
+        title: string,
+        /// Turn that asked.
+        turn_id: string,
+        /// The plugin's own report of the outcome; absent while it is still open.
+        report: string?,
+    }
+
+    /// The interactions still open, oldest first.
+    @strict
+    record open-interactions {
+        /// Open interactions.
+        interactions: list<interaction>,
+    }
+
+    /// What a withdrawal found.
+    @strict
+    record withdrawal {
+        /// The interaction, now with its outcome.
+        interaction: interaction,
+        /// Whether this call ended it; false when it already had an outcome.
+        withdrawn: bool,
+    }
+
+    /// Leave one interaction open. The failure code `unsupported` means this invocation
+    /// cannot leave one behind; `no_compatible_consumer` that no connected client can
+    /// answer it. Nothing was asked in either case.
+    command open(request: open-request) -> interaction;
+
+    /// The interactions still open in this session.
+    command list() -> open-interactions;
+
+    /// Read one, open or settled. Reading an outcome counts as learning of it: the host
+    /// sends no notification for it afterwards.
+    command read(id: string) -> interaction;
+
+    /// Close an open interaction everywhere, without an answer.
+    command withdraw(id: string) -> withdrawal;
+}
