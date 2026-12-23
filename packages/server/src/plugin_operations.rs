@@ -555,14 +555,13 @@ async fn granted_credential(
             message: "credential invocation ownership is unavailable".into(),
         };
     };
-    let (config, caller, request) = (
+    // Its own task: losing this caller must not cancel a renewal.
+    tokio::spawn(super::credential_grants::resolve(
+        state.plugins.clone(),
         state.startup_config.clone(),
         caller.clone(),
         request.clone(),
-    );
-    tokio::task::spawn_blocking(move || {
-        super::credential_grants::resolve(&config, &caller, request)
-    })
+    ))
     .await
     .unwrap_or(bcode_tool::ToolInvocationServiceResolution::Cancelled)
 }

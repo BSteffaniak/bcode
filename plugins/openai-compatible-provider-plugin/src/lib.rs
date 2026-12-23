@@ -85,6 +85,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+mod chatgpt_app;
 mod context_compaction;
 mod image_upload;
 mod request_compression;
@@ -181,6 +182,7 @@ impl bcode_model::ProviderRequestExtension for OpenAiResponsesRequestOptions {
 #[derive(Default)]
 pub struct OpenAiCompatibleProviderPlugin {
     state: Arc<Mutex<OpenAiCompatibleProviderState>>,
+    app_sign_ins: Arc<Mutex<chatgpt_app::SignIns>>,
     runtime: RetainedRuntime,
 }
 
@@ -503,8 +505,10 @@ impl auth_contract::v1::Auth for OpenAiCompatibleProviderPlugin {
         request
             .validate()
             .map_err(|error| author::Error::service("invalid_auth_flow", error.to_string()))?;
-        if request.provider_id != "openai"
-            || !matches!(request.method_id.as_str(), "chatgpt" | "device")
+        let app = chatgpt_app::is_method(&request.provider_id, &request.method_id);
+        if !app
+            && (request.provider_id != "openai"
+                || !matches!(request.method_id.as_str(), "chatgpt" | "device"))
         {
             return Err(author::Error::service(
                 "unsupported_auth_method",
@@ -518,9 +522,13 @@ impl auth_contract::v1::Auth for OpenAiCompatibleProviderPlugin {
             )
         })?;
         let state = Arc::clone(&self.state);
+        let app_sign_ins = Arc::clone(&self.app_sign_ins);
         runtime
             .execute(async move {
-                if request.method_id == "chatgpt" {
+                if app {
+                    let endpoints = chatgpt_app::Endpoints::default();
+                    Ok(chatgpt_app::flow(request, &endpoints, &app_sign_ins).await)
+                } else if request.method_id == "chatgpt" {
                     Self::openai_browser_auth_flow(state, request).await
                 } else {
                     Self::openai_device_auth_flow(state, request).await
@@ -529,6 +537,27 @@ impl auth_contract::v1::Auth for OpenAiCompatibleProviderPlugin {
             .await
             .map(|flow| flow.unwrap_or_else(|error| auth_flow_failure(&error)))
             .map_err(|error| author::Error::service("auth_runtime_failed", error.to_string()))
+    }
+
+    async fn renew(
+        &self,
+        _cx: &Call,
+        request: bcode_provider_auth_models::AuthRenewRequest,
+    ) -> author::Result<bcode_provider_auth_models::AuthRenewResponse> {
+        if !chatgpt_app::is_method(&request.provider_id, &request.method_id) {
+            return Err(author::Error::service(
+                "unsupported_auth_method",
+                "this sign-in is not renewed separately",
+            ));
+        }
+        self.runtime
+            .get()
+            .map_err(|error| runtime_error(&error))?
+            .execute(async move {
+                chatgpt_app::renew(&request, &chatgpt_app::Endpoints::default()).await
+            })
+            .await
+            .map_err(|error| runtime_error(&error))
     }
 
     fn pool_compatibility(
@@ -775,8 +804,9 @@ fn runtime_error(error: &ProviderRuntimeError) -> author::Error {
     author::Error::service("runtime_error", error.to_string())
 }
 
-fn auth_provider_contributions() -> [AuthProviderContribution; 4] {
+fn auth_provider_contributions() -> [AuthProviderContribution; 5] {
     [
+        chatgpt_app::contribution(),
         AuthProviderContribution {
             external_sources: Vec::new(),
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
@@ -992,7 +1022,7 @@ fn open_oauth_listeners(port: u16) -> Result<Vec<TcpListener>, String> {
 fn poll_oauth_listeners(
     listeners: &[TcpListener],
     expected_state: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<BTreeMap<String, String>>, String> {
     for listener in listeners {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -1008,7 +1038,7 @@ fn poll_oauth_listeners(
 fn handle_oauth_callback_stream(
     stream: &mut TcpStream,
     expected_state: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<BTreeMap<String, String>>, String> {
     stream
         .set_nonblocking(false)
         .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(2))))
@@ -1041,7 +1071,7 @@ fn handle_oauth_callback_stream(
         .next()
         .unwrap_or_default()
         .to_owned();
-    let result = parse_oauth_callback(&first_line, expected_state);
+    let result = parse_oauth_callback_values(&first_line, expected_state);
     let success = result.is_ok();
     let body = if success {
         "Bcode received OpenAI authorization. Return to Bcode to finish sign-in. You can close this tab."
@@ -1059,6 +1089,17 @@ fn handle_oauth_callback_stream(
 }
 
 fn parse_oauth_callback(input: &str, expected_state: &str) -> Result<String, String> {
+    parse_oauth_callback_values(input, expected_state).map(|mut values| {
+        // Present, or parsing would have failed.
+        values.remove("code").unwrap_or_default()
+    })
+}
+
+/// Every parameter of a successful callback for `expected_state`, which includes `code`.
+fn parse_oauth_callback_values(
+    input: &str,
+    expected_state: &str,
+) -> Result<BTreeMap<String, String>, String> {
     let candidate = if input.starts_with("GET ") || input.starts_with("POST ") {
         input
             .split_whitespace()
@@ -1099,10 +1140,10 @@ fn parse_oauth_callback(input: &str, expected_state: &str) -> Result<String, Str
     if state != expected_state {
         return Err("OpenAI OAuth callback state did not match".to_owned());
     }
-    values
-        .get("code")
-        .cloned()
-        .ok_or_else(|| "OpenAI OAuth callback has no authorization code".to_owned())
+    if !values.contains_key("code") {
+        return Err("OpenAI OAuth callback has no authorization code".to_owned());
+    }
+    Ok(values)
 }
 
 fn openai_codex_authorize_url(redirect_uri: &str, state: &str, challenge: &str) -> String {
@@ -1542,7 +1583,8 @@ impl OpenAiCompatibleProviderPlugin {
                 };
             let code = match pasted {
                 Some(code) => Some(code),
-                None => poll_oauth_listeners(listeners, oauth_state)?,
+                None => poll_oauth_listeners(listeners, oauth_state)?
+                    .and_then(|mut values| values.remove("code")),
             };
             let result = code.map(|code| {
                 (
@@ -1770,6 +1812,10 @@ impl OpenAiCompatibleProviderPlugin {
         state.turns.clear();
         state.auth_flows.clear();
         drop(state);
+        self.app_sign_ins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         Ok(())
     }
 
@@ -10799,6 +10845,7 @@ mod tests {
         static FAILED: AtomicBool = AtomicBool::new(false);
         let plugin = OpenAiCompatibleProviderPlugin {
             state: Arc::default(),
+            app_sign_ins: Arc::default(),
             runtime: RetainedRuntime::starting_with(|| {
                 if FAILED.swap(true, AtomicOrdering::SeqCst) {
                     ProviderRuntime::new()
@@ -11155,7 +11202,10 @@ mod tests {
         stream.set_nonblocking(true).unwrap();
         assert_eq!(
             handle_oauth_callback_stream(&mut stream, "fixture").unwrap(),
-            Some("fragmented".into())
+            Some(BTreeMap::from([
+                ("code".to_owned(), "fragmented".to_owned()),
+                ("state".to_owned(), "fixture".to_owned()),
+            ]))
         );
         drop(stream);
         client.join().unwrap();
@@ -12060,7 +12110,7 @@ mod tests {
     #[test]
     fn auth_providers_register_openai_and_xai_api_key_methods() {
         let contributions = auth_provider_contributions();
-        assert_eq!(contributions.len(), 4);
+        assert_eq!(contributions.len(), 5);
         let go = contributions
             .iter()
             .find(|provider| provider.provider_id == "opencode-go")

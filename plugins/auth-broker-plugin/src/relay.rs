@@ -457,7 +457,7 @@ mod tests {
     fn key(value: &'static str) -> SharedAccess {
         struct Fixed(&'static str);
         impl Renewer for Fixed {
-            fn renew(&self) -> Renewal {
+            fn renew(&self, _refused: Option<String>) -> Renewal {
                 let token = self.0.to_owned();
                 Box::pin(async move {
                     Ok(AccessToken {
@@ -574,7 +574,7 @@ mod tests {
     /// Issues `fresh` and counts how often it was asked to.
     struct Counting(Arc<AtomicUsize>);
     impl Renewer for Counting {
-        fn renew(&self) -> Renewal {
+        fn renew(&self, _refused: Option<String>) -> Renewal {
             self.0.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
                 tokio::time::sleep(Duration::from_millis(50)).await;

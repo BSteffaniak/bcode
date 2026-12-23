@@ -192,7 +192,7 @@ pub mod credential_grants_bpdl {
 
 pub use auth_bpdl::auth::{
     AuthFlowEffect, AuthFlowInput, AuthFlowOperation, AuthFlowRequest, AuthFlowResponse,
-    AuthFlowStatus,
+    AuthFlowStatus, AuthRenewRequest, AuthRenewResponse, AuthRenewStatus,
 };
 /// Interface identity, operations and endpoints of `credential-grants/v1`, through which a
 /// plugin reads the credentials its configuration grants it.

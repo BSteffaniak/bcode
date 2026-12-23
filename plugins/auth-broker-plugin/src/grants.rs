@@ -27,47 +27,48 @@ struct GrantedKey {
 fn read(
     bridge: &ServiceBridge,
     invocation_id: String,
-    grant: String,
-) -> Result<String, RenewError> {
+    request: grants::CredentialRequest,
+) -> Result<grants::CredentialResponse, RenewError> {
     let operation = grants::OP_READ.as_str().to_owned();
     let request = ToolInvocationServiceRequest {
         invocation_id,
-        request_id: format!("{operation}-{grant}"),
+        request_id: format!("{operation}-{}", request.grant),
         route_id: None,
         interface_id: grants::INTERFACE_ID_STR.to_owned(),
         operation,
-        payload: serde_json::to_value(grants::client::ReadRequest {
-            request: grants::CredentialRequest { grant },
-        })
-        .map_err(|_| RenewError::Unavailable)?,
+        payload: serde_json::to_value(grants::client::ReadRequest { request })
+            .map_err(|_| RenewError::Unavailable)?,
     };
     match bridge.request(&ServiceBridgeRequest::InvokeService(request)) {
         Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
             payload,
-        })) => serde_json::from_value::<grants::CredentialResponse>(payload)
-            .map(|response| response.value)
-            .map_err(|_| RenewError::Unavailable),
-        // The host answered that this sign-in has nothing usable, which only the owner can fix.
-        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed { .. })) => {
-            Err(RenewError::SignInRequired)
-        }
+        })) => serde_json::from_value(payload).map_err(|_| RenewError::Unavailable),
+        Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
+            code,
+            ..
+        })) if code != "credential_temporarily_unavailable" => Err(RenewError::SignInRequired),
         _ => Err(RenewError::Unavailable),
     }
 }
 
 impl Renewer for GrantedKey {
-    fn renew(&self) -> Renewal {
+    fn renew(&self, refused: Option<String>) -> Renewal {
         let bridge = self.bridge.clone();
         let invocation_id = self.invocation_id.clone();
-        let grant = self.grant.clone();
+        let request = grants::CredentialRequest {
+            grant: self.grant.clone(),
+            refused,
+        };
         let clock = self.clock;
         Box::pin(async move {
-            let token = tokio::task::spawn_blocking(move || read(&bridge, invocation_id, grant))
+            let access = tokio::task::spawn_blocking(move || read(&bridge, invocation_id, request))
                 .await
                 .map_err(|_| RenewError::Unavailable)??;
             Ok(AccessToken {
-                token,
-                expires_at: clock().saturating_add(KEY_REREAD_SECONDS),
+                token: access.value,
+                expires_at: access
+                    .expires_at
+                    .unwrap_or_else(|| clock().saturating_add(KEY_REREAD_SECONDS)),
             })
         })
     }

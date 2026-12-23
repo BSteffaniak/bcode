@@ -131,6 +131,39 @@ interface auth {
         methods: list<string>,
     }
 
+    /// The stored credentials of one method, to be exchanged for newer ones.
+    @strict
+    record auth-renew-request {
+        /// Supported version is one.
+        schema_version: u16,
+        /// Registered authentication provider.
+        provider_id: string,
+        /// Method whose flow issued the credentials.
+        method_id: string,
+        /// Every stored credential of the method, keyed by canonical credential ID.
+        @secret credentials: map<string, string>,
+    }
+
+    /// How a renewal ended.
+    enum auth-renew-status {
+        /// The response holds the new credentials.
+        renewed,
+        /// The service could not be reached or gave no useful answer. The old credentials stand.
+        unavailable,
+        /// The service refused the sign-in. Only signing in again can help.
+        sign_in_required,
+    }
+
+    /// Result of one renewal.
+    record auth-renew-response {
+        /// Supported version is one.
+        schema_version: u16,
+        /// How the renewal ended.
+        status: auth-renew-status,
+        /// The method's complete new credentials after `renewed`, otherwise empty.
+        @default @secret credentials: map<string, string>,
+    }
+
     /// Begin, continue or cancel one interactive flow step.
     command flow(request: auth-flow-request) -> auth-flow-response;
 
@@ -139,4 +172,10 @@ interface auth {
     /// then unavailable.
     command pool-compatibility(request: auth-pool-compatibility-request)
         -> auth-pool-compatibility;
+
+    /// Exchange a sign-in's credentials once, without retrying. The caller runs one renewal of
+    /// a sign-in at a time and stores the result before using it, since the service may have
+    /// invalidated the old credentials. An owner whose methods do not need this answers
+    /// `unsupported_operation`.
+    command renew(request: auth-renew-request) -> auth-renew-response;
 }

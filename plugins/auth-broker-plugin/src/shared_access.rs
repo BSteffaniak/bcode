@@ -86,8 +86,8 @@ pub type Renewal = Pin<Box<dyn Future<Output = Result<AccessToken, RenewError>> 
 /// token, and must bound its own network calls: [`SharedAccess`] never cancels a renewal, because
 /// that could discard a token the upstream has already rotated.
 pub trait Renewer: Send + Sync + 'static {
-    /// Perform one renewal.
-    fn renew(&self) -> Renewal;
+    /// Perform one renewal. `refused` is the current token when the upstream refused it.
+    fn renew(&self, refused: Option<String>) -> Renewal;
 }
 
 type Outcome = Option<Result<Arc<Access>, AccessError>>;
@@ -168,7 +168,8 @@ impl SharedAccess {
                 !state.rejected && expires_at > now.saturating_add(MINIMUM_VALIDITY_SECONDS);
             let due = state.rejected || expires_at <= now.saturating_add(RENEW_AHEAD_SECONDS);
             if due && state.running.is_none() && now >= state.retry_at {
-                state.running = Some(self.start_renewal());
+                let refused = state.rejected.then(|| state.current.access.token.clone());
+                state.running = Some(self.start_renewal(refused));
             }
             if usable {
                 return Ok(Arc::clone(&state.current));
@@ -221,12 +222,12 @@ impl SharedAccess {
     }
 
     /// Run one renewal detached from the calling client.
-    fn start_renewal(&self) -> watch::Receiver<Outcome> {
+    fn start_renewal(&self, refused: Option<String>) -> watch::Receiver<Outcome> {
         let (sender, receiver) = watch::channel(None);
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             // The inner task contains a panicking renewer, so waiting clients still get an answer.
-            let renewal = inner.renewer.renew();
+            let renewal = inner.renewer.renew(refused);
             let renewed = tokio::spawn(renewal)
                 .await
                 .unwrap_or(Err(RenewError::Unavailable));
@@ -301,7 +302,7 @@ mod tests {
     }
 
     impl Renewer for Gated {
-        fn renew(&self) -> Renewal {
+        fn renew(&self, _refused: Option<String>) -> Renewal {
             let number = self.renewals.fetch_add(1, Ordering::SeqCst) + 1;
             let gate = Arc::clone(&self.gate);
             let result = Arc::clone(&self.result);
@@ -500,7 +501,7 @@ mod tests {
     async fn a_panicking_renewer_still_answers_waiting_clients() {
         struct Panics;
         impl Renewer for Panics {
-            fn renew(&self) -> Renewal {
+            fn renew(&self, _refused: Option<String>) -> Renewal {
                 Box::pin(async { panic!("renewer") })
             }
         }

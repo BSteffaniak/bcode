@@ -41,6 +41,35 @@ Start it with `bcode plugin call auth-broker/v1 serve --daemon`. `serve.audience
 are needed only for the model gateway. The client commands (`init`, `token`, `connect`,
 `machines`) are described in the [client plugin](../auth-broker-provider-plugin/README.md).
 
+### A ChatGPT plan
+
+```text
+bcode auth login chatgpt --profile plan
+```
+
+This is OpenAI's sign-in for open-source apps, separate from the Codex sign-in that Bcode's own
+model turns use. Without a browser on the broker's host, approve on another computer and paste the
+address it ends on. Grant and offer it like a key:
+
+```toml
+[plugins.config."bcode.auth-broker".credential_grants.chatgpt]
+provider_id = "chatgpt"
+owner_plugin_id = "bcode.openai-compatible"
+auth_profile = "plan"
+credential = "access_token"
+
+[[plugins.config."bcode.auth-broker".serve.relay.credentials]]
+name = "chatgpt"
+base_url = "https://api.openai.com"
+header = "bearer"
+```
+
+The plan's own limits apply, and OpenAI's: responses must stream and must not be stored. OpenAI
+decides which uses it permits; ask before offering it to anyone but yourself. Claude subscriptions
+are not offered, since Anthropic does not let other software hold their sign-ins. Use an API key.
+
+### How it behaves
+
 * **Machines.** The owner registers a machine's Ed25519 public key and the credentials it may use.
   The machine signs a statement of at most two minutes to get a 15-minute token, and repeats that
   to renew. A statement works once. Removing a machine also ends the tokens it holds.
@@ -48,9 +77,10 @@ are needed only for the model gateway. The client commands (`init`, `token`, `co
 * **The machine list** holds names, public keys and grants, no secret. It is kept at
   `auth-broker/machines.json` in the state directory unless `relay.registry_file` names another
   absolute path. A damaged list stops the relay from starting and is left unchanged.
-* **Credentials.** A key is read again every 30 minutes and as soon as the API refuses it. Clients
-  meeting an expired or refused credential share one renewal. A sign-in that needs the owner is
-  checked again every minute, so fixing it needs no restart.
+* **Credentials.** A key is read again every 30 minutes and as soon as the API refuses it. A
+  sign-in that expires is renewed ahead of time by the host, once for everyone, and stored before
+  it is used. Clients meeting an expired or refused credential share that renewal. A sign-in that
+  needs the owner is checked again every minute, so fixing it needs no restart.
 * **Requests** pass through unchanged except for authentication, cookies and forwarding headers.
   Responses stream. Redirects are not followed, paths cannot leave the API's prefix, and a request
   is repeated only when the API refused its credential.
