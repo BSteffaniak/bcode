@@ -173,6 +173,7 @@ mod scoped_permission_tests {
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(tokio::sync::Notify::new()),
             skill_decision_key: None,
+            coordinator: crate::delegated_prompts::CoordinatorView::default(),
         }
     }
 
@@ -1318,10 +1319,12 @@ pub fn add_permission_rule(
 ///
 /// The variants distinguish an explicit user decision from requests that never received one, so
 /// the denial reported to the model names the approval that was missing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDenial {
     /// The user (or the user's decision for the whole approval batch) declined the request.
     Declined,
+    /// The session that delegated this work declined the request, with its reason if it gave one.
+    DeclinedByCoordinator(String),
     /// The turn was cancelled before a decision was made.
     Cancelled,
     /// The request was never presented: its approval batch had already closed without approval,
@@ -1340,10 +1343,16 @@ impl PermissionDenial {
     /// The description repeats only the tool name and the policy's own reason for asking, never
     /// the call arguments, so it is safe to return to the model.
     #[must_use]
-    pub fn describe(self, tool_name: &str, policy_reason: Option<&str>) -> String {
+    pub fn describe(&self, tool_name: &str, policy_reason: Option<&str>) -> String {
         let mut message = match self {
             Self::Declined => format!(
                 "permission denied: the user declined the approval required for {tool_name}"
+            ),
+            Self::DeclinedByCoordinator(reason) if reason.is_empty() => format!(
+                "permission denied: the coordinating agent, not the user, declined {tool_name}"
+            ),
+            Self::DeclinedByCoordinator(reason) => format!(
+                "permission denied: the coordinating agent, not the user, declined {tool_name}: {reason}"
             ),
             Self::Cancelled => format!(
                 "permission denied: approval for {tool_name} was still pending when the turn was cancelled"
@@ -1367,7 +1376,7 @@ impl PermissionDenial {
                 &reason[..end]
             );
         }
-        if self == Self::Declined {
+        if *self == Self::Declined {
             message.push_str("; do not retry this call unless the user asks for it");
         }
         message
@@ -1530,6 +1539,7 @@ pub async fn restore_permission(
         decision: Arc::new(Mutex::new(None)),
         notify: Arc::new(tokio::sync::Notify::new()),
         skill_decision_key: None,
+        coordinator: crate::delegated_prompts::CoordinatorView::default(),
     };
     let mut recovered = state.recovered_permissions.lock().await;
     let mut permissions = state.pending_permissions.lock().await;
@@ -3361,6 +3371,22 @@ pub async fn resolve_tool_exchange(
     if !client_supports_exchange(state, client_id, &pending.summary.request).await {
         return Err(ResolveToolExchangeError::IncompatibleConsumer);
     }
+    commit_tool_exchange(state, &pending, resolution).await
+}
+
+/// Resolve `pending` for a consumer the host has already authorized.
+///
+/// # Errors
+///
+/// Rejects host-owned outcomes and oversized resolutions, and reports answers the producer
+/// refuses; the exchange then remains pending.
+pub async fn commit_tool_exchange(
+    state: &Arc<ServerState>,
+    pending: &PendingToolExchange,
+    resolution: ToolExchangeResolution,
+) -> Result<bool, ResolveToolExchangeError> {
+    validate_client_resolution(&resolution)?;
+    let interaction_id = pending.summary.request.exchange_id.as_str();
     // A durable wait settles only through its producer transaction, which commits the
     // resolution and original result together before this acknowledgement and releases
     // the live waiter. Answering it ephemerally would leave nothing the session can store.
@@ -3882,6 +3908,7 @@ mod permission_denial_tests {
             batch: None,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            facts: None,
         }
     }
 

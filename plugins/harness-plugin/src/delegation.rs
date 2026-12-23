@@ -146,6 +146,9 @@ pub struct ContinueInput {
     pub session_id: String,
     /// Next turn text.
     pub prompt: String,
+    /// Bcode children only: hand the prompt to the running turn instead of queueing the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<bool>,
 }
 
 /// Summarize a delegated child.
@@ -176,6 +179,26 @@ pub struct RespondInput {
     /// Optional choice identity for a question answer.
     #[serde(default)]
     pub choice_id: Option<String>,
+    /// Why an approval request is declined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Bcode children only: one answer per question of a form with several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<QuestionAnswerInput>>,
+}
+
+/// The answer to one question of a child's form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAnswerInput {
+    /// Position of the question in the form, from zero.
+    pub question_index: usize,
+    /// Labels or values of the chosen options.
+    #[serde(default)]
+    pub selected: Vec<String>,
+    /// Free text, where the question accepts it.
+    #[serde(default)]
+    pub custom: Option<String>,
 }
 
 /// Request interruption of a delegated child's active native turn.
@@ -337,6 +360,16 @@ impl SimpleInvocation {
             Self::Respond(input) => {
                 session(&input.session_id)?;
                 identity(&input.request_id, "request_id")?;
+                if input.answers.is_some() {
+                    return if input.approve.is_none()
+                        && input.answer.is_none()
+                        && input.choice_id.is_none()
+                    {
+                        Ok(())
+                    } else {
+                        Err("supply exactly one of approve, answer or answers".into())
+                    };
+                }
                 match (&input.approve, &input.answer, &input.choice_id) {
                     (Some(_), None, None) => Ok(()),
                     (None, Some(answer), choice) => {
@@ -943,6 +976,14 @@ fn submit(
     }
 }
 
+/// An external agent has no form of the option `field`; nothing was sent.
+fn native_only(child: &str, field: &str) -> Outcome {
+    Outcome::error(json!({
+        "session_id": child, "status": "failed", "reason": "not_a_bcode_child",
+        "hint": format!("`{field}` works only for Bcode children. Repeat the call without it."),
+    }))
+}
+
 fn continue_child(
     app: &dyn ManagedApplication,
     scope: &InvocationScope,
@@ -950,6 +991,9 @@ fn continue_child(
     input: &ContinueInput,
 ) -> Outcome {
     let child = input.session_id.as_str();
+    if input.steer == Some(true) {
+        return native_only(child, "steer");
+    }
     // Commit any pending native observations first so a just-confirmed binding is current.
     if let Err(failure) = history(app, child, None, 1) {
         return failure_output(Some(child), "observe", &failure);
@@ -999,6 +1043,9 @@ fn respond(
     input: &RespondInput,
 ) -> Outcome {
     let child = input.session_id.as_str();
+    if input.answers.is_some() {
+        return native_only(child, "answers");
+    }
     let existing = match binding(app, child) {
         Ok(Some(existing)) => existing,
         Ok(None) => {
@@ -1011,7 +1058,7 @@ fn respond(
     let value = match (&input.approve, &input.answer) {
         (Some(approved), _) => HarnessResponseValue::Approval {
             approved: *approved,
-            reason: None,
+            reason: input.reason.clone(),
         },
         (None, Some(text)) => HarnessResponseValue::Answer {
             choice_id: input.choice_id.clone(),

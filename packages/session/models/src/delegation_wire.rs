@@ -248,6 +248,7 @@ impl From<crate::delegation::NativeContinueRequest> for wire::NativeContinueRequ
             session_id: value.session_id.into(),
             prompt: value.prompt,
             idempotency_key: value.idempotency_key,
+            steer: value.steer,
         }
     }
 }
@@ -258,6 +259,31 @@ impl From<wire::NativeContinueRequest> for crate::delegation::NativeContinueRequ
             session_id: SessionId::from(value.session_id),
             prompt: value.prompt,
             idempotency_key: value.idempotency_key,
+            steer: value.steer,
+        }
+    }
+}
+
+impl From<crate::delegation::NativeRespondRequest> for wire::NativeRespondRequest {
+    fn from(value: crate::delegation::NativeRespondRequest) -> Self {
+        Self {
+            session_id: value.session_id.into(),
+            request_id: value.request_id,
+            approve: value.approve,
+            reason: value.reason,
+            response_json: value.response_json,
+        }
+    }
+}
+
+impl From<wire::NativeRespondRequest> for crate::delegation::NativeRespondRequest {
+    fn from(value: wire::NativeRespondRequest) -> Self {
+        Self {
+            session_id: SessionId::from(value.session_id),
+            request_id: value.request_id,
+            approve: value.approve,
+            reason: value.reason,
+            response_json: value.response_json,
         }
     }
 }
@@ -348,6 +374,8 @@ impl From<crate::delegation::NativePendingInteraction> for wire::NativePendingIn
             arguments_preview: value.arguments_preview,
             policy_reason: value.policy_reason,
             resources: value.resources,
+            request_schema: value.request_schema,
+            request_json: value.request_json,
         }
     }
 }
@@ -362,6 +390,8 @@ impl From<wire::NativePendingInteraction> for crate::delegation::NativePendingIn
             arguments_preview: value.arguments_preview,
             policy_reason: value.policy_reason,
             resources: value.resources,
+            request_schema: value.request_schema,
+            request_json: value.request_json,
         }
     }
 }
@@ -1075,6 +1105,7 @@ operations! {
     ContinueChildEndpoint(ContinueChildRequest: crate::delegation::NativeContinueRequest) -> crate::delegation::NativeAdmissionResponse;
     ResultEndpoint(ResultRequest: crate::delegation::NativeResultRequest) -> crate::delegation::NativeSummariesResponse;
     WaitEndpoint(WaitRequest: crate::delegation::NativeWaitRequest) -> crate::delegation::NativeSummariesResponse;
+    RespondEndpoint(RespondRequest: crate::delegation::NativeRespondRequest) -> crate::delegation::NativeControlResponse;
     InterruptEndpoint(InterruptRequest: crate::delegation::NativeInterruptRequest) -> crate::delegation::NativeControlResponse;
     ContextEndpoint(ContextRequest: crate::delegation::NativeContextRequest) -> crate::delegation::NativeContextResponse;
     EnqueueEndpoint(EnqueueRequest: crate::delegation_queue::NativeEnqueueRequest) -> crate::delegation_queue::NativeQueueResponse;

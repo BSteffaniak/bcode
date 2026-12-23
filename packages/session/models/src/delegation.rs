@@ -331,7 +331,71 @@ pub struct NativeContinueRequest {
     pub prompt: String,
     /// Caller-derived admission identity; an identical retry reconciles.
     pub idempotency_key: String,
+    /// Hand the prompt to the child's running turn at its next step instead of queueing a turn
+    /// of its own. An idle child starts its next turn either way.
+    #[serde(default)]
+    pub steer: bool,
 }
+
+/// Answer one pending permission request or question of a delegated child.
+///
+/// The host decides whether the calling session may: it approves only what it could run itself
+/// without asking the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRespondRequest {
+    /// Delegated child.
+    pub session_id: SessionId,
+    /// The pending interaction's `request_id`.
+    pub request_id: String,
+    /// The decision on a permission request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<bool>,
+    /// Why a permission request is declined, for the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The answer to a question, as the JSON its producer accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_json: Option<String>,
+}
+
+impl NativeRespondRequest {
+    /// Validate the request's shape.
+    ///
+    /// # Errors
+    ///
+    /// * Invalid request identities, and anything but exactly one of `approve` and
+    ///   `response_json`.
+    /// * Reasons without a refusal or beyond [`MAX_DELEGATION_INTERACTION_PREVIEW_BYTES`], and
+    ///   answers beyond [`MAX_DELEGATION_ANSWER_BYTES`].
+    pub fn validate(&self) -> Result<(), String> {
+        identity(&self.request_id, "request_id")?;
+        if self.approve.is_some() == self.response_json.is_some() {
+            return Err("supply exactly one of approve or an answer".into());
+        }
+        if let Some(reason) = &self.reason {
+            if self.approve != Some(false) {
+                return Err("reason explains a refusal (approve: false)".into());
+            }
+            if reason.len() > MAX_DELEGATION_INTERACTION_PREVIEW_BYTES {
+                return Err("reason exceeds bound".into());
+            }
+        }
+        if self
+            .response_json
+            .as_ref()
+            .is_some_and(|answer| answer.len() > MAX_DELEGATION_ANSWER_BYTES)
+        {
+            return Err("answer exceeds bound".into());
+        }
+        Ok(())
+    }
+}
+
+/// Largest answer to a child's question, in bytes of JSON.
+pub const MAX_DELEGATION_ANSWER_BYTES: usize = 64 * 1024;
+/// Largest question request reported with a pending interaction, in bytes of JSON.
+pub const MAX_DELEGATION_QUESTION_BYTES: usize = 4 * 1024;
 
 impl NativeContinueRequest {
     /// Validate the request's shape.
@@ -543,8 +607,8 @@ pub enum NativePendingKind {
 
 /// One pending child interaction.
 ///
-/// Previews describe what is being asked so a coordinator can tell the user; they never grant
-/// the coordinator authority to answer.
+/// Previews describe what is being asked, so a coordinator can answer it or tell the user. They
+/// grant no authority: the host decides what the coordinator may answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativePendingInteraction {
     /// Request identity.
@@ -568,6 +632,13 @@ pub struct NativePendingInteraction {
     /// [`MAX_DELEGATION_INTERACTION_RESOURCES`], each bounded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<String>,
+    /// Schema of a question's request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_schema: Option<String>,
+    /// A question's request as JSON, with secret-named fields withheld; absent beyond
+    /// [`MAX_DELEGATION_QUESTION_BYTES`]. Untrusted child output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_json: Option<String>,
 }
 
 /// Bounded summary of one delegated child.

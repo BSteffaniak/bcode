@@ -17,6 +17,8 @@ mod background_interactions;
 mod background_jobs;
 mod bcode_cli;
 mod child_outcome_notifications;
+#[cfg(test)]
+mod delegated_prompts_tests;
 mod delegation_queue;
 #[cfg(test)]
 mod delegation_queue_tests;
@@ -48,6 +50,7 @@ pub(crate) mod context_compaction;
 mod context_compaction_request_budget;
 mod context_lineage;
 mod context_recovery;
+mod delegated_prompts;
 mod durable_interaction;
 mod image_input;
 mod import_search_application;
@@ -1627,6 +1630,8 @@ struct PendingPermission {
     decision: Arc<Mutex<Option<bool>>>,
     notify: Arc<Notify>,
     skill_decision_key: Option<SkillToolDecisionKey>,
+    /// What a delegating session needs to answer in the user's place.
+    coordinator: delegated_prompts::CoordinatorView,
 }
 
 #[derive(Debug)]
@@ -28791,6 +28796,7 @@ fn invocation_service_routes_for(
                 native_delegation_contract::OP_CONTINUE_CHILD,
                 native_delegation_contract::OP_RESULT,
                 native_delegation_contract::OP_WAIT,
+                native_delegation_contract::OP_RESPOND,
                 native_delegation_contract::OP_INTERRUPT,
                 native_delegation_contract::OP_CONTEXT,
                 native_delegation_contract::OP_ENQUEUE,
@@ -30890,6 +30896,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             batch: None,
             resources: agent_decision.resources,
             remember_options: agent_decision.remember_options,
+            facts: Some(policy_metadata.clone()),
         };
         let should_ask = if agent_decision.decision == AgentDecision::Ask || always_ask {
             true
@@ -30946,6 +30953,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
                         batch: None,
                         resources: Vec::new(),
                         remember_options: Vec::new(),
+                        facts: Some(policy_metadata.clone()),
                     };
                     true
                 }
@@ -32820,6 +32828,7 @@ async fn admit_plugin_process(
                             batch: None,
                             resources: Vec::new(),
                             remember_options: Vec::new(),
+                            facts: Some(metadata.clone()),
                         },
                     )
                     .await
@@ -34198,8 +34207,30 @@ async fn evaluate_agent_tool_policy_with_metadata(
         .sessions
         .session_working_directory(session_id)
         .await
-        .ok()
-        .map(|path| path.display().to_string());
+        .ok();
+    evaluate_agent_tool_policy_in(
+        state,
+        session_id,
+        agent_id,
+        call,
+        metadata,
+        policy_profile,
+        cwd,
+    )
+    .await
+}
+
+/// [`evaluate_agent_tool_policy_with_metadata`] for a call that runs in `cwd`.
+async fn evaluate_agent_tool_policy_in(
+    state: &ServerState,
+    session_id: SessionId,
+    agent_id: &str,
+    call: &bcode_model::ToolCall,
+    metadata: &ToolPolicyAuthorizationMetadata,
+    policy_profile: Option<AgentPolicyProfileIdentity>,
+    cwd: Option<PathBuf>,
+) -> EvaluateToolCallResponse {
+    let cwd = cwd.map(|path| path.display().to_string());
     let aliases = std::iter::once(call.name.clone())
         .chain(metadata.permission_category.iter().cloned())
         .chain(metadata.aliases.iter().cloned())
@@ -34444,6 +34475,8 @@ struct PermissionPolicyContext {
     resources: Vec<String>,
     /// Remember choices the policy proposed.
     remember_options: Vec<bcode_session_models::PermissionRememberOption>,
+    /// The policy facts of the call, which a delegating session's own policy judges.
+    facts: Option<ToolPolicyAuthorizationMetadata>,
 }
 
 async fn request_tool_permission(
@@ -34514,6 +34547,7 @@ async fn request_tool_permission_from(
         decision: Arc::new(Mutex::new(None)),
         notify: Arc::new(Notify::new()),
         skill_decision_key: policy_context.skill_decision_key,
+        coordinator: delegated_prompts::CoordinatorView::new(policy_context.facts),
     };
     let event = SessionEventKind::PermissionRequested {
         permission_id: permission_id.clone(),
@@ -34596,7 +34630,10 @@ async fn request_tool_permission_from(
             return if decision {
                 Ok(())
             } else {
-                Err(PermissionDenial::Declined)
+                Err(pending.coordinator.refusal().map_or(
+                    PermissionDenial::Declined,
+                    PermissionDenial::DeclinedByCoordinator,
+                ))
             };
         }
         tokio::select! {
@@ -58783,6 +58820,7 @@ library = "libbcode_shell_plugin.dylib"
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
             skill_decision_key: None,
+            coordinator: crate::delegated_prompts::CoordinatorView::default(),
         }
     }
 
@@ -62857,6 +62895,7 @@ library = "libbcode_shell_plugin.dylib"
                 decision: Arc::new(Mutex::new(None)),
                 notify: Arc::new(Notify::new()),
                 skill_decision_key: None,
+                coordinator: crate::delegated_prompts::CoordinatorView::default(),
             },
         );
         let mut permission = hyperchad::router::RouteRequest::from_path(
@@ -64248,6 +64287,7 @@ library = "libbcode_shell_plugin.dylib"
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
             skill_decision_key: None,
+            coordinator: crate::delegated_prompts::CoordinatorView::default(),
         };
         let expected_summary = pending.summary.clone();
         let decision = Arc::clone(&pending.decision);

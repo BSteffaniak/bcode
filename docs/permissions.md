@@ -166,8 +166,9 @@ Permission registration fences list/resolve calls across canonical persistence a
 
 A turn may carry an interaction route naming another session whose view should also show its
 permission requests and questions. The route is a notification destination only: a routed request
-is still resolved in its source session, under that session's policy, and the destination's agent
-gets no authority over it. The daemon admits a route only when the destination is one of:
+is still resolved in its source session, under that session's policy, and the route gives the
+destination's agent no authority over it. (A delegating agent may answer its own children within
+its own permissions; see [native delegation](native-delegation.md#permissions-and-interactions).) The daemon admits a route only when the destination is one of:
 
 * the session itself;
 * the interactive parent recorded in the session's execution-session provenance;

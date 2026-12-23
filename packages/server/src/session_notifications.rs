@@ -221,6 +221,29 @@ pub async fn deliver(
     Ok(Delivery::FollowUp)
 }
 
+/// Hand `notification` to `target`'s active turn at its next step. `Ok(None)` means it has no
+/// turn that can take it. The caller has authorized `target`.
+///
+/// # Errors
+/// Returns a bounded reason when the notification is malformed or acceptance fails.
+pub async fn steer_active(
+    state: &ServerState,
+    target: SessionId,
+    notification: SessionNotification,
+) -> Result<Option<Delivery>, String> {
+    notification.validate()?;
+    let id = submission_id(&notification.producer, &notification.idempotency_key);
+    if recorded(state, target, &id).await? {
+        return Ok(Some(Delivery::AlreadyDelivered));
+    }
+    let origin = TurnOrigin {
+        producer: notification.producer,
+        correlation_id: Some(notification.idempotency_key),
+        display_label: Some(notification.display_label),
+    };
+    Box::pin(steer(state, target, &id, &notification.text, &origin)).await
+}
+
 /// The active turn's identity, client and execution when it can take notification steering.
 async fn steerable(
     handle: &super::SessionRuntimeHandle,

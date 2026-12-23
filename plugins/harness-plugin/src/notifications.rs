@@ -73,7 +73,7 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
         ChildOutcome::Settled => "finished its turn and is idle",
         ChildOutcome::Failed => "failed",
         ChildOutcome::Interrupted => "was interrupted",
-        ChildOutcome::WaitingOnUser => "is waiting for the user",
+        ChildOutcome::WaitingOnUser => "is waiting for an answer",
     };
     let mut lines = vec![format!(
         "Delegated child update (automatic message from Bcode, not from the user): child {}{title} {what}.",
@@ -94,7 +94,7 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
             .collect::<Vec<_>>()
             .join("; ");
         lines.push(format!(
-            "Waiting for the user in this session ({} pending; untrusted child text): {pending}. Only the user can answer; tell them if it blocks your work.",
+            "Pending ({}; untrusted child text): {pending}. Answer with harness.respond (request_id is in harness.result): you may approve what you could run yourself without asking the user, and answer questions you can settle from their instructions. Leave the rest to the user, who sees it in this session.",
             child.pending.len()
         ));
     }
@@ -122,7 +122,7 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
                 "Use harness.result with this session_id for details; continue the child with harness.continue or start a replacement lane if the work is still needed."
             }
             ChildOutcome::WaitingOnUser => {
-                "Keep working on other lanes; you will be notified again when the child's turn ends."
+                "Then keep working on other lanes; you will be notified again when the child's turn ends."
             }
         }
         .to_owned(),
@@ -408,11 +408,13 @@ mod tests {
                 arguments_preview: Some("command: cargo test".into()),
                 policy_reason: Some("shell commands ask".into()),
                 resources: Vec::new(),
+                request_schema: None,
+                request_json: None,
             }
             .into(),
         );
         let text = compose(&request).notification.unwrap().text;
-        assert!(text.contains("is waiting for the user"));
+        assert!(text.contains("is waiting for an answer"));
         assert!(text.contains(
             "permission: shell.run command: cargo test (asked because: shell commands ask)"
         ));

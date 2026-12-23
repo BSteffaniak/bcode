@@ -346,6 +346,12 @@ pub async fn invocation(
         _ if operation == contract::OP_WAIT.as_str() => {
             serve::<client::WaitEndpoint, _, _>(payload, |input| wait(state, caller, input)).await
         }
+        _ if operation == contract::OP_RESPOND.as_str() => {
+            serve::<client::RespondEndpoint, _, _>(payload, |input| {
+                crate::delegated_prompts::respond(state, caller, input)
+            })
+            .await
+        }
         _ if operation == contract::OP_INTERRUPT.as_str() => {
             serve::<client::InterruptEndpoint, _, _>(payload, |input| {
                 interrupt(state, caller, input)
@@ -445,7 +451,7 @@ pub async fn delegation_intent(
 }
 
 /// Verify that `child` is a delegated child of the calling session.
-async fn require_delegated_child(
+pub async fn require_delegated_child(
     state: &ServerState,
     caller: SessionId,
     child: SessionId,
@@ -523,7 +529,7 @@ pub async fn bypassing_turn(
 }
 
 /// Execution options of the calling invocation's turn, when it is the session's current turn.
-async fn delegating_execution(
+pub async fn delegating_execution(
     state: &ServerState,
     caller: Caller<'_>,
 ) -> Option<TurnExecutionOptions> {
@@ -541,7 +547,7 @@ async fn delegating_execution(
 }
 
 /// Whether the parent's delegating turn may currently pass bypass to a child.
-fn parent_bypasses(
+pub fn parent_bypasses(
     state: &ServerState,
     caller: Caller<'_>,
     turn_mode: Option<TurnPermissionMode>,
@@ -1425,6 +1431,16 @@ async fn continue_child(
         .map_err(|message| Failure::new("native_delegation_invalid_request", message))?;
     let (summary, intent) =
         require_delegated_child(state, caller.session_id, input.session_id).await?;
+    if input.steer
+        && let Some(delivery) =
+            crate::delegated_prompts::steer_child(state, summary.id, &input).await?
+    {
+        return Ok(NativeAdmissionResponse {
+            child: summarize(state, &summary).await,
+            reused: delivery == crate::session_notifications::Delivery::AlreadyDelivered,
+            worktree: None,
+        });
+    }
     let selection = crate::session_model_selection(state, caller.session_id).await;
     let runtime = Box::pin(child_runtime(state, caller.session_id, &selection)).await?;
     let turn = delegating_turn(state, caller).await;
@@ -2255,7 +2271,16 @@ fn question_preview(payload: &serde_json::Value) -> Option<String> {
         .then(|| bounded_single_line(&texts.join(" | "), MAX_DELEGATION_INTERACTION_PREVIEW_BYTES))
 }
 
-/// A bounded, previewable pending permission; the coordinator can describe it, never answer.
+/// A question's request with secret-named fields withheld, when it fits its bound: what a
+/// coordinator needs to answer it, such as the offered options.
+fn question_json(mut payload: serde_json::Value) -> Option<String> {
+    withhold_secrets(&mut payload);
+    Some(payload.to_string()).filter(|json| {
+        json.len() <= bcode_session_models::delegation::MAX_DELEGATION_QUESTION_BYTES
+    })
+}
+
+/// A bounded, previewable pending permission.
 fn permission_interaction(
     permission: bcode_session_models::PermissionSummary,
 ) -> NativePendingInteraction {
@@ -2276,6 +2301,8 @@ fn permission_interaction(
         kind: NativePendingKind::Permission,
         tool_name: Some(bounded_single_line(&permission.tool_name, 128)),
         prompt: None,
+        request_schema: None,
+        request_json: None,
     }
 }
 
@@ -2299,6 +2326,8 @@ async fn pending_interactions(
             .take(remaining)
             .map(|exchange| NativePendingInteraction {
                 prompt: question_preview(&exchange.request.payload),
+                request_schema: Some(bounded_single_line(&exchange.request.schema, 128)),
+                request_json: question_json(exchange.request.payload.clone()),
                 request_id: exchange.request.exchange_id,
                 kind: NativePendingKind::Question,
                 tool_name: Some(bounded_single_line(&exchange.request.producer_id, 128)),

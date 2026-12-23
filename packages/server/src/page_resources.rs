@@ -226,6 +226,7 @@ async fn route_approval(
                 decision: Arc::new(Mutex::new(None)),
                 notify: Arc::new(Notify::new()),
                 skill_decision_key: None,
+                coordinator: crate::delegated_prompts::CoordinatorView::default(),
             };
             let event = SessionEventKind::PermissionRequested {
                 permission_id,

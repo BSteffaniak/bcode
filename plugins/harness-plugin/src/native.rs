@@ -14,9 +14,9 @@ use bcode_session_models::SessionId;
 use bcode_session_models::delegation::{
     MAX_DELEGATION_WAIT_MS, NativeChildStatus, NativeChildSummary, NativeContextRequest,
     NativeContinueRequest, NativeDelegateRequest, NativeDelegationLimits, NativeInterruptRequest,
-    NativeLaneFacts, NativePendingInteraction, NativeResultRequest, NativeSummariesResponse,
-    NativeWaitRequest, NativeWaitUntil, NativeWorktreeCreation, SessionDelegationPermissions,
-    bounded_single_line,
+    NativeLaneFacts, NativePendingInteraction, NativeRespondRequest, NativeResultRequest,
+    NativeSummariesResponse, NativeWaitRequest, NativeWaitUntil, NativeWorktreeCreation,
+    SessionDelegationPermissions, bounded_single_line,
 };
 use bcode_session_models::delegation_queue::DEFAULT_QUEUE_CONCURRENCY;
 use bcode_session_models::delegation_wire::{Operation, bridge_call};
@@ -422,7 +422,7 @@ pub fn delegate(
                 "target": NATIVE_TARGET,
                 "status": if response.reused { "already_submitted" } else { "submitted" },
                 "child": response.child,
-                "next": "The child runs in the background and its outcome is reported to you; continue with other work, or end your reply and the turn stays open until then. Use harness.wait only to block for it within this step, harness.result to check it, and harness.continue to send a follow-up. Its permission prompts and questions appear to the user in this session.",
+                "next": "The child runs in the background and its outcome is reported to you; continue with other work, or end your reply and the turn stays open until then. Use harness.wait only to block for it within this step, harness.result to check it, and harness.continue to send a follow-up. If it asks for permission or asks a question you are told, and can answer with harness.respond what you could do yourself without asking; the user sees it in this session too.",
             });
             if let Some(worktree) = response.worktree {
                 output["worktree"] = json!({
@@ -453,6 +453,7 @@ pub fn continue_child(
     invocation_id: &str,
     session_id: &str,
     prompt: &str,
+    steer: bool,
 ) -> Option<Outcome> {
     let child = match parse_session(session_id) {
         Ok(child) => child,
@@ -470,6 +471,7 @@ pub fn continue_child(
                 prompt,
             ],
         ),
+        steer,
     };
     match call::<client::ContinueChildEndpoint>(app, &request) {
         Ok(response) => Some(Outcome::ok(json!({
@@ -536,20 +538,118 @@ pub fn interrupt(app: &dyn ManagedApplication, session_id: &str) -> Option<Outco
     }
 }
 
-/// Explain that native children's prompts are answered by the user; `None` for other sessions.
-#[must_use]
-pub fn respond(app: &dyn ManagedApplication, session_id: &str) -> Option<Outcome> {
-    result(app, session_id).map(|summary| {
-        if summary.is_error {
-            return summary;
+/// Schema of the question form Bcode's question tool asks.
+const QUESTION_SCHEMA: &str = "bcode.question.request";
+
+/// Build the question tool's answer from simple input: explicit `answers`, or one `answer`
+/// that names an option of a single question or is free text.
+fn question_response(
+    pending: &NativePendingInteraction,
+    input: &crate::delegation::RespondInput,
+) -> Result<String, &'static str> {
+    if pending.request_schema.as_deref() != Some(QUESTION_SCHEMA) {
+        return Err("only the user can answer this kind of request");
+    }
+    let answers = if let Some(answers) = &input.answers {
+        json!(answers)
+    } else {
+        let answer = input
+            .answer
+            .as_deref()
+            .ok_or("this request is a question: supply answer or answers")?;
+        let request = pending
+            .request_json
+            .as_deref()
+            .and_then(|request| serde_json::from_str::<Value>(request).ok())
+            .ok_or("the form is too long to answer with answer; use answers")?;
+        let questions = request["questions"]
+            .as_array()
+            .ok_or("the form could not be read; use answers")?;
+        let [question] = questions.as_slice() else {
+            return Err("the form asks several questions; answer each with answers");
+        };
+        let offered = question["options"].as_array().is_some_and(|options| {
+            options.iter().any(|option| {
+                [option, &option["label"], &option["value"]]
+                    .iter()
+                    .any(|name| name.as_str() == Some(answer))
+            })
+        });
+        if offered {
+            json!([{"question_index": 0, "selected": [answer]}])
+        } else {
+            json!([{"question_index": 0, "custom": answer}])
         }
-        Outcome::error(json!({
+    };
+    Ok(json!({"status": "answered", "questions": answers}).to_string())
+}
+
+/// Answer a native child's pending permission request or question; `None` for other sessions.
+/// The host decides whether this session may.
+#[must_use]
+pub fn respond(
+    app: &dyn ManagedApplication,
+    input: &crate::delegation::RespondInput,
+) -> Option<Outcome> {
+    let session_id = input.session_id.as_str();
+    let child = match parse_session(session_id) {
+        Ok(child) => child,
+        Err(outcome) => return Some(outcome),
+    };
+    let invalid = |hint: &str| {
+        Some(Outcome::error(json!({
             "session_id": session_id,
             "status": "failed",
-            "reason": "user_answers_native_children",
-            "hint": "Permission requests and questions from Bcode children are shown to the user in this session and only the user can answer them. Use harness.wait to continue once they are answered.",
-        }))
-    })
+            "reason": "invalid_request",
+            "hint": hint,
+        })))
+    };
+    let response_json = if input.approve.is_some() {
+        None
+    } else {
+        let summary = match call::<client::ResultEndpoint>(
+            app,
+            &NativeResultRequest {
+                session_ids: vec![child],
+            },
+        ) {
+            Ok(mut response) => response.children.pop()?,
+            Err(failure) if is_not_delegated(&failure) => return None,
+            Err(failure) => return Some(native_failure(Some(session_id), "respond", &failure)),
+        };
+        let Some(pending) = summary
+            .pending
+            .iter()
+            .find(|pending| pending.request_id == input.request_id)
+        else {
+            return invalid(
+                "no request with this request_id is pending; it may already have been answered",
+            );
+        };
+        match question_response(pending, input) {
+            Ok(response) => Some(response),
+            Err(hint) => return invalid(hint),
+        }
+    };
+    let request = NativeRespondRequest {
+        session_id: child,
+        request_id: input.request_id.clone(),
+        approve: input.approve,
+        reason: input.reason.clone(),
+        response_json,
+    };
+    if let Err(message) = request.validate() {
+        return invalid(&message);
+    }
+    match call::<client::RespondEndpoint>(app, &request) {
+        Ok(response) => Some(Outcome::ok(json!({
+            "session_id": session_id,
+            "status": "answered",
+            "child": response.child,
+        }))),
+        Err(failure) if is_not_delegated(&failure) => None,
+        Err(failure) => Some(native_failure(Some(session_id), "respond", &failure)),
+    }
 }
 
 /// Wait for native children.
@@ -577,7 +677,7 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
                 } else if response.timed_out {
                     "No child reached the condition before the deadline. Waiting again is not necessary: do other work, or end your reply; the turn stays open without cost and each child's result is reported to you when it settles."
                 } else {
-                    "Review each child's status and latest_result; a failed child reports why in failure. needs_attention means the user must answer a prompt in this session (pending says what is asked). A queued task has not started yet; a blocked one reports why in failure and starts only after harness.dequeue reprioritizes it. A shortened latest_result (latest_result_truncated) is available in full from harness.result."
+                    "Review each child's status and latest_result; a failed child reports why in failure. needs_attention means the child waits for an answer (pending says what is asked): answer it with harness.respond, or leave it to the user, who sees it in this session. A queued task has not started yet; a blocked one reports why in failure and starts only after harness.dequeue reprioritizes it. A shortened latest_result (latest_result_truncated) is available in full from harness.result."
                 },
             });
             if transient {
@@ -715,6 +815,8 @@ fn compact_pending(mut pending: NativePendingInteraction, cap: usize) -> NativeP
     pending.prompt = fit(pending.prompt);
     pending.arguments_preview = fit(pending.arguments_preview);
     pending.policy_reason = fit(pending.policy_reason);
+    // The full form is in harness.result.
+    pending.request_json = None;
     pending.resources.truncate(1);
     pending.resources = pending
         .resources
@@ -1015,10 +1117,6 @@ mod tests {
         }
     }
 
-    fn summary(session_id: SessionId) -> Value {
-        json!({"session_id": session_id, "status": "running"})
-    }
-
     #[test]
     fn settings_default_to_enabled_unlimited_depth_and_bounded_children() {
         let defaults = settings(&Value::Null).unwrap();
@@ -1152,8 +1250,9 @@ mod tests {
             let child = SessionId::new().to_string();
             assert!(result(&recorder, &child).is_none());
             assert!(interrupt(&recorder, &child).is_none());
-            assert!(continue_child(&recorder, &scope(), "call", &child, "next").is_none());
-            assert!(respond(&recorder, &child).is_none());
+            assert!(continue_child(&recorder, &scope(), "call", &child, "next", false).is_none());
+            let answer = json!({"session_id": child, "request_id": "p1", "approve": true});
+            assert!(respond(&recorder, &serde_json::from_value(answer).unwrap()).is_none());
             let waited = wait(
                 &recorder,
                 &serde_json::from_value(json!({"session_ids": [child]})).unwrap(),
@@ -1163,16 +1262,88 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_children_cannot_be_answered_by_the_parent_agent() {
+    fn waiting(child: SessionId, request: &Value) -> Value {
+        json!({"children": [{
+            "session_id": child, "status": "needs_attention",
+            "pending": [{
+                "request_id": "q1", "kind": "question",
+                "request_schema": QUESTION_SCHEMA, "request_json": request.to_string(),
+            }],
+        }]})
+    }
+
+    /// The answer the host receives for `input`, or the hint the model gets instead.
+    fn answered(form: &Value, input: Value) -> Result<Value, String> {
         let child = SessionId::new();
+        let listed = waiting(child, form);
         let recorder = Recorder {
             calls: RefCell::default(),
-            reply: Box::new(move |_| Ok(json!({"children": [summary(child)]}))),
+            reply: Box::new(move |_| Ok(listed.clone())),
         };
-        let outcome = respond(&recorder, &child.to_string()).unwrap();
+        let mut input = input;
+        input["session_id"] = json!(child.to_string());
+        input["request_id"] = json!("q1");
+        let outcome = respond(&recorder, &serde_json::from_value(input).unwrap()).unwrap();
+        let calls = recorder.calls.borrow();
+        calls
+            .iter()
+            .find_map(|(_, payload)| payload["request"]["response_json"].as_str())
+            .map(|answer| serde_json::from_str(answer).unwrap())
+            .ok_or_else(|| {
+                outcome.output["hint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+    }
+
+    #[test]
+    fn answers_name_an_offered_option_or_are_free_text() {
+        let form = json!({"questions": [
+            {"question": "Which port?", "options": [{"label": "8080", "value": "a"}], "custom": true},
+        ]});
+        assert_eq!(
+            answered(&form, json!({"answer": "8080"})).unwrap(),
+            json!({"status": "answered", "questions": [{"question_index": 0, "selected": ["8080"]}]})
+        );
+        assert_eq!(
+            answered(&form, json!({"answer": "9090"})).unwrap(),
+            json!({"status": "answered", "questions": [{"question_index": 0, "custom": "9090"}]})
+        );
+    }
+
+    #[test]
+    fn forms_with_several_questions_need_an_answer_for_each() {
+        let form = json!({"questions": [{"question": "A?"}, {"question": "B?"}]});
+        let hint = answered(&form, json!({"answer": "yes"})).unwrap_err();
+        assert!(hint.contains("answers"), "{hint}");
+        let answer = answered(
+            &form,
+            json!({"answers": [
+                {"question_index": 0, "custom": "yes"}, {"question_index": 1, "custom": "no"},
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(answer["questions"][1]["custom"], "no");
+    }
+
+    #[test]
+    fn the_host_decides_whether_an_approval_is_the_coordinators_to_give() {
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(|_| {
+                Err(CallFailure::HostDetail {
+                    code: "native_delegation_user_answers".into(),
+                    detail: "the user decides".into(),
+                })
+            }),
+        };
+        let child = SessionId::new().to_string();
+        let input = json!({"session_id": child, "request_id": "p1", "approve": true});
+        let outcome = respond(&recorder, &serde_json::from_value(input).unwrap()).unwrap();
         assert!(outcome.is_error);
-        assert_eq!(outcome.output["reason"], "user_answers_native_children");
+        assert!(outcome.output.to_string().contains("the user decides"));
+        assert_eq!(recorder.calls.borrow()[0].1["request"]["approve"], true);
     }
 
     fn long_summary(index: usize) -> NativeChildSummary {
@@ -1247,6 +1418,8 @@ mod tests {
                         arguments_preview: Some(format!("command: {}", "make ".repeat(100))),
                         policy_reason: Some("shell commands ask ".repeat(20)),
                         resources: vec!["https://example.com/".repeat(20); 4],
+                        request_schema: None,
+                        request_json: None,
                     })
                     .collect();
                 child
@@ -1363,6 +1536,8 @@ mod tests {
             arguments_preview: Some("command: cargo test".into()),
             policy_reason: Some("shell commands ask".into()),
             resources: Vec::new(),
+            request_schema: None,
+            request_json: None,
         }];
         let id = child.session_id.to_string();
         let response = json!({"children": [child], "timed_out": false});

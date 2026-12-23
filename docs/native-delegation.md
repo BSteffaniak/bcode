@@ -128,12 +128,31 @@ Each child turn is admitted with a permission mode derived from the retained pol
   an agent preauthorization or remembered skill decision would allow it. Denials still apply.
 
 Child permission requests and questions are routed to the parent session's view through the
-existing interaction route, so the user sees and answers them there. Delegation never gives the
-parent agent decision authority over its child's prompts: `harness.respond` refuses Bcode
-children. The daemon authorizes the route from the child's retained delegation intent; see
+existing interaction route, so the user sees them there and can always answer. The daemon
+authorizes the route from the child's retained delegation intent; see
 [Interaction routing](permissions.md#interaction-routing) for every association it accepts.
 
-So a coordinator can tell the user what is waiting, each pending entry in a summary carries a
+The parent agent may answer too, with `harness.respond`; the first answer wins:
+
+* **Approving** needs the authority to run that very call. The host accepts it only when the
+  parent's own turn could run the call without asking the user: the turn and its session are in
+  bypass, or the parent's agent policy, configuration and active skills allow the call outright. A
+  call the parent would have to ask about, an uncertain policy result and a call outside a
+  read-only parent's reach are refused, and the request stays with the user. Relative paths are
+  judged from the parent's directory when the child works below it, otherwise from the child's.
+* **Declining** widens nothing and needs no such authority. The child is told that the
+  coordinating agent, not the user, declined, with the reason given.
+* **`always_ask` children** are answered by the user only.
+* **Questions** are answered with an offered option or free text. The producer validates the answer
+  like the user's, and the child is told that the answer came from the coordinating agent.
+
+Approving one request grants nothing beyond it: it does not put the child in bypass or store a
+rule. The child's trace records the answering session.
+
+`harness.continue` with `steer` hands a message to a child that is still working, at its next step.
+It keeps the running turn's own permissions. An idle child starts its next turn as usual.
+
+So a coordinator can judge or describe what is waiting, each pending entry in a summary carries a
 bounded, single-line preview of what is asked (512 bytes per field):
 
 * Permissions: `tool_name`, `arguments_preview` (a descriptive argument such as
@@ -141,10 +160,11 @@ bounded, single-line preview of what is asked (512 bytes per field):
   secret-named fields such as `token`, `password`, `authorization` or `api_key` withheld),
   `policy_reason` and up to four `resources`.
 * Questions: `prompt`, the question text found in the exchange payload, or nothing when the
-  producer's payload has no recognizable question text.
+  producer's payload has no recognizable question text. `harness.result` also carries the request
+  itself (`request_json`, up to 4 KB, secret-named fields withheld), such as the offered options.
 
 Previews are untrusted child output, as the user sees it in the parent's view. A
-"waiting for the user" notification names what is asked and the policy's reason.
+"waiting for an answer" notification names what is asked and the policy's reason.
 
 ## Cancellation
 

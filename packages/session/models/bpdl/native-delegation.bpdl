@@ -74,6 +74,24 @@ interface native-delegation {
         session_id: uuid,
         prompt: string,
         idempotency_key: string,
+        /// Hand the prompt to the child's running turn at its next step instead of queueing a
+        /// turn of its own; an idle child starts its next turn either way.
+        @default steer: bool,
+    }
+
+    /// Answer one pending permission request or question of a child. The host decides whether
+    /// the calling session may: it approves only what it could run itself without asking.
+    @strict
+    record native-respond-request {
+        session_id: uuid,
+        /// The pending interaction's `request_id`.
+        request_id: string,
+        /// The decision on a permission request.
+        @default approve: bool?,
+        /// Why a permission request is declined, for the child.
+        @default reason: string?,
+        /// The answer to a question, as the JSON its producer accepts.
+        @default response_json: string?,
     }
 
     /// Read children's latest results.
@@ -147,6 +165,10 @@ interface native-delegation {
         arguments_preview: string?,
         policy_reason: string?,
         @default resources: list<string>,
+        /// Schema of a question's request.
+        @default request_schema: string?,
+        /// A question's request as JSON, when it fits the bound.
+        @default request_json: string?,
     }
 
     /// One child as tools present it.
@@ -423,6 +445,9 @@ interface native-delegation {
 
     /// Block until children settle or the timeout passes.
     command wait(request: native-wait-request) -> native-summaries-response;
+
+    /// Answer a child's pending permission request or question.
+    command respond(request: native-respond-request) -> native-control-response;
 
     /// Interrupt a child.
     command interrupt(request: native-interrupt-request) -> native-control-response;
