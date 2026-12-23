@@ -82,9 +82,10 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.approvals.take(session)
     }
 
-    /// Whether a native foreground turn is running for `session`.
-    pub fn native_turn_running(&self, session: SessionId) -> bool {
-        self.activity.foreground(session)
+    /// Whether new input for `session` must wait: a native foreground turn is running, or its
+    /// native process is gone until the conversation is resumed.
+    pub fn holds_input(&self, session: SessionId) -> bool {
+        self.activity.holds_input(session)
     }
 
     /// Verify an admitted full owner while retaining a real canonical lease for the check.
@@ -539,8 +540,12 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             }
         }
         page.live = live;
-        self.activity
-            .observed(owner.session_id, &session.capabilities, &page.observations);
+        self.activity.observed(
+            owner.session_id,
+            &session.capabilities,
+            &page.observations,
+            &page.status,
+        );
         self.approvals
             .observed(owner.session_id, &page.observations, &host_decisions);
         if !page.live.is_empty() {

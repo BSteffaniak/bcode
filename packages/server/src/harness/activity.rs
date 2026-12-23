@@ -3,12 +3,13 @@
 //! Idle shutdown must never kill an active native turn or unsettled background work. The
 //! tracker is advanced after a submission receipt or an observation page has been committed,
 //! so it never runs ahead of canonical storage. It is conservative: unknown or overflowing
-//! evidence keeps a session busy, and only explicit native terminal or settlement evidence (or
-//! an acknowledged close) makes it idle again. It grants no authority and dispatches nothing.
+//! evidence keeps a session busy, and only explicit native terminal or settlement evidence, an
+//! acknowledged close, or a native connection reported as ended makes it idle again. It grants
+//! no authority and dispatches nothing.
 
 use bcode_harness_models::{
-    HarnessActivity, HarnessCapabilities, HarnessExecutionEvent, HarnessObservation,
-    HarnessObservationKind, HarnessSupportLevel,
+    HarnessActivity, HarnessCapabilities, HarnessConnectivity, HarnessExecutionEvent,
+    HarnessExecutionStatus, HarnessObservation, HarnessObservationKind, HarnessSupportLevel,
 };
 use bcode_session_models::SessionId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,22 +18,50 @@ use std::sync::Mutex;
 /// Background identities tracked per session before the session is pinned busy.
 const MAX_BACKGROUND_WORK: usize = 256;
 
+/// Unsettled background work a session's evidence names.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct BackgroundWork {
+    live: BTreeSet<String>,
+    /// More work was reported than is tracked; only settlement or close clears it.
+    saturated: bool,
+}
+
+impl BackgroundWork {
+    fn is_live(&self) -> bool {
+        self.saturated || !self.live.is_empty()
+    }
+
+    fn observe(&mut self, work_id: &str, ended: bool) {
+        if ended {
+            self.live.remove(work_id);
+        } else if self.live.len() < MAX_BACKGROUND_WORK {
+            self.live.insert(work_id.to_owned());
+        } else {
+            self.saturated = true;
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SessionActivity {
     foreground: bool,
     awaiting_settlement: bool,
-    background: BTreeSet<String>,
-    /// Background evidence overflowed; only settlement or close clears it.
-    saturated: bool,
+    background: BackgroundWork,
+    /// The native process is gone: nothing runs, and nothing can take input until the
+    /// conversation is resumed.
+    disconnected: bool,
 }
 
 impl SessionActivity {
     fn busy(&self) -> bool {
-        self.foreground || self.awaiting_settlement || self.saturated || !self.background.is_empty()
+        self.foreground || self.awaiting_settlement || self.background.is_live()
     }
 
     fn settle(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            disconnected: self.disconnected,
+            ..Self::default()
+        };
     }
 
     fn observe(&mut self, observation: &HarnessObservation, settlement_supported: bool) {
@@ -65,15 +94,7 @@ impl SessionActivity {
                         state,
                         ..
                     },
-            } => {
-                if state.is_terminal() {
-                    self.background.remove(work_id);
-                } else if self.background.len() < MAX_BACKGROUND_WORK {
-                    self.background.insert(work_id.clone());
-                } else {
-                    self.saturated = true;
-                }
-            }
+            } => self.background.observe(work_id, state.is_terminal()),
             _ => {}
         }
     }
@@ -98,10 +119,11 @@ impl NativeActivity {
         let Ok(mut sessions) = self.sessions.lock() else {
             return;
         };
-        // Only busy sessions are retained, so the map is bounded by live managed sessions.
+        // Only busy or disconnected sessions are retained, so the map is bounded by the
+        // sessions whose transport is not released yet.
         let entry = sessions.entry(session).or_default();
         apply(entry);
-        if !entry.busy() {
+        if *entry == SessionActivity::default() {
             sessions.remove(&session);
         }
     }
@@ -111,50 +133,60 @@ impl NativeActivity {
         self.update(session, |activity| activity.foreground = true);
     }
 
-    /// Advance from one committed observation page.
+    /// Advance from one committed observation page and the native status it reports.
     pub fn observed(
         &self,
         session: SessionId,
         capabilities: &HarnessCapabilities,
         observations: &[HarnessObservation],
+        status: &HarnessExecutionStatus,
     ) {
-        if observations.is_empty() {
-            return;
-        }
         let settlement_supported =
             capabilities.authoritative_settlement.support == HarnessSupportLevel::Supported;
         self.update(session, |activity| {
             for observation in observations {
                 activity.observe(observation, settlement_supported);
             }
+            match status.connectivity {
+                // No turn or background work outlives its native connection, and no further
+                // evidence can arrive to end them.
+                HarnessConnectivity::Disconnected => {
+                    activity.settle();
+                    activity.disconnected = true;
+                }
+                HarnessConnectivity::Connected => activity.disconnected = false,
+                HarnessConnectivity::Unknown => {}
+            }
         });
     }
 
     /// An acknowledged close released the native transport; no live work remains attached.
     pub fn closed(&self, session: SessionId) {
-        self.update(session, SessionActivity::settle);
+        self.update(session, |activity| *activity = SessionActivity::default());
     }
 
-    /// Whether `session` has a native foreground turn running, so new input must wait for it.
-    /// A poisoned tracker cannot prove the turn ended.
-    pub fn foreground(&self, session: SessionId) -> bool {
+    /// Whether new input for `session` must wait: a native foreground turn is running, or the
+    /// native process is gone and the conversation not yet resumed. A poisoned tracker cannot
+    /// prove either ended.
+    pub fn holds_input(&self, session: SessionId) -> bool {
         self.sessions.lock().map_or(true, |sessions| {
             sessions
                 .get(&session)
-                .is_some_and(|activity| activity.foreground)
+                .is_some_and(|activity| activity.foreground || activity.disconnected)
         })
     }
 
-    /// Number of managed sessions with live foreground or unsettled background work.
-    #[must_use]
     /// Whether `session` has live native work by its committed evidence. A poisoned tracker
     /// cannot prove idleness.
+    #[must_use]
     pub fn busy(&self, session: SessionId) -> bool {
         self.sessions.lock().map_or(true, |sessions| {
             sessions.get(&session).is_some_and(SessionActivity::busy)
         })
     }
 
+    /// Number of managed sessions with live foreground or unsettled background work.
+    #[must_use]
     pub fn busy_sessions(&self) -> usize {
         // A poisoned tracker cannot prove idleness.
         self.sessions.lock().map_or(1, |sessions| {
@@ -166,7 +198,9 @@ impl NativeActivity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_harness_models::{HarnessCompleteness, HarnessWorkState};
+    use bcode_harness_models::{
+        HarnessAttention, HarnessCompleteness, HarnessContinuation, HarnessWorkState,
+    };
 
     fn observation(kind: HarnessObservationKind) -> HarnessObservation {
         HarnessObservation {
@@ -176,6 +210,16 @@ mod tests {
             native_correlations: Vec::new(),
             completeness: HarnessCompleteness::Complete,
             kind,
+        }
+    }
+
+    const fn status(connectivity: HarnessConnectivity) -> HarnessExecutionStatus {
+        HarnessExecutionStatus {
+            connectivity,
+            activity: HarnessActivity::Unknown,
+            attention: HarnessAttention::Unknown,
+            continuation: HarnessContinuation::Unknown,
+            completeness: HarnessCompleteness::Partial,
         }
     }
 
@@ -220,19 +264,20 @@ mod tests {
         let session = SessionId::new();
         let other = SessionId::new();
         let caps = capabilities(HarnessSupportLevel::Supported);
-        assert!(!activity.foreground(session));
+        assert!(!activity.holds_input(session));
         activity.submitted(session);
-        assert!(activity.foreground(session));
-        assert!(!activity.foreground(other));
+        assert!(activity.holds_input(session));
+        assert!(!activity.holds_input(other));
         activity.observed(
             session,
             &caps,
             &[observation(HarnessObservationKind::Result {
                 text: "done".into(),
             })],
+            &status(HarnessConnectivity::Connected),
         );
         // Awaiting settlement or background work does not hold the next message.
-        assert!(!activity.foreground(session));
+        assert!(!activity.holds_input(session));
         assert_eq!(activity.busy_sessions(), 1);
     }
 
@@ -250,6 +295,7 @@ mod tests {
                 text: "partial".into(),
                 segment_id: None,
             })],
+            &status(HarnessConnectivity::Connected),
         );
         assert_eq!(
             activity.busy_sessions(),
@@ -262,6 +308,7 @@ mod tests {
             &[observation(HarnessObservationKind::Result {
                 text: "done".into(),
             })],
+            &status(HarnessConnectivity::Connected),
         );
         assert_eq!(activity.busy_sessions(), 0);
     }
@@ -281,9 +328,15 @@ mod tests {
                     text: "done".into(),
                 }),
             ],
+            &status(HarnessConnectivity::Connected),
         );
         assert_eq!(activity.busy_sessions(), 1, "background work is unsettled");
-        activity.observed(session, &caps, &[background(HarnessWorkState::Completed)]);
+        activity.observed(
+            session,
+            &caps,
+            &[background(HarnessWorkState::Completed)],
+            &status(HarnessConnectivity::Connected),
+        );
         assert_eq!(activity.busy_sessions(), 1, "settlement is still awaited");
         activity.observed(
             session,
@@ -291,6 +344,7 @@ mod tests {
             &[observation(HarnessObservationKind::Settlement {
                 native_turn_id: "turn".into(),
             })],
+            &status(HarnessConnectivity::Connected),
         );
         assert_eq!(activity.busy_sessions(), 0);
     }
@@ -302,5 +356,53 @@ mod tests {
         activity.submitted(session);
         activity.closed(session);
         assert_eq!(activity.busy_sessions(), 0);
+    }
+
+    #[test]
+    fn a_dead_native_process_ends_all_work_but_takes_no_input_until_resumed() {
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        let caps = capabilities(HarnessSupportLevel::Supported);
+        activity.submitted(session);
+        activity.observed(
+            session,
+            &caps,
+            &[background(HarnessWorkState::Running)],
+            &status(HarnessConnectivity::Unknown),
+        );
+        assert!(
+            activity.busy(session),
+            "an unknown connection proves nothing"
+        );
+        // The process died mid-turn: its last page carries no terminal evidence, and may
+        // carry none at all.
+        activity.observed(
+            session,
+            &caps,
+            &[],
+            &status(HarnessConnectivity::Disconnected),
+        );
+        assert!(!activity.busy(session));
+        assert_eq!(activity.busy_sessions(), 0);
+        assert!(activity.holds_input(session));
+        // Releasing the dead transport lets the resumed conversation take the held input.
+        activity.closed(session);
+        assert!(!activity.holds_input(session));
+    }
+
+    #[test]
+    fn a_reconnected_native_process_takes_input_again() {
+        let activity = NativeActivity::default();
+        let session = SessionId::new();
+        let caps = capabilities(HarnessSupportLevel::Supported);
+        activity.observed(
+            session,
+            &caps,
+            &[],
+            &status(HarnessConnectivity::Disconnected),
+        );
+        assert!(activity.holds_input(session));
+        activity.observed(session, &caps, &[], &status(HarnessConnectivity::Connected));
+        assert!(!activity.holds_input(session));
     }
 }

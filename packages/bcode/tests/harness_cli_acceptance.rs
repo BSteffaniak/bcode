@@ -821,10 +821,7 @@ impl Cli {
             while runtime.block_on(bcode_daemon_lifecycle::classify_daemon_record(&record))
                 != bcode_daemon_lifecycle::DaemonRecordClassification::UnreachableStale
             {
-                assert!(
-                    Instant::now() < deadline,
-                    "daemon did not exit after graceful stop"
-                );
+                assert!(Instant::now() < deadline, "daemon did not exit");
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -1323,6 +1320,88 @@ fn clean_daemon_restart_recovers_released_session_and_admits_next_turn() {
         stale.value
     );
     assert!(!cli.native.join("turn-3.effect").exists());
+    cli.stop();
+}
+
+/// A native process that dies mid-turn reports no end of that turn. Its daemon must still
+/// release the transport and stop when idle, and input sent meanwhile waits for the resumed
+/// conversation instead of going to the dead process.
+#[test]
+fn a_native_process_that_dies_mid_turn_lets_its_daemon_stop_and_keeps_queued_input() {
+    let cli = Cli::new("multi_turn");
+    let mut settings = std::fs::read_to_string(&cli.config).unwrap();
+    settings.push_str("\n[daemon]\nidle_shutdown_after_secs = 15\n");
+    std::fs::write(&cli.config, settings).unwrap();
+    let (confirmed, mut after) = cli.confirmed_first_turn();
+    std::fs::write(cli.native.join("crash-on"), "turn-2").unwrap();
+    let crashed = cli.send_turn(
+        &confirmed,
+        "turn-2",
+        "submit-2",
+        "55555555-5555-4555-8555-000000000002",
+    );
+    assert_eq!(
+        crashed.value["kind"]["kind"], "receipt",
+        "{}",
+        crashed.value
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let page = cli.observe(&confirmed, after.as_deref());
+        if page["status"]["connectivity"] == "disconnected" {
+            break;
+        }
+        after = page["next_after"].as_str().map(str::to_owned);
+        assert!(
+            Instant::now() < deadline,
+            "the dead native process must be reported; last page={page}"
+        );
+    }
+    let records = bcode_daemon_lifecycle::read_records(&cli.root.path().join("state"));
+    assert!(!records.is_empty(), "the daemon must still be registered");
+    let held = cli.send_turn(
+        &confirmed,
+        "turn-3",
+        "submit-3",
+        "55555555-5555-4555-8555-000000000003",
+    );
+    assert_eq!(
+        held.value["kind"]["response"]["state"], "accepted",
+        "input for a dead native process must be queued: {} {}",
+        held.value, held.output
+    );
+    Cli::await_exit(records);
+    assert!(!cli.native.join("turn-3.effect").exists());
+
+    let restarted = cli.run(&cli.config, &["server", "start"]);
+    assert!(restarted.ok, "daemon restart failed: {}", restarted.output);
+    let recovered = cli.run(
+        &cli.config,
+        &[
+            "harness",
+            "recover",
+            SESSION,
+            "--instance",
+            "offline-claude",
+            "--generation",
+            "1",
+            "--recovery-id",
+            "recover-after-native-exit",
+        ],
+    );
+    assert_eq!(
+        recovered.value["kind"]["kind"], "opened",
+        "value={} output={}",
+        recovered.value, recovered.output
+    );
+    let resumed = json!({"state":"confirmed","session":recovered.value["kind"]["response"]});
+    let _ = cli.await_terminal(&resumed, None, "submit-3");
+    assert!(cli.native.join("turn-3.effect").exists());
+    assert!(!cli.native.join("turn-3.duplicate").exists());
+    assert!(
+        !cli.native.join("turn-2.duplicate").exists(),
+        "the interrupted input must not be replayed"
+    );
     cli.stop();
 }
 

@@ -1287,8 +1287,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         Ok(())
     }
 
-    /// Hold next-turn input while the native agent is mid-turn, or while earlier input still
-    /// waits, so input is taken in order instead of being refused as a conflict. A held
+    /// Hold next-turn input while the native agent is mid-turn or its process is gone, or while
+    /// earlier input still waits, so input is taken in order instead of being refused as a conflict. A held
     /// submission claims nothing yet: its later delivery claims exactly these identities.
     async fn hold_while_busy(
         &self,
@@ -1317,7 +1317,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             .iter()
             .any(|input| input.submission_id == submission.submission_id)
         {
-            if held.is_empty() && !self.runtime.native_turn_running(owner.session_id) {
+            if held.is_empty() && !self.runtime.holds_input(owner.session_id) {
                 return Ok(None);
             }
             if let Ok(mut empty) = self.empty_queues.lock() {
@@ -1509,7 +1509,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         caller: &ManagedCaller,
         session_id: SessionId,
     ) -> Result<bool, ManagedHarnessError> {
-        if self.runtime.native_turn_running(session_id)
+        if self.runtime.holds_input(session_id)
             || self
                 .empty_queues
                 .lock()
