@@ -1,0 +1,140 @@
+/// Remote machines from one service. A provider plugin adapts its service to this contract; the
+/// machine commands, naming, setup and waiting are the same for every provider.
+plugin bcode.machines version 1;
+
+capability MACHINES = bcode.machines.manage;
+
+/// One service's machines. Every operation returns promptly: a caller that needs a state asks
+/// with `get` until it is reached. A provider only shows and changes machines that were created
+/// through it, never others of the same account.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-provider {
+    /// What the provider is and whether it can be used now.
+    record machine-provider-info {
+        /// Short name the user selects the provider by.
+        provider_id: string,
+        /// Name shown to the user.
+        display_name: string,
+        /// What the user has to do before the provider can be used. Absent when it is ready.
+        @default problem: string?,
+    }
+
+    /// Where a machine is in its life.
+    enum machine-state {
+        /// Not yet usable, or usable but still slow because its disk is arriving.
+        starting,
+        /// Ready to use.
+        running,
+        /// Shutting down.
+        stopping,
+        /// Off, with its disk kept.
+        stopped,
+        /// Unusable. `detail` says why.
+        failed,
+    }
+
+    /// One machine.
+    record machine {
+        /// The provider's own identifier.
+        id: string,
+        /// Name chosen at creation.
+        name: string,
+        /// Where it is in its life.
+        state: machine-state,
+        /// One line about the state, when there is more to say.
+        @default detail: string?,
+        /// Absolute UNIX-seconds time at which it stops by itself.
+        @default stops_at: u64?,
+        /// The provider's name for its size.
+        @default size: string?,
+    }
+
+    /// What to create.
+    @strict
+    record machine-create-request {
+        /// Name of the machine.
+        name: string,
+        /// Machine whose disk to copy, by the provider's identifier. The provider's plain system
+        /// otherwise.
+        @default copy_of: string?,
+        /// The provider's name for a size. Its ordinary size otherwise.
+        @default size: string?,
+        /// Seconds until it stops by itself.
+        lifetime_seconds: u64,
+    }
+
+    /// Names one machine.
+    @strict
+    record machine-request {
+        /// The provider's own identifier.
+        id: string,
+    }
+
+    /// A new time limit for a machine.
+    @strict
+    record machine-extend-request {
+        /// The provider's own identifier.
+        id: string,
+        /// Seconds from now until it stops by itself.
+        lifetime_seconds: u64,
+    }
+
+    /// Which kind of command is needed.
+    @strict
+    record machine-command-request {
+        /// The provider's own identifier.
+        id: string,
+        /// Whether the remote command gets a terminal.
+        @default terminal: bool,
+    }
+
+    /// A local program that reaches the machine. With one more argument, a POSIX shell command
+    /// line, it runs that on the machine; without one it opens a shell there. Input and output
+    /// pass through, and it succeeds exactly when the remote command does.
+    record machine-command {
+        /// Local program.
+        program: string,
+        /// Its arguments.
+        args: list<string>,
+    }
+
+    /// Confirms a deletion.
+    record machine-deleted {
+        /// The provider's own identifier.
+        id: string,
+    }
+
+    /// The provider's machines.
+    record machine-list {
+        /// Every machine created through the provider, in any state.
+        machines: list<machine>,
+    }
+
+    /// What the provider is and whether it can be used now.
+    command describe() -> machine-provider-info;
+
+    /// Every machine created through this provider.
+    command list-machines() -> machine-list;
+
+    /// One machine as it is now. The error `machine_not_found` means it no longer exists.
+    command get(request: machine-request) -> machine;
+
+    /// Begin creating a machine. It carries none of the account's own secrets.
+    command create(request: machine-create-request) -> machine;
+
+    /// Set when a running machine stops by itself.
+    command extend(request: machine-extend-request) -> machine;
+
+    /// Begin starting a stopped machine.
+    command start(request: machine-extend-request) -> machine;
+
+    /// Begin stopping a machine, keeping its disk.
+    command stop(request: machine-request) -> machine;
+
+    /// Delete a machine and its disk. Deleting one that no longer exists succeeds.
+    command delete(request: machine-request) -> machine-deleted;
+
+    /// How to run commands on a machine.
+    command reach(request: machine-command-request) -> machine-command;
+}

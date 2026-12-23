@@ -1,0 +1,10 @@
+id      = "bcode.machines"
+name    = "Bcode Machines"
+version = "0.0.1"
+
+categories = ["remote"]
+
+[runtime]
+abi_version = 5
+library     = "libbcode_machines_plugin.dylib"
+type        = "native"

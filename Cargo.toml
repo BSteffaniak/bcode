@@ -4,6 +4,7 @@ members = [
     "packages/atlas",
     "packages/atlas/models",
     "packages/harness/models",
+    "packages/machines/models",
     "packages/claude-code",
     "plugins/antigravity-harness-plugin",
     "plugins/claude-code-plugin",
@@ -48,6 +49,8 @@ members = [
     "plugins/openai-compatible-provider-plugin",
     "plugins/auth-broker-plugin",
     "plugins/auth-broker-provider-plugin",
+    "plugins/boat-plugin",
+    "plugins/machines-plugin",
     "plugins/opencode-session-import-plugin",
     "plugins/pi-session-import-plugin",
     "plugins/sdk-session-import-plugin",
@@ -279,6 +282,7 @@ bcode_auth_broker_plugin                = { version = "0.0.1-alpha.1", default-f
 bcode_auth_broker_provider_plugin       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/auth-broker-provider-plugin" }
 bcode_bedrock_provider_plugin           = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/bedrock-provider-plugin" }
 bcode_blims_plugin                      = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/blims-plugin" }
+bcode_boat_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/boat-plugin" }
 bcode_bpdl_build                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bpdl-build" }
 bcode_build_info                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/build-info" }
 bcode_bundled_plugins                   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/bundled-plugins" }
@@ -334,6 +338,8 @@ bcode_jev_provider_plugin               = { version = "0.0.1-alpha.1", default-f
 bcode_keymap                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/keymap" }
 bcode_keymap_models                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/keymap/models" }
 bcode_loop_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/loop-plugin" }
+bcode_machine_models                    = { version = "0.0.1-alpha.1", default-features = false, path = "packages/machines/models" }
+bcode_machines_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/machines-plugin" }
 bcode_markdown_render                   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/markdown-render" }
 bcode_metrics                           = { version = "0.0.1-alpha.1", default-features = false, path = "packages/metrics" }
 bcode_metrics_plugin                    = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/metrics-plugin" }

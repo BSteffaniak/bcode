@@ -1,0 +1,34 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Commands for running Bcode on remote machines from any provider"
+edition     = { workspace = true }
+keywords    = ["bcode", "machine", "remote", "plugin"]
+license     = { workspace = true }
+name        = "bcode_machines_plugin"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+bcode_client         = { workspace = true }
+bcode_config         = { workspace = true }
+bcode_machine_models = { workspace = true }
+bcode_plugin_sdk     = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
+clap                 = { workspace = true, features = ["derive", "std"] }
+serde                = { workspace = true, features = ["derive", "std"] }
+serde_json           = { workspace = true }
+tokio                = { workspace = true, features = ["io-util", "process", "time"] }
+toml                 = { workspace = true, features = ["parse"] }
+
+[features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
+default          = []
+dynamic-backend  = []
+dynamic-frontend = []
+fail-on-warnings = []

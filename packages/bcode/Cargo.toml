@@ -214,6 +214,10 @@ static-bundled-blims-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-blims-plugin",
 ]
+static-bundled-boat-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-boat-plugin",
+]
 static-bundled-claude-code-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-claude-code-plugin",
@@ -264,6 +268,10 @@ static-bundled-filesystem-plugin = [
 static-bundled-git-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-git-plugin",
+]
+static-bundled-machines-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-machines-plugin",
 ]
 static-bundled-page-plugin = [
     "bundled-plugins",

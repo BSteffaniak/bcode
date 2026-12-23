@@ -1,0 +1,431 @@
+//! The `boat` command's operations.
+use bcode_machine_models::{
+    Machine, MachineCommand, MachineCreateRequest, MachineProviderInfo, MachineState,
+};
+use serde::Deserialize;
+use std::{
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+/// Marks the sandboxes made through this provider; it never touches others.
+const LABEL: (&str, &str) = ("bcode", "machine");
+const NOT_FOUND: &str = "machine_not_found";
+
+/// Why an operation failed.
+#[derive(Debug)]
+pub struct Failure {
+    /// Stable identifier.
+    pub code: &'static str,
+    /// What happened, for the user.
+    pub message: String,
+}
+
+impl Failure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn unexpected() -> Self {
+        Self::new("boat_failed", "the boat command gave an unexpected answer")
+    }
+}
+
+/// The installed `boat` command.
+pub struct Boat {
+    program: PathBuf,
+}
+
+impl Default for Boat {
+    fn default() -> Self {
+        Self {
+            program: "boat".into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Sandbox {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    state: String,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    /// False while a copied disk is still arriving; everything that reads it is slow until then.
+    #[serde(default)]
+    hydrated: Option<bool>,
+    #[serde(default)]
+    archive_after: Option<String>,
+    #[serde(default, rename = "type")]
+    size: Option<String>,
+    #[serde(default)]
+    labels: std::collections::BTreeMap<String, String>,
+}
+
+impl Sandbox {
+    fn is_machine(&self) -> bool {
+        self.labels
+            .get(LABEL.0)
+            .is_some_and(|value| value == LABEL.1)
+    }
+
+    fn machine(self) -> Machine {
+        let (state, detail) = match self.state.as_str() {
+            "ready" | "idle" | "running" if self.hydrated == Some(false) => (
+                MachineState::Starting,
+                Some("its disk is still being copied".to_owned()),
+            ),
+            "ready" | "idle" | "running" => (MachineState::Running, None),
+            "stopping" => (MachineState::Stopping, None),
+            "stopped" => (MachineState::Stopped, None),
+            "error" | "failed" => (
+                MachineState::Failed,
+                self.error.map(|error| {
+                    error
+                        .as_str()
+                        .map_or_else(|| error.to_string(), str::to_owned)
+                }),
+            ),
+            _ => (MachineState::Starting, None),
+        };
+        Machine {
+            name: self.name.unwrap_or_else(|| self.id.clone()),
+            id: self.id,
+            state,
+            detail,
+            stops_at: self.archive_after.as_deref().and_then(unix_seconds),
+            size: self.size,
+        }
+    }
+}
+
+impl Boat {
+    pub fn describe(&self) -> MachineProviderInfo {
+        MachineProviderInfo {
+            provider_id: "boat".to_owned(),
+            display_name: "boat.dev".to_owned(),
+            problem: self.list().err().map(|failure| failure.message),
+        }
+    }
+
+    pub fn list(&self) -> Result<Vec<Machine>, Failure> {
+        #[derive(Deserialize)]
+        struct Listing {
+            sandboxes: Vec<Sandbox>,
+        }
+        let output = self.run(&["list", "--label", &label()])?;
+        let listing: Listing = serde_json::from_str(&output).map_err(|_| Failure::unexpected())?;
+        Ok(listing
+            .sandboxes
+            .into_iter()
+            .filter(Sandbox::is_machine)
+            .map(Sandbox::machine)
+            .collect())
+    }
+
+    pub fn get(&self, id: &str) -> Result<Machine, Failure> {
+        #[derive(Deserialize)]
+        struct Info {
+            sandbox: Sandbox,
+        }
+        let output = self.run(&["info", checked(id)?])?;
+        let info: Info = serde_json::from_str(&output).map_err(|_| Failure::unexpected())?;
+        if !info.sandbox.is_machine() {
+            return Err(Failure::new(
+                NOT_FOUND,
+                "that sandbox was not created by Bcode",
+            ));
+        }
+        Ok(info.sandbox.machine())
+    }
+
+    pub fn create(&self, request: &MachineCreateRequest) -> Result<Machine, Failure> {
+        let lifetime = request.lifetime_seconds.to_string();
+        let label = label();
+        let mut args = Vec::new();
+        if let Some(source) = &request.copy_of {
+            self.get(source)?;
+            args.extend(["fork", source.as_str()]);
+        } else {
+            // With a count, the command returns without waiting for the sandbox.
+            args.extend(["new", "--count", "1", "--name", &request.name]);
+        }
+        args.extend(["--no-env", "--ttl", &lifetime, "--label", &label]);
+        if let Some(size) = &request.size {
+            args.extend(["--type", size]);
+        }
+        let id = created(&self.run(&args)?).ok_or_else(Failure::unexpected)?;
+        if request.copy_of.is_some() {
+            // A copy cannot be named as it is made.
+            self.run(&["rename", &id, &request.name])?;
+        }
+        self.get(&id)
+    }
+
+    pub fn extend(&self, id: &str, seconds: u64) -> Result<Machine, Failure> {
+        self.get(id)?;
+        self.run(&["extend", id, "--ttl", &seconds.to_string()])?;
+        self.get(id)
+    }
+
+    pub fn start(&self, id: &str, seconds: u64) -> Result<Machine, Failure> {
+        self.get(id)?;
+        self.run(&["resume", id, "--no-wait", "--ttl", &seconds.to_string()])?;
+        self.get(id)
+    }
+
+    pub fn stop(&self, id: &str) -> Result<Machine, Failure> {
+        self.get(id)?;
+        self.run(&["stop", id])?;
+        self.get(id)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), Failure> {
+        match self.get(id) {
+            Err(failure) if failure.code == NOT_FOUND => Ok(()),
+            Err(failure) => Err(failure),
+            Ok(_) => self.run(&["delete", id, "--yes"]).map(drop),
+        }
+    }
+
+    pub fn reach(&self, id: &str, terminal: bool) -> Result<MachineCommand, Failure> {
+        self.get(id)?;
+        let mut args = vec!["ssh".to_owned(), "--no-update".to_owned()];
+        if terminal {
+            args.push("--tty".to_owned());
+        }
+        args.push(id.to_owned());
+        Ok(MachineCommand {
+            program: self.program.display().to_string(),
+            args,
+        })
+    }
+
+    /// Run one operation and return what it prints.
+    fn run(&self, args: &[&str]) -> Result<String, Failure> {
+        let output = Command::new(&self.program)
+            .args(args)
+            .arg("--json")
+            // Updates would replace the program behind a package manager's back.
+            .env("BOAT_NO_UPDATE", "1")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| {
+                Failure::new(
+                    "boat_missing",
+                    "install the boat command and sign in with `boat login`",
+                )
+            })?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        if output.status.success() {
+            return Ok(text);
+        }
+        let error = text
+            .lines()
+            .rev()
+            .chain(String::from_utf8_lossy(&output.stderr).lines().rev())
+            .find_map(|line| serde_json::from_str::<Refusal>(line).ok());
+        Err(match error {
+            Some(refusal) if refusal.code.as_deref() == Some("not_found") => {
+                Failure::new(NOT_FOUND, "that machine no longer exists")
+            }
+            Some(refusal) => Failure::new("boat_failed", refusal.error),
+            None => Failure::new("boat_failed", format!("boat {} failed", args[0])),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    #[serde(default)]
+    code: Option<String>,
+    error: String,
+}
+
+fn label() -> String {
+    format!("{}={}", LABEL.0, LABEL.1)
+}
+
+/// An identifier that cannot be taken for an option or one of the command's special names.
+fn checked(id: &str) -> Result<&str, Failure> {
+    let valid = id.strip_prefix("bx_").is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    valid
+        .then_some(id)
+        .ok_or_else(|| Failure::new(NOT_FOUND, "that is not a boat.dev machine"))
+}
+
+/// The new sandbox's identifier, from event lines or one object.
+fn created(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .chain(serde_json::from_str(output).ok())
+        .flat_map(|value| {
+            [&value["id"], &value["sandbox"]["id"]]
+                .into_iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .find(|id| checked(id).is_ok())
+}
+
+/// UNIX seconds of a UTC time such as `2026-12-24T00:14:26.369Z`.
+fn unix_seconds(time: &str) -> Option<u64> {
+    let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
+    let mut date = date.splitn(3, '-').map(|part| part.parse::<u64>().ok());
+    let (year, month, day) = (date.next()??, date.next()??, date.next()??);
+    let mut clock = clock.split('.').next()?.splitn(3, ':');
+    let mut unit = || clock.next()?.parse::<u64>().ok();
+    let (hours, minutes, seconds) = (unit()?, unit()?, unit()?);
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days since 1970 of a proleptic Gregorian date, with years counted from March.
+    let years = if month <= 2 { year - 1 } else { year };
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = years * 365 + years / 4 - years / 100 + years / 400 + day_of_year - 719_468;
+    Some(days * 86_400 + hours * 3_600 + minutes * 60 + seconds)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// A `boat` that logs its arguments and answers from `script`.
+    fn fake(script: &str) -> (Boat, tempfile::TempDir) {
+        let directory = tempfile::tempdir().expect("directory");
+        let program = directory.path().join("boat");
+        let log = directory.path().join("log");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", log.display()),
+        )
+        .expect("script");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("permissions");
+        (Boat { program }, directory)
+    }
+
+    fn calls(directory: &tempfile::TempDir) -> Vec<String> {
+        std::fs::read_to_string(directory.path().join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const INFO: &str = r#"
+case "$1" in
+info) case "$2" in
+  bx_mine) echo '{"sandbox":{"id":"bx_mine","name":"work","state":"idle","hydrated":true,"archiveAfter":"2026-12-24T00:14:26.369Z","type":"small","labels":{"bcode":"machine"}}}';;
+  bx_copy) echo '{"sandbox":{"id":"bx_copy","name":"copy","state":"idle","hydrated":false,"labels":{"bcode":"machine"}}}';;
+  bx_other) echo '{"sandbox":{"id":"bx_other","name":"personal","state":"idle","labels":{}}}';;
+  *) echo '{"code":"not_found","error":"not found (404)","event":"error","status":404}'; exit 1;;
+  esac;;
+new) echo '{"event":"created","id":"bx_mine","ttlSeconds":60}'; echo '{"event":"ready","id":"bx_mine"}';;
+fork) echo '{"sandbox":{"id":"bx_copy"}}';;
+*) echo '{}';;
+esac"#;
+
+    fn request(copy_of: Option<&str>) -> MachineCreateRequest {
+        MachineCreateRequest {
+            name: "work".into(),
+            copy_of: copy_of.map(str::to_owned),
+            size: None,
+            lifetime_seconds: 60,
+        }
+    }
+
+    #[test]
+    fn a_new_machine_is_labelled_and_carries_no_account_secrets() {
+        let (boat, directory) = fake(INFO);
+        let machine = boat.create(&request(None)).expect("created");
+        assert_eq!(machine.name, "work");
+        assert_eq!(machine.state, MachineState::Running);
+        assert_eq!(machine.stops_at, Some(1_798_071_266));
+        assert_eq!(
+            calls(&directory)[0],
+            "new --count 1 --name work --no-env --ttl 60 --label bcode=machine --json"
+        );
+    }
+
+    #[test]
+    fn a_copy_is_named_and_starts_until_its_disk_has_arrived() {
+        let (boat, directory) = fake(INFO);
+        let machine = boat.create(&request(Some("bx_mine"))).expect("copied");
+        assert_eq!(machine.state, MachineState::Starting);
+        let calls = calls(&directory);
+        assert_eq!(
+            calls[1],
+            "fork bx_mine --no-env --ttl 60 --label bcode=machine --json"
+        );
+        assert_eq!(calls[2], "rename bx_copy work --json");
+    }
+
+    #[test]
+    fn sandboxes_made_elsewhere_are_never_touched() {
+        let (boat, directory) = fake(INFO);
+        for id in ["bx_other", "self", "--all", "bx_"] {
+            assert_eq!(boat.stop(id).expect_err("refused").code, NOT_FOUND);
+            assert_eq!(boat.reach(id, false).expect_err("refused").code, NOT_FOUND);
+            boat.delete(id).expect("nothing to delete");
+            let copy = boat.create(&request(Some(id))).expect_err("refused");
+            assert_eq!(copy.code, NOT_FOUND);
+        }
+        assert!(
+            calls(&directory)
+                .iter()
+                .all(|call| call == "info bx_other --json")
+        );
+    }
+
+    #[test]
+    fn deleting_and_reaching_name_the_machine() {
+        let (boat, directory) = fake(INFO);
+        boat.delete("bx_gone").expect("already gone");
+        boat.delete("bx_mine").expect("deleted");
+        assert_eq!(
+            calls(&directory),
+            [
+                "info bx_gone --json",
+                "info bx_mine --json",
+                "delete bx_mine --yes --json"
+            ]
+        );
+        let command = boat.reach("bx_mine", true).expect("command");
+        assert_eq!(command.args, ["ssh", "--no-update", "--tty", "bx_mine"]);
+    }
+
+    #[test]
+    fn a_missing_or_signed_out_command_explains_itself() {
+        let missing = Boat {
+            program: "/nonexistent/boat".into(),
+        };
+        let problem = missing.describe().problem.expect("problem");
+        assert!(problem.contains("boat login"));
+        let (signed_out, _directory) =
+            fake(r#"echo '{"error":"not signed in. run `boat login`","event":"error"}'; exit 1"#);
+        assert_eq!(
+            signed_out.describe().problem.as_deref(),
+            Some("not signed in. run `boat login`")
+        );
+        let (ready, _directory) = fake(r#"echo '{"sandboxes":[]}'"#);
+        assert_eq!(ready.describe().problem, None);
+    }
+
+    #[test]
+    fn times_convert_to_unix_seconds() {
+        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_seconds("2000-02-29T12:00:00.5Z"), Some(951_825_600));
+        assert_eq!(unix_seconds("yesterday"), None);
+    }
+}

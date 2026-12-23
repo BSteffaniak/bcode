@@ -1817,6 +1817,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_boat_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_machine_models",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "futures 0.3.34",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "bcode_bpdl_build"
 version = "0.0.1-alpha.1"
 dependencies = [
@@ -1843,6 +1856,7 @@ dependencies = [
  "bcode_auth_broker_provider_plugin",
  "bcode_bedrock_provider_plugin",
  "bcode_blims_plugin",
+ "bcode_boat_plugin",
  "bcode_claude_code_plugin",
  "bcode_code_review_models",
  "bcode_code_review_plugin",
@@ -1865,6 +1879,7 @@ dependencies = [
  "bcode_inbox_plugin",
  "bcode_jev_provider_plugin",
  "bcode_loop_plugin",
+ "bcode_machines_plugin",
  "bcode_metrics_plugin",
  "bcode_model",
  "bcode_model_plugin",
@@ -3005,6 +3020,32 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "bcode_machine_models"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_bpdl_build",
+ "bmux_ipc",
+ "bmux_plugin_sdk",
+ "serde",
+]
+
+[[package]]
+name = "bcode_machines_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_client",
+ "bcode_config",
+ "bcode_machine_models",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

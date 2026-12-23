@@ -1,0 +1,18 @@
+id      = "bcode.boat"
+name    = "Bcode boat.dev Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Remote machines on boat.dev"
+interface_id = "machine-provider/v1"
+name         = "boat.dev Machines"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_boat_plugin.dylib"
+type        = "native"

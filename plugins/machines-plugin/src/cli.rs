@@ -1,0 +1,439 @@
+//! The `bcode machine` commands.
+use crate::{
+    config::MachinesConfig,
+    providers::{self, Provider},
+    setup,
+};
+use bcode_client::BcodeClient;
+use bcode_machine_models::{Machine, MachineCreateRequest, MachineState};
+use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const DEFAULT_HOURS: f64 = 2.0;
+const POLL: Duration = Duration::from_secs(3);
+/// Copying a large disk takes minutes.
+const START_LIMIT: Duration = Duration::from_mins(20);
+
+#[derive(Debug, Parser)]
+#[command(name = "machine", about = "Run Bcode on remote machines")]
+struct Cli {
+    #[command(subcommand)]
+    command: Operation,
+}
+
+#[derive(Debug, Subcommand)]
+enum Operation {
+    /// Create a machine, wait for it and set it up.
+    Create(Create),
+    /// Show the machines of every provider.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open Bcode on a machine, in this terminal.
+    Open {
+        name: String,
+        /// Directory on the machine.
+        directory: Option<String>,
+    },
+    /// Open a shell on a machine.
+    Shell { name: String },
+    /// Run a command on a machine. One argument is a shell command line.
+    Run {
+        name: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Start a stopped machine and wait for it.
+    Start {
+        name: String,
+        /// Hours until it stops by itself.
+        #[arg(long)]
+        hours: Option<f64>,
+    },
+    /// Set how long a machine stays on from now.
+    Extend {
+        name: String,
+        #[arg(long)]
+        hours: f64,
+    },
+    /// Stop a machine. Its disk is kept.
+    Stop { name: String },
+    /// Set a machine up again, giving it a new identity at the broker.
+    Setup { name: String },
+    /// End a machine's access and delete it with its disk.
+    Delete { name: String },
+}
+
+#[derive(Debug, Args)]
+struct Create {
+    name: String,
+    /// Machine whose disk to copy.
+    #[arg(long, value_name = "NAME")]
+    copy_of: Option<String>,
+    /// Start from the provider's plain system, whatever the configuration says.
+    #[arg(long, conflicts_with = "copy_of")]
+    plain: bool,
+    /// Provider to create it with.
+    #[arg(long)]
+    provider: Option<String>,
+    /// The provider's name for a size.
+    #[arg(long)]
+    size: Option<String>,
+    /// Hours until it stops by itself [default: 2].
+    #[arg(long)]
+    hours: Option<f64>,
+    /// Leave the machine as the provider made it.
+    #[arg(long)]
+    no_setup: bool,
+}
+
+/// The command contribution for statically linked hosts.
+#[must_use]
+pub fn registration() -> StaticCliRegistration {
+    StaticCliRegistration {
+        requires_daemon: |_| true,
+        command: Cli::command,
+        invoke,
+        invoke_with_execution: None,
+    }
+}
+
+fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
+    Box::pin(async move {
+        let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
+        run(cli.command).await?;
+        Ok(StaticCliOutcome::default())
+    })
+}
+
+async fn run(command: Operation) -> Result<(), String> {
+    let config = MachinesConfig::load()?;
+    // Nothing here submits model work, so the caller's account selection is irrelevant.
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let providers = providers::all(&client).await?;
+    match command {
+        Operation::Create(arguments) => create(&providers, &config, arguments).await,
+        Operation::List { json } => list(&providers, json).await,
+        Operation::Open { name, directory } => {
+            let command = open_command(directory.as_deref());
+            attach(&providers, &name, true, Some(&command)).await
+        }
+        Operation::Shell { name } => attach(&providers, &name, true, None).await,
+        Operation::Run { name, command } => {
+            attach(&providers, &name, false, Some(&command_line(&command))).await
+        }
+        Operation::Start { name, hours } => {
+            let (provider, machine) = find(&providers, &name).await?;
+            let lifetime = lifetime(hours.or(config.hours))?;
+            let machine = provider.start(&machine.id, lifetime).await?;
+            wait(provider, machine).await.map(drop)
+        }
+        Operation::Extend { name, hours } => {
+            let (provider, machine) = find(&providers, &name).await?;
+            provider
+                .extend(&machine.id, lifetime(Some(hours))?)
+                .await
+                .map(drop)
+        }
+        Operation::Stop { name } => {
+            let (provider, machine) = find(&providers, &name).await?;
+            provider.stop(&machine.id).await.map(drop)
+        }
+        Operation::Setup { name } => {
+            let (provider, machine) = find(&providers, &name).await?;
+            setup::prepare(provider, &machine, &config).await
+        }
+        Operation::Delete { name } => {
+            let (provider, machine) = find(&providers, &name).await?;
+            // Access ends first, so that a failed deletion cannot leave a machine signed in.
+            setup::disconnect(&machine, &config).await?;
+            provider.delete(&machine.id).await
+        }
+    }
+}
+
+async fn create(
+    providers: &[Provider<'_>],
+    config: &MachinesConfig,
+    arguments: Create,
+) -> Result<(), String> {
+    let Create {
+        name,
+        copy_of,
+        plain,
+        provider,
+        size,
+        hours,
+        no_setup,
+    } = arguments;
+    check_name(&name)?;
+    let lifetime_seconds = lifetime(hours.or(config.hours))?;
+    let source = copy_of.or_else(|| config.copy_of.clone().filter(|_| !plain));
+    let named = provider.as_deref().or(config.provider.as_deref());
+    // A copy has to be made where the original is.
+    let (provider, copy_of) = match source {
+        Some(source) => {
+            let (owner, machine) = find(providers, &source).await?;
+            if named.is_some_and(|named| named != owner.info.provider_id) {
+                return Err(format!(
+                    "{source} is on {}, and copies stay with their provider",
+                    owner.info.display_name
+                ));
+            }
+            (owner, Some(machine.id))
+        }
+        None => (providers::choose(providers, named)?, None),
+    };
+    if provider
+        .machines()
+        .await?
+        .iter()
+        .any(|old| old.name == name)
+    {
+        return Err(format!("there is already a machine called {name}"));
+    }
+    let request = MachineCreateRequest {
+        name: name.clone(),
+        copy_of,
+        size: size.or_else(|| config.size.clone()),
+        lifetime_seconds,
+    };
+    let machine = provider.create(request).await?;
+    let machine = wait(provider, machine).await?;
+    if !no_setup {
+        setup::prepare(provider, &machine, config)
+            .await
+            .map_err(|error| {
+                format!(
+                    "{name} was created but not set up: {error}\n\
+                     Try again with `bcode machine setup {name}`."
+                )
+            })?;
+    }
+    println!("{name}");
+    Ok(())
+}
+
+/// Wait until the machine is ready to use.
+async fn wait(provider: &Provider<'_>, mut machine: Machine) -> Result<Machine, String> {
+    let started = Instant::now();
+    let mut shown = None;
+    loop {
+        match machine.state {
+            MachineState::Running => return Ok(machine),
+            MachineState::Starting => {}
+            // A start that was only just accepted may still show the state it began in.
+            MachineState::Stopped | MachineState::Stopping
+                if started.elapsed() < Duration::from_secs(60) => {}
+            _ => return Err(format!("{} is {}", machine.name, status(&machine))),
+        }
+        if started.elapsed() > START_LIMIT {
+            return Err(format!("{} is still {}", machine.name, status(&machine)));
+        }
+        let status = status(&machine);
+        if shown.as_ref() != Some(&status) {
+            eprintln!("{}: {status}", machine.name);
+            shown = Some(status);
+        }
+        tokio::time::sleep(POLL).await;
+        machine = provider.get(&machine.id).await?;
+    }
+}
+
+async fn list(providers: &[Provider<'_>], json: bool) -> Result<(), String> {
+    let mut machines = Vec::new();
+    for provider in providers {
+        if let Some(problem) = &provider.info.problem {
+            eprintln!("{}: {problem}", provider.info.display_name);
+            continue;
+        }
+        for machine in provider.machines().await? {
+            machines.push((provider.info.provider_id.clone(), machine));
+        }
+    }
+    if json {
+        let machines: Vec<_> = machines
+            .iter()
+            .map(
+                |(provider, machine)| serde_json::json!({"provider": provider, "machine": machine}),
+            )
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&machines).map_err(|error| error.to_string())?
+        );
+    } else {
+        for (provider, machine) in machines {
+            println!("{}\t{provider}\t{}", machine.name, status(&machine));
+        }
+    }
+    Ok(())
+}
+
+/// The named machine. Every ready provider is asked, so that a name is never taken for another's.
+async fn find<'a, 'b>(
+    providers: &'b [Provider<'a>],
+    name: &str,
+) -> Result<(&'b Provider<'a>, Machine), String> {
+    let mut found = Vec::new();
+    for provider in providers {
+        if provider.info.problem.is_none() {
+            let machines = provider.machines().await?;
+            found.extend(
+                machines
+                    .into_iter()
+                    .filter(|machine| machine.name == name)
+                    .map(|machine| (provider, machine)),
+            );
+        }
+    }
+    if found.len() > 1 {
+        return Err(format!("several machines are called {name}"));
+    }
+    found.pop().ok_or_else(|| {
+        let problems: String = providers
+            .iter()
+            .filter_map(|provider| {
+                let problem = provider.info.problem.as_ref()?;
+                Some(format!("\n{}: {problem}", provider.info.display_name))
+            })
+            .collect();
+        format!("no machine is called {name}{problems}")
+    })
+}
+
+/// Connect this process's input and output to a command on the machine.
+async fn attach(
+    providers: &[Provider<'_>],
+    name: &str,
+    terminal: bool,
+    command: Option<&str>,
+) -> Result<(), String> {
+    let (provider, machine) = find(providers, name).await?;
+    if machine.state != MachineState::Running {
+        return Err(format!("{name} is {}", status(&machine)));
+    }
+    let reach = provider.reach(&machine.id, terminal).await?;
+    let status = tokio::process::Command::new(&reach.program)
+        .args(&reach.args)
+        .args(command)
+        .status()
+        .await
+        .map_err(|error| format!("could not run {}: {error}", reach.program))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("the command failed on {name}"))
+    }
+}
+
+fn open_command(directory: Option<&str>) -> String {
+    setup::login(&directory.map_or_else(
+        || "exec bcode".to_owned(),
+        |directory| format!("cd {} && exec bcode", setup::quote(directory)),
+    ))
+}
+
+/// One argument is a command line already; several are words, which keep their boundaries.
+fn command_line(command: &[String]) -> String {
+    match command {
+        [line] => line.clone(),
+        words => words
+            .iter()
+            .map(|word| setup::quote(word))
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    let valid = (1..=64).contains(&name.len())
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
+    if valid {
+        Ok(())
+    } else {
+        Err("a machine name has up to 64 letters, digits, dots, dashes and underscores".to_owned())
+    }
+}
+
+fn lifetime(hours: Option<f64>) -> Result<u64, String> {
+    let seconds = hours.unwrap_or(DEFAULT_HOURS) * 3600.0;
+    if (60.0..=31_536_000.0).contains(&seconds) {
+        Ok(Duration::from_secs_f64(seconds).as_secs())
+    } else {
+        Err("hours must be between a minute and a year".to_owned())
+    }
+}
+
+fn status(machine: &Machine) -> String {
+    let mut status = match machine.state {
+        MachineState::Starting => "starting",
+        MachineState::Running => "running",
+        MachineState::Stopping => "stopping",
+        MachineState::Stopped => "stopped",
+        MachineState::Failed => "failed",
+    }
+    .to_owned();
+    if let Some(detail) = &machine.detail {
+        let _ = write!(status, " ({detail})");
+    }
+    if let (MachineState::Running, Some(stops_at)) = (machine.state, machine.stops_at) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let minutes = stops_at.saturating_sub(now) / 60;
+        let _ = write!(status, ", stops in {}h{:02}m", minutes / 60, minutes % 60);
+    }
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<Operation, clap::Error> {
+        let arguments = std::iter::once("machine").chain(arguments.iter().copied());
+        Cli::try_parse_from(arguments).map(|cli| cli.command)
+    }
+
+    #[test]
+    fn remote_commands_keep_their_options_and_word_boundaries() {
+        let Ok(Operation::Run { name, command }) =
+            parse(&["run", "box", "cargo", "test", "--", "a b"])
+        else {
+            panic!("run");
+        };
+        assert_eq!(name, "box");
+        assert_eq!(command_line(&command), "'cargo' 'test' '--' 'a b'");
+        assert_eq!(command_line(&["ls | wc".into()]), "ls | wc");
+        assert!(parse(&["run", "box"]).is_err());
+        assert!(parse(&["create", "box", "--plain", "--copy-of", "base"]).is_err());
+    }
+
+    #[test]
+    fn names_are_plain_words() {
+        for name in ["box", "bcode-2", "a.b_c"] {
+            assert_eq!(check_name(name), Ok(()));
+        }
+        for name in ["", "-box", "a b", "a/b", "ü", &"a".repeat(65)] {
+            assert!(check_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn lifetimes_are_bounded() {
+        assert_eq!(lifetime(None), Ok(7200));
+        assert_eq!(lifetime(Some(0.5)), Ok(1800));
+        for hours in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9] {
+            assert!(lifetime(Some(hours)).is_err());
+        }
+    }
+}

@@ -19,6 +19,7 @@ bcode_auth_broker_plugin                = { workspace = true, optional = true }
 bcode_auth_broker_provider_plugin       = { workspace = true, optional = true }
 bcode_bedrock_provider_plugin           = { workspace = true, optional = true }
 bcode_blims_plugin                      = { workspace = true, optional = true }
+bcode_boat_plugin                       = { workspace = true, optional = true }
 bcode_claude_code_plugin                = { workspace = true, optional = true }
 bcode_code_review_plugin                = { workspace = true, optional = true }
 bcode_codex_harness_plugin              = { workspace = true, optional = true }
@@ -37,6 +38,7 @@ bcode_harness_plugin                    = { workspace = true, optional = true }
 bcode_inbox_plugin                      = { workspace = true, optional = true }
 bcode_jev_provider_plugin               = { workspace = true, optional = true }
 bcode_loop_plugin                       = { workspace = true, optional = true }
+bcode_machines_plugin                   = { workspace = true, optional = true }
 bcode_metrics_plugin                    = { workspace = true, optional = true }
 bcode_model_plugin                      = { workspace = true, optional = true }
 bcode_ocr_plugin                        = { workspace = true, optional = true }
@@ -123,6 +125,7 @@ static-bundled-auth-broker-provider-plugin = [
 ]
 static-bundled-bedrock-provider-plugin = ["dep:bcode_bedrock_provider_plugin"]
 static-bundled-blims-plugin = ["dep:bcode_blims_plugin"]
+static-bundled-boat-plugin = ["dep:bcode_boat_plugin"]
 static-bundled-claude-code-plugin = ["dep:bcode_claude_code_plugin"]
 static-bundled-code-review-plugin = [
     "dep:bcode_code_review_plugin",
@@ -160,6 +163,7 @@ static-bundled-harness-plugin = ["dep:bcode_harness_plugin"]
 static-bundled-inbox-plugin = ["dep:bcode_inbox_plugin"]
 static-bundled-jev-provider-plugin = ["dep:bcode_jev_provider_plugin"]
 static-bundled-loop-plugin = ["dep:bcode_loop_plugin"]
+static-bundled-machines-plugin = ["dep:bcode_machines_plugin"]
 static-bundled-metrics-plugin = ["dep:bcode_metrics_plugin"]
 static-bundled-model-plugin = ["dep:bcode_model_plugin"]
 static-bundled-ocr-plugin = ["dep:bcode_ocr_plugin", "bcode_ocr_plugin/tui"]
@@ -210,6 +214,8 @@ static-bundled-plugins-without-lua = [
     "static-bundled-openai-compatible-provider-plugin",
     "static-bundled-auth-broker-plugin",
     "static-bundled-auth-broker-provider-plugin",
+    "static-bundled-boat-plugin",
+    "static-bundled-machines-plugin",
     "static-bundled-opencode-session-import-plugin",
     "static-bundled-pi-session-import-plugin",
     "static-bundled-sdk-session-import-plugin",

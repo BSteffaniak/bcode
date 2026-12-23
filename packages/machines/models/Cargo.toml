@@ -1,0 +1,28 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Provider-neutral contract for remote machines"
+edition     = { workspace = true }
+keywords    = ["bcode", "machine", "remote"]
+license     = { workspace = true }
+name        = "bcode_machine_models"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bmux_ipc        = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
+serde           = { workspace = true, features = ["derive", "std"] }
+
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references these; machete cannot trace it.
+# `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
+ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_sdk", "serde"]

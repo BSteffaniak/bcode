@@ -1,0 +1,25 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
+//! The contract between Bcode's machine commands and the services machines run on.
+
+/// The contract generated from `bpdl/machine-provider.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/machine_provider.rs"));
+}
+
+/// Interface identity, operations and endpoints of `machine-provider/v1`.
+pub use bpdl::machine_provider as contract;
+pub use bpdl::machine_provider::{
+    Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
+    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
+};
