@@ -641,7 +641,7 @@ async fn admitted_state_has_no_mutex_guard_and_nested_calls_fail_closed() {
             surfaces: BTreeMap::new(),
         })),
         closed: AtomicBool::new(false),
-        executor: std::sync::OnceLock::new(),
+        executor: RetainedExecutor::starting_with(AuthorExecutor::new),
         tasks: Arc::new(AuthorTasks::new()),
         retained_session: std::sync::Mutex::new(None),
         callbacks: std::sync::Mutex::new(None),
@@ -932,4 +932,37 @@ fn scene_text(
         .metadata
         .iter()
         .flat_map(|metadata| metadata.text.values())
+}
+
+#[test]
+fn a_failed_executor_start_is_retried_and_a_started_one_is_kept() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static STARTS: AtomicUsize = AtomicUsize::new(0);
+    let executor = RetainedExecutor::starting_with(|| {
+        if STARTS.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err("frontend author worker unavailable".to_owned())
+        } else {
+            AuthorExecutor::new()
+        }
+    });
+
+    assert_eq!(
+        executor.get().err().as_deref(),
+        Some("frontend author worker unavailable")
+    );
+    // Operations racing to retry start one executor and share it.
+    std::thread::scope(|scope| {
+        let used =
+            [(); 4].map(|()| scope.spawn(|| std::ptr::from_ref(executor.get().unwrap()) as usize));
+        let used = used.map(|thread| thread.join().unwrap());
+        assert!(used.iter().all(|address| *address == used[0]));
+    });
+    assert_eq!(STARTS.load(Ordering::SeqCst), 2);
+    let worker = executor.get().unwrap().handle.spawn(async { 7 });
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(worker);
+    assert_eq!(result.unwrap(), 7);
 }

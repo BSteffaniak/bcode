@@ -480,7 +480,7 @@ pub struct AuthorFrontend {
     factory: PluginTuiRegistryFactory,
     state: std::sync::Mutex<Option<State>>,
     closed: AtomicBool,
-    executor: std::sync::OnceLock<Result<AuthorExecutor, String>>,
+    executor: RetainedExecutor,
     tasks: Arc<AuthorTasks>,
     retained_session:
         std::sync::Mutex<Option<Arc<crate::definition::host_session::RetainedProductHostSession>>>,
@@ -489,6 +489,40 @@ pub struct AuthorFrontend {
         std::sync::Mutex<Option<Arc<crate::definition::host_session::RetainedProductHostSession>>>,
     settlement: std::sync::Mutex<Option<SettlementSession>>,
     settlement_busy: AtomicBool,
+}
+
+/// The author executor, started by the first operation that needs it. A start that failed is
+/// tried again by the next operation.
+struct RetainedExecutor {
+    /// Held while starting, so concurrent first operations start one executor.
+    starting: std::sync::Mutex<()>,
+    executor: std::sync::OnceLock<AuthorExecutor>,
+    start: fn() -> Result<AuthorExecutor, String>,
+}
+
+impl RetainedExecutor {
+    const fn starting_with(start: fn() -> Result<AuthorExecutor, String>) -> Self {
+        Self {
+            starting: std::sync::Mutex::new(()),
+            executor: std::sync::OnceLock::new(),
+            start,
+        }
+    }
+
+    fn get(&self) -> Result<&AuthorExecutor, String> {
+        if let Some(executor) = self.executor.get() {
+            return Ok(executor);
+        }
+        let _starting = self
+            .starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(executor) = self.executor.get() {
+            return Ok(executor);
+        }
+        let executor = (self.start)()?;
+        Ok(self.executor.get_or_init(|| executor))
+    }
 }
 
 /// One author-local worker; its Tokio TLS belongs to this linked SDK image.
@@ -560,7 +594,7 @@ pub fn extension(
 fn author(factory: PluginTuiRegistryFactory, context: PluginCreateContext) -> Arc<AuthorFrontend> {
     Arc::new(AuthorFrontend {
         factory,
-        executor: std::sync::OnceLock::new(),
+        executor: RetainedExecutor::starting_with(AuthorExecutor::new),
         tasks: Arc::new(AuthorTasks::new()),
         retained_session: std::sync::Mutex::new(None),
         callbacks: std::sync::Mutex::new(None),
@@ -1179,11 +1213,7 @@ impl ProductComponentExtension for AuthorFrontend {
             let request = Request::decode_call(&payload)
                 .ok_or_else(|| failure("invalid frontend operation"))?;
             let operation = request.operation();
-            let executor = self
-                .executor
-                .get_or_init(AuthorExecutor::new)
-                .as_ref()
-                .map_err(|message| failure(message))?;
+            let executor = self.executor.get().map_err(|message| failure(&message))?;
             let retained = self.capture_retained(&call)?;
             let mut execution = std::pin::pin!(self.execute_retained(request, retained));
             // Enter on every poll: Tokio runtime TLS is image-local and a future

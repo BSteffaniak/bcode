@@ -1,7 +1,7 @@
 //! Optional dispatcher. The caller must route only the independently negotiated contract here.
 use super::{
-    AuthorExecutor, AuthorFrontend, AuthorTasks, MAX_BYTES, Request, SettlementSession,
-    SettlementWork, failure, settlement,
+    AuthorFrontend, AuthorTasks, MAX_BYTES, Request, SettlementSession, SettlementWork, failure,
+    settlement,
 };
 use crate::definition::{PluginCallContext, PluginFuture, PluginResult};
 use settlement::{FrontendResult, LedgerError, Observation, Request as Q, Response as R};
@@ -47,11 +47,7 @@ impl AuthorFrontend {
             let request = settlement::Request::decode_call(&payload)
                 .map_err(|_| failure("invalid optional frontend settlement call"))?;
             let retained = self.capture_settlement_session(&call)?;
-            let executor = self
-                .executor
-                .get_or_init(AuthorExecutor::new)
-                .as_ref()
-                .map_err(|message| failure(message))?;
+            let executor = self.executor.get().map_err(|message| failure(&message))?;
             let execution = self.dispatch_settlement(request, retained);
             tokio::pin!(execution);
             let response = std::future::poll_fn(|cx| {
