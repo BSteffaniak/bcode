@@ -1773,6 +1773,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_xray",
+ "bmux_plugin_sdk",
  "clap",
  "reqwest 0.12.28",
  "rustls 0.23.46",

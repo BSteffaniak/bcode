@@ -674,6 +674,7 @@ impl ModelProvider for OpenAiCompatibleProviderPlugin {
             usage_decoders(),
             &original,
         )
+        .map_err(|error| ServiceResponse::error("usage_normalization_failed", error.message))
     }
 }
 

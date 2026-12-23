@@ -6,9 +6,11 @@
 
 pub mod diagnostics;
 mod in_process;
+mod turn_stream;
 pub use diagnostics::ProviderDiagnostics;
 pub use in_process::InProcessProvider;
 pub use retained_runtime::RetainedRuntime;
+pub use turn_stream::forward_turn;
 
 /// Shared recovery decision for a normalized provider failure before output commitment.
 /// Caller must prove no partial output/tool effects and relinquished provider ownership.
@@ -690,6 +692,7 @@ pub struct TurnState {
     cancelled: Arc<AtomicBool>,
     terminal: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    produced: Arc<Notify>,
     diagnostics: ProviderDiagnostics,
     structured_output: Arc<Mutex<Option<StructuredOutputCapture>>>,
     tool_calls: Arc<Mutex<Option<ToolCallDecoder>>>,
@@ -786,6 +789,8 @@ impl TurnState {
         }
         self.diagnostics.event(&event);
         events.push_back(event);
+        drop(events);
+        self.produced.notify_one();
     }
 
     /// Whether this provider transport accepts private original evidence for its current host.
@@ -811,6 +816,18 @@ impl TurnState {
         self.events
             .lock()
             .map_or_else(|_| Vec::new(), |mut events| events.drain(..).collect())
+    }
+
+    /// Wait until events are queued, and take them. One consumer waits at a time.
+    pub async fn produced(&self) -> Vec<ProviderTurnEvent> {
+        loop {
+            let events = self.drain();
+            if !events.is_empty() {
+                return events;
+            }
+            // Keeps a permit, so an event queued since the drain still wakes this wait.
+            self.produced.notified().await;
+        }
     }
 
     /// Mark the turn as cancelled and wake stream workers.

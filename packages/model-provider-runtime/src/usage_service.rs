@@ -1,8 +1,7 @@
 //! Provider usage-service dispatch without protocol or plugin-specific policy.
 
 use bcode_model::{TokenUsage, UsageDecoder};
-use bcode_plugin_sdk::ServiceResponse;
-use bcode_plugin_sdk::model_provider_service::Answer;
+use bmux_plugin_sdk::author;
 
 /// Answer `normalize_usage` from the provider's registered decoders.
 ///
@@ -14,9 +13,9 @@ pub fn normalize_usage_service(
     provider: &str,
     decoders: &[&dyn UsageDecoder],
     original: &bcode_session_models::OriginalUsage,
-) -> Answer<TokenUsage> {
+) -> author::Result<TokenUsage> {
     super::normalize_registered_usage(provider, decoders, original).map_err(|_| {
-        ServiceResponse::error(
+        author::Error::service(
             "usage_normalization_failed",
             "original usage is incomplete, unsupported, or invalid",
         )

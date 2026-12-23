@@ -145,7 +145,8 @@ fn a_harness_operation_is_served_through_the_host() {
 
 #[cfg(any(
     feature = "static-bundled-fake-provider-plugin",
-    feature = "static-bundled-auth-broker-provider-plugin"
+    feature = "static-bundled-auth-broker-provider-plugin",
+    feature = "static-bundled-bedrock-provider-plugin"
 ))]
 mod provider_diagnostics {
     use bcode_xray::{XRAY_SCHEMA_VERSION, XrayCorrelation, XrayHub, XrayObserveRequest};
@@ -240,14 +241,46 @@ mod provider_diagnostics {
         assert!(deactivated);
     }
 
+    /// A loopback port nothing listens on, because it was just released.
+    #[cfg(any(
+        feature = "static-bundled-auth-broker-provider-plugin",
+        feature = "static-bundled-bedrock-provider-plugin"
+    ))]
+    fn unused_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("unused port")
+            .port()
+    }
+
+    #[cfg(feature = "static-bundled-bedrock-provider-plugin")]
+    #[test]
+    fn an_observed_bedrock_turn_is_recorded_through_the_host() {
+        let (recorded, deactivated) = observed_turn(
+            "bcode.bedrock",
+            "provider.bedrock",
+            &serde_json::json!({
+                "session_id": SESSION, "turn_id": "observed-turn",
+                "model_id": "openai.gpt-unreachable",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+                "provider_context": {
+                    "api_surface": "responses",
+                    "settings": {"mantle_base_url": format!("http://127.0.0.1:{}", unused_port())},
+                    "auth": {"credentials": {"bearer_token": {"value": "never-captured"}}}
+                }
+            }),
+        );
+        assert_recorded(
+            &recorded,
+            &["adapted_request", "normalized_outcome"],
+            "never-captured",
+        );
+        assert!(deactivated);
+    }
+
     #[cfg(feature = "static-bundled-auth-broker-provider-plugin")]
     #[test]
     fn an_observed_broker_turn_is_recorded_through_the_host() {
-        // Nothing listens on a port that was just released, so the broker is unreachable.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("unused port")
-            .port();
         let (recorded, deactivated) = observed_turn(
             "bcode.auth-broker-provider",
             "provider.auth_broker",
@@ -255,7 +288,7 @@ mod provider_diagnostics {
                 "session_id": SESSION, "turn_id": "observed-turn", "model_id": "broker-scoped",
                 "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
                 "provider_context": {
-                    "settings": {"broker_url": format!("https://127.0.0.1:{port}")},
+                    "settings": {"broker_url": format!("https://127.0.0.1:{}", unused_port())},
                     "env": {
                         "BCODE_AUTH_BROKER_TOKEN": "never-captured",
                         "BCODE_AUTH_BROKER_EXPIRES_AT": "4102444800"

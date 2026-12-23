@@ -33,6 +33,7 @@ use aws_smithy_types::Blob;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_smithy_types::{Document, Number};
 use base64::Engine as _;
+use bcode_model::contract::v1::ModelProvider;
 use bcode_model::{
     ContentBlock, MessageRole, ModelCapability, ModelCatalogHints, ModelInfo, ModelList,
     ModelListRequest, ModelMessage, ModelTurnRequest, ProviderCapabilities, ProviderCapability,
@@ -41,13 +42,13 @@ use bcode_model::{
     ToolChoice, ToolDefinition, ValidateConfigResponse,
 };
 use bcode_model_provider_runtime::{
-    ProviderOutputPositionAllocator, ProviderRuntime, STRUCTURED_OUTPUT_WIRE_INSTRUCTION,
+    ProviderRuntime, ProviderRuntimeError, RetainedRuntime, STRUCTURED_OUTPUT_WIRE_INSTRUCTION,
     StreamOutcome, StructuredOutputWireEncoding, SyntheticStructuredOutput, TurnState, TurnStore,
-    provider_error, retry_hint_from_body, sanitize_provider_diagnostic,
+    forward_turn, provider_error, retry_hint_from_body, sanitize_provider_diagnostic,
 };
-use bcode_plugin_sdk::ServiceCancellation;
-use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
-use bcode_plugin_sdk::prelude::*;
+use bmux_plugin_sdk::ServiceCancellation;
+use bmux_plugin_sdk::author::{self, Activation, Call, Deactivation, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -68,11 +69,14 @@ const STREAMING_TOOL_UNSUPPORTED_REASON: &str = "streaming_tool_use_unsupported"
 #[cfg(test)]
 const PROMPT_CACHE_UNSUPPORTED_REASON: &str = "prompt_cache_unsupported";
 
+/// The turn's typed event stream to the host.
+type TurnEvents = TypedServiceEventSink<ProviderTurnEvent>;
+
 /// Amazon Bedrock model provider plugin.
 pub struct BedrockProviderPlugin {
     turns: Mutex<TurnStore>,
     discovery: Arc<Mutex<DiscoveryCache>>,
-    runtime: Result<ProviderRuntime, String>,
+    runtime: RetainedRuntime,
     turn_executor: Arc<dyn BedrockTurnExecutor>,
 }
 
@@ -109,7 +113,7 @@ impl BedrockProviderPlugin {
                 return;
             }
         };
-        match &self.runtime {
+        match self.runtime.get() {
             Ok(runtime) => {
                 self.turn_executor.start(
                     runtime,
@@ -118,7 +122,7 @@ impl BedrockProviderPlugin {
                     Arc::clone(&self.discovery),
                 );
             }
-            Err(error) => push_runtime_error(turn, error),
+            Err(error) => push_runtime_error(turn, &error.to_string()),
         }
     }
 }
@@ -128,7 +132,7 @@ impl Default for BedrockProviderPlugin {
         Self {
             turns: Mutex::default(),
             discovery: Arc::default(),
-            runtime: ProviderRuntime::new().map_err(|error| error.to_string()),
+            runtime: RetainedRuntime::default(),
             turn_executor: Arc::new(AwsBedrockTurnExecutor),
         }
     }
@@ -190,51 +194,39 @@ impl BedrockTurnExecutor for AwsBedrockTurnExecutor {
     }
 }
 
-impl ConcurrentRustPlugin for BedrockProviderPlugin {
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        if let Ok(runtime) = &self.runtime {
-            runtime.request_shutdown();
-        }
-        self.turns
-            .lock()
-            .map_err(|_| PluginError::failed("provider turn state is unavailable"))?
-            .cancel_all();
-        if let Ok(runtime) = &self.runtime {
-            runtime
-                .shutdown(Duration::from_secs(5))
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        self.turns
-            .lock()
-            .map_err(|_| PluginError::failed("provider turn state is unavailable"))?
-            .finish_all();
-        Ok(())
+impl Plugin for BedrockProviderPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn ModelProvider>();
     }
-    fn activate_concurrent(&self) -> Result<(), PluginError> {
+
+    fn activate(&self, _cx: &mut Activation) -> impl Future<Output = author::Result<()>> + Send {
         self.activate_provider();
-        Ok(())
+        std::future::ready(Ok(()))
     }
 
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_provider_service(&context)
-    }
-}
-
-impl RustPlugin for BedrockProviderPlugin {
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        self.deactivate_concurrent()
-    }
-    fn activate(&mut self) -> Result<(), PluginError> {
-        self.activate_provider();
-        Ok(())
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_provider_service(&context)
+    async fn deactivate(&self, _cx: &mut Deactivation) -> author::Result<()> {
+        self.release().await
     }
 }
 
 impl BedrockProviderPlugin {
+    fn turns(&self) -> author::Result<std::sync::MutexGuard<'_, TurnStore>> {
+        self.turns
+            .lock()
+            .map_err(|_| author::Error::failed("provider turn state is unavailable"))
+    }
+
+    /// Cancel every turn, await the runtime's workers and forget the turns.
+    async fn release(&self) -> author::Result<()> {
+        self.turns()?.cancel_all();
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))?;
+        self.turns()?.finish_all();
+        Ok(())
+    }
+
     fn activate_provider(&self) {
         match load_compatibility_cache() {
             Ok(compatibility) => {
@@ -250,25 +242,20 @@ impl BedrockProviderPlugin {
                 );
             }
         }
-        if let Ok(runtime) = &self.runtime {
+        if let Ok(runtime) = self.runtime.get() {
             warm_discovery_cache(runtime, self.discovery.clone(), Settings::resolve(None));
         }
-    }
-
-    fn invoke_provider_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        model_provider_service::serve(self, context)
     }
 
     /// Serve one complete turn over a push event stream.
     ///
     /// Starts the turn executor, then forwards produced events to the host emitter until the turn
-    /// reaches a terminal event. Host cancellation is observed through `context.cancellation`, and
-    /// the turn is finished as this call unwinds.
-    fn serve_turn(
+    /// reaches a terminal event. The turn is finished as this call unwinds.
+    async fn serve_turn(
         &self,
-        context: &NativeServiceContext,
         request: ModelTurnRequest,
-        events: TurnEvents<'_>,
+        events: &TurnEvents,
+        cancellation: &ServiceCancellation,
     ) -> RunTurnResponse {
         let (provider_turn_id, turn) = self
             .turns
@@ -294,7 +281,13 @@ impl BedrockProviderPlugin {
         }
         self.start_turn_executor(request, &turn);
 
-        let outcome = stream_turn_events(&turn, &context.cancellation, events);
+        let outcome = forward_turn(&turn, cancellation, events, |event| {
+            // The worker records every other event as it produces it.
+            if matches!(event, ProviderTurnEvent::Usage { .. }) {
+                diagnostics::event(event);
+            }
+        })
+        .await;
 
         drop(cleanup);
         outcome
@@ -304,48 +297,63 @@ impl BedrockProviderPlugin {
 impl ModelProvider for BedrockProviderPlugin {
     fn capabilities(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::ProviderCapabilitiesRequest,
-    ) -> Answer<ProviderCapabilities> {
-        Ok(capabilities_for_context(&request.provider_context))
+    ) -> impl Future<Output = author::Result<ProviderCapabilities>> + Send {
+        std::future::ready(Ok(capabilities_for_context(&request.provider_context)))
     }
 
-    fn models(
-        &self,
-        _context: &NativeServiceContext,
-        request: ModelListRequest,
-    ) -> Answer<ModelList> {
-        Ok(Self::models(self, &request))
+    async fn models(&self, _cx: &Call, request: ModelListRequest) -> author::Result<ModelList> {
+        Ok(self.model_list(&request).await)
     }
 
-    fn validate_config(
+    async fn validate_config(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::ValidateConfigRequest,
-    ) -> Answer<ValidateConfigResponse> {
-        Ok(Self::validate_config(self, &request.provider_context))
+    ) -> author::Result<ValidateConfigResponse> {
+        Ok(self.checked_config(&request.provider_context).await)
     }
 
-    fn run_turn(
+    async fn run_turn(
         &self,
-        context: &NativeServiceContext,
+        _cx: &Call,
         request: ModelTurnRequest,
-        events: TurnEvents<'_>,
-    ) -> Answer<RunTurnResponse> {
-        Ok(self.serve_turn(context, request, events))
+        events: TurnEvents,
+        cancellation: ServiceCancellation,
+    ) -> author::Result<RunTurnResponse> {
+        Ok(self.serve_turn(request, &events, &cancellation).await)
     }
 
     fn normalize_usage(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         original: bcode_model::OriginalUsage,
-    ) -> Answer<bcode_model::TokenUsage> {
-        bcode_model_provider_runtime::normalize_usage_service(
+    ) -> impl Future<Output = author::Result<bcode_model::TokenUsage>> + Send {
+        std::future::ready(bcode_model_provider_runtime::normalize_usage_service(
             PROVIDER_ID,
             usage_decoders(),
             &original,
-        )
+        ))
     }
+
+    bcode_plugin_sdk::unsupported_model_operations!(
+        startup_readiness,
+        startup_recommendation,
+        startup_model_choices,
+        history_capabilities,
+        list_history_page,
+        load_history_snapshot,
+        context_management_capabilities,
+        compact_context,
+        native_web_search,
+        verify_image_upload,
+        verify_model,
+        auth_usage,
+        auth_prime,
+        auth_reset_credits,
+        auth_reset_credit_consume,
+    );
 }
 
 fn push_runtime_error(turn: &TurnState, error: &str) {
@@ -363,79 +371,6 @@ fn push_runtime_error(turn: &TurnState, error: &str) {
     };
     diagnostics::event(&event);
     turn.push(event);
-}
-
-/// Interval used only to observe locally-buffered turn production inside this plugin.
-///
-/// This is provider-internal scheduling, not host latency: the background streaming task pushes into
-/// `TurnState` as bytes arrive from Bedrock, and this loop forwards each event to the host as soon as
-/// it observes it.
-const TURN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
-
-/// Forward a turn's produced events to the host emitter until the turn terminates.
-///
-/// Returns the terminal [`RunTurnResponse`]. Cancellation is observed through the host-provided
-/// cancellation handle rather than a separate cancel operation.
-fn stream_turn_events(
-    turn: &TurnState,
-    cancellation: &ServiceCancellation,
-    events: TurnEvents<'_>,
-) -> RunTurnResponse {
-    let mut positions = ProviderOutputPositionAllocator::default();
-    loop {
-        if cancellation.is_cancelled() {
-            turn.cancel();
-            let stop_reason = forward_turn_events(turn, &mut positions, |event| {
-                emit_provider_turn_event(events, event)
-            })
-            .unwrap_or(StopReason::Cancelled);
-            return RunTurnResponse::stopped(stop_reason);
-        }
-        let terminal = forward_turn_events(turn, &mut positions, |event| {
-            emit_provider_turn_event(events, event)
-        });
-        if let Some(stop_reason) = terminal {
-            if stop_reason == StopReason::Cancelled {
-                // A stream the host ended stops the request too.
-                turn.cancel();
-            }
-            return RunTurnResponse::stopped(stop_reason);
-        }
-        let _cancelled = cancellation.wait_cancelled(TURN_DRAIN_INTERVAL);
-    }
-}
-
-/// Position and emit the turn's queued events, returning the stop reason of a terminal event.
-fn forward_turn_events(
-    turn: &TurnState,
-    positions: &mut ProviderOutputPositionAllocator,
-    mut emit: impl FnMut(&ProviderTurnEvent) -> Result<(), String>,
-) -> Option<StopReason> {
-    let mut terminal = None;
-    for event in turn.drain() {
-        let event = positions.position(event);
-        // A stream the host ended (cancellation or a consumer that went away) ends the turn.
-        if emit(&event).is_err() {
-            return Some(StopReason::Cancelled);
-        }
-        match event {
-            ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(stop_reason),
-            ProviderTurnEvent::Cancelled => terminal = Some(StopReason::Cancelled),
-            _ => {}
-        }
-    }
-    terminal
-}
-
-/// Emit one provider turn event as an incremental service event.
-fn emit_provider_turn_event(
-    events: TurnEvents<'_>,
-    event: &ProviderTurnEvent,
-) -> Result<(), String> {
-    if matches!(event, ProviderTurnEvent::Usage { .. }) {
-        diagnostics::event(event);
-    }
-    events.emit(event)
 }
 
 async fn stream_bedrock_turn(
@@ -4741,7 +4676,7 @@ fn capabilities_for_context(context: &bcode_model::ProviderRequestContext) -> Pr
 }
 
 impl BedrockProviderPlugin {
-    fn models(&self, request: &ModelListRequest) -> ModelList {
+    async fn model_list(&self, request: &ModelListRequest) -> ModelList {
         let settings = Settings::resolve_from_context(&request.provider_context);
         // Mantle has no Bedrock control-plane discovery API, so the catalog is authoritative for
         // membership rather than `ListFoundationModels`.
@@ -4804,12 +4739,11 @@ impl BedrockProviderPlugin {
                 },
             };
         }
-        let discovered = match self.runtime.as_ref() {
+        let discovered = match self.runtime.get() {
             Ok(runtime) => {
-                let discovered =
-                    discovery_for_picker_nonblocking(runtime, &self.discovery, &settings);
+                let discovered = discovery_for_picker(runtime, &self.discovery, &settings).await;
                 if discovered.models.is_empty() {
-                    self.report_empty_picker_discovery(runtime, &settings);
+                    self.report_empty_picker_discovery(runtime, &settings).await;
                 }
                 discovered
             }
@@ -4847,9 +4781,10 @@ impl BedrockProviderPlugin {
     /// error itself. When a failure has been recorded for this configuration it is logged at
     /// `warn` so an unexpectedly small picker is diagnosable; a still-pending discovery is logged
     /// at `info`.
-    fn report_empty_picker_discovery(&self, runtime: &ProviderRuntime, settings: &Settings) {
+    async fn report_empty_picker_discovery(&self, runtime: &ProviderRuntime, settings: &Settings) {
         let settings = settings.clone();
-        let Ok(key) = runtime.block_on(async move { discovery_cache_key(&settings).await }) else {
+        let key = runtime.execute(async move { discovery_cache_key(&settings).await });
+        let Ok(key) = key.await else {
             return;
         };
         if let Some(failure) = last_discovery_failure(&self.discovery, &key) {
@@ -4873,7 +4808,10 @@ impl BedrockProviderPlugin {
         }
     }
 
-    fn validate_config(&self, provider_context: &ProviderRequestContext) -> ValidateConfigResponse {
+    async fn checked_config(
+        &self,
+        provider_context: &ProviderRequestContext,
+    ) -> ValidateConfigResponse {
         let settings = Settings::resolve_from_context(provider_context);
         let mut validation = settings.transport.clone().map(|_| ());
         if validation.is_ok()
@@ -4886,16 +4824,12 @@ impl BedrockProviderPlugin {
         }
         let mut metadata = diagnostics_metadata(&settings);
         let transport = settings.transport.as_ref().copied();
-        let effective_region = validation.as_ref().ok().and_then(|()| {
-            (transport == Ok(BedrockTransport::Runtime))
-                .then(|| {
-                    self.runtime
-                        .as_ref()
-                        .ok()
-                        .and_then(|runtime| resolved_sdk_region(runtime, &settings))
-                })
-                .flatten()
-        });
+        let effective_region = match self.runtime.get() {
+            Ok(runtime) if validation.is_ok() && transport == Ok(BedrockTransport::Runtime) => {
+                resolved_sdk_region(runtime, &settings).await
+            }
+            _ => None,
+        };
         if let Some((region, source)) = &effective_region {
             metadata.insert("effective_region".to_string(), region.clone());
             metadata.insert(
@@ -4913,19 +4847,11 @@ impl BedrockProviderPlugin {
         // decides *validity* when there is no configured default model to fall back on.
         let discovery_required = discovery_matters && settings.default_model.is_none();
         if discovery_matters {
-            match self
-                .runtime
-                .as_ref()
-                .map_err(|error| {
-                    provider_error(
-                        "runtime_unavailable",
-                        ProviderErrorCategory::ProviderInternal,
-                        error.clone(),
-                    )
-                })
-                .and_then(|runtime| {
-                    get_or_refresh_discovery_sync(runtime, &self.discovery, &settings)
-                }) {
+            let discovery = match self.runtime.get() {
+                Ok(runtime) => cached_or_new_discovery(runtime, &self.discovery, &settings).await,
+                Err(error) => Err(runtime_unavailable(&error)),
+            };
+            match discovery {
                 Ok(discovery) => {
                     metadata.insert(
                         "discovered_model_count".to_string(),
@@ -5270,7 +5196,16 @@ fn warm_discovery_cache(
     });
 }
 
-fn get_or_refresh_discovery_sync(
+fn runtime_unavailable(error: &ProviderRuntimeError) -> ProviderError {
+    provider_error(
+        "runtime_unavailable",
+        ProviderErrorCategory::ProviderInternal,
+        error.to_string(),
+    )
+}
+
+/// [`get_or_refresh_discovery`] on the provider's runtime.
+async fn cached_or_new_discovery(
     runtime: &ProviderRuntime,
     cache: &Arc<Mutex<DiscoveryCache>>,
     settings: &Settings,
@@ -5278,14 +5213,9 @@ fn get_or_refresh_discovery_sync(
     let cache = Arc::clone(cache);
     let settings = settings.clone();
     runtime
-        .block_on(async move { get_or_refresh_discovery(&cache, &settings).await })
-        .map_err(|error| {
-            provider_error(
-                "runtime_unavailable",
-                ProviderErrorCategory::ProviderInternal,
-                error.to_string(),
-            )
-        })?
+        .execute(async move { get_or_refresh_discovery(&cache, &settings).await })
+        .await
+        .map_err(|error| runtime_unavailable(&error))?
 }
 
 /// Upper bound the interactive picker waits for an in-flight discovery before falling back.
@@ -5311,18 +5241,18 @@ const DISCOVERY_FAILURE_RETRY_COOLDOWN: Duration = Duration::from_mins(1);
 /// returning an empty live list, which the host still expands from the bundled catalog. A
 /// discovery failure recorded within [`DISCOVERY_FAILURE_RETRY_COOLDOWN`] returns the empty live
 /// list immediately instead of repeating the failed control-plane calls.
-fn discovery_for_picker_nonblocking(
+async fn discovery_for_picker(
     runtime: &ProviderRuntime,
     cache: &Arc<Mutex<DiscoveryCache>>,
     settings: &Settings,
 ) -> ModelDiscovery {
     let cache = Arc::clone(cache);
     let settings = settings.clone();
-    let key = runtime.block_on({
+    let key = runtime.execute({
         let settings = settings.clone();
         async move { discovery_cache_key(&settings).await }
     });
-    let Ok(key) = key else {
+    let Ok(key) = key.await else {
         return ModelDiscovery::default();
     };
     if let Some(discovery) = cached_discovery(&cache, &key) {
@@ -5342,7 +5272,7 @@ fn discovery_for_picker_nonblocking(
         let key = key.clone();
         async move { refresh_discovery_shared(&cache, &settings, key).await }
     });
-    let waited = runtime.block_on({
+    let waited = runtime.execute({
         let cache = Arc::clone(&cache);
         async move {
             drop(tokio::time::timeout(PICKER_DISCOVERY_WAIT, task).await);
@@ -5351,7 +5281,7 @@ fn discovery_for_picker_nonblocking(
     });
     // Discovery may still be running (or failed and was recorded); the spawned task keeps going
     // in the background so the next open sees its result.
-    waited.ok().flatten().unwrap_or_default()
+    waited.await.ok().flatten().unwrap_or_default()
 }
 
 fn spawn_discovery_refresh(
@@ -6112,13 +6042,14 @@ fn foundation_model_candidate(
     })
 }
 
-fn resolved_sdk_region(
+async fn resolved_sdk_region(
     runtime: &ProviderRuntime,
     settings: &Settings,
 ) -> Option<(String, RegionSource)> {
     let settings_for_config = settings.clone();
     let config = runtime
-        .block_on(async move { bedrock_sdk_config(&settings_for_config).await })
+        .execute(async move { bedrock_sdk_config(&settings_for_config).await })
+        .await
         .ok()?;
     let region = config.region().map(ToString::to_string)?;
     let source = if settings.region.is_some() {
@@ -6272,9 +6203,20 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent BedrockProviderPlugin,
-    include_str!("../bcode-plugin.toml")
+/// Product registrations; the service comes from [`Plugin::declare`].
+#[must_use]
+pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    bcode_plugin_sdk::definition::ProductRegistrations::default().with_cli(cli::registration())
+}
+
+bcode_plugin_sdk::declared_plugin!(
+    BedrockProviderPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_model::contract::SERVICE_DESCRIPTOR,
+        bcode_model::bpdl::SERVICE_PACKAGES
+    )],
+    frontend = product_registrations(),
 );
 
 #[cfg(test)]
@@ -7406,9 +7348,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn push_response_preserves_terminal_outcome_under_late_host_cancellation() {
-        extern "C" fn discard(_: *const u8, _: usize, _: *mut std::ffi::c_void) {}
+    #[tokio::test]
+    async fn a_cancelled_call_ends_as_cancelled_however_its_worker_ends() {
         for queued in [
             None,
             Some(StopReason::EndTurn),
@@ -7416,56 +7357,64 @@ mod tests {
             Some(StopReason::Error),
         ] {
             let turn = TurnState::default();
-            if let Some(stop_reason) = queued {
-                turn.push(ProviderTurnEvent::TurnFinished { stop_reason });
-            }
-            let events = ServiceEventEmitter::new(Some(discard), std::ptr::null_mut());
             let cancellation = ServiceCancellation::default();
             cancellation.cancel();
-            let response = stream_turn_events(&turn, &cancellation, TurnEvents::new(&events));
-            assert_eq!(
-                response.stop_reason,
-                Some(queued.unwrap_or(StopReason::Cancelled))
-            );
+            let sink = TurnEvents::new(|_| Ok(()));
+            let forwarded = forward_turn(&turn, &cancellation, &sink, |_| {});
+            let worker = async {
+                if let Some(stop_reason) = queued {
+                    turn.push(ProviderTurnEvent::TurnFinished { stop_reason });
+                } else {
+                    turn.cancelled().await;
+                    drop(BedrockWorkerCompletion {
+                        turn: turn.clone(),
+                        completed: false,
+                    });
+                }
+            };
+            let ((), response) = tokio::join!(worker, forwarded);
+            assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
             assert!(turn.is_cancelled());
             assert_eq!(turn.drain(), [] as [bcode_model::ProviderTurnEvent; 0]);
         }
     }
 
-    #[test]
-    fn forwarding_preserves_completed_turn_when_cancellation_arrives_late() {
-        for reason in [StopReason::EndTurn, StopReason::ToolCall, StopReason::Error] {
-            let turn = TurnState::default();
-            turn.push(ProviderTurnEvent::TurnFinished {
-                stop_reason: reason,
-            });
-            turn.cancel();
-            let mut emitted = Vec::new();
-            assert_eq!(
-                forward_turn_events(
-                    &turn,
-                    &mut ProviderOutputPositionAllocator::default(),
-                    |event| {
-                        emitted.push(event.clone());
-                        Ok(())
-                    }
-                ),
-                Some(reason)
-            );
-            assert!(
-                matches!(emitted.as_slice(), [ProviderTurnEvent::TurnFinished { stop_reason }] if *stop_reason == reason)
-            );
-        }
+    #[tokio::test]
+    async fn a_cancelled_messages_stream_reports_its_billed_usage() {
+        let runtime = ProviderRuntime::new().unwrap();
         let turn = TurnState::default();
-        turn.cancel();
-        assert_eq!(
-            forward_turn_events(
+        let mut accumulator = AnthropicMessagesAccumulator::new(BTreeMap::new(), None);
+        accumulator
+            .process_json(
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":9,"output_tokens":1}}}"#,
                 &turn,
-                &mut ProviderOutputPositionAllocator::default(),
-                |_| panic!("no queued events")
-            ),
-            None
-        );
+            )
+            .unwrap();
+        let (started, start) = tokio::sync::oneshot::channel();
+        let completion = BedrockWorkerCompletion {
+            turn: turn.clone(),
+            completed: false,
+        };
+        drop(runtime.spawn(async move {
+            let attempt = async move {
+                let _accumulator = accumulator;
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = completion.turn.cancelled() => {}
+                () = attempt => {}
+            }
+        }));
+        start.await.unwrap();
+        drop(turn.drain());
+        let cancellation = ServiceCancellation::default();
+        cancellation.cancel();
+        let sink = TurnEvents::new(|_| Ok(()));
+        let response = forward_turn(&turn, &cancellation, &sink, |_| {}).await;
+        assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
+        assert_eq!(response.final_usage.unwrap().input_tokens, Some(9));
+        runtime.shutdown_wait().await.unwrap();
     }
 
     #[tokio::test]
@@ -7519,27 +7468,55 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deactivation_stops_provider_runtime() {
-        let mut plugin = BedrockProviderPlugin::default();
-        let runtime = plugin.runtime.as_ref().expect("runtime");
+    #[tokio::test]
+    async fn deactivation_stops_provider_runtime() {
+        let plugin = BedrockProviderPlugin::default();
+        let runtime = plugin.runtime.get().expect("runtime");
         let task = runtime.spawn(std::future::pending::<()>());
         let (turn_id, turn) = plugin.turns.lock().unwrap().insert_started("test");
-        plugin.deactivate_concurrent().expect("shutdown");
+        plugin.release().await.expect("shutdown");
         assert!(turn.is_cancelled());
         assert_eq!(
             plugin.turns.lock().unwrap().drain(&turn_id),
             [] as [bcode_model::ProviderTurnEvent; 0]
         );
         assert!(task.is_finished());
-        assert!(runtime.block_on(async {}).is_err());
-        plugin.deactivate().expect("idempotent shutdown");
+        assert!(runtime.execute(async {}).await.is_err());
+        plugin.release().await.expect("idempotent shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_failed_runtime_start_is_retried_by_the_next_call() {
+        static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let plugin = BedrockProviderPlugin {
+            runtime: RetainedRuntime::starting_with(|| {
+                if FAILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    ProviderRuntime::new()
+                } else {
+                    Err(ProviderRuntimeError::StartupDropped)
+                }
+            }),
+            turn_executor: Arc::new(DeterministicBedrockTurnExecutor),
+            ..BedrockProviderPlugin::default()
+        };
+        let mut reasons = Vec::new();
+        for _ in 0..2 {
+            let sink = TurnEvents::new(|_| Ok(()));
+            let cancellation = ServiceCancellation::default();
+            let response = plugin
+                .serve_turn(test_model_turn_request(), &sink, &cancellation)
+                .await;
+            reasons.push(response.stop_reason);
+        }
+        assert_eq!(
+            reasons,
+            [Some(StopReason::Error), Some(StopReason::EndTurn)]
+        );
     }
     use bcode_model_provider_runtime::{
-        BlockingModelProviderInvoker, ProviderConformanceOptions, ProviderConformanceOutcome,
+        InProcessProvider, ProviderConformanceOptions, ProviderConformanceOutcome,
         run_provider_conformance_suite,
     };
-    use bcode_plugin_sdk::ServiceCancellation;
 
     fn optional_reason_structured_request() -> ModelTurnRequest {
         let mut request = test_model_turn_request();
@@ -10224,53 +10201,6 @@ mod tests {
         }
     }
 
-    struct BedrockPluginInvoker {
-        plugin: BedrockProviderPlugin,
-    }
-
-    impl Default for BedrockPluginInvoker {
-        fn default() -> Self {
-            Self {
-                plugin: BedrockProviderPlugin {
-                    turns: Mutex::default(),
-                    discovery: Arc::default(),
-                    runtime: ProviderRuntime::new().map_err(|error| error.to_string()),
-                    turn_executor: Arc::new(DeterministicBedrockTurnExecutor),
-                },
-            }
-        }
-    }
-
-    impl BlockingModelProviderInvoker for BedrockPluginInvoker {
-        fn run_turn(
-            &mut self,
-            _provider_plugin_id: Option<&str>,
-            request: &ModelTurnRequest,
-            cancellation: &ServiceCancellation,
-            on_event: &mut (dyn FnMut(ProviderTurnEvent) + Send),
-        ) -> Result<RunTurnResponse, String> {
-            bcode_model_provider_runtime::run_turn_in_process(
-                PROVIDER_ID,
-                request,
-                cancellation,
-                on_event,
-                |context| self.plugin.invoke_service_concurrent(context),
-            )
-        }
-
-        fn invoke(
-            &mut self,
-            _provider_plugin_id: Option<&str>,
-            request: bcode_plugin_sdk::ServiceRequest,
-        ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
-            Ok(bcode_model_provider_runtime::invoke_in_process(
-                PROVIDER_ID,
-                request,
-                |context| self.plugin.invoke_service_concurrent(context),
-            ))
-        }
-    }
-
     #[test]
     fn every_turn_executor_publishes_canonical_structured_output() {
         let plugin = BedrockProviderPlugin {
@@ -10313,7 +10243,11 @@ mod tests {
             ..ProviderConformanceOptions::default()
         };
 
-        let report = run_provider_conformance_suite(&mut BedrockPluginInvoker::default(), &options)
+        let mut provider = InProcessProvider(BedrockProviderPlugin {
+            turn_executor: Arc::new(DeterministicBedrockTurnExecutor),
+            ..BedrockProviderPlugin::default()
+        });
+        let report = run_provider_conformance_suite(&mut provider, &options)
             .expect("Bedrock adapter should satisfy deterministic conformance");
 
         assert_eq!(report.provider.provider_id, PROVIDER_ID);
@@ -11757,7 +11691,7 @@ mod tests {
 
         // The default picker asks the host to expand the Responses models from the catalog.
         let plugin = BedrockProviderPlugin::default();
-        let list = plugin.models(&ModelListRequest::default());
+        let list = listed_models(&plugin, &ModelListRequest::default());
         match &list.catalog.policy {
             bcode_model::ModelCatalogPolicy::ExpandSupported {
                 provider_id,
@@ -11889,7 +11823,7 @@ mod tests {
             selected_model_id: None,
         };
         let settings = Settings::resolve_from_context(&request.provider_context);
-        let runtime = plugin.runtime.as_ref().expect("provider runtime");
+        let runtime = plugin.runtime.get().expect("provider runtime");
         let key = runtime
             .block_on(async move { discovery_cache_key(&settings).await })
             .expect("cache key");
@@ -11904,7 +11838,7 @@ mod tests {
                 default_model_id: Some("anthropic.claude-fable-5-1".to_string()),
             },
         );
-        let _ = plugin.models(&request);
+        let _ = listed_models(&plugin, &request);
         let mut settings_us = Vec::new();
         let mut key_us = Vec::new();
         let mut models_us = Vec::new();
@@ -11916,7 +11850,7 @@ mod tests {
             let _ = runtime.block_on(async move { discovery_cache_key(&settings).await });
             key_us.push(started.elapsed().as_micros());
             let started = Instant::now();
-            let list = plugin.models(&request);
+            let list = listed_models(&plugin, &request);
             models_us.push(started.elapsed().as_micros());
             assert_ne!(list.models, [] as [bcode_model::ModelInfo; 0]);
         }
@@ -12203,6 +12137,14 @@ mod tests {
         );
     }
 
+    /// The provider's model list, awaited on a host's executor.
+    fn listed_models(plugin: &BedrockProviderPlugin, request: &ModelListRequest) -> ModelList {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(plugin.model_list(request))
+    }
+
     #[test]
     fn mantle_transports_request_surface_specific_catalog_expansion_for_the_picker() {
         // Mantle has no control-plane model listing, so each explicit surface expands matching
@@ -12223,10 +12165,13 @@ mod tests {
             ..ProviderRequestContext::default()
         };
 
-        let list = plugin.models(&ModelListRequest {
-            provider_context: context("mantle_openai", "openai.test-model"),
-            selected_model_id: None,
-        });
+        let list = listed_models(
+            &plugin,
+            &ModelListRequest {
+                provider_context: context("mantle_openai", "openai.test-model"),
+                selected_model_id: None,
+            },
+        );
         match &list.catalog.policy {
             bcode_model::ModelCatalogPolicy::ExpandSupported {
                 provider_id,
@@ -12240,10 +12185,13 @@ mod tests {
             other => panic!("mantle_openai must expand from the catalog, got {other:?}"),
         }
 
-        let anthropic = plugin.models(&ModelListRequest {
-            provider_context: context("mantle_anthropic", "anthropic.claude-opus-5"),
-            selected_model_id: None,
-        });
+        let anthropic = listed_models(
+            &plugin,
+            &ModelListRequest {
+                provider_context: context("mantle_anthropic", "anthropic.claude-opus-5"),
+                selected_model_id: None,
+            },
+        );
         let anthropic_hint = mantle_anthropic_support_hint();
         match &anthropic.catalog.policy {
             bcode_model::ModelCatalogPolicy::ExpandSupported {
