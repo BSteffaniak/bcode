@@ -536,7 +536,7 @@ where
 {
     if let Some(error) = response.error {
         let retry_after_seconds = if error.code == "history_rate_limited" {
-            serde_json::from_slice::<bcode_model::HistoryRateLimitDetails>(&response.payload)
+            serde_json::from_str::<bcode_model::HistoryRateLimitDetails>(&error.message)
                 .ok()
                 .filter(|details| details.schema_version == 1)
                 .and_then(|details| details.retry_after_seconds)
@@ -2373,11 +2373,8 @@ mod tests {
             (r#"{"schema_version":1}"#, None),
             ("private-malformed-payload", None),
         ] {
-            let mut response = bcode_plugin_sdk::ServiceResponse::error(
-                "history_rate_limited",
-                "private-provider-message",
-            );
-            response.payload = payload.as_bytes().to_vec();
+            let response =
+                bcode_plugin_sdk::ServiceResponse::error("history_rate_limited", payload);
             let error = decode_history_response::<
                 bcode_model::contract::client::ListHistoryPageEndpoint,
             >(response)
@@ -2386,9 +2383,10 @@ mod tests {
             assert_eq!(error.message, "history rate limited; retry later");
             assert!(!format!("{error:?}").contains("private"));
         }
-        let mut response =
-            bcode_plugin_sdk::ServiceResponse::error("history_auth_required", "private");
-        response.payload = br#"{"schema_version":1,"retry_after_seconds":37}"#.to_vec();
+        let response = bcode_plugin_sdk::ServiceResponse::error(
+            "history_auth_required",
+            r#"{"schema_version":1,"retry_after_seconds":37}"#,
+        );
         assert_eq!(
             decode_history_response::<bcode_model::contract::client::ListHistoryPageEndpoint>(
                 response

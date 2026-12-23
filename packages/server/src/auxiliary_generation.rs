@@ -612,11 +612,6 @@ async fn stream(
 fn decode_response<R: serde::de::DeserializeOwned>(
     response: bcode_plugin_sdk::ServiceResponse,
 ) -> Result<R, GenerationError> {
-    if response.error.is_some()
-        && let Ok(ProviderTurnEvent::Error { error }) = serde_json::from_slice(&response.payload)
-    {
-        return Err(GenerationError::Provider(Box::new(error)));
-    }
     bcode_plugin::decode_service_response(response).map_err(GenerationError::from)
 }
 

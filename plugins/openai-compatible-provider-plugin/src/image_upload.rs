@@ -38,7 +38,7 @@ const LIMIT: usize = 1024 * 1024;
 
 pub async fn verify(
     request: VerifyImageUploadRequest,
-    cancellation: bcode_plugin_sdk::ServiceCancellation,
+    cancellation: bmux_plugin_sdk::ServiceCancellation,
 ) -> Result<VerifyImageUploadResponse, &'static str> {
     if cancellation.is_cancelled() {
         return Err("image_upload_cancelled_before_dispatch");
@@ -63,7 +63,7 @@ pub async fn verify(
 async fn verify_with_settings(
     request: VerifyImageUploadRequest,
     settings: &super::Settings,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    cancellation: &bmux_plugin_sdk::ServiceCancellation,
 ) -> Result<VerifyImageUploadResponse, &'static str> {
     let key = match &settings.auth {
         AuthSettings::ApiKey(key) if !key.trim().is_empty() => key,
@@ -191,7 +191,7 @@ async fn verify_reference(
     key: &str,
     id: &str,
     probe: &bcode_model::UploadedImageVisualProbe,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    cancellation: &bmux_plugin_sdk::ServiceCancellation,
 ) -> bool {
     for _ in 0..2 {
         if cancellation.is_cancelled() {
@@ -257,7 +257,7 @@ async fn retrieve_bytes(
     file_url: &str,
     key: &str,
     limit: usize,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    cancellation: &bmux_plugin_sdk::ServiceCancellation,
 ) -> Option<Vec<u8>> {
     if cancellation.is_cancelled() {
         return None;
@@ -369,7 +369,7 @@ mod tests {
 
     fn endpoint_with_cancellation(
         responses: Vec<(&'static str, &'static str, Vec<u8>)>,
-        cancel_after_upload: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        cancel_after_upload: Option<bmux_plugin_sdk::ServiceCancellation>,
     ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead as _, Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
@@ -405,8 +405,8 @@ mod tests {
                     assert!(multipart.contains("vision"));
                     assert!(multipart.contains("expires_after[seconds]"));
                     assert!(multipart.contains("3600"));
-                    if let Some(flag) = &cancel_after_upload {
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(cancellation) = &cancel_after_upload {
+                        cancellation.cancel();
                     }
                     assert!(body.windows(3).any(|bytes| bytes == [1, 2, 3]));
                 }
@@ -452,7 +452,7 @@ mod tests {
             let report = verify_with_settings(
                 fixture(),
                 &settings,
-                &bcode_plugin_sdk::ServiceCancellation::default(),
+                &bmux_plugin_sdk::ServiceCancellation::default(),
             )
             .await
             .expect("report");
@@ -487,7 +487,7 @@ mod tests {
             verify_with_settings(
                 fixture(),
                 &settings,
-                &bcode_plugin_sdk::ServiceCancellation::default()
+                &bmux_plugin_sdk::ServiceCancellation::default()
             )
             .await
             .expect_err("unsafe ID"),
@@ -533,7 +533,7 @@ mod tests {
         let report = verify_with_settings(
             fixture(),
             &settings,
-            &bcode_plugin_sdk::ServiceCancellation::default(),
+            &bmux_plugin_sdk::ServiceCancellation::default(),
         )
         .await
         .expect("report");
@@ -569,8 +569,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_after_upload_receipt_skips_download_but_deletes() {
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::new(flag.clone());
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
         let (url, worker) = endpoint_with_cancellation(
             vec![
                 (
@@ -584,7 +583,7 @@ mod tests {
                     br#"{"id":"file-probe","deleted":true}"#.to_vec(),
                 ),
             ],
-            Some(flag),
+            Some(cancellation.clone()),
         );
         let mut settings = super::super::tests::test_settings(
             AuthSettings::ApiKey("test".to_string()),
@@ -612,7 +611,7 @@ mod tests {
             let code = verify_with_settings(
                 fixture(),
                 &settings,
-                &bcode_plugin_sdk::ServiceCancellation::default(),
+                &bmux_plugin_sdk::ServiceCancellation::default(),
             )
             .await
             .expect_err("missing credentials");
@@ -653,7 +652,7 @@ mod tests {
         let report = verify_with_settings(
             request,
             &settings,
-            &bcode_plugin_sdk::ServiceCancellation::default(),
+            &bmux_plugin_sdk::ServiceCancellation::default(),
         )
         .await
         .expect("report");
@@ -683,7 +682,7 @@ mod tests {
             request.visual_probe = Some(bcode_model::UploadedImageVisualProbe {
                 model_id: "model".to_string(), question: "Name the colors.".to_string(), expected_answer: "red blue".to_string(),
             });
-            let report = verify_with_settings(request, &settings, &bcode_plugin_sdk::ServiceCancellation::default()).await.expect("report");
+            let report = verify_with_settings(request, &settings, &bmux_plugin_sdk::ServiceCancellation::default()).await.expect("report");
             worker.join().expect("server");
             assert_eq!(report.reference_reuse_verified, Some(false));
             assert!(report.deletion_confirmed);
@@ -729,7 +728,7 @@ mod tests {
             let report = verify_with_settings(
                 request,
                 &settings,
-                &bcode_plugin_sdk::ServiceCancellation::default(),
+                &bmux_plugin_sdk::ServiceCancellation::default(),
             )
             .await
             .expect("report");
@@ -742,8 +741,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_before_dispatch_has_no_remote_outcome() {
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::new(flag);
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
+        cancellation.cancel();
         let code = verify(fixture(), cancellation)
             .await
             .expect_err("cancelled");
@@ -767,7 +766,7 @@ mod tests {
         assert_eq!(
             verify(
                 request.clone(),
-                bcode_plugin_sdk::ServiceCancellation::default()
+                bmux_plugin_sdk::ServiceCancellation::default()
             )
             .await
             .expect_err("denied"),
@@ -776,7 +775,7 @@ mod tests {
         request.allow_remote_storage = true;
         request.schema_version = 2;
         assert_eq!(
-            verify(request, bcode_plugin_sdk::ServiceCancellation::default())
+            verify(request, bmux_plugin_sdk::ServiceCancellation::default())
                 .await
                 .expect_err("future"),
             "image_upload_not_authorized_or_unsupported_version"

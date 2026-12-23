@@ -3215,6 +3215,7 @@ dependencies = [
  "bcode_session_models",
  "bcode_tool",
  "bcode_xray",
+ "bmux_plugin_sdk",
  "flate2",
  "jsonschema",
  "rand 0.9.5",

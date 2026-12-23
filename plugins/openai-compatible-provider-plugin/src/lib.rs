@@ -25,6 +25,7 @@ mod startup;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bcode_config::AuthMode;
+use bcode_model::contract::v1::ModelProvider;
 use bcode_model::{
     CompactContextRequest, CompactContextResponse, ContentBlock, ContextManagementCapabilities,
     ContextManagementCapabilitiesRequest, MessageRole, ModelCapability, ModelCatalogHints,
@@ -38,8 +39,8 @@ use bcode_model::{
     TokenUsage, ToolCall, ValidateConfigResponse,
 };
 use bcode_model_provider_runtime::{
-    ProviderOutputPositionAllocator, ProviderRuntime, retry_hint_from_json_value,
-    retry_hint_from_response_parts, sanitize_provider_diagnostic,
+    ProviderRuntime, ProviderRuntimeError, RetainedRuntime, forward_turn,
+    retry_hint_from_json_value, retry_hint_from_response_parts, sanitize_provider_diagnostic,
 };
 #[cfg(test)]
 use bcode_openai_responses::usage::OpenAiUsage;
@@ -57,10 +58,8 @@ use bcode_openai_responses::{
     reasoning_output_index, response_instruction_bundle, responses_event_type,
     responses_incomplete_reason, responses_output_item_text, responses_text_delta,
 };
-use bcode_plugin_sdk::ServiceCancellation;
-use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
 use bcode_plugin_sdk::path::display_from_current_dir;
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeResponse, activation};
 use bcode_provider_auth::auth_pool_state;
 use bcode_provider_auth_models::{
     AUTH_FLOW_SCHEMA_VERSION, AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthCredentialStorage,
@@ -68,6 +67,9 @@ use bcode_provider_auth_models::{
     AuthFlowResponse, AuthFlowStatus, AuthMethodContribution, AuthProviderContribution,
     AuthSecretField, AuthSecretValidation, auth_contract,
 };
+use bmux_plugin_sdk::ServiceCancellation;
+use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 use reqwest::Client;
@@ -75,18 +77,20 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
 
 mod context_compaction;
 mod image_upload;
 mod request_compression;
 mod turn_routing;
+
+type TurnEvents = TypedServiceEventSink<ProviderTurnEvent>;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
@@ -174,9 +178,10 @@ impl bcode_model::ProviderRequestExtension for OpenAiResponsesRequestOptions {
 }
 
 /// OpenAI-compatible model provider plugin.
+#[derive(Default)]
 pub struct OpenAiCompatibleProviderPlugin {
     state: Arc<Mutex<OpenAiCompatibleProviderState>>,
-    runtime: Result<ProviderRuntime, String>,
+    runtime: RetainedRuntime,
 }
 
 #[derive(Debug, Default)]
@@ -205,26 +210,16 @@ impl Drop for PushTurnCleanup<'_> {
     }
 }
 
-impl Default for OpenAiCompatibleProviderPlugin {
-    fn default() -> Self {
-        Self {
-            state: Arc::default(),
-            runtime: ProviderRuntime::new().map_err(|error| error.to_string()),
-        }
-    }
-}
-
 mod attempt_timing;
 
-#[derive(Debug, Clone, Default)]
+/// One turn: the queue its stream forwards, and what its worker records on the way there.
+#[derive(Debug, Clone)]
 struct TurnState {
+    queue: bcode_model_provider_runtime::TurnState,
     timing: Arc<Mutex<attempt_timing::Recorder>>,
     routing: turn_routing::TurnRouting,
-    events: Arc<Mutex<VecDeque<ProviderTurnEvent>>>,
     usage_recorder: Arc<Mutex<Option<bcode_model_provider_runtime::UsageRecorder<'static>>>>,
     semantic_output_started: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
     structured_output: Arc<Mutex<Option<bcode_model_provider_runtime::StructuredOutputCapture>>>,
     tool_calls: Arc<Mutex<Option<bcode_model_provider_runtime::ToolCallDecoder>>>,
 }
@@ -272,16 +267,36 @@ struct OpenAiAuthTokenResponse {
     expires_in: Option<u64>,
 }
 
+impl Default for TurnState {
+    fn default() -> Self {
+        let queue = bcode_model_provider_runtime::TurnState::default();
+        // The recorders below decide from the request whether they report anything.
+        queue.enable_original_usage();
+        queue.enable_attempt_timing();
+        Self {
+            queue,
+            timing: Arc::default(),
+            routing: turn_routing::TurnRouting::default(),
+            usage_recorder: Arc::default(),
+            semantic_output_started: Arc::default(),
+            structured_output: Arc::default(),
+            tool_calls: Arc::default(),
+        }
+    }
+}
+
+/// Lock turn state. A worker that panicked holding it still publishes how its turn ended.
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl TurnState {
     /// Hold text deltas until the turn ends and publish them decoded through `encoding`.
     fn capture_structured_output(
         &self,
         encoding: bcode_model_provider_runtime::StructuredOutputWireEncoding,
     ) {
-        *self
-            .structured_output
-            .lock()
-            .expect("structured output lock") = Some(
+        *lock(&self.structured_output) = Some(
             bcode_model_provider_runtime::StructuredOutputCapture::new(encoding),
         );
     }
@@ -291,19 +306,14 @@ impl TurnState {
         if let Some(schemas) = strict_tool_wire_schemas(request)
             && schemas.is_adapted()
         {
-            *self.tool_calls.lock().expect("tool call decoding lock") =
+            *lock(&self.tool_calls) =
                 Some(bcode_model_provider_runtime::ToolCallDecoder::new(schemas));
         }
     }
 
     /// Withhold wire-form argument deltas of adapted tools and decode their finished calls.
     fn decode_tool_call(&self, event: ProviderTurnEvent) -> Option<ProviderTurnEvent> {
-        match self
-            .tool_calls
-            .lock()
-            .expect("tool call decoding lock")
-            .as_mut()
-        {
+        match lock(&self.tool_calls).as_mut() {
             Some(decoder) => decoder.filter(event),
             None => Some(event),
         }
@@ -312,10 +322,7 @@ impl TurnState {
     /// Route `event` through an installed structured-output capture, returning the events to
     /// publish instead.
     fn captured(&self, event: &ProviderTurnEvent) -> Option<Vec<ProviderTurnEvent>> {
-        let mut capture = self
-            .structured_output
-            .lock()
-            .expect("structured output lock");
+        let mut capture = lock(&self.structured_output);
         match event {
             ProviderTurnEvent::TextDelta { text } => {
                 capture.as_mut()?.absorb(text);
@@ -351,19 +358,17 @@ impl TurnState {
         ) {
             self.semantic_output_started.store(true, Ordering::Release);
         }
-        self.timing.lock().expect("timing lock").observe(&event);
+        lock(&self.timing).observe(&event);
         if matches!(
             event,
             ProviderTurnEvent::TurnFinished { .. } | ProviderTurnEvent::Cancelled
         ) {
-            let mut recorder = self.usage_recorder.lock().expect("usage recorder lock");
+            let mut recorder = lock(&self.usage_recorder);
             if let Some(recorder) = recorder.as_mut() {
                 recorder.finish(false, |event| self.push(event));
             }
         }
-        if let Ok(mut events) = self.events.lock() {
-            events.push_back(event);
-        }
+        self.queue.push(event);
     }
 
     fn configure_original_usage(
@@ -400,7 +405,7 @@ impl TurnState {
                 .into(),
             );
         }
-        *self.usage_recorder.lock().expect("usage recorder lock") =
+        *lock(&self.usage_recorder) =
             Some(bcode_model_provider_runtime::UsageRecorder::for_request(
                 PROVIDER_ID,
                 decoder,
@@ -410,160 +415,247 @@ impl TurnState {
     }
 
     fn observe_usage(&self, json: &str) {
-        let mut recorder = self.usage_recorder.lock().expect("usage recorder lock");
+        let mut recorder = lock(&self.usage_recorder);
         if let Some(recorder) = recorder.as_mut() {
             recorder.observe_json(json);
         }
     }
 
     fn finish_usage(&self, complete: bool) -> Option<TokenUsage> {
-        let mut recorder = self.usage_recorder.lock().expect("usage recorder lock");
+        let mut recorder = lock(&self.usage_recorder);
         recorder
             .as_mut()
             .filter(|recorder| complete || recorder.is_complete())
             .and_then(|recorder| recorder.finish(complete, |event| self.push(event)))
     }
 
+    #[cfg(test)]
     fn drain(&self) -> Vec<ProviderTurnEvent> {
-        self.events
-            .lock()
-            .map_or_else(|_| Vec::new(), |mut events| events.drain(..).collect())
+        self.queue.drain()
     }
 
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
+        self.queue.cancel();
     }
 
     async fn cancelled(&self) {
-        let notified = self.cancel_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.is_cancelled() {
-            notified.await;
-        }
+        self.queue.cancelled().await;
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.queue.is_cancelled()
     }
+}
+
+/// Publishes how a turn ended when its worker does not: a panic, an abort or a worker the
+/// runtime refused. The call serving the turn waits for that end.
+struct TurnCompletion {
+    turn: TurnState,
+    completed: bool,
+}
+
+impl Drop for TurnCompletion {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if self.turn.is_cancelled() && !std::thread::panicking() {
+            self.turn.push(ProviderTurnEvent::Cancelled);
+            self.turn.push(ProviderTurnEvent::TurnFinished {
+                stop_reason: StopReason::Cancelled,
+            });
+        } else {
+            push_runtime_error(
+                &self.turn,
+                "provider worker ended before completing the turn",
+            );
+        }
+    }
+}
+
+impl Plugin for OpenAiCompatibleProviderPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn ModelProvider>()
+            .provide::<dyn auth_contract::v1::Auth>()
+            .extend::<activation::point::Point>();
+    }
+
+    async fn deactivate(&self, _cx: &mut Deactivation) -> author::Result<()> {
+        self.release().await
+    }
+}
+
+/// The providers' authentication, contributed when the plugin activates.
+impl activation::point::Behavior for OpenAiCompatibleProviderPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(
+            &[],
+            &auth_provider_contributions(),
+        ))
+    }
+}
+
+impl auth_contract::v1::Auth for OpenAiCompatibleProviderPlugin {
+    async fn flow(&self, _cx: &Call, request: AuthFlowRequest) -> author::Result<AuthFlowResponse> {
+        request
+            .validate()
+            .map_err(|error| author::Error::service("invalid_auth_flow", error.to_string()))?;
+        if request.provider_id != "openai"
+            || !matches!(request.method_id.as_str(), "chatgpt" | "device")
+        {
+            return Err(author::Error::service(
+                "unsupported_auth_method",
+                "unsupported OpenAI authentication provider or method",
+            ));
+        }
+        let runtime = self.runtime.get().map_err(|error| {
+            author::Error::service(
+                "auth_runtime_unavailable",
+                format!("OpenAI authentication runtime unavailable: {error}"),
+            )
+        })?;
+        let state = Arc::clone(&self.state);
+        runtime
+            .execute(async move {
+                if request.method_id == "chatgpt" {
+                    Self::openai_browser_auth_flow(state, request).await
+                } else {
+                    Self::openai_device_auth_flow(state, request).await
+                }
+            })
+            .await
+            .map(|flow| flow.unwrap_or_else(|error| auth_flow_failure(&error)))
+            .map_err(|error| author::Error::service("auth_runtime_failed", error.to_string()))
+    }
+
+    fn pool_compatibility(
+        &self,
+        _cx: &Call,
+        request: bcode_provider_auth_models::AuthPoolCompatibilityRequest,
+    ) -> impl Future<Output = author::Result<bcode_provider_auth_models::AuthPoolCompatibility>> + Send
+    {
+        std::future::ready(
+            if request.validate().is_err() || request.provider_id != "openai" {
+                Err(author::Error::service(
+                    "unsupported_provider",
+                    "unsupported pool compatibility request",
+                ))
+            } else {
+                Ok(bcode_provider_auth_models::AuthPoolCompatibility {
+                    schema_version: 1,
+                    provider_id: "openai".to_owned(),
+                    group: "subscription".to_owned(),
+                    methods: vec!["chatgpt".to_owned(), "device".to_owned()],
+                })
+            },
+        )
+    }
+}
+
+/// The live cancellation of the operation `cx` serves.
+fn cancellation(cx: &Call) -> ServiceCancellation {
+    cx.cancellation().cloned().unwrap_or_default()
 }
 
 impl ModelProvider for OpenAiCompatibleProviderPlugin {
     fn capabilities(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::ProviderCapabilitiesRequest,
-    ) -> Answer<bcode_model::ProviderCapabilities> {
-        Ok(capabilities_for_settings(&settings_for_context(
+    ) -> impl Future<Output = author::Result<ProviderCapabilities>> + Send {
+        std::future::ready(Ok(capabilities_for_settings(&settings_for_context(
             &request.provider_context,
-        )))
+        ))))
     }
 
-    fn models(
-        &self,
-        _context: &NativeServiceContext,
-        request: ModelListRequest,
-    ) -> Answer<ModelList> {
-        Ok(Self::models(self, &request))
+    async fn models(&self, _cx: &Call, request: ModelListRequest) -> author::Result<ModelList> {
+        Ok(self.model_list(&request).await)
     }
 
     fn validate_config(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::ValidateConfigRequest,
-    ) -> Answer<ValidateConfigResponse> {
-        Ok(Self::validate_provider_context(&request.provider_context))
+    ) -> impl Future<Output = author::Result<ValidateConfigResponse>> + Send {
+        std::future::ready(Ok(Self::validate_provider_context(
+            &request.provider_context,
+        )))
     }
 
-    fn run_turn(
+    async fn run_turn(
         &self,
-        context: &NativeServiceContext,
+        cx: &Call,
         request: ModelTurnRequest,
-        events: TurnEvents<'_>,
-    ) -> Answer<RunTurnResponse> {
-        self.serve_turn(context, &request, events)
+        events: TurnEvents,
+        cancellation: ServiceCancellation,
+    ) -> author::Result<RunTurnResponse> {
+        // Without a host there is no credential custody, and expired credentials are refused.
+        let bridge = bcode_plugin_sdk::definition::product_invocation(cx)
+            .map(|invocation| invocation.bridge)
+            .unwrap_or_default();
+        self.serve_turn(bridge, &request, &events, &cancellation)
+            .await
     }
 
     fn startup_readiness(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::StartupReadinessRequest,
-    ) -> Answer<bcode_model::StartupReadinessResponse> {
-        Ok(startup::readiness_response(&request))
+    ) -> impl Future<Output = author::Result<bcode_model::StartupReadinessResponse>> + Send {
+        std::future::ready(Ok(startup::readiness_response(&request)))
     }
 
     fn startup_recommendation(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::StartupRecommendationRequest,
-    ) -> Answer<bcode_model::StartupRecommendationResponse> {
-        Ok(startup::response(&request))
+    ) -> impl Future<Output = author::Result<bcode_model::StartupRecommendationResponse>> + Send
+    {
+        std::future::ready(Ok(startup::response(&request)))
     }
 
     fn startup_model_choices(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::StartupRecommendationRequest,
-    ) -> Answer<bcode_model::StartupModelChoicesResponse> {
-        Ok(startup::choices_response(&request))
+    ) -> impl Future<Output = author::Result<bcode_model::StartupModelChoicesResponse>> + Send {
+        std::future::ready(Ok(startup::choices_response(&request)))
     }
 
     fn history_capabilities(
         &self,
-        context: &NativeServiceContext,
+        cx: &Call,
         request: bcode_model::HistoryCapabilitiesRequest,
-    ) -> Answer<bcode_model::HistoryCapabilities> {
-        history::service::capabilities(&request, &context.cancellation)
+    ) -> impl Future<Output = author::Result<bcode_model::HistoryCapabilities>> + Send {
+        std::future::ready(history::service::capabilities(&request, &cancellation(cx)))
     }
 
-    fn list_history_page(
+    async fn list_history_page(
         &self,
-        context: &NativeServiceContext,
+        cx: &Call,
         request: bcode_model::ListHistoryPageRequest,
-    ) -> Answer<bcode_model::ListHistoryPageResponse> {
-        let runtime = self.runtime.as_ref().map_err(|_| {
-            ServiceResponse::error("history_runtime_unavailable", "history runtime unavailable")
-        })?;
-        runtime
-            .block_on(history::service::list(
-                request,
-                context.cancellation.clone(),
-            ))
-            .unwrap_or_else(|_| {
-                Err(ServiceResponse::error(
-                    "history_runtime_failed",
-                    "history runtime failed",
-                ))
-            })
+    ) -> author::Result<bcode_model::ListHistoryPageResponse> {
+        self.history(history::service::list(request, cancellation(cx)))
+            .await
     }
 
-    fn load_history_snapshot(
+    async fn load_history_snapshot(
         &self,
-        context: &NativeServiceContext,
+        cx: &Call,
         request: bcode_model::LoadHistorySnapshotRequest,
-    ) -> Answer<bcode_session_import::ImportableHistorySnapshot> {
-        let runtime = self.runtime.as_ref().map_err(|_| {
-            ServiceResponse::error("history_runtime_unavailable", "history runtime unavailable")
-        })?;
-        runtime
-            .block_on(history::service::load(
-                request,
-                context.cancellation.clone(),
-            ))
-            .unwrap_or_else(|_| {
-                Err(ServiceResponse::error(
-                    "history_runtime_failed",
-                    "history runtime failed",
-                ))
-            })
+    ) -> author::Result<bcode_session_import::ImportableHistorySnapshot> {
+        self.history(history::service::load(request, cancellation(cx)))
+            .await
     }
 
     fn context_management_capabilities(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: ContextManagementCapabilitiesRequest,
-    ) -> Answer<ContextManagementCapabilities> {
+    ) -> impl Future<Output = author::Result<ContextManagementCapabilities>> + Send {
         let settings = settings_for_context(&request.provider_context);
         let opted_in =
             context_compaction::openai_context_compaction_opted_in(&request.provider_context);
@@ -572,170 +664,119 @@ impl ModelProvider for OpenAiCompatibleProviderPlugin {
             &settings.base_url,
             opted_in,
         );
-        Ok(ContextManagementCapabilities {
+        std::future::ready(Ok(ContextManagementCapabilities {
             provider_managed: supported,
             native_compaction: supported,
             context_format: supported.then(|| context_compaction::openai_context_format(&settings)),
-        })
+        }))
     }
 
-    fn compact_context(
+    async fn compact_context(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: CompactContextRequest,
-    ) -> Answer<bcode_model::CompactContextResponse> {
-        self.block_on_provider(context_compaction::compact_context_inner(request))
+    ) -> author::Result<CompactContextResponse> {
+        self.execute(context_compaction::compact_context_inner(request))
+            .await
     }
 
-    fn verify_image_upload(
+    async fn verify_image_upload(
         &self,
-        context: &NativeServiceContext,
+        cx: &Call,
         request: bcode_model::VerifyImageUploadRequest,
-    ) -> Answer<bcode_model::VerifyImageUploadResponse> {
-        let Ok(runtime) = &self.runtime else {
-            return Err(ServiceResponse::error(
+    ) -> author::Result<bcode_model::VerifyImageUploadResponse> {
+        let runtime = self.runtime.get().map_err(|_| {
+            author::Error::service(
                 "image_upload_runtime_unavailable",
                 "image upload verification runtime unavailable",
-            ));
-        };
-        match runtime.block_on(image_upload::verify(request, context.cancellation.clone())) {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(code)) => Ok(image_upload::failure_report(code)),
-            Err(_) => Err(ServiceResponse::error(
+            )
+        })?;
+        // Runs to its end even if this call is abandoned, so the uploaded file is deleted.
+        let verified = match runtime.try_spawn(image_upload::verify(request, cancellation(cx))) {
+            Ok(task) => task.await,
+            Err(error) => Err(error),
+        }
+        .map_err(|_| {
+            author::Error::service(
                 "image_upload_runtime_failed",
                 "image upload verification runtime failed",
-            )),
-        }
+            )
+        })?;
+        Ok(verified.unwrap_or_else(image_upload::failure_report))
     }
 
-    fn verify_model(
+    async fn verify_model(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::VerifyModelRequest,
-    ) -> Answer<bcode_model::VerifyModelResponse> {
-        let runtime = self
-            .runtime
-            .as_ref()
-            .map_err(|error| ServiceResponse::error("runtime_error", error))?;
-        match runtime.block_on(verify_model_inner(request)) {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => Ok(verify_response_from_provider_error(&error)),
-            Err(error) => Err(ServiceResponse::error("runtime_error", error.to_string())),
-        }
+    ) -> author::Result<bcode_model::VerifyModelResponse> {
+        let runtime = self.runtime.get().map_err(|error| runtime_error(&error))?;
+        let verified = runtime
+            .execute(verify_model_inner(request))
+            .await
+            .map_err(|error| runtime_error(&error))?;
+        Ok(verified.unwrap_or_else(|error| verify_response_from_provider_error(&error)))
     }
 
-    fn native_web_search(
+    async fn native_web_search(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: NativeWebSearchRequest,
-    ) -> Answer<NativeWebSearchResponse> {
-        self.block_on_provider(native_web_search_inner(request))
+    ) -> author::Result<NativeWebSearchResponse> {
+        self.execute(native_web_search_inner(request)).await
     }
 
-    fn auth_usage(
+    async fn auth_usage(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::AuthUsageRequest,
-    ) -> Answer<bcode_model::AuthUsageResponse> {
-        self.block_on_provider(auth_usage_inner(request))
+    ) -> author::Result<bcode_model::AuthUsageResponse> {
+        self.execute(auth_usage_inner(request)).await
     }
 
-    fn auth_prime(
+    async fn auth_prime(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::AuthPrimeRequest,
-    ) -> Answer<bcode_model::AuthPrimeResponse> {
-        self.block_on_provider(auth_prime_inner(request))
+    ) -> author::Result<bcode_model::AuthPrimeResponse> {
+        self.execute(auth_prime_inner(request)).await
     }
 
-    fn auth_reset_credits(
+    async fn auth_reset_credits(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::AuthResetCreditsRequest,
-    ) -> Answer<bcode_model::AuthResetCreditsResponse> {
-        self.block_on_provider(auth_reset_credits_inner(request))
+    ) -> author::Result<bcode_model::AuthResetCreditsResponse> {
+        self.execute(auth_reset_credits_inner(request)).await
     }
 
-    fn auth_reset_credit_consume(
+    async fn auth_reset_credit_consume(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::AuthResetCreditConsumeRequest,
-    ) -> Answer<bcode_model::AuthResetCreditConsumeResponse> {
-        self.block_on_provider(auth_reset_credit_consume_inner(request))
+    ) -> author::Result<bcode_model::AuthResetCreditConsumeResponse> {
+        self.execute(auth_reset_credit_consume_inner(request)).await
     }
 
     fn normalize_usage(
         &self,
-        _context: &NativeServiceContext,
+        _cx: &Call,
         original: bcode_model::OriginalUsage,
-    ) -> Answer<TokenUsage> {
-        bcode_model_provider_runtime::normalize_usage_service(
+    ) -> impl Future<Output = author::Result<TokenUsage>> + Send {
+        std::future::ready(bcode_model_provider_runtime::normalize_usage_service(
             PROVIDER_ID,
             usage_decoders(),
             &original,
-        )
-        .map_err(|error| ServiceResponse::error("usage_normalization_failed", error.message))
+        ))
     }
 }
 
-impl ConcurrentRustPlugin for OpenAiCompatibleProviderPlugin {
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        if let Ok(runtime) = &self.runtime {
-            runtime.request_shutdown();
-        }
-        {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| PluginError::failed("provider state is unavailable"))?;
-            for turn in state.turns.values() {
-                turn.cancel();
-            }
-        }
-        if let Ok(runtime) = &self.runtime {
-            runtime
-                .shutdown(Duration::from_secs(5))
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| PluginError::failed("provider state is unavailable"))?;
-        for turn in state.turns.values() {
-            turn.cancel();
-        }
-        state.turns.clear();
-        state.auth_flows.clear();
-        drop(state);
-        Ok(())
-    }
-    fn register_auth_providers_concurrent(
-        &self,
-        registrar: AuthRegistrar,
-    ) -> Result<(), PluginError> {
-        register_auth_providers(&registrar)
-    }
-
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_provider_service(&context)
-    }
+fn runtime_error(error: &ProviderRuntimeError) -> author::Error {
+    author::Error::service("runtime_error", error.to_string())
 }
 
-impl RustPlugin for OpenAiCompatibleProviderPlugin {
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        self.deactivate_concurrent()
-    }
-    fn register_auth_providers(&mut self, registrar: AuthRegistrar) -> Result<(), PluginError> {
-        register_auth_providers(&registrar)
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_provider_service(&context)
-    }
-}
-
-fn register_auth_providers(registrar: &AuthRegistrar) -> Result<(), PluginError> {
-    for contribution in [
+fn auth_provider_contributions() -> [AuthProviderContribution; 4] {
+    [
         AuthProviderContribution {
             external_sources: Vec::new(),
             schema_version: AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
@@ -774,15 +815,7 @@ fn register_auth_providers(registrar: &AuthRegistrar) -> Result<(), PluginError>
             display_name: "xAI".to_owned(),
             methods: vec![api_key_auth_method("BCODE_XAI_API_KEY", "xAI API key")],
         },
-    ] {
-        registrar.register(&contribution).map_err(|error| {
-            PluginError::failed(format!(
-                "failed to register {} authentication: {error}",
-                contribution.display_name
-            ))
-        })?;
-    }
-    Ok(())
+    ]
 }
 
 fn api_key_discovery_sources(
@@ -1391,71 +1424,6 @@ fn prompt_cache_point_count(request: &ModelTurnRequest) -> usize {
 }
 
 impl OpenAiCompatibleProviderPlugin {
-    fn invoke_auth_service(&self, request: &ServiceRequest) -> ServiceResponse {
-        type PoolEndpoint = auth_contract::client::PoolCompatibilityEndpoint;
-        type FlowEndpoint = auth_contract::client::FlowEndpoint;
-        if request.operation == auth_contract::OP_POOL_COMPATIBILITY.as_str() {
-            let input = match bcode_plugin_sdk::decode_endpoint_request::<PoolEndpoint>(request) {
-                Ok(call) => call.request,
-                Err(response) => return response,
-            };
-            if input.validate().is_err() || input.provider_id != "openai" {
-                return ServiceResponse::error(
-                    "unsupported_provider",
-                    "unsupported pool compatibility request",
-                );
-            }
-            return bcode_plugin_sdk::endpoint_response::<PoolEndpoint>(
-                &bcode_provider_auth_models::AuthPoolCompatibility {
-                    schema_version: 1,
-                    provider_id: "openai".to_owned(),
-                    group: "subscription".to_owned(),
-                    methods: vec!["chatgpt".to_owned(), "device".to_owned()],
-                },
-            );
-        }
-        let request = match bcode_plugin_sdk::decode_endpoint_request::<FlowEndpoint>(request) {
-            Ok(call) => call.request,
-            Err(response) => return response,
-        };
-        if let Err(error) = request.validate() {
-            return ServiceResponse::error("invalid_auth_flow", error.to_string());
-        }
-        if request.provider_id != "openai"
-            || !matches!(request.method_id.as_str(), "chatgpt" | "device")
-        {
-            return ServiceResponse::error(
-                "unsupported_auth_method",
-                "unsupported OpenAI authentication provider or method",
-            );
-        }
-        let runtime = match &self.runtime {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                return ServiceResponse::error(
-                    "auth_runtime_unavailable",
-                    format!("OpenAI authentication runtime unavailable: {error}"),
-                );
-            }
-        };
-        let method_id = request.method_id.clone();
-        let state = Arc::clone(&self.state);
-        let future = async move {
-            if method_id == "chatgpt" {
-                Self::openai_browser_auth_flow(state, request).await
-            } else {
-                Self::openai_device_auth_flow(state, request).await
-            }
-        };
-        match runtime.block_on(future) {
-            Ok(Ok(response)) => bcode_plugin_sdk::endpoint_response::<FlowEndpoint>(&response),
-            Ok(Err(error)) => {
-                bcode_plugin_sdk::endpoint_response::<FlowEndpoint>(&auth_flow_failure(&error))
-            }
-            Err(error) => ServiceResponse::error("auth_runtime_failed", error.to_string()),
-        }
-    }
-
     async fn openai_browser_auth_flow(
         state: Arc<Mutex<OpenAiCompatibleProviderState>>,
         request: AuthFlowRequest,
@@ -1780,79 +1748,129 @@ impl OpenAiCompatibleProviderPlugin {
         Ok(())
     }
 
-    fn invoke_provider_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == auth_contract::INTERFACE_ID_STR {
-            return self.invoke_auth_service(&context.request);
-        }
-        model_provider_service::serve(self, context)
+    fn state(&self) -> author::Result<MutexGuard<'_, OpenAiCompatibleProviderState>> {
+        self.state
+            .lock()
+            .map_err(|_| author::Error::failed("provider state is unavailable"))
     }
 
-    /// Run one async provider operation on this instance's runtime.
-    fn block_on_provider<T: Send + 'static>(
-        &self,
-        operation: impl std::future::Future<Output = Result<T, ProviderError>> + Send + 'static,
-    ) -> Answer<T> {
-        let runtime = self
-            .runtime
-            .as_ref()
-            .map_err(|error| ServiceResponse::error("runtime_error", error))?;
-        match runtime.block_on(operation) {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => Err(ServiceResponse::error(error.code, error.message)),
-            Err(error) => Err(ServiceResponse::error("runtime_error", error.to_string())),
+    /// Cancel every turn, await the runtime's workers and forget the turns and auth flows.
+    async fn release(&self) -> author::Result<()> {
+        for turn in self.state()?.turns.values() {
+            turn.cancel();
         }
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))?;
+        let mut state = self.state()?;
+        for turn in state.turns.values() {
+            turn.cancel();
+        }
+        state.turns.clear();
+        state.auth_flows.clear();
+        drop(state);
+        Ok(())
+    }
+
+    /// Run one provider operation on this instance's runtime.
+    async fn execute<T: Send + 'static>(
+        &self,
+        operation: impl Future<Output = Result<T, ProviderError>> + Send + 'static,
+    ) -> author::Result<T> {
+        let runtime = self.runtime.get().map_err(|error| runtime_error(&error))?;
+        runtime
+            .execute(operation)
+            .await
+            .map_err(|error| runtime_error(&error))?
+            .map_err(|error| author::Error::service(error.code, error.message))
+    }
+
+    /// Run one history retrieval on this instance's runtime.
+    async fn history<T: Send + 'static>(
+        &self,
+        retrieval: impl Future<Output = author::Result<T>> + Send + 'static,
+    ) -> author::Result<T> {
+        let runtime = self.runtime.get().map_err(|_| {
+            author::Error::service("history_runtime_unavailable", "history runtime unavailable")
+        })?;
+        runtime.execute(retrieval).await.map_err(|_| {
+            author::Error::service("history_runtime_failed", "history runtime failed")
+        })?
+    }
+
+    /// Refresh `settings`' expired credentials in the host's custody, through `bridge`.
+    ///
+    /// The exchange runs to its end even if this call is abandoned: once the provider rotated
+    /// a credential, the host must store it.
+    async fn refresh_credentials(
+        runtime: &ProviderRuntime,
+        bridge: ServiceBridge,
+        settings: Settings,
+        request: &ModelTurnRequest,
+        cancellation: ServiceCancellation,
+    ) -> Result<Result<refresh::Refreshed, ProviderError>, ProviderRuntimeError> {
+        let provider_context = request.provider_context.clone();
+        let invocation_id = request.turn_id.clone();
+        runtime
+            .try_spawn(async move {
+                refresh::refresh(
+                    settings,
+                    &provider_context,
+                    &invocation_id,
+                    &cancellation,
+                    |request| {
+                        bridge.request(&request).map_err(|_| {
+                            provider_error(
+                                "token_refresh_requires_reconnect",
+                                ProviderErrorCategory::Auth,
+                                "credential refresh custody transport failed; reconnect this auth profile",
+                            )
+                        })
+                    },
+                    |mut settings| async move {
+                        let rotated = refresh_chatgpt_auth_if_needed(&mut settings).await?;
+                        Ok((settings, rotated))
+                    },
+                )
+                .await
+            })?
+            .await
     }
 
     /// Serve one complete turn over a push event stream.
     ///
     /// Prepares credentials, starts the provider request, then forwards produced events to the
-    /// host emitter until the turn reaches a terminal event. Host cancellation is observed through
-    /// `context.cancellation`, and turn state is released as this call unwinds.
-    fn serve_turn(
+    /// host until the turn finishes. Turn state is released as this call unwinds.
+    async fn serve_turn(
         &self,
-        context: &NativeServiceContext,
+        bridge: ServiceBridge,
         request: &ModelTurnRequest,
-        events: TurnEvents<'_>,
-    ) -> Answer<RunTurnResponse> {
+        events: &TurnEvents,
+        cancellation: &ServiceCancellation,
+    ) -> author::Result<RunTurnResponse> {
         let mut request = match prepare_session_request(request) {
             Ok(request) => request,
-            Err(error) => return Err(startup_error_response(events, error)),
+            Err(error) => return Err(startup_error(events, error).await),
         };
         let mut settings = settings_for_context(&request.provider_context);
-        if !context.bridge.is_available()
+        if !bridge.is_available()
             && let Err(error) = Self::validate_chatgpt_refresh(&settings)
         {
-            return Err(startup_error_response(events, error));
+            return Err(startup_error(events, error).await);
         }
-        let refresh = match &self.runtime {
-            Ok(runtime) => {
-                let refresh_settings = settings.clone();
-                let cancellation = context.cancellation.clone();
-                let bridge = context.bridge.clone();
-                let provider_context = request.provider_context.clone();
-                let invocation_id = request.turn_id.clone();
-                runtime.block_on(async move {
-                    refresh::refresh(
-                        refresh_settings,
-                        &provider_context,
-                        &invocation_id,
-                        &cancellation,
-                        |request| bridge.request(&request).map_err(|_| provider_error(
-                            "token_refresh_requires_reconnect",
-                            ProviderErrorCategory::Auth,
-                            "credential refresh custody transport failed; reconnect this auth profile",
-                        )),
-                        |mut settings| async move {
-                            let rotated = refresh_chatgpt_auth_if_needed(&mut settings).await?;
-                            Ok((settings, rotated))
-                        },
-                    ).await
-                })
-            }
-            Err(error) => return Err(ServiceResponse::error("runtime_error", error)),
-        };
-        match refresh {
-            Ok(Ok((refreshed_settings, Some(credentials)))) => {
+        let runtime = self.runtime.get().map_err(|error| runtime_error(&error))?;
+        let refreshed = Self::refresh_credentials(
+            runtime,
+            bridge,
+            settings.clone(),
+            &request,
+            cancellation.clone(),
+        )
+        .await
+        .map_err(|error| runtime_error(&error))?;
+        match refreshed {
+            Ok((refreshed_settings, Some(credentials))) => {
                 settings = refreshed_settings;
                 apply_settings_auth_to_context(&settings, &mut request.provider_context);
                 if let Some(auth) = request.provider_context.auth.as_mut() {
@@ -1871,39 +1889,36 @@ impl OpenAiCompatibleProviderPlugin {
                     }
                 }
             }
-            Ok(Ok((_, None))) => {}
-            Ok(Err(error)) => return Err(startup_error_response(events, error)),
-            Err(error) => return Err(ServiceResponse::error("runtime_error", error.to_string())),
+            Ok((_, None)) => {}
+            Err(error) => return Err(startup_error(events, error).await),
         }
-        if context.cancellation.is_cancelled() {
-            return Err(ServiceResponse::error(
+        if cancellation.is_cancelled() {
+            return Err(author::Error::service(
                 "token_refresh_cancelled",
                 "turn startup was cancelled",
             ));
         }
-        let mut state = self
-            .state
-            .lock()
-            .expect("openai-compatible provider state lock should not be poisoned");
-        state.next_turn += 1;
-        let turn_key = state.next_turn;
-        let turn = TurnState {
-            routing: state.routing.clone(),
-            ..TurnState::default()
+        let (turn_key, turn) = {
+            let mut state = self.state()?;
+            state.next_turn += 1;
+            let turn_key = state.next_turn;
+            let turn = TurnState {
+                routing: state.routing.clone(),
+                ..TurnState::default()
+            };
+            turn.push(ProviderTurnEvent::TurnStarted);
+            state.turns.insert(turn_key, turn.clone());
+            drop(state);
+            (turn_key, turn)
         };
-        turn.push(ProviderTurnEvent::TurnStarted);
-        state.turns.insert(turn_key, turn.clone());
-        drop(state);
         let cleanup = PushTurnCleanup {
             state: &self.state,
             id: turn_key,
             turn: turn.clone(),
         };
-        match &self.runtime {
-            Ok(runtime) => start_chat_completion(runtime, request, &turn),
-            Err(error) => push_runtime_error(&turn, error),
-        }
-        let outcome = stream_turn_events(&turn, &context.cancellation, events);
+        start_chat_completion(runtime, request, &turn);
+        // The worker records its events as it produces them.
+        let outcome = forward_turn(&turn.queue, cancellation, events, |_| {}).await;
         drop(cleanup);
         Ok(outcome)
     }
@@ -2362,102 +2377,12 @@ fn push_runtime_error(turn: &TurnState, error: &str) {
     });
 }
 
-/// Interval used only to observe locally-buffered turn production inside this plugin.
-///
-/// This is provider-internal scheduling, not host latency: the background streaming task pushes into
-/// `TurnState` as bytes arrive from the provider, and this loop forwards each event to the host as
-/// soon as it observes it.
-const TURN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
-
-/// Forward a turn's produced events to the host emitter until the turn terminates.
-///
-/// Returns the terminal [`RunTurnResponse`]. Cancellation is observed through the host-provided
-/// cancellation handle rather than a separate cancel operation.
-fn stream_turn_events(
-    turn: &TurnState,
-    cancellation: &ServiceCancellation,
-    events: TurnEvents<'_>,
-) -> RunTurnResponse {
-    let mut positions = ProviderOutputPositionAllocator::default();
-    loop {
-        if cancellation.is_cancelled() {
-            turn.cancel();
-            if let Some(recorder) = turn
-                .usage_recorder
-                .lock()
-                .expect("usage recorder lock")
-                .as_mut()
-            {
-                recorder.finish(false, |event| turn.push(event));
-            }
-            let mut produced = turn.drain();
-            // The request task may not observe cancellation before this call returns, so end the
-            // stream with the terminal events it would have published.
-            if !produced
-                .iter()
-                .any(|event| matches!(event, ProviderTurnEvent::TurnFinished { .. }))
-            {
-                if !produced
-                    .iter()
-                    .any(|event| matches!(event, ProviderTurnEvent::Cancelled))
-                {
-                    produced.push(ProviderTurnEvent::Cancelled);
-                }
-                produced.push(ProviderTurnEvent::TurnFinished {
-                    stop_reason: StopReason::Cancelled,
-                });
-            }
-            let stop_reason =
-                forward_events(produced, &mut positions, events).unwrap_or(StopReason::Cancelled);
-            return RunTurnResponse::stopped(stop_reason);
-        }
-        if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, events) {
-            if stop_reason == StopReason::Cancelled {
-                // A stream the host ended stops the request too.
-                turn.cancel();
-            }
-            return RunTurnResponse::stopped(stop_reason);
-        }
-        let _cancelled = cancellation.wait_cancelled(TURN_DRAIN_INTERVAL);
-    }
-}
-
-/// Position and emit `events` in order, returning the stop reason of a terminal event among them.
-///
-/// A stream the host ended (cancellation or a consumer that went away) ends the turn as
-/// cancelled.
-fn forward_events(
-    produced: Vec<ProviderTurnEvent>,
-    positions: &mut ProviderOutputPositionAllocator,
-    events: TurnEvents<'_>,
-) -> Option<StopReason> {
-    let mut terminal = None;
-    for event in produced {
-        let event = positions.position(event);
-        if events.emit(&event).is_err() {
-            return Some(StopReason::Cancelled);
-        }
-        match event {
-            ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(stop_reason),
-            ProviderTurnEvent::Cancelled => terminal = terminal.or(Some(StopReason::Cancelled)),
-            _ => {}
-        }
-    }
-    terminal
-}
-
 /// Report a turn startup failure as a typed error event and a service error.
-fn startup_error_response(events: TurnEvents<'_>, error: ProviderError) -> ServiceResponse {
-    let mut response = ServiceResponse::error(error.code.clone(), error.message.clone());
-    let event = ProviderTurnEvent::Error { error };
-    // The stream may already have ended; the error response carries the failure either way.
-    let _ended = events.emit(&event);
-    // Startup failed before a turn existed. Carry the normalized event in the error payload too,
-    // so a caller that reads only the terminal response still sees the typed failure.
-    if let Ok(payload) = bcode_model::encode_turn_event(&event) {
-        response.payload = payload;
-    }
-    response
+async fn startup_error(events: &TurnEvents, error: ProviderError) -> author::Error {
+    let failure = author::Error::service(error.code.clone(), error.message.clone());
+    // The stream may already have ended; the service error reports the failure either way.
+    let _ended = events.emit(ProviderTurnEvent::Error { error }).await;
+    failure
 }
 
 async fn native_web_search_inner(
@@ -3415,12 +3340,16 @@ fn usage_window_refs(
 
 fn start_chat_completion(runtime: &ProviderRuntime, request: ModelTurnRequest, turn: &TurnState) {
     turn.install_tool_schemas(&request);
-    let worker_turn = turn.clone();
-    if let Err(error) = runtime.try_spawn(diagnostics::scope(async move {
-        stream_chat_completion(&request, &worker_turn).await;
-    })) {
-        push_runtime_error(turn, &error.to_string());
-    }
+    let mut completion = TurnCompletion {
+        turn: turn.clone(),
+        completed: false,
+    };
+    // A refused worker is dropped unpolled, and its completion ends the turn.
+    let _refused = runtime.try_spawn(diagnostics::scope(async move {
+        stream_chat_completion(&request, &completion.turn).await;
+        completion.completed = true;
+        drop(completion);
+    }));
 }
 
 async fn stream_chat_completion(request: &ModelTurnRequest, turn: &TurnState) {
@@ -4205,7 +4134,7 @@ async fn wait_for_retry_or_cancel(turn: &TurnState, wait_seconds: u64) -> bool {
         () = turn.cancelled() => true,
     };
     let timing = {
-        let mut recorder = turn.timing.lock().expect("timing lock");
+        let mut recorder = lock(&turn.timing);
         recorder.waited(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         if cancelled {
             recorder.cancelled_wait()
@@ -4778,7 +4707,7 @@ async fn stream_chat_completion_inner(
     turn: &TurnState,
 ) -> Result<StreamOutcome, ProviderError> {
     let admission = model_observation::admission();
-    turn.timing.lock().expect("timing lock").begin(
+    lock(&turn.timing).begin(
         request
             .metadata
             .get(bcode_model::PROVIDER_ATTEMPT_TIMING_V1)
@@ -4797,11 +4726,7 @@ async fn stream_chat_completion_inner(
         Ok(StreamOutcome::Cancelled) => bcode_model::ProviderAttemptOutcome::Cancelled,
         Err(_) => bcode_model::ProviderAttemptOutcome::Failed,
     };
-    let timing = turn
-        .timing
-        .lock()
-        .expect("timing lock")
-        .finish(classification);
+    let timing = lock(&turn.timing).finish(classification);
     if let Some(timing) = timing {
         turn.push(ProviderTurnEvent::AttemptTiming { timing });
     }
@@ -4813,7 +4738,7 @@ async fn stream_chat_completion_attempt(
     turn: &TurnState,
 ) -> Result<StreamOutcome, ProviderError> {
     let settings = settings_for_context(&request.provider_context);
-    turn.timing.lock().expect("timing lock").auth_ready();
+    lock(&turn.timing).auth_ready();
     // Trace auth resolution before validation so a dialect/auth-gated rejection still leaves a
     // record of how this request resolved.
     turn.push(ProviderTurnEvent::ProviderMetadata {
@@ -5043,14 +4968,14 @@ async fn send_chat_completion_request(
         turn,
     )?;
     if let Some(turn) = turn {
-        turn.timing.lock().expect("timing lock").send();
+        lock(&turn.timing).send();
     }
     let response = builder
         .send()
         .await
         .map_err(|error| reqwest_provider_error("request_failed", &error))?;
     if let Some(turn) = turn {
-        turn.timing.lock().expect("timing lock").headers();
+        lock(&turn.timing).headers();
     }
     let status = response.status();
     if !status.is_success() {
@@ -5154,14 +5079,14 @@ async fn send_responses_request_to(
         builder = builder.header("ChatGPT-Account-Id", account_id);
     }
     if let Some(turn) = turn {
-        turn.timing.lock().expect("timing lock").send();
+        lock(&turn.timing).send();
     }
     let response = builder
         .send()
         .await
         .map_err(|error| reqwest_provider_error("request_failed", &error))?;
     if let Some(turn) = turn {
-        turn.timing.lock().expect("timing lock").headers();
+        lock(&turn.timing).headers();
     }
     let status = response.status();
     let headers = response.headers().clone();
@@ -5409,7 +5334,7 @@ async fn read_stream_events(
                 let Some(chunk) = chunk.map_err(|error| stream_read_error(&error))? else {
                     return Err(incomplete_provider_stream_error(&response, &buffer));
                 };
-                turn.timing.lock().expect("timing lock").chunk(chunk.len());
+                lock(&turn.timing).chunk(chunk.len());
                 buffer.push_str(&String::from_utf8_lossy(&chunk));
                 let outcome = process_stream_buffer(
                     &mut buffer,
@@ -5419,7 +5344,7 @@ async fn read_stream_events(
                     &name_map,
                 )?;
                 if outcome.is_provider_terminal() {
-                    turn.timing.lock().expect("timing lock").stream_terminal();
+                    lock(&turn.timing).stream_terminal();
                     return Ok(outcome);
                 }
             }
@@ -5467,7 +5392,7 @@ async fn read_responses_stream_events(
                 let Some(chunk) = chunk.map_err(|error| stream_read_error(&error))? else {
                     return Err(incomplete_provider_stream_error(&response, &buffer));
                 };
-                turn.timing.lock().expect("timing lock").chunk(chunk.len());
+                lock(&turn.timing).chunk(chunk.len());
                 buffer.push_str(&String::from_utf8_lossy(&chunk));
                 let outcome = process_responses_stream_buffer(
                     &mut buffer,
@@ -5477,7 +5402,7 @@ async fn read_responses_stream_events(
                     &mut saw_tool_call,
                 )?;
                 if outcome.is_provider_terminal() {
-                    turn.timing.lock().expect("timing lock").stream_terminal();
+                    lock(&turn.timing).stream_terminal();
                     return Ok(outcome);
                 }
             }
@@ -7572,7 +7497,7 @@ fn unsupported_content_type_retry_rule() -> ProviderRetryRule {
 }
 
 impl OpenAiCompatibleProviderPlugin {
-    fn models(&self, request: &ModelListRequest) -> ModelList {
+    async fn model_list(&self, request: &ModelListRequest) -> ModelList {
         let settings = settings_for_context(&request.provider_context);
         let models = self
             .models_from_context(
@@ -7580,6 +7505,7 @@ impl OpenAiCompatibleProviderPlugin {
                 &request.provider_context,
                 request.selected_model_id.as_deref(),
             )
+            .await
             .unwrap_or_else(|| {
                 discovery::offline_models(&settings, request.selected_model_id.as_deref())
             });
@@ -8045,13 +7971,13 @@ fn numeric_version_key(model_id: &str) -> Vec<u32> {
 }
 
 impl OpenAiCompatibleProviderPlugin {
-    fn models_from_context(
+    async fn models_from_context(
         &self,
         settings: &Settings,
         context: &ProviderRequestContext,
         selected_model_id: Option<&str>,
     ) -> Option<Vec<ModelInfo>> {
-        let runtime = self.runtime.as_ref().ok()?;
+        let runtime = self.runtime.get().ok()?;
         let settings = settings.clone();
         // The provider-owned Go models listing is published without authentication, so live
         // discovery can run even before a key resolves; the fetch simply omits the bearer
@@ -8060,9 +7986,10 @@ impl OpenAiCompatibleProviderPlugin {
             .or_else(|| opencode_go::permits_keyless_listing(&settings).then(String::new))?;
         let selected_model_id = selected_model_id.map(str::to_string);
         runtime
-            .block_on(async move {
+            .execute(async move {
                 models_from_settings_async(&settings, &api_key, selected_model_id.as_deref()).await
             })
+            .await
             .ok()
             .and_then(Result::ok)
     }
@@ -9075,9 +9002,15 @@ impl std::fmt::Debug for RefreshedChatGptAuth {
     }
 }
 
+/// Wait until the host cancels an operation.
+async fn wait_cancelled(cancellation: &ServiceCancellation) {
+    let waiter = cancellation.waiter();
+    std::future::poll_fn(|cx| waiter.poll_cancelled(cx)).await;
+}
+
 async fn cancellable_auth_refresh<T>(
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    operation: impl std::future::Future<Output = Result<T, ProviderError>>,
+    cancellation: &ServiceCancellation,
+    operation: impl Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
     let cancelled = || {
         provider_error(
@@ -9089,19 +9022,12 @@ async fn cancellable_auth_refresh<T>(
     if cancellation.is_cancelled() {
         return Err(cancelled());
     }
-    tokio::pin!(operation);
-    loop {
-        tokio::select! {
-            // Once rotation completes, the caller must persist its result even
-            // if cancellation arrives concurrently. Never discard rotated tokens.
-            biased;
-            result = &mut operation => return result,
-            () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
-                if cancellation.is_cancelled() {
-                    return Err(cancelled());
-                }
-            }
-        }
+    tokio::select! {
+        // Once rotation completes, the caller must persist its result even
+        // if cancellation arrives concurrently. Never discard rotated tokens.
+        biased;
+        result = operation => result,
+        () = wait_cancelled(cancellation) => Err(cancelled()),
     }
 }
 
@@ -10507,27 +10433,24 @@ mod tests {
         assert_eq!(response.credentials["refresh_token"], "synthetic-refresh");
     }
 
-    #[test]
-    fn provider_runtime_survives_host_overlap_and_reopens_after_discovery() {
+    #[tokio::test]
+    async fn provider_runtime_survives_host_overlap_and_reopens_after_discovery() {
         // Each host scope creates a fresh shared instance; shutting down a
         // discovery instance must not affect a concurrently active login instance.
         let discovery = OpenAiCompatibleProviderPlugin::default();
-        discovery
-            .activate_concurrent()
-            .expect("discovery activation");
+        discovery.runtime.get().expect("discovery runtime");
         let login = OpenAiCompatibleProviderPlugin::default();
-        login.activate_concurrent().expect("login activation");
-        discovery
-            .deactivate_concurrent()
-            .expect("discovery shutdown");
+        login.runtime.get().expect("login runtime");
+        discovery.release().await.expect("discovery shutdown");
         let result = login
             .runtime
-            .as_ref()
+            .get()
             .expect("runtime")
-            .block_on(async { 42 })
+            .execute(async { 42 })
+            .await
             .expect("runtime must be live");
         assert_eq!(result, 42);
-        login.deactivate_concurrent().expect("login shutdown");
+        login.release().await.expect("login shutdown");
     }
 
     #[tokio::test]
@@ -10760,8 +10683,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn deactivation_releases_retained_oauth_listener() {
+    #[tokio::test]
+    async fn deactivation_releases_retained_oauth_listener() {
         let plugin = OpenAiCompatibleProviderPlugin::default();
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let address = listener.local_addr().unwrap();
@@ -10781,7 +10704,7 @@ mod tests {
                 },
             );
         }
-        plugin.deactivate_concurrent().expect("deactivation");
+        plugin.release().await.expect("deactivation");
         assert!(turn.is_cancelled());
         let rebound = TcpListener::bind(address).expect("OAuth listener released");
         drop(rebound);
@@ -10791,44 +10714,204 @@ mod tests {
         drop(state);
     }
 
-    #[test]
-    fn pool_compatibility_is_plugin_owned_and_excludes_api_keys() {
-        type PoolEndpoint = auth_contract::client::PoolCompatibilityEndpoint;
+    #[tokio::test]
+    async fn pool_compatibility_is_plugin_owned_and_excludes_api_keys() {
+        use auth_contract::v1::Auth as _;
         let plugin = OpenAiCompatibleProviderPlugin::default();
-        let pool_request = |schema_version| {
-            bcode_plugin_sdk::endpoint_request::<PoolEndpoint>(
-                &auth_contract::client::PoolCompatibilityRequest {
-                    request: bcode_provider_auth_models::AuthPoolCompatibilityRequest {
-                        schema_version,
-                        provider_id: "openai".to_owned(),
-                    },
-                },
-            )
-            .unwrap()
+        let call = Call::detached();
+        let answer = |schema_version, provider_id: &str| {
+            let request = bcode_provider_auth_models::AuthPoolCompatibilityRequest {
+                schema_version,
+                provider_id: provider_id.to_owned(),
+            };
+            plugin.pool_compatibility(&call, request)
         };
-        let response = plugin.invoke_auth_service(&pool_request(1));
-        let capability =
-            bcode_plugin_sdk::decode_endpoint_response::<PoolEndpoint>(&response).unwrap();
+        let capability = answer(1, "openai").await.unwrap();
         capability.validate().unwrap();
         assert_eq!(capability.methods, ["chatgpt", "device"]);
         assert_eq!(capability.group, "subscription");
-        assert!(plugin.invoke_auth_service(&pool_request(2)).error.is_some());
-        let unchecked = ServiceRequest {
-            payload: br#"{"request":{"schema_version":1,"provider_id":"openai"}}"#.to_vec(),
-            ..pool_request(1)
-        };
-        assert!(plugin.invoke_auth_service(&unchecked).error.is_some());
+        for (schema_version, provider_id) in [(2, "openai"), (1, "xai")] {
+            let refused = answer(schema_version, provider_id).await.unwrap_err();
+            assert_eq!(refused.service_code(), Some("unsupported_provider"));
+        }
     }
 
-    #[test]
-    fn deactivation_stops_provider_runtime() {
-        let mut plugin = OpenAiCompatibleProviderPlugin::default();
-        let runtime = plugin.runtime.as_ref().expect("runtime");
-        let task = runtime.spawn(std::future::pending::<()>());
-        plugin.deactivate_concurrent().expect("shutdown");
+    #[tokio::test]
+    async fn auth_flows_refuse_other_providers_and_methods() {
+        use auth_contract::v1::Auth as _;
+        let plugin = OpenAiCompatibleProviderPlugin::default();
+        for (schema_version, provider_id, method_id, code) in [
+            (0, "openai", "chatgpt", "invalid_auth_flow"),
+            (
+                AUTH_FLOW_SCHEMA_VERSION,
+                "xai",
+                "chatgpt",
+                "unsupported_auth_method",
+            ),
+            (
+                AUTH_FLOW_SCHEMA_VERSION,
+                "openai",
+                "api_key",
+                "unsupported_auth_method",
+            ),
+        ] {
+            let request = AuthFlowRequest {
+                schema_version,
+                provider_id: provider_id.to_owned(),
+                method_id: method_id.to_owned(),
+                profile: "test".to_owned(),
+                operation: AuthFlowOperation::Begin,
+                state: None,
+                input: None,
+                verify: false,
+                revoke: false,
+            };
+            let refused = plugin.flow(&Call::detached(), request).await.unwrap_err();
+            assert_eq!(refused.service_code(), Some(code));
+        }
+    }
+
+    #[tokio::test]
+    async fn deactivation_stops_provider_runtime() {
+        let plugin = OpenAiCompatibleProviderPlugin::default();
+        let task = plugin
+            .runtime
+            .get()
+            .expect("runtime")
+            .spawn(std::future::pending::<()>());
+        plugin.release().await.expect("shutdown");
         assert!(task.is_finished());
-        assert!(runtime.block_on(async {}).is_err());
-        plugin.deactivate().expect("idempotent shutdown");
+        assert!(
+            plugin
+                .runtime
+                .get()
+                .unwrap()
+                .execute(async {})
+                .await
+                .is_err()
+        );
+        plugin.release().await.expect("idempotent shutdown");
+    }
+
+    /// One failed runtime start fails the calls that needed it, not the plugin.
+    #[tokio::test]
+    async fn a_failed_runtime_start_is_retried_by_the_next_call() {
+        static FAILED: AtomicBool = AtomicBool::new(false);
+        let plugin = OpenAiCompatibleProviderPlugin {
+            state: Arc::default(),
+            runtime: RetainedRuntime::starting_with(|| {
+                if FAILED.swap(true, AtomicOrdering::SeqCst) {
+                    ProviderRuntime::new()
+                } else {
+                    Err(ProviderRuntimeError::StartupDropped)
+                }
+            }),
+        };
+        let events = TurnEvents::new(|_| Ok(()));
+        let turn = || {
+            let mut request = test_request(Vec::new());
+            // Nothing listens there, so a started turn ends with an error.
+            request.provider_context.settings = BTreeMap::from([
+                ("base_url".into(), "http://127.0.0.1:9/v1".into()),
+                ("api_key".into(), "test".into()),
+            ]);
+            request
+        };
+        let cancellation = ServiceCancellation::default();
+        let failed = plugin
+            .run_turn(
+                &Call::detached(),
+                turn(),
+                events.clone(),
+                cancellation.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failed.service_code(), Some("runtime_error"));
+        let served = plugin
+            .run_turn(&Call::detached(), turn(), events, cancellation)
+            .await
+            .expect("the next call starts the runtime");
+        assert_eq!(served.stop_reason, Some(StopReason::Error));
+        assert!(plugin.state.lock().unwrap().turns.is_empty());
+        plugin.release().await.unwrap();
+    }
+
+    /// However a worker stops, its turn's stream ends: the call serving it waits for that.
+    #[tokio::test]
+    async fn every_way_a_worker_ends_finishes_its_turn() {
+        async fn end(turn: &TurnState) -> RunTurnResponse {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                forward_turn(
+                    &turn.queue,
+                    &ServiceCancellation::default(),
+                    &TurnEvents::new(|_| Ok(())),
+                    |_| {},
+                ),
+            )
+            .await
+            .expect("the turn ends")
+        }
+        let completion = |turn: &TurnState| TurnCompletion {
+            turn: turn.clone(),
+            completed: false,
+        };
+        let runtime = ProviderRuntime::new().unwrap();
+        for cancelled in [false, true] {
+            let stopped = if cancelled {
+                StopReason::Cancelled
+            } else {
+                StopReason::Error
+            };
+            // Aborted while it runs.
+            let turn = TurnState::default();
+            let worker = completion(&turn);
+            let (started, start) = tokio::sync::oneshot::channel();
+            let mut task = runtime.spawn(async move {
+                let _worker = worker;
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+            start.await.unwrap();
+            if cancelled {
+                turn.cancel();
+            }
+            task.cancel_and_wait().await.unwrap();
+            assert_eq!(end(&turn).await.stop_reason, Some(stopped));
+            // Dropped before it ran.
+            let turn = TurnState::default();
+            if cancelled {
+                turn.cancel();
+            }
+            drop(completion(&turn));
+            assert_eq!(end(&turn).await.stop_reason, Some(stopped));
+        }
+        // Panicked, holding turn state it then needs to publish the end.
+        let turn = TurnState::default();
+        let worker = completion(&turn);
+        let task = runtime.spawn(async move {
+            let _recorder = lock(&worker.turn.usage_recorder);
+            let _timing = lock(&worker.turn.timing);
+            panic!("private worker panic");
+        });
+        assert!(task.await.is_err());
+        let events = turn.drain();
+        assert!(!format!("{events:?}").contains("private"));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ProviderTurnEvent::Error { .. },
+                ProviderTurnEvent::TurnFinished {
+                    stop_reason: StopReason::Error
+                }
+            ]
+        ));
+        runtime.shutdown_wait().await.unwrap();
+        // Refused by a runtime that is shutting down.
+        let turn = TurnState::default();
+        start_chat_completion(&runtime, test_request(Vec::new()), &turn);
+        assert_eq!(end(&turn).await.stop_reason, Some(StopReason::Error));
     }
 
     #[test]
@@ -10855,30 +10938,14 @@ mod tests {
     }
 
     use bcode_model_provider_runtime::{
-        BlockingModelProviderInvoker, ProviderConformanceOptions, ProviderConformanceOutcome,
+        InProcessProvider, ProviderConformanceOptions, ProviderConformanceOutcome,
         run_provider_conformance_suite,
     };
     use bcode_openai_responses::{ResponsesContent, responses_tool_items};
-    use bcode_plugin_sdk::ServiceCancellation;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     use std::thread;
-
-    static AUTH_REGISTRATIONS: StdMutex<Vec<Vec<u8>>> = StdMutex::new(Vec::new());
-
-    extern "C" fn collect_auth_registration(
-        payload: *const u8,
-        payload_len: usize,
-        _user_data: *mut std::ffi::c_void,
-    ) {
-        let payload = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-        AUTH_REGISTRATIONS
-            .lock()
-            .expect("auth registration collector")
-            .push(payload.to_vec());
-    }
 
     #[derive(Clone)]
     struct AuthMockServer {
@@ -11437,7 +11504,7 @@ mod tests {
 
     #[tokio::test]
     async fn auth_refresh_cancellation_prevents_dispatch_and_interrupts_pending_work() {
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+        let cancellation = ServiceCancellation::default();
         cancellation.cancel();
         let dispatched = std::sync::atomic::AtomicBool::new(false);
         let result = cancellable_auth_refresh(&cancellation, async {
@@ -11449,7 +11516,7 @@ mod tests {
         assert!(!dispatched.load(Ordering::SeqCst));
         assert_eq!(result.category, ProviderErrorCategory::Cancelled);
 
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+        let cancellation = ServiceCancellation::default();
         let cancel = async {
             tokio::task::yield_now().await;
             cancellation.cancel();
@@ -11469,7 +11536,7 @@ mod tests {
 
     #[tokio::test]
     async fn auth_refresh_preserves_completed_rotation_despite_concurrent_cancellation() {
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+        let cancellation = ServiceCancellation::default();
         let result = cancellable_auth_refresh(&cancellation, async {
             cancellation.cancel();
             Ok::<_, ProviderError>("rotated credential awaiting custody")
@@ -11992,26 +12059,7 @@ mod tests {
 
     #[test]
     fn auth_providers_register_openai_and_xai_api_key_methods() {
-        AUTH_REGISTRATIONS
-            .lock()
-            .expect("auth registration collector")
-            .clear();
-        register_auth_providers(&AuthRegistrar::new(
-            Some(collect_auth_registration),
-            std::ptr::null_mut(),
-        ))
-        .expect("auth registration");
-        let registrations = AUTH_REGISTRATIONS
-            .lock()
-            .expect("auth registration collector");
-        let contributions = registrations
-            .iter()
-            .map(|payload| {
-                serde_json::from_slice::<AuthProviderContribution>(payload)
-                    .expect("contribution decodes")
-            })
-            .collect::<Vec<_>>();
-        drop(registrations);
+        let contributions = auth_provider_contributions();
         assert_eq!(contributions.len(), 4);
         let go = contributions
             .iter()
@@ -12074,7 +12122,7 @@ mod tests {
             HistoryCapabilitiesEndpoint, HistoryCapabilitiesRequest as Call,
         };
         use bcode_model::{HistoryCapabilitiesRequest, HistoryScopeSupport};
-        let mut invoker = OpenAiPluginInvoker::default();
+        let mut invoker = InProcessProvider(OpenAiCompatibleProviderPlugin::default());
         let result =
             bcode_model_provider_runtime::invoke_endpoint::<HistoryCapabilitiesEndpoint, _>(
                 &mut invoker,
@@ -12101,7 +12149,7 @@ mod tests {
 
     #[test]
     fn history_page_service_rejects_version_and_missing_auth_before_network() {
-        let mut invoker = OpenAiPluginInvoker::default();
+        let mut invoker = InProcessProvider(OpenAiCompatibleProviderPlugin::default());
         for (schema_version, expected) in [
             (2, "history_unsupported_version"),
             (1, "history_auth_required"),
@@ -12127,7 +12175,7 @@ mod tests {
 
     #[test]
     fn history_service_rejects_unknown_version_before_auth_or_network() {
-        let mut invoker = OpenAiPluginInvoker::default();
+        let mut invoker = InProcessProvider(OpenAiCompatibleProviderPlugin::default());
         for schema_version in [2, 1] {
             let request = bcode_model::LoadHistorySnapshotRequest {
                 schema_version,
@@ -12149,41 +12197,6 @@ mod tests {
                 "history_unsupported_version"
             };
             assert!(result.unwrap_err().contains(expected));
-        }
-    }
-
-    #[derive(Default)]
-    struct OpenAiPluginInvoker {
-        plugin: OpenAiCompatibleProviderPlugin,
-    }
-
-    impl BlockingModelProviderInvoker for OpenAiPluginInvoker {
-        fn run_turn(
-            &mut self,
-            _provider_plugin_id: Option<&str>,
-            request: &ModelTurnRequest,
-            cancellation: &ServiceCancellation,
-            on_event: &mut (dyn FnMut(ProviderTurnEvent) + Send),
-        ) -> Result<RunTurnResponse, String> {
-            bcode_model_provider_runtime::run_turn_in_process(
-                PROVIDER_ID,
-                request,
-                cancellation,
-                on_event,
-                |context| self.plugin.invoke_service_concurrent(context),
-            )
-        }
-
-        fn invoke(
-            &mut self,
-            _provider_plugin_id: Option<&str>,
-            request: bcode_plugin_sdk::ServiceRequest,
-        ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
-            Ok(bcode_model_provider_runtime::invoke_in_process(
-                PROVIDER_ID,
-                request,
-                |context| self.plugin.invoke_service_concurrent(context),
-            ))
         }
     }
 
@@ -12504,8 +12517,11 @@ mod tests {
             ..ProviderConformanceOptions::default()
         };
 
-        let report = run_provider_conformance_suite(&mut OpenAiPluginInvoker::default(), &options)
-            .expect("OpenAI-compatible adapter should satisfy deterministic conformance");
+        let report = run_provider_conformance_suite(
+            &mut InProcessProvider(OpenAiCompatibleProviderPlugin::default()),
+            &options,
+        )
+        .expect("OpenAI-compatible adapter should satisfy deterministic conformance");
 
         assert_eq!(report.provider.provider_id, PROVIDER_ID);
         assert!(report.cases.iter().all(|case| {
@@ -12782,9 +12798,9 @@ mod tests {
         });
         let turn = TurnState::default();
         stream_chat_completion(&request, &turn).await;
-        let events = turn.events.lock().unwrap().clone();
+        let events = turn.drain();
         assert!(matches!(
-            events.back(),
+            events.last(),
             Some(ProviderTurnEvent::TurnFinished {
                 stop_reason: StopReason::EndTurn
             })
@@ -13423,17 +13439,49 @@ mod tests {
         assert_eq!(error.code, "tool_choice_without_tools");
     }
 
-    #[test]
-    fn cancelled_run_turn_signals_active_adapter_state() {
-        extern "C" fn discard(_: *const u8, _: usize, _: *mut std::ffi::c_void) {}
+    /// A cancelled turn reports the usage its worker had received when it stopped.
+    #[tokio::test]
+    async fn a_cancelled_turn_reports_its_billed_usage() {
+        let mut request = test_request(Vec::new());
+        request.metadata.insert(
+            bcode_model::CAPTURE_ORIGINAL_USAGE_METADATA_KEY.to_owned(),
+            "true".to_owned(),
+        );
         let turn = TurnState::default();
-        turn.push(ProviderTurnEvent::TurnStarted);
-        let events = ServiceEventEmitter::new(Some(discard), std::ptr::null_mut());
+        turn.configure_original_usage(
+            &request,
+            OpenAiCompatibleDialect::ChatCompletions,
+            "test-model",
+        );
+        let (taken, mut first) = tokio::sync::mpsc::unbounded_channel();
+        let events = TurnEvents::new(move |event| {
+            let _ = taken.send(event);
+            Ok(())
+        });
         let cancellation = ServiceCancellation::default();
-        cancellation.cancel();
-        let response = stream_turn_events(&turn, &cancellation, TurnEvents::new(&events));
+        turn.push(ProviderTurnEvent::TurnStarted);
+        let worker = async {
+            assert_eq!(first.recv().await, Some(ProviderTurnEvent::TurnStarted));
+            turn.observe_usage(
+                r#"{"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":4,"total_tokens":21}}"#,
+            );
+            cancellation.cancel();
+            turn.cancelled().await;
+            turn.push(ProviderTurnEvent::Cancelled);
+            turn.push(ProviderTurnEvent::TurnFinished {
+                stop_reason: StopReason::Cancelled,
+            });
+        };
+        let (response, ()) = tokio::join!(
+            forward_turn(&turn.queue, &cancellation, &events, |_| {}),
+            worker
+        );
         assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
-        assert!(turn.is_cancelled());
+        assert_eq!(
+            response.final_usage.expect("billing").total_tokens,
+            Some(21)
+        );
+        assert!(response.final_original_usage.is_some());
     }
 
     #[test]
@@ -17745,13 +17793,17 @@ mod tests {
     }
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent OpenAiCompatibleProviderPlugin,
-    include_str!("../bcode-plugin.toml"),
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            auth_contract::INTERFACE_ID,
-            auth_contract::SERVICE_CONTRACT,
-            bcode_provider_auth_models::auth_bpdl::SERVICE_PACKAGES,
-        )),
+bcode_plugin_sdk::declared_plugin!(
+    OpenAiCompatibleProviderPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_model::contract::SERVICE_DESCRIPTOR,
+            bcode_model::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            auth_contract::SERVICE_DESCRIPTOR,
+            bcode_provider_auth_models::auth_bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );

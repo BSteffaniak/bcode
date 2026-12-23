@@ -540,8 +540,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn go_model_list_keeps_its_support_target_and_unknown_cache_metadata() {
+    #[tokio::test]
+    async fn go_model_list_keeps_its_support_target_and_unknown_cache_metadata() {
         let mut request = bcode_model::ModelListRequest::default();
         request.provider_context.settings = std::collections::BTreeMap::from([
             ("base_url".into(), BASE_URL.into()),
@@ -553,7 +553,7 @@ mod tests {
             ),
         ]);
         let plugin = super::super::OpenAiCompatibleProviderPlugin::default();
-        let result = plugin.models(&request);
+        let result = plugin.model_list(&request).await;
         assert_ne!(result.models, []);
         for model in result.models {
             assert_eq!(model.cache, bcode_model::ModelCacheInfo::default());

@@ -2,7 +2,7 @@ use super::*;
 use bcode_model::{ProviderErrorCategory, ProviderErrorSource};
 
 #[test]
-fn structured_provider_cause_survives_collection_and_response_decoding() {
+fn structured_provider_cause_survives_collection() {
     let error = ProviderError {
         code: "refresh_blocked".into(),
         category: ProviderErrorCategory::Auth,
@@ -29,15 +29,9 @@ fn structured_provider_cause_survives_collection_and_response_decoding() {
     let event = bcode_model::ProviderTurnEvent::Error {
         error: error.clone(),
     };
-    let collected = super::super::Collected::default()
-        .apply(event.clone())
-        .unwrap_err();
+    let collected = super::super::Collected::default().apply(event).unwrap_err();
     assert!(matches!(&collected, GenerationError::Provider(value) if **value == error));
-    let mut response = bcode_plugin_sdk::ServiceResponse::error("startup", "startup failed");
-    response.payload = serde_json::to_vec(&event).unwrap();
-    let decoded = super::super::decode_response::<serde_json::Value>(response).unwrap_err();
-    assert!(matches!(&decoded, GenerationError::Provider(value) if **value == error));
-    let diagnostic = decoded.diagnostic();
+    let diagnostic = collected.diagnostic();
     assert_eq!(diagnostic["error"]["code"], "refresh_blocked");
     assert_eq!(diagnostic["error"]["category"], "auth");
     assert_eq!(diagnostic["error"]["retry"]["retry_after_ms"], 1200);
@@ -52,7 +46,7 @@ fn structured_provider_cause_survives_collection_and_response_decoding() {
     );
     assert!(!diagnostic.to_string().contains("private-token"));
     assert!(!diagnostic.to_string().contains("private provider body"));
-    let combined = decoded.secondary(GenerationError::from("usage persistence failed"));
+    let combined = collected.secondary(GenerationError::from("usage persistence failed"));
     assert_eq!(
         combined.diagnostic()["primary"]["error"]["code"],
         "refresh_blocked"

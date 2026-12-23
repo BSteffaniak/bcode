@@ -244,7 +244,8 @@ mod provider_diagnostics {
     /// A loopback port nothing listens on, because it was just released.
     #[cfg(any(
         feature = "static-bundled-auth-broker-provider-plugin",
-        feature = "static-bundled-bedrock-provider-plugin"
+        feature = "static-bundled-bedrock-provider-plugin",
+        feature = "static-bundled-openai-compatible-provider-plugin"
     ))]
     fn unused_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
@@ -267,6 +268,29 @@ mod provider_diagnostics {
                     "api_surface": "responses",
                     "settings": {"mantle_base_url": format!("http://127.0.0.1:{}", unused_port())},
                     "auth": {"credentials": {"bearer_token": {"value": "never-captured"}}}
+                }
+            }),
+        );
+        assert_recorded(
+            &recorded,
+            &["adapted_request", "normalized_outcome"],
+            "never-captured",
+        );
+        assert!(deactivated);
+    }
+
+    #[cfg(feature = "static-bundled-openai-compatible-provider-plugin")]
+    #[test]
+    fn an_observed_openai_compatible_turn_is_recorded_through_the_host() {
+        let (recorded, deactivated) = observed_turn(
+            "bcode.openai-compatible",
+            "provider.openai_compatible",
+            &serde_json::json!({
+                "session_id": SESSION, "turn_id": "observed-turn", "model_id": "unreachable",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+                "provider_context": {
+                    "settings": {"base_url": format!("http://127.0.0.1:{}/v1", unused_port())},
+                    "auth": {"credentials": {"api_key": {"value": "never-captured"}}}
                 }
             }),
         );

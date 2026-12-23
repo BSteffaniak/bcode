@@ -113,7 +113,7 @@ impl HistoryClient {
         offset: u64,
         limit: u16,
         archived: bool,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+        cancellation: &bmux_plugin_sdk::ServiceCancellation,
     ) -> Result<HistoryPage, HistoryAccessError> {
         cancellable(cancellation, async {
             let now = std::time::SystemTime::now()
@@ -165,7 +165,7 @@ impl HistoryClient {
         &self,
         auth: &bcode_model::ProviderAuthContext,
         id: &str,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+        cancellation: &bmux_plugin_sdk::ServiceCancellation,
     ) -> Result<HistorySnapshot, HistoryAccessError> {
         self.conversation_branch_for_auth(auth, id, None, cancellation)
             .await
@@ -180,7 +180,7 @@ impl HistoryClient {
         auth: &bcode_model::ProviderAuthContext,
         id: &str,
         selected_node: Option<&str>,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+        cancellation: &bmux_plugin_sdk::ServiceCancellation,
     ) -> Result<HistorySnapshot, HistoryAccessError> {
         cancellable(cancellation, async {
             let now = std::time::SystemTime::now()
@@ -244,28 +244,20 @@ impl HistoryClient {
 }
 
 async fn cancellable<T>(
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    cancellation: &bmux_plugin_sdk::ServiceCancellation,
     operation: impl std::future::Future<Output = Result<T, HistoryAccessError>>,
 ) -> Result<T, HistoryAccessError> {
     if cancellation.is_cancelled() {
         return Err(HistoryAccessError::Cancelled);
     }
-    tokio::pin!(operation);
-    loop {
-        tokio::select! {
-            result = &mut operation => {
-                return if cancellation.is_cancelled() {
-                    Err(HistoryAccessError::Cancelled)
-                } else {
-                    result
-                };
-            }
-            () = tokio::time::sleep(Duration::from_millis(25)) => {
-                if cancellation.is_cancelled() {
-                    return Err(HistoryAccessError::Cancelled);
-                }
-            }
-        }
+    tokio::select! {
+        biased;
+        () = crate::wait_cancelled(cancellation) => Err(HistoryAccessError::Cancelled),
+        result = operation => if cancellation.is_cancelled() {
+            Err(HistoryAccessError::Cancelled)
+        } else {
+            result
+        },
     }
 }
 
@@ -558,7 +550,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
         let cancel = async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             cancellation.cancel();
@@ -642,7 +634,7 @@ mod tests {
                     0,
                     0,
                     false,
-                    &bcode_plugin_sdk::ServiceCancellation::default()
+                    &bmux_plugin_sdk::ServiceCancellation::default()
                 )
                 .await,
             Err(HistoryAccessError::AuthenticationRequired)
@@ -652,7 +644,7 @@ mod tests {
                 .conversation_for_auth(
                     &auth,
                     "../invalid",
-                    &bcode_plugin_sdk::ServiceCancellation::default()
+                    &bmux_plugin_sdk::ServiceCancellation::default()
                 )
                 .await,
             Err(HistoryAccessError::AuthenticationRequired)
@@ -667,7 +659,7 @@ mod tests {
                 self.0.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
         cancellation.cancel();
         let result = cancellable::<()>(&cancellation, async {
             panic!("cancelled work must not be polled")
@@ -675,7 +667,7 @@ mod tests {
         .await;
         assert_eq!(result, Err(HistoryAccessError::Cancelled));
 
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let operation = async {
             let _guard = DropGuard(dropped.clone());

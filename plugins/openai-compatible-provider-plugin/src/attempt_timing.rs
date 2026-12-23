@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(timing.output_delta_bytes, Some(7));
         assert!(timing.first_semantic_ms.is_some());
         assert!(timing.last_output_ms.is_some());
-        assert_eq!(turn.events.lock().unwrap().len(), 1);
+        assert_eq!(turn.drain().len(), 1);
     }
 
     #[test]

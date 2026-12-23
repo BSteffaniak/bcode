@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use bcode_model::{ProviderError, ProviderErrorCategory, ProviderRequestContext};
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
+use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_provider_auth_models::{
     AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, AuthRefreshBeginRequest, AuthRefreshBeginResponse,
     AuthRefreshCommitRequest, host_contract,
 };
+use bmux_plugin_sdk::ServiceCancellation;
 
 use super::{
     AuthSettings, RefreshedChatGptAuth, Settings, cancellable_auth_refresh,
@@ -16,6 +17,8 @@ use super::{
 };
 
 type CredentialRecord = BTreeMap<String, Option<String>>;
+/// Settings holding usable credentials, and the credentials to use instead when they rotated.
+pub type Refreshed = (Settings, Option<CredentialRecord>);
 
 fn reconnect() -> ProviderError {
     provider_error(
@@ -96,7 +99,7 @@ pub async fn refresh<H, E, F>(
     cancellation: &ServiceCancellation,
     mut host: H,
     exchange: E,
-) -> Result<(Settings, Option<CredentialRecord>), ProviderError>
+) -> Result<Refreshed, ProviderError>
 where
     H: FnMut(ServiceBridgeRequest) -> Result<ServiceBridgeResponse, ProviderError>,
     E: FnOnce(Settings) -> F,

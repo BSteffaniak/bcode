@@ -3,12 +3,12 @@ use bcode_model::{
     HistoryCapabilities, HistoryCapabilitiesRequest, HistoryPageEntry, HistoryScopeSupport,
     ListHistoryPageRequest, ListHistoryPageResponse, LoadHistorySnapshotRequest,
 };
-use bcode_plugin_sdk::model_provider_service::Answer;
-use bcode_plugin_sdk::{ServiceCancellation, ServiceResponse};
 use bcode_session_import::ImportableHistorySnapshot;
+use bmux_plugin_sdk::ServiceCancellation;
+use bmux_plugin_sdk::author;
 
-fn unsupported_version() -> ServiceResponse {
-    ServiceResponse::error(
+fn unsupported_version() -> author::Error {
+    author::Error::service(
         "history_unsupported_version",
         "unsupported history request version",
     )
@@ -17,12 +17,12 @@ fn unsupported_version() -> ServiceResponse {
 pub fn capabilities(
     request: &HistoryCapabilitiesRequest,
     cancellation: &ServiceCancellation,
-) -> Answer<HistoryCapabilities> {
+) -> author::Result<HistoryCapabilities> {
     if request.schema_version != 1 {
         return Err(unsupported_version());
     }
     if cancellation.is_cancelled() {
-        return Err(ServiceResponse::error(
+        return Err(author::Error::service(
             "history_cancelled",
             "history retrieval cancelled",
         ));
@@ -39,13 +39,13 @@ pub fn capabilities(
 pub async fn list(
     request: ListHistoryPageRequest,
     cancellation: ServiceCancellation,
-) -> Answer<ListHistoryPageResponse> {
+) -> author::Result<ListHistoryPageResponse> {
     if request.schema_version != 1 {
         return Err(unsupported_version());
     }
     let auth = explicit_auth(&request.provider_context)?;
     let Ok(client) = super::client::HistoryClient::new(16 * 1024 * 1024) else {
-        return Err(ServiceResponse::error(
+        return Err(author::Error::service(
             "history_client_unavailable",
             "history client unavailable",
         ));
@@ -79,9 +79,9 @@ pub async fn list(
 
 fn explicit_auth(
     selection: &bcode_model::ProviderRequestContext,
-) -> Result<&bcode_model::ProviderAuthContext, ServiceResponse> {
+) -> Result<&bcode_model::ProviderAuthContext, author::Error> {
     let Some(auth) = &selection.auth else {
-        return Err(ServiceResponse::error(
+        return Err(author::Error::service(
             "history_auth_required",
             "resolve the selected auth profile first",
         ));
@@ -94,7 +94,7 @@ fn explicit_auth(
             .is_none_or(|profile| profile.trim().is_empty())
         || selection.auth_profile != auth.profile
     {
-        return Err(ServiceResponse::error(
+        return Err(author::Error::service(
             "history_profile_required",
             "history requires one explicitly resolved profile",
         ));
@@ -105,13 +105,13 @@ fn explicit_auth(
 pub async fn load(
     request: LoadHistorySnapshotRequest,
     cancellation: ServiceCancellation,
-) -> Answer<ImportableHistorySnapshot> {
+) -> author::Result<ImportableHistorySnapshot> {
     if request.schema_version != 1 {
         return Err(unsupported_version());
     }
     let auth = explicit_auth(&request.provider_context)?;
     let Ok(client) = super::client::HistoryClient::new(16 * 1024 * 1024) else {
-        return Err(ServiceResponse::error(
+        return Err(author::Error::service(
             "history_client_unavailable",
             "history client unavailable",
         ));
@@ -127,7 +127,7 @@ pub async fn load(
     {
         Ok(snapshot) => {
             let Ok(revision_id) = snapshot.revision_id() else {
-                return Err(ServiceResponse::error(
+                return Err(author::Error::service(
                     "history_revision_failed",
                     "history revision could not be encoded",
                 ));
@@ -138,7 +138,7 @@ pub async fn load(
     }
 }
 
-fn access_error(error: super::client::HistoryAccessError) -> ServiceResponse {
+fn access_error(error: super::client::HistoryAccessError) -> author::Error {
     use super::client::HistoryAccessError;
     let (code, message) = match error {
         HistoryAccessError::Cancelled => ("history_cancelled", "history retrieval cancelled"),
@@ -191,21 +191,20 @@ fn access_error(error: super::client::HistoryAccessError) -> ServiceResponse {
             "conversation could not be converted faithfully; import remains incomplete",
         ),
     };
-    let mut response = ServiceResponse::error(code, message);
     if let HistoryAccessError::RateLimited {
         retry_after_seconds,
     } = error
     {
+        // The contract carries the provider's requested delay as this error's JSON message.
         let details = bcode_model::HistoryRateLimitDetails {
             schema_version: 1,
             retry_after_seconds,
         };
-        // An encoding failure must not convert a failed retrieval into success.
-        if let Ok(payload) = serde_json::to_vec(&details) {
-            response.payload = payload;
+        if let Ok(details) = serde_json::to_string(&details) {
+            return author::Error::service(code, details);
         }
     }
-    response
+    author::Error::service(code, message)
 }
 
 #[cfg(test)]
@@ -260,11 +259,9 @@ mod tests {
         unresolved.auth.as_mut().unwrap().profile = None;
         rejected.push(unresolved);
         for context in rejected {
-            let response = explicit_auth(&context).unwrap_err();
-            let error = response.error.unwrap();
-            assert_eq!(error.code, "history_profile_required");
+            let error = explicit_auth(&context).unwrap_err();
+            assert_eq!(error.service_code(), Some("history_profile_required"));
             assert!(!error.message.contains("secret"));
-            assert_eq!(response.payload, [] as [u8; 0]);
         }
     }
 
@@ -310,20 +307,17 @@ mod tests {
             (HistoryAccessError::TooLarge, "history_too_large"),
         ];
         for (failure, code) in failures {
-            let response = access_error(failure);
-            let error = response.error.unwrap();
-            assert_eq!(error.code, code);
+            let error = access_error(failure);
+            assert_eq!(error.service_code(), Some(code));
             assert_ne!(error.message, "");
             if let HistoryAccessError::RateLimited {
                 retry_after_seconds,
             } = failure
             {
                 let details: bcode_model::HistoryRateLimitDetails =
-                    serde_json::from_slice(&response.payload).unwrap();
+                    serde_json::from_str(&error.message).unwrap();
                 assert_eq!(details.schema_version, 1);
                 assert_eq!(details.retry_after_seconds, retry_after_seconds);
-            } else {
-                assert_eq!(response.payload, [] as [u8; 0]);
             }
         }
     }
