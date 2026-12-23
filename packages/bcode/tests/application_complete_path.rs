@@ -57,6 +57,7 @@ fn independent_explicit_daemon_consumer_process() {
         .prefix("bci-")
         .tempdir_in("/tmp")
         .unwrap();
+    install_selected_executable(root.path());
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -90,6 +91,33 @@ fn independent_explicit_daemon_consumer_process() {
     }
 }
 
+const SELECTED_EXECUTABLE: &str = "selected-bcode";
+
+/// Copy the daemon executable into `root` and run the copy once, untimed.
+///
+/// The first execution of a new file waits while the operating system validates it: on macOS,
+/// half a minute and more for this debug executable, printing nothing. An installed executable
+/// is past that when an application attaches, so it must count neither as daemon startup nor
+/// against the consumer's watchdog.
+fn install_selected_executable(root: &std::path::Path) {
+    let executable = root.join(SELECTED_EXECUTABLE);
+    std::fs::copy(env!("CARGO_BIN_EXE_bcode"), &executable).unwrap();
+    let output = std::process::Command::new(&executable)
+        .arg("artifact-id")
+        .env_clear()
+        .env("HOME", root)
+        .env("BCODE_STATE_DIR", root.join("state"))
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "selected executable does not run: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 // Owns only the isolated fixture child. Panic/timeout never leaks a test daemon.
 struct FixtureDaemon(std::process::Child);
 impl Drop for FixtureDaemon {
@@ -107,8 +135,7 @@ impl Drop for FixtureDaemon {
 async fn independent_consumer() {
     use bcode_daemon_lifecycle::DaemonTarget;
     let directory = std::env::current_dir().unwrap();
-    let executable = directory.join("selected-bcode");
-    std::fs::copy(env!("CARGO_BIN_EXE_bcode"), &executable).unwrap();
+    let executable = directory.join(SELECTED_EXECUTABLE);
     let digest = bcode_daemon_lifecycle::executable_sha256(&executable).unwrap();
     eprintln!(
         "independent fixture executable={} sha256={digest}",
