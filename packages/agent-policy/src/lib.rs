@@ -541,6 +541,11 @@ fn evaluate_mutating_fallback(
                 None,
             );
         }
+        // A claimed tool that changes state yet needs no permission is host-confirmed: its
+        // application asks the person about each call, so asking here would ask twice.
+        if request.claimed && !request.requires_permission {
+            return evaluation(AgentDecision::Allow, String::new(), None, None);
+        }
         evaluation(
             AgentDecision::Ask,
             format!(
@@ -3667,6 +3672,54 @@ mod tests {
         let result = evaluate_tool_call(&config, &request, Path::new("/tmp/project"));
 
         assert_eq!(result.response.decision, AgentDecision::Ask);
+    }
+
+    #[test]
+    fn host_confirmed_tools_run_without_a_second_prompt_unless_a_rule_says_otherwise() {
+        const TOOL: &str = "app.change";
+        let config = |enabled: bool, rule: Option<Action>| AgentConfig {
+            accent: None,
+            tools: BTreeMap::from([(TOOL.to_string(), enabled)]),
+            permission: PermissionConfig {
+                tools: rule
+                    .map(|rule| (TOOL.to_string(), rule))
+                    .into_iter()
+                    .collect(),
+                ..PermissionConfig::default()
+            },
+        };
+        let decision = |config: &AgentConfig, claimed: bool, requires_permission: bool| {
+            let request = EvaluateToolCallRequest {
+                client_profile: None,
+                claimed,
+                session_id: bcode_session_models::SessionId::new(),
+                agent_id: BUILD_AGENT.to_string(),
+                tool_name: TOOL.to_string(),
+                operation: ToolPolicyOperation::Mutating,
+                aliases: Vec::new(),
+                requires_permission,
+                policy_profile: None,
+                cwd: Some("/tmp/project".to_string()),
+                effective_config_toml: None,
+            };
+            evaluate_tool_call(config, &request, Path::new("/tmp/project"))
+                .response
+                .decision
+        };
+        let enabled = config(true, None);
+        assert_eq!(decision(&enabled, true, false), AgentDecision::Allow);
+        // An ordinary mutating tool asks, and only an application can confirm for itself.
+        assert_eq!(decision(&enabled, true, true), AgentDecision::Ask);
+        assert_eq!(decision(&enabled, false, false), AgentDecision::Ask);
+        // The person's rules and disabled tools win.
+        let ask = config(true, Some(Action::Ask));
+        let deny = config(true, Some(Action::Deny));
+        assert_eq!(decision(&ask, true, false), AgentDecision::Ask);
+        assert_eq!(decision(&deny, true, false), AgentDecision::Deny);
+        assert_eq!(
+            decision(&config(false, None), true, false),
+            AgentDecision::Deny
+        );
     }
 
     #[test]

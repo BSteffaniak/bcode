@@ -175,6 +175,11 @@ async fn a_profile_never_grants_what_its_base_agent_would_ask_or_deny() {
         evaluate("app.change", ToolPolicyOperation::Mutating, true).await,
         AgentDecision::Ask
     );
+    // A host-confirmed call is confirmed by the application, not asked about again.
+    assert_eq!(
+        evaluate("app.change", ToolPolicyOperation::Mutating, false).await,
+        AgentDecision::Allow
+    );
 }
 
 #[tokio::test]
