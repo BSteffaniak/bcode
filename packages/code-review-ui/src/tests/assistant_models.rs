@@ -397,16 +397,25 @@ fn usage_shows_tokens_and_cost_on_the_title_row() {
 
 #[test]
 fn a_narrow_title_row_cuts_the_title_before_the_usage() {
-    for width in [160u16, 140, 120] {
+    let title_at = |width, entries| {
         let mut setup = setup(width, 40, true);
         let session = conversation(&mut setup);
-        let mut used = snapshot(vec![user("first")]);
+        let mut used = snapshot(entries);
         used.runtime.cumulative_metered_tokens = 12_345;
         let screen = setup.deliver(&session, used);
-        let title = screen.row_text(title_row(&screen));
-        assert!(title.contains("12.3k tok"), "{width}: {title}");
-        assert!(title.contains("Assistant"), "{width}: {title}");
+        let row = screen.find("✦ Ass").expect("the assistant's title").y;
+        screen.row_text(row)
+    };
+    for width in [180u16, 160, 140] {
+        let title = title_at(width, vec![user("first"), answer("ok")]);
+        assert!(title.contains(" 12.3k tok "), "{width}: {title}");
+        assert!(title.contains("✦ Assistant"), "{width}: {title}");
+        assert!(!title.contains("Retry backoff"), "{width}: {title}");
     }
+    // A running turn's status is longer: the title gives way down to its kept cells.
+    let title = title_at(160, vec![user("first")]);
+    assert!(title.contains(" working… · 12.3k tok "), "{title}");
+    assert!(title.contains("✦ Ass"), "{title}");
 }
 
 #[test]
