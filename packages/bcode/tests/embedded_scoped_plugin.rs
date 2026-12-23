@@ -368,7 +368,7 @@ fn dynamic_plugin_runtime(domain: &str, plugin_id: &str) -> bcode_plugin::Plugin
         library.display(),
     );
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../plugins/{domain}-plugin"));
+        .join(format!("../../plugins/{}-plugin", domain.replace('_', "-")));
     let plugin = bcode_plugin::read_registered_plugin(&root.join("bcode-plugin.toml"))
         .expect("plugin manifest should be read");
     assert_eq!(plugin.manifest.id, plugin_id);
@@ -1097,6 +1097,94 @@ async fn static_and_dynamic_declared_plugins_serve_generated_providers() {
             unsupported.is_err() || unsupported.is_ok_and(|response| response.error.is_some()),
             "an interface the plugin does not provide is refused"
         );
+    }
+}
+
+fn static_fake_provider_runtime() -> bcode_plugin::PluginRuntimeHost {
+    let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
+        bcode_fake_provider_plugin::plugin_definition,
+    )];
+    bcode_plugin::PluginRuntimeHost::from(
+        bcode_plugin::PluginHost::load_discovered_with_static_bundled_and_config(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            Vec::new(),
+            &bundled,
+            std::collections::BTreeMap::from([(
+                "bcode.fake-provider".into(),
+                shared_config("bcode.fake-provider"),
+            )]),
+        )
+        .expect("fake provider should activate statically"),
+    )
+}
+
+/// A cancelled turn's stream takes no more events, so its response carries the final usage. It
+/// reaches the host bundled and as a dynamic library alike, whether the cancellation finds the
+/// provider waiting for its model or for the consumer to take events.
+#[tokio::test]
+async fn static_and_dynamic_providers_report_a_cancelled_turns_final_usage() {
+    let waiting_for_model = serde_json::json!({"fake_stream_delta_delay_ms": "600000"});
+    // More events than the stream's credit window holds.
+    let deltas = vec![serde_json::json!({"event": {"type": "text_delta", "text": "x"}}); 600];
+    let waiting_for_consumer = serde_json::json!({
+        "fake_event_script": serde_json::json!({"steps": deltas}).to_string()
+    });
+    for plugins in [
+        static_fake_provider_runtime(),
+        dynamic_plugin_runtime("fake_provider", "bcode.fake-provider"),
+    ] {
+        for settings in [&waiting_for_model, &waiting_for_consumer] {
+            let request = serde_json::from_value(serde_json::json!({
+                "session_id": "00000000-0000-0000-0000-000000000000",
+                "turn_id": "cancelled", "model_id": "fake-echo",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "stream-text hello"}]}
+                ],
+                "provider_context": {"settings": settings}
+            }))
+            .expect("turn request");
+            let mut invocation = plugins
+                .invoke_service_with_events(
+                    "bcode.fake-provider",
+                    bcode_model::contract::INTERFACE_ID_STR,
+                    bcode_model::contract::OP_RUN_TURN.as_str(),
+                    bcode_model::run_turn_payload(&request).expect("turn payload"),
+                )
+                .await
+                .expect("turn invocation");
+            let started = invocation.next_event().await.expect("first event");
+            assert!(
+                matches!(
+                    started,
+                    bcode_plugin::StreamingServiceInvocationEvent::Event(_)
+                ),
+                "{started:?}"
+            );
+            invocation.cancel.cancel();
+            let response = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    let next = invocation.next_event().await.expect("turn response");
+                    if let bcode_plugin::StreamingServiceInvocationEvent::Response(response) = next
+                    {
+                        break response.expect("a cancelled turn still answers");
+                    }
+                }
+            })
+            .await
+            .expect("cancellation ends the turn");
+            assert!(response.error.is_none(), "{:?}", response.error);
+            let response = bcode_model::decode_run_turn_response(&response.payload)
+                .expect("run_turn response");
+            assert_eq!(
+                response.stop_reason,
+                Some(bcode_model::StopReason::Cancelled)
+            );
+            assert!(
+                response.final_usage.is_some(),
+                "the cancelled turn's billing"
+            );
+        }
     }
 }
 
