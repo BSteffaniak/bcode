@@ -5,7 +5,7 @@ use bcode_session_models::{
     SessionEventKind, ToolArtifact, ToolArtifactRef, ToolInvocationResult,
     ToolInvocationResultRecord,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[tokio::test]
 async fn daemon_maintenance_never_falls_back_to_offline_authority() {
@@ -159,10 +159,33 @@ async fn manual_sweep_continues_after_missing_artifact_through_history() {
     drop(root);
 }
 
-pub(super) async fn fixture(
-    count: usize,
-) -> (tempfile::TempDir, ServerState, SessionId, PathBuf, Vec<u8>) {
-    let root = tempfile::tempdir().expect("root");
+/// A sessions root in a directory of its own.
+///
+/// Migration backups are kept beside the sessions root. Under a bare temporary directory that
+/// is the system's temporary directory, where tests would find each other's backups.
+pub struct StoreRoot {
+    _home: tempfile::TempDir,
+    sessions: PathBuf,
+}
+
+impl StoreRoot {
+    fn new() -> Self {
+        let home = tempfile::tempdir().expect("home");
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir(&sessions).expect("sessions root");
+        Self {
+            _home: home,
+            sessions,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.sessions
+    }
+}
+
+pub(super) async fn fixture(count: usize) -> (StoreRoot, ServerState, SessionId, PathBuf, Vec<u8>) {
+    let root = StoreRoot::new();
     let sessions = bcode_session::SessionManager::persistent(root.path()).expect("manager");
     let summary = sessions
         .create_session(None, root.path().to_path_buf())

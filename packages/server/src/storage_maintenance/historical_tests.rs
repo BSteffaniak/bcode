@@ -8,7 +8,7 @@ const HISTORICAL: &str =
 
 /// Materialize the sanitized released schema-28 fixture for migration acceptance tests.
 pub async fn historical_fixture() -> (
-    tempfile::TempDir,
+    tests::StoreRoot,
     ServerState,
     SessionId,
     std::path::PathBuf,
@@ -243,7 +243,7 @@ fn rebind_harness_fixture_session(value: &mut serde_json::Value, source: &str, t
 async fn harness_history_fixture(
     fixture: &str,
     writer_epoch: i64,
-) -> (tempfile::TempDir, ServerState, SessionId, Vec<SessionEvent>) {
+) -> (tests::StoreRoot, ServerState, SessionId, Vec<SessionEvent>) {
     let (root, state, id, _, _) = tests::fixture(0).await;
     let target_id = id.to_string();
     let payloads: Vec<String> = fixture
