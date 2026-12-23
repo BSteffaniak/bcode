@@ -5,7 +5,10 @@
 mod config;
 mod http;
 mod leases;
+pub mod machines;
 mod oidc;
+pub mod relay;
+pub mod shared_access;
 
 use bcode_plugin_sdk::prelude::*;
 

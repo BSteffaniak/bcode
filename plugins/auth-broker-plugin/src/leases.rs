@@ -14,7 +14,7 @@ pub struct Leases {
     capacity: usize,
 }
 
-fn random_id() -> Result<String, &'static str> {
+pub fn random_id() -> Result<String, &'static str> {
     use std::fmt::Write as _;
     let mut bytes = [0_u8; 32];
     rand::rngs::OsRng
@@ -27,7 +27,7 @@ fn random_id() -> Result<String, &'static str> {
     Ok(output)
 }
 
-fn digest(token: &str) -> [u8; 32] {
+pub fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 

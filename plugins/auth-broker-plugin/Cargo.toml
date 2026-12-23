@@ -20,6 +20,7 @@ bcode_plugin_sdk = { workspace = true }
 bcode_tool = { workspace = true }
 bmux_ipc = { workspace = true }
 bmux_plugin_sdk = { workspace = true }
+futures-util = { workspace = true }
 jsonwebtoken = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }

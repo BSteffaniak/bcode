@@ -1,0 +1,377 @@
+//! Machines registered by the owner, and the short-lived tokens they sign in for.
+//!
+//! A machine holds an Ed25519 key and the broker holds only its public half, so registering a
+//! machine never moves a secret. The machine signs a brief assertion to get a token and repeats
+//! that whenever the token nears expiry. Removing a machine ends its access immediately,
+//! including tokens it already holds.
+use crate::leases::{digest, random_id};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+const TOKEN_SECONDS: u64 = 900;
+const MAXIMUM_ASSERTION_SECONDS: u64 = 120;
+/// Tolerated difference between the machine's clock and the broker's.
+const CLOCK_SKEW_SECONDS: u64 = 30;
+const MAXIMUM_ASSERTION_BYTES: usize = 4096;
+const MAXIMUM_MACHINES: usize = 1024;
+const MAXIMUM_TOKENS_PER_MACHINE: usize = 64;
+
+/// A machine the owner admitted.
+#[derive(Clone, Debug)]
+pub struct Machine {
+    /// Ed25519 public key, base64url without padding.
+    pub public_key: String,
+    /// Names of the credentials the machine may use.
+    pub credentials: BTreeSet<String>,
+    /// Absolute UNIX-seconds end of the registration, when it has one.
+    pub expires_at: Option<u64>,
+}
+
+impl Machine {
+    fn active(&self, now: u64) -> bool {
+        self.expires_at.is_none_or(|expires_at| expires_at > now)
+    }
+}
+
+/// Why a request was denied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denied {
+    /// The caller did not prove it is an active, registered machine.
+    Unauthenticated,
+    /// The machine is known but was not granted this credential.
+    Forbidden,
+    /// The machine already holds as many tokens as it may.
+    TooManyTokens,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assertion {
+    iss: String,
+    aud: String,
+    iat: u64,
+    exp: u64,
+    jti: String,
+}
+
+struct Token {
+    machine: String,
+    expires_at: u64,
+}
+
+/// Registered machines, their live tokens and recently used assertions.
+pub struct Machines {
+    audience: String,
+    registered: BTreeMap<String, Machine>,
+    tokens: BTreeMap<[u8; 32], Token>,
+    used_assertions: BTreeMap<(String, String), u64>,
+}
+
+fn bounded_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+impl Machines {
+    /// Accept assertions addressed to `audience`, the broker's own origin.
+    #[must_use]
+    pub const fn new(audience: String) -> Self {
+        Self {
+            audience,
+            registered: BTreeMap::new(),
+            tokens: BTreeMap::new(),
+            used_assertions: BTreeMap::new(),
+        }
+    }
+
+    /// Register a machine, or replace its registration. Replacing it ends its current tokens.
+    ///
+    /// # Errors
+    /// * The identifier or public key is malformed
+    /// * Too many machines are registered
+    pub fn register(&mut self, id: &str, machine: Machine) -> Result<(), &'static str> {
+        if !bounded_name(id)
+            || machine.public_key.len() != 43
+            || DecodingKey::from_ed_components(&machine.public_key).is_err()
+        {
+            return Err("invalid_machine");
+        }
+        if !self.registered.contains_key(id) && self.registered.len() >= MAXIMUM_MACHINES {
+            return Err("too_many_machines");
+        }
+        self.remove(id);
+        self.registered.insert(id.to_owned(), machine);
+        Ok(())
+    }
+
+    /// End a machine's access, including tokens it already holds. Returns whether it existed.
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.tokens.retain(|_, token| token.machine != id);
+        self.registered.remove(id).is_some()
+    }
+
+    /// Exchange a machine's signed assertion for a token and its UNIX-seconds expiry.
+    ///
+    /// # Errors
+    /// * [`Denied::Unauthenticated`] for any invalid, expired, repeated or unknown assertion
+    /// * [`Denied::TooManyTokens`] when the machine holds too many live tokens
+    pub fn sign_in(&mut self, assertion: &str, now: u64) -> Result<(String, u64), Denied> {
+        self.tokens.retain(|_, token| token.expires_at > now);
+        self.used_assertions
+            .retain(|_, expires_at| expires_at.saturating_add(CLOCK_SKEW_SECONDS) > now);
+        let (id, claims) = self.verify(assertion, now)?;
+        let machine = self.registered.get(&id).ok_or(Denied::Unauthenticated)?;
+        let expires_at = machine
+            .expires_at
+            .unwrap_or(u64::MAX)
+            .min(now.saturating_add(TOKEN_SECONDS));
+        if self
+            .tokens
+            .values()
+            .filter(|token| token.machine == id)
+            .count()
+            >= MAXIMUM_TOKENS_PER_MACHINE
+        {
+            return Err(Denied::TooManyTokens);
+        }
+        let token = random_id().map_err(|_| Denied::Unauthenticated)?;
+        self.used_assertions
+            .insert((id.clone(), claims.jti), claims.exp);
+        self.tokens.insert(
+            digest(&token),
+            Token {
+                machine: id,
+                expires_at,
+            },
+        );
+        Ok((token, expires_at))
+    }
+
+    /// Check that `token` belongs to an active machine that may use `credential`.
+    ///
+    /// # Errors
+    /// * [`Denied::Unauthenticated`] when the token is unknown or expired
+    /// * [`Denied::Forbidden`] when the machine was not granted the credential
+    pub fn authorize(&self, token: &str, credential: &str, now: u64) -> Result<&str, Denied> {
+        let token = self
+            .tokens
+            .get(&digest(token))
+            .filter(|token| token.expires_at > now)
+            .ok_or(Denied::Unauthenticated)?;
+        let machine = self
+            .registered
+            .get(&token.machine)
+            .filter(|machine| machine.active(now))
+            .ok_or(Denied::Unauthenticated)?;
+        if !machine.credentials.contains(credential) {
+            return Err(Denied::Forbidden);
+        }
+        Ok(&token.machine)
+    }
+
+    fn verify(&self, assertion: &str, now: u64) -> Result<(String, Assertion), Denied> {
+        const DENIED: Denied = Denied::Unauthenticated;
+        if assertion.len() > MAXIMUM_ASSERTION_BYTES {
+            return Err(DENIED);
+        }
+        let header = decode_header(assertion).map_err(|_| DENIED)?;
+        let id = header.kid.ok_or(DENIED)?;
+        if header.alg != Algorithm::EdDSA {
+            return Err(DENIED);
+        }
+        let machine = self
+            .registered
+            .get(&id)
+            .filter(|machine| machine.active(now))
+            .ok_or(DENIED)?;
+        let key = DecodingKey::from_ed_components(&machine.public_key).map_err(|_| DENIED)?;
+        // The library reads the system clock; times are checked below against the broker's.
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.validate_exp = false;
+        validation.set_audience(&[self.audience.as_str()]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+        let claims = decode::<Assertion>(assertion, &key, &validation)
+            .map_err(|_| DENIED)?
+            .claims;
+        if claims.iss != id
+            || claims.aud != self.audience
+            || claims.exp.saturating_add(CLOCK_SKEW_SECONDS) <= now
+            || claims.iat > now.saturating_add(CLOCK_SKEW_SECONDS)
+            || claims.exp <= claims.iat
+            || claims.exp - claims.iat > MAXIMUM_ASSERTION_SECONDS
+            || !bounded_name(&claims.jti)
+            || self
+                .used_assertions
+                .contains_key(&(id.clone(), claims.jti.clone()))
+        {
+            return Err(DENIED);
+        }
+        Ok((id, claims))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use jsonwebtoken::{EncodingKey, Header};
+
+    pub const AUDIENCE: &str = "https://broker.example";
+    /// RFC 8037 appendix A test key.
+    const SEED: [u8; 32] = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+        0x7f, 0x60,
+    ];
+    const PUBLIC_KEY: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+
+    pub fn machine(credentials: &[&str]) -> Machine {
+        Machine {
+            public_key: PUBLIC_KEY.into(),
+            credentials: credentials.iter().map(|&name| name.to_owned()).collect(),
+            expires_at: None,
+        }
+    }
+
+    pub fn assertion_with(seed: [u8; 32], id: &str, claims: &serde_json::Value) -> String {
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend(seed);
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some(id.into());
+        jsonwebtoken::encode(&header, claims, &EncodingKey::from_ed_der(&der)).expect("assertion")
+    }
+
+    pub fn assertion(id: &str, jti: &str, now: u64) -> String {
+        assertion_with(SEED, id, &claims(id, jti, now))
+    }
+
+    fn claims(id: &str, jti: &str, now: u64) -> serde_json::Value {
+        serde_json::json!({"iss": id, "aud": AUDIENCE, "iat": now, "exp": now + 60, "jti": jti})
+    }
+
+    fn registered() -> Machines {
+        let mut machines = Machines::new(AUDIENCE.into());
+        machines
+            .register("vm-a", machine(&["openai"]))
+            .expect("register");
+        machines
+    }
+
+    #[test]
+    fn a_registered_machine_signs_in_and_uses_only_its_credentials() {
+        let mut machines = registered();
+        let (token, expires_at) = machines
+            .sign_in(&assertion("vm-a", "one", 1_000), 1_000)
+            .expect("token");
+        assert_eq!(expires_at, 1_900);
+        assert_eq!(machines.authorize(&token, "openai", 1_899), Ok("vm-a"));
+        assert_eq!(
+            machines.authorize(&token, "github", 1_000),
+            Err(Denied::Forbidden)
+        );
+        assert_eq!(
+            machines.authorize(&token, "openai", 1_900),
+            Err(Denied::Unauthenticated)
+        );
+        // Signing in again renews access without the owner.
+        let (renewed, _) = machines
+            .sign_in(&assertion("vm-a", "two", 1_800), 1_800)
+            .expect("renewed");
+        assert_eq!(machines.authorize(&renewed, "openai", 1_900), Ok("vm-a"));
+    }
+
+    #[test]
+    fn removing_a_machine_ends_tokens_it_already_holds() {
+        let mut machines = registered();
+        let (token, _) = machines
+            .sign_in(&assertion("vm-a", "one", 1_000), 1_000)
+            .expect("token");
+        assert!(machines.remove("vm-a"));
+        assert_eq!(
+            machines.authorize(&token, "openai", 1_001),
+            Err(Denied::Unauthenticated)
+        );
+        assert_eq!(
+            machines.sign_in(&assertion("vm-a", "two", 1_001), 1_001),
+            Err(Denied::Unauthenticated)
+        );
+        // Registering the same name again does not revive an old token.
+        machines
+            .register("vm-a", machine(&["openai"]))
+            .expect("register");
+        assert!(machines.authorize(&token, "openai", 1_002).is_err());
+    }
+
+    #[test]
+    fn a_registration_expiry_bounds_its_tokens() {
+        let mut machines = Machines::new(AUDIENCE.into());
+        let mut expiring = machine(&["openai"]);
+        expiring.expires_at = Some(1_100);
+        machines.register("vm-a", expiring).expect("register");
+        let (_, expires_at) = machines
+            .sign_in(&assertion("vm-a", "one", 1_000), 1_000)
+            .expect("token");
+        assert_eq!(expires_at, 1_100);
+        assert!(
+            machines
+                .sign_in(&assertion("vm-a", "two", 1_100), 1_100)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn repeated_foreign_and_stale_assertions_are_denied() {
+        let mut machines = registered();
+        let first = assertion("vm-a", "one", 1_000);
+        machines.sign_in(&first, 1_000).expect("token");
+        assert!(machines.sign_in(&first, 1_001).is_err(), "repeated");
+        // Another key claiming to be this machine.
+        let forged = assertion_with([7; 32], "vm-a", &claims("vm-a", "two", 1_000));
+        assert!(machines.sign_in(&forged, 1_000).is_err(), "wrong key");
+        assert!(
+            machines
+                .sign_in(&assertion("vm-b", "three", 1_000), 1_000)
+                .is_err(),
+            "unregistered"
+        );
+        for (field, value) in [
+            ("aud", serde_json::json!("https://other.example")),
+            ("iss", serde_json::json!("vm-b")),
+            ("exp", serde_json::json!(5_000)),
+            ("exp", serde_json::json!(900)),
+            ("iat", serde_json::json!(1_031)),
+            ("jti", serde_json::json!("")),
+        ] {
+            let mut changed = claims("vm-a", "four", 1_000);
+            changed[field] = value;
+            assert!(
+                machines
+                    .sign_in(&assertion_with(SEED, "vm-a", &changed), 1_000)
+                    .is_err(),
+                "{changed}"
+            );
+        }
+        assert!(
+            machines
+                .sign_in(&assertion("vm-a", "five", 1_000), 1_090)
+                .is_err(),
+            "expired"
+        );
+    }
+
+    #[test]
+    fn malformed_registrations_are_rejected() {
+        let mut machines = Machines::new(AUDIENCE.into());
+        for id in ["", "a/b", "a b"] {
+            assert!(machines.register(id, machine(&[])).is_err());
+        }
+        let mut invalid = machine(&[]);
+        invalid.public_key = "short".into();
+        assert!(machines.register("vm-a", invalid).is_err());
+    }
+}

@@ -154,6 +154,20 @@ start and lifecycle calls have host deadlines (30/60/30 seconds). A timed-out st
 and is never reissued. Configure bounded provider-native network timeouts too; dropping a host await
 cannot prove remote work stopped. Shutdown waits for admitted lifecycle workers.
 
+## Machine relay (library only, not served yet)
+
+These modules are the next form of the broker. `serve` does not expose them yet.
+
+* `machines`: the owner registers a machine's Ed25519 public key and the credentials it may use.
+  The machine signs an assertion of at most two minutes to get a 15-minute token, and repeats that
+  to renew. An assertion works once. Removing a machine also ends the tokens it holds.
+* `relay`: `/v1/relay/{credential}/{path}` forwards a signed-in machine's request to that
+  credential's API and adds the credential, which the machine never receives. Bodies pass through
+  unchanged and responses stream. Redirects are not followed, and paths cannot leave the API's
+  prefix.
+* `shared_access`: one owner per upstream login. It renews ahead of expiry, runs one renewal at a
+  time for all clients, and never cancels a renewal, since that could lose a rotated refresh token.
+
 ## Validation
 
 Behavioral tests cover strict wire decoding, bearer ambiguity, exact workflow/repository claims,
