@@ -7,7 +7,7 @@ pub mod raster;
 #[cfg(feature = "tui")]
 mod document_tui;
 
-use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_model_provider_runtime::{ProviderRuntime, RetainedRuntime};
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
@@ -33,16 +33,9 @@ const DOCUMENT_EXTRACT_SCHEMA: &str = "bcode.document.extract_result";
 const DOCUMENT_STATUS_SCHEMA: &str = "bcode.document.status";
 
 /// document extraction plugin.
+#[derive(Default)]
 pub struct DocumentPlugin {
-    runtime: Result<ProviderRuntime, String>,
-}
-
-impl Default for DocumentPlugin {
-    fn default() -> Self {
-        Self {
-            runtime: ProviderRuntime::new().map_err(|error| error.to_string()),
-        }
-    }
+    runtime: RetainedRuntime,
 }
 
 impl Plugin for DocumentPlugin {
@@ -51,7 +44,10 @@ impl Plugin for DocumentPlugin {
     }
 
     async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
-        self.shutdown_runtime().await.map_err(author::Error::failed)
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
     }
 }
 
@@ -271,17 +267,6 @@ fn apply_document_preparation(
 }
 
 impl DocumentPlugin {
-    /// Close the provider runtime and await its release.
-    async fn shutdown_runtime(&self) -> Result<(), String> {
-        match &self.runtime {
-            Ok(runtime) => runtime
-                .shutdown_async(Duration::from_secs(5))
-                .await
-                .map_err(|error| error.to_string()),
-            Err(_) => Ok(()),
-        }
-    }
-
     async fn invoke_tool(
         &self,
         context: &NativeServiceContext,
@@ -341,7 +326,7 @@ impl DocumentPlugin {
         if let Err(error) = apply_document_preparation(&mut request, &descriptor) {
             return tool_error(error);
         }
-        let runtime = match &self.runtime {
+        let runtime = match self.runtime.get() {
             Ok(runtime) => runtime,
             Err(error) => return tool_error(format!("document runtime unavailable: {error}")),
         };
@@ -930,17 +915,18 @@ mod tests {
         let plugin = DocumentPlugin::default();
         let task = plugin
             .runtime
-            .as_ref()
+            .get()
             .expect("runtime")
             .spawn(std::future::pending::<()>());
         let host = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("host runtime");
-        host.block_on(plugin.shutdown_runtime()).expect("shutdown");
+        host.block_on(plugin.runtime.release(Duration::from_secs(5)))
+            .expect("shutdown");
         assert!(task.is_finished());
-        assert!(plugin.runtime.as_ref().unwrap().block_on(async {}).is_err());
-        host.block_on(plugin.shutdown_runtime())
+        assert!(plugin.runtime.get().unwrap().block_on(async {}).is_err());
+        host.block_on(plugin.runtime.release(Duration::from_secs(5)))
             .expect("idempotent shutdown");
     }
 

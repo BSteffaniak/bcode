@@ -8,6 +8,7 @@ pub mod diagnostics;
 mod in_process;
 pub use diagnostics::ProviderDiagnostics;
 pub use in_process::InProcessProvider;
+pub use retained_runtime::RetainedRuntime;
 
 /// Shared recovery decision for a normalized provider failure before output commitment.
 /// Caller must prove no partial output/tool effects and relinquished provider ownership.
@@ -76,6 +77,7 @@ mod usage_capture;
 use usage_capture::append_usage_capture;
 
 pub mod image_verification;
+mod retained_runtime;
 
 #[cfg(feature = "image-fixtures")]
 pub mod image_fixtures;

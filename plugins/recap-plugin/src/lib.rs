@@ -12,7 +12,7 @@ use bcode_command::{
     CommandExecution, CommandOwner, CommandSessionRequirement, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
 };
-use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
@@ -96,16 +96,9 @@ fn definitions() -> Vec<ToolDefinition> {
     }).collect()
 }
 /// Bundled or dynamically loaded recap integration.
+#[derive(Default)]
 pub struct RecapPlugin {
-    runtime: Result<ProviderRuntime, String>,
-}
-
-impl Default for RecapPlugin {
-    fn default() -> Self {
-        Self {
-            runtime: ProviderRuntime::new().map_err(|error| error.to_string()),
-        }
-    }
+    runtime: RetainedRuntime,
 }
 
 impl RecapPlugin {
@@ -120,7 +113,7 @@ impl RecapPlugin {
     ) -> Result<String, String> {
         let runtime = self
             .runtime
-            .as_ref()
+            .get()
             .map_err(|_| "recap runtime unavailable")?;
         runtime
             .execute(async move {
@@ -139,13 +132,10 @@ impl Plugin for RecapPlugin {
     }
 
     async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
-        match &self.runtime {
-            Ok(runtime) => runtime
-                .shutdown_async(Duration::from_secs(5))
-                .await
-                .map_err(|error| author::Error::failed(error.to_string())),
-            Err(_) => Ok(()),
-        }
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
     }
 }
 

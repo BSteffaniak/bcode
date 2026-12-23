@@ -15,7 +15,6 @@ mod normalize;
 mod observation_wake;
 mod parent_bridge;
 mod recovery;
-mod retained_runtime;
 mod retention;
 mod tool_bridge;
 pub(crate) use attribution::RetainedAttribution;
@@ -38,14 +37,13 @@ use bcode_harness_models::{
     HarnessServiceResponse, HarnessServiceResponseKind, HarnessSessionTarget, HarnessSubmission,
     HarnessSupportLevel, MAX_HARNESS_WIRE_BYTES, ManagedToolQueueRequest, ManagedToolQueueResponse,
 };
-use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::product_service_context;
 use bcode_plugin_sdk::harness::admit_harness_request;
 use bcode_plugin_sdk::{NativeServiceContext, ServiceEventEmitter, activation};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
 use config::{Config, InstanceConfig, InvocationCredential};
 use normalize::Normalizer;
-use retained_runtime::RetainedRuntime;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -714,11 +712,8 @@ fn state_unavailable() -> Error {
 impl ClaudeCodePlugin {
     /// End the retained native sessions and the runtime reading them.
     async fn release(&self) -> author::Result<()> {
-        let Some(runtime) = self.runtime.release() else {
-            return Ok(());
-        };
-        runtime
-            .shutdown_async(Duration::from_secs(5))
+        self.runtime
+            .release(Duration::from_secs(5))
             .await
             .map_err(|error| Error::failed(error.to_string()))?;
         // Every operation ended with the runtime, so none holds the state.
@@ -734,10 +729,7 @@ impl ClaudeCodePlugin {
         &self,
         work: impl Future<Output = T> + Send + 'static,
     ) -> author::Result<T> {
-        let runtime = self
-            .runtime
-            .get_or_start(ProviderRuntime::new)
-            .ok_or_else(state_unavailable)?;
+        let runtime = self.runtime.get().map_err(|_| state_unavailable())?;
         runtime.spawn(work).await.map_err(|_| state_unavailable())
     }
 

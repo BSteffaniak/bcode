@@ -201,7 +201,7 @@ mod tests {
                 "600",
             ])
             .expect("valid CLI grammar");
-        let runtime = crate::ProviderRuntime::new().expect("runtime");
+        let runtime = bcode_model_provider_runtime::ProviderRuntime::new().expect("runtime");
         let outcome = runtime
             .block_on(invoke_structured(matches))
             .expect("runtime")
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn portable_bootstrap_rejects_input_before_effects() {
-        let runtime = crate::ProviderRuntime::new().expect("runtime");
+        let runtime = bcode_model_provider_runtime::ProviderRuntime::new().expect("runtime");
         let outcome = runtime
             .block_on(invoke_portable(CliInvocation {
                 command_name: "auth-broker.prepare".into(),

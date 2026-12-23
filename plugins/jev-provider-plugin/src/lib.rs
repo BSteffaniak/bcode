@@ -12,7 +12,7 @@ use bcode_model::judgement::{
     self, Answer, Model, ModelList, ProviderRequest, Question, QuestionKind, Response, Usage,
 };
 use bcode_model::judgement::{provider_contract, verification_contract};
-use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::activation;
 use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
@@ -26,16 +26,9 @@ const VERIFIED_MODEL_ID: &str = "jev-1.13.0";
 const MODEL_ALIAS: &str = "jev-latest";
 
 /// `TypeSafe` Jev judgement provider.
+#[derive(Default)]
 pub struct JevProviderPlugin {
-    runtime: Result<ProviderRuntime, String>,
-}
-
-impl Default for JevProviderPlugin {
-    fn default() -> Self {
-        Self {
-            runtime: ProviderRuntime::new().map_err(|error| error.to_string()),
-        }
-    }
+    runtime: RetainedRuntime,
 }
 
 impl JevProviderPlugin {
@@ -48,7 +41,7 @@ impl JevProviderPlugin {
     ) -> author::Result<Result<T, &'static str>> {
         let unavailable =
             || author::Error::service("runtime_unavailable", "provider runtime unavailable");
-        let runtime = self.runtime.as_ref().map_err(|_| unavailable())?;
+        let runtime = self.runtime.get().map_err(|_| unavailable())?;
         let cancellation = cx.cancellation().cloned().unwrap_or_default();
         runtime
             .execute(async move { cancel_on_signal(work, &cancellation).await })
@@ -65,13 +58,10 @@ impl Plugin for JevProviderPlugin {
     }
 
     async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
-        match &self.runtime {
-            Ok(runtime) => runtime
-                .shutdown_async(Duration::from_secs(5))
-                .await
-                .map_err(|error| author::Error::failed(error.to_string())),
-            Err(_) => Ok(()),
-        }
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
     }
 }
 
@@ -794,6 +784,30 @@ mod tests {
                 .map(|(path, body)| (path, body, 200))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_failed_runtime_start_is_retried_by_the_next_call() {
+        use bcode_model_provider_runtime::{ProviderRuntime, ProviderRuntimeError};
+        use provider_contract::v1::JudgementModelProvider as _;
+        static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let plugin = JevProviderPlugin {
+            runtime: RetainedRuntime::starting_with(|| {
+                if FAILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    ProviderRuntime::new()
+                } else {
+                    Err(ProviderRuntimeError::StartupDropped)
+                }
+            }),
+        };
+        let host = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let call = Call::detached();
+        let models = || host.block_on(plugin.models(&call, ProviderRequestContext::default()));
+        assert!(models().is_err());
+        assert_ne!(models().unwrap().models, [] as [Model; 0]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ mod web_search_tui;
 pub(crate) mod exa;
 
 use bcode_model::{NativeWebSearchRequest, NativeWebSearchResponse};
-use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::prelude::*;
 use bcode_provider_auth_models::{
@@ -92,16 +92,9 @@ fn progress_lifecycle_event(
 }
 
 /// web search plugin.
+#[derive(Default)]
 pub struct WebSearchPlugin {
-    runtime: Result<ProviderRuntime, String>,
-}
-
-impl Default for WebSearchPlugin {
-    fn default() -> Self {
-        Self {
-            runtime: ProviderRuntime::new().map_err(|error| error.to_string()),
-        }
-    }
+    runtime: RetainedRuntime,
 }
 
 impl Plugin for WebSearchPlugin {
@@ -111,7 +104,10 @@ impl Plugin for WebSearchPlugin {
     }
 
     async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
-        self.shutdown_runtime().await.map_err(author::Error::failed)
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
     }
 }
 
@@ -261,17 +257,6 @@ fn exa_auth_provider_contribution() -> AuthProviderContribution {
 }
 
 impl WebSearchPlugin {
-    /// Close the provider runtime and await its release.
-    async fn shutdown_runtime(&self) -> Result<(), String> {
-        match &self.runtime {
-            Ok(runtime) => runtime
-                .shutdown_async(Duration::from_secs(5))
-                .await
-                .map_err(|error| error.to_string()),
-            Err(_) => Ok(()),
-        }
-    }
-
     async fn invoke_tool(
         &self,
         context: &NativeServiceContext,
@@ -350,7 +335,7 @@ impl WebSearchPlugin {
             Ok(config) => config,
             Err(error) => return tool_error(error.to_string()),
         };
-        let runtime = match &self.runtime {
+        let runtime = match self.runtime.get() {
             Ok(runtime) => runtime,
             Err(error) => return tool_error(format!("web runtime unavailable: {error}")),
         };
@@ -393,7 +378,7 @@ impl WebSearchPlugin {
             Ok(config) => config,
             Err(error) => return tool_error(error.to_string()),
         };
-        let runtime = match &self.runtime {
+        let runtime = match self.runtime.get() {
             Ok(runtime) => runtime,
             Err(error) => return tool_error(format!("web runtime unavailable: {error}")),
         };
@@ -3119,17 +3104,18 @@ mod tests {
         let plugin = WebSearchPlugin::default();
         let task = plugin
             .runtime
-            .as_ref()
+            .get()
             .expect("runtime")
             .spawn(std::future::pending::<()>());
         let host = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("host runtime");
-        host.block_on(plugin.shutdown_runtime()).expect("shutdown");
+        host.block_on(plugin.runtime.release(Duration::from_secs(5)))
+            .expect("shutdown");
         assert!(task.is_finished());
-        assert!(plugin.runtime.as_ref().unwrap().block_on(async {}).is_err());
-        host.block_on(plugin.shutdown_runtime())
+        assert!(plugin.runtime.get().unwrap().block_on(async {}).is_err());
+        host.block_on(plugin.runtime.release(Duration::from_secs(5)))
             .expect("idempotent shutdown");
     }
     use std::sync::Mutex;

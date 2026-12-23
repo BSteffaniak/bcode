@@ -9,7 +9,7 @@ pub mod cli;
 pub mod setup;
 
 use bcode_model::{self as model, host_operation as wire};
-use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::{ServiceCancellation, ServiceResponse};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
@@ -375,13 +375,13 @@ fn capabilities() -> model::ProviderCapabilities {
 }
 /// Native and bundled normalized gateway provider.
 pub struct AuthBrokerProviderPlugin {
-    runtime: Result<ProviderRuntime, String>,
+    runtime: RetainedRuntime,
     state: Mutex<State>,
 }
 impl Default for AuthBrokerProviderPlugin {
     fn default() -> Self {
         Self {
-            runtime: ProviderRuntime::new().map_err(|_| "broker_runtime_unavailable".to_owned()),
+            runtime: RetainedRuntime::default(),
             state: Mutex::new(State::default()),
         }
     }
@@ -419,17 +419,14 @@ impl AuthBrokerProviderPlugin {
                 .await
                 .map_err(|_| unverified())?;
         }
-        if let Ok(runtime) = &self.runtime {
-            runtime
-                .shutdown_async(Duration::from_secs(5))
-                .await
-                .map_err(|_| {
-                    author::Error::failed(
-                        "broker runtime is still draining; retain instance and retry cleanup",
-                    )
-                })?;
-        }
-        Ok(())
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|_| {
+                author::Error::failed(
+                    "broker runtime is still draining; retain instance and retry cleanup",
+                )
+            })
     }
 
     /// Run `work` on the plugin's own runtime, awaited from the host's executor, under the
@@ -439,7 +436,7 @@ impl AuthBrokerProviderPlugin {
         work: impl Future<Output = Result<T, Failure>> + Send + 'static,
     ) -> Result<T, Failure> {
         self.runtime
-            .as_ref()
+            .get()
             .map_err(|_| "broker_runtime_unavailable")?
             .execute(diagnostics::scope(work))
             .await
@@ -803,7 +800,7 @@ mod tests {
             ])
             .expect("public command syntax");
         assert!(!(registration.requires_daemon)(&matches));
-        let runtime = ProviderRuntime::new().expect("runtime");
+        let runtime = bcode_model_provider_runtime::ProviderRuntime::new().expect("runtime");
         let result = runtime
             .block_on((registration.invoke)(matches))
             .expect("invoke local CLI");

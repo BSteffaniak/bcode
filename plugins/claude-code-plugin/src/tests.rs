@@ -1179,7 +1179,8 @@ async fn refused_requests_do_not_start_a_runtime() {
         "invalid_request"
     );
     // Each was refused before a runtime was needed, and a released plugin starts none.
-    assert!(plugin.runtime.release().is_none());
+    plugin.release().await.unwrap();
+    assert!(plugin.runtime.get().is_err());
     assert_eq!(refusal(plugin.on_runtime(async {}).await), "unavailable");
     assert!(plugin.state.lock().await.processes.is_empty());
 }
