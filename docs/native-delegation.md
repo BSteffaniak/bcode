@@ -120,7 +120,10 @@ Each child turn is admitted with a permission mode derived from the retained pol
   admitted in bypass, has not been revoked, and the parent session is still in bypass. Stepping
   the parent out of bypass steps such children out at once. A child never runs with more
   authority than its parent. The mode is daemon memory only, like every runtime bypass.
-* `agent_profile`: the child's agent policy applies; the parent's bypass is never inherited.
+* `agent_profile`: the child's agent policy applies; the parent's bypass is never inherited, so
+  under a bypassing parent the child still stops to ask the user. The tool description tells the
+  agent to choose it only when the user asked for a restricted child, or to keep a read-only
+  agent read-only.
 * `always_ask`: every tool call the tool marks as requiring permission asks the user, even when
   an agent preauthorization or remembered skill decision would allow it. Denials still apply.
 
