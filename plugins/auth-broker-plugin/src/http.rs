@@ -274,6 +274,11 @@ pub async fn serve(
     let bind = config
         .bind_address()
         .ok_or("invalid broker configuration")?;
+    let relay = config
+        .relay
+        .map(|relay| crate::grants::relay(relay, &bridge, &config.invocation_id, now))
+        .transpose()?;
+    let gateway = !config.allow.is_empty();
     let verifier = Verifier::new(config.audience, config.allow)?;
     let state = Arc::new(AppState {
         verifier,
@@ -286,14 +291,13 @@ pub async fn serve(
         calls: Arc::new(Semaphore::new(32)),
         identities: Arc::new(Semaphore::new(8)),
     });
-    let router = Router::new()
-        .route("/v1/leases", post(exchange))
-        .route("/v1/turns", post(start))
-        .route("/v1/turns/{id}/poll", post(poll))
-        .route("/v1/turns/{id}/cancel", post(cancel))
-        .route("/v1/turns/{id}/finish", post(finish))
-        .layer(DefaultBodyLimit::max(196_608))
-        .with_state(state);
+    let mut router = Router::new();
+    if gateway {
+        router = router.merge(model_gateway(state));
+    }
+    if let Some(relay) = relay {
+        router = router.merge(relay.router());
+    }
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|_| "broker bind failed")?;
@@ -305,6 +309,17 @@ pub async fn serve(
         })
         .await
         .map_err(|_| "broker listener failed")
+}
+
+fn model_gateway(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/v1/leases", post(exchange))
+        .route("/v1/turns", post(start))
+        .route("/v1/turns/{id}/poll", post(poll))
+        .route("/v1/turns/{id}/cancel", post(cancel))
+        .route("/v1/turns/{id}/finish", post(finish))
+        .layer(DefaultBodyLimit::max(196_608))
+        .with_state(state)
 }
 
 #[cfg(test)]

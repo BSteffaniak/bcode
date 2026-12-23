@@ -1,6 +1,6 @@
 //! Forwards a machine's API requests, adding a credential the machine never sees.
 use crate::{
-    machines::{Denied, Machines},
+    machines::{Denied, Machine, Machines},
     shared_access::{AccessError, SharedAccess},
 };
 use axum::{
@@ -9,7 +9,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{any, post},
+    routing::{any, get, post, put},
 };
 use reqwest::Url;
 use std::{
@@ -47,21 +47,12 @@ pub enum CredentialHeader {
     ApiKey,
 }
 
-/// Where an upstream's credential comes from.
-#[derive(Clone)]
-pub enum CredentialSource {
-    /// A key that does not expire.
-    Key(String),
-    /// A login shared by every client and renewed by the broker.
-    Shared(SharedAccess),
-}
-
 /// One API reachable through the relay.
 #[derive(Clone)]
 pub struct Upstream {
     base: Url,
     header: CredentialHeader,
-    source: CredentialSource,
+    credential: SharedAccess,
 }
 
 impl Upstream {
@@ -73,7 +64,7 @@ impl Upstream {
     pub fn new(
         base: &str,
         header: CredentialHeader,
-        source: CredentialSource,
+        credential: SharedAccess,
     ) -> Result<Self, &'static str> {
         let base = Url::parse(base).map_err(|_| "invalid_upstream")?;
         let loopback = matches!(base.host_str(), Some("127.0.0.1" | "[::1]"));
@@ -88,7 +79,7 @@ impl Upstream {
         Ok(Self {
             base,
             header,
-            source,
+            credential,
         })
     }
 
@@ -221,10 +212,19 @@ impl Relay {
         self.machines.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Routes for machine sign-in and relayed requests.
+    fn owner(&self, headers: &HeaderMap) -> Result<(), Denied> {
+        let token = machine_token(headers).ok_or(Denied::Unauthenticated)?;
+        let now = (self.clock)();
+        self.machines().authorize_owner(token, now)
+    }
+
+    /// Routes for sign-in, owner administration and relayed requests.
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
-            .route("/v1/machines/token", post(sign_in))
+            .route("/v1/credentials", get(credentials))
+            .route("/v1/machines", get(list_machines))
+            .route("/v1/machines/{id}", put(register).delete(remove))
+            .route("/v1/token", post(sign_in))
             .route("/v1/relay/{credential}/{*path}", any(relay))
             .layer(DefaultBodyLimit::max(MAXIMUM_REQUEST_BYTES))
             .with_state(self)
@@ -255,24 +255,18 @@ impl Relay {
     }
 
     async fn forward(&self, upstream: &Upstream, message: &Message) -> Result<Response, Response> {
-        let response = match &upstream.source {
-            CredentialSource::Key(key) => self.send(upstream, message, key).await?,
-            CredentialSource::Shared(shared) => {
-                let access = shared.acquire().await.map_err(access_failure)?;
-                let response = self.send(upstream, message, &access.access.token).await?;
-                if response.status() == StatusCode::UNAUTHORIZED {
-                    // The upstream refused the credential before doing any work, so repeating the
-                    // request once with its replacement cannot duplicate that work.
-                    let access = shared
-                        .replace_rejected(access.generation)
-                        .await
-                        .map_err(access_failure)?;
-                    self.send(upstream, message, &access.access.token).await?
-                } else {
-                    response
-                }
-            }
-        };
+        let shared = &upstream.credential;
+        let access = shared.acquire().await.map_err(access_failure)?;
+        let mut response = self.send(upstream, message, &access.access.token).await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            // The upstream refused the credential before doing any work, so repeating the request
+            // once with its replacement cannot duplicate that work.
+            let access = shared
+                .replace_rejected(access.generation)
+                .await
+                .map_err(access_failure)?;
+            response = self.send(upstream, message, &access.access.token).await?;
+        }
         if response.status() == StatusCode::UNAUTHORIZED {
             // Passing this on would tell the machine that its own token is invalid.
             return Err(failure(StatusCode::FORBIDDEN, "credential_refused"));
@@ -312,6 +306,67 @@ async fn sign_in(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Respons
         )
             .into_response(),
         Err(error) => denied(error),
+    }
+}
+
+/// Credential names an owner may grant.
+async fn credentials(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
+    match relay.owner(&headers) {
+        Ok(()) => {
+            let names = relay.upstreams.keys().collect::<Vec<_>>();
+            Json(serde_json::json!({ "credentials": names })).into_response()
+        }
+        Err(error) => denied(error),
+    }
+}
+
+async fn list_machines(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
+    match relay.owner(&headers) {
+        Ok(()) => Json(serde_json::json!({ "machines": relay.machines().list() })).into_response(),
+        Err(error) => denied(error),
+    }
+}
+
+async fn register(
+    State(relay): State<Arc<Relay>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(machine): Json<Machine>,
+) -> Response {
+    if let Err(error) = relay.owner(&headers) {
+        return denied(error);
+    }
+    // A misspelled name would otherwise only fail later, on the machine.
+    if !machine
+        .credentials
+        .iter()
+        .all(|name| relay.upstreams.contains_key(name))
+    {
+        return failure(StatusCode::NOT_FOUND, "credential_unknown");
+    }
+    let registered = relay.machines().register(&id, machine);
+    match registered {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err("registry_not_saved") => {
+            failure(StatusCode::INTERNAL_SERVER_ERROR, "registry_not_saved")
+        }
+        Err(code) => failure(StatusCode::BAD_REQUEST, code),
+    }
+}
+
+async fn remove(
+    State(relay): State<Arc<Relay>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(error) = relay.owner(&headers) {
+        return denied(error);
+    }
+    let removed = relay.machines().remove(&id);
+    match removed {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => failure(StatusCode::NOT_FOUND, "machine_unknown"),
+        Err(code) => failure(StatusCode::INTERNAL_SERVER_ERROR, code),
     }
 }
 
@@ -365,7 +420,7 @@ async fn relay(
 mod tests {
     use super::*;
     use crate::{
-        machines::tests::{AUDIENCE, assertion, machine},
+        machines::tests::{AUDIENCE, assertion, machine, owned},
         shared_access::{AccessToken, Renewal, Renewer},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -398,6 +453,27 @@ mod tests {
         }))
     }
 
+    /// A credential that never changes.
+    fn key(value: &'static str) -> SharedAccess {
+        struct Fixed(&'static str);
+        impl Renewer for Fixed {
+            fn renew(&self) -> Renewal {
+                let token = self.0.to_owned();
+                Box::pin(async move {
+                    Ok(AccessToken {
+                        token,
+                        expires_at: NOW + 3600,
+                    })
+                })
+            }
+        }
+        let unread = AccessToken {
+            token: String::new(),
+            expires_at: 0,
+        };
+        SharedAccess::new(unread, Fixed(value), || NOW)
+    }
+
     async fn broker(upstream: Upstream) -> (String, Arc<Relay>) {
         let mut machines = Machines::new(AUDIENCE.into());
         for id in ["vm-a", "vm-b"] {
@@ -413,7 +489,7 @@ mod tests {
 
     async fn sign_in(origin: &str, id: &str) -> String {
         let response = reqwest::Client::new()
-            .post(format!("{origin}/v1/machines/token"))
+            .post(format!("{origin}/v1/token"))
             .bearer_auth(assertion(id, "one", NOW))
             .send()
             .await
@@ -426,9 +502,12 @@ mod tests {
     #[tokio::test]
     async fn the_upstream_gets_the_real_key_and_the_machine_never_does() {
         let origin = listen(Router::new().fallback(echo)).await;
-        let key = CredentialSource::Key("real-key".into());
-        let upstream =
-            Upstream::new(&format!("{origin}/api"), CredentialHeader::ApiKey, key).expect("api");
+        let upstream = Upstream::new(
+            &format!("{origin}/api"),
+            CredentialHeader::ApiKey,
+            key("real-key"),
+        )
+        .expect("api");
         let (broker, _) = broker(upstream).await;
         let token = sign_in(&broker, "vm-a").await;
         let response = reqwest::Client::new()
@@ -458,8 +537,8 @@ mod tests {
     #[tokio::test]
     async fn access_needs_a_signed_in_machine_with_that_credential() {
         let origin = listen(Router::new().fallback(echo)).await;
-        let key = CredentialSource::Key("real-key".into());
-        let upstream = Upstream::new(&origin, CredentialHeader::Bearer, key).expect("upstream");
+        let upstream =
+            Upstream::new(&origin, CredentialHeader::Bearer, key("real-key")).expect("upstream");
         let (broker, relay) = broker(upstream).await;
         let token = sign_in(&broker, "vm-a").await;
         let client = reqwest::Client::new();
@@ -485,7 +564,7 @@ mod tests {
             status("ai/a%2f..%2fb", &token).await,
             StatusCode::BAD_REQUEST
         );
-        relay.machines().remove("vm-a");
+        assert_eq!(relay.machines().remove("vm-a"), Ok(true));
         assert_eq!(
             status("ai/v1/models", &token).await,
             StatusCode::UNAUTHORIZED
@@ -526,8 +605,7 @@ mod tests {
             Counting(Arc::clone(&renewals)),
             || NOW,
         );
-        let source = CredentialSource::Shared(shared);
-        let upstream = Upstream::new(&origin, CredentialHeader::Bearer, source).expect("upstream");
+        let upstream = Upstream::new(&origin, CredentialHeader::Bearer, shared).expect("upstream");
         let (broker, _) = broker(upstream).await;
         let mut requests = Vec::new();
         for id in ["vm-a", "vm-b"] {
@@ -569,8 +647,8 @@ mod tests {
             }
         };
         let origin = listen(Router::new().fallback(stream)).await;
-        let key = CredentialSource::Key("real-key".into());
-        let upstream = Upstream::new(&origin, CredentialHeader::Bearer, key).expect("upstream");
+        let upstream =
+            Upstream::new(&origin, CredentialHeader::Bearer, key("real-key")).expect("upstream");
         let (broker, _) = broker(upstream).await;
         let token = sign_in(&broker, "vm-a").await;
         let request = reqwest::Client::new()
@@ -589,15 +667,58 @@ mod tests {
         );
     }
 
-    #[test]
-    fn upstreams_are_https_and_paths_stay_inside_them() {
-        let upstream = |base| {
-            Upstream::new(
-                base,
-                CredentialHeader::Bearer,
-                CredentialSource::Key("key".into()),
-            )
+    #[tokio::test]
+    async fn an_owner_administers_machines_and_a_machine_cannot() {
+        let origin = listen(Router::new().fallback(echo)).await;
+        let upstream = Upstream::new(&origin, CredentialHeader::Bearer, key("real-key"));
+        let directory = tempfile::tempdir().expect("directory");
+        let relay = Relay::new(
+            owned(directory.path().join("machines.json")),
+            BTreeMap::from([("ai".to_owned(), upstream.expect("upstream"))]),
+            || NOW,
+        );
+        let broker = listen(Arc::new(relay.expect("relay")).router()).await;
+        let owner = sign_in(&broker, "laptop").await;
+        let client = reqwest::Client::new();
+        let send = async |request: reqwest::RequestBuilder, token: &str| {
+            request.bearer_auth(token).send().await.expect("response")
         };
+        let machines = format!("{broker}/v1/machines");
+        let vm = format!("{machines}/vm-a");
+
+        let unknown = client.put(&vm).json(&machine(&["missing"]));
+        assert_eq!(send(unknown, &owner).await.status(), StatusCode::NOT_FOUND);
+        let added = client.put(&vm).json(&machine(&["ai"]));
+        assert_eq!(send(added, &owner).await.status(), StatusCode::NO_CONTENT);
+        let listed = send(client.get(&machines), &owner).await;
+        let listed = listed.json::<serde_json::Value>().await.expect("body");
+        assert_eq!(listed["machines"]["vm-a"]["credentials"][0], "ai");
+
+        let token = sign_in(&broker, "vm-a").await;
+        for request in [
+            client.get(&machines),
+            client.get(format!("{broker}/v1/credentials")),
+            client.put(&vm).json(&machine(&["ai"])),
+            client.delete(&vm),
+        ] {
+            assert_eq!(send(request, &token).await.status(), StatusCode::FORBIDDEN);
+        }
+
+        let used = client.get(format!("{broker}/v1/relay/ai/v1/models"));
+        assert_eq!(
+            send(used.try_clone().expect("request"), &token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let removed = send(client.delete(&vm), &owner).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        assert_eq!(send(used, &token).await.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn upstreams_are_https_and_paths_stay_inside_them() {
+        let upstream = |base| Upstream::new(base, CredentialHeader::Bearer, key("key"));
         for base in [
             "http://api.example",
             "https://user@api.example",

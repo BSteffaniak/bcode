@@ -1,6 +1,6 @@
-/// A single-owner GitHub OIDC broker serving a normalized model gateway.
-/// Provider credentials never enter the broker: admitted workflow leases
-/// reach models only through the host's model bridge.
+/// A single-owner broker. It relays API requests for the owner's registered
+/// machines, adding credentials the machines never receive, and serves a
+/// normalized model gateway to admitted GitHub workflows.
 plugin bcode.auth_broker version 1;
 
 capability AUTH_BROKER = bcode.auth_broker.serve;
@@ -26,6 +26,47 @@ interface auth-broker {
         subject: string,
     }
 
+    /// How an upstream API expects its credential.
+    enum relay-header {
+        /// `Authorization: Bearer`.
+        bearer,
+        /// `x-api-key`.
+        api_key,
+    }
+
+    /// One API machines can reach through the relay.
+    @strict
+    record relay-credential {
+        /// Name machines are granted, and the `credential_grants` entry the host reads.
+        name: string,
+        /// HTTPS origin of the API, with an optional path prefix.
+        base_url: string,
+        /// Header carrying the credential.
+        header: relay-header,
+    }
+
+    /// A device whose key may administer the broker.
+    @strict
+    record relay-owner {
+        /// Name the device signs in with.
+        id: string,
+        /// Ed25519 public key, base64url without padding.
+        public_key: string,
+    }
+
+    /// The machine relay.
+    @strict
+    record relay-config {
+        /// Public origin of this broker. Machines address their sign-in to it.
+        origin: string,
+        /// Devices that may register and remove machines.
+        owners: list<relay-owner>,
+        /// APIs the relay offers.
+        credentials: list<relay-credential>,
+        /// Absolute path of the machine list. The host supplies its default.
+        registry_file: string,
+    }
+
     /// Administrator-owned configuration, accepted only by the local serve operation. The
     /// host supplies it from the plugin's `serve` configuration and adds the invocation id.
     @strict
@@ -36,14 +77,16 @@ interface auth-broker {
         bind: string,
         /// Explicit acknowledgement that a non-loopback listener is protected by TLS ingress.
         trusted_tls_ingress: bool,
-        /// Exact audience requested from GitHub Actions.
-        audience: string,
-        /// Explicit repository and workflow allowlist.
-        allow: list<trusted-workflow>,
+        /// Exact audience requested from GitHub Actions; required with `allow`.
+        @default audience: string,
+        /// Explicit repository and workflow allowlist. Empty turns the model gateway off.
+        @default allow: list<trusted-workflow>,
         /// Most simultaneously retained leases.
-        max_leases: u32,
+        @default(128) max_leases: u32,
         /// Lease lifetime in seconds, at most 900 and shortened by the token's expiry.
         @default(900) lease_seconds: u64,
+        /// The machine relay, when configured.
+        relay: relay-config?,
     }
 
     /// Serve until cancelled.

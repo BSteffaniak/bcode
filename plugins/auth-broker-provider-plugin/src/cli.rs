@@ -1,4 +1,8 @@
-//! Local-only CLI adapters; no daemon or model invocation during OIDC setup.
+//! Local-only CLI adapters; none needs the daemon or a model.
+use crate::{
+    connect,
+    device::{Device, Registration},
+};
 use bcode_command::cli::{CliCommandPolicy, CliInvocation, CliOutcome};
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bmux_plugin_sdk::{
@@ -10,7 +14,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "auth-broker",
-    about = "Prepare a private GitHub OIDC broker lease"
+    about = "Use the owner's auth broker from this device"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,6 +33,69 @@ enum Operation {
         #[arg(long)]
         timeout_secs: u64,
     },
+    /// Give this device its own identity and print the public key for the owner to register.
+    Init {
+        /// New private file for the identity.
+        #[arg(long)]
+        device: PathBuf,
+        #[arg(long)]
+        broker_url: String,
+        /// Name to register this device under.
+        #[arg(long)]
+        name: String,
+    },
+    /// Print a short-lived broker token, for tools that take a credential command.
+    Token {
+        /// Private identity file made by `init`.
+        #[arg(long)]
+        device: PathBuf,
+    },
+    /// Set up Claude Code and Codex on this device to use the broker.
+    Connect {
+        /// Private identity file made by `init`.
+        #[arg(long)]
+        device: PathBuf,
+        /// Credential Claude Code uses.
+        #[arg(long, required_unless_present = "codex")]
+        claude: Option<String>,
+        /// Credential Codex uses.
+        #[arg(long)]
+        codex: Option<String>,
+        /// Claude Code's settings directory [default: ~/.claude].
+        #[arg(long, env = "CLAUDE_CONFIG_DIR", hide_env = true)]
+        claude_home: Option<PathBuf>,
+        /// Codex's settings directory [default: ~/.codex].
+        #[arg(long, env = "CODEX_HOME", hide_env = true)]
+        codex_home: Option<PathBuf>,
+    },
+    /// Manage the machines that may use the broker. Needs an owner's device.
+    Machines {
+        /// Private identity file of the owner's device.
+        #[arg(long)]
+        device: PathBuf,
+        #[command(subcommand)]
+        command: Machines,
+    },
+}
+#[derive(Subcommand)]
+enum Machines {
+    /// Print the registered machines and what each may use.
+    List,
+    /// Let a machine use the named credentials, replacing any earlier registration.
+    Add {
+        name: String,
+        /// Public key printed by `init` on that machine.
+        #[arg(long)]
+        public_key: String,
+        /// Credential it may use. Repeat for several.
+        #[arg(long = "allow", required = true)]
+        credentials: Vec<String>,
+        /// End its access after this many seconds.
+        #[arg(long)]
+        expires_in_secs: Option<u64>,
+    },
+    /// End a machine's access at once.
+    Remove { name: String },
 }
 
 /// Compatibility registration for callers not yet using portable declarations.
@@ -45,7 +112,13 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches)
             .map_err(|_| "invalid_broker_setup_arguments".to_owned())?;
-        prepare(cli).await?;
+        let output = run(cli).await?;
+        if !output.is_empty() {
+            use std::io::Write as _;
+            std::io::stdout()
+                .write_all(output.as_bytes())
+                .map_err(|_| "output_failed".to_owned())?;
+        }
         Ok(StaticCliOutcome { host_action: None })
     })
 }
@@ -59,20 +132,118 @@ pub fn invoke_structured(
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches)
             .map_err(|_| "invalid_broker_setup_arguments".to_owned())?;
-        Ok(match prepare(cli).await {
-            Ok(()) => CliOutcome::default(),
+        Ok(match run(cli).await {
+            Ok(output) => CliOutcome {
+                stdout: output.into_bytes(),
+                ..CliOutcome::default()
+            },
             Err(error) => failure(&error),
         })
     })
 }
 
-async fn prepare(cli: Cli) -> Result<(), String> {
-    let Operation::Prepare {
-        directory,
-        broker_url,
-        audience,
-        timeout_secs,
-    } = cli.command;
+/// Run one operation and return what it prints.
+async fn run(cli: Cli) -> Result<String, String> {
+    match cli.command {
+        Operation::Prepare {
+            directory,
+            broker_url,
+            audience,
+            timeout_secs,
+        } => prepare(directory, broker_url, audience, timeout_secs)
+            .await
+            .map(|()| String::new()),
+        Operation::Init {
+            device,
+            broker_url,
+            name,
+        } => Device::create(&device, &broker_url, &name)
+            .and_then(|device| device.public_key())
+            .map(line)
+            .map_err(str::to_owned),
+        Operation::Token { device } => {
+            let device = Device::open(&device)?;
+            Ok(line(device.token().await?))
+        }
+        Operation::Connect {
+            device,
+            claude,
+            codex,
+            claude_home,
+            codex_home,
+        } => {
+            // The tools run the token command from other directories.
+            let file = std::fs::canonicalize(&device).map_err(|_| "device_file_unavailable")?;
+            let device = Device::open(&file)?;
+            let program = connect::program()?;
+            let home = |chosen: Option<PathBuf>, name: &str| {
+                chosen
+                    .or_else(|| std::env::home_dir().map(|home| home.join(name)))
+                    .ok_or("home_directory_unknown")
+            };
+            let mut settings = Vec::new();
+            if let Some(credential) = claude {
+                let home = home(claude_home, ".claude")?;
+                settings.push(connect::claude(
+                    &home,
+                    &device,
+                    &file,
+                    &program,
+                    &credential,
+                )?);
+            }
+            if let Some(credential) = codex {
+                let home = home(codex_home, ".codex")?;
+                settings.push(connect::codex(
+                    &home,
+                    &device,
+                    &file,
+                    &program,
+                    &credential,
+                )?);
+            }
+            connect::apply(&settings)?;
+            Ok(String::new())
+        }
+        Operation::Machines { device, command } => {
+            let owner = Device::open(&device)?;
+            Ok(machines(&owner, command).await?)
+        }
+    }
+}
+
+fn line(mut value: String) -> String {
+    value.push('\n');
+    value
+}
+
+async fn machines(owner: &Device, command: Machines) -> Result<String, crate::Failure> {
+    match command {
+        Machines::List => owner.machines().await.map(line),
+        Machines::Add {
+            name,
+            public_key,
+            credentials,
+            expires_in_secs,
+        } => {
+            let registration = Registration {
+                public_key,
+                credentials: credentials.into_iter().collect(),
+                expires_at: expires_in_secs.map(|seconds| crate::now().saturating_add(seconds)),
+            };
+            owner.register(&name, &registration).await?;
+            Ok(String::new())
+        }
+        Machines::Remove { name } => owner.remove(&name).await.map(|()| String::new()),
+    }
+}
+
+async fn prepare(
+    directory: PathBuf,
+    broker_url: String,
+    audience: String,
+    timeout_secs: u64,
+) -> Result<(), String> {
     let directory = directory
         .into_os_string()
         .into_string()
@@ -151,8 +322,8 @@ pub async fn invoke_portable(invocation: CliInvocation) -> CliOutcome {
     let Ok(cli) = Cli::try_parse_from(args) else {
         return failure("invalid_broker_setup_arguments");
     };
-    match prepare(cli).await {
-        Ok(()) => CliOutcome::default(),
+    match run(cli).await {
+        Ok(_) => CliOutcome::default(),
         Err(error) => failure(&error),
     }
 }

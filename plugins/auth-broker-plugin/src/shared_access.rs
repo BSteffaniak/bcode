@@ -22,6 +22,8 @@ const MINIMUM_VALIDITY_SECONDS: u64 = 30;
 const FRESH_SECONDS: u64 = 60;
 const FIRST_RETRY_SECONDS: u64 = 2;
 const MAXIMUM_RETRY_SECONDS: u64 = 60;
+/// How often a login that needs the owner is checked again, so signing in needs no restart.
+const SIGN_IN_CHECK_SECONDS: u64 = 60;
 /// How long one client waits for a renewal. The renewal itself continues afterwards.
 const CLIENT_WAIT: Duration = Duration::from_secs(45);
 
@@ -165,13 +167,13 @@ impl SharedAccess {
             let usable =
                 !state.rejected && expires_at > now.saturating_add(MINIMUM_VALIDITY_SECONDS);
             let due = state.rejected || expires_at <= now.saturating_add(RENEW_AHEAD_SECONDS);
-            if due && !state.sign_in_required && state.running.is_none() && now >= state.retry_at {
+            if due && state.running.is_none() && now >= state.retry_at {
                 state.running = Some(self.start_renewal());
             }
             if usable {
                 return Ok(Arc::clone(&state.current));
             }
-            if state.sign_in_required {
+            if state.sign_in_required && state.running.is_none() {
                 return Err(AccessError::SignInRequired);
             }
             state
@@ -253,6 +255,7 @@ impl Inner {
                 });
                 state.issued_at = now;
                 state.rejected = false;
+                state.sign_in_required = false;
                 state.failures = 0;
                 state.retry_at = 0;
                 Ok(Arc::clone(&state.current))
@@ -267,6 +270,7 @@ impl Inner {
             }
             Err(RenewError::SignInRequired) => {
                 state.sign_in_required = true;
+                state.retry_at = now.saturating_add(SIGN_IN_CHECK_SECONDS);
                 drop(state);
                 Err(AccessError::SignInRequired)
             }
@@ -473,7 +477,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_login_asks_for_sign_in_without_retrying() {
+    async fn a_refused_login_asks_for_sign_in_and_recovers_afterwards() {
         let login = login(10_000, 9_000);
         *login.result.lock().expect("result") = Some(RenewError::SignInRequired);
         login.gate.add_permits(1);
@@ -482,9 +486,14 @@ mod tests {
                 login.shared.acquire().await,
                 Err(AccessError::SignInRequired)
             );
-            login.now.fetch_add(1_000, Ordering::SeqCst);
         }
-        assert_eq!(login.count(), 1);
+        assert_eq!(login.count(), 1, "clients do not repeat a refused renewal");
+
+        *login.result.lock().expect("result") = None;
+        login.gate.add_permits(1);
+        login.now.store(10_060, Ordering::SeqCst);
+        let access = login.shared.acquire().await.expect("signed in again");
+        assert_eq!(access.access.token, "token-2");
     }
 
     #[tokio::test]

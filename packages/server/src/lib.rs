@@ -169,6 +169,7 @@ use bcode_skill_models::application::SkillApplication as _;
 use bcode_worktree_models::application::WorktreeApplication as _;
 
 use judgement::invoke_judgement_model;
+mod credential_grants;
 mod model_host_operations;
 use model_request_target::{ModelRequestTargetInput, resolve_model_request_target};
 use request_routing::{

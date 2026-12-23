@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 bcode_model = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
+bcode_provider_auth_models = { workspace = true }
 bcode_tool = { workspace = true }
 bmux_ipc = { workspace = true }
 bmux_plugin_sdk = { workspace = true }
@@ -38,7 +39,8 @@ tokio = { workspace = true, features = [
 bcode_bpdl_build = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+tempfile = { workspace = true }
+tokio    = { workspace = true, features = ["macros"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

@@ -176,10 +176,27 @@ pub mod auth_bpdl {
 /// Interface identity, operations and endpoints of `auth/v1`, which a provider plugin with an
 /// interactive authentication method serves.
 pub use auth_bpdl::auth as auth_contract;
+
+/// The credential-grants host contract generated from `bpdl/credential-grants.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod credential_grants_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/credential_grants.rs"));
+}
+
 pub use auth_bpdl::auth::{
     AuthFlowEffect, AuthFlowInput, AuthFlowOperation, AuthFlowRequest, AuthFlowResponse,
     AuthFlowStatus,
 };
+/// Interface identity, operations and endpoints of `credential-grants/v1`, through which a
+/// plugin reads the credentials its configuration grants it.
+pub use credential_grants_bpdl::credential_grants as grants_contract;
 pub use provider_auth_bpdl::provider_auth::{
     AuthCredentialUpdateRequest, AuthCredentialUpdateResponse, AuthDiagnostic,
     AuthDiagnosticSeverity, AuthSecurityInspectionRequest, AuthSecurityInspectionResponse,

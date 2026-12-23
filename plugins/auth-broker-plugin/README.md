@@ -1,7 +1,69 @@
-# Auth broker (single owner, Linux)
+# Auth broker (single owner)
 
-This plugin serves a normalized text-and-tools model gateway. It does not proxy arbitrary HTTP,
-store provider credentials, enroll subscriptions, or interpret provider wire formats.
+One sign-in, used by many machines. The broker serves two independent things:
+
+* **Machine relay**: the owner's machines send ordinary API requests to the broker, which adds the
+  real credential and forwards them. Tools such as Claude Code and Codex work unchanged.
+* **Model gateway** (Linux): normalized text-and-tools model turns for admitted GitHub workflows.
+
+It stores no provider credential. Bcode's host keeps custody and gives the relay only the
+credentials the owner's configuration grants it, which the relay holds in memory.
+
+## Machine relay
+
+Sign in on the broker's Bcode with `bcode auth login`, or name an environment variable in an auth
+profile. Then grant that sign-in to the broker and offer it to machines under the same name:
+
+```toml
+[plugins.config."bcode.auth-broker".credential_grants.openai]
+provider_id = "openai"
+owner_plugin_id = "bcode.openai-compatible"
+auth_profile = "work"
+credential = "api_key"
+
+[plugins.config."bcode.auth-broker".serve]
+bind = "127.0.0.1:8080"
+
+[plugins.config."bcode.auth-broker".serve.relay]
+origin = "https://broker.example"
+
+[[plugins.config."bcode.auth-broker".serve.relay.owners]]
+id = "laptop"
+public_key = "<printed by `bcode auth-broker init` on the laptop>"
+
+[[plugins.config."bcode.auth-broker".serve.relay.credentials]]
+name = "openai"
+base_url = "https://api.openai.com"
+header = "bearer"      # or "api_key" for `x-api-key`, as Anthropic uses
+```
+
+Start it with `bcode plugin call auth-broker/v1 serve --daemon`. `serve.audience` and `serve.allow`
+are needed only for the model gateway. The client commands (`init`, `token`, `connect`,
+`machines`) are described in the [client plugin](../auth-broker-provider-plugin/README.md).
+
+* **Machines.** The owner registers a machine's Ed25519 public key and the credentials it may use.
+  The machine signs a statement of at most two minutes to get a 15-minute token, and repeats that
+  to renew. A statement works once. Removing a machine also ends the tokens it holds.
+* **Owners** come only from configuration. They may administer machines and use every credential.
+* **The machine list** holds names, public keys and grants, no secret. It is kept at
+  `auth-broker/machines.json` in the state directory unless `relay.registry_file` names another
+  absolute path. A damaged list stops the relay from starting and is left unchanged.
+* **Credentials.** A key is read again every 30 minutes and as soon as the API refuses it. Clients
+  meeting an expired or refused credential share one renewal. A sign-in that needs the owner is
+  checked again every minute, so fixing it needs no restart.
+* **Requests** pass through unchanged except for authentication, cookies and forwarding headers.
+  Responses stream. Redirects are not followed, paths cannot leave the API's prefix, and a request
+  is repeated only when the API refused its credential.
+
+| Route | Who | |
+| --- | --- | --- |
+| `POST /v1/token` | machine or owner | exchange a signed statement for a token |
+| `ANY /v1/relay/{credential}/{path}` | machine or owner | forward a request |
+| `GET /v1/credentials` | owner | names that can be granted |
+| `GET /v1/machines` | owner | list machines |
+| `PUT`, `DELETE /v1/machines/{id}` | owner | register or remove one |
+
+The rest of this document describes the model gateway.
 
 ## Server admission and launch
 
@@ -153,20 +215,6 @@ HTTP connectivity. Cleanup failures remain accounted rather than silently evicte
 start and lifecycle calls have host deadlines (30/60/30 seconds). A timed-out start remains ambiguous
 and is never reissued. Configure bounded provider-native network timeouts too; dropping a host await
 cannot prove remote work stopped. Shutdown waits for admitted lifecycle workers.
-
-## Machine relay (library only, not served yet)
-
-These modules are the next form of the broker. `serve` does not expose them yet.
-
-* `machines`: the owner registers a machine's Ed25519 public key and the credentials it may use.
-  The machine signs an assertion of at most two minutes to get a 15-minute token, and repeats that
-  to renew. An assertion works once. Removing a machine also ends the tokens it holds.
-* `relay`: `/v1/relay/{credential}/{path}` forwards a signed-in machine's request to that
-  credential's API and adds the credential, which the machine never receives. Bodies pass through
-  unchanged and responses stream. Redirects are not followed, and paths cannot leave the API's
-  prefix.
-* `shared_access`: one owner per upstream login. It renews ahead of expiry, runs one renewal at a
-  time for all clients, and never cancels a renewal, since that could lose a rotated refresh token.
 
 ## Validation
 

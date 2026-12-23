@@ -18,11 +18,12 @@ impl ServeRequest {
         if !(1..=900).contains(&self.lease_seconds) {
             return Err("broker lease_seconds must be between 1 and 900; renewal is unsupported");
         }
+        let serves_workflows = !self.allow.is_empty();
         if self.invocation_id.is_empty()
             || self.invocation_id.len() > 128
-            || self.audience.is_empty()
+            || (!serves_workflows && self.relay.is_none())
+            || (serves_workflows && self.audience.is_empty())
             || self.audience.len() > 256
-            || self.allow.is_empty()
             || self.allow.len() > 64
             || !(1..=4096).contains(&self.max_leases)
             || self
@@ -72,6 +73,26 @@ mod tests {
                 "workflow_ref":"owner/repo/.github/workflows/agent.yml@refs/heads/main",
                 "git_ref":"refs/heads/main", "subject":"repo:owner/repo:ref:refs/heads/main"}]
         })
+    }
+
+    #[test]
+    fn the_relay_and_the_model_gateway_are_each_optional_but_not_both() {
+        let valid = |value: &serde_json::Value| {
+            serde_json::from_value::<ServeRequest>(value.clone())
+                .expect("request")
+                .validate()
+                .is_ok()
+        };
+        let mut value = configuration();
+        value["audience"] = "".into();
+        assert!(!valid(&value), "workflows need an audience");
+        value["allow"] = serde_json::json!([]);
+        assert!(!valid(&value), "nothing to serve");
+        value["relay"] = serde_json::json!({
+            "origin": "https://broker.example",
+            "owners": [], "credentials": [], "registry_file": "/data/machines.json"
+        });
+        assert!(valid(&value));
     }
 
     #[test]

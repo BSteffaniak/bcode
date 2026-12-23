@@ -10,7 +10,10 @@ use tokio::process::Command;
 /// Explicit billing selection; no fallback between native subscription and API credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BillingRoute {
+    /// Whatever sign-in the tool itself is set up with: a Claude account, or a key helper in
+    /// its settings.
     NativeAccount,
+    /// An API key Bcode delivers to this process.
     ApiKey,
 }
 /// Whether native user/project settings remain active. Managed policy is never bypassed.

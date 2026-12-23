@@ -1,4 +1,29 @@
-# Scoped auth broker provider
+# Auth broker client
+
+## Using the owner's broker from a machine
+
+```sh
+# On the machine: make its identity. Prints the public key.
+bcode auth-broker init --device ~/.config/bcode/broker-device.json \
+  --broker-url https://broker.example --name build-1
+# On an owner's device: let it use two credentials for a day.
+bcode auth-broker machines --device ~/.config/bcode/broker-device.json \
+  add build-1 --public-key <key> --allow anthropic --allow openai --expires-in-secs 86400
+# On the machine: point Claude Code and Codex at the broker.
+bcode auth-broker connect --device ~/.config/bcode/broker-device.json \
+  --claude anthropic --codex openai
+```
+
+After `connect`, Claude Code and Codex use the broker whether Bcode or the user starts them. It
+writes each tool's own settings file, naming the broker and `bcode auth-broker token` as the
+command that supplies a short-lived token. It refuses to touch a tool that already has settings.
+
+`machines list` and `machines remove <name>` complete the owner's commands. An owner's device is
+made with `init` too; its public key goes in the broker's configuration.
+
+The identity file holds the device's private key and is readable only by its user. Anyone who
+copies it is that machine until the owner removes it. Brokers must use HTTPS except on loopback.
+None of these commands needs a daemon.
 
 ## GitHub OIDC bootstrap (version one)
 

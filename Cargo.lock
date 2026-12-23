@@ -1720,6 +1720,7 @@ dependencies = [
  "bcode_bpdl_build",
  "bcode_model",
  "bcode_plugin_sdk",
+ "bcode_provider_auth_models",
  "bcode_tool",
  "bmux_ipc",
  "bmux_plugin_sdk",
@@ -1730,6 +1731,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tempfile",
  "tokio",
 ]
 
@@ -1748,6 +1750,8 @@ dependencies = [
  "bmux_plugin_sdk",
  "clap",
  "futures 0.3.34",
+ "jsonwebtoken",
+ "rand 0.9.5",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -1,8 +1,11 @@
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
-//! Single-owner GitHub OIDC broker. Provider credentials never enter this plugin.
+//! Single-owner broker: a credential relay for the owner's machines, and a model gateway for
+//! admitted GitHub workflows. The host keeps custody of every credential; the relay holds the
+//! ones the owner granted it only in memory, and never gives them to a machine.
 mod config;
+mod grants;
 mod http;
 mod leases;
 pub mod machines;

@@ -119,7 +119,7 @@ done
 (( available && !stopping )) || fail
 # Explicit bounded IPC lifetime, not a keepalive/retry loop. After 30 days the
 # invocation ends and this service stops for operator review. Never reconnect.
-bcode --request-timeout-secs 2592000 plugin call bcode.auth-broker/v1 serve --daemon >/dev/null 2>&1 & client_pid=$!
+bcode --request-timeout-secs 2592000 plugin call auth-broker/v1 serve --daemon >/dev/null 2>&1 & client_pid=$!
 while (( !stopping )); do
     kill -0 "$daemon_pid" 2>/dev/null && kill -0 "$client_pid" 2>/dev/null || fail
     sleep 1 & wait $! || :

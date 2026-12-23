@@ -187,7 +187,13 @@ fn readiness(
 ) -> HarnessCandidateReadiness {
     use bcode_claude_code::AuthMethod;
     match status {
-        Ok(status) if status.logged_in && status.method == AuthMethod::ClaudeAccount => {
+        Ok(status)
+            if status.logged_in
+                && matches!(
+                    status.method,
+                    AuthMethod::ClaudeAccount | AuthMethod::ApiKeyHelper
+                ) =>
+        {
             HarnessCandidateReadiness::ExistingNativeLogin
         }
         Ok(status) if !status.logged_in && status.method == AuthMethod::None => {
@@ -776,6 +782,10 @@ mod tests {
         };
         assert_eq!(
             readiness(status(true, bcode_claude_code::AuthMethod::ClaudeAccount)),
+            HarnessCandidateReadiness::ExistingNativeLogin
+        );
+        assert_eq!(
+            readiness(status(true, bcode_claude_code::AuthMethod::ApiKeyHelper)),
             HarnessCandidateReadiness::ExistingNativeLogin
         );
         assert_eq!(

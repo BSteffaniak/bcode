@@ -133,7 +133,8 @@ pub fn validated_status(
     let acceptable = match options.billing_route {
         BillingRoute::NativeAccount => matches!(
             native.auth_method,
-            AuthMethod::None | AuthMethod::ClaudeAccount
+            // A key helper in the tool's own settings is a sign-in the user set up there.
+            AuthMethod::None | AuthMethod::ClaudeAccount | AuthMethod::ApiKeyHelper
         ),
         BillingRoute::ApiKey => matches!(native.auth_method, AuthMethod::None | AuthMethod::ApiKey),
     };
@@ -310,6 +311,9 @@ mod tests {
                 validated_status(&options, true, api),
                 Err(Error::InvalidConfiguration(_))
             ));
+            let helper = br#"{"loggedIn":true,"authMethod":"api_key_helper","configDirectory":"/isolated/native-config"}"#;
+            let status = validated_status(&options, true, helper).unwrap();
+            assert_eq!(status.method, AuthMethod::ApiKeyHelper);
             let mut api_options = options;
             api_options.billing_route = BillingRoute::ApiKey;
             assert!(validated_status(&api_options, true, api).is_ok());

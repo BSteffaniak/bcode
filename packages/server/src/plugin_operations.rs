@@ -384,8 +384,8 @@ pub async fn invoke_service(
 /// invocation id, as the JSON its contract bridges; `None` for every other call.
 ///
 /// # Errors
-/// The model host does not admit the plugin, or its serve configuration is missing or
-/// not an object.
+/// The plugin has neither model host admission nor a granted credential, or its serve
+/// configuration is missing or not an object.
 fn configured_broker_serve(
     state: &ServerState,
     plugin_id: &str,
@@ -395,10 +395,12 @@ fn configured_broker_serve(
     if interface_id != BROKER_INTERFACE_ID || operation != "serve" {
         return Ok(None);
     }
-    if !state.model_host.admits(plugin_id) {
+    if !state.model_host.admits(plugin_id)
+        && !super::credential_grants::granted(&state.startup_config, plugin_id)
+    {
         return Err(PublicPluginError {
             code: "model_host_not_admitted",
-            message: "model host capability is disabled",
+            message: "neither a model host nor a credential is granted to the broker",
         });
     }
     let configured = state
@@ -419,6 +421,18 @@ fn configured_broker_serve(
         code: "invalid_request",
         message: "invalid service request",
     })?;
+    if let Some(relay) = object
+        .get_mut("relay")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        relay.entry("registry_file").or_insert_with(|| {
+            bcode_config::default_state_dir()
+                .join("auth-broker")
+                .join("machines.json")
+                .to_string_lossy()
+                .into()
+        });
+    }
     let invocation_id = uuid::Uuid::new_v4().to_string();
     object.insert(
         "invocation_id".into(),
@@ -529,6 +543,30 @@ async fn drive_service_bridge<T>(
     .await
 }
 
+/// Read a credential granted to the plugin that owns this invocation.
+async fn granted_credential(
+    state: &ServerState,
+    owner: Option<&(String, String)>,
+    request: &bcode_tool::ToolInvocationServiceRequest,
+) -> bcode_tool::ToolInvocationServiceResolution {
+    let Some((caller, _)) = owner.filter(|(_, id)| request.invocation_id == *id) else {
+        return bcode_tool::ToolInvocationServiceResolution::Failed {
+            code: "credential_not_granted".into(),
+            message: "credential invocation ownership is unavailable".into(),
+        };
+    };
+    let (config, caller, request) = (
+        state.startup_config.clone(),
+        caller.clone(),
+        request.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        super::credential_grants::resolve(&config, &caller, request)
+    })
+    .await
+    .unwrap_or(bcode_tool::ToolInvocationServiceResolution::Cancelled)
+}
+
 async fn drive_service_bridge_owned<T>(
     state: &ServerState,
     authorized_session_id: Option<bcode_session_models::SessionId>,
@@ -565,6 +603,13 @@ async fn drive_service_bridge_owned<T>(
                             code: "model_host_not_admitted".into(), message: "model host invocation ownership is unavailable".into(),
                         },
                     };
+                    Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
+                } else if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
+                    &bridge_call.request
+                    && request.interface_id
+                        == bcode_provider_auth_models::grants_contract::INTERFACE_ID_STR
+                {
+                    let result = granted_credential(state, model_owner.as_ref(), request).await;
                     Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
                 } else if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
                     &bridge_call.request
