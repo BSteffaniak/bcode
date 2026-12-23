@@ -1,7 +1,7 @@
 //! Credentials the owner's configuration grants to one plugin.
 //!
 //! `plugins.config.<plugin>.credential_grants.<name>` names an exact sign-in and one credential
-//! of it. The host looks the grant up under the calling plugin's own configuration, so a plugin
+//! of it, or a variable of the host's environment. The host looks the grant up under the calling plugin's own configuration, so a plugin
 //! can read only what the owner listed for it, and never learns of other sign-ins.
 use bcode_provider_auth_models::{
     AUTH_FLOW_SCHEMA_VERSION, AuthMethodContribution, AuthRenewRequest, AuthRenewResponse,
@@ -18,7 +18,23 @@ const RENEWAL_TIMEOUT: Duration = Duration::from_secs(40);
 
 static RENEWALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// One granted credential. It holds only locators, never the credential.
+/// A granted credential, by where it is found.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Source {
+    SignIn(Grant),
+    Variable(Variable),
+}
+
+/// A credential from the host's environment, for services Bcode has no sign-in for.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Variable {
+    /// Name of the variable.
+    env: String,
+}
+
+/// One credential of a sign-in. It holds only locators, never the credential.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
@@ -101,14 +117,15 @@ impl SignIn {
             .credentials
             .remove(&self.grant.credential)
             .filter(|value| !value.trim().is_empty());
-        let Some(value) = value else {
-            return sign_in_required();
-        };
-        serde_json::to_value(contract::CredentialResponse { value, expires_at }).map_or_else(
-            |_| failed("response_encoding_failed", "credential response is invalid"),
-            |payload| ToolInvocationServiceResolution::Responded { payload },
-        )
+        value.map_or_else(sign_in_required, |value| responded(value, expires_at))
     }
+}
+
+fn responded(value: String, expires_at: Option<u64>) -> ToolInvocationServiceResolution {
+    serde_json::to_value(contract::CredentialResponse { value, expires_at }).map_or_else(
+        |_| failed("response_encoding_failed", "credential response is invalid"),
+        |payload| ToolInvocationServiceResolution::Responded { payload },
+    )
 }
 
 fn sign_in_required() -> ToolInvocationServiceResolution {
@@ -224,12 +241,21 @@ async fn resolve_with(
         .get(caller)
         .and_then(|table| table.get(GRANTS))
         .and_then(|grants| grants.get(&input.grant))
-        .and_then(|grant| grant.clone().try_into::<Grant>().ok());
-    let Some(grant) = grant else {
-        return failed(
-            "credential_not_granted",
-            "the credential is not granted to this plugin",
-        );
+        .and_then(|grant| grant.clone().try_into::<Source>().ok());
+    let grant = match grant {
+        Some(Source::SignIn(grant)) => grant,
+        Some(Source::Variable(variable)) => {
+            return std::env::var(variable.env)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map_or_else(sign_in_required, |value| responded(value, None));
+        }
+        None => {
+            return failed(
+                "credential_not_granted",
+                "the credential is not granted to this plugin",
+            );
+        }
     };
     // One renewal of a sign-in at a time: a second exchange of the same rotating token would
     // invalidate the first.
@@ -303,6 +329,12 @@ mod tests {
         owner_plugin_id = "bcode.openai-compatible"
         auth_profile = "absent"
         credential = "api_key"
+
+        [plugins.config."bcode.auth-broker".credential_grants.variable]
+        env = "PATH"
+
+        [plugins.config."bcode.auth-broker".credential_grants.unset]
+        env = "BCODE_TEST_VARIABLE_THAT_IS_NEVER_SET"
     "#;
 
     fn request(grant: &str, refused: Option<&str>) -> ToolInvocationServiceRequest {
@@ -485,15 +517,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_plugin_reads_only_the_credentials_granted_to_it() {
-        let ToolInvocationServiceResolution::Responded { payload } =
-            read("bcode.auth-broker", "openai").await
-        else {
-            panic!("granted credential");
-        };
-        assert_eq!(
-            payload["value"].as_str(),
-            std::env::var("PATH").ok().as_deref()
-        );
+        for grant in ["openai", "variable"] {
+            let granted = read("bcode.auth-broker", grant).await;
+            assert_eq!(
+                Some(value(&granted)),
+                std::env::var("PATH").ok().as_deref(),
+                "{grant}"
+            );
+        }
         assert_eq!(
             code(&read("bcode.other", "openai").await),
             "credential_not_granted"
@@ -502,10 +533,13 @@ mod tests {
             code(&read("bcode.auth-broker", "anthropic").await),
             "credential_not_granted"
         );
-        assert_eq!(
-            code(&read("bcode.auth-broker", "missing").await),
-            "credential_unavailable"
-        );
+        for grant in ["missing", "unset"] {
+            assert_eq!(
+                code(&read("bcode.auth-broker", grant).await),
+                "credential_unavailable",
+                "{grant}"
+            );
+        }
     }
 
     #[test]

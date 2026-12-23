@@ -47,12 +47,61 @@ pub enum CredentialHeader {
     ApiKey,
 }
 
+/// One kind of request a machine may make.
+#[derive(Clone, Debug)]
+pub struct Route {
+    /// Every method when absent.
+    method: Option<reqwest::Method>,
+    segments: Vec<String>,
+}
+
+impl Route {
+    /// Parse a route such as `GET /v1/things/*`.
+    ///
+    /// # Errors
+    /// * The route has no method or no path from `/`
+    pub fn parse(route: &str) -> Result<Self, &'static str> {
+        const INVALID: &str = "invalid relay route";
+        let (method, path) = route.split_once(' ').ok_or(INVALID)?;
+        let method = match method {
+            "*" => None,
+            // Any word would be accepted as a method; a lowercase one would never match.
+            method if method.bytes().all(|byte| byte.is_ascii_uppercase()) => {
+                Some(method.parse().map_err(|_| INVALID)?)
+            }
+            _ => return Err(INVALID),
+        };
+        let path = path.strip_prefix('/').ok_or(INVALID)?;
+        let segments: Vec<_> = path.split('/').map(str::to_owned).collect();
+        if segments.iter().any(String::is_empty) {
+            return Err(INVALID);
+        }
+        Ok(Self { method, segments })
+    }
+
+    fn admits(&self, method: &reqwest::Method, path: &str, machine: &str) -> bool {
+        let segments: Vec<_> = path.split('/').collect();
+        self.method.as_ref().is_none_or(|allowed| allowed == method)
+            && segments.len() == self.segments.len()
+            && self
+                .segments
+                .iter()
+                .zip(segments)
+                .all(|(allowed, segment)| match allowed.as_str() {
+                    "*" => true,
+                    "{machine}" => segment == machine,
+                    allowed => segment == allowed,
+                })
+    }
+}
+
 /// One API reachable through the relay.
 #[derive(Clone)]
 pub struct Upstream {
     base: Url,
     header: CredentialHeader,
     credential: SharedAccess,
+    routes: Vec<Route>,
 }
 
 impl Upstream {
@@ -80,7 +129,23 @@ impl Upstream {
             base,
             header,
             credential,
+            routes: Vec::new(),
         })
+    }
+
+    /// Admit only these requests, or every request when there are none.
+    #[must_use]
+    pub fn with_routes(mut self, routes: Vec<Route>) -> Self {
+        self.routes = routes;
+        self
+    }
+
+    fn admits(&self, method: &reqwest::Method, path: &str, machine: &str) -> bool {
+        self.routes.is_empty()
+            || self
+                .routes
+                .iter()
+                .any(|route| route.admits(method, path, machine))
     }
 
     fn url(&self, path: &str, query: Option<&str>) -> Option<Url> {
@@ -110,6 +175,7 @@ pub struct Relay {
     client: reqwest::Client,
     machines: Mutex<Machines>,
     upstreams: BTreeMap<String, Upstream>,
+    tokens: BTreeMap<String, SharedAccess>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -181,13 +247,15 @@ fn forwarded_headers(headers: &HeaderMap) -> HeaderMap {
 }
 
 impl Relay {
-    /// Relay to `upstreams`, keyed by credential name. `clock` returns UNIX seconds.
+    /// Relay to `upstreams` and hand out `tokens`, keyed by credential name. `clock` returns UNIX
+    /// seconds.
     ///
     /// # Errors
     /// * The HTTP client cannot be built
     pub fn new(
         machines: Machines,
         upstreams: BTreeMap<String, Upstream>,
+        tokens: BTreeMap<String, SharedAccess>,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Result<Self, &'static str> {
         let client = reqwest::Client::builder()
@@ -202,6 +270,7 @@ impl Relay {
             client,
             machines: Mutex::new(machines),
             upstreams,
+            tokens,
             clock: Box::new(clock),
         })
     }
@@ -210,6 +279,15 @@ impl Relay {
     pub fn machines(&self) -> MutexGuard<'_, Machines> {
         // Every mutation leaves the registry consistent, so a poisoned lock is still usable.
         self.machines.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The machine making a request, when it may use `credential`.
+    fn machine(&self, headers: &HeaderMap, credential: &str) -> Result<String, Denied> {
+        let token = machine_token(headers).ok_or(Denied::Unauthenticated)?;
+        let now = (self.clock)();
+        self.machines()
+            .authorize(token, credential, now)
+            .map(str::to_owned)
     }
 
     fn owner(&self, headers: &HeaderMap) -> Result<(), Denied> {
@@ -222,6 +300,7 @@ impl Relay {
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/v1/credentials", get(credentials))
+            .route("/v1/credentials/{credential}/token", post(token))
             .route("/v1/machines", get(list_machines))
             .route("/v1/machines/{id}", put(register).delete(remove))
             .route("/v1/token", post(sign_in))
@@ -313,10 +392,39 @@ async fn sign_in(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Respons
 async fn credentials(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
     match relay.owner(&headers) {
         Ok(()) => {
-            let names = relay.upstreams.keys().collect::<Vec<_>>();
+            let names = relay
+                .upstreams
+                .keys()
+                .chain(relay.tokens.keys())
+                .collect::<Vec<_>>();
             Json(serde_json::json!({ "credentials": names })).into_response()
         }
         Err(error) => denied(error),
+    }
+}
+
+/// A short-lived token, for tools that must hold one.
+async fn token(
+    State(relay): State<Arc<Relay>>,
+    Path(credential): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(error) = relay.machine(&headers, &credential) {
+        return denied(error);
+    }
+    let Some(shared) = relay.tokens.get(&credential) else {
+        return failure(StatusCode::NOT_FOUND, "credential_unknown");
+    };
+    match shared.acquire().await {
+        Ok(access) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "token": access.access.token,
+                "expires_at": access.access.expires_at,
+            })),
+        )
+            .into_response(),
+        Err(error) => access_failure(error),
     }
 }
 
@@ -340,7 +448,7 @@ async fn register(
     if !machine
         .credentials
         .iter()
-        .all(|name| relay.upstreams.contains_key(name))
+        .all(|name| relay.upstreams.contains_key(name) || relay.tokens.contains_key(name))
     {
         return failure(StatusCode::NOT_FOUND, "credential_unknown");
     }
@@ -376,31 +484,26 @@ async fn relay(
     request: Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let authorized = machine_token(&parts.headers)
-        .ok_or(Denied::Unauthenticated)
-        .and_then(|token| {
-            let now = (relay.clock)();
-            relay
-                .machines()
-                .authorize(token, &credential, now)
-                .map(|_| ())
-        });
-    if let Err(error) = authorized {
-        return denied(error);
-    }
+    let machine = match relay.machine(&parts.headers, &credential) {
+        Ok(machine) => machine,
+        Err(error) => return denied(error),
+    };
     let Some(upstream) = relay.upstreams.get(&credential) else {
         return failure(StatusCode::NOT_FOUND, "credential_unknown");
     };
     // The undecoded path keeps an encoded separator visible to the check in `Upstream::url`.
-    let url = parts
+    let target = parts
         .uri
         .path()
         .strip_prefix(RELAY_PREFIX)
         .and_then(|rest| rest.split_once('/'))
-        .and_then(|(_, path)| upstream.url(path, parts.uri.query()));
-    let Some(url) = url else {
+        .and_then(|(_, path)| Some((path, upstream.url(path, parts.uri.query())?)));
+    let Some((path, url)) = target else {
         return failure(StatusCode::BAD_REQUEST, "invalid_path");
     };
+    if !upstream.admits(&parts.method, path, &machine) {
+        return failure(StatusCode::FORBIDDEN, "request_not_allowed");
+    }
     let Ok(body) = axum::body::to_bytes(body, MAXIMUM_REQUEST_BYTES).await else {
         return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
     };
@@ -477,13 +580,19 @@ mod tests {
     async fn broker(upstream: Upstream) -> (String, Arc<Relay>) {
         let mut machines = Machines::new(AUDIENCE.into());
         for id in ["vm-a", "vm-b"] {
-            machines.register(id, machine(&["ai"])).expect("register");
+            machines
+                .register(id, machine(&["ai", "git"]))
+                .expect("register");
         }
         let upstreams = BTreeMap::from([
             ("ai".to_owned(), upstream.clone()),
             ("private".to_owned(), upstream),
         ]);
-        let relay = Arc::new(Relay::new(machines, upstreams, || NOW).expect("relay"));
+        let tokens = BTreeMap::from([
+            ("git".to_owned(), key("short-lived")),
+            ("secret-git".to_owned(), key("other")),
+        ]);
+        let relay = Arc::new(Relay::new(machines, upstreams, tokens, || NOW).expect("relay"));
         (listen(Arc::clone(&relay).router()).await, relay)
     }
 
@@ -675,6 +784,7 @@ mod tests {
         let relay = Relay::new(
             owned(directory.path().join("machines.json")),
             BTreeMap::from([("ai".to_owned(), upstream.expect("upstream"))]),
+            BTreeMap::new(),
             || NOW,
         );
         let broker = listen(Arc::new(relay.expect("relay")).router()).await;
@@ -714,6 +824,77 @@ mod tests {
         let removed = send(client.delete(&vm), &owner).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
         assert_eq!(send(used, &token).await.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_machine_gets_only_the_tokens_it_was_granted() {
+        let origin = listen(Router::new().fallback(echo)).await;
+        let upstream =
+            Upstream::new(&origin, CredentialHeader::Bearer, key("real-key")).expect("upstream");
+        let (broker, _) = broker(upstream).await;
+        let machine = sign_in(&broker, "vm-a").await;
+        let client = reqwest::Client::new();
+        let get = async |name: &str, token: &str| {
+            client
+                .post(format!("{broker}/v1/credentials/{name}/token"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("response")
+        };
+        let issued = get("git", &machine).await;
+        assert_eq!(issued.headers()[header::CACHE_CONTROL], "no-store");
+        let issued = issued.json::<serde_json::Value>().await.expect("body");
+        assert_eq!(issued["token"], "short-lived");
+        for (name, token, expected) in [
+            ("secret-git", machine.as_str(), StatusCode::FORBIDDEN),
+            ("git", "unknown", StatusCode::UNAUTHORIZED),
+            // A relayed credential is never handed out.
+            ("ai", machine.as_str(), StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(get(name, token).await.status(), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_limit_what_a_machine_may_ask() {
+        let origin = listen(Router::new().fallback(echo)).await;
+        let routes = ["GET /things/*", "POST /machines/{machine}/extend"]
+            .map(|route| Route::parse(route).expect("route"));
+        let upstream = Upstream::new(&origin, CredentialHeader::Bearer, key("real-key"))
+            .expect("upstream")
+            .with_routes(routes.into());
+        let (broker, _) = broker(upstream).await;
+        let token = sign_in(&broker, "vm-a").await;
+        let client = reqwest::Client::new();
+        for (method, path, allowed) in [
+            ("GET", "things/1", true),
+            ("GET", "things", false),
+            ("GET", "things/1/2", false),
+            ("DELETE", "things/1", false),
+            ("POST", "machines/vm-a/extend", true),
+            ("POST", "machines/vm-b/extend", false),
+            ("POST", "machines/%76m-b/extend", false),
+        ] {
+            let response = client
+                .request(
+                    method.parse().expect("method"),
+                    format!("{broker}/v1/relay/ai/{path}"),
+                )
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("response");
+            let expected = if allowed {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(response.status(), expected, "{method} {path}");
+        }
+        for route in ["/things", "GET things", "get /things", "GET /a//b", "GET /"] {
+            assert!(Route::parse(route).is_err(), "{route}");
+        }
     }
 
     #[tokio::test]

@@ -11,15 +11,12 @@ credentials the owner's configuration grants it, which the relay holds in memory
 
 ## Machine relay
 
-Sign in on the broker's Bcode with `bcode auth login`, or name an environment variable in an auth
-profile. Then grant that sign-in to the broker and offer it to machines under the same name:
+Grant the broker each credential, and offer it to machines under the same name. A key comes from
+the environment of the broker's Bcode:
 
 ```toml
 [plugins.config."bcode.auth-broker".credential_grants.openai]
-provider_id = "openai"
-owner_plugin_id = "bcode.openai-compatible"
-auth_profile = "work"
-credential = "api_key"
+env = "OPENAI_API_KEY"
 
 [plugins.config."bcode.auth-broker".serve]
 bind = "127.0.0.1:8080"
@@ -68,6 +65,47 @@ The plan's own limits apply, and OpenAI's: responses must stream and must not be
 decides which uses it permits; ask before offering it to anyone but yourself. Claude subscriptions
 are not offered, since Anthropic does not let other software hold their sign-ins. Use an API key.
 
+### GitHub
+
+Git and `gh` need a real token, so machines get one that lasts an hour. It comes from a
+[GitHub App](https://github.com/settings/apps/new) of your own: give the app the permissions the
+machines need, such as reading and writing contents, workflows and pull requests, install it on the
+repositories they may reach, and create a private key.
+
+```toml
+[plugins.config."bcode.auth-broker".credential_grants.github]
+env = "GITHUB_APP_KEY"      # the private key file's contents
+
+[[plugins.config."bcode.auth-broker".serve.relay.github_apps]]
+name = "github"
+client_id = "Iv23..."
+installation_id = 12345678  # the number ending the installation's settings address
+# repositories = ["bcode"]              # narrower than the installation
+# permissions = { contents = "write" }  # narrower than the app
+```
+
+A machine granted `github` pushes as the app, within what the repository's own rules allow it.
+Commits keep whatever author Git is configured with.
+
+### Other services, and limiting requests
+
+Any HTTPS API that takes a bearer token or `x-api-key` can be offered. `routes` limits what
+machines may ask of it. This lets a machine on boat.dev change its own timer and nothing else:
+
+```toml
+[plugins.config."bcode.auth-broker".credential_grants.boat]
+env = "BOAT_API_KEY"
+
+[[plugins.config."bcode.auth-broker".serve.relay.credentials]]
+name = "boat"
+base_url = "https://boat.dev/api/v1"
+header = "bearer"
+routes = ["GET /sandboxes/{machine}", "PATCH /sandboxes/{machine}"]
+```
+
+`{machine}` stands for the name the machine is registered under. `bcode machine` registers each one
+under its provider's identifier.
+
 ### How it behaves
 
 * **Machines.** The owner registers a machine's Ed25519 public key and the credentials it may use.
@@ -89,6 +127,7 @@ are not offered, since Anthropic does not let other software hold their sign-ins
 | --- | --- | --- |
 | `POST /v1/token` | machine or owner | exchange a signed statement for a token |
 | `ANY /v1/relay/{credential}/{path}` | machine or owner | forward a request |
+| `POST /v1/credentials/{credential}/token` | machine or owner | get a GitHub token |
 | `GET /v1/credentials` | owner | names that can be granted |
 | `GET /v1/machines` | owner | list machines |
 | `PUT`, `DELETE /v1/machines/{id}` | owner | register or remove one |

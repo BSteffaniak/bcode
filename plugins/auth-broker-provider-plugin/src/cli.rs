@@ -2,6 +2,7 @@
 use crate::{
     connect,
     device::{Device, Registration},
+    git,
 };
 use bcode_command::cli::{CliCommandPolicy, CliInvocation, CliOutcome};
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
@@ -9,7 +10,9 @@ use bmux_plugin_sdk::{
     CommandExecutionKind, PluginCommand, PluginCommandArgument, PluginCommandArgumentKind,
 };
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use std::path::PathBuf;
+use std::{io::Read as _, path::PathBuf};
+
+const QUESTION_LIMIT: u64 = 65_536;
 
 #[derive(Parser)]
 #[command(
@@ -50,17 +53,38 @@ enum Operation {
         #[arg(long)]
         device: PathBuf,
     },
-    /// Set up Claude Code and Codex on this device to use the broker.
+    /// Print a short-lived token of a service, such as GitHub, for tools that need a real one.
+    ServiceToken {
+        /// Private identity file made by `init`.
+        #[arg(long)]
+        device: PathBuf,
+        /// The broker's name for the service.
+        #[arg(long)]
+        credential: String,
+    },
+    /// Answer Git's credential questions about GitHub. `connect --github` sets Git up to run this.
+    #[command(hide = true)]
+    GitCredential {
+        #[arg(long)]
+        device: PathBuf,
+        #[arg(long)]
+        credential: String,
+        operation: String,
+    },
+    /// Set up Claude Code, Codex and Git on this device to use the broker.
     Connect {
         /// Private identity file made by `init`.
         #[arg(long)]
         device: PathBuf,
         /// Credential Claude Code uses.
-        #[arg(long, required_unless_present = "codex")]
+        #[arg(long, required_unless_present_any = ["codex", "github"])]
         claude: Option<String>,
         /// Credential Codex uses.
         #[arg(long)]
         codex: Option<String>,
+        /// Credential Git uses for GitHub.
+        #[arg(long)]
+        github: Option<String>,
         /// Claude Code's settings directory [default: ~/.claude].
         #[arg(long, env = "CLAUDE_CONFIG_DIR", hide_env = true)]
         claude_home: Option<PathBuf>,
@@ -165,10 +189,25 @@ async fn run(cli: Cli) -> Result<String, String> {
             let device = Device::open(&device)?;
             Ok(line(device.token().await?))
         }
+        Operation::ServiceToken { device, credential } => {
+            let device = Device::open(&device)?;
+            Ok(line(device.service_token(&credential).await?))
+        }
+        Operation::GitCredential {
+            device,
+            credential,
+            operation,
+        } => {
+            let question = std::io::read_to_string(std::io::stdin().take(QUESTION_LIMIT))
+                .map_err(|_| "git_question_unreadable")?;
+            let device = Device::open(&device)?;
+            Ok(git::answer(&device, &credential, &operation, &question).await?)
+        }
         Operation::Connect {
             device,
             claude,
             codex,
+            github,
             claude_home,
             codex_home,
         } => {
@@ -203,6 +242,9 @@ async fn run(cli: Cli) -> Result<String, String> {
                 )?);
             }
             connect::apply(&settings)?;
+            if let Some(credential) = github {
+                git::connect(&file, &program, &credential, None)?;
+            }
             Ok(String::new())
         }
         Operation::Machines { device, command } => {

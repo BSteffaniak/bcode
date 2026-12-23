@@ -8,6 +8,7 @@ mod diagnostics;
 pub mod cli;
 pub mod connect;
 pub mod device;
+pub mod git;
 pub mod setup;
 
 use bcode_model::{self as model, host_operation as wire};

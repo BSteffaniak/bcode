@@ -1,14 +1,19 @@
 //! Reads the owner's granted credentials from the host, and builds the relay that uses them.
 use crate::{
     contract::{RelayConfig, RelayHeader},
+    github::InstallationTokens,
     machines::Machines,
-    relay::{CredentialHeader, Relay, Upstream},
+    relay::{CredentialHeader, Relay, Route, Upstream},
     shared_access::{AccessToken, RenewError, Renewal, Renewer, SharedAccess},
 };
 use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_provider_auth_models::grants_contract as grants;
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 /// A stored key does not expire. Reading it again this often picks up a replacement even when the
 /// old key still works; a refused key is read again at once.
@@ -92,7 +97,19 @@ pub fn relay(
     {
         return Err("invalid relay configuration");
     }
-    let (owners, credentials) = (config.owners.len(), config.credentials.len());
+    let owners = config.owners.len();
+    let credentials = config.credentials.len() + config.github_apps.len();
+    let granted = |name: &str| GrantedKey {
+        bridge: bridge.clone(),
+        invocation_id: invocation_id.to_owned(),
+        grant: name.to_owned(),
+        clock,
+    };
+    // Nothing is read until a machine first needs it.
+    let unread = || AccessToken {
+        token: String::new(),
+        expires_at: 0,
+    };
     let keys = config
         .owners
         .into_iter()
@@ -106,24 +123,29 @@ pub fn relay(
                 RelayHeader::Bearer => CredentialHeader::Bearer,
                 RelayHeader::ApiKey => CredentialHeader::ApiKey,
             };
-            let unread = AccessToken {
-                token: String::new(),
-                expires_at: 0,
-            };
-            let source = GrantedKey {
-                bridge: bridge.clone(),
-                invocation_id: invocation_id.to_owned(),
-                grant: credential.name.clone(),
-                clock,
-            };
-            let access = SharedAccess::new(unread, source, clock);
+            let routes = credential
+                .routes
+                .iter()
+                .map(|route| Route::parse(route))
+                .collect::<Result<_, _>>()?;
+            let access = SharedAccess::new(unread(), granted(&credential.name), clock);
             Upstream::new(&credential.base_url, header, access)
-                .map(|upstream| (credential.name, upstream))
+                .map(|upstream| (credential.name, upstream.with_routes(routes)))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    if keys.len() != owners || upstreams.len() != credentials {
+    let tokens = config
+        .github_apps
+        .into_iter()
+        .map(|app| {
+            let (name, key) = (app.name.clone(), granted(&app.name));
+            InstallationTokens::new(app, key, clock)
+                .map(|tokens| (name, SharedAccess::new(unread(), tokens, clock)))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let names: BTreeSet<_> = upstreams.keys().chain(tokens.keys()).collect();
+    if keys.len() != owners || names.len() != credentials {
         return Err("relay configuration repeats a name");
     }
     let machines = Machines::open(config.origin, keys, registry)?;
-    Relay::new(machines, upstreams, clock).map(Arc::new)
+    Relay::new(machines, upstreams, tokens, clock).map(Arc::new)
 }

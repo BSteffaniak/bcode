@@ -9,14 +9,22 @@ bcode auth-broker init --device ~/.config/bcode/broker-device.json \
 # On an owner's device: let it use two credentials for a day.
 bcode auth-broker machines --device ~/.config/bcode/broker-device.json \
   add build-1 --public-key <key> --allow anthropic --allow openai --expires-in-secs 86400
-# On the machine: point Claude Code and Codex at the broker.
+# On the machine: point Claude Code, Codex and Git at the broker.
 bcode auth-broker connect --device ~/.config/bcode/broker-device.json \
-  --claude anthropic --codex openai
+  --claude anthropic --codex openai --github github
 ```
 
 After `connect`, Claude Code and Codex use the broker whether Bcode or the user starts them. It
 writes each tool's own settings file, naming the broker and `bcode auth-broker token` as the
 command that supplies a short-lived token. It refuses to touch a tool that already has settings.
+
+`--github` makes Git ask the broker for a GitHub token whenever it reaches `https://github.com`.
+For `gh`, pass one along:
+
+```sh
+GH_TOKEN=$(bcode auth-broker service-token --device ~/.config/bcode/broker-device.json \
+  --credential github) gh pr list
+```
 
 `machines list` and `machines remove <name>` complete the owner's commands. An owner's device is
 made with `init` too; its public key goes in the broker's configuration.

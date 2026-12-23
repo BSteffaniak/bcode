@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1.7
 # Build context is the repository root. No release artifact or credentials required.
-FROM rust:1.98-bookworm AS build
-ENV RUSTUP_TOOLCHAIN=1.98.0
+FROM rust:1.99-bookworm AS build
+# The image's own compiler, rather than whatever `stable` has become.
+ENV RUSTUP_TOOLCHAIN=1.99.1
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates cmake pkg-config clang libssl-dev \
@@ -14,8 +15,12 @@ COPY catalog catalog
 COPY workers workers
 COPY xtask xtask
 COPY examples examples
-# Keep this feature set aligned with the source-built GitHub Action.
-RUN cargo build --locked --release -p bcode --features app,static-bundled-plugins
+# Only what a broker serves. Add the plugin of any other model provider the gateway uses.
+ARG BCODE_FEATURES=app,static-bundled-auth-broker-plugin,static-bundled-openai-compatible-provider-plugin
+# Unset uses every core; a small builder may need fewer compilers than it has cores.
+ARG CARGO_BUILD_JOBS
+RUN CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(nproc)} \
+    cargo build --locked --release -p bcode --features "$BCODE_FEATURES"
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -25,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data broker \
     && mkdir -p /opt/broker /run/bcode /data
 COPY --from=build /src/target/release/bcode /usr/local/bin/bcode
-COPY deploy/auth-broker/supervise.sh /opt/broker/supervise.sh
+COPY deploy/auth-broker/supervise.sh deploy/auth-broker/relay.sh /opt/broker/
 ENV HOME=/data BCODE_CONFIG=/data/broker.toml RUST_LOG=off
 WORKDIR /opt/broker
 EXPOSE 8080

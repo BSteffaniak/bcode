@@ -43,6 +43,28 @@ interface auth-broker {
         base_url: string,
         /// Header carrying the credential.
         header: relay-header,
+        /// Requests machines may make, such as `GET /v1/things/*`: a method, or `*`, and a path
+        /// below `base_url` in which `*` is any one part and `{machine}` the machine's own name.
+        /// Empty allows every request.
+        @default routes: list<string>,
+    }
+
+    /// A GitHub App the owner installed. Machines get its installation tokens, which last an hour
+    /// and reach only what the installation does.
+    @strict
+    record github-app {
+        /// Name machines are granted, and the `credential_grants` entry for the private key.
+        name: string,
+        /// The app's client ID.
+        client_id: string,
+        /// The installation to act as.
+        installation_id: u64,
+        /// Narrow tokens to these repositories, named without their owner. Empty means every
+        /// repository of the installation.
+        @default repositories: list<string>,
+        /// Narrow tokens to these permissions, such as `contents = "write"`. Empty means every
+        /// permission of the installation.
+        @default permissions: map<string, string>,
     }
 
     /// A device whose key may administer the broker.
@@ -62,7 +84,9 @@ interface auth-broker {
         /// Devices that may register and remove machines.
         owners: list<relay-owner>,
         /// APIs the relay offers.
-        credentials: list<relay-credential>,
+        @default credentials: list<relay-credential>,
+        /// GitHub Apps whose tokens machines can get.
+        @default github_apps: list<github-app>,
         /// Absolute path of the machine list. The host supplies its default.
         registry_file: string,
     }

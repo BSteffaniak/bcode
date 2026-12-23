@@ -24,6 +24,7 @@
 !deploy/auth-broker/Dockerfile
 !deploy/auth-broker/Dockerfile.dockerignore
 !deploy/auth-broker/supervise.sh
+!deploy/auth-broker/relay.sh
 # Even within source trees, never upload conventional private key/env files.
 **/.env
 **/.env.*

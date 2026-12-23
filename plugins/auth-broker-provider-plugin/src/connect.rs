@@ -20,7 +20,8 @@ fn text(path: &Path) -> Result<&str, Failure> {
 }
 
 /// Quote one word for a POSIX shell.
-fn quoted(word: &str) -> String {
+#[must_use]
+pub fn quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 

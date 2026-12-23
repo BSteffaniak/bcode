@@ -1,5 +1,8 @@
 //! Preparing a machine: its own broker identity, then the user's script.
-use crate::{config::MachinesConfig, providers::Provider};
+use crate::{
+    config::{BrokerConfig, MachinesConfig},
+    providers::Provider,
+};
 use bcode_machine_models::Machine;
 use std::{fmt::Write as _, process::Stdio};
 use tokio::{io::AsyncWriteExt as _, process::Command};
@@ -78,7 +81,11 @@ pub async fn prepare(
     config: &MachinesConfig,
 ) -> Result<(), String> {
     if let Some(settings) = &config.broker {
-        let mut credentials: Vec<_> = settings.claude.iter().chain(&settings.codex).collect();
+        let mut credentials: Vec<_> = [&settings.claude, &settings.codex, &settings.github]
+            .into_iter()
+            .flatten()
+            .collect();
+        credentials.sort();
         credentials.dedup();
         if credentials.is_empty() {
             return Err("the broker settings name no credential to use".to_owned());
@@ -86,18 +93,18 @@ pub async fn prepare(
         let output = remote(
             provider,
             machine,
-            &login(&init_command(&settings.url, &machine.name)),
+            &login(&init_command(&settings.url, &machine.id)),
             &[],
         )
         .await?;
         // A login shell may print greetings first.
         let key = output.lines().next_back().unwrap_or_default();
-        let mut arguments = vec!["add", &*machine.name, "--public-key", key];
+        let mut arguments = vec!["add", &*machine.id, "--public-key", key];
         for credential in &credentials {
             arguments.extend(["--allow", credential.as_str()]);
         }
         broker(config, &arguments).await?;
-        let connect = connect_command(settings.claude.as_deref(), settings.codex.as_deref());
+        let connect = connect_command(settings);
         remote(provider, machine, &login(&connect), &[]).await?;
     }
     if let Some(script) = &config.setup {
@@ -110,7 +117,7 @@ pub async fn prepare(
 
 /// End the machine's broker access. Without a broker there is none to end.
 pub async fn disconnect(machine: &Machine, config: &MachinesConfig) -> Result<(), String> {
-    match broker(config, &["remove", &machine.name]).await {
+    match broker(config, &["remove", &machine.id]).await {
         // Never registered, or already removed.
         Err(error) if error.contains("broker_name_unknown") => Ok(()),
         result => result,
@@ -126,9 +133,13 @@ fn init_command(url: &str, name: &str) -> String {
     )
 }
 
-fn connect_command(claude: Option<&str>, codex: Option<&str>) -> String {
+fn connect_command(settings: &BrokerConfig) -> String {
     let mut command = format!("bcode auth-broker connect --device {IDENTITY}");
-    for (option, credential) in [("--claude", claude), ("--codex", codex)] {
+    for (option, credential) in [
+        ("--claude", &settings.claude),
+        ("--codex", &settings.codex),
+        ("--github", &settings.github),
+    ] {
         if let Some(credential) = credential {
             let _ = write!(command, " {option} {}", quote(credential));
         }
@@ -160,7 +171,17 @@ mod tests {
 
     #[test]
     fn connecting_names_only_the_configured_tools() {
-        assert!(connect_command(Some("plan"), None).ends_with("--claude 'plan'"));
-        assert!(connect_command(None, Some("chat gpt")).ends_with("--codex 'chat gpt'"));
+        let mut settings = BrokerConfig {
+            url: String::new(),
+            owner_device: "owner.json".into(),
+            claude: Some("plan".into()),
+            codex: None,
+            github: None,
+        };
+        assert!(connect_command(&settings).ends_with(".json\" --claude 'plan'"));
+        settings.claude = None;
+        settings.codex = Some("chat gpt".into());
+        settings.github = Some("git".into());
+        assert!(connect_command(&settings).ends_with(".json\" --codex 'chat gpt' --github 'git'"));
     }
 }

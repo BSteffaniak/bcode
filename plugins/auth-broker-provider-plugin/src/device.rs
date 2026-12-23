@@ -196,6 +196,33 @@ impl Device {
             .map_err(|_| "broker_response_invalid")
     }
 
+    /// A short-lived token of a service that needs the real one, such as GitHub.
+    ///
+    /// # Errors
+    /// * The broker is unreachable, or this device may not use `credential`
+    /// * The owner must sign in to the service again
+    pub async fn service_token(&self, credential: &str) -> Result<String, Failure> {
+        if !valid_name(credential) {
+            return Err("invalid_credential_name");
+        }
+        let response = client()?
+            .post(format!(
+                "{}/v1/credentials/{credential}/token",
+                self.broker_url
+            ))
+            .bearer_auth(self.token().await?)
+            .send()
+            .await
+            .map_err(|_| "broker_unreachable")?;
+        if response.status() == StatusCode::FORBIDDEN {
+            return Err("broker_does_not_allow_this_credential_or_owner_must_sign_in");
+        }
+        let body = accepted(response).await?;
+        serde_json::from_slice::<Token>(&body)
+            .map(|token| token.token)
+            .map_err(|_| "broker_response_invalid")
+    }
+
     async fn administer(
         &self,
         method: Method,

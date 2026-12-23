@@ -1,0 +1,63 @@
+# The machine relay's configuration. Copy to broker.toml, replace every UNSET value, and remove what
+# you do not offer. It holds no secret: `env` names a service secret.
+[daemon]
+idle_shutdown = false
+
+[plugins]
+enabled = ["bcode.auth-broker", "bcode.openai-compatible"]
+
+[plugins.config."bcode.auth-broker".serve]
+bind = "0.0.0.0:8080"
+# Fly's HTTPS ingress ends TLS. Never expose port 8080 itself.
+trusted_tls_ingress = true
+
+[plugins.config."bcode.auth-broker".serve.relay]
+origin = "https://UNSET_FLY_APP.fly.dev"
+
+# Your own computer: `bcode auth-broker init` prints its key.
+[[plugins.config."bcode.auth-broker".serve.relay.owners]]
+id = "laptop"
+public_key = "UNSET_PUBLIC_KEY"
+
+[plugins.config."bcode.auth-broker".credential_grants.anthropic]
+env = "ANTHROPIC_API_KEY"
+[[plugins.config."bcode.auth-broker".serve.relay.credentials]]
+name = "anthropic"
+base_url = "https://api.anthropic.com"
+header = "api_key"
+
+[plugins.config."bcode.auth-broker".credential_grants.openai]
+env = "OPENAI_API_KEY"
+[[plugins.config."bcode.auth-broker".serve.relay.credentials]]
+name = "openai"
+base_url = "https://api.openai.com"
+header = "bearer"
+
+# A ChatGPT plan, after `relay.sh login chatgpt plan` on the broker.
+[plugins.config."bcode.auth-broker".credential_grants.chatgpt]
+provider_id = "chatgpt"
+owner_plugin_id = "bcode.openai-compatible"
+auth_profile = "plan"
+credential = "access_token"
+[[plugins.config."bcode.auth-broker".serve.relay.credentials]]
+name = "chatgpt"
+base_url = "https://api.openai.com"
+header = "bearer"
+
+# A machine on boat.dev may look at itself and change its own timer.
+[plugins.config."bcode.auth-broker".credential_grants.boat]
+env = "BOAT_API_KEY"
+[[plugins.config."bcode.auth-broker".serve.relay.credentials]]
+name = "boat"
+base_url = "https://boat.dev/api/v1"
+header = "bearer"
+routes = ["GET /sandboxes/{machine}", "PATCH /sandboxes/{machine}"]
+
+# Your GitHub App, whose tokens last an hour.
+[plugins.config."bcode.auth-broker".credential_grants.github]
+env = "GITHUB_APP_KEY"
+[[plugins.config."bcode.auth-broker".serve.relay.github_apps]]
+name = "github"
+client_id = "UNSET_CLIENT_ID"
+# The number ending the installation's settings address.
+installation_id = 0

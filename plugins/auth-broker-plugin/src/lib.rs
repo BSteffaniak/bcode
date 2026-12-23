@@ -5,6 +5,7 @@
 //! admitted GitHub workflows. The host keeps custody of every credential; the relay holds the
 //! ones the owner granted it only in memory, and never gives them to a machine.
 mod config;
+mod github;
 mod grants;
 mod http;
 mod leases;

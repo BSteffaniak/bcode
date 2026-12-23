@@ -36,7 +36,7 @@ interface machine-provider {
 
     /// One machine.
     record machine {
-        /// The provider's own identifier.
+        /// The provider's own identifier: at most 128 letters, digits, `-`, `_` and `.`.
         id: string,
         /// Name chosen at creation.
         name: string,

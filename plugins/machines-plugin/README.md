@@ -53,11 +53,12 @@ url = "https://broker.example"
 owner_device = "/home/me/.config/bcode/auth-broker-owner.json"
 claude = "anthropic"  # broker credential for Claude Code
 codex = "chatgpt"     # broker credential for Codex
+github = "github"     # broker credential for Git on github.com
 ```
 
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and
-connects Claude Code and Codex to it, so there is nothing to sign in to. The machine holds no
-provider credential. `delete` ends its access first. `setup` repeats all of this with a new
+connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
+lasting credential. The broker lists it under its provider's identifier, as in `list --json`. `delete` ends its access first. `setup` repeats all of this with a new
 identity, for example after a failure.
 
 ## Adding a service

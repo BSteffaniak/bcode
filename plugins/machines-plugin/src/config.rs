@@ -34,6 +34,8 @@ pub struct BrokerConfig {
     pub claude: Option<String>,
     /// Broker credential Codex uses.
     pub codex: Option<String>,
+    /// Broker credential Git uses for GitHub.
+    pub github: Option<String>,
 }
 
 impl MachinesConfig {
