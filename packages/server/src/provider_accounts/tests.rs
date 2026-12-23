@@ -1,6 +1,10 @@
 //! Offline account-routing regression tests. All credentials and state are temporary fixtures.
 
-use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
+use bcode_model::contract::v1::ModelProvider;
+use bcode_plugin_sdk::{activation, model_provider_service};
+use bmux_plugin_sdk::ServiceCancellation;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
@@ -42,64 +46,65 @@ fn method() -> AuthMethodContribution {
 #[derive(Default)]
 struct Provider;
 
-impl bcode_plugin_sdk::RustPlugin for Provider {
-    fn register_auth_providers(
-        &mut self,
-        registrar: bcode_plugin_sdk::AuthRegistrar,
-    ) -> Result<(), bcode_plugin_sdk::PluginError> {
-        for (id, name) in [("openai", "Sol/OpenAI"), ("opencode-go", "OpenCode Go")] {
-            registrar
-                .register(&AuthProviderContribution {
-                    schema_version:
-                        bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
-                    provider_id: id.into(),
-                    display_name: name.into(),
-                    methods: vec![method()],
-                    external_sources: Vec::new(),
-                })
-                .unwrap();
+fn declarations() -> [AuthProviderContribution; 2] {
+    [("openai", "Sol/OpenAI"), ("opencode-go", "OpenCode Go")].map(|(id, name)| {
+        AuthProviderContribution {
+            schema_version: bcode_provider_auth_models::AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION,
+            provider_id: id.into(),
+            display_name: name.into(),
+            methods: vec![method()],
+            external_sources: Vec::new(),
         }
-        Ok(())
-    }
+    })
+}
 
-    fn invoke_service(
-        &mut self,
-        context: bcode_plugin_sdk::NativeServiceContext,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        model_provider_service::serve(self, &context)
+impl Plugin for Provider {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn ModelProvider>()
+            .extend::<activation::point::Point>();
+    }
+}
+
+impl activation::point::Behavior for Provider {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[], &declarations()))
     }
 }
 
 impl ModelProvider for Provider {
     fn capabilities(
         &self,
-        _: &bcode_plugin_sdk::NativeServiceContext,
-        _: bcode_model::ProviderCapabilitiesRequest,
-    ) -> Answer<bcode_model::ProviderCapabilities> {
-        Ok(capabilities())
+        _cx: &Call,
+        _request: bcode_model::ProviderCapabilitiesRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::ProviderCapabilities>> + Send {
+        std::future::ready(Ok(capabilities()))
     }
 
     fn validate_config(
         &self,
-        _: &bcode_plugin_sdk::NativeServiceContext,
-        _: bcode_model::ValidateConfigRequest,
-    ) -> Answer<bcode_model::ValidateConfigResponse> {
-        Err(model_provider_service::unsupported())
+        _cx: &Call,
+        _request: bcode_model::ValidateConfigRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::ValidateConfigResponse>> + Send {
+        std::future::ready(Err(model_provider_service::unsupported()))
     }
 
     fn context_management_capabilities(
         &self,
-        _: &bcode_plugin_sdk::NativeServiceContext,
-        _: bcode_model::ContextManagementCapabilitiesRequest,
-    ) -> Answer<bcode_model::ContextManagementCapabilities> {
-        Ok(bcode_model::ContextManagementCapabilities::default())
+        _cx: &Call,
+        _request: bcode_model::ContextManagementCapabilitiesRequest,
+    ) -> impl Future<Output = author::Result<bcode_model::ContextManagementCapabilities>> + Send
+    {
+        std::future::ready(Ok(bcode_model::ContextManagementCapabilities::default()))
     }
 
     fn models(
         &self,
-        _: &bcode_plugin_sdk::NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::ModelListRequest,
-    ) -> Answer<bcode_model::ModelList> {
+    ) -> impl Future<Output = author::Result<bcode_model::ModelList>> + Send {
         // Account routing requests carry routing settings only; no credentials may be
         // required to answer them.
         assert!(request.provider_context.auth.is_none());
@@ -113,7 +118,7 @@ impl ModelProvider for Provider {
             "opencode-go" => vec!["glm-5", "grok-4.7"],
             _ => vec!["gpt-5"],
         };
-        Ok(bcode_model::ModelList {
+        std::future::ready(Ok(bcode_model::ModelList {
             models: ids
                 .into_iter()
                 .map(|id| bcode_model::ModelInfo {
@@ -136,15 +141,16 @@ impl ModelProvider for Provider {
                 })
                 .collect(),
             catalog: bcode_model::ModelCatalogHints::default(),
-        })
+        }))
     }
 
-    fn run_turn(
+    async fn run_turn(
         &self,
-        _: &bcode_plugin_sdk::NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::ModelTurnRequest,
-        events: TurnEvents<'_>,
-    ) -> Answer<bcode_model::RunTurnResponse> {
+        events: TypedServiceEventSink<bcode_model::ProviderTurnEvent>,
+        _cancellation: ServiceCancellation,
+    ) -> author::Result<bcode_model::RunTurnResponse> {
         assert_eq!(
             request.provider_context.account_reference.as_deref(),
             Some("go")
@@ -162,20 +168,20 @@ impl ModelProvider for Provider {
         let auth = request.provider_context.auth.as_ref().unwrap();
         assert_eq!(auth.profile.as_deref(), Some("go"));
         assert_eq!(auth.credentials["api_key"].value, "fixture-go-secret");
-        Ok(account_dispatched(events))
+        Ok(account_dispatched(&events).await)
     }
 
     fn startup_model_choices(
         &self,
-        _: &bcode_plugin_sdk::NativeServiceContext,
+        _cx: &Call,
         request: bcode_model::StartupRecommendationRequest,
-    ) -> Answer<bcode_model::StartupModelChoicesResponse> {
+    ) -> impl Future<Output = author::Result<bcode_model::StartupModelChoicesResponse>> + Send {
         let (model, endpoint) = match request.auth_provider_id.as_str() {
             "openai" => ("gpt-5", "https://sol.invalid/v1"),
             "opencode-go" => ("glm-5", "https://go.invalid/v1"),
             _ => panic!("unexpected fixture provider"),
         };
-        Ok(bcode_model::StartupModelChoicesResponse {
+        std::future::ready(Ok(bcode_model::StartupModelChoicesResponse {
             choices: vec![bcode_model::StartupRecommendation {
                 provider_plugin_id: PROVIDER.into(),
                 model_id: model.into(),
@@ -190,8 +196,25 @@ impl ModelProvider for Provider {
                 "dialect".into(),
                 "catalog_provider_id".into(),
             ],
-        })
+        }))
     }
+
+    bcode_plugin_sdk::unsupported_model_operations!(
+        startup_readiness,
+        startup_recommendation,
+        history_capabilities,
+        list_history_page,
+        load_history_snapshot,
+        compact_context,
+        verify_image_upload,
+        verify_model,
+        native_web_search,
+        auth_usage,
+        auth_prime,
+        auth_reset_credits,
+        auth_reset_credit_consume,
+        normalize_usage,
+    );
 }
 
 fn capabilities() -> bcode_model::ProviderCapabilities {
@@ -267,11 +290,7 @@ fn fixture_state(
     config: bcode_config::BcodeConfig,
 ) -> ServerState {
     let fixture = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-        bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<Provider>(
-            MANIFEST,
-            <Provider as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-        )
-        .expect("fixture definition")
+        crate::test_model_provider::declared::<Provider>(MANIFEST)
     });
     let plugins = crate::tests::load_test_plugins(
         &bcode_plugin::PluginSelection {
@@ -1772,10 +1791,12 @@ fn descriptors_without_an_account_still_parse() {
 mod daemon_lifecycle;
 
 /// Finish a fixture turn, emitting the evidence that it was dispatched with the account.
-fn account_dispatched(events: TurnEvents<'_>) -> bcode_model::RunTurnResponse {
+async fn account_dispatched(
+    events: &TypedServiceEventSink<bcode_model::ProviderTurnEvent>,
+) -> bcode_model::RunTurnResponse {
     let evidence = bcode_model::ProviderTurnEvent::TextDelta {
         text: "account-dispatched".into(),
     };
-    events.emit(&evidence).unwrap();
+    events.emit(evidence).await.unwrap();
     bcode_model::RunTurnResponse::stopped(bcode_model::StopReason::EndTurn)
 }

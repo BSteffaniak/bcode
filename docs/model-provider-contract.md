@@ -4,8 +4,8 @@ This document is the normative behavioral contract for the `model-provider/v1` p
 The contract itself (operations, payload types, turn events and requirement levels) is declared in
 BPDL at `packages/model/bpdl/model-provider.bpdl` and generated into `bcode_model::contract`; the
 types the session also records (reasoning activity, original usage) are declared in
-`packages/session/models/bpdl/provider-output.bpdl`. Providers serve it through
-`bcode_plugin_sdk::model_provider_service`; the reusable deterministic harness lives in
+`packages/session/models/bpdl/provider-output.bpdl`. Providers implement the
+generated `bcode_model::contract::v1::ModelProvider` trait; the reusable deterministic harness lives in
 `bcode_model_provider_runtime`.
 
 A provider serves each turn as one push-streamed `run_turn` call. Semantic provider-round output

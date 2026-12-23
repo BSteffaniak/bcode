@@ -26,14 +26,19 @@ pub trait TurnFixture: Default + Send + Sync + 'static {
 
 /// The bundled registration of a provider serving `T`'s turns.
 pub fn bundled<T: TurnFixture>() -> bcode_plugin::StaticBundledPlugin {
-    bcode_plugin::StaticBundledPlugin::from_definition(T::MANIFEST, definition::<T>)
+    bcode_plugin::StaticBundledPlugin::from_definition(T::MANIFEST, || {
+        declared::<FixtureProvider<T>>(T::MANIFEST)
+    })
 }
 
-fn definition<T: TurnFixture>() -> bcode_plugin_sdk::definition::PluginDefinition {
+/// The definition of the provider `P`, which serves `model-provider/v1` alone.
+pub fn declared<P: Plugin + Default>(
+    manifest: &str,
+) -> bcode_plugin_sdk::definition::PluginDefinition {
     const SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] =
         &[bcode_model::contract::SERVICE_DESCRIPTOR];
-    bcode_plugin_sdk::definition::declared_plugin_definition::<FixtureProvider<T>>(
-        T::MANIFEST,
+    bcode_plugin_sdk::definition::declared_plugin_definition::<P>(
+        manifest,
         SERVICES,
         &[bcode_model::bpdl::SERVICE_PACKAGES],
     )

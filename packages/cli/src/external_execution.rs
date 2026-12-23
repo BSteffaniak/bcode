@@ -143,9 +143,9 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::{CliPluginTurnInvoker, configured_provider_context};
+    use bcode_model::contract::v1::ModelProvider;
     use bcode_model_provider_runtime::BlockingModelProviderInvoker as _;
-    use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
-    use bcode_plugin_sdk::{NativeServiceContext, RustPlugin, ServiceResponse};
+    use bcode_plugin_sdk::{activation, model_provider_service};
     use bcode_provider_auth::external_auth::discover;
     use bcode_provider_auth_models::external::{
         AuthExternalCredential, AuthExternalLocation, AuthExternalSource, AuthLiteralTokenPolicy,
@@ -154,6 +154,9 @@ mod tests {
         AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthMethodContribution,
         AuthProviderContribution, AuthSecretField, AuthSecretValidation,
     };
+    use bmux_plugin_sdk::ServiceCancellation;
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+    use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
     use std::collections::BTreeMap;
 
     fn contribution() -> AuthProviderContribution {
@@ -217,68 +220,75 @@ mod tests {
     #[derive(Default)]
     struct FakeProvider;
 
-    impl RustPlugin for FakeProvider {
-        fn register_auth_providers(
-            &mut self,
-            registrar: bcode_plugin_sdk::AuthRegistrar,
-        ) -> Result<(), bcode_plugin_sdk::PluginError> {
-            registrar.register(&contribution()).unwrap();
-            Ok(())
+    impl Plugin for FakeProvider {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn ModelProvider>()
+                .extend::<activation::point::Point>();
         }
+    }
 
-        fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-            model_provider_service::serve(self, &context)
+    impl activation::point::Behavior for FakeProvider {
+        fn contributions(
+            &self,
+            _cx: &Call,
+        ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send
+        {
+            std::future::ready(activation::contributions(&[], &[contribution()]))
         }
     }
 
     impl ModelProvider for FakeProvider {
         fn capabilities(
             &self,
-            _: &NativeServiceContext,
-            _: bcode_model::ProviderCapabilitiesRequest,
-        ) -> Answer<bcode_model::ProviderCapabilities> {
-            Err(model_provider_service::unsupported())
+            _cx: &Call,
+            _request: bcode_model::ProviderCapabilitiesRequest,
+        ) -> impl Future<Output = author::Result<bcode_model::ProviderCapabilities>> + Send
+        {
+            std::future::ready(Err(model_provider_service::unsupported()))
         }
 
         fn models(
             &self,
-            _: &NativeServiceContext,
-            _: bcode_model::ModelListRequest,
-        ) -> Answer<bcode_model::ModelList> {
-            Err(model_provider_service::unsupported())
+            _cx: &Call,
+            _request: bcode_model::ModelListRequest,
+        ) -> impl Future<Output = author::Result<bcode_model::ModelList>> + Send {
+            std::future::ready(Err(model_provider_service::unsupported()))
         }
 
         fn validate_config(
             &self,
-            _: &NativeServiceContext,
-            _: bcode_model::ValidateConfigRequest,
-        ) -> Answer<bcode_model::ValidateConfigResponse> {
-            Err(model_provider_service::unsupported())
+            _cx: &Call,
+            _request: bcode_model::ValidateConfigRequest,
+        ) -> impl Future<Output = author::Result<bcode_model::ValidateConfigResponse>> + Send
+        {
+            std::future::ready(Err(model_provider_service::unsupported()))
         }
 
         fn startup_model_choices(
             &self,
-            _: &NativeServiceContext,
+            _cx: &Call,
             request: bcode_model::StartupRecommendationRequest,
-        ) -> Answer<bcode_model::StartupModelChoicesResponse> {
+        ) -> impl Future<Output = author::Result<bcode_model::StartupModelChoicesResponse>> + Send
+        {
             assert_eq!(request.auth_provider_id, "cli-fixture");
             assert_eq!(request.method_id, "api_key");
-            Ok(bcode_model::StartupModelChoicesResponse {
+            std::future::ready(Ok(bcode_model::StartupModelChoicesResponse {
                 choices: vec![bcode_model::StartupRecommendation {
                     provider_plugin_id: "fixture.cli".into(),
                     model_id: "synthetic-model".into(),
                     settings: settings(),
                 }],
                 routing_settings: Vec::new(),
-            })
+            }))
         }
 
-        fn run_turn(
+        async fn run_turn(
             &self,
-            _: &NativeServiceContext,
+            _cx: &Call,
             request: bcode_model::ModelTurnRequest,
-            events: TurnEvents<'_>,
-        ) -> Answer<bcode_model::RunTurnResponse> {
+            events: TypedServiceEventSink<bcode_model::ProviderTurnEvent>,
+            _cancellation: ServiceCancellation,
+        ) -> author::Result<bcode_model::RunTurnResponse> {
             assert_eq!(request.model_id, "synthetic-model");
             assert_eq!(request.provider_context.settings, settings());
             assert_eq!(request.provider_context.auth_candidates, []);
@@ -292,12 +302,30 @@ mod tests {
                     stop_reason: bcode_model::StopReason::EndTurn,
                 },
             ] {
-                events.emit(&event).unwrap();
+                events.emit(event).await.unwrap();
             }
             Ok(bcode_model::RunTurnResponse::stopped(
                 bcode_model::StopReason::EndTurn,
             ))
         }
+
+        bcode_plugin_sdk::unsupported_model_operations!(
+            startup_readiness,
+            startup_recommendation,
+            history_capabilities,
+            list_history_page,
+            load_history_snapshot,
+            context_management_capabilities,
+            compact_context,
+            verify_image_upload,
+            verify_model,
+            native_web_search,
+            auth_usage,
+            auth_prime,
+            auth_reset_credits,
+            auth_reset_credit_consume,
+            normalize_usage,
+        );
     }
 
     fn host() -> bcode_plugin::PluginHost {
@@ -313,12 +341,15 @@ type = "native"
 abi_version = 5
 library = "unused.dylib"
 "#;
+        const SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] =
+            &[bcode_model::contract::SERVICE_DESCRIPTOR];
         let registrations = [bcode_plugin::StaticBundledPlugin::from_definition(
             MANIFEST,
             || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<FakeProvider>(
+                bcode_plugin_sdk::definition::declared_plugin_definition::<FakeProvider>(
                     MANIFEST,
-                    <FakeProvider as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                    SERVICES,
+                    &[bcode_model::bpdl::SERVICE_PACKAGES],
                 )
                 .expect("fixture definition")
             },
