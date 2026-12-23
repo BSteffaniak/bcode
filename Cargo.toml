@@ -146,6 +146,8 @@ members = [
     "packages/session-view/models",
     "packages/session-import",
     "packages/session-bridge",
+    "packages/session-bridge/assistant",
+    "packages/session-bridge/assistant/models",
     "packages/session-bridge/embedded",
     "packages/session-bridge/runtime",
     "packages/session-bridge/models",
@@ -374,6 +376,8 @@ bcode_sdk_session_import_plugin         = { version = "0.0.1-alpha.1", default-f
 bcode_server                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/server" }
 bcode_session                           = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session" }
 bcode_session_bridge                    = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-bridge" }
+bcode_session_bridge_assistant          = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-bridge/assistant" }
+bcode_session_bridge_assistant_models   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-bridge/assistant/models" }
 bcode_session_bridge_embedded           = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-bridge/embedded" }
 bcode_session_bridge_models             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-bridge/models" }
 bcode_session_bridge_runtime            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session-bridge/runtime" }

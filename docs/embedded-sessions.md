@@ -133,6 +133,11 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   `bcode_session_bridge_runtime` chooses which Bcode serves an application (installed or
   embedded) and starts an installed one's bridge; `bcode_session_bridge_embedded` is the
   embedded tier, linked only by applications that host Bcode in-process.
+  `bcode_session_bridge_assistant` (`packages/session-bridge/assistant`) is what an application
+  with an assistant panel builds on instead of the client: it describes itself and its tools, and
+  gets conversations, transcripts and its tools' questions back.
+  `bcode_session_bridge_assistant_models` holds those, free of the wire types, so the panel builds
+  without the assistant.
 * Transport: JSON lines on the bridge's stdin and stdout. The application writes `ClientFrame`s
   (`{"id": n, "request": {"op": ...}}`); the bridge writes `BridgeFrame`s: `response` frames
   carrying `ok` (a `kind`-tagged response) or `error` (`code`, `message`), and `event` frames.

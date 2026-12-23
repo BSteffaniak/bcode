@@ -1,0 +1,40 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "An application's assistant: Bcode conversations that use the application's own tools"
+edition     = { workspace = true }
+keywords    = ["assistant", "bcode", "bridge", "tools"]
+license     = { workspace = true }
+name        = "bcode_session_bridge_assistant"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_session_bridge                  = { workspace = true }
+bcode_session_bridge_assistant_models = { workspace = true }
+bcode_session_bridge_embedded         = { workspace = true, optional = true }
+bcode_session_bridge_runtime          = { workspace = true }
+schemars                              = { workspace = true }
+serde                                 = { workspace = true, features = ["derive", "std"] }
+serde_json                            = { workspace = true }
+thiserror                             = { workspace = true }
+tokio                                 = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+tracing                               = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "rt-multi-thread",
+] }
+
+[features]
+default          = []
+fail-on-warnings = []
+
+# Host Bcode inside the application's process.
+embedded = ["dep:bcode_session_bridge_embedded", "tokio/rt-multi-thread"]
+# A scripted Bcode for applications' tests.
+testing = []

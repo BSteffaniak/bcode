@@ -1,0 +1,20 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "What an application's panel shows of its Bcode assistant, free of Bcode's wire types"
+edition     = { workspace = true }
+keywords    = ["assistant", "bcode", "bridge", "transcript"]
+license     = { workspace = true }
+name        = "bcode_session_bridge_assistant_models"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+serde      = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true }
+tokio      = { workspace = true, features = ["sync"] }
+
+[features]
+default          = []
+fail-on-warnings = []

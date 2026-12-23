@@ -3820,6 +3820,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_session_bridge_assistant"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_session_bridge",
+ "bcode_session_bridge_assistant_models",
+ "bcode_session_bridge_embedded",
+ "bcode_session_bridge_runtime",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "bcode_session_bridge_assistant_models"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "bcode_session_bridge_embedded"
 version = "0.0.1-alpha.1"
 dependencies = [
