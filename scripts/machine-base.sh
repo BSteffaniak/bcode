@@ -78,10 +78,15 @@ free_gigabytes() {
     df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9
 }
 
-# Builds of earlier versions stay in a target directory, so begin again before they fill the disk.
-if [ "$(free_gigabytes)" -lt 10 ]; then
-    rm -rf "$HOME/bcode/target" "$HOME/bmux/target"
+# Builds of earlier versions stay in a target directory, and a new compiler rebuilds everything
+# beside them. Begin again before they fill the disk, or make it too large to copy.
+mkdir -p "$HOME/.local/state"
+compiler_record="$HOME/.local/state/machine-base-rustc"
+compiler=$(rustc +stable --version)
+if [ "$(cat "$compiler_record" 2>/dev/null)" != "$compiler" ] || [ "$(free_gigabytes)" -lt 20 ]; then
+    rm -rf "$HOME/bcode/target" "$HOME/bmux/target" "$HOME/bmux-build"
 fi
+echo "$compiler" >"$compiler_record"
 export MACHINE_BASE_BUILD=1
 
 for repository in bcode bmux; do
@@ -107,7 +112,6 @@ if [ "$(cat "$HOME/.local/state/machine-base-bmux" 2>/dev/null)" != "$(git rev-p
     CARGO_TARGET_DIR="$HOME/bmux-build" cargo build --locked -p bmux_cli --config 'profile.dev.debug=false'
     install -s -m 755 "$HOME/bmux-build/debug/bmux" "$HOME/.local/bin/bmux"
     rm -rf "$HOME/bmux-build"
-    mkdir -p "$HOME/.local/state"
     git rev-parse HEAD >"$HOME/.local/state/machine-base-bmux"
 fi
 cargo clippy --locked --workspace --all-targets
