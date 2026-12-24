@@ -182,6 +182,11 @@ async fn run(command: Operation) -> Result<(), String> {
             directory,
             session,
         } => {
+            // Bcode resumes a session only from the session's own directory.
+            let directory = match session {
+                Some(session) => Some(session_directory(&providers, &name, session).await?),
+                None => directory,
+            };
             let command = setup::login(&open_command(directory.as_deref(), session));
             attach(&providers, &name, true, Some(&command)).await
         }
@@ -529,11 +534,34 @@ async fn attach(
 }
 
 fn open_command(directory: Option<&str>, session: Option<SessionId>) -> String {
-    match (directory, session) {
-        (_, Some(session)) => format!("exec bcode tui {session}"),
-        (Some(directory), None) => format!("cd {} && exec bcode", setup::quote(directory)),
-        (None, None) => "exec bcode".to_owned(),
+    let directory = directory.map_or_else(String::new, |directory| {
+        format!("cd {} && ", setup::quote(directory))
+    });
+    let session = session.map_or_else(String::new, |session| format!(" tui {session}"));
+    format!("{directory}exec bcode{session}")
+}
+
+const LIST_SESSIONS: &str = "bcode session list --all-directories --json";
+
+/// Where a session on the machine works.
+async fn session_directory(
+    providers: &[Provider<'_>],
+    name: &str,
+    session: SessionId,
+) -> Result<String, String> {
+    let (provider, machine) = find(providers, name).await?;
+    if machine.state != MachineState::Running {
+        return Err(format!("{name} is {}", status(&machine)));
     }
+    let command = setup::login(LIST_SESSIONS);
+    let answer = setup::remote(provider, &machine, &command, &[]);
+    let output = tokio::time::timeout(SESSIONS_LIMIT, answer)
+        .await
+        .unwrap_or_else(|_| Err(format!("{name} did not answer")))?;
+    summaries(&output)
+        .find(|found| found.id == session)
+        .map(|found| found.working_directory.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("{name} has no session {session}; see `bcode machine sessions`"))
 }
 
 /// Ask every running machine at once. One that does not answer hides none of the others.
@@ -551,7 +579,7 @@ async fn sessions(
     {
         return Err(format!("{name} is {}", status(machine)));
     }
-    let command = setup::login("bcode session list --all-directories --json");
+    let command = setup::login(LIST_SESSIONS);
     let asked = machines
         .iter()
         .filter(|(_, machine)| machine.state == MachineState::Running)
@@ -717,7 +745,10 @@ mod tests {
         let id = SessionId::new();
         let parsed = parse(&["open", "box", "--session", &id.to_string()]);
         assert!(matches!(parsed, Ok(Operation::Open { session: Some(found), .. }) if found == id));
-        assert_eq!(open_command(None, Some(id)), format!("exec bcode tui {id}"));
+        assert_eq!(
+            open_command(Some("/work/a b"), Some(id)),
+            format!("cd '/work/a b' && exec bcode tui {id}")
+        );
         assert!(parse(&["open", "box", "--session", "x; reboot"]).is_err());
     }
 
