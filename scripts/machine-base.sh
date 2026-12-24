@@ -31,6 +31,17 @@ cat >"$HOME/.local/bin/rustc-slots" <<EOF
 #!/usr/bin/env bash
 # Run a compiler in one of the machine's slots, so that builds cannot exhaust its memory together.
 case " \$* " in *" --crate-name "*) ;; *) exec "\$@" ;; esac
+if [ -n "\${MACHINE_BASE_BUILD:-}" ]; then
+    # Incremental state doubles a build's size. A copy keeps it only for the packages it edits.
+    arguments=()
+    for argument in "\$@"; do
+        case "\$argument" in
+        incremental=*) unset 'arguments[-1]' ;;
+        *) arguments+=("\$argument") ;;
+        esac
+    done
+    set -- "\${arguments[@]}"
+fi
 free=\$(df --output=avail -BG "\$PWD" 2>/dev/null | tail -1 | tr -dc 0-9)
 if [ "\${free:-99}" -lt 3 ]; then
     echo "error: less than 3 GB of disk left; delete a target/debug/incremental directory" >&2
@@ -62,6 +73,12 @@ if [ "$cargo_home" != "$HOME/.cargo" ]; then
     # Cargo also reads the home directory's settings for projects below it.
     echo "note: Cargo's own home is $cargo_home"
 fi
+
+# Builds of earlier versions stay in a target directory, so begin again before they fill the disk.
+if [ "$(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9)" -lt 25 ]; then
+    rm -rf "$HOME/bcode/target" "$HOME/bmux/target"
+fi
+export MACHINE_BASE_BUILD=1
 
 for repository in bcode bmux; do
     if [ -d "$HOME/$repository" ]; then
