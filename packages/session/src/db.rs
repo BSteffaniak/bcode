@@ -3747,7 +3747,10 @@ impl SessionDb {
                 ));
             }
             validate_interaction_guard(guard)?;
-            validate_append_preconditions_inner(&*tx, event).await?;
+            let verified_tail = index
+                .checked_sub(1)
+                .map(|previous| events[previous].0.sequence);
+            validate_append_preconditions_inner(&*tx, event, verified_tail).await?;
             append_event_projections(&*tx, event, *activity_timestamp_ms).await?;
             validate_append_postconditions(&*tx, event).await?;
             check(index + 1)?;
@@ -6846,23 +6849,33 @@ async fn validate_append_preconditions_without_writer(
             "durable interaction requires typed atomic append".into(),
         ));
     }
-    validate_append_preconditions_inner(db, event).await
+    validate_append_preconditions_inner(db, event, None).await
 }
 
+/// `verified_tail` is the sequence of the event this transaction just appended, when its
+/// [`validate_append_postconditions`] passed and nothing was written since: the tail and the
+/// projection state are then known, and reading them again would only repeat those checks.
 async fn validate_append_preconditions_inner(
     db: &dyn Database,
     event: &SessionEvent,
+    verified_tail: Option<u64>,
 ) -> SessionDbResult<()> {
     bcode_session_models::CompactionSynthesisCheckpoint::from_event(event)
         .map_err(SessionDbError::InvalidData)?;
     validate_external_backend_append(db, event).await?;
     harness_operation::validate(db, event).await?;
-    let canonical_tail = last_sequence(db).await?;
+    let canonical_tail = match verified_tail {
+        Some(tail) => Some(tail),
+        None => last_sequence(db).await?,
+    };
     validate_append_identity(event, canonical_tail)?;
     Box::pin(crate::turn_continuation::validate_member_result(db, event)).await?;
     Box::pin(crate::turn_continuation::validate_append(db, event)).await?;
     crate::durable_interaction::validate_append(db, event).await?;
     crate::submission::validate_activation(db, event).await?;
+    if verified_tail.is_some() {
+        return Ok(());
+    }
     validate_model_context_precondition(
         db,
         event,

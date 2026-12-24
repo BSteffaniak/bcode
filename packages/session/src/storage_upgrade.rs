@@ -3,11 +3,11 @@
 //! Schema steps only add, and extension projections catch up from their own checkpoints, so
 //! neither records a storage feature: upgrading never narrows which builds can use a session.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_session_models::SessionEvent;
 use switchy::database::schema::{Column, CreateIndexStatement, CreateTableStatement, alter_table};
-use switchy::database::{Database, DatabaseValue, query::FilterableQuery as _};
+use switchy::database::{Database, DatabaseValue, Row, query::FilterableQuery as _};
 
 use crate::db::{SessionDbError, SessionDbResult};
 use crate::db_event_store::{last_sequence, seq_to_value};
@@ -222,15 +222,43 @@ pub(crate) struct Checkpoint {
 }
 
 async fn checkpoint(db: &dyn Database, id: &str) -> SessionDbResult<Option<Checkpoint>> {
-    let Some(row) = db
-        .select(CHECKPOINT_TABLE)
+    db.select(CHECKPOINT_TABLE)
         .columns(&["last_event_seq", "projection_version"])
         .where_eq("projection_name", id)
         .execute_first(db)
         .await?
-    else {
-        return Ok(None);
-    };
+        .as_ref()
+        .map(checkpoint_from_row)
+        .transpose()
+}
+
+/// Every projection's checkpoint, by projection id.
+async fn checkpoints(
+    db: &dyn Database,
+    projections: &[&dyn ExtensionProjection],
+) -> SessionDbResult<BTreeMap<String, Checkpoint>> {
+    db.select(CHECKPOINT_TABLE)
+        .columns(&["projection_name", "last_event_seq", "projection_version"])
+        .where_in(
+            "projection_name",
+            projections
+                .iter()
+                .map(|projection| DatabaseValue::String(projection.id().to_owned()))
+                .collect::<Vec<_>>(),
+        )
+        .execute(db)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                required_string(row, "projection_name")?,
+                checkpoint_from_row(row)?,
+            ))
+        })
+        .collect()
+}
+
+fn checkpoint_from_row(row: &Row) -> SessionDbResult<Checkpoint> {
     let integer = |column: &str| {
         row.get(column)
             .and_then(|value| value.as_i64())
@@ -239,14 +267,14 @@ async fn checkpoint(db: &dyn Database, id: &str) -> SessionDbResult<Option<Check
             })
     };
     let last = integer("last_event_seq")?;
-    Ok(Some(Checkpoint {
+    Ok(Checkpoint {
         last_event_seq: u64::try_from(last).ok(),
         version: u32::try_from(integer("projection_version")?).map_err(|_| {
             SessionDbError::InvalidRow {
                 column: "projection_version".to_owned(),
             }
         })?,
-    }))
+    })
 }
 
 /// The projection's checkpoint, when this session maintains this version of it.
@@ -374,7 +402,48 @@ pub async fn catch_up_extension_projections(
     Ok(projected)
 }
 
+/// Advance every projection's checkpoint to `sequence` in one statement.
+async fn advance_checkpoints(
+    db: &dyn Database,
+    projections: &[&dyn ExtensionProjection],
+    sequence: u64,
+) -> SessionDbResult<()> {
+    if projections.is_empty() {
+        return Ok(());
+    }
+    let updated_at_ms = bcode_session_models::current_unix_timestamp_ms();
+    let rows = projections
+        .iter()
+        .map(|projection| {
+            vec![
+                (
+                    "projection_name",
+                    DatabaseValue::String(projection.id().to_owned()),
+                ),
+                ("last_event_seq", seq_to_value(sequence)),
+                (
+                    "projection_version",
+                    DatabaseValue::Int64(i64::from(projection.version())),
+                ),
+                ("updated_at_ms", seq_to_value(updated_at_ms)),
+            ]
+        })
+        .collect();
+    let mut statement = db.upsert_multi(CHECKPOINT_TABLE);
+    statement
+        .values(rows)
+        .unique(vec![Box::new(switchy::database::query::identifier(
+            "projection_name",
+        ))]);
+    statement.execute(db).await?;
+    Ok(())
+}
+
 /// Apply an appended event to every extension projection, in the append transaction.
+///
+/// The checkpoints are read once and written once for all projections: this runs for every
+/// appended event, and each statement is a database round trip. No projection reads another's
+/// checkpoint while it projects.
 ///
 /// # Errors
 /// A projection whose checkpoint is not at the previous event (catch-up did not run), or
@@ -385,9 +454,9 @@ pub async fn project_extension_projections(
     event: &SessionEvent,
 ) -> SessionDbResult<()> {
     let previous = event.sequence.checked_sub(1);
+    let checkpoints = checkpoints(db, projections).await?;
     for projection in projections {
-        let current = checkpoint(db, projection.id()).await?;
-        match current {
+        match checkpoints.get(projection.id()) {
             Some(current)
                 if current.version == projection.version()
                     && current.last_event_seq == previous => {}
@@ -400,7 +469,6 @@ pub async fn project_extension_projections(
             }
         }
         projection.project(db, event).await?;
-        set_checkpoint(db, *projection, Some(event.sequence)).await?;
     }
-    Ok(())
+    advance_checkpoints(db, projections, event.sequence).await
 }

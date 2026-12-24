@@ -254,6 +254,22 @@ async fn an_extension_projection_backfills_then_catches_up_after_an_older_build_
         .await
         .unwrap();
     assert_eq!(logged(&db).await.last(), Some(&(second_tail + 1)));
+
+    // The checkpoint now names that event: it is not projected twice, and none is skipped.
+    let event = |sequence: i64| SessionEvent {
+        sequence: u64::try_from(sequence).unwrap(),
+        ..next.clone()
+    };
+    for refused in [second_tail + 1, second_tail + 3] {
+        assert!(matches!(
+            project_extension_projections(db.database(), &projections, &event(refused)).await,
+            Err(SessionDbError::ProjectionStale { .. })
+        ));
+    }
+    project_extension_projections(db.database(), &projections, &event(second_tail + 2))
+        .await
+        .unwrap();
+    assert_eq!(logged(&db).await, (0..=second_tail + 2).collect::<Vec<_>>());
 }
 
 #[tokio::test]
