@@ -17,6 +17,9 @@ pub struct MachinesConfig {
     pub size: Option<String>,
     /// Hours until a machine stops by itself.
     pub hours: Option<f64>,
+    /// Bcode for machines that come without it: a Linux program, or a release archive. By default
+    /// the published release.
+    pub bcode: Option<PathBuf>,
     /// Files and directories to copy, relative to the home directory here and there.
     pub files: Vec<String>,
     /// Whether commits made on a machine carry the author of this one.

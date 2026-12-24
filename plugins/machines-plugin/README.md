@@ -21,9 +21,14 @@ bcode machine delete work
 Any number of machines can run at once. What an agent does there, including how it uses Git, is
 decided by its instructions and that machine's Bcode permissions. This plugin prescribes nothing.
 
+A machine that comes without Bcode gets it in `create` and `setup`: the published Linux release of
+your version, checked against its checksum, or the newest release when yours is not published. To use
+your own build instead, set `bcode` below to a Linux program or release archive.
+
 ## Prepared machines
 
-A provider's plain system has no Bcode. Prepare one machine, stop it, and copy it:
+To start with more than Bcode, such as tools and finished builds, prepare one machine, stop it, and
+copy it:
 
 ```text
 bcode machine create base --plain --no-setup --hours 4
@@ -46,9 +51,10 @@ permissions. Leave out anything that holds a credential.
 ```toml
 [plugins.config."bcode.machines"]
 provider = "boat"     # needed only when several are ready
-copy_of = "base"      # default for `create`; `--plain` skips it
+copy_of = "base"      # default for `create`; `--plain` skips it, as does a machine that is gone
 size = "default"      # the provider's name
 hours = 2             # until a machine stops by itself
+bcode = "/home/me/bcode-linux"   # for machines without Bcode, instead of the release
 files = [".config/bcode/bcode.toml", ".claude/CLAUDE.md"]   # copied from your home directory
 git_author = true     # commits there carry your Git name and email
 claude = "subscription"   # or "broker" or "none"; see below

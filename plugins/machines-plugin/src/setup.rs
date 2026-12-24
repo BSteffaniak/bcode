@@ -1,7 +1,8 @@
-//! Preparing a machine: the user's files, its own broker identity, then the user's script.
+//! Preparing a machine: Bcode, the user's files, its own broker identity, then the user's script.
 use crate::{
     claude::{self, SignIn},
     config::{BrokerConfig, MachinesConfig},
+    install,
     providers::Provider,
 };
 use bcode_machine_models::Machine;
@@ -86,6 +87,8 @@ pub async fn prepare(
     config: &MachinesConfig,
     sign_in: Option<&SignIn>,
 ) -> Result<(), String> {
+    // The broker is set up with it.
+    install::ensure(provider, machine, config.bcode.as_deref()).await?;
     // Before anything adds its own settings beside those in the files.
     if !config.files.is_empty() {
         let files = home_paths(&config.files)?;

@@ -241,7 +241,11 @@ async fn create(
         claude_sign_in(claude, config)?
     };
     let lifetime_seconds = lifetime(hours.or(config.hours))?;
-    let source = copy_of.or_else(|| config.copy_of.clone().filter(|_| !plain));
+    let source = match (copy_of, &config.copy_of) {
+        (Some(source), _) => Some(source),
+        (None, Some(source)) if !plain => usual_source(providers, source).await?,
+        _ => None,
+    };
     let named = provider.as_deref().or(config.provider.as_deref());
     // A copy has to be made where the original is.
     let (provider, copy_of) = match source {
@@ -285,6 +289,20 @@ async fn create(
     }
     println!("{name}");
     Ok(())
+}
+
+/// The machine new ones usually copy, unless it is gone: providers delete those that stay off for
+/// long. While a provider cannot be asked, the name is kept and looking it up explains why.
+async fn usual_source(providers: &[Provider<'_>], source: &str) -> Result<Option<String>, String> {
+    let known = all_machines(providers).await?;
+    let gone = !known.iter().any(|(_, machine)| machine.name == source)
+        && providers
+            .iter()
+            .all(|provider| provider.info.problem.is_none());
+    if gone {
+        eprintln!("{source}, which new machines copy, no longer exists; starting without it");
+    }
+    Ok((!gone).then(|| source.to_owned()))
 }
 
 /// Wait until the machine is ready to use.

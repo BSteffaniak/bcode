@@ -9,6 +9,7 @@
 mod claude;
 pub mod cli;
 mod config;
+mod install;
 mod providers;
 mod setup;
 
