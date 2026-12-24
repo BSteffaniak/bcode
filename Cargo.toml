@@ -594,7 +594,7 @@ reqwest = { version = "0.12.24", default-features = false, features = [
 resvg = { version = "0.47.0", default-features = false }
 rpassword = { version = "7.4.0", default-features = false }
 rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
-rusqlite = { version = "=0.32.1", default-features = false, features = [
+rusqlite = { version = "0.43.0", default-features = false, features = [
     "backup",
     "bundled",
 ] }
