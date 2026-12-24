@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Marks the sandboxes made through this provider; it never touches others.
-const LABEL: (&str, &str) = ("bcode", "machine");
+const LABEL: (&str, &str) = ("machine", "managed");
 const NOT_FOUND: &str = "machine_not_found";
 
 /// Why an operation failed.
@@ -326,8 +326,8 @@ mod tests {
     const INFO: &str = r#"
 case "$1" in
 info) case "$2" in
-  bx_mine) echo '{"sandbox":{"id":"bx_mine","name":"work","state":"idle","hydrated":true,"archiveAfter":"2026-12-24T00:14:26.369Z","type":"small","labels":{"bcode":"machine"}}}';;
-  bx_copy) echo '{"sandbox":{"id":"bx_copy","name":"copy","state":"idle","hydrated":false,"labels":{"bcode":"machine"}}}';;
+  bx_mine) echo '{"sandbox":{"id":"bx_mine","name":"work","state":"idle","hydrated":true,"archiveAfter":"2026-12-24T00:14:26.369Z","type":"small","labels":{"machine":"managed"}}}';;
+  bx_copy) echo '{"sandbox":{"id":"bx_copy","name":"copy","state":"idle","hydrated":false,"labels":{"machine":"managed"}}}';;
   bx_other) echo '{"sandbox":{"id":"bx_other","name":"personal","state":"idle","labels":{}}}';;
   *) echo '{"code":"not_found","error":"not found (404)","event":"error","status":404}'; exit 1;;
   esac;;
@@ -354,7 +354,7 @@ esac"#;
         assert_eq!(machine.stops_at, Some(1_798_071_266));
         assert_eq!(
             calls(&directory)[0],
-            "new --count 1 --name work --no-env --ttl 60 --label bcode=machine --json"
+            "new --count 1 --name work --no-env --ttl 60 --label machine=managed --json"
         );
     }
 
@@ -366,7 +366,7 @@ esac"#;
         let calls = calls(&directory);
         assert_eq!(
             calls[1],
-            "fork bx_mine --no-env --ttl 60 --label bcode=machine --json"
+            "fork bx_mine --no-env --ttl 60 --label machine=managed --json"
         );
         assert_eq!(calls[2], "rename bx_copy work --json");
     }

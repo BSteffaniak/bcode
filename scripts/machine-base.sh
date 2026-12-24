@@ -95,6 +95,8 @@ install -m 755 target/debug/bcode "$HOME/.local/bin/bcode"
 # A new commit rebuilds the largest crates. With this state that takes seconds, not ten minutes.
 MACHINE_BASE_BUILD='' cargo clippy --locked --workspace --all-targets
 cd "$HOME/bmux"
+cargo build --locked -p bmux_cli
+install -m 755 target/debug/bmux "$HOME/.local/bin/bmux"
 cargo clippy --locked --workspace --all-targets
 
 # Downloaded archives are not needed once unpacked.

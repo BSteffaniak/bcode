@@ -4,8 +4,8 @@ Offers [boat.dev](https://boat.dev) machines to [`bcode machine`](../machines-pl
 uses the installed `boat` command and its sign-in: install it, run `boat login`, and restart the
 Bcode daemon if it was started without `boat` on its `PATH`.
 
-* Machines carry the label `bcode=machine`. Other sandboxes of the account are neither shown nor
-  changed.
+* Machines carry the label `machine=managed`, which `bmux machine` uses too, so both show the same
+  machines. Other sandboxes of the account are neither shown nor changed.
 * They are made with `--no-env`, so the account's stored secrets never reach them.
 * A copy is a fork. boat reports it ready while its disk is still arriving, when a build is far
   slower than on a finished one; Bcode waits for the disk.
