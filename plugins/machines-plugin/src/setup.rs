@@ -1,10 +1,14 @@
-//! Preparing a machine: its own broker identity, then the user's script.
+//! Preparing a machine: the user's files, its own broker identity, then the user's script.
 use crate::{
     config::{BrokerConfig, MachinesConfig},
     providers::Provider,
 };
 use bcode_machine_models::Machine;
-use std::{fmt::Write as _, process::Stdio};
+use std::{
+    fmt::Write as _,
+    path::{Component, Path},
+    process::Stdio,
+};
 use tokio::{io::AsyncWriteExt as _, process::Command};
 
 /// The machine's broker identity, on the machine.
@@ -80,6 +84,17 @@ pub async fn prepare(
     machine: &Machine,
     config: &MachinesConfig,
 ) -> Result<(), String> {
+    // Before anything adds its own settings beside those in the files.
+    if !config.files.is_empty() {
+        let files = home_paths(&config.files)?;
+        let home = std::env::home_dir().ok_or("the home directory is unknown")?;
+        let archive = archive(&home, &files).await?;
+        remote(provider, machine, &login(&unpack_command(&files)), &archive).await?;
+    }
+    if config.git_author {
+        let command = author_command(&author("name").await?, &author("email").await?);
+        remote(provider, machine, &login(&command), &[]).await?;
+    }
     if let Some(settings) = &config.broker {
         let mut credentials: Vec<_> = [&settings.claude, &settings.codex, &settings.github]
             .into_iter()
@@ -128,6 +143,79 @@ pub async fn disconnect(machine: &Machine, config: &MachinesConfig) -> Result<()
     }
 }
 
+/// Configured paths, which must stay inside the home directory.
+fn home_paths(files: &[String]) -> Result<Vec<&str>, String> {
+    files
+        .iter()
+        .map(|file| {
+            let path = file.strip_prefix("~/").unwrap_or(file);
+            let inside = Path::new(path)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)));
+            if inside && !path.is_empty() && !path.starts_with('-') {
+                Ok(path)
+            } else {
+                Err(format!(
+                    "`files` takes paths in the home directory, not {file}"
+                ))
+            }
+        })
+        .collect()
+}
+
+/// Pack files with the contents of what they link to.
+async fn archive(home: &Path, files: &[&str]) -> Result<Vec<u8>, String> {
+    let output = Command::new("tar")
+        .arg("-C")
+        .arg(home)
+        .args(["-chf", "-"])
+        .args(files)
+        // Without it macOS adds files that hold its own attributes.
+        .env("COPYFILE_DISABLE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| format!("could not run tar: {error}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(format!(
+            "could not read the configured files: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// A configuration manager's files are read-only, which would stop the next copy and every edit.
+fn unpack_command(files: &[&str]) -> String {
+    let files: Vec<_> = files.iter().map(|file| quote(file)).collect();
+    let writable = format!("chmod -R u+w {}", files.join(" "));
+    format!("cd && {{ {writable} 2>/dev/null; tar -xf - && {writable}; }}")
+}
+
+async fn author(part: &str) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(["config", "--global", "--includes", "--get"])
+        .arg(format!("user.{part}"))
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| format!("could not run git: {error}"))?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if value.is_empty() {
+        return Err(format!("Git has no global user.{part} to copy"));
+    }
+    Ok(value)
+}
+
+fn author_command(name: &str, email: &str) -> String {
+    format!(
+        "git config --global user.name {} && git config --global user.email {}",
+        quote(name),
+        quote(email)
+    )
+}
+
 fn init_command(url: &str, name: &str) -> String {
     format!(
         "umask 077 && mkdir -p \"$HOME/.config/bcode\" && rm -f {IDENTITY} && \
@@ -171,6 +259,56 @@ mod tests {
             let nested = login(&format!("printf %s {}", quote(word)));
             assert_eq!(shell(&nested), word);
         }
+    }
+
+    #[test]
+    fn copied_files_stay_in_the_home_directory() {
+        let paths = |file: &str| home_paths(&[file.to_owned()]).map(|paths| paths.join(","));
+        assert_eq!(
+            paths("~/.claude/CLAUDE.md").as_deref(),
+            Ok(".claude/CLAUDE.md")
+        );
+        assert_eq!(paths(".config/bcode").as_deref(), Ok(".config/bcode"));
+        for file in ["", "~/", "/etc/passwd", "../x", "a/../../x", "-T"] {
+            assert!(paths(file).is_err(), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn files_are_copied_again_even_when_they_are_read_only_links() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let directory = tempfile::tempdir().expect("directory");
+        let (here, there) = (
+            directory.path().join("here"),
+            directory.path().join("there"),
+        );
+        std::fs::create_dir_all(here.join("it's")).expect("here");
+        std::fs::create_dir(&there).expect("there");
+        let managed = directory.path().join("managed");
+        symlink(&managed, here.join("it's/config")).expect("link");
+        let files = ["it's"];
+        for contents in ["one", "two"] {
+            let _ = std::fs::remove_file(&managed);
+            std::fs::write(&managed, contents).expect("write");
+            let read_only = std::fs::Permissions::from_mode(0o444);
+            std::fs::set_permissions(&managed, read_only).expect("mode");
+            let packed = archive(&here, &files).await.expect("archive");
+            let mut unpacking = Command::new("sh")
+                .args(["-c", &unpack_command(&files)])
+                .env("HOME", &there)
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("shell");
+            let mut input = unpacking.stdin.take().expect("input");
+            input.write_all(&packed).await.expect("send");
+            drop(input);
+            assert!(unpacking.wait().await.expect("wait").success());
+            let copy = there.join("it's/config");
+            assert_eq!(std::fs::read_to_string(&copy).expect("copy"), contents);
+            let mode = std::fs::symlink_metadata(&copy).expect("metadata");
+            assert!(mode.is_file() && !mode.permissions().readonly());
+        }
+        assert!(archive(&here, &["missing"]).await.is_err());
     }
 
     #[test]

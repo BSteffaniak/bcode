@@ -16,6 +16,10 @@ pub struct MachinesConfig {
     pub size: Option<String>,
     /// Hours until a machine stops by itself.
     pub hours: Option<f64>,
+    /// Files and directories to copy, relative to the home directory here and there.
+    pub files: Vec<String>,
+    /// Whether commits made on a machine carry the author of this one.
+    pub git_author: bool,
     /// Local shell script to run on each new machine.
     pub setup: Option<PathBuf>,
     /// Gives each new machine its own access to the owner's auth broker.

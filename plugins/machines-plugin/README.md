@@ -40,7 +40,8 @@ Do not sign in on a machine you copy: whatever is on its disk is copied too.
 
 ## Configuration
 
-Everything is optional.
+Everything is optional. `files` is how a machine's agents get your instructions, skills and Bcode
+permissions. Leave out anything that holds a credential.
 
 ```toml
 [plugins.config."bcode.machines"]
@@ -48,6 +49,8 @@ provider = "boat"     # needed only when several are ready
 copy_of = "base"      # default for `create`; `--plain` skips it
 size = "default"      # the provider's name
 hours = 2             # until a machine stops by itself
+files = [".config/bcode/bcode.toml", ".claude/CLAUDE.md"]   # copied from your home directory
+git_author = true     # commits there carry your Git name and email
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
 
 [plugins.config."bcode.machines".broker]
