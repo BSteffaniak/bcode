@@ -1,5 +1,6 @@
 //! The `bcode machine` commands.
 use crate::{
+    claude::{self, ClaudeSignIn, SignIn},
     config::MachinesConfig,
     providers::{self, Provider},
     setup,
@@ -77,7 +78,20 @@ enum Operation {
     /// Stop a machine. Its disk is kept.
     Stop { name: String },
     /// Set a machine up again, giving it a new identity at the broker.
-    Setup { name: String },
+    Setup {
+        name: String,
+        /// What Claude Code signs in with there.
+        #[arg(long, value_name = "SIGN_IN")]
+        claude: Option<ClaudeSignIn>,
+    },
+    /// Save a token for your Claude subscription, which new machines then sign in with.
+    ///
+    /// Runs `claude setup-token`, or reads a token from standard input when it is piped in.
+    ClaudeToken {
+        /// Delete the saved token. Machines that have it keep it.
+        #[arg(long)]
+        forget: bool,
+    },
     /// End a machine's access and delete it with its disk.
     Delete { name: String },
 }
@@ -100,6 +114,9 @@ struct Create {
     /// Hours until it stops by itself [default: 2].
     #[arg(long)]
     hours: Option<f64>,
+    /// What Claude Code signs in with there [default: a saved token, else the broker].
+    #[arg(long, value_name = "SIGN_IN", conflicts_with = "no_setup")]
+    claude: Option<ClaudeSignIn>,
     /// Leave the machine as the provider made it.
     #[arg(long)]
     no_setup: bool,
@@ -109,7 +126,7 @@ struct Create {
 #[must_use]
 pub fn registration() -> StaticCliRegistration {
     StaticCliRegistration {
-        requires_daemon: |_| true,
+        requires_daemon: |matches| matches.subcommand_name() != Some("claude-token"),
         command: Cli::command,
         invoke,
         invoke_with_execution: None,
@@ -125,6 +142,11 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
 }
 
 async fn run(command: Operation) -> Result<(), String> {
+    match command {
+        Operation::ClaudeToken { forget: true } => return claude::forget_token(),
+        Operation::ClaudeToken { forget: false } => return claude::save_token().await,
+        _ => {}
+    }
     let config = MachinesConfig::load()?;
     // Nothing here submits model work, so the caller's account selection is irrelevant.
     let client = BcodeClient::default_endpoint_without_runtime_context();
@@ -163,10 +185,13 @@ async fn run(command: Operation) -> Result<(), String> {
             let (provider, machine) = find(&providers, &name).await?;
             provider.stop(&machine.id).await.map(drop)
         }
-        Operation::Setup { name } => {
+        Operation::Setup { name, claude } => {
+            let sign_in = claude_sign_in(claude, &config)?;
             let (provider, machine) = find(&providers, &name).await?;
-            setup::prepare(provider, &machine, &config).await
+            setup::prepare(provider, &machine, &config, sign_in.as_ref()).await
         }
+        // Handled above: it needs neither providers nor a daemon.
+        Operation::ClaudeToken { .. } => Ok(()),
         Operation::Delete { name } => {
             let (provider, machine) = find(&providers, &name).await?;
             // Access ends first, so that a failed deletion cannot leave a machine signed in.
@@ -174,6 +199,23 @@ async fn run(command: Operation) -> Result<(), String> {
             provider.delete(&machine.id).await
         }
     }
+}
+
+/// Read the token only for machines that may use it.
+fn claude_sign_in(
+    choice: Option<ClaudeSignIn>,
+    config: &MachinesConfig,
+) -> Result<Option<SignIn>, String> {
+    let choice = choice.or(config.claude);
+    let token = match choice {
+        None | Some(ClaudeSignIn::Subscription) => claude::saved_token()?,
+        Some(ClaudeSignIn::Broker | ClaudeSignIn::None) => None,
+    };
+    let broker = config
+        .broker
+        .as_ref()
+        .is_some_and(|broker| broker.claude.is_some());
+    claude::choose(choice, token, broker)
 }
 
 async fn create(
@@ -188,9 +230,16 @@ async fn create(
         provider,
         size,
         hours,
+        claude,
         no_setup,
     } = arguments;
     check_name(&name)?;
+    // A missing credential shows before there is a machine.
+    let sign_in = if no_setup {
+        None
+    } else {
+        claude_sign_in(claude, config)?
+    };
     let lifetime_seconds = lifetime(hours.or(config.hours))?;
     let source = copy_of.or_else(|| config.copy_of.clone().filter(|_| !plain));
     let named = provider.as_deref().or(config.provider.as_deref());
@@ -225,7 +274,7 @@ async fn create(
     let machine = provider.create(request).await?;
     let machine = wait(provider, machine).await?;
     if !no_setup {
-        setup::prepare(provider, &machine, config)
+        setup::prepare(provider, &machine, config, sign_in.as_ref())
             .await
             .map_err(|error| {
                 format!(
@@ -519,6 +568,14 @@ mod tests {
         assert_eq!(command_line(&["ls | wc".into()]), "ls | wc");
         assert!(parse(&["run", "box"]).is_err());
         assert!(parse(&["create", "box", "--plain", "--copy-of", "base"]).is_err());
+        assert!(matches!(
+            parse(&["create", "box", "--claude", "subscription"]),
+            Ok(Operation::Create(Create {
+                claude: Some(ClaudeSignIn::Subscription),
+                ..
+            }))
+        ));
+        assert!(parse(&["create", "box", "--claude", "broker", "--no-setup"]).is_err());
     }
 
     #[test]

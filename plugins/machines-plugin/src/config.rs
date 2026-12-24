@@ -1,4 +1,5 @@
 //! `[plugins.config."bcode.machines"]`. Every setting is optional.
+use crate::claude::ClaudeSignIn;
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -20,6 +21,8 @@ pub struct MachinesConfig {
     pub files: Vec<String>,
     /// Whether commits made on a machine carry the author of this one.
     pub git_author: bool,
+    /// What Claude Code signs in with. By default a saved subscription token, else the broker.
+    pub claude: Option<ClaudeSignIn>,
     /// Local shell script to run on each new machine.
     pub setup: Option<PathBuf>,
     /// Gives each new machine its own access to the owner's auth broker.

@@ -1,5 +1,6 @@
 //! Preparing a machine: the user's files, its own broker identity, then the user's script.
 use crate::{
+    claude::{self, SignIn},
     config::{BrokerConfig, MachinesConfig},
     providers::Provider,
 };
@@ -83,6 +84,7 @@ pub async fn prepare(
     provider: &Provider<'_>,
     machine: &Machine,
     config: &MachinesConfig,
+    sign_in: Option<&SignIn>,
 ) -> Result<(), String> {
     // Before anything adds its own settings beside those in the files.
     if !config.files.is_empty() {
@@ -95,16 +97,31 @@ pub async fn prepare(
         let command = author_command(&author("name").await?, &author("email").await?);
         remote(provider, machine, &login(&command), &[]).await?;
     }
-    if let Some(settings) = &config.broker {
-        let mut credentials: Vec<_> = [&settings.claude, &settings.codex, &settings.github]
-            .into_iter()
-            .flatten()
-            .collect();
-        credentials.sort();
-        credentials.dedup();
-        if credentials.is_empty() {
-            return Err("the broker settings name no credential to use".to_owned());
-        }
+    if let Some(sign_in) = sign_in {
+        claude::apply(provider, machine, sign_in).await?;
+    }
+    if let Some(settings) = &config.broker
+        && [&settings.claude, &settings.codex, &settings.github]
+            .iter()
+            .all(|credential| credential.is_none())
+    {
+        return Err("the broker settings name no credential to use".to_owned());
+    }
+    // The broker gives a machine only what the machine uses.
+    let claude = config
+        .broker
+        .as_ref()
+        .and_then(|settings| settings.claude.as_ref())
+        .filter(|_| sign_in == Some(&SignIn::Broker));
+    let mut credentials: Vec<_> = config
+        .broker
+        .iter()
+        .flat_map(|settings| [claude, settings.codex.as_ref(), settings.github.as_ref()])
+        .flatten()
+        .collect();
+    credentials.sort();
+    credentials.dedup();
+    if let Some(settings) = config.broker.as_ref().filter(|_| !credentials.is_empty()) {
         let output = remote(
             provider,
             machine,
@@ -123,7 +140,7 @@ pub async fn prepare(
             arguments.extend(["--daily-tokens", limit]);
         }
         broker(config, &arguments).await?;
-        let connect = connect_command(settings);
+        let connect = connect_command(settings, claude);
         remote(provider, machine, &login(&connect), &[]).await?;
     }
     if let Some(script) = &config.setup {
@@ -225,12 +242,12 @@ fn init_command(url: &str, name: &str) -> String {
     )
 }
 
-fn connect_command(settings: &BrokerConfig) -> String {
+fn connect_command(settings: &BrokerConfig, claude: Option<&String>) -> String {
     let mut command = format!("bcode auth-broker connect --device {IDENTITY}");
     for (option, credential) in [
-        ("--claude", &settings.claude),
-        ("--codex", &settings.codex),
-        ("--github", &settings.github),
+        ("--claude", claude),
+        ("--codex", settings.codex.as_ref()),
+        ("--github", settings.github.as_ref()),
     ] {
         if let Some(credential) = credential {
             let _ = write!(command, " {option} {}", quote(credential));
@@ -321,10 +338,12 @@ mod tests {
             github: None,
             daily_tokens: None,
         };
-        assert!(connect_command(&settings).ends_with(".json\" --claude 'plan'"));
-        settings.claude = None;
+        let claude = settings.claude.clone();
+        assert!(connect_command(&settings, claude.as_ref()).ends_with(".json\" --claude 'plan'"));
         settings.codex = Some("chat gpt".into());
         settings.github = Some("git".into());
-        assert!(connect_command(&settings).ends_with(".json\" --codex 'chat gpt' --github 'git'"));
+        assert!(
+            connect_command(&settings, None).ends_with(".json\" --codex 'chat gpt' --github 'git'")
+        );
     }
 }

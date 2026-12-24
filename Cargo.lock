@@ -3046,6 +3046,7 @@ dependencies = [
  "bmux_plugin_sdk",
  "clap",
  "futures-util",
+ "rpassword",
  "serde",
  "serde_json",
  "tempfile",

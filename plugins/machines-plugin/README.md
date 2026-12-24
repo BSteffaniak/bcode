@@ -51,6 +51,7 @@ size = "default"      # the provider's name
 hours = 2             # until a machine stops by itself
 files = [".config/bcode/bcode.toml", ".claude/CLAUDE.md"]   # copied from your home directory
 git_author = true     # commits there carry your Git name and email
+claude = "subscription"   # or "broker" or "none"; see below
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
 
 [plugins.config."bcode.machines".broker]
@@ -66,6 +67,26 @@ With a [broker](../auth-broker-plugin/README.md), `create` gives each machine it
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
 lasting credential. The broker lists it under its provider's identifier, as in `list --json`. `delete` ends its access first. `setup` repeats all of this with a new
 identity, for example after a failure.
+
+## Claude Code on your subscription
+
+A Claude subscription cannot go through the broker. Save a token for it once instead:
+
+```text
+bcode machine claude-token
+```
+
+This runs `claude setup-token`, which signs in with your browser, and saves the token it prints for
+you in `claude-token` in Bcode's configuration directory. From then on `create` and `setup` put it
+in Claude Code's settings on each machine, and Claude Code is signed in there, in Bcode and outside
+it. The token lasts a year and any number of machines can use it at once.
+
+* Without a choice, a saved token comes before the broker's `claude` credential. Codex and Git still
+  use the broker. `claude` in the configuration, or `--claude` for one machine, decides otherwise.
+* The machine holds the token itself, so every agent and program there can read it and use your
+  plan. Deleting the machine does not end the token.
+* `claude-token --forget` deletes the saved copy only. Repeat `setup` with `--claude none` to take
+  it off a machine.
 
 ## Adding a service
 

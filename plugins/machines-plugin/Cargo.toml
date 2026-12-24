@@ -22,13 +22,14 @@ bcode_session_models = { workspace = true }
 bmux_plugin_sdk      = { workspace = true }
 clap                 = { workspace = true, features = ["derive", "std"] }
 futures-util         = { workspace = true }
+rpassword            = { workspace = true }
 serde                = { workspace = true, features = ["derive", "std"] }
 serde_json           = { workspace = true }
+tempfile             = { workspace = true }
 tokio                = { workspace = true, features = ["io-util", "process", "time"] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
-tokio    = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
