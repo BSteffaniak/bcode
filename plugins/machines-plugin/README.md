@@ -7,6 +7,8 @@ bundled. Both plugins can be disabled, and nothing else depends on them.
 ```text
 bcode machine create work            # create, wait, set up
 bcode machine open work bcode        # Bcode on the machine, in this terminal
+bcode machine sessions               # what runs where, on every running machine
+bcode machine open work --session ID # continue one of them
 bcode machine run work -- cargo test # one command; its input and output pass through
 bcode machine shell work
 bcode machine list

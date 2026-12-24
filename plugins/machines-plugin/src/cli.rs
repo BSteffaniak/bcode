@@ -7,6 +7,7 @@ use crate::{
 use bcode_client::BcodeClient;
 use bcode_machine_models::{Machine, MachineCreateRequest, MachineState};
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
+use bcode_session_models::{SessionId, SessionSummary};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{
     fmt::Write as _,
@@ -17,6 +18,8 @@ const DEFAULT_HOURS: f64 = 2.0;
 const POLL: Duration = Duration::from_secs(3);
 /// Copying a large disk takes minutes.
 const START_LIMIT: Duration = Duration::from_mins(20);
+/// Listing starts a machine's daemon when it is not running yet.
+const SESSIONS_LIMIT: Duration = Duration::from_mins(1);
 
 #[derive(Debug, Parser)]
 #[command(name = "machine", about = "Run Bcode on remote machines")]
@@ -39,6 +42,16 @@ enum Operation {
         name: String,
         /// Directory on the machine.
         directory: Option<String>,
+        /// Continue this session, as shown by `sessions`.
+        #[arg(long, conflicts_with = "directory")]
+        session: Option<SessionId>,
+    },
+    /// Show the sessions on running machines, newest first.
+    Sessions {
+        /// Only this machine.
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Open a shell on a machine.
     Shell { name: String },
@@ -119,8 +132,13 @@ async fn run(command: Operation) -> Result<(), String> {
     match command {
         Operation::Create(arguments) => create(&providers, &config, arguments).await,
         Operation::List { json } => list(&providers, json).await,
-        Operation::Open { name, directory } => {
-            let command = open_command(directory.as_deref());
+        Operation::Sessions { name, json } => sessions(&providers, name.as_deref(), json).await,
+        Operation::Open {
+            name,
+            directory,
+            session,
+        } => {
+            let command = open_command(directory.as_deref(), session);
             attach(&providers, &name, true, Some(&command)).await
         }
         Operation::Shell { name } => attach(&providers, &name, true, None).await,
@@ -245,7 +263,10 @@ async fn wait(provider: &Provider<'_>, mut machine: Machine) -> Result<Machine, 
     }
 }
 
-async fn list(providers: &[Provider<'_>], json: bool) -> Result<(), String> {
+/// The machines of every ready provider. The others' problems are shown.
+async fn all_machines<'a, 'b>(
+    providers: &'b [Provider<'a>],
+) -> Result<Vec<(&'b Provider<'a>, Machine)>, String> {
     let mut machines = Vec::new();
     for provider in providers {
         if let Some(problem) = &provider.info.problem {
@@ -253,15 +274,20 @@ async fn list(providers: &[Provider<'_>], json: bool) -> Result<(), String> {
             continue;
         }
         for machine in provider.machines().await? {
-            machines.push((provider.info.provider_id.clone(), machine));
+            machines.push((provider, machine));
         }
     }
+    Ok(machines)
+}
+
+async fn list(providers: &[Provider<'_>], json: bool) -> Result<(), String> {
+    let machines = all_machines(providers).await?;
     if json {
         let machines: Vec<_> = machines
             .iter()
-            .map(
-                |(provider, machine)| serde_json::json!({"provider": provider, "machine": machine}),
-            )
+            .map(|(provider, machine)| {
+                serde_json::json!({"provider": provider.info.provider_id, "machine": machine})
+            })
             .collect();
         println!(
             "{}",
@@ -269,7 +295,12 @@ async fn list(providers: &[Provider<'_>], json: bool) -> Result<(), String> {
         );
     } else {
         for (provider, machine) in machines {
-            println!("{}\t{provider}\t{}", machine.name, status(&machine));
+            println!(
+                "{}\t{}\t{}",
+                machine.name,
+                provider.info.provider_id,
+                status(&machine)
+            );
         }
     }
     Ok(())
@@ -332,11 +363,82 @@ async fn attach(
     }
 }
 
-fn open_command(directory: Option<&str>) -> String {
-    setup::login(&directory.map_or_else(
-        || "exec bcode".to_owned(),
-        |directory| format!("cd {} && exec bcode", setup::quote(directory)),
-    ))
+fn open_command(directory: Option<&str>, session: Option<SessionId>) -> String {
+    setup::login(&match (directory, session) {
+        (_, Some(session)) => format!("exec bcode attach {session}"),
+        (Some(directory), None) => format!("cd {} && exec bcode", setup::quote(directory)),
+        (None, None) => "exec bcode".to_owned(),
+    })
+}
+
+/// Ask every running machine at once. One that does not answer hides none of the others.
+async fn sessions(
+    providers: &[Provider<'_>],
+    name: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
+    let machines = match name {
+        Some(name) => vec![find(providers, name).await?],
+        None => all_machines(providers).await?,
+    };
+    if let (Some(name), [(_, machine)]) = (name, &machines[..])
+        && machine.state != MachineState::Running
+    {
+        return Err(format!("{name} is {}", status(machine)));
+    }
+    let command = setup::login("bcode session list --all-directories --json");
+    let asked = machines
+        .iter()
+        .filter(|(_, machine)| machine.state == MachineState::Running)
+        .map(async |(provider, machine)| {
+            let answer = setup::remote(provider, machine, &command, &[]);
+            let answer = tokio::time::timeout(SESSIONS_LIMIT, answer)
+                .await
+                .unwrap_or_else(|_| Err("did not answer".to_owned()));
+            (&*machine.name, answer)
+        });
+    let mut found = Vec::new();
+    for (machine, answer) in futures_util::future::join_all(asked).await {
+        match answer {
+            Ok(output) => found.extend(summaries(&output).map(|session| (machine, session))),
+            Err(error) if name.is_some() => return Err(error),
+            Err(error) => eprintln!("{machine}: {error}"),
+        }
+    }
+    found.sort_by_key(|(_, session)| std::cmp::Reverse(session.updated_at_ms));
+    if json {
+        let found: Vec<_> = found
+            .iter()
+            .map(|(machine, session)| serde_json::json!({"machine": machine, "session": session}))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&found).map_err(|error| error.to_string())?
+        );
+    } else {
+        for (machine, session) in found {
+            println!(
+                "{machine}\t{}\t{}\t{}",
+                session.id,
+                printable(&session.working_directory.to_string_lossy()),
+                printable(session.display_title())
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The sessions among a machine's output lines, without those its own pickers hide.
+fn summaries(output: &str) -> impl Iterator<Item = SessionSummary> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<SessionSummary>(line).ok())
+        .filter(SessionSummary::is_picker_visible)
+}
+
+/// Text from a machine must not control this terminal.
+fn printable(text: &str) -> String {
+    text.replace(char::is_control, " ")
 }
 
 /// One argument is a command line already; several are words, which keep their boundaries.
@@ -416,6 +518,29 @@ mod tests {
         assert_eq!(command_line(&["ls | wc".into()]), "ls | wc");
         assert!(parse(&["run", "box"]).is_err());
         assert!(parse(&["create", "box", "--plain", "--copy-of", "base"]).is_err());
+    }
+
+    #[test]
+    fn a_session_is_opened_by_its_identifier() {
+        let id = SessionId::new();
+        let parsed = parse(&["open", "box", "--session", &id.to_string()]);
+        assert!(matches!(parsed, Ok(Operation::Open { session: Some(found), .. }) if found == id));
+        assert!(open_command(None, Some(id)).contains(&format!("exec bcode attach {id}")));
+        assert!(parse(&["open", "box", "--session", "x; reboot"]).is_err());
+    }
+
+    #[test]
+    fn sessions_are_found_between_other_output() {
+        let id = SessionId::new();
+        let session = serde_json::json!({
+            "id": id, "name": "a\u{1b}[2Jb", "client_count": 0,
+            "created_at_ms": 1, "updated_at_ms": 2, "added_later": true
+        });
+        let output = format!("Welcome!\n{session}\n{{}}\n");
+        let found: Vec<_> = summaries(&output).collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, id);
+        assert_eq!(printable(found[0].display_title()), "a [2Jb");
     }
 
     #[test]
