@@ -673,7 +673,7 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
                 "timed_out": response.timed_out,
                 "children": [],
                 "next": if response.user_waiting {
-                    "Returned early: the user sent a message, which follows. Handle it first. The children keep running, and their results are reported to you, so waiting again is not necessary."
+                    "Returned early: a message from the user or the coordinating agent follows. Handle it first. The children keep running, and their results are reported to you, so waiting again is not necessary."
                 } else if response.timed_out {
                     "No child reached the condition before the deadline. Waiting again is not necessary: do other work, or end your reply; the turn stays open without cost and each child's result is reported to you when it settles."
                 } else {

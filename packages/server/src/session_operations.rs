@@ -469,6 +469,10 @@ pub async fn submit_turn_with_runtime_context(
             .await
             .map_err(SubmitTurnError::Admission)?,
     );
+    // A turn an earlier daemon left unfinished holds the queue, and nobody may ever attach to
+    // this session to have it settled; its new input would wait forever. Does nothing while a
+    // turn is live.
+    super::recover_abandoned_session_runtime_work_best_effort(state, session_id).await;
     let admission_lock = super::turn_admission_lock(state, session_id).await;
     let admission_guard = admission_lock.lock().await;
     let (admission, user_event) = Box::pin(super::admit_turn_inner(

@@ -1723,9 +1723,9 @@ async fn wait(
         let (summaries, observations) =
             observe_targets(state, caller.session_id, &mut targets).await;
         let satisfied = wait_satisfied(input.until, &summaries);
-        // A wait must not keep the user's message from the turn.
+        // A wait must not keep a message from the user or the coordinator from the turn.
         let user_waiting =
-            !satisfied && crate::open_work::user_input_waiting(state, caller.session_id).await;
+            !satisfied && crate::open_work::directions_waiting(state, caller.session_id).await;
         if satisfied || user_waiting || Instant::now() >= deadline {
             record_observations(state, caller.session_id, observations).await;
             let lanes =
@@ -2339,6 +2339,15 @@ async fn pending_interactions(
     pending
 }
 
+/// Whether a daemon that is gone left the child's turn unfinished, with nothing continuing it.
+async fn cut_off(state: &ServerState, child: SessionId) -> bool {
+    crate::submission_recovery::status(state, child)
+        .await
+        .is_ok_and(|queue| {
+            queue.blocker == Some(bcode_session_models::SubmissionQueueBlocker::InterruptedTurn)
+        })
+}
+
 /// Bounded, non-mutating summary of one delegated child.
 pub async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChildSummary {
     summarize_with_outcome(state, child).await.0
@@ -2368,6 +2377,15 @@ async fn summarize_with_outcome(
         refine_failure(NativeChildStatus::from_states(&activity.states), &latest)
     } else {
         NativeChildStatus::NeedsAttention
+    };
+    let status = if status == NativeChildStatus::Unknown && cut_off(state, child.id).await {
+        issue = Some(
+            "its last turn was cut off when Bcode stopped; harness.continue settles that turn and starts the next one"
+                .to_owned(),
+        );
+        NativeChildStatus::Interrupted
+    } else {
+        status
     };
     let outcome = match status {
         NativeChildStatus::NeedsAttention => state

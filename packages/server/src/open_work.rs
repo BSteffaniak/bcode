@@ -259,13 +259,13 @@ pub enum Stop {
     Cancelled,
 }
 
-/// Whether input of `target`'s live turn waits for its next round. With `from_user`, host
-/// notifications do not count.
+/// Whether input of `target`'s live turn waits for its next round. With `directions`, only
+/// messages from the user or the coordinating agent count, not host notifications.
 pub async fn steering_pending(
     state: &ServerState,
     session_id: SessionId,
     turn_id: &str,
-    from_user: bool,
+    directions: bool,
 ) -> bool {
     state
         .sessions
@@ -274,16 +274,33 @@ pub async fn steering_pending(
         .is_ok_and(|records| {
             records.iter().any(|record| {
                 matches!(record.submission.target, SubmissionTarget::Steering { .. })
-                    && !(from_user && record.submission.admission.origin.is_some())
+                    && !(directions
+                        && record
+                            .submission
+                            .admission
+                            .origin
+                            .as_ref()
+                            .is_some_and(|origin| {
+                                origin.producer != super::native_delegation::TURN_PRODUCER
+                            }))
             })
         })
 }
 
-/// Whether a message from the user waits for `session_id`'s live turn, so a tool that only waits
-/// should answer early.
-pub async fn user_input_waiting(state: &ServerState, session_id: SessionId) -> bool {
+/// Whether a message from the user or the coordinating agent waits for `session_id`'s live turn,
+/// so a tool that only waits for children should answer early.
+pub async fn directions_waiting(state: &ServerState, session_id: SessionId) -> bool {
     match state.session_current_turn(session_id).await {
         Some(turn) => steering_pending(state, session_id, &turn.turn_id, true).await,
+        None => false,
+    }
+}
+
+/// Whether any message waits for `session_id`'s live turn, reports of finished work included, so
+/// a tool that only waits for one job should answer early.
+pub async fn input_waiting(state: &ServerState, session_id: SessionId) -> bool {
+    match state.session_current_turn(session_id).await {
+        Some(turn) => steering_pending(state, session_id, &turn.turn_id, false).await,
         None => false,
     }
 }

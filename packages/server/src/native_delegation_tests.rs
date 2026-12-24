@@ -1536,3 +1536,139 @@ async fn only_delegated_children_answer_their_parent_agent() {
     assert_eq!(audience(fixture.parent.id).await, PromptAudience::User);
     drop(fixture);
 }
+
+/// Leave what a daemon that died during a tool call leaves in `child_id`: a started turn whose
+/// work is recorded as running, and no one running it.
+async fn leave_turn_cut_off(state: &ServerState, child_id: SessionId, turn_id: &str) {
+    let submission = bcode_session_models::SubmissionId("cut-off".into());
+    let sessions = &state.sessions;
+    sessions
+        .accept_submission(
+            child_id,
+            bcode_session_models::PromptSubmission {
+                id: submission.clone(),
+                client_id: ClientId::new(),
+                text: "watch the job".into(),
+                admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                target: bcode_session_models::SubmissionTarget::OwnTurn {
+                    turn_id: bcode_session_models::TurnId(turn_id.into()),
+                },
+                execution_descriptor: None,
+                redirected_from: None,
+                steering_refusal: None,
+            },
+        )
+        .await
+        .unwrap();
+    sessions
+        .activate_submission(child_id, submission)
+        .await
+        .unwrap();
+    let turn_work = WorkId::new("model_cut-off");
+    for (work_id, kind, label, parent) in [
+        (
+            turn_work.clone(),
+            RuntimeWorkKind::ModelTurn,
+            format!("model turn {turn_id}"),
+            None,
+        ),
+        (
+            WorkId::new("tool_call_job_wait"),
+            RuntimeWorkKind::Tool,
+            "shell.job".to_owned(),
+            Some(turn_work.clone()),
+        ),
+    ] {
+        sessions
+            .append_event(
+                child_id,
+                SessionEventKind::RuntimeWorkStarted {
+                    work_id,
+                    kind,
+                    label,
+                    tool_call_id: None,
+                    plugin_id: None,
+                    service_interface: None,
+                    operation: None,
+                    parent_work_id: parent,
+                    started_at_ms: Some(current_unix_millis()),
+                    cancellable: true,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    sessions
+        .append_model_turn_started(child_id, turn_id.into())
+        .await
+        .unwrap();
+    state.session_runtimes.lock().await.remove(&child_id);
+}
+
+#[tokio::test]
+async fn continuing_a_child_cut_off_by_a_stopped_daemon_settles_its_turn_and_runs() {
+    let fixture = Fixture::new().await;
+    let child_id = SessionId::new();
+    let _: NativeAdmissionResponse = fixture
+        .ok(
+            fixture.parent.id,
+            native_delegation_contract::OP_DELEGATE.as_str(),
+            serde_json::to_value(delegate_request(child_id)).unwrap(),
+        )
+        .await;
+    let wait = serde_json::json!({
+        "session_ids": [child_id],
+        "until": NativeWaitUntil::All,
+        "timeout_ms": 30_000,
+    });
+    let _: NativeSummariesResponse = fixture
+        .ok(
+            fixture.parent.id,
+            native_delegation_contract::OP_WAIT.as_str(),
+            wait.clone(),
+        )
+        .await;
+
+    let turn_id = "cut-off-turn";
+    leave_turn_cut_off(&fixture.state, child_id, turn_id).await;
+
+    let _: NativeAdmissionResponse = fixture
+        .ok(
+            fixture.parent.id,
+            native_delegation_contract::OP_CONTINUE_CHILD.as_str(),
+            serde_json::json!({
+                "session_id": child_id,
+                "prompt": "echo-all picked up again",
+                "idempotency_key": "resume",
+            }),
+        )
+        .await;
+    let waited: NativeSummariesResponse = fixture
+        .ok(
+            fixture.parent.id,
+            native_delegation_contract::OP_WAIT.as_str(),
+            wait,
+        )
+        .await;
+    assert!(!waited.timed_out, "{waited:?}");
+    assert!(
+        waited.children[0]
+            .latest_result
+            .as_deref()
+            .is_some_and(|text| text.contains("picked up again")),
+        "{:?}",
+        waited.children[0]
+    );
+    let ended = fixture
+        .state
+        .sessions
+        .session_turn_evidence(child_id, turn_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| matches!(event.kind, SessionEventKind::ModelTurnFinished { .. }))
+        .count();
+    assert_eq!(ended, 1, "the cut-off turn is settled once");
+    drop(fixture);
+}

@@ -315,7 +315,7 @@ pub async fn serve_host(
     if operation == host_contract::OP_REGISTER.as_str() {
         register(state, session_id, plugin_id, request)
     } else if operation == host_contract::OP_INPUT_WAITING.as_str() {
-        let waiting = super::open_work::user_input_waiting(state, session_id).await;
+        let waiting = super::open_work::input_waiting(state, session_id).await;
         ToolInvocationServiceResolution::Responded {
             payload: serde_json::json!({ "waiting": waiting }),
         }

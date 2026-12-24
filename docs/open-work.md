@@ -35,8 +35,9 @@ still reported. A tool plugin does the same by registering its job with `holds_t
 
 ## Waiting tools
 
-`harness.wait` and `shell.job` with action `wait` return early when the user sends a message to the
-running turn, so the message is not held up by the wait. They are rarely needed: ending the reply
+`harness.wait` and `shell.job` with action `wait` return early when the user or a coordinating agent
+sends a message to the running turn, so the message is not held up by the wait. A `shell.job` wait
+also returns for reports of other finished work. They are rarely needed: ending the reply
 has the same effect without a deadline.
 
 ## Bounds

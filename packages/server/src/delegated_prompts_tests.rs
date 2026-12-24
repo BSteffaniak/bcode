@@ -69,7 +69,34 @@ impl Fixture {
             panic!("the child was not delegated");
         };
         let _: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
+        fixture.settle_child().await;
         fixture
+    }
+
+    /// Wait until the child's first turn ended: a turn that ends denies the requests still open
+    /// in its session, which must not reach those a test opens.
+    async fn settle_child(&self) {
+        let finished = async {
+            loop {
+                let events = self
+                    .state
+                    .sessions
+                    .session_history(self.child)
+                    .await
+                    .unwrap();
+                if events
+                    .iter()
+                    .any(|event| matches!(event.kind, SessionEventKind::ModelTurnFinished { .. }))
+                    && !self.state.session_has_active_turn(self.child).await
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), finished)
+            .await
+            .expect("the child's first turn ends");
     }
 
     async fn run_parent_turn(&self, execution: TurnExecutionOptions) {
@@ -409,4 +436,60 @@ async fn a_message_for_a_working_child_joins_its_running_turn() {
     assert!(submission.text.contains("not from the user"));
     held.release();
     drop(fixture);
+}
+
+#[tokio::test]
+async fn tools_that_only_wait_answer_early_for_the_messages_that_concern_them() {
+    // Every message ends a wait for a job; only directions end a wait for children.
+    for (producer, directions) in [
+        (None, true),
+        (Some(native_delegation::TURN_PRODUCER), true),
+        (Some("bcode.shell"), false),
+    ] {
+        // The parent's turn stays live and consumes nothing.
+        let fixture = Fixture::new(
+            SessionDelegationPermissions::Inherit,
+            mode(TurnPermissionMode::Enforce),
+        )
+        .await;
+        let (state, session_id) = (&fixture.state, fixture.parent);
+        assert!(!open_work::input_waiting(state, session_id).await);
+        state
+            .sessions
+            .accept_submission(
+                session_id,
+                bcode_session_models::PromptSubmission {
+                    id: bcode_session_models::SubmissionId("message".into()),
+                    client_id: ClientId::new(),
+                    text: "a message".into(),
+                    admission: bcode_session_models::TurnAdmissionMetadata {
+                        origin: producer.map(|producer| bcode_session_models::TurnOrigin {
+                            producer: producer.into(),
+                            correlation_id: None,
+                            display_label: None,
+                        }),
+                        ..bcode_session_models::TurnAdmissionMetadata::default()
+                    },
+                    requested_placement: bcode_session_models::SubmissionPlacement::Steer,
+                    target: SubmissionTarget::Steering {
+                        turn_id: bcode_session_models::TurnId("parent-turn".into()),
+                    },
+                    execution_descriptor: None,
+                    redirected_from: None,
+                    steering_refusal: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            open_work::directions_waiting(state, session_id).await,
+            directions,
+            "{producer:?}"
+        );
+        assert!(
+            open_work::input_waiting(state, session_id).await,
+            "{producer:?}"
+        );
+        drop(fixture);
+    }
 }
