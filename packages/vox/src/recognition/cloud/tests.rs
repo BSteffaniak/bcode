@@ -12,18 +12,27 @@ use super::*;
 
 const TEST_KEY: &str = "vox-private-test-key";
 
+/// How long a recognizer under test allows one request.
+const TIMEOUT: Duration = Duration::from_secs(2);
+
 struct Mock {
-    base: String,
     thread: JoinHandle<Vec<u8>>,
 }
 
 impl Mock {
-    fn spawn(handler: impl FnOnce(&mut TcpStream) + Send + 'static) -> Self {
+    /// One mock connection, served by `handler`, and a recognizer for it that allows a request
+    /// `timeout`. The recognizer's HTTP client is built before anything is timed: that takes
+    /// up to seconds on a busy machine, and is not what these tests time.
+    fn spawn(
+        timeout: Duration,
+        handler: impl FnOnce(&mut TcpStream) + Send + 'static,
+    ) -> (Self, CloudRecognizer) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
         let base = format!("http://{}/v1", listener.local_addr().expect("mock address"));
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
+        let recognizer = client(&base, timeout);
         let thread = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut stream = loop {
@@ -51,12 +60,14 @@ impl Mock {
             handler(&mut stream);
             request
         });
-        Self { base, thread }
+        (Self { thread }, recognizer)
     }
 
-    fn response(status: &str, body: &[u8]) -> Self {
+    fn response(status: &str, body: &[u8]) -> (Self, CloudRecognizer) {
         let response = response(status, body);
-        Self::spawn(move |stream| stream.write_all(&response).expect("mock response"))
+        Self::spawn(TIMEOUT, move |stream| {
+            stream.write_all(&response).expect("mock response");
+        })
     }
 
     fn finish(self) -> Vec<u8> {
@@ -115,13 +126,13 @@ fn config(base: &str) -> Config {
     }
 }
 
-fn client(base: &str) -> CloudRecognizer {
+fn client(base: &str, timeout: Duration) -> CloudRecognizer {
     let config = config(base);
     CloudRecognizer::new(
         &config,
         endpoint(&config).expect("mock URL"),
         TEST_KEY,
-        Duration::from_secs(2),
+        timeout,
     )
     .expect("mock client")
 }
@@ -139,8 +150,8 @@ fn contains(bytes: &[u8], needle: &[u8]) -> bool {
 
 #[test]
 fn uploads_in_memory_mono_wav_with_explicit_model_language_and_vocabulary() {
-    let mock = Mock::response("200 OK", br#"{"text":"recognized final","ignored":true}"#);
-    let mut recognizer = client(&mock.base);
+    let (mock, mut recognizer) =
+        Mock::response("200 OK", br#"{"text":"recognized final","ignored":true}"#);
     let options = RecognitionOptions {
         language: Some("en".into()),
         vocabulary: vec!["Vox".into(), "Rust".into()],
@@ -187,8 +198,9 @@ fn uploads_in_memory_mono_wav_with_explicit_model_language_and_vocabulary() {
 
 #[test]
 fn absent_optional_hints_are_not_sent_and_text_is_not_trimmed() {
-    let mock = Mock::response("200 OK", "{\"text\":\"  final 世界\\n\"}".as_bytes());
-    let result = client(&mock.base)
+    let (mock, mut recognizer) =
+        Mock::response("200 OK", "{\"text\":\"  final 世界\\n\"}".as_bytes());
+    let result = recognizer
         .recognize(
             &audio(),
             &RecognitionOptions::default(),
@@ -265,12 +277,12 @@ fn redirect_is_not_followed_even_to_same_origin() {
     let wire = format!(
         "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    let mock = Mock::spawn(move |stream| {
+    let (mock, mut recognizer) = Mock::spawn(TIMEOUT, move |stream| {
         stream
             .write_all(wire.as_bytes())
             .expect("redirect response");
     });
-    let error = client(&mock.base)
+    let error = recognizer
         .recognize(
             &audio(),
             &RecognitionOptions::default(),
@@ -302,8 +314,8 @@ fn response_failures_are_redacted() {
             br#"{"other":"vox-private-test-key private-transcript"}"#.as_slice(),
         ),
     ] {
-        let mock = Mock::response(status, body);
-        let error = client(&mock.base)
+        let (mock, mut recognizer) = Mock::response(status, body);
+        let error = recognizer
             .recognize(
                 &audio(),
                 &RecognitionOptions::default(),
@@ -321,7 +333,7 @@ fn response_failures_are_redacted() {
 #[test]
 fn response_limit_applies_to_declared_and_chunked_bodies() {
     for chunked in [false, true] {
-        let mock = Mock::spawn(move |stream| {
+        let (mock, mut recognizer) = Mock::spawn(TIMEOUT, move |stream| {
             if chunked {
                 let headers =
                     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
@@ -341,7 +353,7 @@ fn response_limit_applies_to_declared_and_chunked_bodies() {
                     .expect("oversized headers");
             }
         });
-        let error = client(&mock.base)
+        let error = recognizer
             .recognize(
                 &audio(),
                 &RecognitionOptions::default(),
@@ -363,7 +375,7 @@ fn pre_cancelled_recognition_does_not_connect() {
     let cancel = Cancellation::new();
     cancel.cancel();
     assert!(matches!(
-        client(&base).recognize(&audio(), &RecognitionOptions::default(), &cancel),
+        client(&base, TIMEOUT).recognize(&audio(), &RecognitionOptions::default(), &cancel),
         Err(Error::Cancelled)
     ));
     assert!(
@@ -375,7 +387,7 @@ fn pre_cancelled_recognition_does_not_connect() {
 fn cancellation_during_inflight_request_discards_even_successful_result() {
     let (received, ready) = mpsc::channel();
     let (release, wait) = mpsc::channel();
-    let mock = Mock::spawn(move |stream| {
+    let (mock, mut recognizer) = Mock::spawn(TIMEOUT, move |stream| {
         received.send(()).expect("signal upload received");
         wait.recv_timeout(Duration::from_secs(2))
             .expect("release response");
@@ -385,9 +397,8 @@ fn cancellation_during_inflight_request_discards_even_successful_result() {
     });
     let cancel = Cancellation::new();
     let worker_cancel = cancel.clone();
-    let base = mock.base.clone();
     let worker = thread::spawn(move || {
-        client(&base).recognize(&audio(), &RecognitionOptions::default(), &worker_cancel)
+        recognizer.recognize(&audio(), &RecognitionOptions::default(), &worker_cancel)
     });
     ready
         .recv_timeout(Duration::from_secs(2))
@@ -405,7 +416,7 @@ fn cancellation_during_inflight_request_discards_even_successful_result() {
 fn cancellation_during_response_body_never_returns_transcript() {
     let (received, ready) = mpsc::channel();
     let (release, wait) = mpsc::channel();
-    let mock = Mock::spawn(move |stream| {
+    let (mock, mut recognizer) = Mock::spawn(TIMEOUT, move |stream| {
         let body = br#"{"text":"must not deliver"}"#;
         let headers = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -423,9 +434,8 @@ fn cancellation_during_response_body_never_returns_transcript() {
     });
     let cancel = Cancellation::new();
     let worker_cancel = cancel.clone();
-    let base = mock.base.clone();
     let worker = thread::spawn(move || {
-        client(&base).recognize(&audio(), &RecognitionOptions::default(), &worker_cancel)
+        recognizer.recognize(&audio(), &RecognitionOptions::default(), &worker_cancel)
     });
     ready
         .recv_timeout(Duration::from_secs(2))
@@ -441,15 +451,9 @@ fn cancellation_during_response_body_never_returns_transcript() {
 
 #[test]
 fn stalled_response_times_out_with_safe_error() {
-    let mock = Mock::spawn(|_stream| thread::sleep(Duration::from_millis(250)));
-    let config = config(&mock.base);
-    let mut recognizer = CloudRecognizer::new(
-        &config,
-        endpoint(&config).expect("endpoint"),
-        TEST_KEY,
-        Duration::from_millis(50),
-    )
-    .expect("client");
+    let (mock, mut recognizer) = Mock::spawn(Duration::from_millis(50), |_stream| {
+        thread::sleep(Duration::from_millis(250));
+    });
     let error = recognizer
         .recognize(
             &audio(),
@@ -470,7 +474,7 @@ fn malformed_audio_and_oversized_hints_never_connect() {
         .set_nonblocking(true)
         .expect("nonblocking sentinel");
     let base = format!("http://{}/v1", listener.local_addr().expect("address"));
-    let mut recognizer = client(&base);
+    let mut recognizer = client(&base, TIMEOUT);
     for recording in [
         Recording {
             samples: vec![],
