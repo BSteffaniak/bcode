@@ -4,11 +4,13 @@
 
 //! model and runtime command palette plugin for Bcode.
 
+use bcode_command::contract::v1::Commands;
 use bcode_command::{
-    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::activation::{self, ActivationContributions};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::composition::{Column, TextBlock};
 use bmux_tui::event::Event;
@@ -25,54 +27,56 @@ use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy, TextView
 #[derive(Default)]
 pub struct ModelPlugin;
 
-impl RustPlugin for ModelPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
-    }
-
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        for command in model_palette_command_contributions() {
-            registrar
-                .register(&command)
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if !command_service::is_command_request(&context.request) {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported model plugin service interface",
-            );
-        }
-        invoke_command_service(&context.request)
+impl Plugin for ModelPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn Commands>()
+            .extend::<activation::point::Point>();
     }
 }
 
-fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported model command operation",
-        );
+impl activation::point::Behavior for ModelPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(
+            &model_palette_command_contributions(),
+            &[],
+        ))
     }
-    let Ok(request) = command_service::decode_invoke(request) else {
-        return ServiceResponse::error(
-            "invalid_request",
-            "invalid model command invocation request",
-        );
-    };
+}
+
+impl Commands for ModelPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "model commands are contributed, not listed",
+        )))
+    }
+
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(invoke_command(&request))
+    }
+}
+
+fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeCommandResponse> {
     match request.command_id.as_str() {
         "model.status" | "model.serverStatus" | "runtime.status" | "model.select" => {
-            command_route_response(&request)
+            Ok(command_route_response(request))
         }
-        _ => ServiceResponse::error("unknown_command", "unknown model command"),
+        _ => Err(author::Error::service(
+            "unknown_command",
+            "unknown model command",
+        )),
     }
 }
 
-fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
-    command_service::respond(&InvokeCommandResponse {
+fn command_route_response(request: &InvokeCommandRequest) -> InvokeCommandResponse {
+    InvokeCommandResponse {
         success: true,
         message: None,
         updated_model: None,
@@ -83,7 +87,7 @@ fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
             instance_id: request.command_id.clone(),
             options: serde_json::to_value(&request.args).unwrap_or(serde_json::Value::Null),
         }],
-    })
+    }
 }
 
 fn model_palette_command_contributions() -> Vec<CommandContribution> {
@@ -148,26 +152,15 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
     }
 }
 
-bcode_plugin_sdk::define_plugin!(
-    serial ModelPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+bcode_plugin_sdk::declared_plugin!(
+    ModelPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_command::contract::SERVICE_DESCRIPTOR,
+        bcode_command::bpdl::SERVICE_PACKAGES
+    )],
+    frontend = product_registrations(),
 );
-/// Bind host-authorized invocation capabilities to the shared definition.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_registrations::<ModelPlugin>(
-        plugin_definition().metadata,
-        product_registrations(),
-        host,
-    )
-}
 
 #[must_use]
 pub fn model_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
@@ -677,28 +670,10 @@ mod tests {
 
     #[test]
     fn model_plugin_registers_palette_commands_from_plugin_code() {
-        extern "C" fn register_command(
-            payload: *const u8,
-            payload_len: usize,
-            user_data: *mut std::ffi::c_void,
-        ) {
-            assert!(!payload.is_null());
-            assert!(!user_data.is_null());
-            let bytes = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-            let contribution = serde_json::from_slice::<CommandContribution>(bytes)
-                .expect("command contribution should decode");
-            let registry = unsafe { &mut *(user_data.cast::<bcode_command::CommandRegistry>()) };
+        let mut registry = bcode_command::CommandRegistry::new();
+        for contribution in model_palette_command_contributions() {
             registry.register(contribution);
         }
-
-        let mut plugin = ModelPlugin;
-        let mut registry = bcode_command::CommandRegistry::new();
-        plugin
-            .register_commands(CommandRegistrar::new(
-                Some(register_command),
-                std::ptr::from_mut(&mut registry).cast::<std::ffi::c_void>(),
-            ))
-            .expect("model plugin should register commands");
 
         let commands = registry.commands_for_surface(&CommandSurface::Palette);
 
@@ -714,5 +689,35 @@ mod tests {
                 .any(|command| command.id == "runtime.status")
         );
         assert!(commands.iter().any(|command| command.id == "model.select"));
+    }
+
+    fn request(command_id: &str) -> InvokeCommandRequest {
+        InvokeCommandRequest {
+            command_id: command_id.into(),
+            args: [("filter".into(), "active".into())].into(),
+            context: None,
+        }
+    }
+
+    #[test]
+    fn every_contributed_command_opens_its_own_surface() {
+        for command in model_palette_command_contributions() {
+            let response = invoke_command(&request(&command.id)).expect("contributed command");
+            assert!(response.success);
+            assert_eq!(
+                response.effects,
+                [CommandEffect::OpenPluginSurface {
+                    surface_kind: command.id.clone(),
+                    instance_id: command.id,
+                    options: serde_json::json!({ "filter": "active" }),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn other_commands_are_refused_with_a_stable_code() {
+        let error = invoke_command(&request("model.other")).expect_err("unknown command");
+        assert_eq!(error.service_code(), Some("unknown_command"));
     }
 }

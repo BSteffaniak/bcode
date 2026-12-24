@@ -14,13 +14,14 @@ version     = { workspace = true }
 crate-type = ["rlib"]
 
 [dependencies]
-bcode_command              = { workspace = true }
-bcode_config               = { workspace = true }
-bcode_plugin_sdk           = { workspace = true, features = ["tui"] }
-bmux_keyboard              = { workspace = true }
-bmux_tui                   = { workspace = true }
-bmux_tui_components        = { workspace = true, features = ["pane", "text-view"] }
-serde_json                 = { workspace = true }
+bcode_command       = { workspace = true }
+bcode_config        = { workspace = true }
+bcode_plugin_sdk    = { workspace = true, features = ["tui"] }
+bmux_keyboard       = { workspace = true }
+bmux_plugin_sdk     = { workspace = true }
+bmux_tui            = { workspace = true }
+bmux_tui_components = { workspace = true, features = ["pane", "text-view"] }
+serde_json          = { workspace = true }
 
 [dev-dependencies]
 
