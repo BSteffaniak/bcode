@@ -494,7 +494,7 @@ mod tests {
                 operation: bcode_plugin_sdk::composer::contract::OP_SEARCH
                     .as_str()
                     .into(),
-                payload: bcode_plugin_sdk::composer::composer_search_payload(&request).unwrap(),
+                payload: Vec::new(),
             },
             config: PluginConfigContext::default(),
             events: ServiceEventEmitter::default(),

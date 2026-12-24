@@ -11,9 +11,16 @@ mod service;
 pub mod state;
 pub use service::FileReferencesPlugin;
 
-// Native service registration used by the central bundle.
 // Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial FileReferencesPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::declared_plugin!(
+    FileReferencesPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_plugin_sdk::composer::contract::SERVICE_DESCRIPTOR,
+        bcode_plugin_sdk::composer::bpdl::SERVICE_PACKAGES
+    )],
+    frontend = product_registrations(),
+);
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
@@ -24,23 +31,6 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
         ..registrations
     };
     registrations
-}
-
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<FileReferencesPlugin>(
-        plugin_definition().metadata,
-        host,
-    )
 }
 
 /// Enabled plugin-local composer adapters; disabling the plugin drops this registry.
@@ -58,6 +48,9 @@ pub fn file_references_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistr
 use bcode_plugin_sdk::composer::{
     ComposerActivation, ComposerDocument, ComposerTextRange, PluginComposerContributor,
 };
+
+/// Owning plugin identity.
+pub const PLUGIN_ID: &str = "bcode.file-references";
 
 /// Single supported manifest contribution; empty legacy dispatch selects this declaration.
 pub const CONTRIBUTION_ID: &str = "paths";

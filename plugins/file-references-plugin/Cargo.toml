@@ -14,11 +14,16 @@ version     = { workspace = true }
 crate-type = ["rlib"]
 
 [dependencies]
-bcode_filesystem_models = { workspace = true }
-bcode_plugin_sdk        = { workspace = true }
-bcode_tool              = { workspace = true }
-serde                   = { workspace = true, features = ["derive", "std"] }
-serde_json              = { workspace = true }
+bcode_filesystem_models      = { workspace = true }
+bcode_model_provider_runtime = { workspace = true }
+bcode_plugin_sdk             = { workspace = true }
+bcode_tool                   = { workspace = true }
+bmux_plugin_sdk              = { workspace = true }
+serde                        = { workspace = true, features = ["derive", "std"] }
+serde_json                   = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
@@ -28,4 +33,3 @@ dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
 tui              = ["bcode_plugin_sdk/tui"]
-

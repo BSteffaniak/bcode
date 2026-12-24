@@ -1,24 +1,10 @@
 use super::*;
 use bcode_plugin_sdk::composer::{
-    ComposerDocument, ComposerSearchRequest, PluginComposerContributor, composer_search_payload,
+    ComposerDocument, ComposerSearchRequest, PluginComposerContributor,
 };
 use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
 
-/// The snapshot a successful search answered with.
-fn snapshot_of(response: &ServiceResponse) -> ComposerSnapshot {
-    bcode_plugin_sdk::decode_endpoint_response_payload::<contract::client::SearchEndpoint>(
-        &response.payload,
-    )
-    .unwrap()
-    .into()
-}
-
-/// The search request a context carries.
-fn request_of(context: &NativeServiceContext) -> ComposerSearchRequest {
-    decode_composer_search(&context.request.payload).unwrap()
-}
-
-fn context() -> NativeServiceContext {
+fn request() -> ComposerSearchRequest {
     let document = ComposerDocument {
         document_id: "doc".into(),
         revision: 1,
@@ -26,7 +12,7 @@ fn context() -> NativeServiceContext {
         cursor: 4,
         selection: None,
     };
-    let request = ComposerSearchRequest {
+    ComposerSearchRequest {
         contribution_id: crate::CONTRIBUTION_ID.into(),
         request_id: "search".into(),
         activation: crate::FileReferenceContributor.activate(&document).unwrap(),
@@ -34,13 +20,16 @@ fn context() -> NativeServiceContext {
         max_results: 8,
         interaction_state: std::collections::BTreeMap::new(),
         action_id: None,
-    };
+    }
+}
+
+fn context() -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: "bcode.file-references".into(),
         request: ServiceRequest {
             interface_id: contract::INTERFACE_ID_STR.into(),
             operation: contract::OP_SEARCH.as_str().into(),
-            payload: composer_search_payload(&request).unwrap(),
+            payload: Vec::new(),
         },
         config: PluginConfigContext::default(),
         events: ServiceEventEmitter::default(),
@@ -50,20 +39,23 @@ fn context() -> NativeServiceContext {
     }
 }
 
-fn invoke(context: NativeServiceContext) -> ServiceResponse {
-    FileReferencesPlugin.invoke_service(context)
+#[test]
+fn a_call_without_a_product_host_is_refused() {
+    let host = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let refused = host
+        .block_on(FileReferencesPlugin::default().search(&Call::detached(), request().into()))
+        .unwrap_err();
+    assert_eq!(refused.service_code(), Some("unavailable"));
 }
 
 #[test]
-fn malformed_payload_and_unsupported_routes_are_bounded_errors() {
-    for payload in [b"{".to_vec(), vec![0xff], b"{}".to_vec()] {
-        let mut context = context();
-        context.request.payload = payload;
-        assert_eq!(invoke(context).error.unwrap().code, "invalid_request");
-    }
-    let mut context = context();
-    context.request.operation = "unknown".into();
-    assert_eq!(invoke(context).error.unwrap().code, "unsupported_service");
+fn an_invalid_document_is_a_bounded_error() {
+    let mut request = request();
+    request.document.cursor = usize::MAX;
+    let refused = search(&context(), &request).unwrap_err();
+    assert_eq!(refused.service_code(), Some("invalid_request"));
 }
 
 #[test]
@@ -77,11 +69,9 @@ fn unavailable_and_bad_config_return_valid_error_snapshots() {
         (serde_json::json!({"max_results":"bad"}), "invalid_config"),
     ] {
         let mut context = context();
-        let request = request_of(&context);
+        let request = request();
         context.config.config = config;
-        let response = invoke(context);
-        assert!(response.error.is_none());
-        let snapshot = snapshot_of(&response);
+        let snapshot = search(&context, &request).unwrap();
         assert_eq!(
             snapshot.state,
             ComposerSnapshotState::Error {
@@ -123,17 +113,17 @@ extern "C" fn cancelled_reply(
 #[test]
 fn contribution_dispatch_accepts_own_and_legacy_only() {
     for selector in ["", crate::CONTRIBUTION_ID, "another"] {
-        let mut context = context();
-        let mut request = request_of(&context);
+        let mut request = request();
         selector.clone_into(&mut request.contribution_id);
-        context.request.payload = composer_search_payload(&request).unwrap();
-        let response = invoke(context);
+        let answer = search(&context(), &request);
         if selector == "another" {
-            assert_eq!(response.error.unwrap().code, "unsupported_contribution");
-        } else {
-            assert!(response.error.is_none());
             assert_eq!(
-                snapshot_of(&response).state,
+                answer.unwrap_err().service_code(),
+                Some("unsupported_contribution")
+            );
+        } else {
+            assert_eq!(
+                answer.unwrap().state,
                 ComposerSnapshotState::Error {
                     code: "search_unavailable".into()
                 }
@@ -166,7 +156,7 @@ fn cancellation_after_nested_dispatch_does_not_claim_no_effects() {
         }),
         context.cancellation.clone(),
     );
-    let snapshot = snapshot_of(&invoke(context));
+    let snapshot = search(&context, &request()).unwrap();
     assert_eq!(
         snapshot.state,
         ComposerSnapshotState::Error {
@@ -181,7 +171,7 @@ fn cancellation_after_nested_dispatch_does_not_claim_no_effects() {
 
 #[test]
 fn typed_path_cancellation_is_preserved_without_reason_inference() {
-    let request = request_of(&context());
+    let request = request();
     let paths = bcode_filesystem_models::SearchPathsOutput::terminal(
         bcode_filesystem_models::SearchPathsState::Cancelled,
         "not_used_to_classify_cancellation",
@@ -194,7 +184,7 @@ fn typed_path_cancellation_is_preserved_without_reason_inference() {
 
 #[test]
 fn unavailable_path_reason_does_not_masquerade_as_typed_cancellation() {
-    let request = request_of(&context());
+    let request = request();
     let paths = bcode_filesystem_models::SearchPathsOutput::terminal(
         bcode_filesystem_models::SearchPathsState::Unavailable,
         "cancelled",
@@ -218,7 +208,7 @@ fn cancellation_before_search_and_in_nested_reply_are_truthful() {
         } else {
             context.cancellation.cancel();
         }
-        let snapshot = snapshot_of(&invoke(context));
+        let snapshot = search(&context, &request()).unwrap();
         assert_eq!(
             snapshot.state,
             ComposerSnapshotState::Error {

@@ -54,6 +54,25 @@ impl RetainedRuntime {
         self.runtime.get().ok_or(ProviderRuntimeError::ShuttingDown)
     }
 
+    /// Run `work`, which may block (on a process, a file or the host's answer), on a thread of
+    /// the runtime, so that neither the host's executor nor the runtime's own tasks wait for it.
+    ///
+    /// Work an abandoned call left running is still awaited by [`Self::release`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::get`] and [`ProviderRuntime::execute`]; work that panicked
+    /// is [`ProviderRuntimeError::TaskDropped`].
+    pub async fn run_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ProviderRuntimeError> {
+        self.get()?
+            .execute(async move { tokio::task::spawn_blocking(work).await })
+            .await?
+            .map_err(|_| ProviderRuntimeError::TaskDropped)
+    }
+
     /// Refuse to start a runtime from now on, and await the release of a started one as
     /// [`ProviderRuntime::shutdown_async`] does. Repeating it acknowledges a finished release.
     ///
@@ -131,6 +150,54 @@ mod tests {
         host().block_on(retained.release(WAIT)).unwrap();
         assert!(matches!(
             retained.get(),
+            Err(ProviderRuntimeError::ShuttingDown)
+        ));
+    }
+
+    #[test]
+    fn blocking_work_runs_side_by_side_and_reports_a_panic() {
+        let retained = RetainedRuntime::default();
+        let together = std::sync::Arc::new(Barrier::new(2));
+        let meet = || {
+            let together = std::sync::Arc::clone(&together);
+            retained.run_blocking(move || {
+                together.wait();
+            })
+        };
+        let (first, second) = host().block_on(async { tokio::join!(meet(), meet()) });
+        first.unwrap();
+        second.unwrap();
+        let panicked = host().block_on(retained.run_blocking(|| panic!("a failing operation")));
+        assert!(matches!(panicked, Err(ProviderRuntimeError::TaskDropped)));
+    }
+
+    #[test]
+    fn a_release_waits_for_blocking_work_of_an_abandoned_call() {
+        let retained = RetainedRuntime::default();
+        let (started, running) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = std::sync::mpsc::channel();
+        let mut call = Box::pin(retained.run_blocking(move || {
+            started.send(()).unwrap();
+            let _ = finished.recv();
+            ended.send(()).unwrap();
+        }));
+        let host = host();
+        host.block_on(async {
+            assert!(
+                std::future::poll_fn(|context| {
+                    std::task::Poll::Ready(call.as_mut().poll(context).is_pending())
+                })
+                .await
+            );
+        });
+        running.recv().unwrap();
+        drop(call);
+        finish.send(()).unwrap();
+        host.block_on(retained.release(WAIT)).unwrap();
+        end.try_recv().expect("the release waited for the work");
+        assert!(matches!(
+            host.block_on(retained.run_blocking(|| ())),
             Err(ProviderRuntimeError::ShuttingDown)
         ));
     }
