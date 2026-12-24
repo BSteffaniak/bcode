@@ -35,8 +35,8 @@ struct FakeHost {
     registered: Mutex<Vec<String>>,
     /// Jobs the session's turn does not wait for.
     released: Mutex<Vec<String>>,
-    /// The user sent a message to the invoking turn.
-    user_waiting: std::sync::atomic::AtomicBool,
+    /// A message waits for the invoking turn.
+    message_waiting: std::sync::atomic::AtomicBool,
 }
 
 impl ProductHostBridge for FakeHost {
@@ -49,7 +49,9 @@ impl ProductHostBridge for FakeHost {
         };
         assert_eq!(request.interface_id, host_contract::INTERFACE_ID_STR);
         if request.operation == host_contract::OP_INPUT_WAITING.as_str() {
-            let waiting = self.user_waiting.load(std::sync::atomic::Ordering::SeqCst);
+            let waiting = self
+                .message_waiting
+                .load(std::sync::atomic::Ordering::SeqCst);
             return Ok(ServiceBridgeResponse::Service(
                 ToolInvocationServiceResolution::Responded {
                     payload: json!({ "waiting": waiting }),
@@ -171,6 +173,7 @@ impl Fixture {
             remove_env: Vec::new(),
             set_env: Vec::new(),
             timeout_ms,
+            moved_from_foreground: false,
             supervisor: self.supervisor.clone(),
         }
     }
@@ -316,7 +319,11 @@ impl Drop for Fixture {
             if let Some(files) = JobFiles::from_record(&entry.path())
                 && let Some(process) = read_versioned::<ProcessRecord>(&files.process())
             {
-                let _ = supervisor::stop_recorded(&process, Stop::Kill);
+                let _ = supervisor::stop_recorded(
+                    &process,
+                    Stop::Kill,
+                    &mut supervisor::Strays::default(),
+                );
             }
         }
         self.jobs.terminate_all();
@@ -487,6 +494,8 @@ fn waits_are_bounded_and_cancellable_without_killing_the_job() {
     );
     assert_eq!(waited["timed_out"], true);
     assert_eq!(waited["state"], "running");
+    let note = waited["note"].as_str().unwrap();
+    assert!(note.contains("Do not wait for it again"), "{note}");
     let arguments: JobArguments =
         serde_json::from_value(json!({"job_id": id, "action": "wait"})).unwrap();
     let cancelled =
@@ -500,12 +509,12 @@ fn waits_are_bounded_and_cancellable_without_killing_the_job() {
 }
 
 #[test]
-fn a_wait_answers_when_the_user_sends_a_message() {
+fn a_wait_answers_when_a_message_arrives() {
     let fixture = Fixture::new();
     let id = job_id(&fixture.start("sleep 30"));
     fixture
         .host
-        .user_waiting
+        .message_waiting
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let started = Instant::now();
     let waited = fixture.job(
@@ -552,6 +561,80 @@ fn terminate_kills_the_whole_process_group() {
     assert_eq!(terminated["state"], "exited");
     assert_eq!(terminated["signal"], libc::SIGTERM);
     until("the descendant is gone", || !alive(descendant));
+}
+
+#[test]
+fn a_long_foreground_command_is_told_it_became_a_job() {
+    let fixture = Fixture::new();
+    let mut spawn = fixture.spawn("sleep 30", Some(3_600_000));
+    spawn.moved_from_foreground = true;
+    let (started, is_error) = fixture.start_spawn("session-a", &spawn, LIMITS, &never);
+    assert!(!is_error, "{started}");
+    let told = started["moved_to_background"].as_str().unwrap();
+    assert!(told.contains("same time limit"), "{told}");
+    let id = job_id(&started);
+    let record: JobRecord = read_versioned(&fixture.files(&id).record()).unwrap();
+    assert_eq!(record.timeout_ms, Some(3_600_000));
+}
+
+/// Starts a worker in a process group of its own, as build tools do, and records its pid.
+const DETACHED_WORKER: &str = "set -m; sleep 60 & echo $! > worker.pid; set +m";
+
+#[test]
+fn terminate_reaches_workers_in_their_own_process_group() {
+    let fixture = Fixture::new();
+    let id = job_id(&fixture.start(&format!("{DETACHED_WORKER}; wait")));
+    let worker = fixture.pid_from("worker.pid");
+    // SAFETY: plain call taking an integer.
+    assert_eq!(unsafe { libc::getpgid(worker) }, worker);
+
+    let terminated = fixture.job("session-a", json!({"job_id": id, "action": "terminate"}));
+    assert_eq!(terminated["state"], "exited");
+    until("the worker is gone", || !alive(worker));
+}
+
+#[test]
+fn a_timeout_reaches_workers_in_their_own_process_group() {
+    let fixture = Fixture::new();
+    fixture.set_supervisor_clock(0);
+    // The worker ignores the request to end, and outlives the command that started it.
+    let id = job_id(&fixture.start_with_timeout(
+        "set -m; (trap '' TERM; echo $BASHPID > worker.pid; while :; do sleep 0.1; done) & set +m; wait",
+        1_500,
+    ));
+    let worker = fixture.pid_from("worker.pid");
+    let record: JobRecord = read_versioned(&fixture.files(&id).record()).unwrap();
+    fixture.set_supervisor_clock(record.deadline_at_ms.unwrap());
+    let status = fixture.until_finished(&id);
+    assert!(notification_text(&status).contains("timed out"));
+    until("the worker is gone", || !alive(worker));
+}
+
+#[test]
+fn a_restart_leaves_a_job_and_its_workers_running_and_usable() {
+    let mut fixture = Fixture::new();
+    let id = job_id(&fixture.start(&format!(
+        "{DETACHED_WORKER}; {}; echo resumed",
+        fixture.gate("finish")
+    )));
+    let worker = fixture.pid_from("worker.pid");
+    fixture.restart();
+    assert_eq!(
+        fixture.jobs.status(&fixture.request(&id)),
+        StatusResponse::Running
+    );
+    assert!(alive(worker));
+    fixture.release("finish");
+    let status = fixture.until_finished(&id);
+    assert!(notification_text(&status).contains("exited with status 0"));
+    let output = fixture.job("session-a", json!({"job_id": id, "action": "output"}));
+    assert_eq!(output["output"], "resumed\n");
+    // A command that ends on its own leaves such a worker running.
+    assert!(alive(worker));
+    // SAFETY: plain integers; the worker leads its own group.
+    unsafe {
+        libc::kill(-worker, libc::SIGKILL);
+    }
 }
 
 #[test]
@@ -879,7 +962,11 @@ fn a_reused_process_id_is_neither_followed_nor_signalled() {
         job_object: None,
     };
     orphan_job(&fixture, "job-reused", &process);
-    assert!(!supervisor::stop_recorded(&process, Stop::Kill));
+    assert!(!supervisor::stop_recorded(
+        &process,
+        Stop::Kill,
+        &mut supervisor::Strays::default()
+    ));
     let status = fixture.jobs.status(&fixture.request("job-reused"));
     assert!(notification_text(&status).contains("was lost"));
 }

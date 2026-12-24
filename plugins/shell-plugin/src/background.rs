@@ -67,7 +67,7 @@ pub const MAX_READ_BYTES: u64 = 64 * 1024;
 /// Default and largest `shell.job` wait.
 const DEFAULT_WAIT_MS: u64 = 30_000;
 /// Largest `shell.job` wait.
-pub const MAX_WAIT_MS: u64 = 600_000;
+pub const MAX_WAIT_MS: u64 = 3_600_000;
 /// Finished jobs kept in memory; older ones are read again from their files when named.
 pub const MAX_FINISHED_JOBS: usize = 64;
 /// Bytes of the log's end quoted in an exit notification.
@@ -195,6 +195,8 @@ pub struct Spawn {
     pub set_env: Vec<(&'static str, std::ffi::OsString)>,
     /// Terminate the job after this long; `None` lets it run until it exits.
     pub timeout_ms: Option<u64>,
+    /// Whether the command was asked for in the foreground, with a time limit too long for it.
+    pub moved_from_foreground: bool,
     /// Executable that supervises the job: the Bcode executable serving the session, run as
     /// `<supervisor> __bcode-shell-job-supervisor`.
     pub supervisor: PathBuf,
@@ -376,7 +378,7 @@ fn register(
     }
 }
 
-/// Whether a message from the user waits for the invoking turn. A host that cannot say has
+/// Whether any message waits for the invoking turn. A host that cannot say has
 /// none.
 #[must_use]
 pub fn input_waiting(bridge: &ServiceBridge, invocation_id: &str) -> bool {
@@ -517,7 +519,7 @@ pub fn job_input_schema() -> serde_json::Value {
             "action": {
                 "type": "string",
                 "enum": ["status", "output", "wait", "leave_running", "terminate"],
-                "description": "status (default): state, exit status, log size. output: bounded log output (tail by default, or offset/length). wait: wait for the exit up to timeout_ms, then report status and the output tail (it returns early when the user sends a message). leave_running: let your turn end while the job runs, for a server or other command meant to keep running. terminate: kill the job's process group."
+                "description": "status (default): state, exit status, log size. output: bounded log output (tail by default, or offset/length). wait: wait for the exit up to timeout_ms, then report status and the output tail (it returns early when any message arrives for you, so a long wait is safe). leave_running: let your turn end while the job runs, for a server or other command meant to keep running. terminate: kill the job's process group."
             },
             "tail_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_READ_BYTES, "description": "output: bytes from the end of the log (default 4096)." },
             "offset": { "type": "integer", "minimum": 0, "description": "output: read a byte range starting here instead of the tail." },
@@ -878,6 +880,11 @@ impl BackgroundJobs {
         let first = read_range(&view.log_path, 0, FIRST_OUTPUT_BYTES).unwrap_or_default();
         let mut result = view.status_json();
         result["mode"] = json!("background");
+        if spawn.moved_from_foreground {
+            result["moved_to_background"] = json!(
+                "This command's timeout_ms is above 10 minutes, so it runs as a background job with the same time limit instead of blocking your turn. It may not have finished yet: do not rely on its result until it ends."
+            );
+        }
         result["first_output"] = json!(readable(&first));
         result["first_output_truncated"] = json!(view.log_bytes() > first.len() as u64);
         result["note"] = json!(if view.outcome.is_some() {
@@ -916,7 +923,7 @@ impl BackgroundJobs {
             .map(|job| job.view())
     }
 
-    /// Answer the `wait` action: until the exit, the deadline, or a message from the user.
+    /// Answer the `wait` action: until the exit, the deadline, or a message for the turn.
     fn wait_tool(
         &self,
         view: View,
@@ -945,7 +952,11 @@ impl BackgroundJobs {
         let mut result = view.status_json();
         if view.outcome.is_none() && interrupted.get() {
             result["note"] = json!(
-                "Returned early: the user sent a message, which follows. Handle it first. The job keeps running, and you receive an automatic message when it ends."
+                "Returned early: a message for you follows. Handle it first. The job keeps running, and you receive an automatic message when it ends."
+            );
+        } else if view.outcome.is_none() && !cancelled() {
+            result["note"] = json!(
+                "The job is still running. Do not wait for it again: continue with other work, or end your reply, and you receive an automatic message when it ends."
             );
         }
         let (tail, earlier) = view.tail(DEFAULT_TAIL_BYTES);
@@ -1051,18 +1062,21 @@ impl BackgroundJobs {
         process
     }
 
-    /// Terminate a job's process group: `SIGTERM`, then `SIGKILL` after a grace period
+    /// Terminate a job's process group and what it started outside it: `SIGTERM`, then `SIGKILL` after a grace period
     /// (`TerminateJobObject` on Windows). Returns the job's view afterwards.
     fn kill(&self, job_id: &str, cancelled: &dyn Fn() -> bool) -> Option<View> {
         if let Some(process) = self.running_process(job_id) {
-            let _ = supervisor::stop_recorded(&process, Stop::Terminate);
+            let mut strays = supervisor::Strays::default();
+            let deadline = Instant::now() + TERMINATE_GRACE;
+            let _ = supervisor::stop_recorded(&process, Stop::Terminate, &mut strays);
             let ended = self
                 .wait(job_id, TERMINATE_GRACE, cancelled)
                 .is_some_and(|view| view.outcome.is_some());
             if !ended {
-                let _ = supervisor::stop_recorded(&process, Stop::Kill);
+                let _ = supervisor::stop_recorded(&process, Stop::Kill, &mut strays);
                 self.wait(job_id, TERMINATE_GRACE, &|| false);
             }
+            strays.finish(deadline);
         }
         let mut state = self.lock();
         Self::find(&mut state, job_id, None).map(|job| job.view())
@@ -1136,7 +1150,8 @@ impl BackgroundJobs {
                 .collect::<Vec<_>>()
         };
         for process in processes {
-            let _ = supervisor::stop_recorded(&process, Stop::Kill);
+            let _ =
+                supervisor::stop_recorded(&process, Stop::Kill, &mut supervisor::Strays::default());
         }
     }
 

@@ -103,6 +103,83 @@ pub fn alive(identity: &ProcessIdentity) -> bool {
     }
 }
 
+/// Whether `pid` belongs to the process group `leader` leads. A process that is gone does.
+pub fn in_group(pid: u32, leader: u32) -> bool {
+    let (Ok(pid), Ok(leader)) = (i32::try_from(pid), i32::try_from(leader)) else {
+        return true;
+    };
+    // SAFETY: plain call taking an integer.
+    let group = unsafe { libc::getpgid(pid) };
+    group == -1 || group == leader
+}
+
+/// Signal the single process `pid`.
+pub fn stop_process(pid: u32, stop: Stop) {
+    if let Ok(pid) = i32::try_from(pid)
+        && pid > 1
+    {
+        // SAFETY: `kill` takes plain integers; a positive id names one process.
+        unsafe {
+            libc::kill(pid, signal_of(stop));
+        }
+    }
+}
+
+/// The processes whose parent is `pid`.
+#[cfg(target_os = "macos")]
+pub fn children(pid: u32) -> Vec<u32> {
+    let Ok(parent) = i32::try_from(pid) else {
+        return Vec::new();
+    };
+    let mut found = vec![0_i32; 256];
+    loop {
+        let Ok(bytes) = i32::try_from(std::mem::size_of_val(found.as_slice())) else {
+            return Vec::new();
+        };
+        // SAFETY: `found` is a writable buffer of exactly `bytes` bytes.
+        let count = unsafe { libc::proc_listchildpids(parent, found.as_mut_ptr().cast(), bytes) };
+        let count = usize::try_from(count).unwrap_or(0);
+        if count < found.len() || found.len() >= super::MAX_DESCENDANTS {
+            found.truncate(count);
+            break;
+        }
+        // Full: there may be more.
+        found.resize(found.len() * 2, 0);
+    }
+    found
+        .into_iter()
+        .filter_map(|child| u32::try_from(child).ok())
+        .filter(|child| *child != 0)
+        .collect()
+}
+
+/// The processes whose parent is `pid`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn children(pid: u32) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|child| {
+            std::fs::read_to_string(format!("/proc/{child}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    // The parent is the second field after the name, which ends at the last `)`.
+                    let fields = stat.get(stat.rfind(')')? + 2..)?;
+                    fields.split_whitespace().nth(1)?.parse::<u32>().ok()
+                })
+                == Some(pid)
+        })
+        .collect()
+}
+
+/// Other Unix platforms list no children; only the process group is stopped there.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+pub const fn children(_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
 /// Start time of `pid` in microseconds since the epoch, or `None` when it is gone or a zombie.
 #[cfg(target_os = "macos")]
 pub fn start_time(pid: u32) -> Option<u64> {

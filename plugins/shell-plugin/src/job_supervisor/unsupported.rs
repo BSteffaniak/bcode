@@ -44,3 +44,16 @@ pub const fn start_time(_pid: u32) -> Option<u64> {
 pub const fn alive(_identity: &ProcessIdentity) -> bool {
     false
 }
+
+/// No command runs on this platform.
+pub const fn children(_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+/// See [`children`].
+pub const fn in_group(_pid: u32, _leader: u32) -> bool {
+    true
+}
+
+/// See [`children`].
+pub const fn stop_process(_pid: u32, _stop: Stop) {}

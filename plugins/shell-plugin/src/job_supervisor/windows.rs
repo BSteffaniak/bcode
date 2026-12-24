@@ -225,3 +225,16 @@ pub fn alive(identity: &ProcessIdentity) -> bool {
             .started
             .is_none_or(|started| creation_time(&process) == Some(started))
 }
+
+/// A Job Object holds everything the command started; nothing is listed apart from it.
+pub const fn children(_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+/// See [`children`].
+pub const fn in_group(_pid: u32, _leader: u32) -> bool {
+    true
+}
+
+/// See [`children`].
+pub const fn stop_process(_pid: u32, _stop: Stop) {}

@@ -16,6 +16,9 @@ pub const SHELL_INVOCATION_INPUT_SCHEMA: &str = "bcode.shell.invocation-input";
 pub const SHELL_SCHEMA_VERSION: u32 = 1;
 /// Default shell execution timeout in milliseconds.
 pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
+/// Longest time limit a `shell.run` keeps in the foreground; with a longer one it runs as a
+/// background job.
+pub const MAX_FOREGROUND_TIMEOUT_MS: u64 = 600_000;
 
 /// Raw PTY byte-stream artifact reference key.
 pub const TERMINAL_PTY_STREAM_REF_KEY: &str = "terminal_pty_stream";

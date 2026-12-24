@@ -12,7 +12,7 @@ use bcode_tool::{
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use contracts::{
-    DEFAULT_SHELL_TIMEOUT_MS, SHELL_INVOCATION_INPUT_SCHEMA, SHELL_RECORDING_CONTENT_TYPE,
+    DEFAULT_SHELL_TIMEOUT_MS, MAX_FOREGROUND_TIMEOUT_MS, SHELL_INVOCATION_INPUT_SCHEMA, SHELL_RECORDING_CONTENT_TYPE,
     SHELL_RECORDING_REF_KEY, SHELL_RUN_SCHEMA, SHELL_RUN_TOOL_NAME, SHELL_SCHEMA_VERSION,
     ShellInvocationAction, ShellLiveRecordingPayload, ShellRunArguments, ShellRunResult,
     TERMINAL_PTY_STREAM_CONTENT_TYPE, TERMINAL_PTY_STREAM_REF_KEY,
@@ -186,6 +186,17 @@ struct ShellPreparationDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
     timeout_ms: u64,
+}
+
+impl ShellPreparationDescriptor {
+    /// Whether a foreground command with this time limit runs as a background job instead: the
+    /// limit is above [`MAX_FOREGROUND_TIMEOUT_MS`] and the host provided what a job needs.
+    const fn too_long_for_foreground(&self) -> bool {
+        self.timeout_ms > MAX_FOREGROUND_TIMEOUT_MS
+            && self.session_id.is_some()
+            && self.artifact_root.is_some()
+            && self.bcode_runtime.is_some()
+    }
 }
 
 fn shell_preparation_descriptor(
@@ -452,7 +463,7 @@ fn shell_policy_operation(
 fn shell_tool_definition() -> ToolDefinition {
     ToolDefinition {
                 name: SHELL_RUN_TOOL_NAME.to_owned(),
-                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. Write program names directly rather than through a variable (`rustfmt --check`, not `\"$fmt\" --check`): a command whose program is unknown cannot be matched to permission rules and stops for approval. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true`: the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. Your turn stays open while the job runs and receives an automatic message when it ends, so polling is not necessary; set `leave_running: true` for a server that should keep running. Use shell.job to check status, read output, wait, or terminate it. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
+                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. Write program names directly rather than through a variable (`rustfmt --check`, not `\"$fmt\" --check`): a command whose program is unknown cannot be matched to permission rules and stops for approval. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true` (a command given a timeout_ms above 600000 always runs this way): the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. Your turn stays open while the job runs and receives an automatic message when it ends, so polling is not necessary; set `leave_running: true` for a server that should keep running. Use shell.job to check status, read output, wait, or terminate it. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["command"],
@@ -540,11 +551,13 @@ fn invoke_tool(
             );
         }
     }
+    let requested_background = arguments
+        .get("background")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    // A turn hears nothing while a foreground command runs, so a long one runs as a job.
     if request.name == SHELL_RUN_TOOL_NAME
-        && arguments
-            .get("background")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
+        && (requested_background || descriptor.too_long_for_foreground())
     {
         return run_background_shell_tool(
             context,
@@ -629,7 +642,8 @@ fn shell_job_tool(
     )
 }
 
-/// Start `shell.run` with `background: true`: the same command, working directory and
+/// Start `shell.run` as a background job, which `background: true` or a time limit too long for
+/// the foreground asks for: the same command, working directory and
 /// environment as a foreground run, as a job that outlives the invocation.
 fn run_background_shell_tool(
     context: &NativeServiceContext,
@@ -710,6 +724,7 @@ fn run_background_shell_tool(
             .map(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")))
             .unwrap_or_default(),
         timeout_ms,
+        moved_from_foreground: arguments.background != Some(true),
         supervisor,
     };
     let cancellation = context.cancellation.clone();
@@ -4154,6 +4169,83 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(response.is_error);
         assert!(response.output.contains("\"timed_out\":true"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_reaches_workers_in_their_own_process_group() {
+        let environment = isolated_config_environment("timeout-own-group");
+        let directory = tempfile::tempdir().expect("directory");
+        let response = run_terminal_shell_command_with_environment(
+            ServiceEventEmitter::default(),
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+            bcode_plugin_sdk::TransientProgressLimits::default(),
+            "test-timeout-own-group",
+            &ShellRunArguments {
+                background: None,
+                leave_running: None,
+                command: "set -m; sleep 60 & echo $! > worker.pid; set +m; wait".to_string(),
+                cwd: Some(directory.path().to_path_buf()),
+                timeout_ms: Some(5_000),
+                columns: None,
+                rows: None,
+                format_commands: None,
+            },
+            json!({}),
+            TerminalRunPaths {
+                bcode_runtime: None,
+                session_cwd: None,
+                artifact_dir: None,
+                input_bridge: None,
+                primary_presentation: None,
+            },
+            &environment,
+        );
+        assert!(response.output.contains("\"timed_out\":true"));
+        let worker: i32 = std::fs::read_to_string(directory.path().join("worker.pid"))
+            .expect("the worker started before the timeout")
+            .trim()
+            .parse()
+            .expect("worker pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(worker, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the worker still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn only_long_foreground_commands_that_can_be_jobs_run_as_jobs() {
+        let able = ShellPreparationDescriptor {
+            session_id: Some("session".to_owned()),
+            artifact_root: Some(PathBuf::from("/artifacts")),
+            bcode_runtime: Some(bcode_tool::ToolBcodeRuntimeContext {
+                executable: PathBuf::from("/images/bcode"),
+                cli_directory: None,
+                state_root: PathBuf::from("/state"),
+                config_file: None,
+                session_id: "session".to_owned(),
+            }),
+            timeout_ms: MAX_FOREGROUND_TIMEOUT_MS + 1,
+            ..ShellPreparationDescriptor::default()
+        };
+        assert!(able.too_long_for_foreground());
+        assert!(
+            !ShellPreparationDescriptor {
+                timeout_ms: MAX_FOREGROUND_TIMEOUT_MS,
+                ..able.clone()
+            }
+            .too_long_for_foreground()
+        );
+        // Without a session's artifacts there is nowhere to keep a job.
+        assert!(
+            !ShellPreparationDescriptor {
+                artifact_root: None,
+                ..able
+            }
+            .too_long_for_foreground()
+        );
     }
 
     #[cfg(unix)]

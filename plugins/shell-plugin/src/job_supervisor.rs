@@ -10,7 +10,8 @@
 //!   closed and output copied to the job's log, kept up to the record's `max_log_bytes`;
 //! * records the supervisor's and the command's process identity (process id and start time,
 //!   which defeats process-id reuse) in the process file;
-//! * terminates the group when the record's deadline passes (`SIGTERM`, then `SIGKILL` after
+//! * terminates the group, and what the command started outside it ([`Strays`]), when the
+//!   record's deadline passes (`SIGTERM`, then `SIGKILL` after
 //!   [`TERMINATE_GRACE`]; `TerminateJobObject` on Windows), or when the record disappears
 //!   because the session was deleted;
 //! * hangs up what the command left behind when it exits, as a closing terminal does
@@ -58,6 +59,8 @@ pub const RECORD_ENV: &str = "BCODE_SHELL_JOB_RECORD";
 pub const FORMAT_VERSION: u32 = 1;
 /// How long a terminated group has before it is killed.
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+/// Most processes examined for what a stopped command started.
+const MAX_DESCENDANTS: usize = 4096;
 /// How often the supervisor checks the deadline while the command runs.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// How often the supervisor checks that its record still exists.
@@ -358,15 +361,74 @@ pub enum Stop {
     Kill,
 }
 
-/// Stop the group of the job `process` describes, from a process other than its supervisor.
+/// What a command that is being stopped started outside its own process group, such as a build
+/// tool's workers in groups of their own, which signalling the group does not reach.
+///
+/// A process counts while its chain of parents leads to the command, so it must be noted before
+/// the command ends. One that detached fully (its parent already exited) is not found. Windows
+/// needs none of this: a Job Object holds everything the command started.
+#[derive(Debug, Default)]
+pub struct Strays(Vec<ProcessIdentity>);
+
+impl Strays {
+    /// Note what the process `command`, which leads its own group, started outside it so far.
+    pub fn note(&mut self, command: u32) {
+        let mut pending = vec![command];
+        pending.extend(
+            self.0
+                .iter()
+                .filter(|known| known.alive())
+                .map(|known| known.pid),
+        );
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(parent) = pending.pop() {
+            if !visited.insert(parent) || visited.len() > MAX_DESCENDANTS {
+                continue;
+            }
+            for child in platform::children(parent) {
+                pending.push(child);
+                let identity = ProcessIdentity::of(child);
+                if !platform::in_group(child, command) && !self.0.contains(&identity) {
+                    self.0.push(identity);
+                }
+            }
+        }
+    }
+
+    /// Stop the noted processes that still run.
+    pub fn stop(&self, stop: Stop) {
+        for process in self.0.iter().filter(|process| process.alive()) {
+            platform::stop_process(process.pid, stop);
+        }
+    }
+
+    /// Give the noted processes, already asked to end, until `deadline`, then kill the rest.
+    pub fn finish(&self, deadline: Instant) {
+        while self.0.iter().any(ProcessIdentity::alive) {
+            if Instant::now() >= deadline {
+                self.stop(Stop::Kill);
+                return;
+            }
+            std::thread::sleep(WATCH_INTERVAL);
+        }
+    }
+}
+
+/// Stop the group of the job `process` describes, and what it started outside the group, from a
+/// process other than its supervisor. `strays` keeps the latter between calls.
 ///
 /// On Unix the group is signalled only while its leader, the command, is the process recorded
 /// (same id and start time), so a reused process id is never signalled. On Windows the job's
 /// named Job Object is terminated, which exists only while its supervisor runs. Returns whether
 /// anything was signalled.
 #[must_use = "whether anything was signalled"]
-pub fn stop_recorded(process: &ProcessRecord, stop: Stop) -> bool {
-    platform::stop_recorded(process, stop)
+pub fn stop_recorded(process: &ProcessRecord, stop: Stop, strays: &mut Strays) -> bool {
+    if process.command.alive() {
+        strays.note(process.command.pid);
+    }
+    let signalled = platform::stop_recorded(process, stop);
+    strays.stop(stop);
+    signalled
 }
 
 /// Start a supervisor from `command`, detached from the starting process.
@@ -450,6 +512,7 @@ struct Watched {
 fn watch(
     receiver: &std::sync::mpsc::Receiver<std::io::Result<std::process::ExitStatus>>,
     group: &platform::Group,
+    command: u32,
     files: &JobFiles,
     deadline_at_ms: Option<u64>,
     clock: &dyn Fn() -> u64,
@@ -458,6 +521,7 @@ fn watch(
     let mut orphaned = false;
     let mut kill_at: Option<Instant> = None;
     let mut killed = false;
+    let mut strays = Strays::default();
     let mut next_record_check = Instant::now() + RECORD_CHECK_INTERVAL;
     let status = loop {
         match receiver.recv_timeout(WATCH_INTERVAL) {
@@ -476,17 +540,24 @@ fn watch(
                     orphaned = matches!(files.record().try_exists(), Ok(false));
                 }
                 if timed_out || orphaned {
+                    strays.note(command);
                     group.stop(Stop::Terminate);
+                    strays.stop(Stop::Terminate);
                     kill_at = Some(now + TERMINATE_GRACE);
                 }
             }
             Some(at) if !killed && now >= at => {
+                strays.note(command);
                 group.stop(Stop::Kill);
+                strays.stop(Stop::Kill);
                 killed = true;
             }
             Some(_) => {}
         }
     };
+    if let Some(deadline) = kill_at {
+        strays.finish(deadline);
+    }
     Watched {
         status,
         timed_out,
@@ -558,6 +629,7 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
         let limit = record.max_log_bytes;
         std::thread::spawn(move || copy_output(reader, log, limit, &output));
     }
+    let command = child.id();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(child.wait());
@@ -567,7 +639,14 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
         status,
         timed_out,
         orphaned,
-    } = watch(&receiver, &group, &files, record.deadline_at_ms, clock);
+    } = watch(
+        &receiver,
+        &group,
+        command,
+        &files,
+        record.deadline_at_ms,
+        clock,
+    );
     // The command is gone; hang up on what it left behind, as a closing terminal does.
     group.hang_up();
     let drain_deadline = Instant::now() + DRAIN_WAIT;

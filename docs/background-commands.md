@@ -27,8 +27,12 @@ The command, working directory and environment are resolved exactly as for a for
 evaluates the same command facts: `background` does not change what is authorized, only how
 the process runs.
 
+A turn hears nothing, not even a message from the user, while a foreground command runs. A
+`shell.run` with a `timeout_ms` above 600000 (10 minutes) therefore runs as a background job with
+that time limit, whether or not it asks for one, wherever the host supports jobs.
+
 `timeout_ms` is optional for a background command. When given, the job is terminated once it
-has run that long (`SIGTERM` to its process group, then `SIGKILL` after 2 s; the Job Object is
+has run that long (`SIGTERM` to its processes, then `SIGKILL` after 2 s; the Job Object is
 terminated on Windows), and its status and exit notification say it timed out. Without it the
 job runs until it exits. The deadline is recorded with the job, so it holds across daemon
 restarts.
@@ -40,7 +44,7 @@ A job:
   Windows), with stdin closed and stdout and stderr written to its log;
 * keeps at most `max_log_bytes` of output; later output is discarded after a truncation note;
 * keeps running when the turn is cancelled or ends, and when the daemon stops or restarts;
-* is killed (its whole process group) by `shell.job` terminate, by its `timeout_ms`, and by
+* is killed (its process group, and the processes it started in groups of their own) by `shell.job` terminate, by its `timeout_ms`, and by
   deleting its session;
 * hangs up its process group when the command exits, as a closing terminal does, so `nohup`
   is needed for anything meant to outlive it (on Windows, what the command leaves in its Job
@@ -55,7 +59,8 @@ A running job keeps the session's turn open: when the model ends its reply, the 
 without calling the model and wakes when the job ends (see [open work](open-work.md)). For a
 command meant to keep running, such as a server, start it with `leave_running: true`, or use
 `shell.job` with action `leave_running` later; its exit is still reported. A `wait` answers early
-when the user sends a message to the running turn.
+when any message arrives for the running turn: from the user, a coordinating agent, or a report of
+another job or child that ended.
 
 ## Exit notifications
 
@@ -87,8 +92,8 @@ count toward the limits below.
 |---|---|
 | `status` (default) | `state` (`running`, `exited` or `lost`), `exit_code`, `signal`, `runtime_ms`, `log_path`, `log_bytes`, `log_truncated`; for a job with a timeout, `timeout_ms` and `timed_out` |
 | `output` | Status plus `output`: the last `tail_bytes` of the log (default 4 KiB), or `length` bytes from `offset`; at most 64 KiB |
-| `wait` | Waits up to `timeout_ms` (default 30 s, at most 10 min) for the exit, then reports status, `timed_out` (the wait) and the last 4 KiB of output; `job_timed_out` when the job's own timeout ended it. Cancelling the turn ends the wait, not the job |
-| `terminate` | Sends `SIGTERM` to the process group, then `SIGKILL` after 2 s (terminates the Job Object on Windows) |
+| `wait` | Waits up to `timeout_ms` (default 30 s, at most 1 h) for the exit, then reports status, `timed_out` (the wait) and the last 4 KiB of output; `job_timed_out` when the job's own timeout ended it. Cancelling the turn ends the wait, not the job |
+| `terminate` | Sends `SIGTERM` to the job's processes, then `SIGKILL` after 2 s (terminates the Job Object on Windows) |
 
 Output is read from the log with escape sequences and control characters removed; it is
 untrusted command output. Reads need no permission; terminate is a mutating operation.

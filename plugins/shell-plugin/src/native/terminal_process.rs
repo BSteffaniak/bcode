@@ -190,6 +190,7 @@ mod platform {
     use bmux_pty::{PtyCommand, PtyControl, PtyEvent, PtyExit, PtyProcess, PtySize};
 
     use super::{ShellExecutionBudget, TerminalChild, TerminalExit, TerminalSpawn};
+    use crate::job_supervisor::{Stop, Strays};
 
     /// How often the output reader looks up its budget while no output arrives.
     const POLL: Duration = Duration::from_millis(10);
@@ -204,7 +205,12 @@ mod platform {
         }
 
         fn terminate(&mut self) -> io::Result<()> {
-            self.control.kill()
+            // Noted first: once the command ends, nothing links it to what it started.
+            let mut strays = Strays::default();
+            strays.note(self.control.id());
+            let killed = self.control.kill();
+            strays.stop(Stop::Kill);
+            killed
         }
 
         fn size(&self) -> io::Result<(u16, u16)> {
