@@ -11,11 +11,13 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 pub mod metrics_dashboard;
 pub mod tui;
 
+use bcode_command::contract::v1::Commands;
 use bcode_command::{
-    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
-    InvokeCommandResponse, SlashCommandContribution,
+    CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
+    InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::activation::{self, ActivationContributions};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::collections::BTreeSet;
 
 const PLUGIN_ID: &str = "bcode.metrics";
@@ -26,25 +28,36 @@ const DEFAULT_METRICS_ROOT: &str = ".local/state/bcode/metrics/events.jsonl";
 #[derive(Default)]
 pub struct MetricsPlugin;
 
-impl RustPlugin for MetricsPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
+impl Plugin for MetricsPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn Commands>()
+            .extend::<activation::point::Point>();
+    }
+}
+
+impl activation::point::Behavior for MetricsPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[open_dashboard_command()], &[]))
+    }
+}
+
+impl Commands for MetricsPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "metrics commands are contributed, not listed",
+        )))
     }
 
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        registrar
-            .register(&open_dashboard_command())
-            .map_err(|error| PluginError::failed(error.to_string()))
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if !command_service::is_command_request(&context.request) {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported metrics plugin service interface",
-            );
-        }
-        invoke_command_service(&context.request)
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(invoke_command(&request))
     }
 }
 
@@ -74,13 +87,7 @@ fn open_dashboard_command() -> CommandContribution {
     }
 }
 
-fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
-        return ServiceResponse::error("unsupported_operation", "unsupported command operation");
-    }
-    let Ok(request) = command_service::decode_invoke(request) else {
-        return ServiceResponse::error("invalid_request", "invalid command request payload");
-    };
+fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeCommandResponse> {
     match request.command_id.as_str() {
         COMMAND_OPEN_DASHBOARD => {
             let mut options = serde_json::json!({
@@ -113,7 +120,7 @@ fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
             if !filters.is_empty() {
                 options["query"] = serde_json::json!({ "filters": filters });
             }
-            command_service::respond(&InvokeCommandResponse {
+            Ok(InvokeCommandResponse {
                 success: true,
                 message: Some("Opening metrics dashboard".to_owned()),
                 updated_model: None,
@@ -126,7 +133,10 @@ fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
                 }],
             })
         }
-        _ => ServiceResponse::error("unknown_command", "unknown metrics command"),
+        _ => Err(author::Error::service(
+            "unknown_command",
+            "unknown metrics command",
+        )),
     }
 }
 
@@ -145,6 +155,47 @@ mod shared_definition_tests {
             "bcode.metrics"
         );
     }
+
+    fn request(command_id: &str) -> bcode_command::InvokeCommandRequest {
+        bcode_command::InvokeCommandRequest {
+            command_id: command_id.into(),
+            args: [("label.tool".into(), "shell".into())].into(),
+            context: Some(bcode_command::CommandInvocationContext {
+                session_id: Some("00000000-0000-0000-0000-000000000001".parse().unwrap()),
+                working_directory: "/work".into(),
+                caller_execution: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn opening_the_dashboard_filters_by_labels_and_session() {
+        let command = super::open_dashboard_command();
+        let response = super::invoke_command(&request(&command.id)).expect("dashboard opens");
+        assert!(response.success);
+        let [bcode_command::CommandEffect::OpenPluginSurface { options, .. }] =
+            response.effects.as_slice()
+        else {
+            panic!("one surface opens: {:?}", response.effects);
+        };
+        assert_eq!(
+            options["query"]["filters"],
+            serde_json::json!([
+                { "target": { "label": "tool" }, "op": "equals", "value": "shell" },
+                {
+                    "target": { "label": "session_id" },
+                    "op": "equals",
+                    "value": "00000000-0000-0000-0000-000000000001",
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn other_commands_are_refused_with_a_stable_code() {
+        let error = super::invoke_command(&request("metrics.other")).expect_err("unknown command");
+        assert_eq!(error.service_code(), Some("unknown_command"));
+    }
 }
 
 /// Component capabilities retained by the same shared plugin instance.
@@ -158,23 +209,12 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
     }
 }
 
-bcode_plugin_sdk::define_plugin!(
-    serial MetricsPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+bcode_plugin_sdk::declared_plugin!(
+    MetricsPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_command::contract::SERVICE_DESCRIPTOR,
+        bcode_command::bpdl::SERVICE_PACKAGES
+    )],
+    frontend = product_registrations(),
 );
-/// Bind host-authorized invocation capabilities to the shared definition.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_registrations::<MetricsPlugin>(
-        plugin_definition().metadata,
-        product_registrations(),
-        host,
-    )
-}
