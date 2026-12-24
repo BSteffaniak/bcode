@@ -10,6 +10,7 @@ mod claude;
 pub mod cli;
 mod config;
 mod install;
+mod layers;
 mod providers;
 mod setup;
 

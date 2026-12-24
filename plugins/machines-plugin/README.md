@@ -19,6 +19,9 @@ bcode machine stop work              # keeps the disk
 bcode machine start work
 bcode machine delete work
 
+bcode machine create work --profile web   # a kind of machine you described; see below
+bcode machine apply work --with api  # add a layer to it
+
 bcode machine add user@host          # a computer you already have, over SSH
 ```
 
@@ -36,27 +39,69 @@ is missing and nothing else is changed: your files, Git name, setup script and b
 and Claude Code keeps its sign-in unless you pass `--claude`. `open`, `run`, `shell` and `sessions`
 then work as on any machine. `delete` only forgets the computer.
 
+## Profiles and layers
+
+To start with more than Bcode, describe it. A *layer* is a script that leaves something useful on a
+machine: tools, a checkout, a finished build. A *profile* is a kind of machine: its layers, and
+options that differ from the general ones. What a layer does is up to you.
+
+```toml
+[plugins.config."bcode.machines"]
+profile = "web"               # for `create` without --profile
+
+[plugins.config."bcode.machines".layers.node]
+run = "curl -fsSL https://example.com/install-node.sh | sh"
+
+[plugins.config."bcode.machines".layers.web]
+needs = ["node"]              # these come first
+run = """
+[ -d web ] || git clone https://github.com/me/web
+cd web
+npm ci
+npm run build
+"""
+
+[plugins.config."bcode.machines".layers.api]
+needs = ["node"]
+script = "~/machines/api.sh"  # a local file instead
+
+[plugins.config."bcode.machines".profiles.web]
+layers = ["web"]
+size = "large"                # also provider, copy_of and hours
+
+[plugins.config."bcode.machines".profiles.bare]
+```
+
+* `create` runs a profile's layers last, so they have your files and sign-ins. `--with LAYER` adds
+  one for this machine.
+* `apply` adds layers to any running machine, including a computer you `add`ed, which gets none
+  otherwise.
+* A layer runs in the home directory with `sh -e`, or with the interpreter its `#!` line names.
+* A machine notes the layers it has finished and skips them, until the layer or one it needs
+  changes. One that failed runs again from its beginning, so let it cope with what is already there.
+
 ## Prepared machines
 
-To start with more than Bcode, such as tools and finished builds, prepare one machine, stop it, and
-copy it:
+Where a provider can copy machines, layers need to run only once. Put them on a machine, stop it,
+and copy it:
 
 ```text
 bcode machine create base --plain --no-setup --hours 4
-bcode machine run base 'bash -s' < scripts/machine-base.sh
+bcode machine apply base --profile web
 bcode machine stop base
-bcode machine create work --copy-of base
 ```
 
-[`scripts/machine-base.sh`](../../scripts/machine-base.sh) is the one used to work on Bcode and BMUX
-themselves: it installs the tools, builds both once so that later builds are incremental, and keeps
-their build settings within a small machine's memory and disk.
+With `copy_of = "base"` in the profile, its new machines have those layers from the start and run
+only the others. Keep one such machine for each profile that is worth it, so that none carries the
+builds of another. A layer that follows a branch does not run again when the branch moves; delete
+the machine and prepare it anew.
 
 Do not sign in on a machine you copy: whatever is on its disk is copied too.
 
 ## Configuration
 
-Everything is optional. `files` is how a machine's agents get your instructions, skills and Bcode
+Everything is optional, and comes from your own configuration only: a repository's `bcode.toml` could
+otherwise run things where you are signed in. `files` is how a machine's agents get your instructions, skills and Bcode
 permissions. Leave out anything that holds a credential.
 
 ```toml

@@ -2,6 +2,7 @@
 use crate::{
     claude::{self, ClaudeSignIn, SignIn},
     config::MachinesConfig,
+    layers,
     providers::{self, Provider},
     setup,
 };
@@ -88,6 +89,8 @@ enum Operation {
         #[arg(long, value_name = "SIGN_IN")]
         claude: Option<ClaudeSignIn>,
     },
+    /// Add layers from the configuration to a machine. Those it already has are skipped.
+    Apply(Apply),
     /// Save a token for your Claude subscription, which new machines then sign in with.
     ///
     /// Runs `claude setup-token`, or reads a token from standard input when it is piped in.
@@ -103,8 +106,25 @@ enum Operation {
 }
 
 #[derive(Debug, Args)]
+struct Apply {
+    name: String,
+    /// Add the layers of this profile.
+    #[arg(long, value_name = "NAME", required_unless_present = "with")]
+    profile: Option<String>,
+    /// Add this layer and what it needs. May be repeated.
+    #[arg(long, value_name = "LAYER")]
+    with: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 struct Create {
     name: String,
+    /// Kind of machine, from the configuration.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+    /// Add this layer and what it needs. May be repeated.
+    #[arg(long, value_name = "LAYER", conflicts_with = "no_setup")]
+    with: Vec<String>,
     /// Machine whose disk to copy.
     #[arg(long, value_name = "NAME")]
     copy_of: Option<String>,
@@ -173,7 +193,8 @@ async fn run(command: Operation) -> Result<(), String> {
     let client = BcodeClient::default_endpoint_without_runtime_context();
     let providers = providers::all(&client).await?;
     match command {
-        Operation::Create(arguments) => create(&providers, &config, arguments).await,
+        Operation::Create(arguments) => create(&providers, config, arguments).await,
+        Operation::Apply(arguments) => apply(&providers, config, arguments).await,
         Operation::Add(arguments) => add(&providers, &config, arguments).await,
         Operation::List { json } => list(&providers, json).await,
         Operation::Sessions { name, json } => sessions(&providers, name.as_deref(), json).await,
@@ -250,13 +271,47 @@ fn claude_sign_in(
     claude::choose(choice, token, broker)
 }
 
+async fn apply(
+    providers: &[Provider<'_>],
+    config: MachinesConfig,
+    arguments: Apply,
+) -> Result<(), String> {
+    let Apply {
+        name,
+        profile,
+        with,
+    } = arguments;
+    let (config, mut wanted) = match profile {
+        Some(profile) => config.with_profile(Some(&profile))?,
+        None => (config, Vec::new()),
+    };
+    wanted.extend(with);
+    let layers = layers::resolve(&config, &wanted)?;
+    let (provider, machine) = find(providers, &name).await?;
+    if machine.state != MachineState::Running {
+        return Err(format!("{name} is {}", status(&machine)));
+    }
+    layers::apply(provider, &machine, &layers).await
+}
+
+/// The command that adds the layers.
+fn apply_command(name: &str, layers: &[String]) -> String {
+    let mut command = format!("bcode machine apply {name}");
+    for layer in layers {
+        let _ = write!(command, " --with {layer}");
+    }
+    command
+}
+
 async fn create(
     providers: &[Provider<'_>],
-    config: &MachinesConfig,
+    config: MachinesConfig,
     arguments: Create,
 ) -> Result<(), String> {
     let Create {
         name,
+        profile,
+        with,
         copy_of,
         plain,
         provider,
@@ -266,11 +321,17 @@ async fn create(
         no_setup,
     } = arguments;
     check_name(&name)?;
-    // A missing credential shows before there is a machine.
-    let sign_in = if no_setup {
-        None
+    let (config, mut wanted) = config.with_profile(profile.as_deref())?;
+    let config = &config;
+    wanted.extend(with);
+    // A missing credential or layer shows before there is a machine.
+    let (sign_in, layers) = if no_setup {
+        (None, Vec::new())
     } else {
-        claude_sign_in(claude, config, false)?
+        (
+            claude_sign_in(claude, config, false)?,
+            layers::resolve(config, &wanted)?,
+        )
     };
     let lifetime_seconds = lifetime(hours.or(config.hours))?;
     let named = provider.as_deref().or(config.provider.as_deref());
@@ -294,6 +355,8 @@ async fn create(
                     owner.info.display_name
                 ));
             }
+            // Until it has stopped, a copy would have its disk as it was some time before.
+            let machine = stopped(owner, machine).await?;
             (owner, Some(machine.id))
         }
         None => (providers::choose(providers, named, false)?, None),
@@ -314,7 +377,22 @@ async fn create(
             .map_err(|error| {
                 format!(
                     "{name} was created but not set up: {error}\n\
-                     Try again with `bcode machine setup {name}`."
+                     Try again with `bcode machine setup {name}`{}.",
+                    if layers.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", then `{}`", apply_command(&name, &wanted))
+                    }
+                )
+            })?;
+        // After signing in, so that they can reach what the user can.
+        layers::apply(provider, &machine, &layers)
+            .await
+            .map_err(|error| {
+                format!(
+                    "{name} was created, but {error}\n\
+                     Continue with `{}`.",
+                    apply_command(&name, &wanted)
                 )
             })?;
     }
@@ -398,6 +476,22 @@ async fn usual_source(
         eprintln!("{source}, which new machines copy, no longer exists; starting without it");
     }
     Ok((!gone).then(|| source.to_owned()))
+}
+
+/// Wait for a machine that is stopping. Any other is returned as it is.
+async fn stopped(provider: &Provider<'_>, mut machine: Machine) -> Result<Machine, String> {
+    let started = Instant::now();
+    if machine.state == MachineState::Stopping {
+        eprintln!("{}: {}", machine.name, status(&machine));
+    }
+    while machine.state == MachineState::Stopping {
+        if started.elapsed() > START_LIMIT {
+            return Err(format!("{} is still {}", machine.name, status(&machine)));
+        }
+        tokio::time::sleep(POLL).await;
+        machine = provider.get(&machine.id).await?;
+    }
+    Ok(machine)
 }
 
 /// Wait until the machine is ready to use.
@@ -646,7 +740,7 @@ fn command_line(command: &[String]) -> String {
     }
 }
 
-fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     let valid = (1..=64).contains(&name.len())
         && name.starts_with(|first: char| first.is_ascii_alphanumeric())
         && name
@@ -719,6 +813,20 @@ mod tests {
             }))
         ));
         assert!(parse(&["create", "box", "--claude", "broker", "--no-setup"]).is_err());
+        assert!(parse(&["create", "box", "--with", "web", "--no-setup"]).is_err());
+    }
+
+    #[test]
+    fn layers_are_added_by_name_or_profile() {
+        assert!(parse(&["apply", "box"]).is_err());
+        assert!(parse(&["apply", "box", "--profile", "web"]).is_ok());
+        let command = apply_command("box", &["web".into(), "api".into()]);
+        let words: Vec<_> = command.split(' ').skip(2).collect();
+        let Ok(Operation::Apply(apply)) = parse(&words) else {
+            panic!("{command}");
+        };
+        assert_eq!(apply.name, "box");
+        assert_eq!(apply.with, ["web", "api"]);
     }
 
     #[test]

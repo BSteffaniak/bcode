@@ -67,7 +67,7 @@ pub async fn remote(
         .await
         .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return Err(format!("a setup command failed on {}", machine.name));
+        return Err(format!("a command failed on {}", machine.name));
     }
     String::from_utf8(output.stdout).map_err(|_| "unexpected output from the machine".to_owned())
 }
