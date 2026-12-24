@@ -1614,6 +1614,9 @@ where
     bcode_plugin_sdk::endpoint_response::<E>(&response.into())
 }
 
+/// This plugin's product manifest, for hosts that register it without its source tree.
+pub const PLUGIN_MANIFEST: &str = include_str!("../bcode-plugin.toml");
+
 bcode_plugin_sdk::define_plugin!(
     concurrent CompressedSessionSearchPlugin,
     metadata = bcode_plugin_sdk::definition::PluginMetadata {
@@ -1626,7 +1629,7 @@ bcode_plugin_sdk::define_plugin!(
             major: 1,
             minor: 0,
         }],
-        manifest_toml: Some(include_str!("../bcode-plugin.toml").into()),
+        manifest_toml: Some(PLUGIN_MANIFEST.into()),
     },
     registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
         .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(

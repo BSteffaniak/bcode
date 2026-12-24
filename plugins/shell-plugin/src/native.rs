@@ -3002,13 +3002,16 @@ pub fn plugin_definition_declaring(
     )
 }
 
+/// This plugin's product manifest, for hosts that register it without its source tree.
+pub const PLUGIN_MANIFEST: &str = include_str!("../bcode-plugin.toml");
+
 /// This crate's plugin definition (inert until the host creates an instance).
 ///
 /// # Panics
 /// Panics when the embedded declaration is invalid, which the crate's tests catch.
 #[must_use]
 pub fn plugin_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
-    plugin_definition_declaring(include_str!("../bcode-plugin.toml"))
+    plugin_definition_declaring(PLUGIN_MANIFEST)
         .expect("embedded Bcode plugin declaration must be valid")
 }
 bcode_plugin_sdk::__shared::packaged_entry!(plugin_definition);

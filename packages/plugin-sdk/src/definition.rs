@@ -1719,8 +1719,9 @@ where
 
 /// Declare a plugin on the shared author API (`impl Plugin`) described by its product manifest.
 ///
-/// Emits `plugin_definition()`, and the single dynamic-library entry symbol when the BMUX
-/// packager builds the crate, exactly as BMUX's `plugin!` does.
+/// Emits `PLUGIN_MANIFEST` (the manifest text), `plugin_definition()`, and the single
+/// dynamic-library entry symbol when the BMUX packager builds the crate, exactly as BMUX's
+/// `plugin!` does.
 ///
 /// ```ignore
 /// bcode_plugin_sdk::declared_plugin!(
@@ -1732,6 +1733,8 @@ where
 #[macro_export]
 macro_rules! declared_plugin {
     ($plugin:ty, manifest = $manifest:expr, provides = [$(($descriptor:expr, $packages:expr)),* $(,)?], frontend = $frontend:expr $(,)?) => {
+        /// This plugin's product manifest, for hosts that register it without its source tree.
+        pub const PLUGIN_MANIFEST: &str = $manifest;
         /// This crate's plugin definition (inert until the host creates an instance).
         ///
         /// # Panics
@@ -1741,13 +1744,15 @@ macro_rules! declared_plugin {
             static SERVICES: &[$crate::__shared::ServiceInterfaceDescriptor] = &[$($descriptor),*];
             static PACKAGES: &[&str] = &[$($packages),*];
             $crate::definition::declared_plugin_definition_with_frontend::<$plugin>(
-                $manifest, SERVICES, PACKAGES, $frontend,
+                PLUGIN_MANIFEST, SERVICES, PACKAGES, $frontend,
             )
             .expect("embedded Bcode plugin declaration must be valid")
         }
         $crate::__shared::packaged_entry!(plugin_definition);
     };
     ($plugin:ty, manifest = $manifest:expr, provides = [$(($descriptor:expr, $packages:expr)),* $(,)?] $(,)?) => {
+        /// This plugin's product manifest, for hosts that register it without its source tree.
+        pub const PLUGIN_MANIFEST: &str = $manifest;
         /// This crate's plugin definition (inert until the host creates an instance).
         ///
         /// # Panics
@@ -1757,7 +1762,7 @@ macro_rules! declared_plugin {
             static SERVICES: &[$crate::__shared::ServiceInterfaceDescriptor] = &[$($descriptor),*];
             static PACKAGES: &[&str] = &[$($packages),*];
             $crate::definition::declared_plugin_definition::<$plugin>(
-                $manifest, SERVICES, PACKAGES,
+                PLUGIN_MANIFEST, SERVICES, PACKAGES,
             )
                 .expect("embedded Bcode plugin declaration must be valid")
         }
@@ -1767,6 +1772,8 @@ macro_rules! declared_plugin {
 
 /// Declare a product implementation: emits `plugin_definition()`, and the
 /// single dynamic-library entry symbol when the BMUX packager builds the crate.
+///
+/// The manifest forms also emit `PLUGIN_MANIFEST`, the manifest text.
 ///
 /// The packager runs `cargo rustc --crate-type cdylib --features dynamic-<role>`
 /// with `--cfg bmux_plugin_dylib`; only then does the expansion export the entry,
@@ -1790,15 +1797,19 @@ macro_rules! define_plugin {
         $crate::__shared::packaged_entry!(plugin_definition);
     };
     (serial $plugin:ty, $manifest:expr, registrations = $registrations:expr $(,)?) => {
+        /// This plugin's product manifest, for hosts that register it without its source tree.
+        pub const PLUGIN_MANIFEST: &str = $manifest;
         pub fn plugin_definition() -> $crate::definition::PluginDefinition {
-            $crate::definition::rust_plugin_definition_from_manifest::<$plugin>($manifest, $registrations)
+            $crate::definition::rust_plugin_definition_from_manifest::<$plugin>(PLUGIN_MANIFEST, $registrations)
                 .expect("embedded Bcode plugin declaration must be valid")
         }
         $crate::__shared::packaged_entry!(plugin_definition);
     };
     (concurrent $plugin:ty, $manifest:expr, registrations = $registrations:expr $(,)?) => {
+        /// This plugin's product manifest, for hosts that register it without its source tree.
+        pub const PLUGIN_MANIFEST: &str = $manifest;
         pub fn plugin_definition() -> $crate::definition::PluginDefinition {
-            $crate::definition::concurrent_plugin_definition_from_manifest::<$plugin>($manifest, $registrations)
+            $crate::definition::concurrent_plugin_definition_from_manifest::<$plugin>(PLUGIN_MANIFEST, $registrations)
                 .expect("embedded Bcode plugin declaration must be valid")
         }
         $crate::__shared::packaged_entry!(plugin_definition);

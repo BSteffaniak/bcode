@@ -42,7 +42,8 @@ use thiserror::Error;
 /// Blims protocol version for daemon/UI IPC payloads.
 pub const BLIMS_PROTOCOL_VERSION: u16 = 1;
 
-const MANIFEST: &str = include_str!("../bcode-plugin.toml");
+/// This plugin's product manifest, for hosts that register it without its source tree.
+pub const PLUGIN_MANIFEST: &str = include_str!("../bcode-plugin.toml");
 const BLIMS_STATE_DIR_ENV: &str = "BCODE_BLIMS_STATE_DIR";
 const DEFAULT_STATE_ROOT: &str = ".bcode/blims";
 const DATABASE_FILE_NAME: &str = "blims.sqlite";
@@ -9815,7 +9816,7 @@ bcode_plugin_sdk::define_plugin!(
             major: 1,
             minor: 0,
         }],
-        manifest_toml: Some(MANIFEST.into()),
+        manifest_toml: Some(PLUGIN_MANIFEST.into()),
     },
     registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
         .with_cli(cli::registration())

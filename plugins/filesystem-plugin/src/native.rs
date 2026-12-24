@@ -2939,6 +2939,9 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     registrations
 }
 
+/// This plugin's product manifest, for hosts that register it without its source tree.
+pub const PLUGIN_MANIFEST: &str = include_str!("../bcode-plugin.toml");
+
 /// The filesystem plugin's definition with composer path search's `timeout_ms` budget
 /// measured on `C`.
 fn definition_on<C: path_search::SearchClock + Default + 'static>()
@@ -2952,7 +2955,7 @@ fn definition_on<C: path_search::SearchClock + Default + 'static>()
         bcode_filesystem_models::bpdl::SERVICE_PACKAGES,
     ];
     bcode_plugin_sdk::definition::declared_plugin_definition_with_frontend::<FilesystemPluginOn<C>>(
-        include_str!("../bcode-plugin.toml"),
+        PLUGIN_MANIFEST,
         SERVICES,
         PACKAGES,
         product_registrations(),

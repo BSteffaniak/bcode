@@ -155,7 +155,7 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(document_plugin());
     #[cfg(feature = "static-bundled-page-plugin")]
     plugins.push(bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/page-plugin/bcode-plugin.toml"),
+        bcode_page_plugin::PLUGIN_MANIFEST,
         bcode_page_plugin::plugin_definition,
     ));
     #[cfg(feature = "static-bundled-eval-plugin")]
@@ -188,7 +188,7 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(github_review_publisher_plugin());
     #[cfg(feature = "static-bundled-graphite-plugin")]
     plugins.push(bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/graphite-plugin/bcode-plugin.toml"),
+        bcode_graphite_plugin::PLUGIN_MANIFEST,
         bcode_graphite_plugin::plugin_definition,
     ));
     #[cfg(feature = "static-bundled-model-plugin")]
@@ -248,7 +248,7 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
 #[cfg(feature = "static-bundled-recap-plugin")]
 fn recap_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/recap-plugin/bcode-plugin.toml"),
+        bcode_recap_plugin::PLUGIN_MANIFEST,
         bcode_recap_plugin::plugin_definition,
     )
 }
@@ -256,7 +256,7 @@ fn recap_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-vox-plugin")]
 fn vox_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/vox-plugin/bcode-plugin.toml"),
+        bcode_vox_plugin::PLUGIN_MANIFEST,
         bcode_vox_plugin::plugin_definition,
     )
 }
@@ -264,7 +264,7 @@ fn vox_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-auth-broker-plugin")]
 fn auth_broker_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/auth-broker-plugin/bcode-plugin.toml"),
+        bcode_auth_broker_plugin::PLUGIN_MANIFEST,
         bcode_auth_broker_plugin::plugin_definition,
     )
 }
@@ -272,7 +272,7 @@ fn auth_broker_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-auth-broker-provider-plugin")]
 fn auth_broker_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/auth-broker-provider-plugin/bcode-plugin.toml"),
+        bcode_auth_broker_provider_plugin::PLUGIN_MANIFEST,
         bcode_auth_broker_provider_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_auth_broker_provider_plugin::cli_registration)
@@ -281,7 +281,7 @@ fn auth_broker_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-boat-plugin")]
 fn boat_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/boat-plugin/bcode-plugin.toml"),
+        bcode_boat_plugin::PLUGIN_MANIFEST,
         bcode_boat_plugin::plugin_definition,
     )
 }
@@ -289,7 +289,7 @@ fn boat_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-machines-plugin")]
 fn machines_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/machines-plugin/bcode-plugin.toml"),
+        bcode_machines_plugin::PLUGIN_MANIFEST,
         bcode_machines_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_machines_plugin::cli_registration)
@@ -298,7 +298,7 @@ fn machines_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-xray-plugin")]
 fn xray_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/xray-plugin/bcode-plugin.toml"),
+        bcode_xray_plugin::PLUGIN_MANIFEST,
         bcode_xray_plugin::plugin_definition,
     )
 }
@@ -306,7 +306,7 @@ fn xray_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-antigravity-harness-plugin")]
 fn antigravity_harness_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/antigravity-harness-plugin/bcode-plugin.toml"),
+        bcode_antigravity_harness_plugin::PLUGIN_MANIFEST,
         bcode_antigravity_harness_plugin::plugin_definition,
     )
 }
@@ -314,7 +314,7 @@ fn antigravity_harness_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-claude-code-plugin")]
 fn claude_code_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/claude-code-plugin/bcode-plugin.toml"),
+        bcode_claude_code_plugin::PLUGIN_MANIFEST,
         bcode_claude_code_plugin::plugin_definition,
     )
 }
@@ -322,7 +322,7 @@ fn claude_code_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-codex-harness-plugin")]
 fn codex_harness_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/codex-harness-plugin/bcode-plugin.toml"),
+        bcode_codex_harness_plugin::PLUGIN_MANIFEST,
         bcode_codex_harness_plugin::plugin_definition,
     )
 }
@@ -330,7 +330,7 @@ fn codex_harness_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-harness-plugin")]
 fn harness_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/harness-plugin/bcode-plugin.toml"),
+        bcode_harness_plugin::PLUGIN_MANIFEST,
         bcode_harness_plugin::plugin_definition,
     )
 }
@@ -338,7 +338,7 @@ fn harness_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-feedback-plugin")]
 fn feedback_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/feedback-plugin/bcode-plugin.toml"),
+        bcode_feedback_plugin::PLUGIN_MANIFEST,
         bcode_feedback_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_feedback_plugin::cli_registration)
@@ -347,7 +347,7 @@ fn feedback_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-workflow-plugin")]
 fn workflow_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/workflow-plugin/bcode-plugin.toml"),
+        bcode_workflow_plugin::PLUGIN_MANIFEST,
         bcode_workflow_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_workflow_plugin::cli_registration)
@@ -356,7 +356,7 @@ fn workflow_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-usage-plugin")]
 fn usage_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/usage-plugin/bcode-plugin.toml"),
+        bcode_usage_plugin::PLUGIN_MANIFEST,
         bcode_usage_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_usage_plugin::cli_registration)
@@ -365,7 +365,7 @@ fn usage_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-bedrock-provider-plugin")]
 fn bedrock_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/bedrock-provider-plugin/bcode-plugin.toml"),
+        bcode_bedrock_provider_plugin::PLUGIN_MANIFEST,
         bcode_bedrock_provider_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_bedrock_provider_plugin::cli_registration)
@@ -374,7 +374,7 @@ fn bedrock_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-blims-plugin")]
 fn blims_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/blims-plugin/bcode-plugin.toml"),
+        bcode_blims_plugin::PLUGIN_MANIFEST,
         bcode_blims_plugin::plugin_definition,
     )
 }
@@ -382,7 +382,7 @@ fn blims_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-code-review-plugin")]
 fn code_review_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/code-review-plugin/bcode-plugin.toml"),
+        bcode_code_review_plugin::PLUGIN_MANIFEST,
         bcode_code_review_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_code_review_plugin::cli_registration)
@@ -391,7 +391,7 @@ fn code_review_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-prompt-profile-plugin")]
 fn prompt_profile_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/prompt-profile-plugin/bcode-plugin.toml"),
+        bcode_prompt_profile_plugin::PLUGIN_MANIFEST,
         bcode_prompt_profile_plugin::plugin_definition,
     )
 }
@@ -399,7 +399,7 @@ fn prompt_profile_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-default-agents-plugin")]
 fn default_agents_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
+        bcode_default_agents_plugin::PLUGIN_MANIFEST,
         bcode_default_agents_plugin::plugin_definition,
     )
 }
@@ -407,7 +407,7 @@ fn default_agents_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-document-plugin")]
 fn document_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/document-plugin/bcode-plugin.toml"),
+        bcode_document_plugin::PLUGIN_MANIFEST,
         bcode_document_plugin::plugin_definition,
     )
 }
@@ -415,7 +415,7 @@ fn document_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-eval-plugin")]
 fn eval_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/eval-plugin/bcode-plugin.toml"),
+        bcode_eval_plugin::PLUGIN_MANIFEST,
         bcode_eval_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_eval_plugin::cli_registration)
@@ -424,7 +424,7 @@ fn eval_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-metrics-plugin")]
 fn metrics_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/metrics-plugin/bcode-plugin.toml"),
+        bcode_metrics_plugin::PLUGIN_MANIFEST,
         bcode_metrics_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_metrics_plugin::cli_registration)
@@ -433,7 +433,7 @@ fn metrics_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-inbox-plugin")]
 fn inbox_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/inbox-plugin/bcode-plugin.toml"),
+        bcode_inbox_plugin::PLUGIN_MANIFEST,
         bcode_inbox_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_inbox_plugin::cli_registration)
@@ -442,7 +442,7 @@ fn inbox_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-ocr-plugin")]
 fn ocr_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/ocr-plugin/bcode-plugin.toml"),
+        bcode_ocr_plugin::PLUGIN_MANIFEST,
         bcode_ocr_plugin::plugin_definition,
     )
 }
@@ -450,7 +450,7 @@ fn ocr_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-fake-provider-plugin")]
 fn fake_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
+        bcode_fake_provider_plugin::PLUGIN_MANIFEST,
         bcode_fake_provider_plugin::plugin_definition,
     )
 }
@@ -458,7 +458,7 @@ fn fake_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-file-references-plugin")]
 fn file_references_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/file-references-plugin/bcode-plugin.toml"),
+        bcode_file_references_plugin::PLUGIN_MANIFEST,
         bcode_file_references_plugin::plugin_definition,
     )
 }
@@ -466,7 +466,7 @@ fn file_references_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-filesystem-plugin")]
 fn filesystem_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/filesystem-plugin/bcode-plugin.toml"),
+        bcode_filesystem_plugin::PLUGIN_MANIFEST,
         bcode_filesystem_plugin::plugin_definition,
     )
 }
@@ -474,7 +474,7 @@ fn filesystem_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-git-plugin")]
 fn git_plugin() -> bcode_plugin::StaticBundledPlugin {
     let registration = bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/git-plugin/bcode-plugin.toml"),
+        bcode_git_plugin::PLUGIN_MANIFEST,
         bcode_git_plugin::plugin_definition,
     );
     #[cfg(feature = "git-ui")]
@@ -485,7 +485,7 @@ fn git_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-github-review-publisher-plugin")]
 fn github_review_publisher_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/github-review-publisher-plugin/bcode-plugin.toml"),
+        bcode_github_review_publisher_plugin::PLUGIN_MANIFEST,
         bcode_github_review_publisher_plugin::plugin_definition,
     )
 }
@@ -493,7 +493,7 @@ fn github_review_publisher_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-model-plugin")]
 fn model_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/model-plugin/bcode-plugin.toml"),
+        bcode_model_plugin::PLUGIN_MANIFEST,
         bcode_model_plugin::plugin_definition,
     )
 }
@@ -501,7 +501,7 @@ fn model_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-jev-provider-plugin")]
 fn jev_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/jev-provider-plugin/bcode-plugin.toml"),
+        bcode_jev_provider_plugin::PLUGIN_MANIFEST,
         bcode_jev_provider_plugin::plugin_definition,
     )
 }
@@ -509,7 +509,7 @@ fn jev_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-openai-compatible-provider-plugin")]
 fn openai_compatible_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/openai-compatible-provider-plugin/bcode-plugin.toml"),
+        bcode_openai_compatible_provider_plugin::PLUGIN_MANIFEST,
         bcode_openai_compatible_provider_plugin::plugin_definition,
     )
 }
@@ -517,7 +517,7 @@ fn openai_compatible_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-opencode-session-import-plugin")]
 fn opencode_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/opencode-session-import-plugin/bcode-plugin.toml"),
+        bcode_opencode_session_import_plugin::PLUGIN_MANIFEST,
         bcode_opencode_session_import_plugin::plugin_definition,
     )
 }
@@ -525,7 +525,7 @@ fn opencode_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-pi-session-import-plugin")]
 fn pi_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/pi-session-import-plugin/bcode-plugin.toml"),
+        bcode_pi_session_import_plugin::PLUGIN_MANIFEST,
         bcode_pi_session_import_plugin::plugin_definition,
     )
 }
@@ -533,7 +533,7 @@ fn pi_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-sdk-session-import-plugin")]
 fn sdk_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/sdk-session-import-plugin/bcode-plugin.toml"),
+        bcode_sdk_session_import_plugin::PLUGIN_MANIFEST,
         bcode_sdk_session_import_plugin::plugin_definition,
     )
 }
@@ -541,7 +541,7 @@ fn sdk_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-question-plugin")]
 fn question_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
+        bcode_question_plugin::PLUGIN_MANIFEST,
         bcode_question_plugin::plugin_definition,
     )
 }
@@ -550,7 +550,7 @@ fn question_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[must_use]
 pub fn static_loop_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/loop-plugin/bcode-plugin.toml"),
+        bcode_loop_plugin::PLUGIN_MANIFEST,
         bcode_loop_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_loop_plugin::cli_registration)
@@ -559,7 +559,7 @@ pub fn static_loop_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-read-plugin")]
 fn read_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/read-plugin/bcode-plugin.toml"),
+        bcode_read_plugin::PLUGIN_MANIFEST,
         bcode_read_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_read_plugin::cli_registration)
@@ -568,7 +568,7 @@ fn read_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-open-plugin")]
 fn open_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/open-plugin/bcode-plugin.toml"),
+        bcode_open_plugin::PLUGIN_MANIFEST,
         bcode_open_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_open_plugin::cli_registration)
@@ -577,7 +577,7 @@ fn open_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-session-derivation-plugin")]
 fn session_derivation_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/session-derivation-plugin/bcode-plugin.toml"),
+        bcode_session_derivation_plugin::PLUGIN_MANIFEST,
         bcode_session_derivation_plugin::plugin_definition,
     )
 }
@@ -585,7 +585,7 @@ fn session_derivation_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-session-milestones-plugin")]
 fn session_milestones_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/session-milestones-plugin/bcode-plugin.toml"),
+        bcode_session_milestones_plugin::PLUGIN_MANIFEST,
         bcode_session_milestones_plugin::plugin_definition,
     )
 }
@@ -593,7 +593,7 @@ fn session_milestones_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-shell-plugin")]
 fn shell_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/shell-plugin/bcode-plugin.toml"),
+        bcode_shell_plugin::PLUGIN_MANIFEST,
         bcode_shell_plugin::plugin_definition,
     )
 }
@@ -601,7 +601,7 @@ fn shell_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-compressed-session-search-plugin")]
 fn compressed_session_search_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/compressed-session-search-plugin/bcode-plugin.toml"),
+        bcode_compressed_session_search_plugin::PLUGIN_MANIFEST,
         bcode_compressed_session_search_plugin::plugin_definition,
     )
 }
@@ -609,7 +609,7 @@ fn compressed_session_search_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-tantivy-session-search-plugin")]
 fn tantivy_session_search_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/tantivy-session-search-plugin/bcode-plugin.toml"),
+        bcode_tantivy_session_search_plugin::PLUGIN_MANIFEST,
         bcode_tantivy_session_search_plugin::plugin_definition,
     )
 }
@@ -617,7 +617,7 @@ fn tantivy_session_search_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-skills-plugin")]
 fn skills_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/skills-plugin/bcode-plugin.toml"),
+        bcode_skills_plugin::PLUGIN_MANIFEST,
         bcode_skills_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_skills_plugin::cli_registration)
@@ -626,7 +626,7 @@ fn skills_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-vim-edit-plugin")]
 fn vim_edit_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/vim-edit-plugin/bcode-plugin.toml"),
+        bcode_vim_edit_plugin::PLUGIN_MANIFEST,
         bcode_vim_edit_plugin::plugin_definition,
     )
     .with_default_activation(bcode_plugin::PluginDefaultActivation::Disabled)
@@ -635,7 +635,7 @@ fn vim_edit_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-web-search-plugin")]
 fn web_search_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/web-search-plugin/bcode-plugin.toml"),
+        bcode_web_search_plugin::PLUGIN_MANIFEST,
         bcode_web_search_plugin::plugin_definition,
     )
 }
@@ -643,7 +643,7 @@ fn web_search_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-workflow-js-plugin")]
 fn workflow_js_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/workflow-js-plugin/bcode-plugin.toml"),
+        bcode_workflow_js_plugin::PLUGIN_MANIFEST,
         bcode_workflow_js_plugin::plugin_definition,
     )
 }
@@ -651,7 +651,7 @@ fn workflow_js_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-workflow-lua-plugin")]
 fn workflow_lua_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/workflow-lua-plugin/bcode-plugin.toml"),
+        bcode_workflow_lua_plugin::PLUGIN_MANIFEST,
         bcode_workflow_lua_plugin::plugin_definition,
     )
 }
@@ -659,7 +659,7 @@ fn workflow_lua_plugin() -> bcode_plugin::StaticBundledPlugin {
 #[cfg(feature = "static-bundled-worktree-plugin")]
 fn worktree_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/worktree-plugin/bcode-plugin.toml"),
+        bcode_worktree_plugin::PLUGIN_MANIFEST,
         bcode_worktree_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_worktree_plugin::cli_registration)
