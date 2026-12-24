@@ -4610,10 +4610,12 @@ dependencies = [
 name = "bcode_vim_edit_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_tool",
  "bcode_tui_components",
  "bcode_vim_edit",
+ "bmux_plugin_sdk",
  "bmux_tui",
  "serde",
  "serde_json",

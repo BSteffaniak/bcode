@@ -10,6 +10,7 @@
 #[cfg(feature = "tui")]
 mod vim_edit_playback_tui;
 
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
@@ -21,6 +22,7 @@ use bcode_vim_edit::{
     VimEditObservationGranularity, VimEditRequest, VimEditResult, VimEditSandbox, VimEditStep,
     run_vim_edit_observed, run_vim_multi_file_edit_observed,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -43,21 +45,61 @@ const MAX_DIFF_BYTES: usize = 256 * 1024;
 
 /// Vim edit plugin.
 #[derive(Default)]
-pub struct VimEditPlugin;
+pub struct VimEditPlugin {
+    /// Each edit drives a Neovim process and waits for it, off the host's executor.
+    runtime: RetainedRuntime,
+}
 
-impl RustPlugin for VimEditPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
+impl Plugin for VimEditPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>();
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
-            _ => ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported vim edit plugin service interface",
-            ),
-        }
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
+    }
+}
+
+/// The Vim edit tools.
+impl bcode_tool::contract::v2::Tool for VimEditPlugin {
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(list_tools()))
+    }
+
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        request: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
+            prepare_tool(
+                &request,
+                [preview_tool_definition(), apply_tool_definition()],
+                vim_edit_policy_operation,
+            )
+            .map_err(author::Error::from),
+        )
+    }
+
+    async fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<ToolInvocationResponse> {
+        let context = tool_service::invocation_context(
+            cx,
+            VIM_EDIT_PLUGIN_ID,
+            ServiceEventEmitter::from_tool_events(events),
+        )?;
+        self.runtime
+            .run_blocking(move || invoke_tool(&context, request))
+            .await
+            .map_err(|_| author::Error::service("unavailable", "Vim edit runtime unavailable"))
     }
 }
 
@@ -296,21 +338,6 @@ fn apply_vim_edit_preparation(
     } else {
         Err("Vim edit descriptor contains paths for a pathless request".to_owned())
     }
-}
-
-fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    tool_service::serve(
-        &context.request,
-        || Ok(list_tools()),
-        |preparation| {
-            prepare_tool(
-                &preparation,
-                [preview_tool_definition(), apply_tool_definition()],
-                vim_edit_policy_operation,
-            )
-        },
-        |invocation| Ok(invoke_tool(context, invocation)),
-    )
 }
 
 fn list_tools() -> ToolList {
@@ -1112,7 +1139,15 @@ fn json_tool_response<T: serde::Serialize>(value: &T, is_error: bool) -> ToolInv
 }
 
 // Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial VimEditPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::declared_plugin!(
+    VimEditPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        bcode_tool::contract::SERVICE_DESCRIPTOR,
+        bcode_tool::bpdl::SERVICE_PACKAGES
+    )],
+    frontend = product_registrations(),
+);
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
@@ -1122,23 +1157,6 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
         ..registrations
     };
     registrations
-}
-
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<VimEditPlugin>(
-        plugin_definition().metadata,
-        host,
-    )
 }
 
 #[cfg(feature = "tui")]
