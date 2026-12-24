@@ -15,7 +15,10 @@ pub mod relay;
 pub mod shared_access;
 pub mod usage;
 
-use bcode_plugin_sdk::prelude::*;
+use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::ServiceEventEmitter;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use std::time::Duration;
 
 /// The auth-broker contract generated from `bpdl/auth-broker.bpdl`.
 #[allow(
@@ -34,43 +37,78 @@ pub mod bpdl {
 pub use bpdl::auth_broker as contract;
 pub use bpdl::auth_broker::{ServeRequest, TrustedWorkflow};
 
-type ServeEndpoint = contract::client::ServeEndpoint;
+const PLUGIN_ID: &str = "bcode.auth-broker";
 
 /// Long-lived broker service plugin.
 #[derive(Default)]
-pub struct AuthBrokerPlugin;
+pub struct AuthBrokerPlugin {
+    /// The broker serves here: its listener, connections and host calls end with the plugin.
+    runtime: RetainedRuntime,
+}
 
-impl RustPlugin for AuthBrokerPlugin {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        let config =
-            match bcode_plugin_sdk::decode_endpoint_request::<ServeEndpoint>(&context.request) {
-                Ok(call) => call.request,
-                Err(response) => return response,
-            };
-        if let Err(message) = config.validate() {
-            return ServiceResponse::error("invalid_request", message);
-        }
-        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-        else {
-            return ServiceResponse::error("runtime_unavailable", "broker runtime unavailable");
-        };
-        match runtime.block_on(http::serve(config, context.bridge, context.cancellation)) {
-            Ok(()) => bcode_plugin_sdk::endpoint_response::<ServeEndpoint>(&()),
-            Err(message) => ServiceResponse::error("broker_failed", message),
-        }
+impl Plugin for AuthBrokerPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::AuthBroker>();
+    }
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
+    }
+}
+
+impl contract::v1::AuthBroker for AuthBrokerPlugin {
+    async fn serve(&self, cx: &Call, config: ServeRequest) -> author::Result<()> {
+        config
+            .validate()
+            .map_err(|message| author::Error::service("invalid_request", message))?;
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            PLUGIN_ID,
+            contract::INTERFACE_ID_STR,
+            contract::OP_SERVE.as_str(),
+            ServiceEventEmitter::default(),
+        )?;
+        let unavailable =
+            |_| author::Error::service("runtime_unavailable", "broker runtime unavailable");
+        self.runtime
+            .get()
+            .map_err(unavailable)?
+            .execute(http::serve(config, context.bridge, context.cancellation))
+            .await
+            .map_err(unavailable)?
+            .map_err(|message| author::Error::service("broker_failed", message))
     }
 }
 
 // One declaration serves bundled and native packaging; implementations export no ABI symbols.
-bcode_plugin_sdk::define_plugin!(
-    serial AuthBrokerPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            contract::INTERFACE_ID,
-            contract::SERVICE_CONTRACT,
-            bpdl::SERVICE_PACKAGES,
-        )),
+bcode_plugin_sdk::declared_plugin!(
+    AuthBrokerPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)],
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contract::v1::AuthBroker as _;
+
+    #[tokio::test]
+    async fn an_invalid_configuration_is_refused_before_anything_is_served() {
+        let request = ServeRequest {
+            invocation_id: "serve".into(),
+            bind: "0.0.0.0:0".into(),
+            trusted_tls_ingress: false,
+            audience: "audience".into(),
+            allow: Vec::new(),
+            max_leases: 1,
+            lease_seconds: 60,
+            relay: None,
+        };
+        let broker = AuthBrokerPlugin::default();
+        let refused = broker.serve(&Call::detached(), request).await.unwrap_err();
+        assert_eq!(refused.service_code(), Some("invalid_request"));
+    }
+}

@@ -16,6 +16,7 @@ crate-type = ["rlib"]
 [dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 bcode_model = { workspace = true }
+bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
 bcode_provider_auth_models = { workspace = true }
 bcode_tool = { workspace = true }
@@ -30,7 +31,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = [
-    "rt-multi-thread",
+    "rt",
     "net",
     "sync",
     "time",
@@ -52,7 +53,7 @@ dynamic-frontend = []
 fail-on-warnings = []
 
 [package.metadata.cargo-machete]
-# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and `bmux_plugin_sdk`;
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`;
 # machete cannot trace OUT_DIR.
 # `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
-ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_sdk"]
+ignored = ["bcode_bpdl_build", "bmux_ipc"]

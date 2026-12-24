@@ -1718,6 +1718,7 @@ dependencies = [
  "axum",
  "bcode_bpdl_build",
  "bcode_model",
+ "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
  "bcode_tool",
