@@ -378,3 +378,65 @@ fn a_foreign_reply_is_rejected_and_an_unanswerable_lookup_never_holds_the_stream
     );
     assert!(normalizer.pump().is_empty() || normalizer.hydration_requests().is_empty());
 }
+
+#[test]
+fn a_subagent_ending_without_a_task_type_keeps_its_recorded_identity() {
+    let mut normalizer = normalizer();
+    let mut canonical = std::collections::BTreeMap::new();
+    normalizer.event(system(
+        json!({"subtype":"task_started","task_id":"agent","run_id":"r1","task_type":"local_agent"}),
+    ));
+    drain(&mut normalizer, &mut canonical);
+    let recorded: Vec<_> = canonical.keys().cloned().collect();
+    assert_eq!(recorded.len(), 1);
+    // The native update names the task but not what kind of task it is.
+    normalizer.event(system(
+        json!({"subtype":"task_updated","task_id":"agent","patch":{"status":"completed"}}),
+    ));
+    drain(&mut normalizer, &mut canonical);
+    assert_eq!(canonical.keys().cloned().collect::<Vec<_>>(), recorded);
+    assert!(matches!(
+        &canonical[&recorded[0]].kind,
+        HarnessObservationKind::Execution {
+            event: HarnessExecutionEvent::BackgroundWork {
+                state: HarnessWorkState::Completed,
+                work_kind: bcode_harness_models::HarnessWorkKind::Subagent,
+                ..
+            }
+        }
+    ));
+}
+
+#[test]
+fn an_unrecorded_task_without_a_type_is_looked_up_as_each_kind_once() {
+    use bcode_harness_models::HarnessNativeReferenceKind;
+    let mut normalizer = normalizer();
+    normalizer.event(system(
+        json!({"subtype":"task_updated","task_id":"unknown","patch":{"status":"completed"}}),
+    ));
+    let mut kinds = Vec::new();
+    let mut processed = Vec::new();
+    for _ in 0..4 {
+        processed.extend(normalizer.pump());
+        let Some(request) = normalizer.hydration_requests().pop() else {
+            break;
+        };
+        kinds.push(request.reference.kind);
+        normalizer
+            .apply_hydration(&[HarnessHydrationReply {
+                request_id: request.request_id,
+                reference: request.reference,
+                canonical_revision: 1,
+                resolution: HarnessHydrationResolution::Absent,
+            }])
+            .unwrap();
+    }
+    assert_eq!(
+        kinds,
+        [
+            HarnessNativeReferenceKind::Process,
+            HarnessNativeReferenceKind::Agent
+        ]
+    );
+    assert!(!processed.is_empty(), "the held record is processed");
+}

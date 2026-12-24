@@ -46,6 +46,12 @@ pub struct ManagedHarnessRuntime<S, T = HarnessPluginTransport> {
     committed_status: std::sync::Mutex<
         std::collections::BTreeMap<SessionId, bcode_harness_models::HarnessExecutionStatus>,
     >,
+    /// Identity of the last page per session recorded with a notice in place of a refused
+    /// observation, as its adapter offered it. The adapter releases a page only for the digest
+    /// it offered. The adapter's connection ends with this daemon, so this is not persisted.
+    replaced_pages: std::sync::Mutex<
+        std::collections::BTreeMap<SessionId, bcode_harness_models::HarnessRetentionPage>,
+    >,
 }
 
 impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S, T> {
@@ -58,6 +64,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             activity: super::activity::NativeActivity::new(),
             approvals: super::native_policy::NativeApprovals::new(),
             committed_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            replaced_pages: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -479,10 +486,11 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             .clone()
             .ok_or(ManagedHarnessError::Conflict)?;
         let previous_after = after.clone();
-        let retention = self
+        let mut retention = self
             .store
             .retention_context(owner, &target, previous_after.as_deref())
             .await?;
+        self.acknowledge_as_offered(owner.session_id, retention.as_mut());
         let had_retention = retention.as_ref().is_some_and(|context| {
             context.acknowledgment.is_some() || !context.hydration.is_empty()
         });
@@ -531,10 +539,23 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             // caller's.
             page.next_after.clone_from(&previous_after);
         } else {
-            host_decisions = self
+            let committed = self
                 .store
                 .observation_page(owner, previous_after.as_deref(), &page)
                 .await?;
+            host_decisions = committed.host_decisions;
+            if let Ok(mut replaced) = self.replaced_pages.lock() {
+                match (&committed.replaced, page.retention.take()) {
+                    (Some(_), Some(offered)) => replaced.insert(owner.session_id, offered),
+                    (_, offered) => {
+                        page.retention = offered;
+                        replaced.remove(&owner.session_id)
+                    }
+                };
+            }
+            if let Some(recorded) = committed.replaced {
+                page = *recorded;
+            }
             if let Ok(mut committed) = self.committed_status.lock() {
                 committed.insert(owner.session_id, page.status.clone());
             }
@@ -552,6 +573,23 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             self.store.publish_live(owner, &page).await;
         }
         Ok(page)
+    }
+
+    /// Acknowledge a page recorded with a notice in place of a refused observation under the
+    /// digest its adapter offered, so the adapter releases it instead of offering it forever.
+    fn acknowledge_as_offered(
+        &self,
+        session: SessionId,
+        retention: Option<&mut bcode_harness_models::HarnessRetentionContext>,
+    ) {
+        if let Some(ack) = retention.and_then(|context| context.acknowledgment.as_mut())
+            && let Ok(replaced) = self.replaced_pages.lock()
+            && let Some(offered) = replaced.get(&session)
+            && offered.page_id == ack.page_id
+        {
+            ack.observations_digest
+                .clone_from(&offered.observations_digest);
+        }
     }
 
     /// Whether `page` carries nothing durable, keeps the exact same cursor without clearing a

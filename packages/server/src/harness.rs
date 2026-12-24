@@ -44,6 +44,7 @@ pub(crate) async fn caller_configuration_view(
 ) -> Result<bcode_plugin::PluginServiceConfigView, ManagedHarnessError> {
     configuration_views::for_caller(state, caller).await
 }
+mod refused;
 mod registrations;
 pub(crate) use registrations::{
     commit as commit_registration, resolution as registration_resolution,

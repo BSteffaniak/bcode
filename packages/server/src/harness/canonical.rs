@@ -935,10 +935,7 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
         owner: &HarnessOwner,
         after: Option<&str>,
         page: &HarnessObservationPage,
-    ) -> Result<
-        Vec<bcode_session_models::external_harness::HostApprovalDecision>,
-        ManagedHarnessError,
-    > {
+    ) -> Result<super::store::CommittedPage, ManagedHarnessError> {
         let state = self.state()?;
         Self::local_owner(&state, owner)?;
         let raises_approval = page.observations.iter().any(|observation| {
@@ -961,23 +958,82 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
         } else {
             Vec::new()
         };
-        state
+        let durable = self.durable(owner)?;
+        let error = match state
             .sessions
-            .commit_external_harness_page(
-                &self.durable(owner)?,
-                after,
-                page,
-                host_decisions.clone(),
-            )
+            .commit_external_harness_page(&durable, after, page, host_decisions.clone())
             .await
-            .map(|()| host_decisions)
-            .map_err(|error| {
-                let confirmations = page.observations.iter().filter(|item| matches!(item.kind, bcode_harness_models::HarnessObservationKind::BindingConfirmed { .. })).count();
-                let interactions = page.observations.iter().filter(|item| matches!(item.kind, bcode_harness_models::HarnessObservationKind::Interaction { .. })).count();
-                let settlements = page.observations.iter().filter(|item| matches!(item.kind, bcode_harness_models::HarnessObservationKind::Settlement { .. })).count();
-                tracing::warn!(target: "bcode_server::harness", stage = "observe_commit_shape", has_predecessor = after.is_some(), observations = page.observations.len(), confirmations, interactions, settlements, "managed canonical observation commit rejected");
-                storage_failure("observe_canonical_commit", &error)
+        {
+            Ok(()) => {
+                return Ok(super::store::CommittedPage {
+                    host_decisions,
+                    replaced: None,
+                });
+            }
+            Err(error) => error,
+        };
+        let confirmations = page
+            .observations
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    bcode_harness_models::HarnessObservationKind::BindingConfirmed { .. }
+                )
             })
+            .count();
+        let interactions = page
+            .observations
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    bcode_harness_models::HarnessObservationKind::Interaction { .. }
+                )
+            })
+            .count();
+        let settlements = page
+            .observations
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    bcode_harness_models::HarnessObservationKind::Settlement { .. }
+                )
+            })
+            .count();
+        tracing::warn!(target: "bcode_server::harness", stage = "observe_commit_shape", has_predecessor = after.is_some(), observations = page.observations.len(), confirmations, interactions, settlements, "managed canonical observation commit rejected");
+        // Only a refusal of the evidence itself repeats on every retry. A page refused for its
+        // cursor or owner is refused again below, so it still fails.
+        if matches!(
+            error,
+            bcode_session::SessionError::Db(bcode_session::db::SessionDbError::InvalidData(_))
+        ) {
+            for skipped in super::refused::candidates(page) {
+                let Some(replaced) = super::refused::without(page, &skipped) else {
+                    continue;
+                };
+                let host_decisions = super::refused::decisions(&replaced, &host_decisions);
+                if state
+                    .sessions
+                    .commit_external_harness_page(
+                        &durable,
+                        after,
+                        &replaced,
+                        host_decisions.clone(),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    tracing::warn!(target: "bcode_server::harness", skipped = skipped.len(), "refused native observation skipped");
+                    return Ok(super::store::CommittedPage {
+                        host_decisions,
+                        replaced: Some(Box::new(replaced)),
+                    });
+                }
+            }
+        }
+        Err(storage_failure("observe_canonical_commit", &error))
     }
     async fn publish_live(&self, owner: &HarnessOwner, page: &HarnessObservationPage) {
         let Ok(state) = self.state() else {

@@ -887,3 +887,167 @@ async fn idle_page_that_resets_cursor_commits_so_followup_observations_stay_in_s
     drop(runtime);
     drop(state);
 }
+
+/// An adapter that retains each page until the host acknowledges exactly what it offered.
+struct RetainingTransport {
+    pages: std::sync::Mutex<std::collections::VecDeque<HarnessObservationPage>>,
+}
+
+impl super::ManagedHarnessTransport for RetainingTransport {
+    fn invoke(
+        &self,
+        request: &HarnessRequest,
+    ) -> impl std::future::Future<
+        Output = Result<HarnessServiceResponse, super::ManagedHarnessError>,
+    > + Send {
+        let HarnessRequestKind::Observe { request: observe } = &request.kind else {
+            panic!("only native Observe allowed")
+        };
+        let mut pages = self.pages.lock().unwrap();
+        if let Some(ack) = observe
+            .retention
+            .as_ref()
+            .and_then(|context| context.acknowledgment.as_ref())
+        {
+            let offered = pages.pop_front().unwrap().retention.unwrap();
+            assert_eq!(ack.page_id, offered.page_id);
+            assert_eq!(ack.observations_digest, offered.observations_digest);
+        }
+        let page = pages.front().unwrap().clone();
+        drop(pages);
+        std::future::ready(Ok(HarnessServiceResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            operation: HarnessOperation::Observe,
+            kind: HarnessServiceResponseKind::Observations { response: page },
+        }))
+    }
+}
+
+fn retained_page(
+    owner: &ExternalHarnessOwner,
+    number: usize,
+    kinds: Vec<HarnessObservationKind>,
+) -> HarnessObservationPage {
+    let observations: Vec<_> = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| HarnessObservation {
+            observation_id: format!("page-{number}-{index}"),
+            session_id: owner.session_id.to_string(),
+            generation: 1,
+            native_correlations: Vec::new(),
+            completeness: HarnessCompleteness::Complete,
+            kind,
+        })
+        .collect();
+    HarnessObservationPage {
+        live: Vec::new(),
+        retention: Some(HarnessRetentionPage {
+            connection_id: "connection".into(),
+            page_id: format!("page-{number}"),
+            observations_digest: harness_observations_digest(&observations).unwrap(),
+        }),
+        hydration_requests: Vec::new(),
+        inventory_page: None,
+        next_after: observations.last().map(|item| item.observation_id.clone()),
+        observations,
+        completeness: HarnessCompleteness::Complete,
+        status: HarnessExecutionStatus {
+            connectivity: HarnessConnectivity::Connected,
+            activity: HarnessActivity::Running,
+            attention: HarnessAttention::None,
+            continuation: HarnessContinuation::Unknown,
+            completeness: HarnessCompleteness::Complete,
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_refused_observation_is_skipped_with_a_notice_and_later_output_is_recorded() {
+    let (_root, sessions, durable, opening, _) = Box::pin(prepared_observation_fixture()).await;
+    let mut state = std::sync::Arc::new(crate::tests::test_server_state(sessions.clone()));
+    {
+        let state = std::sync::Arc::get_mut(&mut state).unwrap();
+        state
+            .daemon_status
+            .instance_id
+            .clone_from(&durable.daemon_id);
+        state
+            .daemon_status
+            .build_fingerprint
+            .clone_from(&durable.artifact_id);
+        state.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+    }
+    let owner = super::CanonicalHarnessStore::new(&state)
+        .current_owner(durable.session_id)
+        .await
+        .unwrap();
+    let work = |id: &str| HarnessObservationKind::Execution {
+        event: HarnessExecutionEvent::BackgroundWork {
+            work_id: id.into(),
+            native_task_id: Some("native-task".into()),
+            origin: None,
+            parent_work_id: None,
+            work_kind: HarnessWorkKind::Subagent,
+            label: "Native background work".into(),
+            state: HarnessWorkState::Running,
+            notification: HarnessNotificationState::Pending,
+        },
+    };
+    let text = |value: &str| HarnessObservationKind::Text {
+        segment_id: None,
+        text: value.into(),
+    };
+    // One native task can never have two recorded identities, so page 2 is refused every time.
+    let transport = RetainingTransport {
+        pages: std::sync::Mutex::new(
+            [
+                retained_page(&durable, 1, vec![work("work-1")]),
+                retained_page(&durable, 2, vec![text("before"), work("work-2")]),
+                retained_page(&durable, 3, vec![text("after")]),
+            ]
+            .into(),
+        ),
+    };
+    let runtime =
+        super::ManagedHarnessRuntime::new(super::CanonicalHarnessStore::new(&state), transport);
+    let app = super::ManagedHarnessApplication::with_owner(
+        &state,
+        bcode_session_models::ClientId::new(),
+        &runtime,
+        owner.clone(),
+    );
+    let query = bcode_plugin_sdk::managed_session::ManagedSessionPollRequest {
+        session_id: durable.session_id.into(),
+        instance_id: opening.instance.instance_id,
+        generation: 1,
+        limit: 16,
+    };
+    for _ in 0..3 {
+        app.poll_observations(&query, 0).await.unwrap();
+    }
+    let history = sessions
+        .external_harness_history(durable.session_id, None, 16)
+        .await
+        .unwrap()
+        .observations;
+    let recorded: Vec<_> = history
+        .iter()
+        .map(|item| match &item.kind {
+            HarnessObservationKind::Execution {
+                event: HarnessExecutionEvent::BackgroundWork { work_id, .. },
+            } => work_id.as_str(),
+            HarnessObservationKind::Text { text, .. } => text.as_str(),
+            HarnessObservationKind::Diagnostic { code, .. } => code.as_str(),
+            other => panic!("unexpected observation: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        ["work-1", "before", "native_update_skipped", "after"]
+    );
+    drop(app);
+    drop(runtime);
+    drop(state);
+}

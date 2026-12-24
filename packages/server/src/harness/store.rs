@@ -21,6 +21,17 @@ pub struct HarnessOwner {
     pub daemon_id: String,
 }
 
+/// What canonical storage recorded for one observed native page.
+#[derive(Debug, Default)]
+pub struct CommittedPage {
+    /// The approvals in the page the host answers for the user, decided before the page was
+    /// committed and committed with it.
+    pub host_decisions: Vec<bcode_session_models::external_harness::HostApprovalDecision>,
+    /// The page as recorded, when an observation storage permanently refuses was replaced by
+    /// a notice; `None` when the page was recorded as offered.
+    pub replaced: Option<Box<HarnessObservationPage>>,
+}
+
 /// Bounded exact-session state, read from freshness-checked canonical projections.
 #[derive(Debug, Clone)]
 pub struct ManagedSession {
@@ -201,22 +212,17 @@ pub trait ManagedHarnessStore: Send + Sync {
     /// Existing implementations may delegate to `observations` when their storage derives the
     /// predecessor from immutable page identity; production adapters should override this method.
     ///
-    /// Returns the approvals in the page the host answers for the user, decided before the
-    /// page was committed and committed with it.
+    /// An observation storage refuses on its own evidence is refused on every retry, so it must
+    /// not hold every later one back: record a notice in its place and return that page.
     fn observation_page(
         &self,
         owner: &HarnessOwner,
         after: Option<&str>,
         page: &HarnessObservationPage,
-    ) -> impl Future<
-        Output = Result<
-            Vec<bcode_session_models::external_harness::HostApprovalDecision>,
-            ManagedHarnessError,
-        >,
-    > + Send {
+    ) -> impl Future<Output = Result<CommittedPage, ManagedHarnessError>> + Send {
         let _ = after;
         let committed = self.observations(owner, page);
-        async move { committed.await.map(|()| Vec::new()) }
+        async move { committed.await.map(|()| CommittedPage::default()) }
     }
 
     /// Publish a committed page's transient live sidecar as session live events.

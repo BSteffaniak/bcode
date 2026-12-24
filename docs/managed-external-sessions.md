@@ -724,6 +724,10 @@ refused so the native agent never waits on them; and frames that cannot be corre
 live submission (with their tools' task frames) are skipped so they are never credited to a
 later one. Only a native session identity mismatch, or a consumer that stops draining a
 byte-bounded event queue, ends the transport, and the reason is recorded in the conversation.
+An observation that contradicts recorded evidence is refused by canonical storage on every
+retry, so it is replaced by a `native_update_skipped` notice marked as a gap, the adapter's page
+is acknowledged as offered, and later output (including approvals) is recorded normally. The
+notice settles nothing: work the refused observation would have ended stays unsettled.
 Lost observation bookkeeping is reported once as a gap on the next committed page and cleared
 when that page is committed. An idle poll that carries nothing new and reports an unchanged
 status is not written to history.

@@ -8,8 +8,9 @@ use super::{
     Event, HarnessContractError, HarnessObservation, NativeMessage, Normalizer, Value, json,
 };
 use bcode_harness_models::{
-    HarnessHydrationReply, HarnessHydrationRequest, HarnessInventoryConsistency,
-    HarnessInventoryPage, MAX_HARNESS_WIRE_BYTES,
+    HarnessHydrationReply, HarnessHydrationRequest, HarnessHydrationResolution,
+    HarnessInventoryConsistency, HarnessInventoryPage, HarnessNativeReference,
+    HarnessNativeReferenceKind, MAX_HARNESS_WIRE_BYTES,
 };
 use std::collections::VecDeque;
 
@@ -39,6 +40,34 @@ impl Staging {
             notices: Vec::new(),
             inventory: None,
         }
+    }
+    fn request(&mut self, reference: HarnessNativeReference) -> Result<(), HarnessContractError> {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or(HarnessContractError::BoundsExceeded)?;
+        self.request = Some(HarnessHydrationRequest {
+            request_id: format!("claude-hydrate-{}", self.serial),
+            reference,
+        });
+        Ok(())
+    }
+    /// The next lookup for a staged task record that does not say what kind of task it
+    /// names. Command and subagent tasks are recorded in separate namespaces, so the task is
+    /// unrecorded only once it is absent from both.
+    fn other_task_kind(&self, reply: &HarnessHydrationReply) -> Option<HarnessNativeReference> {
+        let untyped = matches!(
+            self.events.front(),
+            Some(Event::Message(NativeMessage::System(value)))
+                if value.get("task_type").and_then(Value::as_str).is_none()
+        );
+        (untyped
+            && reply.resolution == HarnessHydrationResolution::Absent
+            && reply.reference.kind == HarnessNativeReferenceKind::Process)
+            .then(|| HarnessNativeReference {
+                kind: HarnessNativeReferenceKind::Agent,
+                ..reply.reference.clone()
+            })
     }
     pub fn push(&mut self, event: Event) -> Result<(), HarnessContractError> {
         let size = event_bytes(&event);
@@ -145,23 +174,27 @@ impl Normalizer {
             if reply.canonical_revision < self.staging.revision {
                 return Err(HarnessContractError::InvalidShape);
             }
+            if let Some(reference) = self.staging.other_task_kind(reply) {
+                self.staging.revision = reply.canonical_revision;
+                self.staging.last_reply = Some(reply.clone());
+                self.staging.request(reference)?;
+                continue;
+            }
             // A lookup the host cannot answer, or whose absence proves nothing for this record,
             // leaves background coverage unknown, but never holds the conversation: the staged
             // record is processed without it.
-            let unresolved = matches!(
-                reply.resolution,
-                bcode_harness_models::HarnessHydrationResolution::Unavailable
-            ) || (matches!(
-                reply.resolution,
-                bcode_harness_models::HarnessHydrationResolution::Absent
-            ) && self.staging.events.front().is_some_and(
-                |event| match event {
-                    Event::Message(NativeMessage::System(value)) => {
-                        value.get("task_type").and_then(Value::as_str).is_none()
-                    }
-                    _ => true,
-                },
-            ));
+            let unresolved = matches!(reply.resolution, HarnessHydrationResolution::Unavailable)
+                || (matches!(reply.resolution, HarnessHydrationResolution::Absent)
+                    && self
+                        .staging
+                        .events
+                        .front()
+                        .is_some_and(|event| match event {
+                            Event::Message(NativeMessage::System(value)) => {
+                                value.get("task_type").and_then(Value::as_str).is_none()
+                            }
+                            _ => true,
+                        }));
             if unresolved {
                 self.execution.lose_coverage();
             } else {
@@ -196,14 +229,9 @@ impl Normalizer {
         if !self.staging.ready
             && let Some(reference) = self.execution.native_reference(event)
         {
-            self.staging.serial = match self.staging.serial.checked_add(1) {
-                Some(serial) => serial,
-                None => return self.gap(),
-            };
-            self.staging.request = Some(HarnessHydrationRequest {
-                request_id: format!("claude-hydrate-{}", self.staging.serial),
-                reference,
-            });
+            if self.staging.request(reference).is_err() {
+                return self.gap();
+            }
             return Vec::new();
         }
         self.staging.ready = false;
