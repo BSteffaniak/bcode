@@ -5377,6 +5377,8 @@ enum PluginCommand {
     /// A service error is printed in the response envelope and exits with status 1.
     /// Failure does not imply rollback or that retrying is safe.
     Invoke {
+        /// Load plugins from this directory. A plugin found there replaces the bundled plugin
+        /// with its id.
         #[arg(long = "root")]
         root: Vec<std::path::PathBuf>,
         /// Invoke on the running host instead of local plugin roots.
@@ -12004,6 +12006,32 @@ fn plugin_service_host(
     )?)
 }
 
+/// The host behind `plugin invoke`. A plugin found in an explicit `--root` replaces the bundled
+/// plugin with its id, so the invocation reaches the library it names or fails: it never falls
+/// back to the bundled copy. Default roots keep native startup's precedence, where bundled
+/// plugins win.
+fn plugin_invoke_host(
+    config: &bcode_config::BcodeConfig,
+    roots: &[PathBuf],
+    mut static_plugins: Vec<bcode_plugin::StaticBundledPlugin>,
+) -> Result<bcode_plugin::PluginHost, CliError> {
+    let discovered = discover_plugins_for_cli(roots)?;
+    if !roots.is_empty() {
+        let mut bundled = Vec::with_capacity(static_plugins.len());
+        for plugin in static_plugins {
+            let ids = bcode_plugin::static_bundled_plugin_ids(&[plugin])?;
+            if !discovered
+                .iter()
+                .any(|found| ids.contains(&found.manifest.id))
+            {
+                bundled.push(plugin);
+            }
+        }
+        static_plugins = bundled;
+    }
+    plugin_service_host(config, discovered, &static_plugins)
+}
+
 async fn invoke_plugin_service(
     roots: &[std::path::PathBuf],
     plugin_id: &str,
@@ -12027,7 +12055,11 @@ async fn invoke_plugin_service(
         return print_service_response(response, json);
     }
 
-    let mut host = load_plugin_service_host(roots)?;
+    let mut host = plugin_invoke_host(
+        &bcode_config::load_config()?,
+        roots,
+        static_bundled_plugins(),
+    )?;
     let response = host.invoke_service_with_json(plugin_id, interface_id, operation, payload);
     let deactivation = host.deactivate_all();
     let response = response?;

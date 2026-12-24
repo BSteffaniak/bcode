@@ -92,3 +92,61 @@ fn local_plugin_publish_delivers_to_activated_discovered_plugins() {
     .unwrap();
     assert_eq!(delivered, 1);
 }
+
+/// A bundled hello plugin that must not be used.
+fn unwanted_hello() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(HELLO_MANIFEST, || {
+        panic!("the bundled plugin was used instead of the one in the explicit root")
+    })
+}
+
+#[test]
+fn plugin_invoke_uses_the_explicit_roots_plugin_over_the_bundled_one() {
+    let root = hello_backend_root();
+    assert_echo(plugin_invoke_host(&hello_config(), &[root], vec![unwanted_hello()]).unwrap());
+}
+
+#[test]
+fn plugin_invoke_keeps_bundled_plugins_the_explicit_root_lacks() {
+    let empty = tempfile::tempdir().unwrap();
+    let roots = [empty.path().to_path_buf()];
+    assert_echo(plugin_invoke_host(&hello_config(), &roots, vec![hello()]).unwrap());
+}
+
+#[test]
+fn plugin_invoke_does_not_fall_back_to_the_bundled_copy_of_a_broken_library() {
+    fn copy_with_broken_libraries(from: &Path, to: &Path) -> usize {
+        std::fs::create_dir_all(to).unwrap();
+        let mut broken = 0;
+        for entry in std::fs::read_dir(from).unwrap() {
+            let from = entry.unwrap().path();
+            let to = to.join(from.file_name().unwrap());
+            if from.is_dir() {
+                broken += copy_with_broken_libraries(&from, &to);
+            } else if from
+                .extension()
+                .is_some_and(|extension| extension == std::env::consts::DLL_EXTENSION)
+            {
+                std::fs::write(to, b"not a library").unwrap();
+                broken += 1;
+            } else {
+                std::fs::copy(from, to).unwrap();
+            }
+        }
+        broken
+    }
+    let copy = tempfile::tempdir().unwrap();
+    assert_eq!(
+        copy_with_broken_libraries(&hello_backend_root(), copy.path()),
+        1
+    );
+    let roots = [copy.path().to_path_buf()];
+    let served = plugin_invoke_host(&hello_config(), &roots, vec![hello()]).is_ok_and(|host| {
+        host.invoke_service_by_interface("example-hello/v1", "echo", b"bundled".to_vec())
+            .is_ok()
+    });
+    assert!(
+        !served,
+        "a broken library must not be hidden by the bundled plugin"
+    );
+}

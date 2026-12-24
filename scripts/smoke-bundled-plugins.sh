@@ -34,17 +34,24 @@ cat >"${BCODE_CONFIG}" <<EOF
 enabled = ["bcode.filesystem", "bcode.shell", "bcode.openai-compatible", "bcode.default-agents"]
 EOF
 
-"${root}/target/debug/bcode" plugin list | grep "bcode.filesystem" >/dev/null
-"${root}/target/debug/bcode" plugin list | grep "bcode.shell" >/dev/null
-"${root}/target/debug/bcode" plugin list | grep "bcode.openai-compatible" >/dev/null
-"${root}/target/debug/bcode" plugin list | grep "bcode.default-agents" >/dev/null
-"${root}/target/debug/bcode" plugin services | grep "filesystem-paths/v1" >/dev/null
-"${root}/target/debug/bcode" plugin services | grep "tool/v2" >/dev/null
-"${root}/target/debug/bcode" plugin services | grep "model-provider/v1" >/dev/null
-"${root}/target/debug/bcode" plugin services | grep "agent-profile/v1" >/dev/null
+# `--root` names the installed libraries: without it, `plugin invoke` would reach the plugins
+# bundled in this program and pass whatever was installed.
+bcode() {
+    local command="$1"
+    shift
+    "${root}/target/debug/bcode" plugin "${command}" --root "${install_root}" "$@"
+}
+
+bcode check >/dev/null
+for plugin in bcode.filesystem bcode.shell bcode.openai-compatible bcode.default-agents; do
+    bcode list | grep "${plugin}" >/dev/null
+done
+for service in filesystem-paths/v1 tool/v2 model-provider/v1 agent-profile/v1; do
+    bcode services | grep "${service}" >/dev/null
+done
 # Generated contracts take JSON through the schema their plugin declares.
-"${root}/target/debug/bcode" plugin invoke bcode.openai-compatible model-provider/v1 models '{"request":{}}' | grep '"provider_id":"openai"' >/dev/null
-"${root}/target/debug/bcode" plugin invoke bcode.shell tool/v2 list_tools | grep '"name":"shell.run"' >/dev/null
-"${root}/target/debug/bcode" plugin invoke bcode.filesystem tool/v2 list_tools | grep '"name":"filesystem.write"' >/dev/null
+bcode invoke bcode.openai-compatible model-provider/v1 models '{"request":{}}' | grep '"provider_id":"openai"' >/dev/null
+bcode invoke bcode.shell tool/v2 list_tools | grep '"name":"shell.run"' >/dev/null
+bcode invoke bcode.filesystem tool/v2 list_tools | grep '"name":"filesystem.write"' >/dev/null
 
 echo "smoke-bundled-plugins: PASS"
