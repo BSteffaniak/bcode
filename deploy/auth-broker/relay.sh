@@ -32,6 +32,11 @@ case "${1:-}" in
     *) fail 'usage: relay.sh serve | login PROVIDER PROFILE' ;;
 esac
 
+# A service without its key fails when it is used, and the others keep working.
+while read -r name; do
+    [[ -n "${!name:-}" ]] || printf 'broker: %s is not set\n' "$name" >&2
+done < <(sed -n 's/^ *env *= *"\([A-Za-z_][A-Za-z0-9_]*\)".*/\1/p' "$config")
+
 stopping=0 daemon='' relay=''
 stop() {
     stopping=1

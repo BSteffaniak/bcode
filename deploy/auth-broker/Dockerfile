@@ -17,6 +17,8 @@ COPY xtask xtask
 COPY examples examples
 # Only what a broker serves. Add the plugin of any other model provider the gateway uses.
 ARG BCODE_FEATURES=app,static-bundled-auth-broker-plugin,static-bundled-openai-compatible-provider-plugin
+# Full optimization needs over 5 GB for one crate, and a broker mostly waits on the network.
+ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 # Unset uses every core; a small builder may need fewer compilers than it has cores.
 ARG CARGO_BUILD_JOBS
 RUN CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(nproc)} \
