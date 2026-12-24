@@ -17,7 +17,7 @@ pub mod pager;
 /// Plugin-owned terminal lifecycle and event handling.
 pub mod terminal;
 
-use bcode_plugin_sdk::prelude::*;
+use bmux_plugin_sdk::author::{Declarations, Plugin};
 
 /// Register standalone pager actions for effective registry discovery.
 #[cfg(feature = "tui")]
@@ -34,10 +34,8 @@ pub fn tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
 #[derive(Default)]
 pub struct ReadPlugin;
 
-impl RustPlugin for ReadPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
-    }
+impl Plugin for ReadPlugin {
+    fn declare(_: &mut Declarations<Self>) {}
 }
 
 /// Return the plugin-owned local CLI contribution for bundled hosts.
@@ -47,8 +45,12 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-// Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial ReadPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::declared_plugin!(
+    ReadPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [],
+    frontend = product_registrations(),
+);
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
@@ -61,19 +63,17 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     registrations
 }
 
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<ReadPlugin>(
-        plugin_definition().metadata,
-        host,
-    )
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn definition_is_the_embedded_declaration() {
+        assert_eq!(super::plugin_definition().metadata.plugin_id, "bcode.read");
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn frontend_carries_the_command_line() {
+        let registration = super::product_registrations().cli.expect("command line");
+        assert_eq!((registration.command)().get_name(), "read");
+    }
 }
