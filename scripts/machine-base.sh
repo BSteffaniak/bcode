@@ -74,8 +74,12 @@ if [ "$cargo_home" != "$HOME/.cargo" ]; then
     echo "note: Cargo's own home is $cargo_home"
 fi
 
+free_gigabytes() {
+    df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9
+}
+
 # Builds of earlier versions stay in a target directory, so begin again before they fill the disk.
-if [ "$(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9)" -lt 18 ]; then
+if [ "$(free_gigabytes)" -lt 10 ]; then
     rm -rf "$HOME/bcode/target" "$HOME/bmux/target"
 fi
 export MACHINE_BASE_BUILD=1
@@ -97,6 +101,9 @@ MACHINE_BASE_BUILD='' cargo clippy --locked --workspace --all-targets
 cd "$HOME/bmux"
 # Building the program takes as much room as everything else here, so only the program stays.
 if [ "$(cat "$HOME/.local/state/machine-base-bmux" 2>/dev/null)" != "$(git rev-parse HEAD)" ]; then
+    if [ "$(free_gigabytes)" -lt 20 ]; then
+        rm -rf target
+    fi
     CARGO_TARGET_DIR="$HOME/bmux-build" cargo build --locked -p bmux_cli --config 'profile.dev.debug=false'
     install -s -m 755 "$HOME/bmux-build/debug/bmux" "$HOME/.local/bin/bmux"
     rm -rf "$HOME/bmux-build"
