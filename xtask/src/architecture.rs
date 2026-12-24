@@ -26,6 +26,8 @@ struct Package {
     dependencies: Vec<DeclaredDependency>,
     #[serde(default)]
     features: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    metadata: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -331,6 +333,7 @@ pub fn check(target: &str) -> Result<()> {
         }
     }
     check_feature_profiles(target, &mut failures)?;
+    check_packaged_plugins(&graph, target, &mut failures)?;
     if !failures.is_empty() {
         return Err(format_error(failures.join("\n")));
     }
@@ -646,6 +649,70 @@ fn check_feature_profiles(target: &str, failures: &mut Vec<String>) -> Result<()
         check_profile(
             target, package, directory, features, required, denied, failures,
         )?;
+    }
+    Ok(())
+}
+
+/// A packaged plugin runs on its host's executor, so its build must not select a
+/// `switchy_async` runtime of its own: BMUX refuses to load a library that does.
+/// On Windows BMUX itself gives every packaged plugin a Tokio runtime, for its named
+/// pipes, and loads it.
+fn check_packaged_plugins(graph: &Graph, target: &str, failures: &mut Vec<String>) -> Result<()> {
+    let refused: &[&str] = if target.contains("-windows-") {
+        &["simulator"]
+    } else {
+        &["tokio", "simulator"]
+    };
+    for id in &graph.members {
+        let package = &graph.packages[id];
+        for component in ["backend", "frontend"] {
+            let role = format!("dynamic-{component}");
+            if !package.features.contains_key(&role) {
+                continue;
+            }
+            // As the packager builds it: the role, the features the crate declares for the
+            // component, and the cfg that leaves out what hosts add.
+            let declared = &package.metadata["bmux-plugin"]["components"][component]["features"];
+            let features = declared
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .chain([role.as_str()])
+                .collect::<Vec<_>>()
+                .join(",");
+            let output = Command::new(env!("CARGO"))
+                .current_dir(workspace_root())
+                .env("RUSTFLAGS", "--cfg bmux_plugin_dylib")
+                .args(["tree", "--locked", "--package", &package.name])
+                .args(["--no-default-features", "--features", &features])
+                .args(["--target", target, "--edges", "normal,features"])
+                .args([
+                    "--prefix",
+                    "none",
+                    "--invert",
+                    "switchy_async",
+                    "--depth",
+                    "2",
+                ])
+                .output()?;
+            if !output.status.success() {
+                return Err(format_error(format!(
+                    "cargo tree for {} [{role}]: {}",
+                    package.name,
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            let tree = String::from_utf8_lossy(&output.stdout);
+            for runtime in refused {
+                if tree.contains(&format!("switchy_async feature \"{runtime}\"")) {
+                    failures.push(format!(
+                        "{} [{role}] selects switchy_async's {runtime} runtime; its host would refuse to load it",
+                        package.name
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
