@@ -1,13 +1,16 @@
 //! Invocation-bound tools. A bridge request is never a direct native dispatch.
 use crate::call::{MAX_REQUEST_BYTES, OPERATIONS, bounded_response, validated_payload};
 use bcode_plugin_sdk::managed_session::INTERFACE_ID_STR as MANAGED_SESSION_INTERFACE_ID;
-use bcode_plugin_sdk::prelude::*;
-use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
+use bcode_plugin_sdk::{
+    NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse, ToolPolicyOperation,
+    ToolPolicyPreparation, prepare_tool,
+};
 use bcode_session_models::native_delegation_bpdl::native_delegation;
 use bcode_tool::{
     ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationServiceRequest,
-    ToolInvocationServiceResolution, ToolList,
+    ToolInvocationServiceResolution, ToolList, ToolPreparationRequest, ToolPreparationResponse,
 };
+use bmux_plugin_sdk::author::{self, Error};
 use serde_json::{Value, json};
 
 fn operation(name: &str) -> Result<&str, String> {
@@ -188,12 +191,12 @@ pub fn payload(op: &str, arguments: &Value) -> Result<Value, String> {
     .map_err(str::to_owned)
 }
 
-fn route(request: &bcode_tool::ToolPreparationRequest, op: &str) -> Result<String, String> {
+fn route(request: &ToolPreparationRequest, op: &str) -> Result<String, String> {
     interface_route(request, MANAGED_SESSION_INTERFACE_ID, op)
 }
 
 fn interface_route(
-    request: &bcode_tool::ToolPreparationRequest,
+    request: &ToolPreparationRequest,
     interface_id: &str,
     op: &str,
 ) -> Result<String, String> {
@@ -217,10 +220,7 @@ fn interface_route(
     Ok(routes.remove(0).route_id)
 }
 
-fn route_for(
-    request: &bcode_tool::ToolPreparationRequest,
-    operations: &[&str],
-) -> Result<String, String> {
+fn route_for(request: &ToolPreparationRequest, operations: &[&str]) -> Result<String, String> {
     let mut selected = None;
     for op in operations {
         let route_id = route(request, op)?;
@@ -232,7 +232,7 @@ fn route_for(
 }
 
 /// The native delegation route offering `operation`, when the host advertises it.
-fn native_route(request: &bcode_tool::ToolPreparationRequest, operation: &str) -> Option<String> {
+fn native_route(request: &ToolPreparationRequest, operation: &str) -> Option<String> {
     interface_route(request, native_delegation::INTERFACE_ID_STR, operation).ok()
 }
 
@@ -321,7 +321,7 @@ fn policy_operation(read_only: bool, external: Vec<String>) -> ToolPolicyOperati
 
 fn prepare_simple(
     context: &NativeServiceContext,
-    request: &bcode_tool::ToolPreparationRequest,
+    request: &ToolPreparationRequest,
     invocation: &crate::delegation::SimpleInvocation,
 ) -> Result<ToolPolicyPreparation, String> {
     use crate::delegation::SimpleInvocation as S;
@@ -390,42 +390,43 @@ fn prepare_simple(
     )
 }
 
-pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    // Declared instances plus agents registered through Setup, as the host's views see them.
+/// The tools offered under the declared instances plus the agents registered through Setup, as
+/// the host's views see them.
+pub fn list(context: &NativeServiceContext) -> ToolList {
     let config = crate::configuration::with_local_instances(context);
-    tool_service::serve(
-        &context.request,
-        || {
-            Ok(ToolList::with_runtime_stable_discovery(
-                definitions(&config),
-                |_| bcode_tool::ToolDiscoveryPolicy::new(true),
-            ))
-        },
-        |preparation| {
-            prepare_tool(&preparation, definitions(&config), |request, _| {
-                if let Some(invocation) = crate::delegation::SimpleInvocation::parse(
-                    &request.invocation.tool_name,
-                    &request.invocation.arguments,
-                )? {
-                    return prepare_simple(context, request, &invocation);
-                }
-                let op = operation(&request.invocation.tool_name)?;
-                let payload = payload(op, &request.invocation.arguments)?;
-                let route_id = route(request, op)?;
-                let read_only = op == "inspect";
-                Ok(ToolPolicyPreparation::new(
-                    !read_only,
-                    if read_only {
-                        ToolPolicyOperation::ReadOnly
-                    } else {
-                        ToolPolicyOperation::Mutating
-                    },
-                )
-                .with_descriptor(json!({"operation":op,"payload":payload,"route_id":route_id})))
-            })
-        },
-        |invocation| invoke_prepared(context, invocation),
-    )
+    ToolList::with_runtime_stable_discovery(definitions(&config), |_| {
+        bcode_tool::ToolDiscoveryPolicy::new(true)
+    })
+}
+
+/// Bind one tool call to its exact payload and host route.
+pub fn prepare(
+    context: &NativeServiceContext,
+    request: &ToolPreparationRequest,
+) -> author::Result<ToolPreparationResponse> {
+    let config = crate::configuration::with_local_instances(context);
+    prepare_tool(request, definitions(&config), |request, _| {
+        if let Some(invocation) = crate::delegation::SimpleInvocation::parse(
+            &request.invocation.tool_name,
+            &request.invocation.arguments,
+        )? {
+            return prepare_simple(context, request, &invocation);
+        }
+        let op = operation(&request.invocation.tool_name)?;
+        let payload = payload(op, &request.invocation.arguments)?;
+        let route_id = route(request, op)?;
+        let read_only = op == "inspect";
+        Ok(ToolPolicyPreparation::new(
+            !read_only,
+            if read_only {
+                ToolPolicyOperation::ReadOnly
+            } else {
+                ToolPolicyOperation::Mutating
+            },
+        )
+        .with_descriptor(json!({"operation":op,"payload":payload,"route_id":route_id})))
+    })
+    .map_err(Error::from)
 }
 
 /// Production managed application access through the host-issued invocation route.
@@ -496,7 +497,7 @@ fn invoke_simple(
     context: &NativeServiceContext,
     request: &ToolInvocationRequest,
     invocation: &crate::delegation::SimpleInvocation,
-) -> Result<ToolInvocationResponse, ServiceResponse> {
+) -> author::Result<ToolInvocationResponse> {
     let descriptor = &request.preparation_descriptor;
     let route_id = descriptor["route_id"].as_str().filter(|id| !id.is_empty());
     let native_route_id = descriptor["native_route_id"]
@@ -513,13 +514,13 @@ fn invoke_simple(
     );
     let matches = serde_json::to_value(invocation).ok().as_ref() == descriptor.get("simple");
     let (Ok(scope), Ok(instance), Ok(limits), true) = (scope, instance, limits, matches) else {
-        return Err(ServiceResponse::error(
+        return Err(Error::service(
             "stale_preparation",
             "managed-session preparation is not current",
         ));
     };
     if context.cancellation.is_cancelled() || (route_id.is_none() && native_route_id.is_none()) {
-        return Err(ServiceResponse::error(
+        return Err(Error::service(
             "stale_preparation",
             "managed-session preparation is not current",
         ));
@@ -627,35 +628,27 @@ fn invoke_native(
     }
 }
 
-fn invoke_prepared(
+/// Run one prepared tool call; a preparation that is not current is refused.
+pub fn invoke_prepared(
     context: &NativeServiceContext,
     request: ToolInvocationRequest,
-) -> Result<ToolInvocationResponse, ServiceResponse> {
+) -> author::Result<ToolInvocationResponse> {
     match crate::delegation::SimpleInvocation::parse(&request.name, &request.arguments) {
         Ok(Some(invocation)) => return invoke_simple(context, &request, &invocation),
         Ok(None) => {}
         Err(_) => {
-            return Err(ServiceResponse::error(
-                "invalid_request",
-                "invalid managed request",
-            ));
+            return Err(Error::service("invalid_request", "invalid managed request"));
         }
     }
     let Ok(op) = operation(&request.name) else {
-        return Err(ServiceResponse::error(
-            "unknown_tool",
-            "unknown harness tool",
-        ));
+        return Err(Error::service("unknown_tool", "unknown harness tool"));
     };
     let Ok(payload) = payload(op, &request.arguments) else {
-        return Err(ServiceResponse::error(
-            "invalid_request",
-            "invalid managed request",
-        ));
+        return Err(Error::service("invalid_request", "invalid managed request"));
     };
     let descriptor = &request.preparation_descriptor;
     if !prepared_matches(descriptor, op, &payload) || context.cancellation.is_cancelled() {
-        return Err(ServiceResponse::error(
+        return Err(Error::service(
             "stale_preparation",
             "managed-session preparation is not current",
         ));
@@ -669,7 +662,7 @@ fn invoke_prepared(
             full_output: None,
             result: None,
         }),
-        Err(()) => Err(ServiceResponse::error(
+        Err(()) => Err(Error::service(
             "managed_session_unavailable",
             "managed-session operation requires reconciliation or application admission",
         )),

@@ -1,15 +1,12 @@
 //! Durable, plugin-owned installation registration (`harness-registrations/v1`). No credential
 //! or readiness persistence.
 use bcode_confined_fs::{Creation, Dir, OpenOptions, RenameMode};
-use bcode_harness_models::registrations_contract::client::{
-    CommitEndpoint, CommitRequest, ResolveEndpoint, ResolveRequest, SnapshotEndpoint,
-};
 use bcode_harness_models::{
     Registration, RegistrationCommit, RegistrationFailure, RegistrationResolution,
-    RegistrationResolveRequest, RegistrationSnapshot, registrations_contract,
+    RegistrationResolveRequest, RegistrationSnapshot,
 };
-use bcode_plugin_sdk::prelude::*;
-use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
+use bcode_plugin_sdk::NativeServiceContext;
+use bmux_plugin_sdk::author;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -211,37 +208,30 @@ pub fn with_local_instances(context: &NativeServiceContext) -> serde_json::Value
     }
 }
 
-/// Serve one `harness-registrations/v1` operation.
-pub(super) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.payload.len() > super::MAX_CONFIG_BYTES {
-        return ServiceResponse::error("invalid_request", "invalid native registration request");
-    }
-    let operation = context.request.operation.as_str();
-    let config = &context.config.config;
-    if operation == registrations_contract::OP_RESOLVE.as_str() {
-        return match decode_endpoint_request::<ResolveEndpoint>(&context.request) {
-            Ok(ResolveRequest { request }) => endpoint_response::<ResolveEndpoint>(
-                &root(context, false)
-                    .and_then(|root| load(root.as_ref()))
-                    .and_then(|snapshot| resolve(config, request, snapshot)),
-            ),
-            Err(response) => response,
-        };
-    }
-    if operation == registrations_contract::OP_COMMIT.as_str() {
-        return match decode_endpoint_request::<CommitEndpoint>(&context.request) {
-            Ok(CommitRequest { request }) => {
-                endpoint_response::<CommitEndpoint>(&commit(context, request))
-            }
-            Err(response) => response,
-        };
-    }
-    match decode_endpoint_request::<SnapshotEndpoint>(&context.request) {
-        Ok(()) => endpoint_response::<SnapshotEndpoint>(
-            &root(context, false).and_then(|root| load(root.as_ref())),
-        ),
-        Err(response) => response,
-    }
+/// Serve `snapshot`.
+pub fn serve_snapshot(
+    context: &NativeServiceContext,
+) -> Result<RegistrationSnapshot, RegistrationFailure> {
+    load(root(context, false)?.as_ref())
+}
+
+/// Serve `resolve`.
+pub fn serve_resolve(
+    context: &NativeServiceContext,
+    request: RegistrationResolveRequest,
+) -> author::Result<Result<RegistrationResolution, RegistrationFailure>> {
+    super::admit(&request, super::MAX_CONFIG_BYTES)?;
+    Ok(serve_snapshot(context)
+        .and_then(|snapshot| resolve(&context.config.config, request, snapshot)))
+}
+
+/// Serve `commit`.
+pub fn serve_commit(
+    context: &NativeServiceContext,
+    request: RegistrationCommit,
+) -> author::Result<Result<RegistrationSnapshot, RegistrationFailure>> {
+    super::admit(&request, super::MAX_CONFIG_BYTES)?;
+    Ok(commit(context, request))
 }
 
 /// Add one reviewed registration if the stored state still has the reviewed revision.
@@ -318,17 +308,11 @@ mod tests {
     fn entry() -> Registration {
         serde_json::from_value(json!({"instance":{"instance_id":"claude", "plugin_id":"example.native", "executable":"/bin/native", "config_namespace":"/native", "auth":{"provider_id":"native", "profile":"native", "credential_namespace":"/native", "custody":"native_managed"}}, "adapter_settings":{"executable":"/bin/native","config_directory":"/native"}})).unwrap()
     }
-    fn commit_context(request: RegistrationCommit) -> NativeServiceContext {
-        super::super::tests::context(
-            json!({}),
-            bcode_plugin_sdk::endpoint_request::<CommitEndpoint>(&CommitRequest { request })
-                .unwrap(),
-        )
-    }
     fn committed(
         context: &NativeServiceContext,
+        request: &RegistrationCommit,
     ) -> Result<RegistrationSnapshot, RegistrationFailure> {
-        bcode_plugin_sdk::decode_endpoint_response::<CommitEndpoint>(&invoke(context)).unwrap()
+        serve_commit(context, request.clone()).unwrap()
     }
     fn snapshot() -> RegistrationSnapshot {
         RegistrationSnapshot {
@@ -396,14 +380,18 @@ mod tests {
     fn commit_is_revision_checked_durable_and_confined() {
         let temp = tempfile::tempdir().unwrap();
         let initial = load(None).unwrap();
-        let mut context = commit_context(RegistrationCommit {
+        let request = RegistrationCommit {
             expected_revision: initial.revision,
             registration: entry(),
-        });
+        };
+        let mut context = super::super::tests::context(json!({}));
         context.config.durable_state_root = Some(temp.path().to_path_buf());
-        let stored = committed(&context).unwrap();
+        let stored = committed(&context, &request).unwrap();
         assert_eq!(stored.registrations["claude"], entry());
-        assert_eq!(committed(&context), Err(RegistrationFailure::Unavailable));
+        assert_eq!(
+            committed(&context, &request),
+            Err(RegistrationFailure::Unavailable)
+        );
         let dir = Dir::open(temp.path()).unwrap();
         assert_eq!(load(Some(&dir)).unwrap().revision, stored.revision);
         assert!(temp.path().join(FILE).is_file());
@@ -411,14 +399,15 @@ mod tests {
     #[test]
     fn harness_tools_see_registered_instances_but_declarations_win() {
         let temp = tempfile::tempdir().unwrap();
-        let mut context = commit_context(RegistrationCommit {
+        let request = RegistrationCommit {
             expected_revision: load(None).unwrap().revision,
             registration: entry(),
-        });
+        };
+        let mut context = super::super::tests::context(json!({}));
         context.config.durable_state_root = Some(temp.path().to_path_buf());
         // Without registrations the declared configuration is used unchanged.
         assert_eq!(with_local_instances(&context), json!({}));
-        committed(&context).unwrap();
+        committed(&context, &request).unwrap();
 
         let merged = with_local_instances(&context);
         let catalog = crate::configuration::catalog_value(&merged).unwrap();

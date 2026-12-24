@@ -8,7 +8,6 @@
 use bcode_plugin_sdk::child_outcome::{
     ChildOutcome, ComposeRequest, ComposeResponse, MAX_NOTIFICATION_TEXT_BYTES, Notification,
 };
-use bcode_plugin_sdk::prelude::*;
 use bcode_session_models::delegation::{NativePendingKind, bounded_single_line};
 use std::fmt::Write as _;
 
@@ -20,15 +19,6 @@ const FAILURE_BYTES: usize = 300;
 const TITLE_BYTES: usize = 120;
 /// Bytes of one pending interaction preview quoted in a notification.
 const PENDING_PREVIEW_BYTES: usize = 160;
-
-/// Answer `child-outcome-notifier/v1`'s `compose`.
-pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_plugin_sdk::child_outcome::contract::client::ComposeEndpoint;
-    match bcode_plugin_sdk::decode_endpoint_request::<ComposeEndpoint>(&context.request) {
-        Ok(call) => bcode_plugin_sdk::endpoint_response::<ComposeEndpoint>(&compose(&call.request)),
-        Err(refusal) => refusal,
-    }
-}
 
 /// One line about something a child waits for the user on.
 fn pending_line(pending: &bcode_session_models::delegation::NativePendingInteraction) -> String {
@@ -136,17 +126,6 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
             text,
             display_label: "Delegated child update".into(),
         }),
-    }
-}
-
-/// Answer `dispatch-notifier/v1`'s `compose`.
-pub fn invoke_dispatch(context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_plugin_sdk::dispatch_notification::contract::client::ComposeEndpoint;
-    match bcode_plugin_sdk::decode_endpoint_request::<ComposeEndpoint>(&context.request) {
-        Ok(call) => {
-            bcode_plugin_sdk::endpoint_response::<ComposeEndpoint>(&compose_dispatch(&call.request))
-        }
-        Err(refusal) => refusal,
     }
 }
 

@@ -10,22 +10,19 @@
 //! The host must register this service only for the enabled generic plugin and must re-admit the
 //! returned instance through the managed application boundary before any execution or auth effect.
 
-mod registrations;
+pub(crate) mod registrations;
 pub(crate) use registrations::with_local_instances;
 
 use std::collections::BTreeMap;
 
-use bcode_harness_models::configuration_contract::client::{
-    CatalogEndpoint, PrepareEndpoint, PrepareRequest, PrepareSetupEndpoint, PrepareSetupRequest,
-};
 use bcode_harness_models::{
     HarnessConfigurationFailure as Failure, HarnessInstance, HarnessInstanceCatalog,
     HarnessInstanceSelection, HarnessInstanceSetup, HarnessNativeSetup, HarnessNativeSetupRequest,
-    HarnessPrepareCandidateResponseKind, HarnessPreparedInstance, configuration_contract,
+    HarnessPrepareCandidateResponseKind, HarnessPreparedInstance,
 };
-use bcode_plugin_sdk::prelude::*;
-use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
-use serde::Deserialize;
+use bcode_plugin_sdk::NativeServiceContext;
+use bmux_plugin_sdk::author::{self, Error};
+use serde::{Deserialize, Serialize};
 
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_INSTANCES: usize = 128;
@@ -51,13 +48,8 @@ struct InstanceSettings {
     instance: HarnessInstance,
 }
 
-/// Resolve the enabled instance catalog from plugin configuration without native inspection.
-pub(crate) fn catalog_value(config: &serde_json::Value) -> Result<HarnessInstanceCatalog, ()> {
-    catalog(config).map_err(drop)
-}
-
-fn catalog(config: &serde_json::Value) -> Result<HarnessInstanceCatalog, Failure> {
-    // Check the encoded budget without allocating an unbounded serialization buffer.
+/// Whether `value` encodes to at most `limit` bytes, without allocating the encoding.
+fn within(value: &impl Serialize, limit: usize) -> bool {
     struct Budget(usize);
     impl std::io::Write for Budget {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -72,12 +64,22 @@ fn catalog(config: &serde_json::Value) -> Result<HarnessInstanceCatalog, Failure
             Ok(())
         }
     }
+    serde_json::to_writer(Budget(limit), value).is_ok()
+}
+
+/// Resolve the enabled instance catalog from plugin configuration without native inspection.
+pub(crate) fn catalog_value(config: &serde_json::Value) -> Result<HarnessInstanceCatalog, ()> {
+    catalog(config).map_err(drop)
+}
+
+fn catalog(config: &serde_json::Value) -> Result<HarnessInstanceCatalog, Failure> {
     // An absent section means the feature is unconfigured, not a malformed configuration.
     if config.is_null() || config.as_object().is_some_and(serde_json::Map::is_empty) {
         return Err(Failure::Disabled);
     }
-    serde_json::to_writer(Budget(MAX_CONFIG_BYTES), config)
-        .map_err(|_| Failure::InvalidConfiguration)?;
+    if !within(config, MAX_CONFIG_BYTES) {
+        return Err(Failure::InvalidConfiguration);
+    }
     let settings: Settings =
         serde_json::from_value(config.clone()).map_err(|_| Failure::InvalidConfiguration)?;
     if !settings.enabled {
@@ -126,46 +128,41 @@ fn prepare(
     })
 }
 
-/// Serve `harness-configuration/v1` and, through [`registrations`], `harness-registrations/v1`.
-pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    if context.plugin_id != crate::PLUGIN_ID {
-        return ServiceResponse::error("invalid_context", "invalid managed configuration context");
-    }
-    if context.request.interface_id
-        == bcode_harness_models::registrations_contract::INTERFACE_ID_STR
-    {
-        return registrations::invoke(context);
-    }
-    let setup = context.request.operation == configuration_contract::OP_PREPARE_SETUP.as_str();
-    let budget = if setup {
-        MAX_CONFIG_BYTES
+/// Refuse a request that encodes to more than `limit` bytes.
+fn admit(request: &impl Serialize, limit: usize) -> author::Result<()> {
+    if within(request, limit) {
+        Ok(())
     } else {
-        MAX_REQUEST_BYTES
-    };
-    if context.request.payload.len() > budget {
-        return ServiceResponse::error("invalid_request", "invalid managed configuration request");
+        Err(Error::service(
+            "invalid_request",
+            "invalid managed configuration request",
+        ))
     }
-    let config = &context.config.config;
-    if setup {
-        return match decode_endpoint_request::<PrepareSetupEndpoint>(&context.request) {
-            Ok(PrepareSetupRequest { request }) => {
-                endpoint_response::<PrepareSetupEndpoint>(&prepare_setup(config, request))
-            }
-            Err(response) => response,
-        };
-    }
-    if context.request.operation == configuration_contract::OP_PREPARE.as_str() {
-        return match decode_endpoint_request::<PrepareEndpoint>(&context.request) {
-            Ok(PrepareRequest { selection }) => {
-                endpoint_response::<PrepareEndpoint>(&prepare(config, selection))
-            }
-            Err(response) => response,
-        };
-    }
-    match decode_endpoint_request::<CatalogEndpoint>(&context.request) {
-        Ok(()) => endpoint_response::<CatalogEndpoint>(&catalog(config)),
-        Err(response) => response,
-    }
+}
+
+/// Serve `catalog`.
+pub(crate) fn serve_catalog(
+    context: &NativeServiceContext,
+) -> Result<HarnessInstanceCatalog, Failure> {
+    catalog(&context.config.config)
+}
+
+/// Serve `prepare`.
+pub(crate) fn serve_prepare(
+    context: &NativeServiceContext,
+    selection: HarnessInstanceSelection,
+) -> author::Result<Result<HarnessPreparedInstance, Failure>> {
+    admit(&selection, MAX_REQUEST_BYTES)?;
+    Ok(prepare(&context.config.config, selection))
+}
+
+/// Serve `prepare_setup`, whose adapter settings may use the configuration budget.
+pub(crate) fn serve_prepare_setup(
+    context: &NativeServiceContext,
+    request: HarnessNativeSetupRequest,
+) -> author::Result<Result<HarnessNativeSetup, Failure>> {
+    admit(&request, MAX_CONFIG_BYTES)?;
+    Ok(prepare_setup(&context.config.config, request))
 }
 
 /// Add `instance` to the generic configuration as an enabled entry, making it the default only

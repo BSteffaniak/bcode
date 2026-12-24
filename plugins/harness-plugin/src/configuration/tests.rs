@@ -1,11 +1,12 @@
 use super::*;
-use bcode_harness_models::configuration_contract::client::PrepareRequest;
-use bcode_harness_models::registrations_contract::client::{ResolveEndpoint, ResolveRequest};
 use bcode_harness_models::{
     HarnessAuthCustody, HarnessPrepareCandidateRequest, HarnessPrepareCandidateResponse,
     RegistrationResolveRequest,
 };
-use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
+use bcode_plugin_sdk::{
+    PluginConfigContext, ServiceBridge, ServiceCancellation, ServiceEventEmitter, ServiceRequest,
+    TransientProgressLimits,
+};
 use serde_json::{Value, json};
 
 fn settings() -> Value {
@@ -36,10 +37,14 @@ fn primary() -> HarnessInstance {
     serde_json::from_value(settings()["instances"]["primary"]["instance"].clone()).unwrap()
 }
 
-pub(super) fn context(config: Value, request: ServiceRequest) -> NativeServiceContext {
+pub(super) fn context(config: Value) -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: crate::PLUGIN_ID.into(),
-        request,
+        request: ServiceRequest {
+            interface_id: String::new(),
+            operation: String::new(),
+            payload: Vec::new(),
+        },
         config: PluginConfigContext {
             config,
             // Neither host credentials nor redacted display configuration is catalog input.
@@ -53,40 +58,25 @@ pub(super) fn context(config: Value, request: ServiceRequest) -> NativeServiceCo
     }
 }
 
-/// A raw request to the configuration interface, for payloads that are not frames.
-fn raw(operation: &str, payload: Vec<u8>) -> ServiceRequest {
-    ServiceRequest {
-        interface_id: configuration_contract::INTERFACE_ID_STR.to_owned(),
-        operation: operation.to_owned(),
-        payload,
-    }
-}
-
-// Exercise actual service dispatch with no bridge installed: resolution cannot require a
-// provider call, native process, credential read, or session mutation.
-fn dispatch(config: Value, request: ServiceRequest) -> ServiceResponse {
-    crate::HarnessPlugin.invoke_service(context(config, request))
-}
-
-/// Call `$endpoint` with `$request` under `$config`, returning its decoded response.
-macro_rules! call {
-    ($endpoint:ty, $config:expr, $request:expr) => {{
-        let response = dispatch(
-            $config,
-            bcode_plugin_sdk::endpoint_request::<$endpoint>(&$request).unwrap(),
-        );
-        bcode_plugin_sdk::decode_endpoint_response::<$endpoint>(&response).unwrap()
-    }};
-}
-
 type PrepareResult = Result<HarnessPreparedInstance, Failure>;
 
+// The service functions run with no bridge installed: resolution cannot require a provider
+// call, native process, credential read, or session mutation.
 fn prepare_selection(config: Value, selection: HarnessInstanceSelection) -> PrepareResult {
-    call!(PrepareEndpoint, config, PrepareRequest { selection })
+    serve_prepare(&context(config), selection).unwrap()
 }
 
 fn catalog_of(config: Value) -> Result<HarnessInstanceCatalog, Failure> {
-    call!(CatalogEndpoint, config, ())
+    serve_catalog(&context(config))
+}
+
+/// The code a refused request is answered with.
+fn code<T: std::fmt::Debug>(result: author::Result<T>) -> String {
+    result
+        .unwrap_err()
+        .service_code()
+        .expect("service error")
+        .to_owned()
 }
 
 fn native_setup_request() -> HarnessNativeSetupRequest {
@@ -137,11 +127,7 @@ fn prepare_native(
     config: Value,
     request: HarnessNativeSetupRequest,
 ) -> Result<HarnessNativeSetup, Failure> {
-    call!(
-        PrepareSetupEndpoint,
-        config,
-        PrepareSetupRequest { request }
-    )
+    serve_prepare_setup(&context(config), request).unwrap()
 }
 
 #[test]
@@ -152,13 +138,12 @@ fn native_setup_rejects_uncorrelated_disabled_and_oversized_proposals() {
         prepare_native(json!({}), uncorrelated),
         Err(Failure::InvalidRequest)
     );
-    let mut oversized =
-        bcode_plugin_sdk::endpoint_request::<PrepareSetupEndpoint>(&PrepareSetupRequest {
-            request: native_setup_request(),
-        })
-        .unwrap();
-    oversized.payload.resize(MAX_CONFIG_BYTES + 1, b' ');
-    assert!(dispatch(json!({}), oversized).error.is_some());
+    let mut oversized = native_setup_request();
+    oversized.adapter_configuration["excess"] = json!("x".repeat(MAX_CONFIG_BYTES));
+    assert_eq!(
+        code(serve_prepare_setup(&context(json!({})), oversized)),
+        "invalid_request"
+    );
     // Adapter settings may use the configuration budget, not the small control budget.
     let mut large = native_setup_request();
     large.adapter_configuration["preserved"] = json!("x".repeat(MAX_REQUEST_BYTES + 1));
@@ -269,17 +254,13 @@ fn setup_rejects_overwrites_and_disabled_configuration() {
 
 #[test]
 fn catalog_and_explicit_default_return_the_exact_non_secret_instance() {
-    let response = dispatch(
-        settings(),
-        bcode_plugin_sdk::endpoint_request::<CatalogEndpoint>(&()).unwrap(),
-    );
+    let catalog = catalog_of(settings()).unwrap();
     assert!(
-        !String::from_utf8_lossy(&response.payload).contains("never-return-this"),
+        !serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("never-return-this"),
         "host credentials never enter the catalog"
     );
-    let catalog = bcode_plugin_sdk::decode_endpoint_response::<CatalogEndpoint>(&response)
-        .unwrap()
-        .unwrap();
     assert_eq!(catalog.default_instance.as_deref(), Some("primary"));
     assert_eq!(catalog.instances.len(), 1);
     let prepared = prepare_selection(settings(), HarnessInstanceSelection::Default).unwrap();
@@ -360,15 +341,7 @@ fn malformed_and_secret_bearing_settings_never_escape() {
     let mut config = settings();
     config["instances"]["primary"]["instance"]["auth"]["api_key"] = json!("private-value");
     for config in [config, json!({"enabled": true, "instances": []})] {
-        let response = dispatch(
-            config,
-            bcode_plugin_sdk::endpoint_request::<CatalogEndpoint>(&()).unwrap(),
-        );
-        assert!(!String::from_utf8_lossy(&response.payload).contains("private-value"));
-        assert_eq!(
-            bcode_plugin_sdk::decode_endpoint_response::<CatalogEndpoint>(&response).unwrap(),
-            Err(Failure::InvalidConfiguration)
-        );
+        assert_eq!(catalog_of(config), Err(Failure::InvalidConfiguration));
     }
 }
 
@@ -404,75 +377,39 @@ fn explicit_reference_overrides_default_without_changing_auth_custody() {
 }
 
 #[test]
-fn oversized_configuration_and_wrong_context_are_not_discovered() {
+fn oversized_configuration_is_not_discovered() {
     let mut config = settings();
     config["instances"]["primary"]["instance"]["executable"] = json!("x".repeat(MAX_CONFIG_BYTES));
     assert_eq!(catalog_of(config), Err(Failure::InvalidConfiguration));
-    let mut ctx = context(
-        settings(),
-        bcode_plugin_sdk::endpoint_request::<CatalogEndpoint>(&()).unwrap(),
-    );
-    ctx.plugin_id = "other.plugin".into();
-    assert_eq!(
-        crate::HarnessPlugin.invoke_service(ctx).error.unwrap().code,
-        "invalid_context"
-    );
 }
 
 #[test]
-fn requests_that_are_not_the_contracts_frames_are_rejected() {
-    for payload in [
-        json!({}),
-        json!({"selection": {"kind": "automatic"}}),
-        json!({"selection": {"kind": "default"}, "credential": "private"}),
-    ] {
-        let request = raw(
-            configuration_contract::OP_PREPARE.as_str(),
-            serde_json::to_vec(&payload).unwrap(),
-        );
-        assert_eq!(
-            dispatch(settings(), request).error.unwrap().code,
-            "invalid_request"
-        );
-    }
-    let oversized = raw(
-        configuration_contract::OP_PREPARE.as_str(),
-        vec![b' '; MAX_REQUEST_BYTES + 1],
-    );
+fn selections_have_the_small_control_budget() {
+    let selection = HarnessInstanceSelection::Instance {
+        instance_id: "x".repeat(MAX_REQUEST_BYTES),
+    };
     assert_eq!(
-        dispatch(settings(), oversized).error.unwrap().code,
+        code(serve_prepare(&context(settings()), selection)),
         "invalid_request"
-    );
-    let mut other_version = bcode_plugin_sdk::endpoint_request::<CatalogEndpoint>(&()).unwrap();
-    other_version.interface_id = "harness-configuration/v2".into();
-    assert_eq!(
-        dispatch(settings(), other_version).error.unwrap().code,
-        "unsupported_operation"
     );
 }
 
 #[test]
 fn registration_resolution_accepts_configuration_payload_not_small_control_budget() {
-    let adapter = json!({"preserved": "x".repeat(MAX_REQUEST_BYTES + 1)});
-    let resolved: Result<bcode_harness_models::RegistrationResolution, _> = call!(
-        ResolveEndpoint,
-        json!({}),
-        ResolveRequest {
-            request: RegistrationResolveRequest {
+    let resolve = |adapter: &Value| {
+        registrations::serve_resolve(
+            &context(json!({})),
+            RegistrationResolveRequest {
                 adapter_configurations: BTreeMap::from([(
                     "example.native".into(),
-                    adapter.clone()
+                    adapter.clone(),
                 )]),
             },
-        }
-    );
-    assert_eq!(resolved.unwrap().configurations["example.native"], adapter);
-    let mut oversized = bcode_plugin_sdk::endpoint_request::<ResolveEndpoint>(&ResolveRequest {
-        request: RegistrationResolveRequest {
-            adapter_configurations: BTreeMap::new(),
-        },
-    })
-    .unwrap();
-    oversized.payload.resize(MAX_CONFIG_BYTES + 1, b' ');
-    assert!(dispatch(json!({}), oversized).error.is_some());
+        )
+    };
+    let adapter = json!({"preserved": "x".repeat(MAX_REQUEST_BYTES + 1)});
+    let resolved = resolve(&adapter).unwrap().unwrap();
+    assert_eq!(resolved.configurations["example.native"], adapter);
+    let oversized = json!({"preserved": "x".repeat(MAX_CONFIG_BYTES)});
+    assert_eq!(code(resolve(&oversized)), "invalid_request");
 }
