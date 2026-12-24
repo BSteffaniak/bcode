@@ -13,7 +13,6 @@ on:
       - "packages/model-discovery/**"
       - "packages/models-site/**"
       - "packages/models-site/ui/**"
-      - "catalog/models/**"
   workflow_dispatch:
     inputs:
       environment:

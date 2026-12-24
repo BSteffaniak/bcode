@@ -56,7 +56,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROVIDER_ID: &str = "bcode.bedrock";
-/// Catalog provider id for Bedrock models, as used in `catalog/models/providers/bedrock.toml`.
+/// Catalog provider id for Bedrock models, as used in
+/// `packages/model-catalog/catalog/providers/bedrock.toml`.
 ///
 /// This differs from [`PROVIDER_ID`], which identifies the plugin rather than the catalog provider.
 const CATALOG_PROVIDER_ID: &str = "bedrock";

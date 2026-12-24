@@ -29,22 +29,22 @@ use std::path::{Path, PathBuf};
 /// Environment variable pointing to a directory of local live snapshots.
 const LOCAL_LIVE_DIR_ENV: &str = "BCODE_MODEL_CATALOG_LIVE_DIR";
 
+/// The checked-in catalog sources (`providers/*.toml`) of the checkout this crate was built from.
+pub const CHECKOUT_SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/catalog");
+
 const EMBEDDED_PROVIDER_CATALOGS: &[(&str, &str)] = &[
     (
         "bedrock.toml",
-        include_str!("../../../catalog/models/providers/bedrock.toml"),
+        include_str!("../catalog/providers/bedrock.toml"),
     ),
     (
         "opencode-go.toml",
-        include_str!("../../../catalog/models/providers/opencode-go.toml"),
+        include_str!("../catalog/providers/opencode-go.toml"),
     ),
-    (
-        "xai.toml",
-        include_str!("../../../catalog/models/providers/xai.toml"),
-    ),
+    ("xai.toml", include_str!("../catalog/providers/xai.toml")),
     (
         "openai.toml",
-        include_str!("../../../catalog/models/providers/openai.toml"),
+        include_str!("../catalog/providers/openai.toml"),
     ),
 ];
 
@@ -2434,13 +2434,11 @@ fn generated_at() -> String {
 /// Default source directory for checked-in catalog TOML files.
 #[must_use]
 pub fn default_source_dir() -> PathBuf {
-    let cwd_relative = PathBuf::from("catalog/models");
+    let cwd_relative = PathBuf::from("packages/model-catalog/catalog");
     if cwd_relative.exists() {
         return cwd_relative;
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("catalog/models")
+    PathBuf::from(CHECKOUT_SOURCE_DIR)
 }
 
 #[cfg(test)]
@@ -3873,7 +3871,7 @@ mod tests {
         let original_cwd = std::env::current_dir().expect("cwd should be available");
         let temp_dir =
             std::env::temp_dir().join(format!("bcode-stale-catalog-test-{}", std::process::id()));
-        let catalog_dir = temp_dir.join("catalog/models/providers");
+        let catalog_dir = temp_dir.join("packages/model-catalog/catalog/providers");
         std::fs::create_dir_all(&catalog_dir).expect("temp catalog dir should be created");
         std::fs::write(
             catalog_dir.join("openai.toml"),

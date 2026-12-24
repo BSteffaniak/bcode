@@ -22,8 +22,9 @@ fn curated_exports_are_reproducible_and_remote_readable() {
     fs::create_dir(&root).unwrap();
     fs::create_dir(root.join("live")).unwrap();
     fs::write(root.join("live/broken.json"), "invalid").unwrap();
-    fs::create_dir_all(root.join("catalog/models/providers")).unwrap();
-    fs::write(root.join("catalog/models/providers/broken.toml"), "invalid").unwrap();
+    let stale = root.join("packages/model-catalog/catalog/providers");
+    fs::create_dir_all(&stale).unwrap();
+    fs::write(stale.join("broken.toml"), "invalid").unwrap();
 
     for name in ["first", "second"] {
         let result = export(&root, name);

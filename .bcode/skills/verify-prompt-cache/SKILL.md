@@ -15,7 +15,7 @@ Read `docs/prompt-cache-architecture.md` first. It defines the ownership boundar
 relies on: catalog declares claims, `bcode_prompt_cache` derives expectations and plans breakpoints,
 provider plugins own wire formats, and one analyzer judges every observation. Never add
 model-specific cache logic to `bcode_prompt_cache`; a model that behaves differently declares the
-difference in `catalog/models/providers/*.toml`.
+difference in `packages/model-catalog/catalog/providers/*.toml`.
 
 ## Two mechanisms, two verification paths
 
@@ -131,7 +131,7 @@ and `late_uncached_ratio` per round to see where it stops.
 
 Work from the outside in and stop at the first layer that is wrong:
 
-1. **Catalog claims** (`catalog/models/providers/*.toml`): is `explicit_prompt_cache`, the TTL set,
+1. **Catalog claims** (`packages/model-catalog/catalog/providers/*.toml`): is `explicit_prompt_cache`, the TTL set,
    and `prompt_cache_min_prefix_tokens` right for this model? `cargo test -p bcode_model_catalog`
    validates TTL/pricing agreement. Wrong claims make the planner and the suite expect the wrong
    behavior; fix them here, never in code.

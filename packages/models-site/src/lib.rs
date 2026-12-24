@@ -57,12 +57,12 @@ pub fn build_app(builder: AppBuilder) -> Result<App<DefaultRenderer>, hyperchad:
 ///
 /// Returns an error if `v1` already exists or if input validation or output fails.
 pub fn build_offline_catalog(output_dir: &std::path::Path) -> bcode_model_catalog::Result<()> {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/models");
+    let source = std::path::Path::new(bcode_model_catalog::CHECKOUT_SOURCE_DIR);
     let target = output_dir.join("v1");
     std::fs::create_dir_all(output_dir)?;
     // Never mix a curated export with stale provider files or live snapshots.
     std::fs::create_dir(&target)?;
-    bcode_model_catalog::build_artifacts(&source, &target, OutputFormat::PrettyJson)
+    bcode_model_catalog::build_artifacts(source, &target, OutputFormat::PrettyJson)
 }
 
 /// Build catalog API artifacts next to the HyperChad-generated static site.

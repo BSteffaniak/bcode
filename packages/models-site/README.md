@@ -10,7 +10,7 @@ With dependencies cached, run from the checkout:
 cargo run --offline --locked -p bcode_models_site -- catalog --output dist
 ```
 
-`catalog` reads only the build checkout's `catalog/models` sources. It skips
+`catalog` reads only the build checkout's `packages/model-catalog/catalog` sources. It skips
 HyperChad startup, network discovery, remote caches and `BCODE_MODEL_CATALOG_LIVE_DIR`.
 Use `gen --output dist` instead for the full site with optional live snapshots.
 

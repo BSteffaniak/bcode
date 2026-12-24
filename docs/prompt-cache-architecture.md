@@ -9,7 +9,7 @@ came from a live provider, a test double, or persisted session history.
 
 | Concern | Owner |
 | --- | --- |
-| Declaring what a model's cache can do | `catalog/models/providers/*.toml` → `bcode_model_catalog` → `ModelCacheInfo` |
+| Declaring what a model's cache can do | `packages/model-catalog/catalog/providers/*.toml` → `bcode_model_catalog` → `ModelCacheInfo` |
 | Expected behavior derived from claims | `bcode_prompt_cache::expectations` |
 | Host-side breakpoint planning | `bcode_prompt_cache::planning` (called by `bcode_server`) |
 | Judging observed rounds | `bcode_prompt_cache::analysis` (the only place cache-ratio math lives) |

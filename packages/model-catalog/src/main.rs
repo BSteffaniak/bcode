@@ -24,13 +24,13 @@ enum Command {
     /// Validate catalog source files.
     Validate {
         /// Source directory containing providers/*.toml.
-        #[arg(long, default_value = "catalog/models")]
+        #[arg(long, default_value = "packages/model-catalog/catalog")]
         source: PathBuf,
     },
     /// Build static catalog artifacts.
     Build {
         /// Source directory containing providers/*.toml.
-        #[arg(long, default_value = "catalog/models")]
+        #[arg(long, default_value = "packages/model-catalog/catalog")]
         source: PathBuf,
         /// Output directory for generated artifacts.
         #[arg(long)]

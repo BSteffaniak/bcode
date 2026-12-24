@@ -63,7 +63,7 @@ Loads hand-authored TOML model catalog definitions and builds static catalog art
 
 ## Offline xAI inventory
 
-`catalog/models/providers/xai.toml` is embedded and published by the same generic artifact builder
+`catalog/providers/xai.toml` is embedded and published by the same generic artifact builder
 as OpenAI and Bedrock. Grok 4.7 is the recommended coding model; 4.6, 4.5, 4.3, documented 4.20
 variants and Build 0.1 remain available choices. Only exact documented aliases are included.
 Prices include the inclusive 200k-prompt-token threshold and documented batch discounts. Sources

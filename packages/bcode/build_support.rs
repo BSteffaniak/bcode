@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const SOURCE_ROOTS: &[&str] = &[".cargo", "catalog", "packages", "plugins", "workers"];
+pub const SOURCE_ROOTS: &[&str] = &[".cargo", "packages", "plugins", "workers"];
 pub const ROOT_FILES: &[&str] = &[
     "Cargo.lock",
     "Cargo.toml",

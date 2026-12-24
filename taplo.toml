@@ -1,4 +1,5 @@
-exclude = [".direnv/**", "target/**"]
+# The model catalog keeps its hand-chosen key order.
+exclude = [".direnv/**", "packages/model-catalog/catalog/**", "target/**"]
 include = [
     "Cargo.toml",
     "clippy.toml",

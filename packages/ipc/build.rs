@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const FALLBACK_INPUT: &str = concat!(env!("CARGO_PKG_NAME"), "-", env!("CARGO_PKG_VERSION"));
-const SOURCE_ROOTS: &[&str] = &["catalog", "packages", "plugins", "workers"];
+const SOURCE_ROOTS: &[&str] = &["packages", "plugins", "workers"];
 const ROOT_SOURCE_FILES: &[&str] = &[
     "Cargo.lock",
     "Cargo.toml",
