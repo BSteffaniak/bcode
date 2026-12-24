@@ -365,7 +365,7 @@ async fn attach(
 
 fn open_command(directory: Option<&str>, session: Option<SessionId>) -> String {
     setup::login(&match (directory, session) {
-        (_, Some(session)) => format!("exec bcode attach {session}"),
+        (_, Some(session)) => format!("exec bcode tui {session}"),
         (Some(directory), None) => format!("cd {} && exec bcode", setup::quote(directory)),
         (None, None) => "exec bcode".to_owned(),
     })
@@ -525,7 +525,7 @@ mod tests {
         let id = SessionId::new();
         let parsed = parse(&["open", "box", "--session", &id.to_string()]);
         assert!(matches!(parsed, Ok(Operation::Open { session: Some(found), .. }) if found == id));
-        assert!(open_command(None, Some(id)).contains(&format!("exec bcode attach {id}")));
+        assert!(open_command(None, Some(id)).contains(&format!("exec bcode tui {id}")));
         assert!(parse(&["open", "box", "--session", "x; reboot"]).is_err());
     }
 
