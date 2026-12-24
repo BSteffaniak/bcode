@@ -4659,6 +4659,7 @@ dependencies = [
  "bmux_ipc",
  "bmux_plugin_sdk",
  "serde",
+ "tokio",
 ]
 
 [[package]]

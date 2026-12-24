@@ -1,12 +1,15 @@
 //! Behavioral coverage only: no microphone, network, shell, clipboard or inference.
+use bcode_command::contract::v1::Commands as _;
 use bcode_plugin_sdk::{
     ServiceRequest, ServiceResponse, decode_endpoint_response, endpoint_request,
 };
 use bcode_vox::contracts::{Action, Error, Status};
 use bcode_vox_plugin::{
+    VoxPlugin,
     frontend::LocalFrontend,
     service::{self, LocalControl, StatusResponse, contract},
 };
+use bmux_plugin_sdk::author::Call;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 #[derive(Default)]
@@ -67,10 +70,10 @@ const ACTIONS: [service::Action; 4] = [
 #[test]
 fn absent_frontend_never_claims_idle_or_accepts_actions() {
     for action in ACTIONS {
-        let response = service::dispatch(&action_request(action), None);
-        assert_eq!(code(&response).as_deref(), Some("local_frontend_required"));
+        let refused = service::accept_action(action, None).unwrap_err();
+        assert_eq!(refused.code, "local_frontend_required");
     }
-    let value = status(&service::dispatch(&status_request(), None));
+    let value = service::read_status(None).unwrap();
     assert!(!value.local_frontend);
     assert!(value.status.is_none());
 }
@@ -197,32 +200,37 @@ fn command_discovery_and_local_dispatch_agree() {
     assert_eq!(observed.borrow().last(), Some(&Action::Cancel));
 }
 
-#[test]
-fn daemon_commands_fail_closed_and_reject_arguments() {
-    let payload = |args: &[(&str, &str)]| {
-        bcode_plugin_sdk::command_service::invoke_payload(bcode_command::InvokeCommandRequest {
-            command_id: "vox.start".into(),
+#[tokio::test]
+async fn daemon_commands_fail_closed_and_reject_arguments() {
+    let invoke = async |command: &str, args: &[(&str, &str)]| {
+        let request = bcode_command::InvokeCommandRequest {
+            command_id: command.into(),
             args: args
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
             context: None,
-        })
-        .unwrap()
+        };
+        VoxPlugin.invoke(&Call::detached(), request).await
     };
-    let request = ServiceRequest {
-        interface_id: bcode_command::contract::INTERFACE_ID_STR.into(),
-        operation: bcode_command::contract::OP_INVOKE.as_str().into(),
-        payload: payload(&[]),
-    };
+    let oversized = "x".repeat(service::MAX_REQUEST_BYTES);
+    for (command, args, code) in [
+        ("vox.start", [].as_slice(), "local_frontend_required"),
+        (
+            "vox.start",
+            [("arguments", "clipboard")].as_slice(),
+            "invalid_arguments",
+        ),
+        ("vox.unknown", [].as_slice(), "unknown_command"),
+        (oversized.as_str(), [].as_slice(), "request_too_large"),
+    ] {
+        let refused = invoke(command, args).await.unwrap_err();
+        assert_eq!(refused.service_code(), Some(code));
+    }
+    let status = invoke("vox.status", &[]).await.unwrap();
+    assert!(status.success);
     assert_eq!(
-        code(&service::dispatch(&request, None)).as_deref(),
-        Some("local_frontend_required")
-    );
-    let mut request = request;
-    request.payload = payload(&[("arguments", "clipboard")]);
-    assert_eq!(
-        code(&service::dispatch(&request, None)).as_deref(),
-        Some("invalid_arguments")
+        status.message.as_deref(),
+        Some("Vox unavailable: no client-local frontend")
     );
 }

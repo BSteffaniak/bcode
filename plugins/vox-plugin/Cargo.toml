@@ -21,6 +21,9 @@ bmux_ipc.workspace         = true
 bmux_plugin_sdk.workspace  = true
 serde                      = { workspace = true, features = ["derive", "std"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [build-dependencies]
 bcode_bpdl_build.workspace = true
 
@@ -35,7 +38,7 @@ native-dictation = ["bcode_vox/linux-desktop"]
 tui              = ["bcode_plugin_sdk/tui"]
 
 [package.metadata.cargo-machete]
-# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`,
-# `bmux_plugin_sdk` and `serde`; machete cannot trace OUT_DIR.
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`
+# and `serde`; machete cannot trace OUT_DIR.
 # `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
-ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_sdk", "serde"]
+ignored = ["bcode_bpdl_build", "bmux_ipc", "serde"]

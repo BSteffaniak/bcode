@@ -13,8 +13,8 @@ Public Rust APIs:
   `vox.start`, `vox.stop`, `vox.toggle`, `vox.cancel`, `vox.status` to palette and
   slash discovery (`/vox-start`, `/vox-stop`, `/vox-toggle`, `/vox-cancel`,
   `/vox-status`). Arguments are rejected. No active session is required.
-* `VoxPlugin: RustPlugin` registers these commands. Its native service export
-  always calls `service::dispatch(request, None)`. Thus daemon actions fail with
+* `VoxPlugin` contributes these commands and provides the control contract to the
+  daemon, always without a local runtime. Thus daemon actions fail with
   `local_frontend_required`; daemon status says unavailable, never synthetic Idle.
 * The control contract is declared in BPDL (`plugins/vox-plugin/bpdl/vox-control.bpdl`)
   and generated into `service::contract`: `vox-actions/v1` `action(action)` returns
@@ -82,7 +82,7 @@ packaging convention. No shared module declaration changes are needed in Vox.
 
 ## Generic frontend routing: required coordinator patch
 
-Existing `RustPlugin::invoke_service` runs in the daemon. `PluginApplication`
+The provider of `VoxPlugin` runs in the daemon. `PluginApplication`
 methods in `packages/plugin-sdk/src/application.rs` describe daemon application
 routing and do not prove locality. Neither payload fields, workspace hints, nor
 SSH presence may select microphone location. Do not install this adapter in

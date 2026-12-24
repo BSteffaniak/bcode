@@ -59,7 +59,7 @@ impl<C: LocalControl> LocalFrontend<C> {
     /// Requests are never forwarded to a daemon or another attached client.
     #[must_use]
     pub fn invoke(&mut self, request: &ServiceRequest) -> ServiceResponse {
-        service::dispatch(request, Some(&mut self.control))
+        service::dispatch(request, &mut self.control)
     }
 
     /// Cancel on frontend shutdown; report failure instead of silently claiming

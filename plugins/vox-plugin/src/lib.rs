@@ -10,11 +10,16 @@ pub mod tui;
 #[cfg(feature = "tui")]
 pub use tui::tui_registry;
 
+use bcode_command::contract::v1::Commands;
 use bcode_command::{
-    CommandAction, CommandContribution, CommandExecution, CommandOwner, CommandSessionRequirement,
-    CommandSurface, SlashCommandContribution,
+    CommandAction, CommandContribution, CommandExecution, CommandList, CommandOwner,
+    CommandSessionRequirement, CommandSurface, InvokeCommandRequest, InvokeCommandResponse,
+    SlashCommandContribution,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::activation;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use service::contract::vox_actions::{self, v1::VoxActions};
+use service::contract::vox_status::{self, v1::VoxStatus};
 use std::collections::BTreeSet;
 
 /// Owning plugin identity.
@@ -60,62 +65,96 @@ pub fn commands() -> Vec<CommandContribution> {
 #[derive(Default)]
 pub struct VoxPlugin;
 
-impl RustPlugin for VoxPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
-    }
-
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        for command in commands() {
-            registrar
-                .register(&command)
-                .map_err(|_| PluginError::failed("Vox command registration failed"))?;
-        }
-        Ok(())
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        service::dispatch(&context.request, None)
+impl Plugin for VoxPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn Commands>()
+            .provide::<dyn VoxActions>()
+            .provide::<dyn VoxStatus>()
+            .extend::<activation::point::Point>();
     }
 }
 
-// Static bundled plugin entry point.
+/// The Vox commands, contributed when the plugin activates.
+impl activation::point::Behavior for VoxPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&commands(), &[]))
+    }
+}
+
+impl Commands for VoxPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "Unsupported Vox command operation",
+        )))
+    }
+
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(
+            service::check_command_size(&request)
+                .and_then(|()| service::command(&request, None))
+                .map_err(|(code, message)| author::Error::service(code, message)),
+        )
+    }
+}
+
+impl VoxActions for VoxPlugin {
+    fn action(
+        &self,
+        _cx: &Call,
+        action: service::Action,
+    ) -> impl Future<
+        Output = author::Result<Result<service::ActionResponse, vox_actions::VoxFailure>>,
+    > + Send {
+        std::future::ready(Ok(service::accept_action(action, None)))
+    }
+}
+
+impl VoxStatus for VoxPlugin {
+    fn status(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<
+        Output = author::Result<Result<service::StatusResponse, vox_status::VoxFailure>>,
+    > + Send {
+        std::future::ready(Ok(service::read_status(None)))
+    }
+}
+
 // Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial VoxPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::declared_plugin!(
+    VoxPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            vox_actions::SERVICE_DESCRIPTOR,
+            service::contract::SERVICE_PACKAGES
+        ),
+        (
+            vox_status::SERVICE_DESCRIPTOR,
+            service::contract::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
+);
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            service::contract::vox_actions::INTERFACE_ID,
-            service::contract::vox_actions::SERVICE_CONTRACT,
-            service::contract::SERVICE_PACKAGES,
-        ))
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            service::contract::vox_status::INTERFACE_ID,
-            service::contract::vox_status::SERVICE_CONTRACT,
-            service::contract::SERVICE_PACKAGES,
-        ));
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
     #[cfg(feature = "tui")]
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations {
         frontend: Some(tui_registry),
         ..registrations
     };
     registrations
-}
-
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<VoxPlugin>(
-        plugin_definition().metadata,
-        host,
-    )
 }

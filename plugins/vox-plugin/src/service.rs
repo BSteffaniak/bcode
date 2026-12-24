@@ -4,7 +4,7 @@
 //! actions and `vox-status/v1` reads redacted status. Requests and responses are
 //! the generated clients' checked frames.
 
-use bcode_command::InvokeCommandResponse;
+use bcode_command::{InvokeCommandRequest, InvokeCommandResponse};
 use bcode_plugin_sdk::{
     ServiceRequest, ServiceResponse, decode_endpoint_request, endpoint_response,
 };
@@ -83,7 +83,11 @@ const fn runtime_action(action: Action) -> bcode_vox::contracts::Action {
     }
 }
 
-fn status(control: Option<&dyn LocalControl>) -> Result<StatusResponse, Failure> {
+/// Read the redacted status of the bound local runtime.
+///
+/// # Errors
+/// Returns the runtime's normalized `(code, message)` failure.
+pub fn status(control: Option<&dyn LocalControl>) -> Result<StatusResponse, Failure> {
     let Some(control) = control else {
         return Ok(StatusResponse {
             local_frontend: false,
@@ -120,97 +124,123 @@ pub fn action(action: Action, control: Option<&mut dyn LocalControl>) -> Result<
         .map_err(|error| runtime_failure(&error))
 }
 
-/// Dispatch on a host-selected local binding, never on a request-provided locality flag.
+const REQUEST_TOO_LARGE: Failure = ("request_too_large", "Vox request exceeds input limit");
+
+/// Dispatch a generated client's frame on the frontend's own local runtime.
 ///
-/// Passing None is mandatory for daemon-side invocations. Requests that are not
-/// the generated clients' frames, oversized input and unknown operations fail
-/// closed.
+/// Requests that are not the generated clients' frames, oversized input and
+/// unknown operations fail closed.
 #[must_use]
-pub fn dispatch(
-    request: &ServiceRequest,
-    control: Option<&mut dyn LocalControl>,
-) -> ServiceResponse {
+pub fn dispatch(request: &ServiceRequest, control: &mut dyn LocalControl) -> ServiceResponse {
     use contract::{vox_actions, vox_status};
     if request.payload.len() > MAX_REQUEST_BYTES {
-        return ServiceResponse::error("request_too_large", "Vox request exceeds input limit");
+        return ServiceResponse::error(REQUEST_TOO_LARGE.0, REQUEST_TOO_LARGE.1);
     }
     if bcode_plugin_sdk::command_service::is_command_request(request) {
-        return command(request, control);
+        return bcode_plugin_sdk::command_service::serve(request, |request| {
+            command(&request, Some(control))
+                .map_err(|(code, message)| ServiceResponse::error(code, message))
+        });
     }
     if request.interface_id == vox_actions::INTERFACE_ID_STR {
         type Endpoint = vox_actions::client::ActionEndpoint;
         return match decode_endpoint_request::<Endpoint>(request) {
-            Ok(request) => endpoint_response::<Endpoint>(
-                &action(request.action, control)
-                    .map(|()| ActionResponse { accepted: true })
-                    .map_err(|(code, message)| vox_actions::VoxFailure {
-                        code: code.into(),
-                        message: message.into(),
-                    }),
-            ),
+            Ok(request) => {
+                endpoint_response::<Endpoint>(&accept_action(request.action, Some(control)))
+            }
             Err(response) => response,
         };
     }
     if request.interface_id == vox_status::INTERFACE_ID_STR {
         type Endpoint = vox_status::client::StatusEndpoint;
         return match decode_endpoint_request::<Endpoint>(request) {
-            Ok(()) => endpoint_response::<Endpoint>(&status(control.as_deref()).map_err(
-                |(code, message)| vox_status::VoxFailure {
-                    code: code.into(),
-                    message: message.into(),
-                },
-            )),
+            Ok(()) => endpoint_response::<Endpoint>(&read_status(Some(control))),
             Err(response) => response,
         };
     }
     ServiceResponse::error("unsupported_interface", "Unsupported Vox interface")
 }
 
-fn command(request: &ServiceRequest, control: Option<&mut dyn LocalControl>) -> ServiceResponse {
-    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "Unsupported Vox command operation",
-        );
+/// Answer `vox-actions/v1` `action`: without a bound local runtime every action is refused.
+///
+/// # Errors
+/// Returns the contract's failure for a refused or failed action.
+pub fn accept_action(
+    requested: Action,
+    control: Option<&mut dyn LocalControl>,
+) -> Result<ActionResponse, contract::vox_actions::VoxFailure> {
+    action(requested, control)
+        .map(|()| ActionResponse { accepted: true })
+        .map_err(|(code, message)| contract::vox_actions::VoxFailure {
+            code: code.into(),
+            message: message.into(),
+        })
+}
+
+/// Answer `vox-status/v1` `status`.
+///
+/// # Errors
+/// Returns the contract's failure when the bound runtime cannot be read.
+pub fn read_status(
+    control: Option<&dyn LocalControl>,
+) -> Result<StatusResponse, contract::vox_status::VoxFailure> {
+    status(control).map_err(|(code, message)| contract::vox_status::VoxFailure {
+        code: code.into(),
+        message: message.into(),
+    })
+}
+
+/// Run one Vox command on a host-selected local binding, never on a request-provided
+/// locality flag. Passing None is mandatory for daemon-side invocations.
+///
+/// # Errors
+/// Returns the normalized `(code, message)` failure: arguments, an unknown
+/// command, no bound frontend, or the runtime's refusal or failure.
+pub fn command(
+    request: &InvokeCommandRequest,
+    control: Option<&mut dyn LocalControl>,
+) -> Result<InvokeCommandResponse, Failure> {
+    if !request.args.is_empty() {
+        return Err(("invalid_arguments", "Vox commands do not accept arguments"));
     }
-    let Ok(value) = bcode_plugin_sdk::command_service::decode_invoke(request) else {
-        return ServiceResponse::error("invalid_request", "Invalid Vox command request");
-    };
-    if !value.args.is_empty() {
-        return ServiceResponse::error("invalid_arguments", "Vox commands do not accept arguments");
-    }
-    let selected = match value.command_id.as_str() {
+    let selected = match request.command_id.as_str() {
         "vox.start" => Some(Action::Start),
         "vox.stop" => Some(Action::Stop),
         "vox.toggle" => Some(Action::Toggle),
         "vox.cancel" => Some(Action::Cancel),
         "vox.status" => None,
-        _ => return ServiceResponse::error("unknown_command", "Unknown Vox command"),
+        _ => return Err(("unknown_command", "Unknown Vox command")),
     };
     let message = if let Some(selected) = selected {
-        if let Err((code, message)) = action(selected, control) {
-            return ServiceResponse::error(code, message);
-        }
-        "Vox action accepted; completion is reported by local status".to_owned()
+        action(selected, control)?;
+        "Vox action accepted; completion is reported by local status"
     } else {
-        match status(control.as_deref()) {
-            Err((code, message)) => return ServiceResponse::error(code, message),
-            Ok(value) => match value.status {
-                None => "Vox unavailable: no client-local frontend".into(),
-                Some(Status::Idle) => "Vox idle".into(),
-                Some(Status::Recording { .. }) => "Vox recording".into(),
-                Some(Status::Transcribing { .. }) => "Vox transcribing".into(),
-                Some(Status::Delivering { .. }) => "Vox delivering".into(),
-                Some(Status::Failed { .. }) => "Vox local operation failed".into(),
-            },
+        match status(control.as_deref())?.status {
+            None => "Vox unavailable: no client-local frontend",
+            Some(Status::Idle) => "Vox idle",
+            Some(Status::Recording { .. }) => "Vox recording",
+            Some(Status::Transcribing { .. }) => "Vox transcribing",
+            Some(Status::Delivering { .. }) => "Vox delivering",
+            Some(Status::Failed { .. }) => "Vox local operation failed",
         }
     };
-    bcode_plugin_sdk::command_service::respond(&InvokeCommandResponse {
+    Ok(InvokeCommandResponse {
         success: true,
-        message: Some(message),
+        message: Some(message.to_owned()),
         updated_model: None,
         updated_provider: None,
         updated_thinking: None,
         effects: Vec::new(),
     })
+}
+
+/// Refuse a command request larger than a frame may be.
+///
+/// # Errors
+/// Returns the `request_too_large` failure.
+pub fn check_command_size(request: &InvokeCommandRequest) -> Result<(), Failure> {
+    match bcode_plugin_sdk::command_service::invoke_payload(request.clone()) {
+        Ok(frame) if frame.len() <= MAX_REQUEST_BYTES => Ok(()),
+        _ => Err(REQUEST_TOO_LARGE),
+    }
 }
