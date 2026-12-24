@@ -6,10 +6,10 @@
 //!
 //! The provider accepts only portable projected records. It never opens canonical session storage.
 
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
 use bcode_session_models::SessionId;
-use bcode_session_search::contract::client;
-use bcode_session_search::wire::WireError;
+use bcode_session_search::contract::v1::SessionSearch;
 use bcode_session_search::{
     ApplyBatchOutcome, ApplySearchRecordsRequest, ApplySearchRecordsResponse,
     BatchDeliveryClassification, CURRENT_NORMALIZATION_VERSION, CURRENT_SEARCH_POLICY_VERSION,
@@ -20,6 +20,8 @@ use bcode_session_search::{
     SessionSearchRecord, SessionSearchRequest, SessionSearchResponse, SessionSearchSort,
     SessionSearchStatus, TextMatchMode, classify_batch_delivery, contract,
 };
+use bmux_plugin_sdk::OperationId;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -376,24 +378,169 @@ impl Drop for ScanPermit<'_> {
 }
 
 #[derive(Default)]
-pub struct CompressedSessionSearchPlugin {
+struct CompressedSearch {
     lifecycle: RwLock<()>,
     state: Mutex<Option<ProviderState>>,
     scans: ScanLimiter,
 }
 
-impl RustPlugin for CompressedSessionSearchPlugin {}
+/// The provider: its index work reads and writes files, so it runs on its own runtime.
+#[derive(Default)]
+pub struct CompressedSessionSearchPlugin {
+    provider: Arc<CompressedSearch>,
+    runtime: RetainedRuntime,
+}
 
-impl ConcurrentRustPlugin for CompressedSessionSearchPlugin {
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
+impl Plugin for CompressedSessionSearchPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn SessionSearch>();
+    }
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))?;
+        self.provider.close()
+    }
+}
+
+impl CompressedSessionSearchPlugin {
+    /// Run `work` with the call's validated settings.
+    async fn run<T: Send + 'static>(
+        &self,
+        cx: &Call,
+        operation: OperationId,
+        work: impl FnOnce(&CompressedSearch, &ProviderConfig, &ServiceCancellation) -> author::Result<T>
+        + Send
+        + 'static,
+    ) -> author::Result<T> {
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            PLUGIN_ID,
+            contract::INTERFACE_ID_STR,
+            operation.as_str(),
+            ServiceEventEmitter::default(),
+        )?;
+        let config = provider_config(&context)?;
+        let provider = Arc::clone(&self.provider);
+        self.runtime
+            .run_blocking(move || work(&provider, &config, &context.cancellation))
+            .await
+            .map_err(|_| author::Error::service("unavailable", "session search unavailable"))?
+    }
+}
+
+/// The settings of one call; the host's managed state root stores an index configured nowhere.
+fn provider_config(context: &NativeServiceContext) -> author::Result<ProviderConfig> {
+    let mut config = context
+        .config_or_default::<ProviderConfig>()
+        .map_err(|error| author::Error::service("invalid_configuration", error.to_string()))?;
+    if config.storage_root.is_none() {
+        config.storage_root.clone_from(&context.config.state_root);
+    }
+    config.validate()?;
+    Ok(config)
+}
+
+impl SessionSearch for CompressedSessionSearchPlugin {
+    async fn capabilities(&self, cx: &Call) -> author::Result<contract::SessionSearchCapabilities> {
+        self.run(cx, contract::OP_CAPABILITIES, |_, config, _| {
+            Ok(capabilities(config).into())
+        })
+        .await
+    }
+
+    async fn status(&self, cx: &Call) -> author::Result<contract::SessionSearchStatus> {
+        self.run(cx, contract::OP_STATUS, |provider, config, _| {
+            Ok(provider.status(config).into())
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        cx: &Call,
+        request: contract::SessionSearchRequest,
+    ) -> author::Result<contract::SessionSearchResponse> {
+        self.run(cx, contract::OP_SEARCH, |provider, config, cancellation| {
+            let request = SessionSearchRequest::try_from(request)
+                .map_err(|error| author::Error::service("invalid_request", error.to_string()))?;
+            provider
+                .search(config, &request, cancellation)
+                .map(Into::into)
+        })
+        .await
+    }
+
+    async fn apply_batch(
+        &self,
+        cx: &Call,
+        request: contract::ApplySearchRecordsRequest,
+    ) -> author::Result<contract::ApplySearchRecordsResponse> {
+        self.run(
+            cx,
+            contract::OP_APPLY_BATCH,
+            |provider, config, cancellation| {
+                provider
+                    .apply_batch(config, &request.into(), cancellation)
+                    .map(Into::into)
+            },
+        )
+        .await
+    }
+
+    async fn remove_session(
+        &self,
+        cx: &Call,
+        request: contract::RemoveSessionSearchRequest,
+    ) -> author::Result<()> {
+        self.run(cx, contract::OP_REMOVE_SESSION, |provider, config, _| {
+            provider.remove_session(config, &request.into())
+        })
+        .await
+    }
+
+    async fn purge(
+        &self,
+        cx: &Call,
+        request: contract::PurgeSessionSearchRequest,
+    ) -> author::Result<()> {
+        self.run(cx, contract::OP_PURGE, |provider, config, _| {
+            provider.purge(config, &request.into())
+        })
+        .await
+    }
+
+    async fn rebuild(
+        &self,
+        cx: &Call,
+        request: contract::RebuildSessionSearchRequest,
+    ) -> author::Result<contract::RebuildSessionSearchResponse> {
+        self.run(cx, contract::OP_REBUILD, |provider, config, _| {
+            provider.rebuild(config, &request.into()).map(Into::into)
+        })
+        .await
+    }
+}
+
+impl From<ProviderError> for author::Error {
+    fn from(error: ProviderError) -> Self {
+        Self::service(error.code, bounded_message(&error.message))
+    }
+}
+
+impl CompressedSearch {
+    /// Release the open index; what is stored stays.
+    fn close(&self) -> author::Result<()> {
         let _lifecycle = self
             .lifecycle
             .write()
-            .map_err(|_| PluginError::failed("search lifecycle lock unavailable"))?;
+            .map_err(|_| author::Error::failed("search lifecycle lock unavailable"))?;
         let mut state = self
             .state
             .lock()
-            .map_err(|_| PluginError::failed("search state lock unavailable"))?;
+            .map_err(|_| author::Error::failed("search state lock unavailable"))?;
         // Release only this instance's derived cache; retained chunks and checkpoints
         // remain unchanged across activation and packaging changes.
         *state = None;
@@ -401,58 +548,6 @@ impl ConcurrentRustPlugin for CompressedSessionSearchPlugin {
         Ok(())
     }
 
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != contract::INTERFACE_ID_STR {
-            return ServiceResponse::error("unsupported_interface", "unsupported interface");
-        }
-        let mut config = match context.config_or_default::<ProviderConfig>() {
-            Ok(config) => config,
-            Err(error) => {
-                return ServiceResponse::error("invalid_configuration", error.to_string());
-            }
-        };
-        if config.storage_root.is_none() {
-            config.storage_root.clone_from(&context.config.state_root);
-        }
-        if let Err(error) = config.validate() {
-            return error_response(&error);
-        }
-        let operation = context.request.operation.as_str();
-        if operation == contract::OP_CAPABILITIES.as_str() {
-            decode_request::<client::CapabilitiesEndpoint>(&context, |()| {
-                respond::<client::CapabilitiesEndpoint>(capabilities(&config))
-            })
-        } else if operation == contract::OP_STATUS.as_str() {
-            decode_request::<client::StatusEndpoint>(&context, |()| {
-                respond::<client::StatusEndpoint>(self.status(&config))
-            })
-        } else if operation == contract::OP_SEARCH.as_str() {
-            decode_request::<client::SearchEndpoint>(&context, |request| {
-                self.search(&config, &request, &context.cancellation)
-            })
-        } else if operation == contract::OP_APPLY_BATCH.as_str() {
-            decode_request::<client::ApplyBatchEndpoint>(&context, |request| {
-                self.apply_batch(&config, &request, &context.cancellation)
-            })
-        } else if operation == contract::OP_REMOVE_SESSION.as_str() {
-            decode_request::<client::RemoveSessionEndpoint>(&context, |request| {
-                self.remove_session(&config, &request)
-            })
-        } else if operation == contract::OP_PURGE.as_str() {
-            decode_request::<client::PurgeEndpoint>(&context, |request| {
-                self.purge(&config, &request)
-            })
-        } else if operation == contract::OP_REBUILD.as_str() {
-            decode_request::<client::RebuildEndpoint>(&context, |request| {
-                self.rebuild(&config, &request)
-            })
-        } else {
-            ServiceResponse::error("unsupported_operation", "unsupported operation")
-        }
-    }
-}
-
-impl CompressedSessionSearchPlugin {
     /// The provider state mutex intentionally remains held while `operation` runs so manifest,
     /// chunks, checkpoints, and cache mutate as one in-process critical section.
     #[allow(clippy::significant_drop_tightening)]
@@ -554,33 +649,33 @@ impl CompressedSessionSearchPlugin {
         config: &ProviderConfig,
         request: &ApplySearchRecordsRequest,
         cancellation: &ServiceCancellation,
-    ) -> ServiceResponse {
+    ) -> author::Result<ApplySearchRecordsResponse> {
         if request.provider_id != PLUGIN_ID {
-            return ServiceResponse::error("invalid_request", "provider identity mismatch");
+            return Err(author::Error::service(
+                "invalid_request",
+                "provider identity mismatch",
+            ));
         }
         if let Err(error) = request.validate() {
-            return ServiceResponse::error("invalid_request", error.to_string());
+            return Err(author::Error::service("invalid_request", error.to_string()));
         }
         if request
             .records
             .iter()
             .any(|record| !config.allowed_content().contains(&record.content_kind))
         {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "unsupported_content",
                 "provider accepts only shell_output and tool_output",
-            );
+            ));
         }
         let _lifecycle = self
             .lifecycle
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.with_state(config, |state| {
+        Ok(self.with_state(config, |state| {
             apply_batch(state, config, request, cancellation)
-        }) {
-            Ok(response) => respond::<client::ApplyBatchEndpoint>(response),
-            Err(error) => error_response(&error),
-        }
+        })?)
     }
 
     fn search(
@@ -588,32 +683,32 @@ impl CompressedSessionSearchPlugin {
         config: &ProviderConfig,
         request: &SessionSearchRequest,
         cancellation: &ServiceCancellation,
-    ) -> ServiceResponse {
+    ) -> author::Result<SessionSearchResponse> {
         if let Err(error) = request.validate() {
-            return ServiceResponse::error("invalid_request", error.to_string());
+            return Err(author::Error::service("invalid_request", error.to_string()));
         }
         if request.cursor.is_some() {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "unsupported_cursor",
                 "scan cursors are not implemented",
-            );
+            ));
         }
         if !matches!(
             request.sort,
             SessionSearchSort::ProviderRelevance | SessionSearchSort::SessionThenSequence
         ) {
-            return ServiceResponse::error("unsupported_query", "requested sort is not supported");
+            return Err(author::Error::service(
+                "unsupported_query",
+                "requested sort is not supported",
+            ));
         }
         if !request.filters.roles.is_empty() || !request.filters.inspection_categories.is_empty() {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "unsupported_query",
                 "compressed provider does not support role or inspection-category filters",
-            );
+            ));
         }
-        let matcher = match CompiledQuery::compile(&request.query) {
-            Ok(matcher) => matcher,
-            Err(error) => return error_response(&error),
-        };
+        let matcher = CompiledQuery::compile(&request.query)?;
         let _permit = match self
             .scans
             .acquire(cancellation, request.deadline_ms.map(Duration::from_millis))
@@ -627,7 +722,7 @@ impl CompressedSessionSearchPlugin {
                     }
                     _ => "scan capacity unavailable",
                 };
-                return respond::<client::SearchEndpoint>(search_response(
+                return Ok(search_response(
                     Vec::new(),
                     outcome,
                     false,
@@ -640,10 +735,7 @@ impl CompressedSessionSearchPlugin {
             .lifecycle
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot = match self.with_state(config, |state| Ok(state.scan_snapshot_for(request))) {
-            Ok(snapshot) => snapshot,
-            Err(error) => return error_response(&error),
-        };
+        let snapshot = self.with_state(config, |state| Ok(state.scan_snapshot_for(request)))?;
         drop(lifecycle);
         match scan(&snapshot, request, &matcher, cancellation) {
             Ok(mut response) => {
@@ -659,9 +751,9 @@ impl CompressedSessionSearchPlugin {
                 }
                 .into_iter()
                 .collect();
-                respond::<client::SearchEndpoint>(response)
+                Ok(response)
             }
-            Err(error) => error_response(&error),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -669,12 +761,12 @@ impl CompressedSessionSearchPlugin {
         &self,
         config: &ProviderConfig,
         request: &RemoveSessionSearchRequest,
-    ) -> ServiceResponse {
+    ) -> author::Result<()> {
         let _lifecycle = self
             .lifecycle
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.with_state(config, |state| {
+        self.with_state(config, |state| {
             if let Some(expected) = &request.expected_generation_fingerprint
                 && state
                     .manifest
@@ -711,30 +803,32 @@ impl CompressedSessionSearchPlugin {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
             Ok(())
-        }) {
-            Ok(()) => respond::<client::RemoveSessionEndpoint>(()),
-            Err(error) => error_response(&error),
-        }
+        })?;
+        Ok(())
     }
 
     fn purge(
         &self,
         config: &ProviderConfig,
         request: &PurgeSessionSearchRequest,
-    ) -> ServiceResponse {
+    ) -> author::Result<()> {
         if request.provider_id != PLUGIN_ID || request.confirmation != PURGE_CONFIRMATION {
-            return ServiceResponse::error("confirmation_required", PURGE_CONFIRMATION);
+            return Err(author::Error::service(
+                "confirmation_required",
+                PURGE_CONFIRMATION,
+            ));
         }
         let _lifecycle = self
             .lifecycle
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(root) = &config.storage_root else {
-            return ServiceResponse::error("provider_disabled", "storage_root is not configured");
+            return Err(author::Error::service(
+                "provider_disabled",
+                "storage_root is not configured",
+            ));
         };
-        if let Err(error) = validate_root(root) {
-            return error_response(&error);
-        }
+        validate_root(root)?;
         let mut guard = self
             .state
             .lock()
@@ -742,11 +836,9 @@ impl CompressedSessionSearchPlugin {
         *guard = None;
         drop(guard);
         match fs::remove_dir_all(root) {
-            Ok(()) => respond::<client::PurgeEndpoint>(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                respond::<client::PurgeEndpoint>(())
-            }
-            Err(error) => error_response(&ProviderError::io(&error)),
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(ProviderError::io(&error).into()),
         }
     }
 
@@ -754,20 +846,24 @@ impl CompressedSessionSearchPlugin {
         &self,
         config: &ProviderConfig,
         request: &RebuildSessionSearchRequest,
-    ) -> ServiceResponse {
+    ) -> author::Result<RebuildSessionSearchResponse> {
         if request.provider_id != PLUGIN_ID || request.confirmation != REBUILD_CONFIRMATION {
-            return ServiceResponse::error("confirmation_required", REBUILD_CONFIRMATION);
+            return Err(author::Error::service(
+                "confirmation_required",
+                REBUILD_CONFIRMATION,
+            ));
         }
         let _lifecycle = self
             .lifecycle
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(root) = &config.storage_root else {
-            return ServiceResponse::error("provider_disabled", "storage_root is not configured");
+            return Err(author::Error::service(
+                "provider_disabled",
+                "storage_root is not configured",
+            ));
         };
-        if let Err(error) = validate_root(root) {
-            return error_response(&error);
-        }
+        validate_root(root)?;
         let mut guard = self
             .state
             .lock()
@@ -777,7 +873,7 @@ impl CompressedSessionSearchPlugin {
         if let Err(error) = fs::remove_dir_all(root)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            return error_response(&ProviderError::io(&error));
+            return Err(ProviderError::io(&error).into());
         }
         match open_state(root, config) {
             Ok(state) => {
@@ -787,14 +883,14 @@ impl CompressedSessionSearchPlugin {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *guard = Some(state);
                 drop(guard);
-                respond::<client::RebuildEndpoint>(RebuildSessionSearchResponse {
+                Ok(RebuildSessionSearchResponse {
                     provider_id: PLUGIN_ID.to_owned(),
                     record_schema_version: CURRENT_SEARCH_RECORD_VERSION,
                     normalization_version: CURRENT_NORMALIZATION_VERSION,
                     policy_version: CURRENT_SEARCH_POLICY_VERSION,
                 })
             }
-            Err(error) => error_response(&error),
+            Err(error) => Err(error.into()),
         }
     }
 }
@@ -1517,126 +1613,14 @@ impl ProviderError {
         Self::new("storage_error", error.to_string())
     }
 }
-fn error_response(error: &ProviderError) -> ServiceResponse {
-    ServiceResponse::error(error.code, bounded_message(&error.message))
-}
-/// One `session-search/v1` operation: its generated endpoint and how its wire request reads
-/// into the domain request the provider works with.
-trait Operation: bmux_plugin_sdk::TypedServiceEndpoint
-where
-    Self::Request: serde::de::DeserializeOwned,
-{
-    type Domain;
-
-    fn domain(request: Self::Request) -> Result<Self::Domain, WireError>;
-}
-
-impl Operation for client::SearchEndpoint {
-    type Domain = SessionSearchRequest;
-
-    fn domain(request: client::SearchRequest) -> Result<Self::Domain, WireError> {
-        request.request.try_into()
-    }
-}
-
-impl Operation for client::ApplyBatchEndpoint {
-    type Domain = ApplySearchRecordsRequest;
-
-    fn domain(request: client::ApplyBatchRequest) -> Result<Self::Domain, WireError> {
-        Ok(request.request.into())
-    }
-}
-
-impl Operation for client::RemoveSessionEndpoint {
-    type Domain = RemoveSessionSearchRequest;
-
-    fn domain(request: client::RemoveSessionRequest) -> Result<Self::Domain, WireError> {
-        Ok(request.request.into())
-    }
-}
-
-impl Operation for client::PurgeEndpoint {
-    type Domain = PurgeSessionSearchRequest;
-
-    fn domain(request: client::PurgeRequest) -> Result<Self::Domain, WireError> {
-        Ok(request.request.into())
-    }
-}
-
-impl Operation for client::RebuildEndpoint {
-    type Domain = RebuildSessionSearchRequest;
-
-    fn domain(request: client::RebuildRequest) -> Result<Self::Domain, WireError> {
-        Ok(request.request.into())
-    }
-}
-
-impl Operation for client::CapabilitiesEndpoint {
-    type Domain = ();
-
-    fn domain((): ()) -> Result<Self::Domain, WireError> {
-        Ok(())
-    }
-}
-
-impl Operation for client::StatusEndpoint {
-    type Domain = ();
-
-    fn domain((): ()) -> Result<Self::Domain, WireError> {
-        Ok(())
-    }
-}
-
-/// Decode `E`'s checked request frame and run `operation` on its domain request.
-fn decode_request<E: Operation>(
-    context: &NativeServiceContext,
-    operation: impl FnOnce(E::Domain) -> ServiceResponse,
-) -> ServiceResponse
-where
-    E::Request: serde::de::DeserializeOwned,
-{
-    match bcode_plugin_sdk::decode_endpoint_request::<E>(&context.request) {
-        Ok(request) => match E::domain(request) {
-            Ok(request) => operation(request),
-            Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-        },
-        Err(response) => response,
-    }
-}
-
-/// Answer `E` with the wire form of a domain response.
-fn respond<E: bmux_plugin_sdk::TypedServiceEndpoint>(
-    response: impl Into<E::Response>,
-) -> ServiceResponse
-where
-    E::Response: Serialize,
-{
-    bcode_plugin_sdk::endpoint_response::<E>(&response.into())
-}
-
-/// This plugin's product manifest, for hosts that register it without its source tree.
-pub const PLUGIN_MANIFEST: &str = include_str!("../bcode-plugin.toml");
-
-bcode_plugin_sdk::define_plugin!(
-    concurrent CompressedSessionSearchPlugin,
-    metadata = bcode_plugin_sdk::definition::PluginMetadata {
-        plugin_id: "bcode.compressed-session-search".into(),
-        version: "0.0.1".into(),
-        roles: vec![bcode_plugin_sdk::definition::ComponentRole::Backend],
-        required_capabilities: Vec::new(),
-        contracts: vec![bcode_plugin_sdk::definition::ContractDescriptor {
-            interface_id: bcode_plugin_sdk::definition::PRODUCT_SERVICE_INTERFACE.into(),
-            major: 1,
-            minor: 0,
-        }],
-        manifest_toml: Some(PLUGIN_MANIFEST.into()),
-    },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            contract::INTERFACE_ID,
-            contract::SERVICE_CONTRACT,
-            bcode_session_search::bpdl::SERVICE_PACKAGES,
-        )),
+// Identity and service declarations come from the embedded manifest only.
+bcode_plugin_sdk::declared_plugin!(
+    CompressedSessionSearchPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        contract::SERVICE_DESCRIPTOR,
+        bcode_session_search::bpdl::SERVICE_PACKAGES
+    )],
 );
 
 #[cfg(test)]
@@ -1871,7 +1855,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("storage");
         let config = config(directory.path());
         let session = SessionId::new();
-        let plugin = CompressedSessionSearchPlugin::default();
+        let plugin = CompressedSearch::default();
         let request = batch(session, vec![record(session, 1, "retained needle")]);
         plugin
             .with_state(&config, |state| {
@@ -1881,14 +1865,14 @@ mod tests {
         let manifest_path = directory.path().join("manifest.json");
         let retained = fs::read(&manifest_path).expect("manifest");
 
-        plugin.deactivate_concurrent().expect("deactivate");
+        plugin.close().expect("deactivate");
         assert!(plugin.state.lock().expect("state").is_none());
         assert_eq!(
             fs::read(&manifest_path).expect("retained manifest"),
             retained
         );
 
-        let replacement = CompressedSessionSearchPlugin::default();
+        let replacement = CompressedSearch::default();
         let response = replacement
             .with_state(&config, |state| {
                 apply_batch(state, &config, &request, &ServiceCancellation::default())
@@ -1899,10 +1883,8 @@ mod tests {
             fs::read(&manifest_path).expect("unchanged manifest"),
             retained
         );
-        replacement
-            .deactivate_concurrent()
-            .expect("release replacement");
-        replacement.deactivate_concurrent().expect("repeat release");
+        replacement.close().expect("release replacement");
+        replacement.close().expect("repeat release");
     }
 
     #[test]
@@ -1910,7 +1892,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let config = config(directory.path());
         let session = SessionId::new();
-        let plugin = CompressedSessionSearchPlugin::default();
+        let plugin = CompressedSearch::default();
         let request = batch(session, vec![record(session, 1, "fatal database locked")]);
         let applied = plugin
             .with_state(&config, |state| {
@@ -1920,7 +1902,7 @@ mod tests {
         assert_eq!(applied.outcome, ApplyBatchOutcome::Applied);
         let before = plugin.status(&config);
         drop(plugin);
-        let plugin = CompressedSessionSearchPlugin::default();
+        let plugin = CompressedSearch::default();
         let response = plugin
             .with_state(&config, |state| {
                 scan(
@@ -1951,7 +1933,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let config = config(directory.path());
         let session = SessionId::new();
-        let plugin = CompressedSessionSearchPlugin::default();
+        let plugin = CompressedSearch::default();
         let request = batch(session, vec![record(session, 1, "searchable output")]);
         plugin
             .with_state(&config, |state| {
@@ -1991,7 +1973,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let config = config(directory.path());
         let session = SessionId::new();
-        let plugin = CompressedSessionSearchPlugin::default();
+        let plugin = CompressedSearch::default();
         let huge = "x".repeat(bcode_session_search::DEFAULT_MAX_TEXT_BYTES_PER_RECORD);
         let huge_request = batch(session, vec![record(session, 1, &huge)]);
         let applied = plugin
@@ -2019,7 +2001,7 @@ mod tests {
             session_quota_bytes: 4,
             ..ProviderConfig::default()
         };
-        let quota_plugin = CompressedSessionSearchPlugin::default();
+        let quota_plugin = CompressedSearch::default();
         let quota_session = SessionId::new();
         let error = quota_plugin
             .with_state(&quota_config, |state| {
@@ -2065,7 +2047,7 @@ mod tests {
             .roles
             .insert(bcode_session_search::SearchMessageRole::User);
         let response = plugin.search(&config, &unsupported, &ServiceCancellation::default());
-        assert!(response.error.is_some());
+        assert!(response.is_err());
     }
 
     #[test]
@@ -2098,7 +2080,7 @@ mod tests {
 
     #[test]
     fn disabled_status_opens_no_chunk_or_manifest_resources() {
-        let plugin = CompressedSessionSearchPlugin::default();
+        let plugin = CompressedSearch::default();
         let config = ProviderConfig::default();
 
         let status = plugin.status(&config);
@@ -2162,7 +2144,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let config = config(directory.path());
         let session = SessionId::new();
-        let plugin = CompressedSessionSearchPlugin::default();
+        let plugin = CompressedSearch::default();
         let records = std::env::var("BCODE_COMPRESSED_SEARCH_BENCH_RECORDS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())

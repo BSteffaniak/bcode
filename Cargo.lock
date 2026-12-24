@@ -2267,6 +2267,7 @@ name = "bcode_compressed_session_search_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_confined_fs",
+ "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_session_search",
