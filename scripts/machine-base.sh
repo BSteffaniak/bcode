@@ -32,7 +32,7 @@ cat >"$HOME/.local/bin/rustc-slots" <<EOF
 # Run a compiler in one of the machine's slots, so that builds cannot exhaust its memory together.
 case " \$* " in *" --crate-name "*) ;; *) exec "\$@" ;; esac
 if [ -n "\${MACHINE_BASE_BUILD:-}" ]; then
-    # Incremental state doubles a build's size. A copy keeps it only for the packages it edits.
+    # Incremental state doubles a build's size, so leave it out where nothing is likely to use it.
     arguments=()
     for argument in "\$@"; do
         case "\$argument" in
@@ -92,7 +92,8 @@ cd "$HOME/bcode"
 cargo build --locked -p bcode --features app,static-bundled-plugins
 # A copy, so that building Bcode does not replace the one that is running.
 install -m 755 target/debug/bcode "$HOME/.local/bin/bcode"
-cargo clippy --locked --workspace --all-targets
+# A new commit rebuilds the largest crates. With this state that takes seconds, not ten minutes.
+MACHINE_BASE_BUILD='' cargo clippy --locked --workspace --all-targets
 cd "$HOME/bmux"
 cargo clippy --locked --workspace --all-targets
 
