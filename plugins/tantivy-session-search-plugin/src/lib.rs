@@ -8,10 +8,10 @@
 //! the versioned session-search service. It never opens or understands canonical Bcode session
 //! storage.
 
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
 use bcode_session_models::SessionId;
-use bcode_session_search::contract::client;
-use bcode_session_search::wire::WireError;
+use bcode_session_search::contract::v1::SessionSearch;
 use bcode_session_search::{
     ApplyBatchOutcome, ApplySearchRecordsRequest, ApplySearchRecordsResponse,
     BatchDeliveryClassification, CURRENT_NORMALIZATION_VERSION, CURRENT_SEARCH_POLICY_VERSION,
@@ -22,11 +22,14 @@ use bcode_session_search::{
     SessionSearchRequest, SessionSearchResponse, SessionSearchSort, SessionSearchStatus,
     TextMatchMode, classify_batch_delivery, contract,
 };
+use bmux_plugin_sdk::OperationId;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery, TermSetQuery};
@@ -372,12 +375,12 @@ impl std::fmt::Display for ProviderError {
     }
 }
 
-pub struct TantivySessionSearchPlugin {
+struct TantivySearch {
     lifecycle: RwLock<()>,
     engine: RwLock<EngineState>,
 }
 
-impl Default for TantivySessionSearchPlugin {
+impl Default for TantivySearch {
     fn default() -> Self {
         Self {
             lifecycle: RwLock::new(()),
@@ -386,18 +389,163 @@ impl Default for TantivySessionSearchPlugin {
     }
 }
 
-impl RustPlugin for TantivySessionSearchPlugin {}
+/// The provider: its index work reads and writes files, so it runs on its own runtime.
+#[derive(Default)]
+pub struct TantivySessionSearchPlugin {
+    provider: Arc<TantivySearch>,
+    runtime: RetainedRuntime,
+}
 
-impl ConcurrentRustPlugin for TantivySessionSearchPlugin {
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
+impl Plugin for TantivySessionSearchPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn SessionSearch>();
+    }
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))?;
+        self.provider.close()
+    }
+}
+
+impl TantivySessionSearchPlugin {
+    /// Run `work` with the call's validated settings.
+    async fn run<T: Send + 'static>(
+        &self,
+        cx: &Call,
+        operation: OperationId,
+        work: impl FnOnce(&TantivySearch, &ProviderConfig, &ServiceCancellation) -> author::Result<T>
+        + Send
+        + 'static,
+    ) -> author::Result<T> {
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            PLUGIN_ID,
+            contract::INTERFACE_ID_STR,
+            operation.as_str(),
+            ServiceEventEmitter::default(),
+        )?;
+        let config = provider_config(&context)?;
+        let provider = Arc::clone(&self.provider);
+        self.runtime
+            .run_blocking(move || work(&provider, &config, &context.cancellation))
+            .await
+            .map_err(|_| author::Error::service("unavailable", "session search unavailable"))?
+    }
+}
+
+/// The settings of one call; the host's managed state root stores an index configured nowhere.
+fn provider_config(context: &NativeServiceContext) -> author::Result<ProviderConfig> {
+    let mut config = context
+        .config_or_default::<ProviderConfig>()
+        .map_err(|error| author::Error::service("invalid_configuration", error.to_string()))?;
+    if config.storage_root.is_none() {
+        config.storage_root.clone_from(&context.config.state_root);
+    }
+    config.validate()?;
+    Ok(config)
+}
+
+impl SessionSearch for TantivySessionSearchPlugin {
+    async fn capabilities(&self, cx: &Call) -> author::Result<contract::SessionSearchCapabilities> {
+        self.run(cx, contract::OP_CAPABILITIES, |_, config, _| {
+            Ok(capabilities(config).into())
+        })
+        .await
+    }
+
+    async fn status(&self, cx: &Call) -> author::Result<contract::SessionSearchStatus> {
+        self.run(cx, contract::OP_STATUS, |provider, config, _| {
+            Ok(provider.status(config).into())
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        cx: &Call,
+        request: contract::SessionSearchRequest,
+    ) -> author::Result<contract::SessionSearchResponse> {
+        self.run(cx, contract::OP_SEARCH, |provider, config, cancellation| {
+            let request = SessionSearchRequest::try_from(request)
+                .map_err(|error| author::Error::service("invalid_request", error.to_string()))?;
+            provider
+                .search(config, &request, cancellation)
+                .map(Into::into)
+        })
+        .await
+    }
+
+    async fn apply_batch(
+        &self,
+        cx: &Call,
+        request: contract::ApplySearchRecordsRequest,
+    ) -> author::Result<contract::ApplySearchRecordsResponse> {
+        self.run(
+            cx,
+            contract::OP_APPLY_BATCH,
+            |provider, config, cancellation| {
+                provider
+                    .apply_batch(config, &request.into(), cancellation)
+                    .map(Into::into)
+            },
+        )
+        .await
+    }
+
+    async fn remove_session(
+        &self,
+        cx: &Call,
+        request: contract::RemoveSessionSearchRequest,
+    ) -> author::Result<()> {
+        self.run(cx, contract::OP_REMOVE_SESSION, |provider, config, _| {
+            provider.remove_session(config, &request.into())
+        })
+        .await
+    }
+
+    async fn purge(
+        &self,
+        cx: &Call,
+        request: contract::PurgeSessionSearchRequest,
+    ) -> author::Result<()> {
+        self.run(cx, contract::OP_PURGE, |provider, config, _| {
+            provider.purge(config, &request.into())
+        })
+        .await
+    }
+
+    async fn rebuild(
+        &self,
+        cx: &Call,
+        request: contract::RebuildSessionSearchRequest,
+    ) -> author::Result<contract::RebuildSessionSearchResponse> {
+        self.run(cx, contract::OP_REBUILD, |provider, config, _| {
+            provider.rebuild(config, &request.into()).map(Into::into)
+        })
+        .await
+    }
+}
+
+impl From<ProviderError> for author::Error {
+    fn from(error: ProviderError) -> Self {
+        Self::service(error.code, bounded_message(&error.message))
+    }
+}
+
+impl TantivySearch {
+    /// Release the open index; what is stored stays.
+    fn close(&self) -> author::Result<()> {
         let _lifecycle = self
             .lifecycle
             .write()
-            .map_err(|_| PluginError::failed("search lifecycle lock unavailable"))?;
+            .map_err(|_| author::Error::failed("search lifecycle lock unavailable"))?;
         let mut engine = self
             .engine
             .write()
-            .map_err(|_| PluginError::failed("search engine lock unavailable"))?;
+            .map_err(|_| author::Error::failed("search engine lock unavailable"))?;
         // The host drains admitted invocations before deactivation. Dropping this
         // instance's engine releases its writer without purging durable state.
         *engine = EngineState::Uninitialized;
@@ -405,64 +553,6 @@ impl ConcurrentRustPlugin for TantivySessionSearchPlugin {
         Ok(())
     }
 
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != contract::INTERFACE_ID_STR {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported Tantivy session-search interface",
-            );
-        }
-        let mut config = match context.config_or_default::<ProviderConfig>() {
-            Ok(config) => config,
-            Err(error) => {
-                return ServiceResponse::error("invalid_configuration", error.to_string());
-            }
-        };
-        if config.storage_root.is_none() {
-            config.storage_root.clone_from(&context.config.state_root);
-        }
-        if let Err(error) = config.validate() {
-            return error_response(&error);
-        }
-        let operation = context.request.operation.as_str();
-        if operation == contract::OP_CAPABILITIES.as_str() {
-            decode_request::<client::CapabilitiesEndpoint>(&context, |()| {
-                respond::<client::CapabilitiesEndpoint>(capabilities(&config))
-            })
-        } else if operation == contract::OP_STATUS.as_str() {
-            decode_request::<client::StatusEndpoint>(&context, |()| {
-                respond::<client::StatusEndpoint>(self.status(&config))
-            })
-        } else if operation == contract::OP_SEARCH.as_str() {
-            decode_request::<client::SearchEndpoint>(&context, |request| {
-                self.search(&config, &request, &context.cancellation)
-            })
-        } else if operation == contract::OP_APPLY_BATCH.as_str() {
-            decode_request::<client::ApplyBatchEndpoint>(&context, |request| {
-                self.apply_batch(&config, &request, &context.cancellation)
-            })
-        } else if operation == contract::OP_REMOVE_SESSION.as_str() {
-            decode_request::<client::RemoveSessionEndpoint>(&context, |request| {
-                self.remove_session(&config, &request)
-            })
-        } else if operation == contract::OP_PURGE.as_str() {
-            decode_request::<client::PurgeEndpoint>(&context, |request| {
-                self.purge(&config, &request)
-            })
-        } else if operation == contract::OP_REBUILD.as_str() {
-            decode_request::<client::RebuildEndpoint>(&context, |request| {
-                self.rebuild(&config, &request)
-            })
-        } else {
-            ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported Tantivy session-search operation",
-            )
-        }
-    }
-}
-
-impl TantivySessionSearchPlugin {
     fn status(&self, config: &ProviderConfig) -> SessionSearchStatus {
         let _lifecycle = self
             .lifecycle
@@ -540,55 +630,50 @@ impl TantivySessionSearchPlugin {
         config: &ProviderConfig,
         request: &SessionSearchRequest,
         cancellation: &ServiceCancellation,
-    ) -> ServiceResponse {
+    ) -> author::Result<SessionSearchResponse> {
         let _lifecycle = self
             .lifecycle
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Err(error) = request.validate() {
-            return ServiceResponse::error("invalid_request", error.to_string());
+            return Err(author::Error::service("invalid_request", error.to_string()));
         }
         if let Err(error) = capabilities(config).supports_request(request) {
-            return ServiceResponse::error("unsupported_query", error.to_string());
+            return Err(author::Error::service(
+                "unsupported_query",
+                error.to_string(),
+            ));
         }
-        let offset = match decode_search_offset(request) {
-            Ok(offset) => offset,
-            Err(error) => return error_response(&error),
-        };
+        let offset = decode_search_offset(request)?;
         if cancellation.is_cancelled() {
-            return ServiceResponse::error("cancelled", "search cancelled before execution");
+            return Err(author::Error::service(
+                "cancelled",
+                "search cancelled before execution",
+            ));
         }
-        let engine = match self.ready_engine(config) {
-            Ok(guard) => guard,
-            Err(error) => return error_response(&error),
-        };
-        let query = match build_query(&engine, request) {
-            Ok(query) => query,
-            Err(error) => return error_response(&error),
-        };
+        let engine = self.ready_engine(config)?;
+        let query = build_query(&engine, request)?;
         let searcher = engine.reader.searcher();
         let fields = engine.fields;
         let collector = TopDocs::with_limit(request.limit.saturating_add(1))
             .and_offset(offset)
             .order_by_score();
-        let results = match searcher.search(&query, &collector) {
-            Ok(results) => results,
-            Err(error) => return error_response(&ProviderError::index(error)),
-        };
+        let results = searcher
+            .search(&query, &collector)
+            .map_err(ProviderError::index)?;
         let has_more = results.len() > request.limit;
         let mut hits = Vec::with_capacity(results.len().min(request.limit));
         for (rank, (score, address)) in results.into_iter().take(request.limit).enumerate() {
             if cancellation.is_cancelled() {
-                return ServiceResponse::error("cancelled", "search cancelled during result load");
+                return Err(author::Error::service(
+                    "cancelled",
+                    "search cancelled during result load",
+                ));
             }
-            let document = match searcher.doc::<TantivyDocument>(address) {
-                Ok(document) => document,
-                Err(error) => return error_response(&ProviderError::index(error)),
-            };
-            match document_hit(fields, &document, rank, score) {
-                Ok(hit) => hits.push(hit),
-                Err(error) => return error_response(&error),
-            }
+            let document = searcher
+                .doc::<TantivyDocument>(address)
+                .map_err(ProviderError::index)?;
+            hits.push(document_hit(fields, &document, rank, score)?);
         }
         match request.sort {
             SessionSearchSort::ProviderRelevance => {}
@@ -611,7 +696,7 @@ impl TantivySessionSearchPlugin {
             query_fingerprint: search_query_fingerprint(request),
             value: offset.saturating_add(request.limit).to_string(),
         });
-        respond::<client::SearchEndpoint>(SessionSearchResponse {
+        Ok(SessionSearchResponse {
             provider_id: PLUGIN_ID.to_owned(),
             outcome: ProviderSearchOutcome::Complete,
             hits,
@@ -630,19 +715,25 @@ impl TantivySessionSearchPlugin {
         config: &ProviderConfig,
         request: &ApplySearchRecordsRequest,
         cancellation: &ServiceCancellation,
-    ) -> ServiceResponse {
+    ) -> author::Result<ApplySearchRecordsResponse> {
         let _lifecycle = self
             .lifecycle
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if request.provider_id != PLUGIN_ID {
-            return ServiceResponse::error("invalid_request", "provider identity mismatch");
+            return Err(author::Error::service(
+                "invalid_request",
+                "provider identity mismatch",
+            ));
         }
         if let Err(error) = request.validate() {
-            return ServiceResponse::error("invalid_request", error.to_string());
+            return Err(author::Error::service("invalid_request", error.to_string()));
         }
         if cancellation.is_cancelled() {
-            return ServiceResponse::error("cancelled", "ingestion cancelled before execution");
+            return Err(author::Error::service(
+                "cancelled",
+                "ingestion cancelled before execution",
+            ));
         }
         let allowed = config.allowed_content();
         if request
@@ -650,15 +741,12 @@ impl TantivySessionSearchPlugin {
             .iter()
             .any(|record| !allowed.contains(&record.content_kind))
         {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "content_disabled",
                 "ingestion batch contains content disabled by provider policy",
-            );
+            ));
         }
-        let engine = match self.ready_engine(config) {
-            Ok(guard) => guard,
-            Err(error) => return error_response(&error),
-        };
+        let engine = self.ready_engine(config)?;
         let mut state = engine
             .state
             .lock()
@@ -672,10 +760,10 @@ impl TantivySessionSearchPlugin {
                     .is_none_or(|generation| generation == &request.generation.fingerprint)
             })
         {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "stale_generation",
                 "canonical session was removed; stale ingestion is rejected",
-            );
+            ));
         }
         let last_sequence = request.indexed_through_sequence.unwrap_or_else(|| {
             request
@@ -692,7 +780,7 @@ impl TantivySessionSearchPlugin {
         );
         let operation_digest = match classification {
             BatchDeliveryClassification::Duplicate { .. } => {
-                return respond::<client::ApplyBatchEndpoint>(ApplySearchRecordsResponse {
+                return Ok(ApplySearchRecordsResponse {
                     batch_id: request.batch_id.clone(),
                     outcome: ApplyBatchOutcome::Duplicate,
                     applied_records: 0,
@@ -700,7 +788,7 @@ impl TantivySessionSearchPlugin {
                 });
             }
             BatchDeliveryClassification::ConflictingDuplicate { .. } => {
-                return respond::<client::ApplyBatchEndpoint>(ApplySearchRecordsResponse {
+                return Ok(ApplySearchRecordsResponse {
                     batch_id: request.batch_id.clone(),
                     outcome: ApplyBatchOutcome::ConflictingDuplicate,
                     applied_records: 0,
@@ -711,33 +799,36 @@ impl TantivySessionSearchPlugin {
         };
         if let Some(existing) = state.sessions.get(&request.generation.session_id) {
             if existing.generation_fingerprint != request.generation.fingerprint {
-                return ServiceResponse::error(
+                return Err(author::Error::service(
                     "stale_generation",
                     "canonical generation changed; explicit rebuild is required",
-                );
+                ));
             }
             if existing.indexed_through_sequence != request.expected_previous_sequence.unwrap_or(0)
                 || existing.session_text_bytes != request.expected_previous_session_text_bytes
             {
-                return ServiceResponse::error(
+                return Err(author::Error::service(
                     "checkpoint_conflict",
                     "batch checkpoint does not match retained provider state",
-                );
+                ));
             }
         } else if request.expected_previous_sequence.is_some()
             || request.expected_previous_session_text_bytes != 0
         {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "checkpoint_conflict",
                 "initial batch declares non-empty previous provider state",
-            );
+            ));
         }
         let estimated_bytes = request.records.iter().fold(0_u64, |total, record| {
             total.saturating_add(record.indexed_bytes)
         });
         let current_bytes = directory_size(&engine.root.join(INDEX_DIRECTORY));
         if current_bytes.saturating_add(estimated_bytes) > config.quota_bytes {
-            return ServiceResponse::error("quota_exceeded", "provider storage quota exceeded");
+            return Err(author::Error::service(
+                "quota_exceeded",
+                "provider storage quota exceeded",
+            ));
         }
         let mut writer = engine
             .writer
@@ -746,7 +837,10 @@ impl TantivySessionSearchPlugin {
         for record in &request.records {
             if cancellation.is_cancelled() {
                 let _ = writer.rollback();
-                return ServiceResponse::error("cancelled", "ingestion cancelled before commit");
+                return Err(author::Error::service(
+                    "cancelled",
+                    "ingestion cancelled before commit",
+                ));
             }
             writer.delete_term(Term::from_field_text(
                 engine.fields.record_id,
@@ -755,7 +849,7 @@ impl TantivySessionSearchPlugin {
             let document = record_document(engine.fields, record);
             if let Err(error) = writer.add_document(document) {
                 let _ = writer.rollback();
-                return error_response(&ProviderError::index(error));
+                return Err(ProviderError::index(error).into());
             }
         }
         let batch_text_bytes = request.records.iter().fold(0_u64, |total, record| {
@@ -805,33 +899,27 @@ impl TantivySessionSearchPlugin {
             Ok(payload) => payload,
             Err(error) => {
                 let _ = writer.rollback();
-                return error_response(&ProviderError::index(error));
+                return Err(ProviderError::index(error).into());
             }
         };
         let mut prepared = match writer.prepare_commit() {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = writer.rollback();
-                return error_response(&ProviderError::index(error));
+                return Err(ProviderError::index(error).into());
             }
         };
         prepared.set_payload(&marker_payload);
         if let Err(error) = prepared.commit() {
             let _ = writer.rollback();
-            return error_response(&ProviderError::index(error));
+            return Err(ProviderError::index(error).into());
         }
-        if let Err(error) = engine.reader.reload() {
-            return error_response(&ProviderError::index(error));
-        }
-        if let Err(error) = marker.apply_to(&mut state) {
-            return error_response(&error);
-        }
-        if let Err(error) = persist_state(&engine.root, &state) {
-            return error_response(&error);
-        }
+        engine.reader.reload().map_err(ProviderError::index)?;
+        marker.apply_to(&mut state)?;
+        persist_state(&engine.root, &state)?;
         drop(state);
         drop(writer);
-        respond::<client::ApplyBatchEndpoint>(ApplySearchRecordsResponse {
+        Ok(ApplySearchRecordsResponse {
             batch_id: request.batch_id.clone(),
             outcome: ApplyBatchOutcome::Applied,
             applied_records: request.records.len(),
@@ -843,15 +931,12 @@ impl TantivySessionSearchPlugin {
         &self,
         config: &ProviderConfig,
         request: &RemoveSessionSearchRequest,
-    ) -> ServiceResponse {
+    ) -> author::Result<()> {
         let _lifecycle = self
             .lifecycle
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let engine = match self.ready_engine(config) {
-            Ok(guard) => guard,
-            Err(error) => return error_response(&error),
-        };
+        let engine = self.ready_engine(config)?;
         let mut state = engine
             .state
             .lock()
@@ -862,10 +947,10 @@ impl TantivySessionSearchPlugin {
                 .get(&request.session_id)
                 .is_some_and(|session| &session.generation_fingerprint != expected)
         {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "generation_conflict",
                 "session generation does not match remove request",
-            );
+            ));
         }
         let mut writer = engine
             .writer
@@ -884,60 +969,51 @@ impl TantivySessionSearchPlugin {
             Ok(payload) => payload,
             Err(error) => {
                 let _ = writer.rollback();
-                return error_response(&ProviderError::index(error));
+                return Err(ProviderError::index(error).into());
             }
         };
         let mut prepared = match writer.prepare_commit() {
             Ok(prepared) => prepared,
             Err(error) => {
                 let _ = writer.rollback();
-                return error_response(&ProviderError::index(error));
+                return Err(ProviderError::index(error).into());
             }
         };
         prepared.set_payload(&marker_payload);
         if let Err(error) = prepared.commit() {
             let _ = writer.rollback();
-            return error_response(&ProviderError::index(error));
+            return Err(ProviderError::index(error).into());
         }
-        if let Err(error) = engine.reader.reload() {
-            return error_response(&ProviderError::index(error));
-        }
-        if let Err(error) = marker.apply_to(&mut state) {
-            return error_response(&error);
-        }
-        if let Err(error) = persist_state(&engine.root, &state) {
-            return error_response(&error);
-        }
+        engine.reader.reload().map_err(ProviderError::index)?;
+        marker.apply_to(&mut state)?;
+        persist_state(&engine.root, &state)?;
         drop(state);
         drop(writer);
-        respond::<client::RemoveSessionEndpoint>(())
+        Ok(())
     }
 
     fn rebuild(
         &self,
         config: &ProviderConfig,
         request: &RebuildSessionSearchRequest,
-    ) -> ServiceResponse {
+    ) -> author::Result<RebuildSessionSearchResponse> {
         if request.provider_id != PLUGIN_ID || request.confirmation != REBUILD_CONFIRMATION {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "confirmation_required",
                 format!("rebuild requires exact confirmation '{REBUILD_CONFIRMATION}'"),
-            );
+            ));
         }
         let Some(configured_root) = &config.storage_root else {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "invalid_configuration",
                 "provider storage_root is not configured",
-            );
+            ));
         };
         let _lifecycle = self
             .lifecycle
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = match confined_storage_root(configured_root) {
-            Ok(root) => root,
-            Err(error) => return error_response(&error),
-        };
+        let root = confined_storage_root(configured_root)?;
         let mut guard = self
             .engine
             .write()
@@ -946,23 +1022,23 @@ impl TantivySessionSearchPlugin {
         if root.exists()
             && let Err(error) = std::fs::remove_dir_all(&root)
         {
-            return ServiceResponse::error("rebuild_failed", error.to_string());
+            return Err(author::Error::service("rebuild_failed", error.to_string()));
         }
         if let Err(error) = std::fs::create_dir_all(&root)
             .and_then(|()| std::fs::write(root.join(REBUILD_MARKER_FILE), b"rebuild in progress\n"))
         {
-            return ServiceResponse::error("rebuild_failed", error.to_string());
+            return Err(author::Error::service("rebuild_failed", error.to_string()));
         }
         match SearchEngine::open(root.clone(), config) {
             Ok(engine) => {
                 if let Err(error) = std::fs::remove_file(root.join(REBUILD_MARKER_FILE)) {
                     *guard = EngineState::failed(&error);
                     drop(guard);
-                    return ServiceResponse::error("rebuild_failed", error.to_string());
+                    return Err(author::Error::service("rebuild_failed", error.to_string()));
                 }
                 *guard = EngineState::Ready(Arc::new(engine));
                 drop(guard);
-                respond::<client::RebuildEndpoint>(RebuildSessionSearchResponse {
+                Ok(RebuildSessionSearchResponse {
                     provider_id: PLUGIN_ID.to_owned(),
                     record_schema_version: CURRENT_SEARCH_RECORD_VERSION,
                     normalization_version: CURRENT_NORMALIZATION_VERSION,
@@ -972,7 +1048,7 @@ impl TantivySessionSearchPlugin {
             Err(error) => {
                 *guard = EngineState::failed(&error);
                 drop(guard);
-                error_response(&error)
+                Err(error.into())
             }
         }
     }
@@ -981,24 +1057,21 @@ impl TantivySessionSearchPlugin {
         &self,
         config: &ProviderConfig,
         request: &PurgeSessionSearchRequest,
-    ) -> ServiceResponse {
+    ) -> author::Result<()> {
         if request.provider_id != PLUGIN_ID || request.confirmation != PURGE_CONFIRMATION {
-            return ServiceResponse::error(
+            return Err(author::Error::service(
                 "confirmation_required",
                 format!("purge requires exact confirmation '{PURGE_CONFIRMATION}'"),
-            );
+            ));
         }
         let Some(root) = &config.storage_root else {
-            return respond::<client::PurgeEndpoint>(());
+            return Ok(());
         };
         let _lifecycle = self
             .lifecycle
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = match confined_storage_root(root) {
-            Ok(root) => root,
-            Err(error) => return error_response(&error),
-        };
+        let root = confined_storage_root(root)?;
         {
             let mut guard = self
                 .engine
@@ -1009,9 +1082,9 @@ impl TantivySessionSearchPlugin {
         if root.exists()
             && let Err(error) = std::fs::remove_dir_all(&root)
         {
-            return ServiceResponse::error("purge_failed", error.to_string());
+            return Err(author::Error::service("purge_failed", error.to_string()));
         }
-        respond::<client::PurgeEndpoint>(())
+        Ok(())
     }
 
     fn ready_engine(&self, config: &ProviderConfig) -> Result<Arc<SearchEngine>, ProviderError> {
@@ -1737,127 +1810,14 @@ fn parse_field(value: &str) -> Result<SearchField, ProviderError> {
     .ok_or_else(|| ProviderError::incompatible(format!("unknown stored search field '{value}'")))
 }
 
-/// One `session-search/v1` operation: its generated endpoint and how its wire request reads
-/// into the domain request the provider works with.
-trait Operation: bmux_plugin_sdk::TypedServiceEndpoint
-where
-    Self::Request: serde::de::DeserializeOwned,
-{
-    type Domain;
-
-    fn domain(request: Self::Request) -> Result<Self::Domain, WireError>;
-}
-
-impl Operation for client::SearchEndpoint {
-    type Domain = SessionSearchRequest;
-
-    fn domain(request: client::SearchRequest) -> Result<Self::Domain, WireError> {
-        request.request.try_into()
-    }
-}
-
-impl Operation for client::ApplyBatchEndpoint {
-    type Domain = ApplySearchRecordsRequest;
-
-    fn domain(request: client::ApplyBatchRequest) -> Result<Self::Domain, WireError> {
-        Ok(request.request.into())
-    }
-}
-
-impl Operation for client::RemoveSessionEndpoint {
-    type Domain = RemoveSessionSearchRequest;
-
-    fn domain(request: client::RemoveSessionRequest) -> Result<Self::Domain, WireError> {
-        Ok(request.request.into())
-    }
-}
-
-impl Operation for client::PurgeEndpoint {
-    type Domain = PurgeSessionSearchRequest;
-
-    fn domain(request: client::PurgeRequest) -> Result<Self::Domain, WireError> {
-        Ok(request.request.into())
-    }
-}
-
-impl Operation for client::RebuildEndpoint {
-    type Domain = RebuildSessionSearchRequest;
-
-    fn domain(request: client::RebuildRequest) -> Result<Self::Domain, WireError> {
-        Ok(request.request.into())
-    }
-}
-
-impl Operation for client::CapabilitiesEndpoint {
-    type Domain = ();
-
-    fn domain((): ()) -> Result<Self::Domain, WireError> {
-        Ok(())
-    }
-}
-
-impl Operation for client::StatusEndpoint {
-    type Domain = ();
-
-    fn domain((): ()) -> Result<Self::Domain, WireError> {
-        Ok(())
-    }
-}
-
-/// Decode `E`'s checked request frame and run `operation` on its domain request.
-fn decode_request<E: Operation>(
-    context: &NativeServiceContext,
-    operation: impl FnOnce(E::Domain) -> ServiceResponse,
-) -> ServiceResponse
-where
-    E::Request: serde::de::DeserializeOwned,
-{
-    match bcode_plugin_sdk::decode_endpoint_request::<E>(&context.request) {
-        Ok(request) => match E::domain(request) {
-            Ok(request) => operation(request),
-            Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-        },
-        Err(response) => response,
-    }
-}
-
-/// Answer `E` with the wire form of a domain response.
-fn respond<E: bmux_plugin_sdk::TypedServiceEndpoint>(
-    response: impl Into<E::Response>,
-) -> ServiceResponse
-where
-    E::Response: Serialize,
-{
-    bcode_plugin_sdk::endpoint_response::<E>(&response.into())
-}
-
-fn error_response(error: &ProviderError) -> ServiceResponse {
-    ServiceResponse::error(error.code, bounded_message(&error.message))
-}
-
-/// This plugin's product manifest, for hosts that register it without its source tree.
-pub const PLUGIN_MANIFEST: &str = include_str!("../bcode-plugin.toml");
-
-bcode_plugin_sdk::define_plugin!(
-    concurrent TantivySessionSearchPlugin,
-    metadata = bcode_plugin_sdk::definition::PluginMetadata {
-        plugin_id: "bcode.tantivy-session-search".into(),
-        version: "0.0.1".into(),
-        roles: vec![bcode_plugin_sdk::definition::ComponentRole::Backend],
-        required_capabilities: Vec::new(),
-        contracts: vec![bcode_plugin_sdk::definition::ContractDescriptor {
-            interface_id: bcode_plugin_sdk::definition::PRODUCT_SERVICE_INTERFACE.into(),
-            major: 1,
-            minor: 0,
-        }],
-        manifest_toml: Some(PLUGIN_MANIFEST.into()),
-    },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-            contract::INTERFACE_ID,
-            contract::SERVICE_CONTRACT,
-            bcode_session_search::bpdl::SERVICE_PACKAGES,
-        )),
+// Identity and service declarations come from the embedded manifest only.
+bcode_plugin_sdk::declared_plugin!(
+    TantivySessionSearchPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        contract::SERVICE_DESCRIPTOR,
+        bcode_session_search::bpdl::SERVICE_PACKAGES
+    )],
 );
 
 #[cfg(test)]
@@ -1984,17 +1944,9 @@ mod tests {
             .len()
     }
 
-    /// The domain value a provider response's checked frame carries.
-    fn decoded<W, D>(response: &ServiceResponse) -> Result<D, String>
-    where
-        W: serde::de::DeserializeOwned,
-        D: TryFrom<W>,
-        D::Error: std::fmt::Display,
-    {
-        let wire: W = bmux_plugin_sdk::service_contract::decode_response(&response.payload)
-            .and_then(bmux_plugin_sdk::decode_service_message)
-            .map_err(|error| error.to_string())?;
-        D::try_from(wire).map_err(|error| error.to_string())
+    /// The service error code a refused operation reports.
+    fn service_code<T>(answer: &author::Result<T>) -> Option<&str> {
+        answer.as_ref().err().and_then(author::Error::service_code)
     }
 
     fn service_context(configured_root: &Path, managed_root: &Path) -> NativeServiceContext {
@@ -2003,8 +1955,7 @@ mod tests {
             request: ServiceRequest {
                 interface_id: contract::INTERFACE_ID_STR.to_owned(),
                 operation: contract::OP_STATUS.as_str().to_owned(),
-                payload: bcode_plugin_sdk::endpoint_request_payload::<client::StatusEndpoint>(&())
-                    .expect("status request"),
+                payload: Vec::new(),
             },
             config: PluginConfigContext {
                 config: serde_json::json!({
@@ -2026,12 +1977,11 @@ mod tests {
         let parent = tempfile::tempdir().expect("parent");
         let configured_root = parent.path().join("configured");
         let managed_root = parent.path().join("managed");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
 
-        let response =
-            plugin.invoke_service_concurrent(service_context(&configured_root, &managed_root));
-
-        assert!(response.error.is_none());
+        let config = provider_config(&service_context(&configured_root, &managed_root))
+            .expect("valid settings");
+        assert_eq!(plugin.status(&config).state, SearchProviderState::Ready);
         assert!(configured_root.exists());
         assert!(!managed_root.exists());
     }
@@ -2287,20 +2237,18 @@ mod tests {
     fn conflicting_duplicate_reports_the_requested_checkpoint_without_advancing_state() {
         let root = tempfile::tempdir().expect("root");
         let config = config(root.path());
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let session_id = SessionId::new();
         let request = apply_batch_request(session_id, "batch-conflict", 1, "original");
         let first = plugin.apply_batch(&config, &request, &ServiceCancellation::default());
-        assert!(first.error.is_none());
+        assert!(first.is_ok());
 
         let mut conflicting = request;
         conflicting.records[0].text = Some("different".to_owned());
         conflicting.records[0].indexed_bytes = 9;
         conflicting.records[0].normalized_bytes = 9;
         let response = plugin.apply_batch(&config, &conflicting, &ServiceCancellation::default());
-        let acknowledgment: ApplySearchRecordsResponse =
-            decoded::<contract::ApplySearchRecordsResponse, _>(&response)
-                .expect("conflict acknowledgment");
+        let acknowledgment: ApplySearchRecordsResponse = response.expect("conflict acknowledgment");
         assert_eq!(
             acknowledgment.outcome,
             ApplyBatchOutcome::ConflictingDuplicate
@@ -2318,12 +2266,11 @@ mod tests {
         let config = config(root.path());
         let session_id = SessionId::new();
         let request = apply_batch_request(session_id, "batch-before-delete", 1, "retained");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         assert!(
             plugin
                 .apply_batch(&config, &request, &ServiceCancellation::default())
-                .error
-                .is_none()
+                .is_ok()
         );
         assert!(
             plugin
@@ -2334,21 +2281,17 @@ mod tests {
                         expected_generation_fingerprint: Some("generation".to_owned()),
                     },
                 )
-                .error
-                .is_none()
+                .is_ok()
         );
         drop(plugin);
 
-        let restarted = TantivySessionSearchPlugin::default();
+        let restarted = TantivySearch::default();
         let mut stale = request;
         stale.batch_id = "batch-after-delete".to_owned();
         stale.expected_previous_sequence = None;
         stale.expected_previous_session_text_bytes = 0;
         let response = restarted.apply_batch(&config, &stale, &ServiceCancellation::default());
-        assert_eq!(
-            response.error.as_ref().map(|error| error.code.as_str()),
-            Some("stale_generation")
-        );
+        assert_eq!(service_code(&response), Some("stale_generation"));
         assert_eq!(
             restarted.status(&config).coverage,
             [] as [bcode_session_search::SessionSearchCoverage; 0]
@@ -2362,20 +2305,19 @@ mod tests {
         let session_id = SessionId::new();
         let request = apply_batch_request(session_id, "batch-complete-restart", 1, "needle");
         {
-            let plugin = TantivySessionSearchPlugin::default();
+            let plugin = TantivySearch::default();
             let response = plugin.apply_batch(&config, &request, &ServiceCancellation::default());
-            assert!(response.error.is_none());
+            assert!(response.is_ok());
             let status = plugin.status(&config);
             assert!(status.coverage[0].complete);
             assert_eq!(status.document_count, 1);
         }
 
-        let before = TantivySessionSearchPlugin::default().status(&config);
-        let restarted = TantivySessionSearchPlugin::default();
+        let before = TantivySearch::default().status(&config);
+        let restarted = TantivySearch::default();
         let response = restarted.apply_batch(&config, &request, &ServiceCancellation::default());
         let acknowledgment: ApplySearchRecordsResponse =
-            decoded::<contract::ApplySearchRecordsResponse, _>(&response)
-                .expect("duplicate acknowledgment");
+            response.expect("duplicate acknowledgment");
         assert_eq!(acknowledgment.outcome, ApplyBatchOutcome::Duplicate);
         let status = restarted.status(&config);
         assert_eq!(status.coverage.len(), 1);
@@ -2464,12 +2406,12 @@ mod tests {
             marker.apply_to(&mut state).expect("marker");
             persist_state(root.path(), &state).expect("persist");
         }
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         assert_eq!(plugin.status(&config).document_count, 1);
         let checkpoint_path = root.path().join(CHECKPOINT_FILE);
         let checkpoint = std::fs::read(&checkpoint_path).expect("checkpoint");
 
-        plugin.deactivate_concurrent().expect("deactivate");
+        plugin.close().expect("deactivate");
         assert!(matches!(
             *plugin.engine.read().expect("engine state"),
             EngineState::Uninitialized
@@ -2479,20 +2421,18 @@ mod tests {
             checkpoint
         );
         // A fresh instance can acquire the writer while the old instance still exists.
-        let replacement = TantivySessionSearchPlugin::default();
+        let replacement = TantivySearch::default();
         let status = replacement.status(&config);
         assert_eq!(status.state, SearchProviderState::Ready);
         assert_eq!(status.document_count, 1);
         assert_eq!(status.coverage.len(), 1);
-        replacement
-            .deactivate_concurrent()
-            .expect("release replacement");
-        replacement.deactivate_concurrent().expect("repeat release");
+        replacement.close().expect("release replacement");
+        replacement.close().expect("repeat release");
     }
 
     #[test]
     fn disabled_status_opens_no_index_or_writer_resources() {
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let config = ProviderConfig::default();
         let status = plugin.status(&config);
         assert_eq!(status.state, SearchProviderState::Disabled);
@@ -2515,7 +2455,7 @@ mod tests {
             marker.apply_to(&mut state).expect("apply marker");
             persist_state(root.path(), &state).expect("persist");
         }
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let status = plugin.status(&config);
         assert_eq!(status.state, SearchProviderState::Ready);
         assert_eq!(status.document_count, 1);
@@ -2526,7 +2466,7 @@ mod tests {
     fn configured_status_surfaces_corrupt_state_as_degraded() {
         let root = tempfile::tempdir().expect("root");
         std::fs::write(root.path().join(CHECKPOINT_FILE), b"not-json").expect("corrupt state");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let status = plugin.status(&config(root.path()));
         assert_eq!(status.state, SearchProviderState::Degraded);
         assert!(status.degraded_reason.is_some());
@@ -2539,7 +2479,7 @@ mod tests {
         // Hold the index writer lock from a second engine so the plugin's open fails with
         // `LockBusy`, the same transient failure another daemon on a shared state root produces.
         let holder = SearchEngine::open(root.path().to_path_buf(), &config).expect("lock holder");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         assert!(plugin.ready_engine(&config).is_err());
         assert_eq!(plugin.status(&config).state, SearchProviderState::Degraded);
 
@@ -2577,7 +2517,7 @@ mod tests {
         changed
             .sensitive_content
             .insert(SearchContentKind::AssistantReasoning);
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let status = plugin.status(&changed);
         assert_eq!(status.state, SearchProviderState::Degraded);
         assert!(
@@ -2595,14 +2535,11 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let mut config = config(root.path());
         config.quota_bytes = 1;
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let session_id = SessionId::new();
         let batch = apply_batch_request(session_id, "batch-quota", 1, "quota needle");
         let response = plugin.apply_batch(&config, &batch, &ServiceCancellation::default());
-        assert_eq!(
-            response.error.as_ref().map(|error| error.code.as_str()),
-            Some("quota_exceeded")
-        );
+        assert_eq!(service_code(&response), Some("quota_exceeded"));
         assert!(!root.path().join(CHECKPOINT_FILE).exists());
     }
 
@@ -2617,12 +2554,12 @@ mod tests {
             bytes
         };
         config.quota_bytes = empty_bytes.saturating_add(32 * 1024);
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let session_id = SessionId::new();
         let mut first = apply_batch_request(session_id, "batch-old", 1, "retained needle");
         first.generation.last_sequence = Some(2);
         let first_response = plugin.apply_batch(&config, &first, &ServiceCancellation::default());
-        assert!(first_response.error.is_none());
+        assert!(first_response.is_ok());
 
         let mut second = apply_batch_request(
             session_id,
@@ -2634,22 +2571,14 @@ mod tests {
         second.expected_previous_session_text_bytes =
             u64::try_from("retained needle".len()).unwrap_or(u64::MAX);
         let second_response = plugin.apply_batch(&config, &second, &ServiceCancellation::default());
-        assert_eq!(
-            second_response
-                .error
-                .as_ref()
-                .map(|error| error.code.as_str()),
-            Some("quota_exceeded")
-        );
+        assert_eq!(service_code(&second_response), Some("quota_exceeded"));
 
         let search_response = plugin.search(
             &config,
             &request("retained"),
             &ServiceCancellation::default(),
         );
-        let search: SessionSearchResponse =
-            decoded::<contract::SessionSearchResponse, _>(&search_response)
-                .expect("search response");
+        let search: SessionSearchResponse = search_response.expect("search response");
         assert_eq!(search.hits.len(), 1);
         assert_eq!(search.hits[0].locator.sequence, 1);
         assert!(!search.coverage_complete);
@@ -2666,7 +2595,7 @@ mod tests {
         let mut state = PersistedProviderState::new(&config);
         state.index_schema_version = INDEX_SCHEMA_VERSION - 1;
         persist_state(root.path(), &state).expect("legacy provider state");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
 
         let status = plugin.status(&config);
         assert_eq!(status.state, SearchProviderState::Degraded);
@@ -2682,7 +2611,7 @@ mod tests {
     fn repeated_canonical_record_ids_remain_isolated_by_session() {
         let root = tempfile::tempdir().expect("root");
         let config = config(root.path());
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let first_session = SessionId::new();
         let second_session = SessionId::new();
         let first = apply_batch_request(first_session, "first-batch", 1, "shared marker first");
@@ -2690,20 +2619,17 @@ mod tests {
         assert!(
             plugin
                 .apply_batch(&config, &first, &ServiceCancellation::default())
-                .error
-                .is_none()
+                .is_ok()
         );
         assert!(
             plugin
                 .apply_batch(&config, &second, &ServiceCancellation::default())
-                .error
-                .is_none()
+                .is_ok()
         );
 
-        let response: SessionSearchResponse = decoded::<contract::SessionSearchResponse, _>(
-            &plugin.search(&config, &request("marker"), &ServiceCancellation::default()),
-        )
-        .expect("search response");
+        let response = plugin
+            .search(&config, &request("marker"), &ServiceCancellation::default())
+            .expect("search response");
         assert_eq!(response.hits.len(), 2);
         assert_eq!(
             response
@@ -2719,7 +2645,7 @@ mod tests {
     fn search_cursor_pages_without_duplicates_and_rejects_query_mismatch() {
         let root = tempfile::tempdir().expect("root");
         let config = config(root.path());
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let session_id = SessionId::new();
         let engine = plugin.ready_engine(&config).expect("engine");
         index_records(
@@ -2732,19 +2658,17 @@ mod tests {
 
         let mut first_request = request("needle");
         first_request.limit = 2;
-        let first: SessionSearchResponse = decoded::<contract::SessionSearchResponse, _>(
-            &plugin.search(&config, &first_request, &ServiceCancellation::default()),
-        )
-        .expect("first page");
+        let first = plugin
+            .search(&config, &first_request, &ServiceCancellation::default())
+            .expect("first page");
         assert_eq!(first.hits.len(), 2);
         let cursor = first.next_cursor.expect("next cursor");
 
         let mut second_request = first_request;
         second_request.cursor = Some(cursor.clone());
-        let second: SessionSearchResponse = decoded::<contract::SessionSearchResponse, _>(
-            &plugin.search(&config, &second_request, &ServiceCancellation::default()),
-        )
-        .expect("second page");
+        let second = plugin
+            .search(&config, &second_request, &ServiceCancellation::default())
+            .expect("second page");
         assert_eq!(second.hits.len(), 2);
         assert!(second.next_cursor.is_some());
         assert!(first.hits.iter().all(|first_hit| {
@@ -2758,10 +2682,7 @@ mod tests {
         mismatched.limit = 2;
         mismatched.cursor = Some(cursor);
         let error = plugin.search(&config, &mismatched, &ServiceCancellation::default());
-        assert_eq!(
-            error.error.as_ref().map(|error| error.code.as_str()),
-            Some("invalid_request")
-        );
+        assert_eq!(service_code(&error), Some("invalid_request"));
     }
 
     #[test]
@@ -2772,13 +2693,10 @@ mod tests {
         let config = config(root.path());
         let cancelled = Arc::new(AtomicBool::new(true));
         let cancellation = ServiceCancellation::new(cancelled);
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let batch = apply_batch_request(SessionId::new(), "batch-cancel", 1, "cancel needle");
         let response = plugin.apply_batch(&config, &batch, &cancellation);
-        assert_eq!(
-            response.error.as_ref().map(|error| error.code.as_str()),
-            Some("cancelled")
-        );
+        assert_eq!(service_code(&response), Some("cancelled"));
         assert!(!root.path().join(CHECKPOINT_FILE).exists());
     }
 
@@ -2790,13 +2708,13 @@ mod tests {
         std::fs::write(root.join("derived"), b"derived").expect("derived state");
         let sentinel = parent.path().join("canonical-sentinel");
         std::fs::write(&sentinel, b"canonical").expect("sentinel");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let request = PurgeSessionSearchRequest {
             provider_id: PLUGIN_ID.to_owned(),
             confirmation: PURGE_CONFIRMATION.to_owned(),
         };
         let response = plugin.purge(&config(&root), &request);
-        assert!(response.error.is_none());
+        assert!(response.is_ok());
         assert!(!root.exists());
         assert!(sentinel.exists());
     }
@@ -2804,16 +2722,13 @@ mod tests {
     #[test]
     fn purge_requires_exact_confirmation() {
         let root = tempfile::tempdir().expect("root");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let request = PurgeSessionSearchRequest {
             provider_id: PLUGIN_ID.to_owned(),
             confirmation: "wrong".to_owned(),
         };
         let response = plugin.purge(&config(root.path()), &request);
-        assert_eq!(
-            response.error.as_ref().map(|error| error.code.as_str()),
-            Some("confirmation_required")
-        );
+        assert_eq!(service_code(&response), Some("confirmation_required"));
         assert!(root.path().exists());
     }
 
@@ -2862,7 +2777,7 @@ mod tests {
         std::fs::write(&sentinel, b"retained").expect("sentinel");
         let link = parent.path().join("provider-parent-link");
         symlink(target.path(), &link).expect("symlink");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let response = plugin.purge(
             &config(&link),
             &PurgeSessionSearchRequest {
@@ -2870,7 +2785,7 @@ mod tests {
                 confirmation: PURGE_CONFIRMATION.to_owned(),
             },
         );
-        assert!(response.error.is_some());
+        assert!(response.is_err());
         assert!(sentinel.exists());
         assert!(target.path().exists());
     }
@@ -2897,7 +2812,7 @@ mod tests {
             .join("rebuild-sentinel");
         std::fs::write(&sentinel, b"canonical").expect("sentinel");
 
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let response = plugin.rebuild(
             &provider_config,
             &RebuildSessionSearchRequest {
@@ -2905,9 +2820,8 @@ mod tests {
                 confirmation: REBUILD_CONFIRMATION.to_owned(),
             },
         );
-        assert!(response.error.is_none());
-        let result: RebuildSessionSearchResponse =
-            decoded::<contract::RebuildSessionSearchResponse, _>(&response).expect("response");
+        assert!(response.is_ok());
+        let result: RebuildSessionSearchResponse = response.expect("response");
         assert_eq!(result.provider_id, PLUGIN_ID);
         assert_eq!(result.record_schema_version, CURRENT_SEARCH_RECORD_VERSION);
         assert!(sentinel.exists());
@@ -2924,8 +2838,7 @@ mod tests {
             &request("rebuild"),
             &ServiceCancellation::default(),
         );
-        let search: SessionSearchResponse =
-            decoded::<contract::SessionSearchResponse, _>(&search).expect("search");
+        let search: SessionSearchResponse = search.expect("search");
         assert_eq!(
             search.hits,
             [] as [bcode_session_search::SessionSearchHit; 0]
@@ -2935,7 +2848,7 @@ mod tests {
     #[test]
     fn rebuild_requires_exact_confirmation_and_configured_storage() {
         let root = tempfile::tempdir().expect("root");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let response = plugin.rebuild(
             &config(root.path()),
             &RebuildSessionSearchRequest {
@@ -2943,10 +2856,7 @@ mod tests {
                 confirmation: "wrong".to_owned(),
             },
         );
-        assert_eq!(
-            response.error.as_ref().map(|error| error.code.as_str()),
-            Some("confirmation_required")
-        );
+        assert_eq!(service_code(&response), Some("confirmation_required"));
         assert!(root.path().exists());
 
         let response = plugin.rebuild(
@@ -2956,10 +2866,7 @@ mod tests {
                 confirmation: REBUILD_CONFIRMATION.to_owned(),
             },
         );
-        assert_eq!(
-            response.error.as_ref().map(|error| error.code.as_str()),
-            Some("invalid_configuration")
-        );
+        assert_eq!(service_code(&response), Some("invalid_configuration"));
     }
 
     #[test]
@@ -3001,7 +2908,7 @@ mod tests {
             );
         let mut provider_config = config(&root);
         provider_config.quota_bytes = DEFAULT_QUOTA_BYTES;
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let session_id = SessionId::new();
         let mut normalized_bytes = 0_u64;
         let ingestion_started = Instant::now();
@@ -3045,7 +2952,7 @@ mod tests {
             let response =
                 plugin.apply_batch(&provider_config, &request, &ServiceCancellation::default());
             commit_durations.push(started.elapsed().as_micros());
-            assert!(response.error.is_none(), "benchmark batch failed");
+            assert!(response.is_ok(), "benchmark batch failed");
             previous_sequence = Some(last_sequence);
             previous_session_text_bytes = normalized_bytes;
         }
@@ -3065,7 +2972,7 @@ mod tests {
                 &ServiceCancellation::default(),
             );
             query_durations.push(started.elapsed().as_micros());
-            assert!(response.error.is_none(), "benchmark query failed");
+            assert!(response.is_ok(), "benchmark query failed");
         }
         query_durations.sort_unstable();
         commit_durations.sort_unstable();
@@ -3110,7 +3017,7 @@ mod tests {
             b"rebuild in progress\n",
         )
         .expect("marker");
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         let config = config(root.path());
 
         let status = plugin.status(&config);
@@ -3152,7 +3059,7 @@ mod tests {
         std::fs::create_dir(&root).expect("provider root");
         std::fs::write(root.join("retained-marker"), b"derived").expect("retained state");
 
-        let plugin = TantivySessionSearchPlugin::default();
+        let plugin = TantivySearch::default();
         assert_eq!(
             plugin.status(&ProviderConfig::default()).state,
             SearchProviderState::Disabled
@@ -3176,7 +3083,7 @@ mod tests {
                 confirmation: PURGE_CONFIRMATION.to_owned(),
             },
         );
-        assert!(response.error.is_none());
+        assert!(response.is_ok());
         assert!(!root.exists());
         assert!(parent.path().exists());
     }
