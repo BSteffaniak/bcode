@@ -135,6 +135,7 @@ html-pages = [
     "bmux_html/native",
     "bmux_html/svg-raster",
     "bmux_html/canvas",
+    "bmux_html/quickjs",
 ]
 static-bundled-code-review-plugin = [
     "bcode_bundled_plugins/static-bundled-code-review-plugin",

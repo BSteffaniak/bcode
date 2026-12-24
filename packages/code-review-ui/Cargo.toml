@@ -104,4 +104,5 @@ html-pages = [
     "bmux_html/native",
     "bmux_html/svg-raster",
     "bmux_html/canvas",
+    "bmux_html/quickjs",
 ]

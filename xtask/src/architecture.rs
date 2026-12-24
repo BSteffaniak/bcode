@@ -607,6 +607,37 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         &[],
         &["tantivy", "zstd"],
     ),
+    // Every host of HTML pages runs their scripts on QuickJS: `bmux_html/canvas` alone brings no
+    // engine, and pages would silently stop running scripts. The crates' own tests cannot see
+    // that, because their dev-dependencies bring one. With `bmux_js` also on, it would win.
+    (
+        "bcode_page_engine",
+        "packages/page/engine",
+        "html-pages",
+        &["rquickjs", "bmux_canvas"],
+        &["bmux_js"],
+    ),
+    (
+        "bcode_code_review_ui",
+        "packages/code-review-ui",
+        "html-pages",
+        &["rquickjs", "bmux_canvas"],
+        &["bmux_js"],
+    ),
+    (
+        "bcode_tui",
+        "packages/tui",
+        "html-pages",
+        &["rquickjs", "bmux_canvas"],
+        &["bmux_js"],
+    ),
+    (
+        "bcode_open_plugin",
+        "plugins/open-plugin",
+        "html-pages",
+        &["rquickjs", "bmux_canvas"],
+        &["bmux_js"],
+    ),
 ];
 
 fn check_feature_profiles(target: &str, failures: &mut Vec<String>) -> Result<()> {

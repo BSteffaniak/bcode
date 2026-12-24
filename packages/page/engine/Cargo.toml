@@ -27,8 +27,8 @@ tokio                = { workspace = true, features = ["rt"] }
 tracing              = { workspace = true }
 
 [dev-dependencies]
-bmux_html  = { workspace = true, features = ["quickjs", "simulator"] }
-tempfile   = { workspace = true }
+bmux_html = { workspace = true, features = ["quickjs", "simulator"] }
+tempfile  = { workspace = true }
 
 [features]
 default = []
@@ -41,5 +41,10 @@ fail-on-warnings = [
     "bcode_session_models/fail-on-warnings",
 ]
 # The built-in engine: the owned bmux_html native engine, SVG and image islands, and scripts on
-# QuickJS with canvases drawn by bmux_canvas.
-html-pages = ["bmux_html/native", "bmux_html/svg-raster", "bmux_html/canvas"]
+# QuickJS with canvases drawn by bmux_canvas. `canvas` brings no script engine of its own.
+html-pages = [
+    "bmux_html/native",
+    "bmux_html/svg-raster",
+    "bmux_html/canvas",
+    "bmux_html/quickjs",
+]
