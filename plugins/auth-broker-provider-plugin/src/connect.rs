@@ -3,16 +3,28 @@
 //! The tools then work the same whether Bcode or the user starts them. The settings name the
 //! broker and a command that prints a short-lived token; they hold no credential.
 use crate::{Failure, device::Device};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
-    io::Write as _,
+    fmt::Write as _,
+    io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
 };
 
-/// Settings for one tool, ready to write.
+const CONFLICT: Failure = "tool_already_has_settings";
+const WRITE_FAILED: Failure = "settings_write_failed";
+const UNREADABLE: Failure = "tool_settings_unreadable";
+
+/// Settings to add to one tool's own.
 pub struct Settings {
     file: PathBuf,
-    contents: String,
+    format: Format,
+    added: Value,
+}
+
+#[derive(Clone, Copy)]
+enum Format {
+    Json,
+    Toml,
 }
 
 fn text(path: &Path) -> Result<&str, Failure> {
@@ -73,7 +85,8 @@ pub fn claude(
     });
     Ok(Settings {
         file: home.join("settings.json"),
-        contents: serde_json::to_string_pretty(&settings).map_err(|_| "settings_invalid")? + "\n",
+        format: Format::Json,
+        added: settings,
     })
 }
 
@@ -105,49 +118,126 @@ pub fn codex(
     });
     Ok(Settings {
         file: home.join("config.toml"),
-        contents: toml::to_string(&settings).map_err(|_| "settings_invalid")?,
+        format: Format::Toml,
+        added: settings,
     })
 }
 
+impl Format {
+    fn parse(self, text: &str) -> Result<Value, Failure> {
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        match self {
+            Self::Json => serde_json::from_str(text).ok(),
+            Self::Toml => toml::from_str(text).ok(),
+        }
+        .ok_or(UNREADABLE)
+    }
+}
+
+/// Add settings beside those that are there. One that is already set stays the user's.
+fn merge(current: &mut Value, added: &Value) -> Result<(), Failure> {
+    match (current, added) {
+        (Value::Object(current), Value::Object(added)) => {
+            for (name, added) in added {
+                match current.get_mut(name) {
+                    Some(current) => merge(current, added)?,
+                    None => drop(current.insert(name.clone(), added.clone())),
+                }
+            }
+            Ok(())
+        }
+        (current, added) if current == added => Ok(()),
+        _ => Err(CONFLICT),
+    }
+}
+
+/// Settings as lines that can stand before any others, whatever tables follow.
+fn toml_lines(added: &Value) -> Option<String> {
+    let mut lines = String::new();
+    for (name, value) in added.as_object()? {
+        let nested = value.as_object().into_iter().flatten();
+        let nested = nested.map(|(inner, value)| (format!("{name}.{inner}"), value));
+        let single = (!value.is_object()).then(|| (name.clone(), value));
+        for (name, value) in nested.chain(single) {
+            let value = toml::Value::try_from(value).ok()?;
+            writeln!(lines, "{name} = {value}").ok()?;
+        }
+    }
+    Some(lines)
+}
+
 impl Settings {
-    /// Whether writing would change nothing.
-    fn present(&self) -> bool {
-        std::fs::read(&self.file).is_ok_and(|current| current == self.contents.as_bytes())
+    /// The file's new contents, or nothing when it has these settings already.
+    fn planned(&self) -> Result<Option<String>, Failure> {
+        let text = match std::fs::read_to_string(&self.file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+            Err(_) => return Err(UNREADABLE),
+        };
+        let current = self.format.parse(&text)?;
+        let mut merged = current.clone();
+        merge(&mut merged, &self.added)?;
+        if merged == current {
+            return Ok(None);
+        }
+        // Something else manages a linked file.
+        if self.file.is_symlink() {
+            return Err(CONFLICT);
+        }
+        match self.format {
+            Format::Json => serde_json::to_string_pretty(&merged)
+                .map(|text| Some(text + "\n"))
+                .map_err(|_| "settings_invalid"),
+            Format::Toml => {
+                // Text added in front leaves the user's own, with its comments, as it was.
+                let text = toml_lines(&self.added).ok_or("settings_invalid")? + "\n" + &text;
+                (self.format.parse(&text)? == merged)
+                    .then_some(Some(text))
+                    .ok_or(CONFLICT)
+            }
+        }
     }
 
-    /// Fail when the tool already has other settings, which are the user's to change.
-    fn check(&self) -> Result<(), Failure> {
-        if self.file.symlink_metadata().is_ok() && !self.present() {
-            return Err("tool_already_has_settings");
-        }
-        Ok(())
-    }
-
-    fn write(&self) -> Result<(), Failure> {
-        const FAILED: Failure = "settings_write_failed";
-        if self.present() {
-            return Ok(());
-        }
-        let parent = self.file.parent().ok_or(FAILED)?;
-        std::fs::create_dir_all(parent).map_err(|_| FAILED)?;
+    fn write(&self, contents: &str) -> Result<(), Failure> {
+        let parent = self.file.parent().ok_or(WRITE_FAILED)?;
+        std::fs::create_dir_all(parent).map_err(|_| WRITE_FAILED)?;
+        let staged = self.file.with_extension("bcode-new");
         let options = bcode_confined_fs::OpenOptions::new()
             .write(true)
             .private(true)
             .creation(bcode_confined_fs::Creation::New);
-        bcode_confined_fs::open_file_path(&self.file, options)
-            .and_then(|mut file| file.write_all(self.contents.as_bytes()))
-            .map_err(|_| FAILED)
+        let written = bcode_confined_fs::open_file_path(&staged, options)
+            .and_then(|mut file| file.write_all(contents.as_bytes()))
+            .and_then(|()| {
+                std::fs::metadata(&self.file).map_or(Ok(()), |current| {
+                    std::fs::set_permissions(&staged, current.permissions())
+                })
+            })
+            .and_then(|()| std::fs::rename(&staged, &self.file));
+        written.map_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+            WRITE_FAILED
+        })
     }
 }
 
-/// Write every tool's settings, or none when any tool already has its own.
+/// Add every tool's settings to its own, or none when any tool already has different ones.
 ///
 /// # Errors
-/// * A tool already has different settings
-/// * A file cannot be written
+/// * A tool already has another value for one of the settings, or its settings are managed elsewhere
+/// * A tool's settings cannot be read or written
 pub fn apply(settings: &[Settings]) -> Result<(), Failure> {
-    settings.iter().try_for_each(Settings::check)?;
-    settings.iter().try_for_each(Settings::write)
+    let planned: Vec<_> = settings
+        .iter()
+        .map(|settings| settings.planned().map(|contents| (settings, contents)))
+        .collect::<Result<_, _>>()?;
+    planned.iter().try_for_each(|(settings, contents)| {
+        contents
+            .as_deref()
+            .map_or(Ok(()), |contents| settings.write(contents))
+    })
 }
 
 #[cfg(test)]
@@ -188,11 +278,53 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&claude_home).expect("remove");
-        std::fs::write(codex_home.join("config.toml"), "model = \"mine\"").expect("write");
+        let conflict = "model_provider = \"mine\"";
+        std::fs::write(codex_home.join("config.toml"), conflict).expect("write");
         assert_eq!(apply(&settings()), Err("tool_already_has_settings"));
         assert!(
             !claude_home.exists(),
             "nothing is written when one is refused"
         );
+    }
+
+    #[test]
+    fn settings_a_tool_already_has_stay_as_they_are() {
+        let directory = tempfile::tempdir().expect("directory");
+        let root = directory.path();
+        let file = root.join("device.json");
+        let device = Device::create(&file, "https://broker.example", "vm-a").expect("device");
+        let program = Path::new("/bin/bcode");
+        let settings = || {
+            [
+                claude(root, &device, &file, program, "anthropic").expect("claude"),
+                codex(root, &device, &file, program, "openai").expect("codex"),
+            ]
+        };
+        let (json, toml) = (root.join("settings.json"), root.join("config.toml"));
+        let existing = "# >>> managed >>>\n[mcp_servers.computer]\ncommand = \"x\"\n\n\
+                        [model_providers.mine]\nname = \"Mine\"\n# <<< managed <<<\n";
+        let read = |path: &Path| std::fs::read_to_string(path).expect("read");
+        std::fs::write(&toml, existing).expect("write");
+        std::fs::write(&json, r#"{"model": "opus", "env": {"MINE": "1"}}"#).expect("write");
+        apply(&settings()).expect("added");
+
+        let (first_json, first_toml) = (read(&json), read(&toml));
+        assert!(first_toml.ends_with(existing), "{first_toml}");
+        let written: toml::Value = toml::from_str(&first_toml).expect("toml");
+        assert_eq!(written["model_provider"].as_str(), Some("bcode-broker"));
+        assert_eq!(
+            written["model_providers"]["mine"]["name"].as_str(),
+            Some("Mine")
+        );
+        let written: Value = serde_json::from_str(&first_json).expect("json");
+        assert_eq!(written["model"], "opus");
+        assert_eq!(written["env"]["MINE"], "1");
+        assert!(written["env"]["ANTHROPIC_BASE_URL"].is_string());
+
+        apply(&settings()).expect("repeating changes nothing");
+        assert_eq!((read(&json), read(&toml)), (first_json, first_toml));
+
+        std::fs::write(&toml, "not toml").expect("write");
+        assert_eq!(apply(&settings()), Err(UNREADABLE));
     }
 }
