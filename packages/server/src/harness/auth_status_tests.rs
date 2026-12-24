@@ -55,12 +55,13 @@ impl RustPlugin for StatusOnly {
                 response: HarnessFailure::Unsupported,
             }
         };
-        bcode_plugin_sdk::harness::harness_frame(&HarnessServiceResponse {
+        bcode_harness_models::encode_response_frame(&HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: request.kind.operation(),
             kind,
         })
+        .map(ServiceResponse::ok)
         .unwrap()
     }
 }

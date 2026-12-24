@@ -104,9 +104,8 @@ owning product contribution, and publishes it only for the actual successful act
 shared host cleanup must deactivate the instance; adapter errors do not authorize
 unloading. Successful deactivation clears the snapshot; failed cleanup retains it.
 
-Concurrent implementations owning commands, auth or subscribed events implement
-`register_commands_concurrent`, `register_auth_providers_concurrent`, and
-`handle_event_concurrent` respectively. The legacy mutable hooks cannot safely be
+Concurrent implementations owning commands or subscribed events implement
+`register_commands_concurrent` and `handle_event_concurrent` respectively. The legacy mutable hooks cannot safely be
 called through a concurrent shared implementation.
 
 Shared host events use kind `bcode.product-event/v1` and a serialized Bcode

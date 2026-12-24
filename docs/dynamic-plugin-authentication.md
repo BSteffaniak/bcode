@@ -17,7 +17,7 @@ This leaf crate contains no vault, plugin-host, network, provider, CLI, or UI im
 
 ### `bcode_plugin_sdk` and `bcode_plugin`
 
-The SDK exposes `AuthRegistrar` and the `bcode_plugin_register_auth_providers_v1` registration hook. The plugin host attaches the registering plugin ID as canonical ownership and builds a deterministic `AuthProviderRegistry`. Duplicate provider IDs, malformed contributions, and unsupported contracts fail closed.
+A plugin contributes its providers through the extension point `bcode.activation.activation-contributions/v1` (`bcode_plugin_sdk::activation`). The plugin host attaches the registering plugin ID as canonical ownership and builds a deterministic `AuthProviderRegistry`. Duplicate provider IDs, malformed contributions, and unsupported contracts fail closed.
 
 Only enabled, successfully activated plugins contribute providers. Disabling a bundled plugin removes its auth contribution without changing unrelated providers or core Bcode operation.
 
@@ -49,7 +49,7 @@ Generic host code routes by registered provider and method identity. It must not
 
 ## Registration and method contracts
 
-A plugin registers during activation through `RustPlugin::register_auth_providers` or its concurrent equivalent. A contribution has a schema version, provider ID, display name, and one or more methods.
+A plugin contributes its auth providers when it activates: it extends `activation::point::Point` and returns them from `activation::contributions`. A contribution has a schema version, provider ID, display name, and one or more methods.
 
 `SecretFields` declares canonical credential IDs, backend storage keys, hidden prompts, optionality, and bounded local validation. The host validates and stores submitted values; plugins never receive vault custody merely to enroll a key.
 

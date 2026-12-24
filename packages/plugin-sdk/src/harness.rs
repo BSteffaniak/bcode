@@ -5,7 +5,6 @@
 //! request envelope, so one handler serves them all. The host remains responsible for
 //! admission, credential delivery and ownership fencing.
 
-use crate::ServiceResponse;
 pub use bcode_harness_models::*;
 use bmux_plugin_sdk::author;
 
@@ -67,18 +66,6 @@ macro_rules! harness_provider {
             })+
         }
     };
-}
-
-/// The service response carrying `response`, an answer of any harness contract, as its
-/// checked response frame.
-///
-/// # Errors
-///
-/// Returns an error when the response cannot be encoded.
-pub fn harness_frame<T: serde::Serialize>(
-    response: &T,
-) -> Result<ServiceResponse, HarnessContractError> {
-    encode_response_frame(response).map(ServiceResponse::ok)
 }
 
 #[cfg(test)]

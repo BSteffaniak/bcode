@@ -34,7 +34,7 @@ impl RustPlugin for NeverNative {
             matches!(request.kind, HarnessRequestKind::Respond { .. }),
             "only explicit offline approval delivery may invoke this fixture"
         );
-        bcode_plugin_sdk::harness::harness_frame(&HarnessServiceResponse {
+        bcode_harness_models::encode_response_frame(&HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: HarnessOperation::Respond,
@@ -42,6 +42,7 @@ impl RustPlugin for NeverNative {
                 mutation_id: request.request_id,
             },
         })
+        .map(ServiceResponse::ok)
         .unwrap()
     }
 }

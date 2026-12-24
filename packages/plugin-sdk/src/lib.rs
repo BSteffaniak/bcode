@@ -2804,18 +2804,6 @@ pub trait ConcurrentRustPlugin: RustPlugin + Sync {
         Ok(())
     }
 
-    /// Called when the host provides authentication-provider registration to shared plugin state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when authentication-provider registration fails.
-    fn register_auth_providers_concurrent(
-        &self,
-        _registrar: AuthRegistrar,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
-
     /// Called when the host deactivates the plugin using shared plugin state.
     ///
     /// # Errors

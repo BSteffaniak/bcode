@@ -143,7 +143,9 @@ impl RustPlugin for StartQueue {
             )
             .unwrap();
             let response = self.queue_response(request);
-            return bcode_plugin_sdk::harness::harness_frame(&response).unwrap();
+            return bcode_harness_models::encode_response_frame(&response)
+                .map(ServiceResponse::ok)
+                .unwrap();
         }
         let request: HarnessRequest = bcode_harness_models::decode_harness_request(
             &context.request.operation,
@@ -186,12 +188,13 @@ impl RustPlugin for StartQueue {
             }
             _ => panic!("unexpected lifecycle operation"),
         };
-        bcode_plugin_sdk::harness::harness_frame(&HarnessServiceResponse {
+        bcode_harness_models::encode_response_frame(&HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: request.kind.operation(),
             kind,
         })
+        .map(ServiceResponse::ok)
         .unwrap()
     }
 }
@@ -869,7 +872,9 @@ impl RustPlugin for BypassQueuePlugin {
                 }
                 ManagedToolQueueRequest::Complete { .. } => ManagedToolQueueResponse::Completed,
             };
-            return bcode_plugin_sdk::harness::harness_frame(&response).unwrap();
+            return bcode_harness_models::encode_response_frame(&response)
+                .map(ServiceResponse::ok)
+                .unwrap();
         }
         let request: HarnessRequest = bcode_harness_models::decode_harness_request(
             &context.request.operation,
@@ -913,12 +918,13 @@ impl RustPlugin for BypassQueuePlugin {
             },
             _ => panic!("unexpected operation"),
         };
-        bcode_plugin_sdk::harness::harness_frame(&HarnessServiceResponse {
+        bcode_harness_models::encode_response_frame(&HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation: request.kind.operation(),
             kind,
         })
+        .map(ServiceResponse::ok)
         .unwrap()
     }
 }

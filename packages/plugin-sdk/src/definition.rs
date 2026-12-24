@@ -473,8 +473,8 @@ impl<P: RustPlugin> ProductImplementation for Serial<P> {
         &self,
     ) -> Result<bcode_plugin_models::activation::ActivationContributions, PluginError> {
         self.with(|plugin| {
-            let (mut snapshot, auth) =
-                collect_contributions(|registrar| plugin.register_commands(registrar))?;
+            let mut snapshot = collect_commands(|registrar| plugin.register_commands(registrar))?;
+            let auth = Arc::new(Mutex::new(Vec::new()));
             plugin.register_auth_providers(crate::AuthRegistrar::collect(auth.clone()))?;
             snapshot.auth_providers = encode_collected(&auth)?;
             Ok(snapshot)
@@ -499,16 +499,9 @@ impl<P: ConcurrentRustPlugin> ProductImplementation for Concurrent<P> {
     fn contributions(
         &self,
     ) -> Result<bcode_plugin_models::activation::ActivationContributions, PluginError> {
-        let (mut snapshot, auth) =
-            collect_contributions(|registrar| self.0.register_commands_concurrent(registrar))?;
-        self.0
-            .register_auth_providers_concurrent(crate::AuthRegistrar::collect(auth.clone()))?;
-        snapshot.auth_providers = encode_collected(&auth)?;
-        Ok(snapshot)
+        collect_commands(|registrar| self.0.register_commands_concurrent(registrar))
     }
 }
-
-type AuthCollection = Arc<Mutex<Vec<bcode_provider_auth_models::AuthProviderContribution>>>;
 
 fn encode_collected<T: Serialize>(
     values: &Mutex<Vec<T>>,
@@ -524,24 +517,15 @@ fn encode_collected<T: Serialize>(
         .collect()
 }
 
-fn collect_contributions(
+fn collect_commands(
     register: impl FnOnce(crate::CommandRegistrar) -> Result<(), PluginError>,
-) -> Result<
-    (
-        bcode_plugin_models::activation::ActivationContributions,
-        AuthCollection,
-    ),
-    PluginError,
-> {
+) -> Result<bcode_plugin_models::activation::ActivationContributions, PluginError> {
     let commands = Arc::new(Mutex::new(Vec::new()));
     register(crate::CommandRegistrar::collect(commands.clone()))?;
-    Ok((
-        bcode_plugin_models::activation::ActivationContributions {
-            commands: encode_collected(&commands)?,
-            ..bcode_plugin_models::activation::ActivationContributions::default()
-        },
-        Arc::new(Mutex::new(Vec::new())),
-    ))
+    Ok(bcode_plugin_models::activation::ActivationContributions {
+        commands: encode_collected(&commands)?,
+        ..bcode_plugin_models::activation::ActivationContributions::default()
+    })
 }
 
 /// Structured-output CLI author entrypoint. Parsing stays at the author-local

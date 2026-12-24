@@ -158,35 +158,6 @@ pub fn encode_recovery_request(
     }
 }
 
-/// Decode the `harness-recovery/v1` request frame sent to `operation`.
-///
-/// # Errors
-///
-/// Rejects unknown operations, malformed frames and a kind naming another operation.
-pub fn decode_recovery_request(
-    operation: &str,
-    payload: &[u8],
-) -> Result<HarnessRecoveryRequest, HarnessContractError> {
-    let request = if operation == recovery_contract::OP_PREPARE_RESUME.as_str() {
-        let request = decode_request_frame::<recovery::PrepareResumeEndpoint>(payload)?.request;
-        matches!(
-            request.kind,
-            HarnessRecoveryRequestKind::PrepareResume { .. }
-        )
-        .then_some(request)
-    } else if operation == recovery_contract::OP_RELEASE_TRANSPORT.as_str() {
-        let request = decode_request_frame::<recovery::ReleaseTransportEndpoint>(payload)?.request;
-        matches!(
-            request.kind,
-            HarnessRecoveryRequestKind::ReleaseTransport { .. }
-        )
-        .then_some(request)
-    } else {
-        None
-    };
-    request.ok_or(HarnessContractError::OperationMismatch)
-}
-
 /// The `harness-candidates/v1` `discover_candidates` request frame.
 ///
 /// # Errors
@@ -202,18 +173,6 @@ pub fn encode_discover_candidates_request(
     )
 }
 
-/// Decode the `discover_candidates` request frame.
-///
-/// # Errors
-///
-/// Rejects malformed or oversized frames.
-pub fn decode_discover_candidates_request(
-    payload: &[u8],
-) -> Result<HarnessCandidatesRequest, HarnessContractError> {
-    decode_request_frame::<candidates::DiscoverCandidatesEndpoint>(payload)
-        .map(|request| request.request)
-}
-
 /// The `harness-candidates/v1` `prepare_candidate` request frame.
 ///
 /// # Errors
@@ -225,18 +184,6 @@ pub fn encode_prepare_candidate_request(
     request_frame::<candidates::PrepareCandidateEndpoint>(&candidates::PrepareCandidateRequest {
         request: request.clone(),
     })
-}
-
-/// Decode the `prepare_candidate` request frame.
-///
-/// # Errors
-///
-/// Rejects malformed or oversized frames.
-pub fn decode_prepare_candidate_request(
-    payload: &[u8],
-) -> Result<HarnessPrepareCandidateRequest, HarnessContractError> {
-    decode_request_frame::<candidates::PrepareCandidateEndpoint>(payload)
-        .map(|request| request.request)
 }
 
 /// The `harness-models/v1` request frame of the operation `request` names.
@@ -256,28 +203,6 @@ pub fn encode_models_request(
             request: request.clone(),
         })
     }
-}
-
-/// Decode the `harness-models/v1` request frame sent to `operation`.
-///
-/// # Errors
-///
-/// Rejects unknown operations, malformed frames and a kind naming another operation.
-pub fn decode_models_request(
-    operation: &str,
-    payload: &[u8],
-) -> Result<HarnessModelsRequest, HarnessContractError> {
-    let request = if operation == models_contract::OP_DISCOVER_MODELS.as_str() {
-        decode_request_frame::<models::DiscoverModelsEndpoint>(payload)?.request
-    } else if operation == models_contract::OP_OPEN_SELECTED.as_str() {
-        decode_request_frame::<models::OpenSelectedEndpoint>(payload)?.request
-    } else {
-        return Err(HarnessContractError::OperationMismatch);
-    };
-    if request.kind.operation() != operation {
-        return Err(HarnessContractError::OperationMismatch);
-    }
-    Ok(request)
 }
 
 /// The `harness-tool-queue/v1` request frame of the operation `request` names.
