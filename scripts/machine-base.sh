@@ -75,7 +75,7 @@ if [ "$cargo_home" != "$HOME/.cargo" ]; then
 fi
 
 # Builds of earlier versions stay in a target directory, so begin again before they fill the disk.
-if [ "$(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9)" -lt 25 ]; then
+if [ "$(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9)" -lt 18 ]; then
     rm -rf "$HOME/bcode/target" "$HOME/bmux/target"
 fi
 export MACHINE_BASE_BUILD=1
@@ -95,8 +95,14 @@ install -m 755 target/debug/bcode "$HOME/.local/bin/bcode"
 # A new commit rebuilds the largest crates. With this state that takes seconds, not ten minutes.
 MACHINE_BASE_BUILD='' cargo clippy --locked --workspace --all-targets
 cd "$HOME/bmux"
-cargo build --locked -p bmux_cli
-install -m 755 target/debug/bmux "$HOME/.local/bin/bmux"
+# Building the program takes as much room as everything else here, so only the program stays.
+if [ "$(cat "$HOME/.local/state/machine-base-bmux" 2>/dev/null)" != "$(git rev-parse HEAD)" ]; then
+    CARGO_TARGET_DIR="$HOME/bmux-build" cargo build --locked -p bmux_cli --config 'profile.dev.debug=false'
+    install -s -m 755 "$HOME/bmux-build/debug/bmux" "$HOME/.local/bin/bmux"
+    rm -rf "$HOME/bmux-build"
+    mkdir -p "$HOME/.local/state"
+    git rev-parse HEAD >"$HOME/.local/state/machine-base-bmux"
+fi
 cargo clippy --locked --workspace --all-targets
 
 # Downloaded archives are not needed once unpacked.
