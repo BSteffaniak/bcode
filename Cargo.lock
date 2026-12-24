@@ -1823,7 +1823,6 @@ dependencies = [
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
- "futures 0.3.34",
  "serde",
  "serde_json",
  "tempfile",
@@ -3047,7 +3046,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

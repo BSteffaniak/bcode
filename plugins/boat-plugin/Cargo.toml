@@ -21,7 +21,6 @@ serde                = { workspace = true, features = ["derive", "std"] }
 serde_json           = { workspace = true }
 
 [dev-dependencies]
-futures  = { workspace = true, features = ["executor"] }
 tempfile = { workspace = true }
 
 [features]
