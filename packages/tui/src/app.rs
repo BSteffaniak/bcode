@@ -5837,13 +5837,10 @@ impl TokenUsageMeter {
         }
         for (currency, cost_micros) in &cost.totals_micros {
             if currency == "USD" {
-                parts.push(format!(
-                    "estimated {} (not billed)",
-                    format_usd_micros(*cost_micros)
-                ));
+                parts.push(format!("estimated {}", format_usd_micros(*cost_micros)));
             } else {
                 parts.push(format!(
-                    "estimated {currency} {} (not billed)",
+                    "estimated {currency} {}",
                     format_decimal_micros(*cost_micros)
                 ));
             }
@@ -7085,7 +7082,7 @@ mod tests {
         assert!(
             TokenUsageMeter::default()
                 .footer_summary(None, 0, &cost, false)
-                .ends_with("spent 0 tok · estimated $0.02 (not billed)")
+                .ends_with("spent 0 tok · estimated $0.02")
         );
     }
 
@@ -7322,14 +7319,14 @@ mod tests {
             assert!(
                 meter
                     .footer_summary(None, 0, &cost, false)
-                    .contains("estimated $1115.98 (not billed)")
+                    .contains("estimated $1115.98")
             );
         }
         let mixed = bcode_session_view_models::SessionCostSummary::rebuild(usages.iter());
         assert!(
             meter
                 .footer_summary(None, 0, &mixed, false)
-                .contains("estimated $2231.96 (not billed)")
+                .contains("estimated $2231.96")
         );
     }
 
@@ -7356,8 +7353,8 @@ mod tests {
         };
 
         let complete_text = meter.footer_summary(None, 0, &complete, false);
-        assert!(complete_text.contains("estimated $0.00 (not billed)"));
-        assert!(complete_text.contains("estimated EUR 2.000000 (not billed)"));
+        assert!(complete_text.contains("estimated $0.00"));
+        assert!(complete_text.contains("estimated EUR 2.000000"));
         assert!(!complete_text.contains('~'));
         assert!(
             meter
