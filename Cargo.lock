@@ -3235,6 +3235,7 @@ dependencies = [
  "bmux_html_view",
  "bmux_image",
  "bmux_keyboard",
+ "bmux_plugin_sdk",
  "bmux_terminal",
  "bmux_tui",
  "bmux_tui_runtime",

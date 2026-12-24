@@ -27,16 +27,14 @@ pub mod render;
 /// The full-screen viewer.
 pub mod viewer;
 
-use bcode_plugin_sdk::prelude::*;
+use bmux_plugin_sdk::author::{Declarations, Plugin};
 
 /// Terminal HTML viewer plugin.
 #[derive(Default)]
 pub struct OpenPlugin;
 
-impl RustPlugin for OpenPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        crate::product_registrations()
-    }
+impl Plugin for OpenPlugin {
+    fn declare(_: &mut Declarations<Self>) {}
 }
 
 /// Return the plugin-owned local CLI contribution for bundled hosts.
@@ -46,8 +44,12 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-// Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial OpenPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::declared_plugin!(
+    OpenPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [],
+    frontend = product_registrations(),
+);
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
@@ -59,19 +61,17 @@ fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations
     registrations
 }
 
-/// Bind this implementation to the host's invocation-scoped capability resolver.
-/// The resolver must retain live cancellation, caller provenance and authorized bridges.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_host::<OpenPlugin>(
-        plugin_definition().metadata,
-        host,
-    )
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn definition_is_the_embedded_declaration() {
+        assert_eq!(super::plugin_definition().metadata.plugin_id, "bcode.open");
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn frontend_carries_the_command_line() {
+        let registration = super::product_registrations().cli.expect("command line");
+        assert_eq!((registration.command)().get_name(), "open");
+    }
 }
