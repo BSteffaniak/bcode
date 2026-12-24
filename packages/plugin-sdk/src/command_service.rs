@@ -47,24 +47,6 @@ pub fn respond(response: &InvokeCommandResponse) -> ServiceResponse {
     endpoint_response::<InvokeEndpoint>(response)
 }
 
-/// The product invocation running one command.
-///
-/// # Errors
-///
-/// Returns an error when the request cannot be encoded.
-pub fn invoke_request(request: InvokeCommandRequest) -> bmux_plugin_sdk::Result<ServiceRequest> {
-    crate::endpoint_request::<InvokeEndpoint>(&InvokeRequest { request })
-}
-
-/// The product invocation listing an owner's commands.
-///
-/// # Errors
-///
-/// Returns an error when the request cannot be encoded.
-pub fn list_request() -> bmux_plugin_sdk::Result<ServiceRequest> {
-    crate::endpoint_request::<ListEndpoint>(&())
-}
-
 /// The response carrying an owner's commands.
 #[must_use]
 pub fn list_response(commands: &CommandList) -> ServiceResponse {

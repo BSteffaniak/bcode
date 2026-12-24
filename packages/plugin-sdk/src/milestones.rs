@@ -43,17 +43,6 @@ pub mod policy_bpdl {
 /// `prompt` and `validate`.
 pub use policy_bpdl::session_milestones_policy as policy_contract;
 
-/// The registration that declares the `session-milestones-policy/v1` contract the policy
-/// plugin serves.
-#[must_use]
-pub const fn policy_service_contract() -> crate::definition::ProductServiceContract {
-    crate::definition::ProductServiceContract::new(
-        policy_contract::INTERFACE_ID,
-        policy_contract::SERVICE_CONTRACT,
-        policy_bpdl::SERVICE_PACKAGES,
-    )
-}
-
 /// Interface identity, operations and endpoints of `session-milestones-host/v1`.
 pub use bpdl::session_milestones_host as contract;
 /// Bounded plain-text result; never exposes model prompt or provider errors.
