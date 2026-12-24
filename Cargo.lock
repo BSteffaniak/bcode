@@ -4542,6 +4542,7 @@ dependencies = [
  "bcode_usage",
  "bcode_usage_models",
  "bmux_keyboard",
+ "bmux_plugin_sdk",
  "bmux_tui",
  "bmux_tui_components",
  "clap",
