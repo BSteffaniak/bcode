@@ -21,6 +21,8 @@ bcode machine delete work
 
 bcode machine create work --profile web   # a kind of machine you described; see below
 bcode machine apply work --with api  # add a layer to it
+bcode machine prepare base --profile web  # a machine for others to copy
+bcode machine sync work              # send your current settings and credentials again
 
 bcode machine add user@host          # a computer you already have, over SSH
 ```
@@ -32,12 +34,102 @@ A machine that comes without Bcode gets it in `create` and `setup`: the publishe
 your version, checked against its checksum, or the newest release when yours is not published. To use
 your own build instead, set `bcode` below to a Linux program or release archive.
 
+## What a machine gets from you
+
+A new machine starts with your setup:
+
+* **Bcode's configuration**: `bcode.toml`, with your permissions and model profiles, and
+  `providers`, `skills`, `themes`, `workflows`, `auth-pools.toml` and `AGENTS.md` beside it. Paths in
+  your home directory become paths in the machine's. Bcode's saved sign-ins, the settings of
+  machines, plugin sources and a repository's `bcode.toml` stay here. A key written out in one of the
+  files listed goes along.
+* **Git's name and email**, from your global Git settings.
+* **GitHub**, for `git` and `gh`; see below.
+* **Claude Code's token**, when you saved one; see below.
+* **Other credentials**, only those you list.
+
+Change any of it for all machines, for a provider, for a profile, or for one machine. Each level
+overrides the one before, and needs to name only what differs:
+
+```toml
+[plugins.config."bcode.machines"]                 # every machine
+git = { email = "me@work.example" }
+
+[plugins.config."bcode.machines".providers.boat]  # machines of one provider
+config = ["~/machines/boat.toml"]                 # merged over your bcode.toml
+
+[plugins.config."bcode.machines".profiles.review] # one kind of machine
+config = ["~/machines/read-only.toml"]            # and this over both
+github = "none"
+
+[plugins.config."bcode.machines".profiles.untrusted]
+inherit = false                                   # nothing of yours
+config = ["~/machines/untrusted.toml"]            # except what is named here
+```
+
+With `inherit = false`, what earlier levels share does not count either.
+
+`open` and `start` send what changed here since the last time. When Bcode's settings were edited on
+the machine, they leave those alone and say so. `sync` always sends everything, runs the commands of
+your credentials again, and keeps an edited `bcode.toml` as `bcode.toml.replaced`; `sync --all` does
+it for every running machine you set up from this computer.
+
+### GitHub
+
+Sign in once for all machines:
+
+```text
+bcode machine github-login
+```
+
+This opens your browser and saves a sign-in that machines share, apart from your own. It can work on
+your repositories and their workflows. A token piped in is saved instead, for example one limited to
+some repositories. Addresses such as `git@github.com:me/web` work there as well.
+
+Without it, machines get this computer's `gh` sign-in, but only when it could do no more than work on
+code. One that can delete repositories or administer an organization stays here, and `create` says
+so. `github` decides otherwise: `"machine"` requires the separate one, `"host"` sends this
+computer's whatever it can do, `"broker"` uses the broker, and `"none"` sends nothing.
+
+### Other credentials
+
+Say where each one comes from and where it goes:
+
+```toml
+[plugins.config."bcode.machines".credentials.npm]
+from = { command = "op read op://dev/npm/token" }   # or env = "NPM_TOKEN", or file = "~/.npm-token"
+to = { env = "NPM_TOKEN" }
+
+[plugins.config."bcode.machines".credentials.gitlab]
+from = { env = "GITLAB_TOKEN" }
+to = { git = "gitlab.com", username = "oauth2" }    # for Git over HTTPS
+
+[plugins.config."bcode.machines".credentials.cargo]
+from = { file = "~/.cargo/credentials.toml" }
+to = { file = "~/.cargo/credentials.toml" }
+
+[plugins.config."bcode.machines".profiles.review]
+credentials.npm = { enabled = false }
+```
+
+A credential that cannot be read stops `create` before there is a machine. On the machine, only its
+user can read them, in `~/.config/bcode/machine` and the files you name. They are not shown and never
+part of a command line. Every agent and program on the machine can use them, and deleting the machine
+does not end them. The [broker](../auth-broker-plugin/README.md) avoids both where it is set up.
+
 ## Computers you already have
 
 `add` takes whatever `ssh` does, such as a name from `~/.ssh/config`. Bcode is installed there when it
-is missing and nothing else is changed: your files, Git name, setup script and broker stay out of it,
-and Claude Code keeps its sign-in unless you pass `--claude`. `open`, `run`, `shell` and `sessions`
-then work as on any machine. `delete` only forgets the computer.
+is missing and nothing else is changed: such a computer inherits nothing, and Claude Code keeps its
+sign-in unless you pass `--claude`. `open`, `run`, `shell` and `sessions` then work as on any machine.
+`delete` only forgets the computer.
+
+To share with them after all, say so where it counts for them:
+
+```toml
+[plugins.config."bcode.machines".providers.ssh]
+inherit = true
+```
 
 ## Profiles and layers
 
@@ -82,27 +174,25 @@ size = "large"                # also provider, copy_of and hours
 
 ## Prepared machines
 
-Where a provider can copy machines, layers need to run only once. Put them on a machine, stop it,
-and copy it:
+Where a provider can copy machines, layers need to run only once:
 
 ```text
-bcode machine create base --plain --no-setup --hours 4
-bcode machine apply base --profile web
-bcode machine stop base
+bcode machine prepare base --profile web
 ```
+
+This creates `base`, or starts it again, adds the layers it does not have, and stops it. It is signed
+in as any machine while the layers run, and signed out before it stops, so that it can be copied.
+Sign-ins that a layer or you made there by other means stay; do not make any.
 
 With `copy_of = "base"` in the profile, its new machines have those layers from the start and run
 only the others. Keep one such machine for each profile that is worth it, so that none carries the
-builds of another. A layer that follows a branch does not run again when the branch moves; delete
-the machine and prepare it anew.
-
-Do not sign in on a machine you copy: whatever is on its disk is copied too.
+builds of another. A layer that follows a branch does not run again when the branch moves: use
+`prepare --again` to run all of them once more, on top of what is there.
 
 ## Configuration
 
 Everything is optional, and comes from your own configuration only: a repository's `bcode.toml` could
-otherwise run things where you are signed in. `files` is how a machine's agents get your instructions, skills and Bcode
-permissions. Leave out anything that holds a credential.
+otherwise run things where you are signed in.
 
 ```toml
 [plugins.config."bcode.machines"]
@@ -111,8 +201,12 @@ copy_of = "base"      # default for `create`; skipped with `--plain`, once it is
 size = "default"      # the provider's name
 hours = 2             # until a machine stops by itself
 bcode = "/home/me/bcode-linux"   # for machines without Bcode, instead of the release
-files = [".config/bcode/bcode.toml", ".claude/CLAUDE.md"]   # copied from your home directory
-git_author = true     # commits there carry your Git name and email
+inherit = true        # start with your setup; computers you `add` do not
+config = ["~/machines/bcode.toml"]    # merged over your Bcode configuration
+files = [".claude/CLAUDE.md"]    # more files, copied from your home directory
+git = { name = "Me", email = "me@example.com" }   # instead of your own
+git_author = true     # or `false` for none; `true` also requires both to be known
+github = "machine"    # or "host", "broker" or "none"; see above
 claude = "subscription"   # or "broker" or "none"; see below
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
 
@@ -124,6 +218,8 @@ codex = "chatgpt"     # broker credential for Codex
 github = "github"     # broker credential for Git on github.com
 daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 ```
+
+All but `provider` can also be set in `providers.NAME`, and all of it in `profiles.NAME`.
 
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no

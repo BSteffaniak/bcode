@@ -1,10 +1,13 @@
 //! The `bcode machine` commands.
 use crate::{
     claude::{self, ClaudeSignIn, SignIn},
-    config::MachinesConfig,
-    layers,
+    config::{MachinesConfig, Settings},
+    github, install,
+    layers::{self, Layer},
     providers::{self, Provider},
+    record::{self, Record},
     setup,
+    share::Share,
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{Machine, MachineCreateRequest, MachineState};
@@ -83,19 +86,44 @@ enum Operation {
     /// Stop a machine. Its disk is kept.
     Stop { name: String },
     /// Set a machine up again, giving it a new identity at the broker.
+    ///
+    /// Use it after a failure, or to change what kind of machine it is.
     Setup {
         name: String,
+        /// Kind of machine, from the configuration [default: as it was created].
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
         /// What Claude Code signs in with there.
         #[arg(long, value_name = "SIGN_IN")]
         claude: Option<ClaudeSignIn>,
     },
+    /// Send your current configuration, Git identity and credentials to machines again.
+    ///
+    /// `open` and `start` do this by themselves when something changed.
+    Sync {
+        #[arg(required_unless_present = "all")]
+        name: Option<String>,
+        /// Every running machine that was set up from this computer.
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+    },
     /// Add layers from the configuration to a machine. Those it already has are skipped.
     Apply(Apply),
+    /// Make or renew a machine for others to copy: add its layers, sign it out and stop it.
+    Prepare(Prepare),
     /// Save a token for your Claude subscription, which new machines then sign in with.
     ///
     /// Runs `claude setup-token`, or reads a token from standard input when it is piped in.
     ClaudeToken {
         /// Delete the saved token. Machines that have it keep it.
+        #[arg(long)]
+        forget: bool,
+    },
+    /// Sign in to GitHub once for all machines, apart from your own sign-in.
+    ///
+    /// Signs in with your browser, or reads a token from standard input when it is piped in.
+    GithubLogin {
+        /// Delete the saved sign-in. Machines that have it keep it.
         #[arg(long)]
         forget: bool,
     },
@@ -114,6 +142,29 @@ struct Apply {
     /// Add this layer and what it needs. May be repeated.
     #[arg(long, value_name = "LAYER")]
     with: Vec<String>,
+    /// Run them again even where the machine has them.
+    #[arg(long)]
+    again: bool,
+}
+
+#[derive(Debug, Args)]
+struct Prepare {
+    name: String,
+    /// Kind of machine whose layers it gets, from the configuration.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+    /// Add this layer and what it needs. May be repeated.
+    #[arg(long, value_name = "LAYER")]
+    with: Vec<String>,
+    /// Run every layer again, for example to bring finished builds up to date.
+    #[arg(long)]
+    again: bool,
+    /// Provider to create it with.
+    #[arg(long)]
+    provider: Option<String>,
+    /// Hours it may take before the machine stops by itself [default: 2].
+    #[arg(long)]
+    hours: Option<f64>,
 }
 
 #[derive(Debug, Args)]
@@ -167,7 +218,12 @@ struct Add {
 #[must_use]
 pub fn registration() -> StaticCliRegistration {
     StaticCliRegistration {
-        requires_daemon: |matches| matches.subcommand_name() != Some("claude-token"),
+        requires_daemon: |matches| {
+            !matches!(
+                matches.subcommand_name(),
+                Some("claude-token" | "github-login")
+            )
+        },
         command: Cli::command,
         invoke,
         invoke_with_execution: None,
@@ -186,16 +242,19 @@ async fn run(command: Operation) -> Result<(), String> {
     match command {
         Operation::ClaudeToken { forget: true } => return claude::forget_token(),
         Operation::ClaudeToken { forget: false } => return claude::save_token().await,
+        Operation::GithubLogin { forget: true } => return github::forget(),
+        Operation::GithubLogin { forget: false } => return github::sign_in().await,
         _ => {}
     }
-    let config = MachinesConfig::load()?;
+    let settings = Settings::load()?;
     // Nothing here submits model work, so the caller's account selection is irrelevant.
     let client = BcodeClient::default_endpoint_without_runtime_context();
     let providers = providers::all(&client).await?;
     match command {
-        Operation::Create(arguments) => create(&providers, config, arguments).await,
-        Operation::Apply(arguments) => apply(&providers, config, arguments).await,
-        Operation::Add(arguments) => add(&providers, &config, arguments).await,
+        Operation::Create(arguments) => create(&providers, &settings, arguments).await,
+        Operation::Apply(arguments) => apply(&providers, &settings, arguments).await,
+        Operation::Prepare(arguments) => prepare(&providers, &settings, arguments).await,
+        Operation::Add(arguments) => add(&providers, &settings, arguments).await,
         Operation::List { json } => list(&providers, json).await,
         Operation::Sessions { name, json } => sessions(&providers, name.as_deref(), json).await,
         Operation::Open {
@@ -203,6 +262,7 @@ async fn run(command: Operation) -> Result<(), String> {
             directory,
             session,
         } => {
+            refresh(&providers, &settings, &name).await?;
             // Bcode resumes a session only from the session's own directory.
             let directory = match session {
                 Some(session) => Some(session_directory(&providers, &name, session).await?),
@@ -218,9 +278,11 @@ async fn run(command: Operation) -> Result<(), String> {
         }
         Operation::Start { name, hours } => {
             let (provider, machine) = find(&providers, &name).await?;
+            let config = settings_of(&settings, provider, &machine)?.1;
             let lifetime = lifetime(hours.or(config.hours))?;
             let machine = provider.start(&machine.id, lifetime).await?;
-            wait(provider, machine).await.map(drop)
+            wait(provider, machine).await?;
+            refresh(&providers, &settings, &name).await
         }
         Operation::Extend { name, hours } => {
             let (provider, machine) = find(&providers, &name).await?;
@@ -233,33 +295,195 @@ async fn run(command: Operation) -> Result<(), String> {
             let (provider, machine) = find(&providers, &name).await?;
             provider.stop(&machine.id).await.map(drop)
         }
-        Operation::Setup { name, claude } => {
+        Operation::Setup {
+            name,
+            profile,
+            claude,
+        } => {
             let (provider, machine) = find(&providers, &name).await?;
-            let sign_in = claude_sign_in(claude, &config, provider.info.existing)?;
-            setup::prepare(provider, &machine, &config, sign_in.as_ref()).await
+            let mut record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+            if profile.is_some() {
+                record.profile = settings.profile(profile.as_deref())?;
+            }
+            record.claude = claude.or(record.claude);
+            let wares = Wares::read(&settings, provider, record, false).await?;
+            wares.set_up(provider, &machine).await
         }
-        // Handled above: it needs neither providers nor a daemon.
-        Operation::ClaudeToken { .. } => Ok(()),
+        Operation::Sync { name, all: _ } => sync(&providers, &settings, name.as_deref()).await,
+        // Handled above: they need neither providers nor a daemon.
+        Operation::ClaudeToken { .. } | Operation::GithubLogin { .. } => Ok(()),
         Operation::Delete { name } => {
             let (provider, machine) = find(&providers, &name).await?;
             // Access ends first, so that a failed deletion cannot leave a machine signed in.
+            let (_, config) = settings_of(&settings, provider, &machine)?;
             setup::disconnect(&machine, &config).await?;
-            provider.delete(&machine.id).await
+            provider.delete(&machine.id).await?;
+            record::forget(&provider.info.provider_id, &machine)
         }
     }
 }
 
-/// Read the token only for machines that may use it. A computer the user already had keeps its own
-/// sign-in unless they choose one for it.
+/// What this computer remembers of a machine, and the settings it has now.
+fn settings_of(
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+) -> Result<(Option<Record>, MachinesConfig), String> {
+    let info = &provider.info;
+    let record = record::load(&info.provider_id, machine);
+    let profile = record.as_ref().and_then(|record| record.profile.as_deref());
+    let config = settings.placed(profile, &info.provider_id, info.existing, false)?;
+    Ok((record, config))
+}
+
+/// Everything a machine gets, read before the machine is touched, so that something missing here
+/// shows first.
+struct Wares {
+    config: MachinesConfig,
+    share: Share,
+    sign_in: Option<SignIn>,
+    record: Record,
+}
+
+impl Wares {
+    /// `chosen` tells that the provider was named for this machine.
+    async fn read(
+        settings: &Settings,
+        provider: &Provider<'_>,
+        mut record: Record,
+        chosen: bool,
+    ) -> Result<Self, String> {
+        let info = &provider.info;
+        let profile = record.profile.as_deref();
+        // It may have been removed from the settings since.
+        settings.profile(profile)?;
+        let config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
+        let sign_in = claude_sign_in(record.claude, &config)?;
+        let share = Share::read(&config).await?;
+        record.sent = Some(share.fingerprint(format!("{sign_in:?}").as_bytes())?);
+        Ok(Self {
+            config,
+            share,
+            sign_in,
+            record,
+        })
+    }
+
+    async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+        self.share.complete().await?;
+        install::ensure(provider, machine, self.config.bcode.as_deref()).await?;
+        setup::prepare(
+            provider,
+            machine,
+            &self.config,
+            &self.share,
+            self.sign_in.as_ref(),
+        )
+        .await?;
+        record::save(&provider.info.provider_id, machine, &self.record)
+    }
+
+    /// Send what may have changed, without setting the machine up from the start.
+    async fn send(
+        mut self,
+        provider: &Provider<'_>,
+        machine: &Machine,
+        replace: bool,
+    ) -> Result<(), String> {
+        self.share.complete().await?;
+        let before = record::load(&provider.info.provider_id, machine);
+        // A computer the user already had is left alone, unless it has something to give back.
+        let untouched = before.is_none_or(|before| before.sent == self.record.sent);
+        if !(provider.info.existing && self.share.is_empty() && untouched) {
+            self.share.send(provider, machine, replace).await?;
+        }
+        if let Some(sign_in) = &self.sign_in {
+            claude::apply(provider, machine, sign_in).await?;
+        }
+        record::save(&provider.info.provider_id, machine, &self.record)
+    }
+}
+
+/// Bring a running machine up to date before it is used. Whatever goes wrong with that is shown,
+/// and the machine is used as it is.
+async fn refresh(
+    providers: &[Provider<'_>],
+    settings: &Settings,
+    name: &str,
+) -> Result<(), String> {
+    let (provider, machine) = find(providers, name).await?;
+    let Some(record) = record::load(&provider.info.provider_id, &machine) else {
+        return Ok(());
+    };
+    if machine.state != MachineState::Running {
+        return Ok(());
+    }
+    let sent = record.sent.clone();
+    let result = match Wares::read(settings, provider, record, false).await {
+        Ok(wares) if wares.record.sent == sent => Ok(()),
+        Ok(wares) => {
+            eprintln!("{name}: sending what changed in your settings");
+            wares.send(provider, &machine, false).await
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        eprintln!("{name} was not brought up to date: {error}");
+    }
+    Ok(())
+}
+
+async fn sync(
+    providers: &[Provider<'_>],
+    settings: &Settings,
+    name: Option<&str>,
+) -> Result<(), String> {
+    if let Some(name) = name {
+        let (provider, machine) = find(providers, name).await?;
+        if machine.state != MachineState::Running {
+            return Err(format!("{name} is {}", status(&machine)));
+        }
+        let record = record::load(&provider.info.provider_id, &machine).unwrap_or_default();
+        let wares = Wares::read(settings, provider, record, false).await?;
+        return wares.send(provider, &machine, true).await;
+    }
+    let mut failed = false;
+    for (provider, machine) in all_machines(providers).await? {
+        // Prepared machines have no record. They stay signed out.
+        let Some(record) = record::load(&provider.info.provider_id, &machine) else {
+            continue;
+        };
+        if machine.state != MachineState::Running {
+            continue;
+        }
+        let result = match Wares::read(settings, provider, record, false).await {
+            Ok(wares) => wares.send(provider, &machine, true).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => println!("{}", machine.name),
+            Err(error) => {
+                eprintln!("{}: {error}", machine.name);
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        return Err("some machines were not brought up to date".to_owned());
+    }
+    Ok(())
+}
+
+/// Read the token only for machines that may use it. One that inherits nothing gets a sign-in only
+/// when one was chosen for it.
 fn claude_sign_in(
     choice: Option<ClaudeSignIn>,
     config: &MachinesConfig,
-    existing: bool,
 ) -> Result<Option<SignIn>, String> {
-    if existing && choice.is_none() {
+    let choice = choice.or(config.claude);
+    if !config.inherits() && choice.is_none() {
         return Ok(None);
     }
-    let choice = choice.or(config.claude);
     let token = match choice {
         None | Some(ClaudeSignIn::Subscription) => claude::saved_token()?,
         Some(ClaudeSignIn::Broker | ClaudeSignIn::None) => None,
@@ -271,27 +495,132 @@ fn claude_sign_in(
     claude::choose(choice, token, broker)
 }
 
+/// The layers of a profile and those named beside it.
+fn wanted_layers(
+    settings: &Settings,
+    profile: Option<&str>,
+    with: Vec<String>,
+) -> Result<(Vec<String>, Vec<Layer>), String> {
+    let mut wanted = settings.profile_layers(profile);
+    wanted.extend(with);
+    let layers = layers::resolve(&settings.layers, &wanted)?;
+    Ok((wanted, layers))
+}
+
 async fn apply(
     providers: &[Provider<'_>],
-    config: MachinesConfig,
+    settings: &Settings,
     arguments: Apply,
 ) -> Result<(), String> {
     let Apply {
         name,
         profile,
         with,
+        again,
     } = arguments;
-    let (config, mut wanted) = match profile {
-        Some(profile) => config.with_profile(Some(&profile))?,
-        None => (config, Vec::new()),
+    // Without a name, the usual profile is not meant.
+    let profile = match profile {
+        Some(profile) => settings.profile(Some(&profile))?,
+        None => None,
     };
-    wanted.extend(with);
-    let layers = layers::resolve(&config, &wanted)?;
+    let (_, layers) = wanted_layers(settings, profile.as_deref(), with)?;
     let (provider, machine) = find(providers, &name).await?;
     if machine.state != MachineState::Running {
         return Err(format!("{name} is {}", status(&machine)));
     }
-    layers::apply(provider, &machine, &layers).await
+    layers::apply(provider, &machine, &layers, again).await
+}
+
+async fn prepare(
+    providers: &[Provider<'_>],
+    settings: &Settings,
+    arguments: Prepare,
+) -> Result<(), String> {
+    let Prepare {
+        name,
+        profile,
+        with,
+        again,
+        provider,
+        hours,
+    } = arguments;
+    check_name(&name)?;
+    let profile = settings.profile(profile.as_deref())?;
+    let (_, layers) = wanted_layers(settings, profile.as_deref(), with)?;
+    let usual = settings.unplaced(profile.as_deref())?;
+    let named = provider.as_deref().or(usual.provider.as_deref());
+    let known = all_machines(providers).await?;
+    let known = known.into_iter().find(|(_, machine)| machine.name == name);
+    let owner = match &known {
+        Some((owner, _)) if owner.info.existing => {
+            return Err(format!("{name} is your own computer, which is not copied"));
+        }
+        Some((owner, _)) => *owner,
+        None => providers::choose(providers, named, false)?,
+    };
+    let record = Record {
+        profile,
+        ..Record::default()
+    };
+    let mut wares = Wares::read(settings, owner, record, provider.is_some()).await?;
+    wares.share.complete().await?;
+    let lifetime_seconds = lifetime(hours.or(wares.config.hours))?;
+    let machine = match known {
+        Some((_, machine)) if machine.state == MachineState::Running => {
+            owner.extend(&machine.id, lifetime_seconds).await?
+        }
+        Some((_, machine)) => {
+            let machine = stopped(owner, machine).await?;
+            owner.start(&machine.id, lifetime_seconds).await?
+        }
+        None => {
+            let request = MachineCreateRequest {
+                name: name.clone(),
+                copy_of: None,
+                address: None,
+                size: wares.config.size.clone(),
+                lifetime_seconds,
+            };
+            owner.create(request).await?
+        }
+    };
+    let machine = wait(owner, machine).await?;
+    // While it is signed in it is no machine to copy, so it gets no record that keeps it so.
+    record::forget(&owner.info.provider_id, &machine)?;
+    let program = wares.config.bcode.as_deref();
+    let installed = install::ensure(owner, &machine, program).await;
+    if let Err(error) = &installed {
+        eprintln!("{name} has no Bcode yet, unless a layer brings it: {error}");
+    }
+    let mut result = setup::prepare(
+        owner,
+        &machine,
+        &wares.config,
+        &wares.share,
+        wares.sign_in.as_ref(),
+    )
+    .await;
+    if result.is_ok() {
+        result = layers::apply(owner, &machine, &layers, again).await;
+    }
+    if result.is_ok() && installed.is_err() {
+        result = install::ensure(owner, &machine, program).await;
+    }
+    // Also after a failure: the machine stops by itself later, and could then be copied.
+    let signed_out = setup::sign_out(owner, &machine, &wares.config).await;
+    result.map_err(|error| {
+        format!(
+            "{name} is not ready to copy: {error}\n\
+             It stays on. Continue with the same command."
+        )
+    })?;
+    signed_out
+        .map_err(|error| format!("{name} may still be signed in, so do not copy it: {error}"))?;
+    owner.stop(&machine.id).await?;
+    let machine = owner.get(&machine.id).await?;
+    stopped(owner, machine).await?;
+    println!("{name}");
+    Ok(())
 }
 
 /// The command that adds the layers.
@@ -303,9 +632,35 @@ fn apply_command(name: &str, layers: &[String]) -> String {
     command
 }
 
+/// Where to create a machine, and the name of the one it copies. A copy has to be made where the
+/// original is.
+async fn place<'a, 'b>(
+    providers: &'b [Provider<'a>],
+    named: Option<&str>,
+    copy_of: Option<&str>,
+    usual_copy: Option<&str>,
+) -> Result<(&'b Provider<'a>, Option<String>), String> {
+    let source = match (copy_of, usual_copy) {
+        (Some(source), _) => Some(source.to_owned()),
+        (None, Some(source)) => usual_source(providers, source, named).await?,
+        (None, None) => None,
+    };
+    let Some(source) = source else {
+        return Ok((providers::choose(providers, named, false)?, None));
+    };
+    let (owner, _) = find(providers, &source).await?;
+    if named.is_some_and(|named| named != owner.info.provider_id) {
+        return Err(format!(
+            "{source} is on {}, and copies stay with their provider",
+            owner.info.display_name
+        ));
+    }
+    Ok((owner, Some(source)))
+}
+
 async fn create(
     providers: &[Provider<'_>],
-    config: MachinesConfig,
+    settings: &Settings,
     arguments: Create,
 ) -> Result<(), String> {
     let Create {
@@ -314,79 +669,79 @@ async fn create(
         with,
         copy_of,
         plain,
-        provider,
+        provider: chosen,
         size,
         hours,
         claude,
         no_setup,
     } = arguments;
     check_name(&name)?;
-    let (config, mut wanted) = config.with_profile(profile.as_deref())?;
-    let config = &config;
-    wanted.extend(with);
-    // A missing credential or layer shows before there is a machine.
-    let (sign_in, layers) = if no_setup {
-        (None, Vec::new())
-    } else {
-        (
-            claude_sign_in(claude, config, false)?,
-            layers::resolve(config, &wanted)?,
-        )
-    };
-    let lifetime_seconds = lifetime(hours.or(config.hours))?;
-    let named = provider.as_deref().or(config.provider.as_deref());
-    let source = match (copy_of, &config.copy_of) {
-        (Some(source), _) => Some(source),
-        (None, Some(source)) if !plain => usual_source(providers, source, named).await?,
-        _ => None,
-    };
-    // Sizes are named by their provider, so the usual one is not for another.
-    let usual_size = config
-        .size
-        .clone()
-        .filter(|_| provider.is_none() || provider == config.provider);
-    // A copy has to be made where the original is.
-    let (provider, copy_of) = match source {
-        Some(source) => {
-            let (owner, machine) = find(providers, &source).await?;
-            if named.is_some_and(|named| named != owner.info.provider_id) {
-                return Err(format!(
-                    "{source} is on {}, and copies stay with their provider",
-                    owner.info.display_name
-                ));
-            }
-            // Until it has stopped, a copy would have its disk as it was some time before.
-            let machine = stopped(owner, machine).await?;
-            (owner, Some(machine.id))
-        }
-        None => (providers::choose(providers, named, false)?, None),
-    };
+    let profile = settings.profile(profile.as_deref())?;
+    let (wanted, layers) = wanted_layers(settings, profile.as_deref(), with)?;
+    let usual = settings.unplaced(profile.as_deref())?;
+    let named = chosen.as_deref().or(usual.provider.as_deref());
+    let usual_copy = usual.copy_of.as_deref().filter(|_| !plain);
+    let (provider, source) = place(providers, named, copy_of.as_deref(), usual_copy).await?;
     unused(provider, &name).await?;
+    let record = Record {
+        profile,
+        claude,
+        sent: None,
+    };
+    let provider_id = &*provider.info.provider_id;
+    let placed = settings.placed(
+        record.profile.as_deref(),
+        provider_id,
+        false,
+        chosen.is_some(),
+    )?;
+    let lifetime_seconds = lifetime(hours.or(placed.hours))?;
+    // The provider's own settings may name another machine to copy.
+    let source = match (copy_of, &placed.copy_of) {
+        (None, Some(source)) if !plain => {
+            usual_source(providers, source, Some(provider_id)).await?
+        }
+        _ => source,
+    };
+    // A missing credential shows before there is a machine.
+    let wares = if no_setup {
+        None
+    } else {
+        let mut wares = Wares::read(settings, provider, record, chosen.is_some()).await?;
+        wares.share.complete().await?;
+        Some(wares)
+    };
+    let copy_of = match source {
+        Some(source) => {
+            let (_, machine) = find(providers, &source).await?;
+            // Until it has stopped, a copy would have its disk as it was some time before.
+            Some(stopped(provider, machine).await?.id)
+        }
+        None => None,
+    };
     let request = MachineCreateRequest {
         name: name.clone(),
         copy_of,
         address: None,
-        size: size.or(usual_size),
+        size: size.or(placed.size),
         lifetime_seconds,
     };
     let machine = provider.create(request).await?;
     let machine = wait(provider, machine).await?;
-    if !no_setup {
-        setup::prepare(provider, &machine, config, sign_in.as_ref())
-            .await
-            .map_err(|error| {
-                format!(
-                    "{name} was created but not set up: {error}\n\
-                     Try again with `bcode machine setup {name}`{}.",
-                    if layers.is_empty() {
-                        String::new()
-                    } else {
-                        format!(", then `{}`", apply_command(&name, &wanted))
-                    }
-                )
-            })?;
+    if let Some(wares) = wares {
+        wares.set_up(provider, &machine).await.map_err(|error| {
+            format!(
+                "{name} was created but not set up: {error}\n\
+                 Try again with `bcode machine setup {name}`{}.",
+                if layers.is_empty() {
+                    String::new()
+                } else {
+                    format!(", then `{}`", apply_command(&name, &wanted))
+                }
+            )
+        })?;
         // After signing in, so that they can reach what the user can.
-        layers::apply(provider, &machine, &layers)
+        layers::apply(provider, &machine, &layers, false)
             .await
             .map_err(|error| {
                 format!(
@@ -402,7 +757,7 @@ async fn create(
 
 async fn add(
     providers: &[Provider<'_>],
-    config: &MachinesConfig,
+    settings: &Settings,
     arguments: Add,
 ) -> Result<(), String> {
     let Add {
@@ -413,9 +768,14 @@ async fn add(
     } = arguments;
     let name = name.unwrap_or_else(|| host_name(&address).to_owned());
     check_name(&name).map_err(|error| format!("{error}; choose one with --name"))?;
-    let sign_in = claude_sign_in(claude, config, true)?;
     let provider = providers::choose(providers, provider.as_deref(), true)?;
     unused(provider, &name).await?;
+    let record = Record {
+        claude,
+        ..Record::default()
+    };
+    let mut wares = Wares::read(settings, provider, record, false).await?;
+    wares.share.complete().await?;
     let machine = provider
         .create(MachineCreateRequest {
             name: name.clone(),
@@ -425,14 +785,12 @@ async fn add(
             lifetime_seconds: 0,
         })
         .await?;
-    setup::prepare(provider, &machine, config, sign_in.as_ref())
-        .await
-        .map_err(|error| {
-            format!(
-                "{name} was added but not set up: {error}\n\
-                 Try again with `bcode machine setup {name}`."
-            )
-        })?;
+    wares.set_up(provider, &machine).await.map_err(|error| {
+        format!(
+            "{name} was added but not set up: {error}\n\
+             Try again with `bcode machine setup {name}`."
+        )
+    })?;
     println!("{name}");
     Ok(())
 }
@@ -842,9 +1200,13 @@ mod tests {
             claude: Some(ClaudeSignIn::None),
             ..MachinesConfig::default()
         };
-        assert_eq!(claude_sign_in(None, &config, true), Ok(None));
-        assert_eq!(claude_sign_in(None, &config, false), Ok(Some(SignIn::None)));
-        let chosen = claude_sign_in(Some(ClaudeSignIn::None), &config, true);
+        let left_alone = MachinesConfig {
+            inherit: Some(false),
+            ..MachinesConfig::default()
+        };
+        assert_eq!(claude_sign_in(None, &left_alone), Ok(None));
+        assert_eq!(claude_sign_in(None, &config), Ok(Some(SignIn::None)));
+        let chosen = claude_sign_in(Some(ClaudeSignIn::None), &left_alone);
         assert_eq!(chosen, Ok(Some(SignIn::None)));
     }
 

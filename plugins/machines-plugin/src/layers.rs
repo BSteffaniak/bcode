@@ -4,13 +4,16 @@
 //! machine does not have. A machine notes each finished layer on its disk, so a copy of it has
 //! them too. Nothing here needs more from a provider than a way to run commands.
 use crate::{
-    config::{LayerConfig, MachinesConfig},
+    config::{self, LayerConfig},
     providers::Provider,
     setup::{login, quote, remote},
 };
 use bcode_machine_models::Machine;
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 /// Ends the answer of a machine that already had the layer.
 const PRESENT: &str = "--- layer present ---";
@@ -25,7 +28,10 @@ pub struct Layer {
 }
 
 /// The named layers and everything they need, each once and after what it needs.
-pub fn resolve(config: &MachinesConfig, names: &[String]) -> Result<Vec<Layer>, String> {
+pub fn resolve(
+    config: &BTreeMap<String, LayerConfig>,
+    names: &[String],
+) -> Result<Vec<Layer>, String> {
     let mut layers = Vec::new();
     for name in names {
         visit(config, name, &mut BTreeSet::new(), &mut layers)?;
@@ -34,7 +40,7 @@ pub fn resolve(config: &MachinesConfig, names: &[String]) -> Result<Vec<Layer>, 
 }
 
 fn visit<'a>(
-    config: &'a MachinesConfig,
+    config: &'a BTreeMap<String, LayerConfig>,
     name: &'a str,
     open: &mut BTreeSet<&'a str>,
     done: &mut Vec<Layer>,
@@ -43,7 +49,6 @@ fn visit<'a>(
         return Ok(());
     }
     let layer = config
-        .layers
         .get(name)
         .ok_or_else(|| format!("no machine layer is called {name}"))?;
     crate::cli::check_name(name).map_err(|_| format!("{name} cannot be the name of a layer"))?;
@@ -78,12 +83,7 @@ fn script(name: &str, layer: &LayerConfig) -> Result<Vec<u8>, String> {
     match (&layer.run, &layer.script) {
         (Some(run), None) => Ok(run.clone().into_bytes()),
         (None, Some(path)) => {
-            let path = match path.strip_prefix("~") {
-                Ok(rest) => std::env::home_dir()
-                    .ok_or("the home directory is unknown")?
-                    .join(rest),
-                Err(_) => path.clone(),
-            };
+            let path = config::local_path(path)?;
             std::fs::read(&path)
                 .map_err(|error| format!("could not read {}: {error}", path.display()))
         }
@@ -93,17 +93,24 @@ fn script(name: &str, layer: &LayerConfig) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Run the layers the machine does not have yet, in order. What they print is shown.
+/// Run the layers the machine does not have yet, or all of them `again`, in order. What they print
+/// is shown.
 pub async fn apply(
     provider: &Provider<'_>,
     machine: &Machine,
     layers: &[Layer],
+    again: bool,
 ) -> Result<(), String> {
     for Layer { name, script, key } in layers {
         eprintln!("{}: layer {name}", machine.name);
-        let output = remote(provider, machine, &login(&command(name, key)), script)
-            .await
-            .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
+        let output = remote(
+            provider,
+            machine,
+            &login(&command(name, key, again)),
+            script,
+        )
+        .await
+        .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
         if output.trim_end().ends_with(PRESENT) {
             eprintln!("{}: layer {name} is already there", machine.name);
         }
@@ -112,11 +119,11 @@ pub async fn apply(
 }
 
 /// Run the script on standard input unless its key is noted, and note it once it succeeded.
-fn command(name: &str, key: &str) -> String {
+fn command(name: &str, key: &str, again: bool) -> String {
     format!(
         r#"notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
 note="$notes"/{name}
-if [ "$(cat "$note" 2>/dev/null)" = {key} ]; then echo '{PRESENT}'; exit 0; fi
+if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then echo '{PRESENT}'; exit 0; fi
 mkdir -p "$notes" && rm -f "$note" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 trap 'rm -f "$script"' EXIT
 cat >"$script" && chmod 700 "$script" && cd || exit 1
@@ -127,6 +134,7 @@ esac || exit 1
 echo {key} >"$note"
 "#,
         name = quote(name),
+        again = if again { "false && " } else { "" },
     )
 }
 
@@ -139,24 +147,24 @@ mod tests {
         process::{Command, Output, Stdio},
     };
 
-    fn config(layers: &[(&str, &[&str], &str)]) -> MachinesConfig {
-        MachinesConfig {
-            layers: layers
-                .iter()
-                .map(|(name, needs, run)| {
-                    let layer = LayerConfig {
-                        needs: needs.iter().map(|&need| need.to_owned()).collect(),
-                        run: Some((*run).to_owned()),
-                        script: None,
-                    };
-                    ((*name).to_owned(), layer)
-                })
-                .collect(),
-            ..MachinesConfig::default()
-        }
+    fn config(layers: &[(&str, &[&str], &str)]) -> BTreeMap<String, LayerConfig> {
+        layers
+            .iter()
+            .map(|(name, needs, run)| {
+                let layer = LayerConfig {
+                    needs: needs.iter().map(|&need| need.to_owned()).collect(),
+                    run: Some((*run).to_owned()),
+                    script: None,
+                };
+                ((*name).to_owned(), layer)
+            })
+            .collect()
     }
 
-    fn resolved(config: &MachinesConfig, names: &[&str]) -> Result<Vec<Layer>, String> {
+    fn resolved(
+        config: &BTreeMap<String, LayerConfig>,
+        names: &[&str],
+    ) -> Result<Vec<Layer>, String> {
         let names: Vec<_> = names.iter().map(|&name| name.to_owned()).collect();
         resolve(config, &names)
     }
@@ -177,12 +185,12 @@ mod tests {
     #[test]
     fn mistakes_show_before_anything_runs() {
         let mut config = config(&[("a", &["b"], ""), ("b", &["a"], ""), ("../x", &[], "")]);
-        config.layers.insert("empty".into(), LayerConfig::default());
+        config.insert("empty".into(), LayerConfig::default());
         let unreadable = LayerConfig {
             script: Some("/does/not/exist".into()),
             ..LayerConfig::default()
         };
-        config.layers.insert("unreadable".into(), unreadable);
+        config.insert("unreadable".into(), unreadable);
         for name in ["a", "missing", "../x", "empty", "unreadable"] {
             assert!(resolved(&config, &[name]).is_err(), "{name}");
         }
@@ -201,7 +209,7 @@ mod tests {
 
     fn run(home: &Path, layer: &Layer) -> Output {
         let mut child = Command::new("sh")
-            .args(["-c", &login(&command(&layer.name, &layer.key))])
+            .args(["-c", &login(&command(&layer.name, &layer.key, false))])
             .env("HOME", home)
             .env("SHELL", "/bin/sh")
             .env_remove("XDG_STATE_HOME")

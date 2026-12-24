@@ -5,7 +5,7 @@ use crate::{
 };
 use bcode_machine_models::Machine;
 use clap::ValueEnum;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{io::Write as _, path::PathBuf};
 
@@ -18,7 +18,7 @@ const TOKEN_LENGTH: usize = 80;
 const MARK: &str = "--- claude settings ---";
 
 /// What Claude Code uses on a machine.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaudeSignIn {
     /// The token saved by `bcode machine claude-token`, on your Claude subscription.
@@ -95,7 +95,7 @@ pub fn forget_token() -> Result<(), String> {
     }
 }
 
-fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(directory)?;
     // Only the owner can read a named temporary file, also once it has its final name.

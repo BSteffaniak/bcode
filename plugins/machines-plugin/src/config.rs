@@ -1,64 +1,140 @@
 //! `[plugins.config."bcode.machines"]`. Every setting is optional.
+//!
+//! The same settings can be given for all machines, for those of one provider and for one profile.
+//! Each level is merged over the one before it.
 use crate::claude::ClaudeSignIn;
 use bcode_config::{BcodeConfig, ConfigLoadOverrides};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
+use toml::{Table, Value};
 
 const PLUGIN_ID: &str = "bcode.machines";
 /// How many of the default configuration files, the last ones, belong to the repository.
 const REPOSITORY_FILES: usize = 2;
+/// What a machine gets from this computer. `inherit = false` clears these of every earlier level.
+const SHARED: [&str; 8] = [
+    "claude",
+    "config",
+    "credentials",
+    "files",
+    "git",
+    "git_author",
+    "github",
+    "setup",
+];
 
-/// Defaults for new machines.
-#[derive(Debug, Default, Deserialize)]
+/// The settings of one machine.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MachinesConfig {
-    /// Provider used when several are ready.
+    /// Provider for new machines. Needed only when several are ready.
     pub provider: Option<String>,
-    /// Name of the machine new ones copy.
+    /// Name of the machine new ones copy, unless told otherwise.
     pub copy_of: Option<String>,
-    /// Provider's name for the size.
+    /// Provider's name for the size of new machines.
     pub size: Option<String>,
     /// Hours until a machine stops by itself.
     pub hours: Option<f64>,
-    /// Bcode for machines that come without it: a Linux program, or a release archive. By default
-    /// the published release.
+    /// Bcode program or release archive for machines that come without one, in place of the
+    /// published release.
     pub bcode: Option<PathBuf>,
-    /// Files and directories to copy, relative to the home directory here and there.
+    /// Whether a machine gets what this computer has: its Bcode configuration, Git name and
+    /// sign-ins. Without it a machine only gets what these settings name.
+    pub inherit: Option<bool>,
+    /// Bcode configuration files to merge over the user's own, in order.
+    pub config: Vec<PathBuf>,
+    /// Files and directories to copy, relative to the home directory.
     pub files: Vec<String>,
-    /// Whether commits made on a machine carry the author of this one.
-    pub git_author: bool,
-    /// What Claude Code signs in with. By default a saved subscription token, else the broker.
+    /// Who commits made there are from, where that differs from here.
+    pub git: GitConfig,
+    /// Whether commits made there carry a name and email at all.
+    pub git_author: Option<bool>,
+    /// What Git and `gh` sign in to GitHub with. A safe one that exists is used otherwise.
+    pub github: Option<GithubSignIn>,
+    /// What Claude Code signs in with. A saved subscription token comes before the broker otherwise.
     pub claude: Option<ClaudeSignIn>,
-    /// Local shell script to run on each new machine.
+    /// Other credentials, by name.
+    pub credentials: BTreeMap<String, CredentialConfig>,
+    /// Local script to run on each new machine, last.
     pub setup: Option<PathBuf>,
     /// Gives each new machine its own access to the owner's auth broker.
     pub broker: Option<BrokerConfig>,
-    /// Profile of new machines that are created without naming one.
-    pub profile: Option<String>,
-    /// Kinds of machines, by name.
-    pub profiles: BTreeMap<String, ProfileConfig>,
-    /// What profiles are made of, by name.
-    pub layers: BTreeMap<String, LayerConfig>,
 }
 
-/// One kind of machine. What it leaves out is as in the general settings.
-#[derive(Debug, Default, Deserialize)]
+impl MachinesConfig {
+    /// Whether the machine gets what this computer has.
+    pub fn inherits(&self) -> bool {
+        self.inherit != Some(false)
+    }
+}
+
+/// The author of commits.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ProfileConfig {
-    /// Layers its machines have.
-    pub layers: Vec<String>,
-    /// Provider to create them with.
-    pub provider: Option<String>,
-    /// Name of the machine they copy.
-    pub copy_of: Option<String>,
-    /// Provider's name for the size.
-    pub size: Option<String>,
-    /// Hours until a machine stops by itself.
-    pub hours: Option<f64>,
+pub struct GitConfig {
+    pub name: Option<String>,
+    pub email: Option<String>,
+}
+
+/// What Git and `gh` use for GitHub on a machine.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubSignIn {
+    /// The sign-in saved by `bcode machine github-login`, which is only for machines.
+    Machine,
+    /// This computer's own `gh` sign-in, with everything it may do.
+    Host,
+    /// The broker's GitHub credential.
+    Broker,
+    /// Nothing.
+    None,
+}
+
+/// One credential: where it comes from here, and where it goes there.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialConfig {
+    /// Whether machines get it. A later level can turn one off.
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub from: CredentialSource,
+    #[serde(default)]
+    pub to: CredentialTarget,
+}
+
+const fn enabled() -> bool {
+    true
+}
+
+/// Where a credential comes from: exactly one of these.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CredentialSource {
+    /// Shell command line that prints it.
+    pub command: Option<String>,
+    /// Environment variable that holds it.
+    pub env: Option<String>,
+    /// File that holds it.
+    pub file: Option<PathBuf>,
+}
+
+/// Where a credential goes: at least one of these.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CredentialTarget {
+    /// Environment variable of login shells and what they start.
+    pub env: Option<String>,
+    /// File in the home directory.
+    pub file: Option<String>,
+    /// Host that Git uses it for, over HTTPS.
+    pub git: Option<String>,
+    /// User name that goes with `git`.
+    pub username: Option<String>,
 }
 
 /// A script that leaves something useful on a machine: either `run` or `script`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LayerConfig {
     /// Layers that have to be there first.
@@ -70,104 +146,360 @@ pub struct LayerConfig {
 }
 
 /// How new machines sign in.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
-    /// The broker's origin.
+    /// The broker's address, as the machine reaches it.
     pub url: String,
-    /// Identity file of a device that owns the broker, made by `bcode auth-broker init`.
+    /// The owner's device on this computer, which may register machines.
     pub owner_device: PathBuf,
-    /// Broker credential Claude Code uses.
+    /// Credential for Claude Code.
     pub claude: Option<String>,
-    /// Broker credential Codex uses.
+    /// Credential for Codex.
     pub codex: Option<String>,
-    /// Broker credential Git uses for GitHub.
+    /// Credential for Git on github.com.
     pub github: Option<String>,
-    /// Most input and output tokens each machine may use in a UTC day.
+    /// Tokens each machine may use per UTC day.
     pub daily_tokens: Option<u64>,
 }
 
-impl MachinesConfig {
-    /// The settings of new machines with the named profile, or the usual one, and its layers.
-    pub fn with_profile(mut self, named: Option<&str>) -> Result<(Self, Vec<String>), String> {
-        let Some(name) = named.or(self.profile.as_deref()) else {
-            return Ok((self, Vec::new()));
-        };
-        let profile = self
-            .profiles
-            .remove(name)
-            .ok_or_else(|| format!("no machine profile is called {name}"))?;
-        if profile.provider.is_some() && profile.provider != self.provider {
-            // Sizes and machines to copy belong to the provider they were meant for.
-            self.provider = profile.provider;
-            self.size = None;
-            self.copy_of = None;
-        }
-        self.copy_of = profile.copy_of.or(self.copy_of);
-        self.size = profile.size.or(self.size);
-        self.hours = profile.hours.or(self.hours);
-        Ok((self, profile.layers))
-    }
+/// One kind of machine: its layers, and settings that differ from the general ones.
+#[derive(Debug, Default)]
+struct Profile {
+    layers: Vec<String>,
+    settings: Table,
+}
 
+/// All levels, before it is known which of them a machine has.
+#[derive(Debug, Default)]
+pub struct Settings {
+    general: Table,
+    providers: BTreeMap<String, Table>,
+    profiles: BTreeMap<String, Profile>,
+    /// Profile of new machines that are created without naming one.
+    usual_profile: Option<String>,
+    /// What profiles are made of, by name.
+    pub layers: BTreeMap<String, LayerConfig>,
+}
+
+impl Settings {
     /// Read the user's settings. They decide what runs on machines that are signed in as the user
     /// and what is copied there, so nothing in a repository can set or change them.
     pub fn load() -> Result<Self, String> {
-        let mut overrides = ConfigLoadOverrides::from_environment();
-        overrides.exclusive_config_path = bcode_config::process_exclusive_config_path();
-        let paths = bcode_config::default_config_paths();
-        let users = &paths[..paths.len().saturating_sub(REPOSITORY_FILES)];
-        let users = bcode_config::load_config_from_paths_with_overrides(users, &overrides)
-            .map_err(|error| error.to_string())?;
+        let users =
+            bcode_config::load_config_from_paths_with_overrides(&user_files(), &overrides())
+                .map_err(|error| error.to_string())?;
         Self::read(&users)
     }
 
     fn read(config: &BcodeConfig) -> Result<Self, String> {
-        config.plugins.config.get(PLUGIN_ID).map_or_else(
-            || Ok(Self::default()),
-            |settings| {
-                settings
-                    .clone()
-                    .try_into()
-                    .map_err(|error| format!("invalid [plugins.config.\"{PLUGIN_ID}\"]: {error}"))
-            },
-        )
+        let settings = config.plugins.config.get(PLUGIN_ID).cloned();
+        Self::parse(settings.unwrap_or_else(|| Value::Table(Table::new())))
+            .map_err(|error| format!("invalid [plugins.config.\"{PLUGIN_ID}\"]: {error}"))
     }
+
+    fn parse(settings: Value) -> Result<Self, String> {
+        let mut general: Table = settings.try_into().map_err(|error| message(&error))?;
+        let layers = take(&mut general, "layers")?;
+        let usual_profile = take(&mut general, "profile")?;
+        let providers: BTreeMap<String, Table> = take(&mut general, "providers")?;
+        let mut profiles = BTreeMap::new();
+        for (name, mut settings) in take::<BTreeMap<String, Table>>(&mut general, "profiles")? {
+            let layers = take(&mut settings, "layers")
+                .map_err(|error| format!("the profile {name}: {error}"))?;
+            profiles.insert(name, Profile { layers, settings });
+        }
+        // A mistake shows now, and not only once a machine uses that level.
+        typed(&general)?;
+        for (name, settings) in &providers {
+            typed(settings).map_err(|error| format!("the provider {name}: {error}"))?;
+        }
+        for (name, profile) in &profiles {
+            typed(&profile.settings).map_err(|error| format!("the profile {name}: {error}"))?;
+        }
+        Ok(Self {
+            general,
+            providers,
+            profiles,
+            usual_profile,
+            layers,
+        })
+    }
+
+    /// The named profile, or the usual one.
+    pub fn profile(&self, named: Option<&str>) -> Result<Option<String>, String> {
+        let Some(name) = named.or(self.usual_profile.as_deref()) else {
+            return Ok(None);
+        };
+        self.profiles
+            .contains_key(name)
+            .then(|| Some(name.to_owned()))
+            .ok_or_else(|| format!("no machine profile is called {name}"))
+    }
+
+    /// The layers a profile's machines have.
+    pub fn profile_layers(&self, profile: Option<&str>) -> Vec<String> {
+        profile
+            .and_then(|name| self.profiles.get(name))
+            .map(|profile| profile.layers.clone())
+            .unwrap_or_default()
+    }
+
+    /// The settings before the provider is known, which may choose it.
+    pub fn unplaced(&self, profile: Option<&str>) -> Result<MachinesConfig, String> {
+        self.merged(profile, None, false, false)
+    }
+
+    /// The settings of a machine of this provider. `existing` tells that its machines are computers
+    /// the user already had, which only get what is set for the provider or the profile.
+    ///
+    /// `chosen` tells that the provider was named for this machine alone.
+    pub fn placed(
+        &self,
+        profile: Option<&str>,
+        provider: &str,
+        existing: bool,
+        chosen: bool,
+    ) -> Result<MachinesConfig, String> {
+        self.merged(profile, Some(provider), existing, chosen)
+    }
+
+    fn merged(
+        &self,
+        profile: Option<&str>,
+        provider: Option<&str>,
+        existing: bool,
+        named: bool,
+    ) -> Result<MachinesConfig, String> {
+        let mut settings = self.general.clone();
+        if existing {
+            clear(&mut settings);
+        }
+        let profile = profile.and_then(|name| self.profiles.get(name));
+        let chosen = profile.and_then(|profile| profile.settings.get("provider"));
+        let general = settings.get("provider").cloned();
+        // A size is named by its provider, so the general one is not for another.
+        let elsewhere = chosen.is_some_and(|chosen| Some(chosen) != general.as_ref())
+            || provider.is_some_and(|provider| {
+                general
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map_or(named, |general| provider != general)
+            });
+        if elsewhere {
+            settings.remove("size");
+        }
+        let levels = [
+            provider.and_then(|name| self.providers.get(name)),
+            profile.map(|profile| &profile.settings),
+        ];
+        for level in levels.into_iter().flatten() {
+            if level.get("inherit").and_then(Value::as_bool) == Some(false) {
+                clear(&mut settings);
+            }
+            let mut level = level.clone();
+            // Every level's files count, the later ones over the earlier.
+            if let (Some(Value::Array(before)), Some(Value::Array(after))) =
+                (settings.get("config"), level.get_mut("config"))
+            {
+                after.splice(0..0, before.iter().cloned());
+            }
+            // A source or target takes the place of the earlier one, instead of joining it.
+            if let (Some(Value::Table(before)), Some(Value::Table(after))) =
+                (settings.get_mut("credentials"), level.get("credentials"))
+            {
+                for (name, after) in after {
+                    if let Some(Value::Table(before)) = before.get_mut(name) {
+                        before.retain(|part, _| after.get(part).is_none());
+                    }
+                }
+            }
+            let mut merged = Value::Table(settings);
+            bcode_config::merge_config_values(&mut merged, Value::Table(level));
+            let Value::Table(merged) = merged else {
+                return Err("the machine settings are not a table".to_owned());
+            };
+            settings = merged;
+        }
+        typed(&settings)
+    }
+}
+
+/// Forget what a machine would get from this computer.
+fn clear(settings: &mut Table) {
+    for name in SHARED {
+        settings.remove(name);
+    }
+    settings.insert("inherit".to_owned(), Value::Boolean(false));
+}
+
+fn typed(settings: &Table) -> Result<MachinesConfig, String> {
+    Value::Table(settings.clone())
+        .try_into()
+        .map_err(|error| message(&error))
+}
+
+fn take<T: Default + serde::de::DeserializeOwned>(
+    settings: &mut Table,
+    name: &str,
+) -> Result<T, String> {
+    settings.remove(name).map_or_else(
+        || Ok(T::default()),
+        |value| {
+            value
+                .try_into()
+                .map_err(|error| format!("{name}: {}", message(&error)))
+        },
+    )
+}
+
+fn message(error: &toml::de::Error) -> String {
+    error.message().to_owned()
+}
+
+/// The configuration files that are the user's own, and not a repository's.
+pub fn user_files() -> Vec<PathBuf> {
+    let mut paths = bcode_config::default_config_paths();
+    paths.truncate(paths.len().saturating_sub(REPOSITORY_FILES));
+    paths
+}
+
+/// What the user put over those files for this invocation.
+pub fn overrides() -> ConfigLoadOverrides {
+    let mut overrides = ConfigLoadOverrides::from_environment();
+    overrides.exclusive_config_path = bcode_config::process_exclusive_config_path();
+    overrides
+}
+
+/// A path in the settings, where `~` is the home directory.
+pub fn local_path(path: &std::path::Path) -> Result<PathBuf, String> {
+    path.strip_prefix("~").map_or_else(
+        |_| Ok(path.to_owned()),
+        |rest| {
+            std::env::home_dir()
+                .map(|home| home.join(rest))
+                .ok_or_else(|| "the home directory is unknown".to_owned())
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn config() -> MachinesConfig {
-        serde_json::from_value(serde_json::json!({
-            "provider": "one", "size": "big", "copy_of": "base", "hours": 2.0, "profile": "web",
-            "profiles": {
-                "web": {"layers": ["web"], "hours": 5.0},
-                "other": {"provider": "two"},
-                "bare": {}
-            }
-        }))
-        .expect("settings")
+    fn settings(text: &str) -> Settings {
+        Settings::parse(text.parse::<Table>().expect("toml").into()).expect("settings")
+    }
+
+    fn levels() -> Settings {
+        settings(
+            r#"
+            provider = "one"
+            size = "big"
+            copy_of = "base"
+            hours = 2.0
+            profile = "web"
+            config = ["all.toml"]
+            claude = "subscription"
+            [git]
+            email = "all@example.com"
+            [credentials.npm]
+            from = { env = "A" }
+            to = { env = "A" }
+            [providers.one]
+            config = ["one.toml"]
+            git = { name = "One" }
+            credentials.npm.from = { command = "print it" }
+            [providers.ssh]
+            git = { name = "Mine" }
+            [profiles.web]
+            layers = ["web"]
+            hours = 5.0
+            config = ["web.toml"]
+            [profiles.other]
+            provider = "two"
+            [profiles.untrusted]
+            inherit = false
+            git = { name = "Nobody" }
+            [profiles.bare]
+            "#,
+        )
     }
 
     #[test]
-    fn a_profile_changes_only_what_it_names() {
-        let (web, layers) = config().with_profile(None).expect("usual");
-        assert_eq!(layers, ["web"]);
+    fn each_level_changes_only_what_it_names() {
+        let levels = levels();
+        let usual = levels.profile(None).expect("usual");
+        assert_eq!(usual.as_deref(), Some("web"));
+        assert_eq!(levels.profile_layers(usual.as_deref()), ["web"]);
+        let web = levels
+            .placed(Some("web"), "one", false, false)
+            .expect("web");
         assert_eq!(web.hours, Some(5.0));
         assert_eq!(web.size.as_deref(), Some("big"));
         assert_eq!(web.copy_of.as_deref(), Some("base"));
-        let (bare, layers) = config().with_profile(Some("bare")).expect("bare");
-        assert_eq!(layers, Vec::<String>::new());
+        assert_eq!(web.git.name.as_deref(), Some("One"));
+        assert_eq!(web.git.email.as_deref(), Some("all@example.com"));
+        let files: Vec<_> = web.config.iter().filter_map(|file| file.to_str()).collect();
+        assert_eq!(files, ["all.toml", "one.toml", "web.toml"]);
+        assert!(web.inherits());
+        let npm = &web.credentials["npm"];
+        assert_eq!(npm.from.command.as_deref(), Some("print it"));
+        assert_eq!(
+            (npm.from.env.as_deref(), npm.to.env.as_deref()),
+            (None, Some("A"))
+        );
+        let bare = levels
+            .placed(Some("bare"), "one", false, false)
+            .expect("bare");
         assert_eq!(bare.hours, Some(2.0));
-        assert!(config().with_profile(Some("missing")).is_err());
+        assert!(levels.profile(Some("missing")).is_err());
     }
 
     #[test]
-    fn sizes_and_copies_stay_with_their_provider() {
-        let (other, _) = config().with_profile(Some("other")).expect("other");
+    fn sizes_stay_with_their_provider() {
+        let levels = levels();
+        let other = levels.unplaced(Some("other")).expect("other");
         assert_eq!(other.provider.as_deref(), Some("two"));
-        assert_eq!((other.size, other.copy_of), (None, None));
+        assert_eq!(other.size, None);
+        assert_eq!(
+            levels.placed(None, "two", false, false).expect("two").size,
+            None
+        );
+        assert!(levels.unplaced(None).expect("general").size.is_some());
+    }
+
+    #[test]
+    fn a_machine_can_get_only_what_is_named_for_it() {
+        let levels = levels();
+        let untrusted = levels
+            .placed(Some("untrusted"), "one", false, false)
+            .expect("untrusted");
+        // A computer the user already had is like that without being told.
+        let mine = levels.placed(None, "ssh", true, false).expect("mine");
+        for (machine, name) in [(untrusted, "Nobody"), (mine, "Mine")] {
+            assert!(!machine.inherits());
+            assert!(machine.config.is_empty() && machine.credentials.is_empty());
+            assert_eq!(machine.claude, None);
+            assert_eq!(machine.git.name.as_deref(), Some(name));
+            assert_eq!(machine.git.email, None);
+            assert_eq!(machine.hours, Some(2.0));
+        }
+    }
+
+    #[test]
+    fn mistakes_show_at_every_level() {
+        for text in [
+            "szie = 1",
+            "[providers.one]\nszie = 1",
+            "[profiles.web]\nszie = 1",
+            "[profiles.web]\nlayers = 1",
+            "[layers.web]\nruns = \"x\"",
+            "[credentials.npm]\nform = { env = \"A\" }",
+        ] {
+            let parsed = Settings::parse(text.parse::<Table>().expect("toml").into());
+            assert!(parsed.is_err(), "{text}");
+        }
     }
 
     #[test]

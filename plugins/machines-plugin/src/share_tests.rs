@@ -1,0 +1,351 @@
+use super::*;
+use crate::config::{CredentialSource, CredentialTarget};
+use std::process::Command as Program;
+
+/// A machine's home directory, whose shell and Git see nothing of this computer's.
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new() -> Self {
+        let home = Self(tempfile::tempdir().expect("directory"));
+        fs::create_dir_all(home.path(".config/bcode")).expect("configuration");
+        home
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.0.path().join(path)
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.path(path)).unwrap_or_default()
+    }
+
+    fn sh(&self, script: &str, input: &[u8]) -> String {
+        use std::io::Write as _;
+        let mut child = Program::new("sh")
+            .args(["-c", script])
+            .env("HOME", self.0.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GH_CONFIG_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("shell");
+        let mut stdin = child.stdin.take().expect("input");
+        stdin.write_all(input).expect("send");
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait");
+        assert!(output.status.success(), "{script}");
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    fn receive(&self, share: &Share) {
+        self.sh("sh -s", share.script().expect("script").as_bytes());
+    }
+
+    fn password(&self, host: &str) -> String {
+        let question = format!("protocol=https\nhost={host}\n\n");
+        self.sh("git credential fill 2>/dev/null || :", question.as_bytes())
+    }
+}
+
+fn credential(name: &str, value: &str, to: CredentialTarget) -> Credential {
+    let config = CredentialConfig {
+        enabled: true,
+        from: CredentialSource::default(),
+        to,
+    };
+    Credential {
+        name: name.to_owned(),
+        config,
+        value: Some(value.as_bytes().to_vec()),
+    }
+}
+
+fn everything() -> Share {
+    Share {
+        name: Some("It's \"Me\" \\ ; #".to_owned()),
+        email: Some("me@example.com".to_owned()),
+        configuration: None,
+        github: Some(Github {
+            token: "gho_secret".to_owned(),
+            login: Some("me".to_owned()),
+        }),
+        credentials: vec![
+            credential(
+                "npm",
+                "it's $HOME `x`\nand more",
+                CredentialTarget {
+                    env: Some("NPM_TOKEN".to_owned()),
+                    file: Some("~/.secret/it's".to_owned()),
+                    ..CredentialTarget::default()
+                },
+            ),
+            credential(
+                "lab",
+                "glpat",
+                CredentialTarget {
+                    git: Some("gitlab.example:8443".to_owned()),
+                    username: Some("oauth2".to_owned()),
+                    ..CredentialTarget::default()
+                },
+            ),
+        ],
+    }
+}
+
+#[test]
+fn a_machine_uses_what_it_gets_and_gives_it_back() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = Home::new();
+    fs::write(home.path(".gitconfig"), "[core]\n\tpager = cat\n").expect("settings");
+    // Sending again changes nothing.
+    for _ in 0..2 {
+        home.receive(&everything());
+        assert_eq!(
+            home.sh("git config user.name", b"").trim_end(),
+            "It's \"Me\" \\ ; #"
+        );
+        assert_eq!(
+            home.sh("git config user.email", b"").trim_end(),
+            "me@example.com"
+        );
+        assert_eq!(home.sh("git config core.pager", b"").trim_end(), "cat");
+        let answer = home.password("github.com");
+        assert!(
+            answer.contains("username=x-access-token\npassword=gho_secret\n"),
+            "{answer}"
+        );
+        let answer = home.password("gitlab.example:8443");
+        assert!(
+            answer.contains("username=oauth2\npassword=glpat\n"),
+            "{answer}"
+        );
+        assert!(!home.password("example.com").contains("password"));
+        assert_eq!(
+            home.sh("git ls-remote --get-url git@github.com:a/b.git", b"")
+                .trim_end(),
+            "https://github.com/a/b.git"
+        );
+        assert!(
+            home.read(".config/gh/hosts.yml")
+                .contains("oauth_token: gho_secret")
+        );
+        assert_eq!(home.read(".secret/it's"), "it's $HOME `x`\nand more");
+        assert_eq!(
+            home.sh(". \"$HOME/.profile\"; printf %s \"$NPM_TOKEN\"", b""),
+            "it's $HOME `x`\nand more"
+        );
+    }
+    assert_eq!(
+        home.read(".profile").matches("machine/environment").count(),
+        2
+    );
+    assert_eq!(home.read(".gitconfig").matches("[include]").count(), 1);
+    for private in [
+        ".secret/it's",
+        ".config/gh/hosts.yml",
+        ".config/bcode/machine/credentials/npm",
+    ] {
+        let mode = fs::metadata(home.path(private))
+            .expect(private)
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{private}");
+    }
+
+    home.receive(&Share::default());
+    assert_eq!(
+        home.sh("git config user.name || echo none", b"").trim_end(),
+        "none"
+    );
+    assert!(!home.password("github.com").contains("password"));
+    assert_eq!(
+        home.sh(". \"$HOME/.profile\"; printf %s \"$NPM_TOKEN\"", b""),
+        ""
+    );
+    let left = home.sh("grep -rlE 'gho_secret|glpat|and more' \"$HOME\" || :", b"");
+    assert_eq!(left, "");
+}
+
+#[test]
+fn a_sign_in_made_on_the_machine_stays() {
+    let home = Home::new();
+    fs::create_dir_all(home.path(".config/gh")).expect("directory");
+    fs::write(home.path(".config/gh/hosts.yml"), "github.com: theirs").expect("hosts");
+    home.receive(&everything());
+    home.receive(&Share::default());
+    assert_eq!(home.read(".config/gh/hosts.yml"), "github.com: theirs");
+    // The same when it took the place of the one sent.
+    fs::remove_file(home.path(".config/gh/hosts.yml")).expect("remove");
+    home.receive(&everything());
+    fs::write(home.path(".config/gh/hosts.yml"), "github.com: theirs").expect("hosts");
+    home.receive(&Share::default());
+    assert_eq!(home.read(".config/gh/hosts.yml"), "github.com: theirs");
+}
+
+#[tokio::test]
+async fn the_configuration_arrives_with_the_machines_paths() {
+    let here = std::env::home_dir()
+        .expect("home")
+        .to_string_lossy()
+        .into_owned();
+    let source = tempfile::tempdir().expect("directory");
+    let skills = source.path().join("skills");
+    fs::create_dir_all(skills.join("one")).expect("skills");
+    fs::write(skills.join("one/SKILL.md"), format!("See {here}/x")).expect("skill");
+    // A link that leads back, and one to nothing.
+    std::os::unix::fs::symlink(&skills, skills.join("one/again")).expect("link");
+    std::os::unix::fs::symlink("missing", skills.join("gone")).expect("link");
+    let providers = source.path().join("providers");
+    fs::create_dir(&providers).expect("providers");
+    fs::write(
+        providers.join("a.toml"),
+        format!("vault = \"{here}/vault\""),
+    )
+    .expect("provider");
+    let share = |settings: &str, entries: Vec<PathBuf>| Share {
+        configuration: Some(Configuration {
+            settings: settings.to_owned(),
+            entries,
+        }),
+        ..Share::default()
+    };
+    let home = Home::new();
+    let there = home.0.path().to_string_lossy().into_owned();
+    let send = async |share: &Share| {
+        let staged = tempfile::tempdir().expect("directory");
+        let names = share.stage(staged.path(), &there).expect("stage");
+        let packed = archive(staged.path(), &names).await.expect("archive");
+        home.sh(&configuration_command(&names), &packed);
+    };
+    let probe = || {
+        let answer = home.sh(&probe_command(), b"");
+        let (home, edited) = probed(&answer).expect("answer");
+        assert_eq!(home, there);
+        edited
+    };
+
+    assert!(!probe());
+    send(&share(
+        &format!("path = \"{here}/y\""),
+        vec![skills.clone(), providers],
+    ))
+    .await;
+    assert_eq!(
+        home.read(".config/bcode/bcode.toml"),
+        format!("path = \"{there}/y\"")
+    );
+    assert_eq!(
+        home.read(".config/bcode/providers/a.toml"),
+        format!("vault = \"{there}/vault\"")
+    );
+    // Only settings are changed on the way.
+    assert_eq!(
+        home.read(".config/bcode/skills/one/SKILL.md"),
+        format!("See {here}/x")
+    );
+    assert!(!probe());
+
+    // What an agent changed there is noticed, and set aside instead of lost.
+    fs::write(home.path(".config/bcode/bcode.toml"), "mine = true").expect("edit");
+    fs::write(home.path(".config/bcode/auth-broker-device.json"), "key").expect("device");
+    assert!(probe());
+    send(&share("two = 2", vec![skills])).await;
+    assert_eq!(home.read(".config/bcode/bcode.toml"), "two = 2");
+    assert_eq!(
+        home.read(".config/bcode/bcode.toml.replaced"),
+        "mine = true"
+    );
+    assert!(!home.path(".config/bcode/providers").exists());
+
+    home.sh(&configuration_command(&[]), b"");
+    assert!(!home.path(".config/bcode/bcode.toml").exists());
+    assert!(!home.path(".config/bcode/skills").exists());
+    assert_eq!(home.read(".config/bcode/auth-broker-device.json"), "key");
+}
+
+#[tokio::test]
+async fn credentials_are_checked_before_there_is_a_machine() {
+    let config = |text: &str| -> CredentialConfig { toml::from_str(text).expect("credential") };
+    let read = |name: &str, text: &str| {
+        credentials(&MachinesConfig {
+            credentials: [(name.to_owned(), config(text))].into(),
+            ..MachinesConfig::default()
+        })
+    };
+    let to = "to = { env = \"TOKEN\" }\n";
+    let good = format!("{to}from = {{ command = \"printf 'a b\\\\n'\" }}");
+    let mut share = Share {
+        credentials: read("one", &good).expect("credential"),
+        ..Share::default()
+    };
+    let before = share.fingerprint(b"").expect("fingerprint");
+    share.complete().await.expect("command");
+    assert_eq!(share.credentials[0].value.as_deref(), Some(&b"a b"[..]));
+    // The answer of a command is not known when changes are looked for.
+    assert_eq!(share.fingerprint(b"").expect("fingerprint"), before);
+    assert_ne!(share.fingerprint(b"other").expect("fingerprint"), before);
+    for command in ["false", "true"] {
+        let mut share = Share {
+            credentials: read("one", &format!("{to}from = {{ command = \"{command}\" }}"))
+                .expect("credential"),
+            ..Share::default()
+        };
+        assert!(share.complete().await.is_err(), "{command}");
+    }
+    for (name, text) in [
+        ("one", to.to_owned()),
+        ("one", format!("{to}from = {{ env = \"BCODE_NOT_SET\" }}")),
+        (
+            "one",
+            format!("{to}from = {{ file = \"/does/not/exist\" }}"),
+        ),
+        (
+            "one",
+            format!("{to}from = {{ command = \"x\", env = \"HOME\" }}"),
+        ),
+        ("one", "from = { env = \"HOME\" }".to_owned()),
+        (
+            "one",
+            "from = { env = \"HOME\" }\nto = { env = \"A B\" }".to_owned(),
+        ),
+        (
+            "one",
+            "from = { env = \"HOME\" }\nto = { file = \"/etc/x\" }".to_owned(),
+        ),
+        (
+            "one",
+            "from = { env = \"HOME\" }\nto = { git = \"x\\\"y\" }".to_owned(),
+        ),
+        ("a/b", good.clone()),
+        ("github", good.clone()),
+    ] {
+        assert!(read(name, &text).is_err(), "{name}: {text}");
+    }
+    assert!(read("one", "enabled = false").expect("disabled").is_empty());
+}
+
+#[test]
+fn what_is_about_this_computer_stays_here() {
+    let mut settings: Table = r#"
+        [state]
+        root = "/here"
+        [agent.build]
+        accent = "x"
+        [plugins.sources.a]
+        path = "/here"
+        [plugins.config."bcode.machines"]
+        copy_of = "base"
+        [plugins.config.other]
+        kept = true
+    "#
+    .parse()
+    .expect("toml");
+    only_portable(&mut settings);
+    let text = toml::to_string(&settings).expect("text");
+    assert!(text.contains("accent") && text.contains("kept"));
+    assert!(!text.contains("/here") && !text.contains("machines"));
+}

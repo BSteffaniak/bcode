@@ -9,10 +9,13 @@
 mod claude;
 pub mod cli;
 mod config;
+mod github;
 mod install;
 mod layers;
 mod providers;
+mod record;
 mod setup;
+mod share;
 
 use bmux_plugin_sdk::author::{Declarations, Plugin};
 

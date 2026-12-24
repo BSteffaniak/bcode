@@ -3068,6 +3068,7 @@ dependencies = [
  "base64 0.22.1",
  "bcode_client",
  "bcode_config",
+ "bcode_config_layers",
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bcode_session_models",
@@ -3080,6 +3081,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

@@ -1,9 +1,10 @@
 //! Preparing a machine: Bcode, the user's files, its own broker identity, then the user's script.
 use crate::{
     claude::{self, SignIn},
-    config::{BrokerConfig, MachinesConfig},
-    install,
+    config::{self, MachinesConfig},
+    github,
     providers::Provider,
+    share::{self, Share},
 };
 use bcode_machine_models::Machine;
 use std::{
@@ -95,28 +96,27 @@ async fn broker(config: &MachinesConfig, arguments: &[&str]) -> Result<(), Strin
     ))
 }
 
-/// Prepare the machine as configured. Repeating it gives the machine a new identity and ends the
-/// access of its earlier one, which is also how a copied machine gets its own. A computer the user
-/// already had only gets Bcode and a sign-in chosen for it.
+/// Prepare a machine that has Bcode as configured. Repeating it gives the machine a new identity at the broker
+/// and ends the access of its earlier one, which is also how a copied machine gets its own. A
+/// computer the user already had only gets what is set for it.
 pub async fn prepare(
     provider: &Provider<'_>,
     machine: &Machine,
     config: &MachinesConfig,
+    share: &Share,
     sign_in: Option<&SignIn>,
 ) -> Result<(), String> {
-    // The broker is set up with it.
-    install::ensure(provider, machine, config.bcode.as_deref()).await?;
     let own = provider.info.existing;
     // Before anything adds its own settings beside those in the files.
-    if !own && !config.files.is_empty() {
-        let files = home_paths(&config.files)?;
+    if !config.files.is_empty() {
+        let files = home_paths("files", &config.files)?;
         let home = std::env::home_dir().ok_or("the home directory is unknown")?;
         let archive = archive(&home, &files).await?;
         remote(provider, machine, &login(&unpack_command(&files)), &archive).await?;
     }
-    if !own && config.git_author {
-        let command = author_command(&author("name").await?, &author("email").await?);
-        remote(provider, machine, &login(&command), &[]).await?;
+    // A copied machine loses what the original had, also when it gets nothing itself.
+    if !own || !share.is_empty() {
+        share.send(provider, machine, true).await?;
     }
     if let Some(sign_in) = sign_in {
         claude::apply(provider, machine, sign_in).await?;
@@ -129,21 +129,20 @@ pub async fn prepare(
         return Err("the broker settings name no credential to use".to_owned());
     }
     // The broker gives a machine only what the machine uses.
-    let claude = config
-        .broker
-        .as_ref()
+    let broker_settings = config.broker.as_ref();
+    let claude = broker_settings
         .and_then(|settings| settings.claude.as_ref())
         .filter(|_| sign_in == Some(&SignIn::Broker));
-    let mut credentials: Vec<_> = config
-        .broker
-        .iter()
-        .flat_map(|settings| [claude, settings.codex.as_ref(), settings.github.as_ref()])
-        .take(if own { 1 } else { 3 })
-        .flatten()
-        .collect();
+    let codex = broker_settings
+        .and_then(|settings| settings.codex.as_ref())
+        .filter(|_| config.inherits());
+    let github = broker_settings
+        .and_then(|settings| settings.github.as_ref())
+        .filter(|_| github::brokered(config));
+    let mut credentials: Vec<_> = [claude, codex, github].into_iter().flatten().collect();
     credentials.sort();
     credentials.dedup();
-    if let Some(settings) = config.broker.as_ref().filter(|_| !credentials.is_empty()) {
+    if let Some(settings) = broker_settings.filter(|_| !credentials.is_empty()) {
         let output = remote(
             provider,
             machine,
@@ -162,15 +161,32 @@ pub async fn prepare(
             arguments.extend(["--daily-tokens", limit]);
         }
         broker(config, &arguments).await?;
-        let connect = connect_command(settings, claude, own);
+        let connect = connect_command(claude, codex, github);
         remote(provider, machine, &login(&connect), &[]).await?;
     }
-    if let Some(script) = config.setup.as_ref().filter(|_| !own) {
-        let script = std::fs::read(script)
+    if let Some(script) = &config.setup {
+        let script = config::local_path(script)?;
+        let script = std::fs::read(&script)
             .map_err(|error| format!("could not read {}: {error}", script.display()))?;
         remote(provider, machine, &login("sh -s"), &script).await?;
     }
     Ok(())
+}
+
+/// Take every sign-in off the machine, so that it can be copied.
+pub async fn sign_out(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    config: &MachinesConfig,
+) -> Result<(), String> {
+    // A stopped machine may keep its programs, and with them what they signed in with.
+    let stop = login("bcode server stop >/dev/null 2>&1 || :");
+    remote(provider, machine, &stop, &[]).await?;
+    share::remove(provider, machine).await?;
+    claude::apply(provider, machine, &SignIn::None).await?;
+    disconnect(machine, config).await?;
+    let forget = login(&format!("rm -f {IDENTITY}"));
+    remote(provider, machine, &forget, &[]).await.map(drop)
 }
 
 /// End the machine's broker access. Without a broker there is none to end.
@@ -182,8 +198,8 @@ pub async fn disconnect(machine: &Machine, config: &MachinesConfig) -> Result<()
     }
 }
 
-/// Configured paths, which must stay inside the home directory.
-fn home_paths(files: &[String]) -> Result<Vec<&str>, String> {
+/// Paths from the named setting, which must stay inside the home directory.
+pub fn home_paths<'a>(setting: &str, files: &'a [String]) -> Result<Vec<&'a str>, String> {
     files
         .iter()
         .map(|file| {
@@ -195,7 +211,7 @@ fn home_paths(files: &[String]) -> Result<Vec<&str>, String> {
                 Ok(path)
             } else {
                 Err(format!(
-                    "`files` takes paths in the home directory, not {file}"
+                    "`{setting}` takes paths in the home directory, not {file}"
                 ))
             }
         })
@@ -203,7 +219,7 @@ fn home_paths(files: &[String]) -> Result<Vec<&str>, String> {
 }
 
 /// Pack files with the contents of what they link to.
-async fn archive(home: &Path, files: &[&str]) -> Result<Vec<u8>, String> {
+pub async fn archive(home: &Path, files: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("tar")
         .arg("-C")
         .arg(home)
@@ -232,29 +248,6 @@ fn unpack_command(files: &[&str]) -> String {
     format!("cd && {{ {writable} 2>/dev/null; tar -xf - && {writable}; }}")
 }
 
-async fn author(part: &str) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(["config", "--global", "--includes", "--get"])
-        .arg(format!("user.{part}"))
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|error| format!("could not run git: {error}"))?;
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if value.is_empty() {
-        return Err(format!("Git has no global user.{part} to copy"));
-    }
-    Ok(value)
-}
-
-fn author_command(name: &str, email: &str) -> String {
-    format!(
-        "git config --global user.name {} && git config --global user.email {}",
-        quote(name),
-        quote(email)
-    )
-}
-
 fn init_command(url: &str, name: &str) -> String {
     format!(
         "umask 077 && mkdir -p \"$HOME/.config/bcode\" && rm -f {IDENTITY} && \
@@ -264,12 +257,16 @@ fn init_command(url: &str, name: &str) -> String {
     )
 }
 
-fn connect_command(settings: &BrokerConfig, claude: Option<&String>, own: bool) -> String {
+fn connect_command(
+    claude: Option<&String>,
+    codex: Option<&String>,
+    github: Option<&String>,
+) -> String {
     let mut command = format!("bcode auth-broker connect --device {IDENTITY}");
     for (option, credential) in [
         ("--claude", claude),
-        ("--codex", settings.codex.as_ref().filter(|_| !own)),
-        ("--github", settings.github.as_ref().filter(|_| !own)),
+        ("--codex", codex),
+        ("--github", github),
     ] {
         if let Some(credential) = credential {
             let _ = write!(command, " {option} {}", quote(credential));
@@ -302,7 +299,8 @@ mod tests {
 
     #[test]
     fn copied_files_stay_in_the_home_directory() {
-        let paths = |file: &str| home_paths(&[file.to_owned()]).map(|paths| paths.join(","));
+        let paths =
+            |file: &str| home_paths("files", &[file.to_owned()]).map(|paths| paths.join(","));
         assert_eq!(
             paths("~/.claude/CLAUDE.md").as_deref(),
             Ok(".claude/CLAUDE.md")
@@ -351,25 +349,13 @@ mod tests {
     }
 
     #[test]
-    fn connecting_names_only_the_configured_tools() {
-        let mut settings = BrokerConfig {
-            url: String::new(),
-            owner_device: "owner.json".into(),
-            claude: Some("plan".into()),
-            codex: None,
-            github: None,
-            daily_tokens: None,
-        };
-        let claude = settings.claude.clone();
+    fn connecting_names_only_the_tools_that_use_the_broker() {
+        let [plan, chat, git] = ["plan", "chat gpt", "git"].map(str::to_owned);
+        assert!(connect_command(Some(&plan), None, None).ends_with(".json\" --claude 'plan'"));
         assert!(
-            connect_command(&settings, claude.as_ref(), false).ends_with(".json\" --claude 'plan'")
-        );
-        settings.codex = Some("chat gpt".into());
-        settings.github = Some("git".into());
-        assert!(
-            connect_command(&settings, None, false)
+            connect_command(None, Some(&chat), Some(&git))
                 .ends_with(".json\" --codex 'chat gpt' --github 'git'")
         );
-        assert!(connect_command(&settings, None, true).ends_with(".json\""));
+        assert!(connect_command(None, None, None).ends_with(".json\""));
     }
 }
