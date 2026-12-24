@@ -111,22 +111,23 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Write an executable script that runs this test binary's `supervisor_process` test, standing
-/// in for the Bcode executable.
-fn supervisor_script(dir: &Path) -> PathBuf {
-    let script = dir.join("supervisor.sh");
+/// A supervisor that runs this test binary's `supervisor_process` test, standing in for the Bcode
+/// executable.
+///
+/// A job starts `<supervisor> __bcode-shell-job-supervisor` in its working directory, which is the
+/// fixture's: `/bin/sh` reads the script of that name there. The script is not itself an
+/// executable, because macOS checks a new executable before its first run, and while it checks
+/// others (a build's fresh binaries) that takes longer than a supervisor may take to start.
+fn supervisor_shell(dir: &Path) -> PathBuf {
     std::fs::write(
-        &script,
+        dir.join(supervisor::PROCESS_MARKER),
         format!(
-            "#!/bin/sh\nexec '{}' --exact background::tests::supervisor_process --nocapture --test-threads=1 -q\n",
+            "exec '{}' --exact background::tests::supervisor_process --nocapture --test-threads=1 -q\n",
             std::env::current_exe().unwrap().display()
         ),
     )
     .unwrap();
-    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&script, permissions).unwrap();
-    script
+    PathBuf::from("/bin/sh")
 }
 
 impl Fixture {
@@ -137,7 +138,7 @@ impl Fixture {
     fn with_host(host: FakeHost) -> Self {
         let host = Arc::new(host);
         let dir = tempfile::tempdir().unwrap();
-        let supervisor = supervisor_script(dir.path());
+        let supervisor = supervisor_shell(dir.path());
         Self {
             bridge: ServiceBridge::from_owned(
                 Arc::clone(&host) as Arc<dyn ProductHostBridge>,
