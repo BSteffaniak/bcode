@@ -8,8 +8,10 @@ use bcode_usage_models::{
     USAGE_VERSION, UsageBucket, UsageModel, UsageModelRow, UsageQuery, UsageReport,
     UsageRequestRow, UsageTotals,
 };
+#[cfg(feature = "index")]
 pub mod index;
 pub mod summary;
+#[cfg(feature = "index")]
 mod time_index;
 
 use std::collections::BTreeMap;
