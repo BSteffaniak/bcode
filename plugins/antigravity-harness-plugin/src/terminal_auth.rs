@@ -4,17 +4,14 @@
 use crate::config::Config;
 use crate::transport::AcpError;
 use crate::{AUTH_PROVIDER_ID, PLUGIN_ID};
-use bcode_harness_models::terminal_auth_contract::client::{
-    PrepareLoginEndpoint, PrepareLoginRequest,
-};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessAuthCustody, HarnessInstance, HarnessLoginExecution,
-    HarnessLoginMethod, HarnessLoginPlan, HarnessLoginReply, HarnessNativeLoginState,
-    HarnessSupportLevel, MAX_HARNESS_ID_BYTES,
+    HarnessLoginMethod, HarnessLoginPlan, HarnessLoginReply, HarnessLoginRequest,
+    HarnessNativeLoginState, HarnessSupportLevel, MAX_HARNESS_ID_BYTES,
 };
-use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
-use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
+use bcode_plugin_sdk::NativeServiceContext;
 use bcode_provider_auth_models::managed::{AuthCustodyMode, AuthNamespace};
+use bmux_plugin_sdk::author;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -99,17 +96,15 @@ fn client_terminal_plan(
 }
 
 /// Serve `prepare_login` for the generic terminal-auth interface.
-pub fn prepare_login_service(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
-        return ServiceResponse::error("invalid_request", "Oversized login request");
-    }
-    let PrepareLoginRequest { request } =
-        match decode_endpoint_request::<PrepareLoginEndpoint>(&context.request) {
-            Ok(request) => request,
-            Err(response) => return response,
-        };
+pub fn prepare_login(
+    request: HarnessLoginRequest,
+    context: &NativeServiceContext,
+) -> author::Result<HarnessLoginReply> {
     if request.validate().is_err() {
-        return ServiceResponse::error("invalid_request", "Invalid login request identity");
+        return Err(author::Error::service(
+            "invalid_request",
+            "Invalid login request identity",
+        ));
     }
     let plan = Config::from_context(context)
         .and_then(|config| {
@@ -133,13 +128,10 @@ pub fn prepare_login_service(context: &NativeServiceContext) -> ServiceResponse 
                 }),
             )
         });
-    let Ok(plan) = plan else {
-        return ServiceResponse::error(
-            "policy",
-            "Native login selection unsupported or mismatched",
-        );
-    };
-    endpoint_response::<PrepareLoginEndpoint>(&HarnessLoginReply {
+    let plan = plan.map_err(|_| {
+        author::Error::service("policy", "Native login selection unsupported or mismatched")
+    })?;
+    Ok(HarnessLoginReply {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: request.request_id,
         plan,

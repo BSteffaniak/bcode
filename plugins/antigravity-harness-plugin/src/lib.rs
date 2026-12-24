@@ -19,22 +19,29 @@ pub mod tool_bridge;
 pub mod transport;
 
 use bcode_harness_models::{
-    HARNESS_SCHEMA_VERSION, HarnessAuthStep, HarnessCapabilities, HarnessCapability,
-    HarnessConfigureRequest, HarnessControlRequest, HarnessFailure, HarnessInspection,
-    HarnessInstance, HarnessObservationPage, HarnessObserveRequest, HarnessOpenRequest,
-    HarnessReconciliation, HarnessRequest, HarnessRequestKind, HarnessServiceResponse,
+    HARNESS_SCHEMA_VERSION, HarnessAuthStep, HarnessCandidatesRequest, HarnessCandidatesResponse,
+    HarnessCapabilities, HarnessCapability, HarnessConfigureRequest, HarnessControlRequest,
+    HarnessFailure, HarnessInspection, HarnessInstance, HarnessLoginReply, HarnessLoginRequest,
+    HarnessModelsRequest, HarnessModelsResponse, HarnessObservationPage, HarnessObserveRequest,
+    HarnessOpenRequest, HarnessOperation, HarnessPrepareCandidateRequest,
+    HarnessPrepareCandidateResponse, HarnessReconciliation, HarnessRecoveryRequest,
+    HarnessRecoveryResponse, HarnessRequest, HarnessRequestKind, HarnessServiceResponse,
     HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionTarget, HarnessSupportLevel,
-    MAX_HARNESS_WIRE_BYTES,
+    ManagedToolQueueRequest, ManagedToolQueueResponse,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::definition::product_service_context;
+use bcode_plugin_sdk::harness::admit_harness_request;
+use bcode_plugin_sdk::{NativeServiceContext, ServiceCancellation, ServiceEventEmitter};
 use bcode_provider_auth_models::managed::{
     AuthCustodyMode, AuthNamespace, AuthReadiness, ManagedAuthStatus, SensitiveAuthInteraction,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
 use session::{AcpSession, OpenFailure, PendingConfigure};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use transport::{AcpError, Clock, Launch};
 
@@ -130,132 +137,277 @@ enum OpenPlan {
     ),
 }
 
-/// Native plugin service owner. Host must admit/retain mutations and suppress sensitive traces
-/// before invoking this boundary. Serialization is not a grant of execution authority.
+/// The synchronous owner of the native Antigravity processes.
+///
+/// The host must admit and retain
+/// mutations and suppress sensitive traces before invoking this boundary. Serialization is not a
+/// grant of execution authority.
+///
+/// Operations wait for native processes, so the plugin runs them off the host's executor.
 #[derive(Default)]
-pub struct AntigravityHarnessPlugin {
+pub struct AntigravityHarness {
     state: Mutex<PluginState>,
-    /// The clock every native process this plugin launches judges its deadlines by.
+    /// Set once the plugin is released: waits end early and no operation starts anything.
+    closed: AtomicBool,
+    /// The clock every native process this harness launches judges its deadlines by.
     clock: Clock,
 }
 
-impl RustPlugin for AntigravityHarnessPlugin {
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        self.deactivate_concurrent()
+/// The Antigravity harness plugin.
+#[derive(Default)]
+pub struct AntigravityHarnessPlugin {
+    harness: Arc<AntigravityHarness>,
+    runtime: RetainedRuntime,
+}
+
+impl Plugin for AntigravityHarnessPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_harness_models::contract::v1::Harness>()
+            .provide::<dyn bcode_harness_models::candidates_contract::v1::HarnessCandidates>()
+            .provide::<dyn bcode_harness_models::models_contract::v1::HarnessModels>()
+            .provide::<dyn bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth>()
+            .provide::<dyn bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue>()
+            .provide::<dyn bcode_harness_models::recovery_contract::v1::HarnessRecovery>();
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_service_concurrent(context)
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.harness.close();
+        let harness = Arc::clone(&self.harness);
+        self.runtime
+            .release_after(move || harness.release(), Duration::from_secs(5))
+            .await
+            .map_err(|error| Error::failed(error.to_string()))
     }
 }
 
-impl ConcurrentRustPlugin for AntigravityHarnessPlugin {
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        if let Ok(mut state) = self.state.lock() {
-            for queue in std::mem::take(&mut state.tool_queues).into_values() {
-                if let Ok(mut guard) = queue.lock() {
-                    guard.shutdown();
-                }
-            }
-            state.owners.clear();
-            state.terminal_flows.clear();
-            state.cached_inspect.clear();
-            state.cached_models.clear();
-        }
-        Ok(())
-    }
-
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if let Some((request, wait)) = observe_wait(&context) {
-            self.wait_for_observations(&request, wait, &context.cancellation);
-        }
-        self.invoke(&context)
-    }
+fn state_unavailable() -> Error {
+    Error::service("unavailable", "Antigravity harness state unavailable")
 }
 
-fn observe_wait(context: &NativeServiceContext) -> Option<(HarnessRequest, Duration)> {
-    if context.plugin_id != PLUGIN_ID
-        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID_STR
-        || context.request.operation != "observe"
-        || context.request.payload.len() > MAX_HARNESS_WIRE_BYTES
-    {
-        return None;
-    }
-    let request = bcode_harness_models::decode_harness_request(
-        &context.request.operation,
-        &context.request.payload,
-    )
-    .ok()?;
-    request.validate().ok()?;
-    let HarnessRequestKind::Observe { request: observe } = &request.kind else {
-        return None;
-    };
-    let wait = Duration::from_millis(u64::from(observe.wait_millis));
-    (!wait.is_zero()).then_some((request, wait))
-}
+bcode_plugin_sdk::harness_provider!(AntigravityHarnessPlugin, serve);
 
-/// Decode and admit one `harness/v1` request, or the service error to return.
-fn decode_harness_request(
-    context: &NativeServiceContext,
-) -> Result<HarnessRequest, ServiceResponse> {
-    if context.plugin_id != PLUGIN_ID
-        || context.request.interface_id != bcode_harness_models::contract::INTERFACE_ID_STR
-    {
-        return Err(ServiceResponse::error(
-            "unsupported_interface",
-            "Antigravity harness interface mismatch",
-        ));
+impl AntigravityHarnessPlugin {
+    /// Run `work` off the host's executor with the settings, credentials and cancellation of
+    /// the invocation `cx` serves.
+    ///
+    /// Work outlives an abandoned wait: a native mutation in progress is always recorded.
+    async fn run<T: Send + 'static>(
+        &self,
+        cx: &Call,
+        interface_id: &str,
+        operation: &str,
+        work: impl FnOnce(&AntigravityHarness, &NativeServiceContext) -> author::Result<T>
+        + Send
+        + 'static,
+    ) -> author::Result<T> {
+        let context = product_service_context(
+            cx,
+            PLUGIN_ID,
+            interface_id,
+            operation,
+            ServiceEventEmitter::default(),
+        )?;
+        let harness = Arc::clone(&self.harness);
+        self.runtime
+            .run_blocking(move || work(&harness, &context))
+            .await
+            .map_err(|_| state_unavailable())?
     }
-    if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
-        return Err(ServiceResponse::error(
-            "invalid_request",
-            "Antigravity harness request exceeds bounds",
-        ));
-    }
-    let Ok(request) = bcode_harness_models::decode_harness_request(
-        &context.request.operation,
-        &context.request.payload,
-    ) else {
-        return Err(ServiceResponse::error(
-            "invalid_request",
-            "Invalid typed Antigravity harness request",
-        ));
-    };
-    if request.validate().is_err()
-        || request.instance.plugin_id != PLUGIN_ID
-        || context.request.operation != request.kind.operation().as_str()
-        || context.cancellation.is_cancelled()
-    {
-        return Err(ServiceResponse::error(
-            "invalid_request",
-            "Antigravity harness admission mismatch or cancelled invocation",
-        ));
-    }
-    Ok(request)
-}
 
-fn encode_harness_response(
-    request: &HarnessRequest,
-    kind: HarnessServiceResponseKind,
-) -> ServiceResponse {
-    let response = HarnessServiceResponse {
-        schema_version: HARNESS_SCHEMA_VERSION,
-        request_id: request.request_id.clone(),
-        operation: request.kind.operation(),
-        kind,
-    };
-    if response.validate_for(request).is_err() {
-        return ServiceResponse::error(
-            "invalid_response",
-            "Antigravity harness response failed contract validation",
-        );
-    }
-    bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
-        ServiceResponse::error(
-            "encode_failed",
-            "Antigravity harness response encoding failed",
+    async fn serve(
+        &self,
+        cx: &Call,
+        operation: HarnessOperation,
+        request: HarnessRequest,
+    ) -> author::Result<HarnessServiceResponse> {
+        admit_harness_request(&request, operation, PLUGIN_ID)?;
+        self.run(
+            cx,
+            bcode_harness_models::contract::INTERFACE_ID_STR,
+            operation.as_str(),
+            move |harness, context| harness.serve(&request, context),
         )
-    })
+        .await
+    }
+
+    async fn serve_models(
+        &self,
+        cx: &Call,
+        operation: &str,
+        request: HarnessModelsRequest,
+    ) -> author::Result<HarnessModelsResponse> {
+        if request.validate().is_err()
+            || request.instance.plugin_id != PLUGIN_ID
+            || request.kind.operation() != operation
+        {
+            return Err(Error::service(
+                "invalid_request",
+                "Model contract or operation mismatch",
+            ));
+        }
+        self.run(
+            cx,
+            bcode_harness_models::models_contract::INTERFACE_ID_STR,
+            operation,
+            move |harness, context| harness.serve_models(&request, context),
+        )
+        .await
+    }
+
+    async fn serve_recovery(
+        &self,
+        cx: &Call,
+        operation: bmux_plugin_sdk::OperationId,
+        request: HarnessRecoveryRequest,
+    ) -> author::Result<HarnessRecoveryResponse> {
+        self.run(
+            cx,
+            bcode_harness_models::recovery_contract::INTERFACE_ID_STR,
+            operation.clone().as_str(),
+            move |harness, context| {
+                harness
+                    .recovery_evidence(operation.as_str(), request, context)
+                    .map_err(|_| {
+                        Error::service(
+                            "recovery_unavailable",
+                            "Exact recovery evidence unavailable",
+                        )
+                    })
+            },
+        )
+        .await
+    }
+}
+
+/// Discovery probes installations only; it reads no retained state.
+impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for AntigravityHarnessPlugin {
+    async fn discover_candidates(
+        &self,
+        cx: &Call,
+        request: HarnessCandidatesRequest,
+    ) -> author::Result<HarnessCandidatesResponse> {
+        self.run(
+            cx,
+            bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
+            bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str(),
+            move |_, _| candidates::discover_response(&request),
+        )
+        .await
+    }
+
+    async fn prepare_candidate(
+        &self,
+        cx: &Call,
+        request: HarnessPrepareCandidateRequest,
+    ) -> author::Result<HarnessPrepareCandidateResponse> {
+        self.run(
+            cx,
+            bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
+            bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str(),
+            move |_, _| candidates::prepare_response(&request),
+        )
+        .await
+    }
+}
+
+impl bcode_harness_models::models_contract::v1::HarnessModels for AntigravityHarnessPlugin {
+    async fn discover_models(
+        &self,
+        cx: &Call,
+        request: HarnessModelsRequest,
+    ) -> author::Result<HarnessModelsResponse> {
+        self.serve_models(
+            cx,
+            bcode_harness_models::models_contract::OP_DISCOVER_MODELS.as_str(),
+            request,
+        )
+        .await
+    }
+
+    async fn open_selected(
+        &self,
+        cx: &Call,
+        request: HarnessModelsRequest,
+    ) -> author::Result<HarnessModelsResponse> {
+        self.serve_models(
+            cx,
+            bcode_harness_models::models_contract::OP_OPEN_SELECTED.as_str(),
+            request,
+        )
+        .await
+    }
+}
+
+/// Explicit native login preparation; it logs nothing in and needs no plugin state.
+impl bcode_harness_models::terminal_auth_contract::v1::HarnessTerminalAuth
+    for AntigravityHarnessPlugin
+{
+    async fn prepare_login(
+        &self,
+        cx: &Call,
+        request: HarnessLoginRequest,
+    ) -> author::Result<HarnessLoginReply> {
+        self.run(
+            cx,
+            bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR,
+            bcode_harness_models::terminal_auth_contract::OP_PREPARE_LOGIN.as_str(),
+            move |_, context| terminal_auth::prepare_login(request, context),
+        )
+        .await
+    }
+}
+
+macro_rules! tool_queue_operations {
+    ($($operation:ident),+ $(,)?) => {
+        /// Every refusal is the same `Rejected`: the queue never says why.
+        impl bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue for AntigravityHarnessPlugin {
+            $(async fn $operation(
+                &self,
+                cx: &Call,
+                request: ManagedToolQueueRequest,
+            ) -> author::Result<ManagedToolQueueResponse> {
+                if request.validate().is_err() || request.operation() != stringify!($operation) {
+                    return Ok(ManagedToolQueueResponse::Rejected);
+                }
+                self.run(
+                    cx,
+                    bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
+                    stringify!($operation),
+                    move |harness, _| Ok(harness.tool_queue(request)),
+                )
+                .await
+            })+
+        }
+    };
+}
+tool_queue_operations!(bind, drain, complete, revoke);
+
+impl bcode_harness_models::recovery_contract::v1::HarnessRecovery for AntigravityHarnessPlugin {
+    async fn prepare_resume(
+        &self,
+        cx: &Call,
+        request: HarnessRecoveryRequest,
+    ) -> author::Result<HarnessRecoveryResponse> {
+        self.serve_recovery(
+            cx,
+            bcode_harness_models::recovery_contract::OP_PREPARE_RESUME,
+            request,
+        )
+        .await
+    }
+
+    async fn release_transport(
+        &self,
+        cx: &Call,
+        request: HarnessRecoveryRequest,
+    ) -> author::Result<HarnessRecoveryResponse> {
+        self.serve_recovery(
+            cx,
+            bcode_harness_models::recovery_contract::OP_RELEASE_TRANSPORT,
+            request,
+        )
+        .await
+    }
 }
 
 enum ObservationReadiness {
@@ -264,17 +416,17 @@ enum ObservationReadiness {
     Waiting(transport::Wake, u64),
 }
 
-impl AntigravityHarnessPlugin {
-    /// A plugin whose native processes judge their deadlines by `clock` (see [`Clock`]).
+impl AntigravityHarness {
+    /// A harness whose native processes judge their deadlines by `clock` (see [`Clock`]).
     #[must_use]
     pub fn with_clock(clock: Clock) -> Self {
         Self {
-            state: Mutex::default(),
             clock,
+            ..Self::default()
         }
     }
 
-    /// [`launch`] judged by this plugin's clock.
+    /// [`launch`] judged by this harness's clock.
     pub(crate) fn native_launch(
         &self,
         instance: &HarnessInstance,
@@ -286,33 +438,123 @@ impl AntigravityHarnessPlugin {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, PluginState>, AcpError> {
-        self.state.lock().map_err(|_| AcpError::Disconnected)
+        let state = self.state.lock().map_err(|_| AcpError::Disconnected)?;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::Disconnected);
+        }
+        Ok(state)
     }
 
-    fn wait_for_observations(
+    /// Serve one admitted `harness/v1` request.
+    ///
+    /// # Errors
+    /// Refuses a cancelled invocation, a released harness and a response that violates the
+    /// contract. A native failure is a response.
+    pub fn serve(
         &self,
         request: &HarnessRequest,
-        wait: Duration,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    ) {
-        let HarnessRequestKind::Observe { request: observe } = &request.kind else {
-            return;
+        context: &NativeServiceContext,
+    ) -> author::Result<HarnessServiceResponse> {
+        if let HarnessRequestKind::Observe { request: observe } = &request.kind {
+            self.wait_for_observations(&request.instance, observe, &context.cancellation);
+        }
+        self.refuse_released()?;
+        if context.cancellation.is_cancelled() {
+            return Err(Error::service(
+                "invalid_request",
+                "Antigravity harness invocation cancelled",
+            ));
+        }
+        let kind = self.handle(request, context).unwrap_or_else(|error| {
+            HarnessServiceResponseKind::Failure {
+                response: failure(error),
+            }
+        });
+        let response = HarnessServiceResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            operation: request.kind.operation(),
+            kind,
         };
-        let deadline = Instant::now() + wait;
+        response.validate_for(request).map_err(|_| {
+            Error::service(
+                "invalid_response",
+                "Antigravity harness response failed contract validation",
+            )
+        })?;
+        Ok(response)
+    }
+
+    /// Serve one valid tool queue request; every refusal is `Rejected`.
+    pub fn tool_queue(&self, request: ManagedToolQueueRequest) -> ManagedToolQueueResponse {
+        self.lock()
+            .ok()
+            .and_then(|mut state| state.handle_tool_queue(request))
+            .unwrap_or(ManagedToolQueueResponse::Rejected)
+    }
+
+    /// Nothing native starts once the harness is released.
+    pub(crate) fn refuse_released(&self) -> author::Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            Err(state_unavailable())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// End waits and refuse operations from now on.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// End every native session and tool queue, and wait until the processes are reaped.
+    ///
+    /// A session still opening is ended by its `open`, once the launch finishes.
+    pub fn release(&self) {
+        self.close();
+        let state = std::mem::take(&mut *self.state.lock().unwrap_or_else(PoisonError::into_inner));
+        let processes = state.processes();
+        for queue in state.tool_queues.values() {
+            queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shutdown();
+        }
+        // Dropping a session fences its transport; the supervisor kills and reaps the child.
+        drop(state);
+        let deadline = Instant::now() + recovery::REAP_WAIT;
+        for reaped in processes {
+            recovery::wait_reaped(&reaped, || Instant::now() >= deadline);
+        }
+    }
+
+    /// Wait outside the state lock until the observed session has something to offer, the
+    /// bounded wait elapses, or the invocation is cancelled.
+    fn wait_for_observations(
+        &self,
+        instance: &HarnessInstance,
+        observe: &HarnessObserveRequest,
+        cancellation: &ServiceCancellation,
+    ) {
+        if observe.wait_millis == 0 {
+            return;
+        }
+        let ended = || cancellation.is_cancelled() || self.closed.load(Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_millis(u64::from(observe.wait_millis));
         let mut coalesce_until: Option<Instant> = None;
         loop {
             let readiness = self
                 .state
                 .lock()
                 .ok()
-                .map(|mut state| state.observation_readiness(&request.instance, observe));
+                .map(|mut state| state.observation_readiness(instance, observe));
             let (wake, seen) = match readiness {
                 Some(ObservationReadiness::Waiting(wake, seen)) => (wake, seen),
                 Some(ObservationReadiness::LiveOnly(wake, seen)) => {
                     let now = Instant::now();
                     let until =
                         *coalesce_until.get_or_insert_with(|| (now + LIVE_COALESCE).min(deadline));
-                    if now >= until || cancellation.is_cancelled() {
+                    if now >= until || ended() {
                         return;
                     }
                     let _ = wake.wait_changed(seen, until - now);
@@ -322,7 +564,7 @@ impl AntigravityHarnessPlugin {
             };
             loop {
                 let now = Instant::now();
-                if now >= deadline || cancellation.is_cancelled() {
+                if now >= deadline || ended() {
                     return;
                 }
                 if wake.wait_changed(seen, (deadline - now).min(OBSERVE_WAIT_SLICE)) {
@@ -330,37 +572,6 @@ impl AntigravityHarnessPlugin {
                 }
             }
         }
-    }
-
-    fn invoke(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if context.plugin_id == PLUGIN_ID {
-            let interface = context.request.interface_id.as_str();
-            if interface == bcode_harness_models::candidates_contract::INTERFACE_ID_STR {
-                return candidates::candidates_service(context);
-            }
-            if interface == bcode_harness_models::models_contract::INTERFACE_ID_STR {
-                return self.models_service(context);
-            }
-            if interface == bcode_harness_models::recovery_contract::INTERFACE_ID_STR {
-                return self.recovery_service(context);
-            }
-            if interface == bcode_harness_models::terminal_auth_contract::INTERFACE_ID_STR {
-                return terminal_auth::prepare_login_service(context);
-            }
-            if interface == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR {
-                return self.tool_queue_service(context);
-            }
-        }
-        let request = match decode_harness_request(context) {
-            Ok(request) => request,
-            Err(response) => return response,
-        };
-        let kind = self.handle(&request, context).unwrap_or_else(|error| {
-            HarnessServiceResponseKind::Failure {
-                response: failure(error),
-            }
-        });
-        encode_harness_response(&request, kind)
     }
 
     fn handle(
@@ -448,26 +659,6 @@ impl AntigravityHarnessPlugin {
         }
     }
 
-    fn tool_queue_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        use bcode_harness_models::{
-            MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolQueueResponse as Response,
-        };
-        if context.request.payload.len() > MAX_MANAGED_TOOL_MESSAGE_BYTES {
-            return bcode_plugin_sdk::harness::harness_frame(&Response::Rejected)
-                .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"));
-        }
-        let result = bcode_harness_models::decode_tool_queue_request(
-            &context.request.operation,
-            &context.request.payload,
-        )
-        .ok()
-        .filter(|req| req.validate().is_ok() && req.operation() == context.request.operation)
-        .and_then(|req| self.state.lock().ok()?.handle_tool_queue(req))
-        .unwrap_or(Response::Rejected);
-        bcode_plugin_sdk::harness::harness_frame(&result)
-            .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"))
-    }
-
     /// Open (or return the completed exact open of) a native session. The native launch runs
     /// with the state lock released; the owner is retained as `opening` meanwhile so identical
     /// retries never spawn twice.
@@ -490,7 +681,19 @@ impl AntigravityHarnessPlugin {
             selection.map(|selected| selected.model_id.as_str()),
             tool_queue,
         );
-        self.lock()?.finish_open(open, result)
+        match self.lock() {
+            Ok(mut state) => state.finish_open(open, result),
+            Err(error) => {
+                // Released while the session opened: this operation ends its process.
+                if let Ok(session) = result {
+                    let reaped = session.reap_flag();
+                    drop(session);
+                    let deadline = Instant::now() + recovery::REAP_WAIT;
+                    recovery::wait_reaped(&reaped, || Instant::now() >= deadline);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Apply a configuration change, waiting for the native acknowledgement unlocked.
@@ -592,6 +795,25 @@ impl AntigravityHarnessPlugin {
 }
 
 impl PluginState {
+    /// The reap flags of every native process this state owns or has just closed.
+    fn processes(&self) -> Vec<Arc<AtomicBool>> {
+        self.owners
+            .values()
+            .filter_map(|owner| {
+                owner
+                    .session
+                    .as_ref()
+                    .map(AcpSession::reap_flag)
+                    .or_else(|| {
+                        owner
+                            .released
+                            .as_ref()
+                            .map(|(_, reaped)| Arc::clone(reaped))
+                    })
+            })
+            .collect()
+    }
+
     fn handle_tool_queue(
         &mut self,
         request: bcode_harness_models::ManagedToolQueueRequest,
@@ -1444,38 +1666,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_queue_service_enforces_scope_and_operation_matching() {
-        use bcode_harness_models::{
-            ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolQueueScope,
-        };
-        let plugin = AntigravityHarnessPlugin::default();
-        let invoke_queue = |operation: &str, request: &ManagedToolQueueRequest| {
-            let context = NativeServiceContext {
-                plugin_id: PLUGIN_ID.into(),
-                request: ServiceRequest {
-                    interface_id: bcode_harness_models::tool_queue_contract::INTERFACE_ID
-                        .as_str()
-                        .into(),
-                    operation: operation.into(),
-                    payload: bcode_harness_models::encode_tool_queue_request(request)
-                        .expect("encode"),
-                },
-                config: bcode_plugin_sdk::PluginConfigContext::default(),
-                events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-                cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-                bridge: ServiceBridge::new(
-                    None,
-                    std::ptr::null_mut(),
-                    bcode_plugin_sdk::ServiceCancellation::default(),
-                ),
-                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-            };
-            let response = plugin.invoke_service_concurrent(context);
-            bcode_harness_models::decode_response_frame::<ManagedToolQueueResponse>(
-                &response.payload,
-            )
-            .expect("decode response")
-        };
+    fn the_tool_queue_enforces_scope_and_operation_matching() {
+        use bcode_harness_models::ManagedToolQueueScope;
+        use bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue as _;
+        let harness = AntigravityHarness::default();
+        let invoke_queue = |request: ManagedToolQueueRequest| harness.tool_queue(request);
 
         let scope = ManagedToolQueueScope {
             session_id: "sess-1".into(),
@@ -1484,62 +1679,77 @@ mod tests {
         };
         // Operation mismatch fails closed.
         assert_eq!(
-            invoke_queue(
-                "drain",
-                &ManagedToolQueueRequest::Bind {
+            futures::executor::block_on(AntigravityHarnessPlugin::default().drain(
+                &Call::detached(),
+                ManagedToolQueueRequest::Bind {
                     scope: scope.clone()
                 }
-            ),
+            ))
+            .unwrap(),
             ManagedToolQueueResponse::Rejected
         );
         // Bind -> idempotent Bind -> Drain -> Revoke -> Drain rejected.
         assert_eq!(
-            invoke_queue(
-                "bind",
-                &ManagedToolQueueRequest::Bind {
-                    scope: scope.clone()
-                }
-            ),
+            invoke_queue(ManagedToolQueueRequest::Bind {
+                scope: scope.clone()
+            }),
             ManagedToolQueueResponse::Bound
         );
         assert_eq!(
-            invoke_queue(
-                "bind",
-                &ManagedToolQueueRequest::Bind {
-                    scope: scope.clone()
-                }
-            ),
+            invoke_queue(ManagedToolQueueRequest::Bind {
+                scope: scope.clone()
+            }),
             ManagedToolQueueResponse::Bound
         );
         assert_eq!(
-            invoke_queue(
-                "drain",
-                &ManagedToolQueueRequest::Drain {
-                    scope: scope.clone()
-                }
-            ),
+            invoke_queue(ManagedToolQueueRequest::Drain {
+                scope: scope.clone()
+            }),
             ManagedToolQueueResponse::Requests {
                 requests: Vec::new()
             }
         );
         assert_eq!(
-            invoke_queue(
-                "revoke",
-                &ManagedToolQueueRequest::Revoke {
-                    scope: scope.clone()
-                }
-            ),
+            invoke_queue(ManagedToolQueueRequest::Revoke {
+                scope: scope.clone()
+            }),
             ManagedToolQueueResponse::Revoked
         );
         assert_eq!(
-            invoke_queue("drain", &ManagedToolQueueRequest::Drain { scope }),
+            invoke_queue(ManagedToolQueueRequest::Drain { scope }),
             ManagedToolQueueResponse::Rejected
         );
     }
 }
 
-// One declaration serves bundled and native packaging; implementations export no ABI symbols.
-bcode_plugin_sdk::define_plugin!(
-    concurrent AntigravityHarnessPlugin,
-    include_str!("../bcode-plugin.toml")
+// Identity and service declarations come from the embedded manifest only.
+bcode_plugin_sdk::declared_plugin!(
+    AntigravityHarnessPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+            bcode_harness_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_harness_models::candidates_contract::SERVICE_DESCRIPTOR,
+            bcode_harness_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_harness_models::models_contract::SERVICE_DESCRIPTOR,
+            bcode_harness_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_harness_models::terminal_auth_contract::SERVICE_DESCRIPTOR,
+            bcode_harness_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
+            bcode_harness_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_harness_models::recovery_contract::SERVICE_DESCRIPTOR,
+            bcode_harness_models::bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );

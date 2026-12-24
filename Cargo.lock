@@ -1634,8 +1634,11 @@ name = "bcode_antigravity_harness_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_harness_models",
+ "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
+ "bmux_plugin_sdk",
+ "futures 0.3.34",
  "serde",
  "serde_json",
  "tempfile",

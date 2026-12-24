@@ -2,14 +2,14 @@
 //! Advertised models are not entitlement or proof of successful inference. Discovery and the
 //! native open run without holding plugin state.
 use crate::transport::{AcpError, probe_version, run_bounded_cli};
-use crate::{AntigravityHarnessPlugin, PLUGIN_ID, config::Config, failure};
+use crate::{AntigravityHarness, config::Config, failure};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessModel, HarnessModelEvidence, HarnessModelsRequest,
     HarnessModelsRequestKind, HarnessModelsResponse, HarnessModelsResponseKind,
     HarnessSessionTarget, MAX_HARNESS_ID_BYTES, MAX_HARNESS_MODELS, MAX_HARNESS_TEXT_BYTES,
-    MAX_HARNESS_WIRE_BYTES,
 };
-use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
+use bcode_plugin_sdk::NativeServiceContext;
+use bmux_plugin_sdk::author;
 use std::collections::BTreeSet;
 
 /// Parse tab-separated `<model_id>\t<display_name>` lines from `agy models` output.
@@ -52,39 +52,25 @@ pub fn parse_agy_models_output(output: &str) -> Vec<HarnessModel> {
     models
 }
 
-impl AntigravityHarnessPlugin {
-    pub(crate) fn models_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
-            return ServiceResponse::error("invalid_request", "Model request exceeds bound");
-        }
-        let Ok(request) = bcode_harness_models::decode_models_request(
-            &context.request.operation,
-            &context.request.payload,
-        ) else {
-            return ServiceResponse::error("invalid_request", "Invalid model request");
-        };
-        if request.validate().is_err()
-            || request.instance.plugin_id != PLUGIN_ID
-            || request.kind.operation() != context.request.operation
-        {
-            return ServiceResponse::error(
-                "invalid_request",
-                "Model contract or operation mismatch",
-            );
-        }
-        let result = self.invoke_models(&request, context).map_err(failure);
+impl AntigravityHarness {
+    /// Serve one admitted `harness-models/v1` request.
+    pub(crate) fn serve_models(
+        &self,
+        request: &HarnessModelsRequest,
+        context: &NativeServiceContext,
+    ) -> author::Result<HarnessModelsResponse> {
+        self.refuse_released()?;
+        let result = self.invoke_models(request, context).map_err(failure);
         let response = HarnessModelsResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             instance_id: request.instance.instance_id.clone(),
             kind: result.unwrap_or_else(|response| HarnessModelsResponseKind::Failure { response }),
         };
-        if response.validate_for(&request).is_err() {
-            return ServiceResponse::error("invalid_response", "Model response violates contract");
-        }
-        bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
-            ServiceResponse::error("invalid_response", "Model response encoding failed")
-        })
+        response.validate_for(request).map_err(|_| {
+            author::Error::service("invalid_response", "Model response violates contract")
+        })?;
+        Ok(response)
     }
 
     fn invoke_models(

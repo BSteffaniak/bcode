@@ -314,6 +314,9 @@ def main():
         ],
     }
 
+    if gemini_dir:
+        with open(os.path.join(gemini_dir, "server.pid"), "w") as pid:
+            pid.write(str(os.getpid()))
     subagents = Subagents(gemini_dir, session_id)
     if gemini_dir and not os.path.exists(os.path.join(gemini_dir, "NO_LANGUAGE_SERVER")):
         write_port_log(gemini_dir, start_language_server(subagents))
