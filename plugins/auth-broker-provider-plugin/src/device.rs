@@ -12,7 +12,7 @@ use rand::TryRngCore as _;
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{Read as _, Write as _},
     path::Path,
     time::Duration,
@@ -49,6 +49,19 @@ struct Token {
     token: String,
 }
 
+/// Requests and tokens.
+#[derive(Serialize, Deserialize)]
+pub struct Used {
+    pub requests: u64,
+    pub input: u64,
+    pub cached_input: u64,
+    pub output: u64,
+}
+
+type ByName<T> = BTreeMap<String, T>;
+/// By UTC date, machine, credential and model.
+pub type Usage = ByName<ByName<ByName<ByName<Used>>>>;
+
 /// A registration as the broker's administration endpoint takes it.
 #[derive(Serialize)]
 pub struct Registration {
@@ -58,6 +71,8 @@ pub struct Registration {
     pub credentials: BTreeSet<String>,
     /// Absolute UNIX-seconds end of its access.
     pub expires_at: Option<u64>,
+    /// Input and output tokens it may use in one UTC day, without cached input.
+    pub daily_tokens: Option<u64>,
 }
 
 /// The broker's origin without a trailing slash. Plain HTTP is accepted on loopback only.
@@ -220,6 +235,46 @@ impl Device {
         let body = accepted(response).await?;
         serde_json::from_slice::<Token>(&body)
             .map(|token| token.token)
+            .map_err(|_| "broker_response_invalid")
+    }
+
+    /// Ask the owner for a credential this device may not use yet.
+    ///
+    /// # Errors
+    /// * The broker is unreachable, or does not offer `credential`
+    pub async fn request(&self, credential: &str) -> Result<(), Failure> {
+        if !valid_name(credential) {
+            return Err("invalid_credential_name");
+        }
+        let path = format!("credentials/{credential}/request");
+        self.administer(Method::POST, &path, None).await.map(drop)
+    }
+
+    /// Let a machine use one more credential.
+    ///
+    /// # Errors
+    /// * The machine or the credential is unknown
+    /// * The broker is unreachable, or this device is not an owner
+    pub async fn allow(&self, name: &str, credential: &str) -> Result<(), Failure> {
+        if !valid_name(name) || !valid_name(credential) {
+            return Err("invalid_device_or_credential_name");
+        }
+        let path = format!("machines/{name}/credentials/{credential}");
+        self.administer(Method::PUT, &path, None).await.map(drop)
+    }
+
+    /// What every machine used, by day, machine, credential and model.
+    ///
+    /// # Errors
+    /// * The broker is unreachable, or this device is not an owner
+    pub async fn usage(&self) -> Result<Usage, Failure> {
+        #[derive(Deserialize)]
+        struct Report {
+            days: Usage,
+        }
+        let body = self.administer(Method::GET, "usage", None).await?;
+        serde_json::from_slice::<Report>(&body)
+            .map(|report| report.days)
             .map_err(|_| "broker_response_invalid")
     }
 

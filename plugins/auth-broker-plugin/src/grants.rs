@@ -5,6 +5,7 @@ use crate::{
     machines::Machines,
     relay::{CredentialHeader, Relay, Route, Upstream},
     shared_access::{AccessToken, RenewError, Renewal, Renewer, SharedAccess},
+    usage::Usage,
 };
 use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_provider_auth_models::grants_contract as grants;
@@ -146,6 +147,8 @@ pub fn relay(
     if keys.len() != owners || names.len() != credentials {
         return Err("relay configuration repeats a name");
     }
+    let usage = Usage::open(registry.with_file_name("usage.json"));
     let machines = Machines::open(config.origin, keys, registry)?;
-    Relay::new(machines, upstreams, tokens, clock).map(Arc::new)
+    let relay = Relay::new(machines, upstreams, tokens, clock)?;
+    Ok(Arc::new(relay.with_usage(usage)))
 }

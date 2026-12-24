@@ -54,6 +54,7 @@ owner_device = "/home/me/.config/bcode/auth-broker-owner.json"
 claude = "anthropic"  # broker credential for Claude Code
 codex = "chatgpt"     # broker credential for Codex
 github = "github"     # broker credential for Git on github.com
+daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 ```
 
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and

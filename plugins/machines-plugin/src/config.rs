@@ -36,6 +36,8 @@ pub struct BrokerConfig {
     pub codex: Option<String>,
     /// Broker credential Git uses for GitHub.
     pub github: Option<String>,
+    /// Most input and output tokens each machine may use in a UTC day.
+    pub daily_tokens: Option<u64>,
 }
 
 impl MachinesConfig {

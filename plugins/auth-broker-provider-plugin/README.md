@@ -26,6 +26,12 @@ GH_TOKEN=$(bcode auth-broker service-token --device ~/.config/bcode/broker-devic
   --credential github) gh pr list
 ```
 
+A machine that needs more asks with `bcode auth-broker request --device … <credential>`. The owner
+sees that in `machines list` and agrees with `machines allow <name> <credential>`, which takes effect
+at once. `machines add --daily-tokens N` stops a machine's requests for the rest of the UTC day once
+it has used that many tokens. `bcode auth-broker usage --device …` shows the owner what each machine
+used, by day and model.
+
 `machines list` and `machines remove <name>` complete the owner's commands. An owner's device is
 made with `init` too; its public key goes in the broker's configuration.
 

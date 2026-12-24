@@ -13,6 +13,7 @@ pub mod machines;
 mod oidc;
 pub mod relay;
 pub mod shared_access;
+pub mod usage;
 
 use bcode_plugin_sdk::prelude::*;
 

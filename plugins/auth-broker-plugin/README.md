@@ -119,7 +119,13 @@ under its provider's identifier.
   sign-in that expires is renewed ahead of time by the host, once for everyone, and stored before
   it is used. Clients meeting an expired or refused credential share that renewal. A sign-in that
   needs the owner is checked again every minute, so fixing it needs no restart.
-* **Requests** pass through unchanged except for authentication, cookies and forwarding headers.
+* **Usage.** The broker counts each machine's requests and tokens by UTC day, credential and model,
+  from what the services report, and keeps two months in `usage.json` beside the machine list. It
+  records no prompts, answers or keys. A daily token limit counts input and output but not cached
+  input. It is checked before a request, so the request that passes it still completes. An answer cut
+  off early counts only what the service had reported by then.
+* **Requests** pass through unchanged except for authentication, cookies, forwarding headers and the
+  offer to compress the answer.
   Responses stream. Redirects are not followed, paths cannot leave the API's prefix, and a request
   is repeated only when the API refused its credential.
 
@@ -128,9 +134,12 @@ under its provider's identifier.
 | `POST /v1/token` | machine or owner | exchange a signed statement for a token |
 | `ANY /v1/relay/{credential}/{path}` | machine or owner | forward a request |
 | `POST /v1/credentials/{credential}/token` | machine or owner | get a GitHub token |
+| `POST /v1/credentials/{credential}/request` | machine | ask the owner for a credential |
 | `GET /v1/credentials` | owner | names that can be granted |
 | `GET /v1/machines` | owner | list machines |
 | `PUT`, `DELETE /v1/machines/{id}` | owner | register or remove one |
+| `PUT /v1/machines/{id}/credentials/{credential}` | owner | grant one more credential |
+| `GET /v1/usage` | owner | requests and tokens by day |
 
 The rest of this document describes the model gateway.
 

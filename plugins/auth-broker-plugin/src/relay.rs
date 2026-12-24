@@ -2,6 +2,7 @@
 use crate::{
     machines::{Denied, Machine, Machines},
     shared_access::{AccessError, SharedAccess},
+    usage::{Meter, Usage, until_tomorrow},
 };
 use axum::{
     Json, Router,
@@ -176,6 +177,7 @@ pub struct Relay {
     machines: Mutex<Machines>,
     upstreams: BTreeMap<String, Upstream>,
     tokens: BTreeMap<String, SharedAccess>,
+    usage: Usage,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -271,8 +273,20 @@ impl Relay {
             machines: Mutex::new(machines),
             upstreams,
             tokens,
+            usage: Usage::default(),
             clock: Box::new(clock),
         })
+    }
+
+    /// Record what machines use in `usage`.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    fn offers(&self, credential: &str) -> bool {
+        self.upstreams.contains_key(credential) || self.tokens.contains_key(credential)
     }
 
     /// The registered machines, for administration.
@@ -301,8 +315,11 @@ impl Relay {
         Router::new()
             .route("/v1/credentials", get(credentials))
             .route("/v1/credentials/{credential}/token", post(token))
+            .route("/v1/credentials/{credential}/request", post(ask))
             .route("/v1/machines", get(list_machines))
             .route("/v1/machines/{id}", put(register).delete(remove))
+            .route("/v1/machines/{id}/credentials/{credential}", put(allow))
+            .route("/v1/usage", get(usage))
             .route("/v1/token", post(sign_in))
             .route("/v1/relay/{credential}/{*path}", any(relay))
             .layer(DefaultBodyLimit::max(MAXIMUM_REQUEST_BYTES))
@@ -316,6 +333,8 @@ impl Relay {
         credential: &str,
     ) -> Result<reqwest::Response, Response> {
         let mut headers = message.headers.clone();
+        // Usage is read from the answer as it passes.
+        headers.remove(header::ACCEPT_ENCODING);
         let (name, value) = match upstream.header {
             CredentialHeader::Bearer => (header::AUTHORIZATION, format!("Bearer {credential}")),
             CredentialHeader::ApiKey => (API_KEY, credential.to_owned()),
@@ -333,7 +352,12 @@ impl Relay {
             .map_err(|_| failure(StatusCode::BAD_GATEWAY, "upstream_unavailable"))
     }
 
-    async fn forward(&self, upstream: &Upstream, message: &Message) -> Result<Response, Response> {
+    async fn forward(
+        &self,
+        upstream: &Upstream,
+        message: &Message,
+        meter: impl FnOnce(bool) -> Meter + Send,
+    ) -> Result<Response, Response> {
         let shared = &upstream.credential;
         let access = shared.acquire().await.map_err(access_failure)?;
         let mut response = self.send(upstream, message, &access.access.token).await?;
@@ -352,10 +376,20 @@ impl Relay {
         }
         let status = response.status();
         let headers = forwarded_headers(response.headers());
-        let chunks = futures_util::stream::unfold(Some(response), |response| async move {
-            let mut response = response?;
+        let events = headers
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"));
+        // Dropped with the stream, however that ends.
+        let meter = status.is_success().then(|| meter(events));
+        let chunks = futures_util::stream::unfold(Some((response, meter)), |state| async move {
+            let (mut response, mut meter) = state?;
             match response.chunk().await {
-                Ok(Some(chunk)) => Some((Ok(chunk), Some(response))),
+                Ok(Some(chunk)) => {
+                    if let Some(meter) = &mut meter {
+                        meter.read(&chunk);
+                    }
+                    Some((Ok(chunk), Some((response, meter))))
+                }
                 Ok(None) => None,
                 // Ending the stream with an error keeps a cut-off answer from looking complete.
                 Err(_) => Some((Err(std::io::Error::other("upstream_interrupted")), None)),
@@ -428,6 +462,66 @@ async fn token(
     }
 }
 
+/// A machine asks its owner for a credential it was not granted.
+async fn ask(
+    State(relay): State<Arc<Relay>>,
+    Path(credential): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = machine_token(&headers) else {
+        return denied(Denied::Unauthenticated);
+    };
+    let asked = {
+        let now = (relay.clock)();
+        let mut machines = relay.machines();
+        machines.active_machine(token, now).map(|id| {
+            relay
+                .offers(&credential)
+                .then(|| machines.request(&id, &credential))
+        })
+    };
+    match asked {
+        Ok(Some(saved)) => changed(saved),
+        Ok(None) => failure(StatusCode::NOT_FOUND, "credential_unknown"),
+        Err(error) => denied(error),
+    }
+}
+
+/// The owner grants a machine one more credential.
+async fn allow(
+    State(relay): State<Arc<Relay>>,
+    Path((id, credential)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(error) = relay.owner(&headers) {
+        return denied(error);
+    }
+    if !relay.offers(&credential) {
+        return failure(StatusCode::NOT_FOUND, "credential_unknown");
+    }
+    let granted = relay.machines().grant(&id, &credential);
+    changed(granted)
+}
+
+/// Report a change to one registration.
+fn changed(saved: Result<bool, &'static str>) -> Response {
+    match saved {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => failure(StatusCode::NOT_FOUND, "machine_unknown"),
+        Err(code) => failure(StatusCode::INTERNAL_SERVER_ERROR, code),
+    }
+}
+
+async fn usage(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
+    match relay.owner(&headers) {
+        Ok(()) => relay.usage.report().map_or_else(
+            |_| failure(StatusCode::INTERNAL_SERVER_ERROR, "usage_unavailable"),
+            |days| Json(serde_json::json!({ "days": days })).into_response(),
+        ),
+        Err(error) => denied(error),
+    }
+}
+
 async fn list_machines(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
     match relay.owner(&headers) {
         Ok(()) => Json(serde_json::json!({ "machines": relay.machines().list() })).into_response(),
@@ -445,11 +539,7 @@ async fn register(
         return denied(error);
     }
     // A misspelled name would otherwise only fail later, on the machine.
-    if !machine
-        .credentials
-        .iter()
-        .all(|name| relay.upstreams.contains_key(name) || relay.tokens.contains_key(name))
-    {
+    if !machine.credentials.iter().all(|name| relay.offers(name)) {
         return failure(StatusCode::NOT_FOUND, "credential_unknown");
     }
     let registered = relay.machines().register(&id, machine);
@@ -471,11 +561,22 @@ async fn remove(
         return denied(error);
     }
     let removed = relay.machines().remove(&id);
-    match removed {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => failure(StatusCode::NOT_FOUND, "machine_unknown"),
-        Err(code) => failure(StatusCode::INTERNAL_SERVER_ERROR, code),
-    }
+    changed(removed)
+}
+
+/// Tools show their user the message, and do not repeat the request.
+fn limit_reached(now: u64) -> Response {
+    let minutes = until_tomorrow(now).div_ceil(60);
+    let message = format!(
+        "This machine has used its daily tokens at the auth broker. They start over in {} h {} min, \
+         or its owner can raise the limit.",
+        minutes / 60,
+        minutes % 60
+    );
+    let error = serde_json::json!({ "type": "permission_error", "message": message });
+    let body =
+        serde_json::json!({ "type": "error", "code": "daily_limit_reached", "error": error });
+    (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
 async fn relay(
@@ -504,6 +605,11 @@ async fn relay(
     if !upstream.admits(&parts.method, path, &machine) {
         return failure(StatusCode::FORBIDDEN, "request_not_allowed");
     }
+    let now = (relay.clock)();
+    let limit = relay.machines().daily_tokens(&machine);
+    if limit.is_some_and(|limit| relay.usage.today(&machine, now) >= limit) {
+        return limit_reached(now);
+    }
     let Ok(body) = axum::body::to_bytes(body, MAXIMUM_REQUEST_BYTES).await else {
         return failure(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
     };
@@ -513,8 +619,9 @@ async fn relay(
         headers: forwarded_headers(&parts.headers),
         body,
     };
+    let meter = |events| Meter::new(relay.usage.clone(), machine, credential, now, events);
     relay
-        .forward(upstream, &message)
+        .forward(upstream, &message, meter)
         .await
         .unwrap_or_else(|response| response)
 }
@@ -895,6 +1002,85 @@ mod tests {
         for route in ["/things", "GET things", "get /things", "GET /a//b", "GET /"] {
             assert!(Route::parse(route).is_err(), "{route}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_machine_over_its_daily_tokens_is_stopped_and_others_are_not() {
+        let answer = r#"{"model":"m","usage":{"input_tokens":6,"output_tokens":5}}"#;
+        let origin = listen(Router::new().fallback(async move || answer)).await;
+        let upstream =
+            Upstream::new(&origin, CredentialHeader::Bearer, key("real-key")).expect("upstream");
+        let (broker, relay) = broker(upstream).await;
+        let mut limited = machine(&["ai"]);
+        limited.daily_tokens = Some(20);
+        relay.machines().register("vm-a", limited).expect("limited");
+        let tokens = [
+            sign_in(&broker, "vm-a").await,
+            sign_in(&broker, "vm-b").await,
+        ];
+        let send = async |token: &str| {
+            let response = reqwest::Client::new()
+                .get(format!("{broker}/v1/relay/ai/v1/models"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("response");
+            (response.status(), response.text().await.expect("body"))
+        };
+        for _ in 0..2 {
+            assert_eq!(send(&tokens[0]).await, (StatusCode::OK, answer.to_owned()));
+        }
+        // The last use is counted just after its answer ends.
+        while relay.usage.today("vm-a", NOW) < 22 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (status, body) = send(&tokens[0]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("daily_limit_reached"), "{body}");
+        assert_eq!(send(&tokens[1]).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_machine_asks_and_only_the_owner_allows() {
+        let origin = listen(Router::new().fallback(echo)).await;
+        let upstream =
+            || Upstream::new(&origin, CredentialHeader::Bearer, key("real-key")).expect("upstream");
+        let directory = tempfile::tempdir().expect("directory");
+        let mut machines = owned(directory.path().join("machines.json"));
+        machines.register("vm-a", machine(&["ai"])).expect("vm");
+        let upstreams = ["ai", "more"].map(|name| (name.to_owned(), upstream()));
+        let relay = Relay::new(machines, upstreams.into(), BTreeMap::new(), || NOW);
+        let relay = Arc::new(relay.expect("relay"));
+        let broker = listen(Arc::clone(&relay).router()).await;
+        let (owner, vm) = (
+            sign_in(&broker, "laptop").await,
+            sign_in(&broker, "vm-a").await,
+        );
+        let client = reqwest::Client::new();
+        let status = async |request: reqwest::RequestBuilder, token: &str| {
+            let response = request.bearer_auth(token).send().await;
+            response.expect("response").status()
+        };
+        let ask = |name: &str| client.post(format!("{broker}/v1/credentials/{name}/request"));
+        let allow = || client.put(format!("{broker}/v1/machines/vm-a/credentials/more"));
+        let use_it = || client.get(format!("{broker}/v1/relay/more/v1/models"));
+
+        assert_eq!(status(ask("missing"), &vm).await, StatusCode::NOT_FOUND);
+        assert_eq!(
+            status(ask("more"), "unknown").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(status(ask("more"), &vm).await, StatusCode::NO_CONTENT);
+        assert!(relay.machines().list()["vm-a"].requested.contains("more"));
+        assert_eq!(status(use_it(), &vm).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(allow(), &vm).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(allow(), &owner).await, StatusCode::NO_CONTENT);
+        // The machine keeps its token.
+        assert_eq!(status(use_it(), &vm).await, StatusCode::OK);
+        assert!(relay.machines().list()["vm-a"].requested.is_empty());
+        let report = || client.get(format!("{broker}/v1/usage"));
+        assert_eq!(status(report(), &vm).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(report(), &owner).await, StatusCode::OK);
     }
 
     #[tokio::test]

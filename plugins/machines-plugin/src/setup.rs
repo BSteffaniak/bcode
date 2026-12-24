@@ -103,6 +103,10 @@ pub async fn prepare(
         for credential in &credentials {
             arguments.extend(["--allow", credential.as_str()]);
         }
+        let limit = settings.daily_tokens.map(|tokens| tokens.to_string());
+        if let Some(limit) = &limit {
+            arguments.extend(["--daily-tokens", limit]);
+        }
         broker(config, &arguments).await?;
         let connect = connect_command(settings);
         remote(provider, machine, &login(&connect), &[]).await?;
@@ -177,6 +181,7 @@ mod tests {
             claude: Some("plan".into()),
             codex: None,
             github: None,
+            daily_tokens: None,
         };
         assert!(connect_command(&settings).ends_with(".json\" --claude 'plan'"));
         settings.claude = None;

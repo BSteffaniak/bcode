@@ -1,7 +1,7 @@
 //! Local-only CLI adapters; none needs the daemon or a model.
 use crate::{
     connect,
-    device::{Device, Registration},
+    device::{Device, Registration, Usage},
     git,
 };
 use bcode_command::cli::{CliCommandPolicy, CliInvocation, CliOutcome};
@@ -10,7 +10,7 @@ use bmux_plugin_sdk::{
     CommandExecutionKind, PluginCommand, PluginCommandArgument, PluginCommandArgumentKind,
 };
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use std::{io::Read as _, path::PathBuf};
+use std::{fmt::Write as _, io::Read as _, path::PathBuf};
 
 const QUESTION_LIMIT: u64 = 65_536;
 
@@ -62,6 +62,22 @@ enum Operation {
         #[arg(long)]
         credential: String,
     },
+    /// Ask the owner to let this device use another credential.
+    Request {
+        /// Private identity file made by `init`.
+        #[arg(long)]
+        device: PathBuf,
+        /// The broker's name for it.
+        credential: String,
+    },
+    /// Show what each machine used, by UTC day. Needs an owner's device.
+    Usage {
+        /// Private identity file of the owner's device.
+        #[arg(long)]
+        device: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Answer Git's credential questions about GitHub. `connect --github` sets Git up to run this.
     #[command(hide = true)]
     GitCredential {
@@ -105,6 +121,8 @@ enum Operation {
 enum Machines {
     /// Print the registered machines and what each may use.
     List,
+    /// Let a registered machine use one more credential, such as one it asked for.
+    Allow { name: String, credential: String },
     /// Let a machine use the named credentials, replacing any earlier registration.
     Add {
         name: String,
@@ -117,6 +135,9 @@ enum Machines {
         /// End its access after this many seconds.
         #[arg(long)]
         expires_in_secs: Option<u64>,
+        /// Most input and output tokens per UTC day, not counting cached input.
+        #[arg(long)]
+        daily_tokens: Option<u64>,
     },
     /// End a machine's access at once.
     Remove { name: String },
@@ -193,6 +214,19 @@ async fn run(cli: Cli) -> Result<String, String> {
             let device = Device::open(&device)?;
             Ok(line(device.service_token(&credential).await?))
         }
+        Operation::Request { device, credential } => {
+            Device::open(&device)?.request(&credential).await?;
+            Ok(String::new())
+        }
+        Operation::Usage { device, json } => {
+            let usage = Device::open(&device)?.usage().await?;
+            if json {
+                return serde_json::to_string_pretty(&usage)
+                    .map(line)
+                    .map_err(|error| error.to_string());
+            }
+            Ok(usage_table(&usage))
+        }
         Operation::GitCredential {
             device,
             credential,
@@ -259,6 +293,26 @@ fn line(mut value: String) -> String {
     value
 }
 
+/// Tab-separated, one line for each day, machine, credential and model.
+fn usage_table(usage: &Usage) -> String {
+    let mut table =
+        "day\tmachine\tcredential\tmodel\trequests\tinput\tcached input\toutput\n".to_owned();
+    for (day, machines) in usage {
+        for (machine, credentials) in machines {
+            for (credential, models) in credentials {
+                for (model, used) in models {
+                    let _ = writeln!(
+                        table,
+                        "{day}\t{machine}\t{credential}\t{model}\t{}\t{}\t{}\t{}",
+                        used.requests, used.input, used.cached_input, used.output
+                    );
+                }
+            }
+        }
+    }
+    table
+}
+
 async fn machines(owner: &Device, command: Machines) -> Result<String, crate::Failure> {
     match command {
         Machines::List => owner.machines().await.map(line),
@@ -267,13 +321,19 @@ async fn machines(owner: &Device, command: Machines) -> Result<String, crate::Fa
             public_key,
             credentials,
             expires_in_secs,
+            daily_tokens,
         } => {
             let registration = Registration {
                 public_key,
                 credentials: credentials.into_iter().collect(),
                 expires_at: expires_in_secs.map(|seconds| crate::now().saturating_add(seconds)),
+                daily_tokens,
             };
             owner.register(&name, &registration).await?;
+            Ok(String::new())
+        }
+        Machines::Allow { name, credential } => {
+            owner.allow(&name, &credential).await?;
             Ok(String::new())
         }
         Machines::Remove { name } => owner.remove(&name).await.map(|()| String::new()),

@@ -35,6 +35,12 @@ pub struct Machine {
     /// Absolute UNIX-seconds end of the registration, when it has one.
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Input and output tokens it may use in one UTC day, without cached input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_tokens: Option<u64>,
+    /// Credentials it asked for and was not granted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub requested: BTreeSet<String>,
 }
 
 impl Machine {
@@ -240,6 +246,51 @@ impl Machines {
         Ok(true)
     }
 
+    /// Note that a machine asks for a credential. Returns whether the machine exists.
+    ///
+    /// # Errors
+    /// * The list could not be saved; nothing changed
+    pub fn request(&mut self, id: &str, credential: &str) -> Result<bool, &'static str> {
+        self.change(id, |machine| {
+            if !machine.credentials.contains(credential) {
+                machine.requested.insert(credential.to_owned());
+            }
+        })
+    }
+
+    /// Let a machine use one more credential. Returns whether the machine exists.
+    ///
+    /// # Errors
+    /// * The list could not be saved; nothing changed
+    pub fn grant(&mut self, id: &str, credential: &str) -> Result<bool, &'static str> {
+        self.change(id, |machine| {
+            machine.requested.remove(credential);
+            machine.credentials.insert(credential.to_owned());
+        })
+    }
+
+    fn change(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut Machine),
+    ) -> Result<bool, &'static str> {
+        let mut changed = self.registered.clone();
+        let Some(machine) = changed.get_mut(id) else {
+            return Ok(false);
+        };
+        change(machine);
+        if self.registered.get(id) != Some(machine) {
+            self.save(changed)?;
+        }
+        Ok(true)
+    }
+
+    /// A machine's daily limit of tokens, when it has one.
+    #[must_use]
+    pub fn daily_tokens(&self, id: &str) -> Option<u64> {
+        self.registered.get(id)?.daily_tokens
+    }
+
     fn end_tokens(&mut self, id: &str) {
         self.tokens
             .retain(|_, token| !matches!(&token.subject, Subject::Machine(name) if name == id));
@@ -309,6 +360,23 @@ impl Machines {
         match self.subject(token, now)? {
             Subject::Owner(_) => Ok(()),
             Subject::Machine(_) => Err(Denied::Forbidden),
+        }
+    }
+
+    /// The active machine `token` belongs to.
+    ///
+    /// # Errors
+    /// * [`Denied::Unauthenticated`] when the token is unknown or expired
+    /// * [`Denied::Forbidden`] when it belongs to an owner
+    pub fn active_machine(&self, token: &str, now: u64) -> Result<String, Denied> {
+        match self.subject(token, now)? {
+            Subject::Owner(_) => Err(Denied::Forbidden),
+            Subject::Machine(id) => self
+                .registered
+                .get(id)
+                .filter(|machine| machine.active(now))
+                .map(|_| id.clone())
+                .ok_or(Denied::Unauthenticated),
         }
     }
 
@@ -398,6 +466,8 @@ pub(crate) mod tests {
             public_key: PUBLIC_KEY.into(),
             credentials: credentials.iter().map(|&name| name.to_owned()).collect(),
             expires_at: None,
+            daily_tokens: None,
+            requested: BTreeSet::new(),
         }
     }
 

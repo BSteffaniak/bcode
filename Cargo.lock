@@ -1724,6 +1724,7 @@ dependencies = [
  "bcode_tool",
  "bmux_ipc",
  "bmux_plugin_sdk",
+ "chrono",
  "futures-util",
  "jsonwebtoken",
  "rand 0.9.5",
