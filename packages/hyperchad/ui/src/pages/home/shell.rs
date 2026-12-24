@@ -14,7 +14,8 @@ use super::activity::{
     unrepresented_active_invocations, unrepresented_runtime_work,
 };
 use super::components::{
-    StatusTone, application_content, composer_panel, section_panel, status_badge, status_notice,
+    Moved, StatusTone, application_content, composer_panel, section_panel, status_badge,
+    status_notice,
 };
 use super::composer::composer;
 use super::interactions::interaction_request;
@@ -176,7 +177,7 @@ pub fn home_content(
         @if !unrepresented_work.is_empty() { (runtime_work_section(&unrepresented_work)) }
         (runtime_state_section(snapshot))
         (queue_recovery_panel(snapshot, context))
-        (transcript_section(snapshot, context))
+        (Moved::new(transcript_section(snapshot, context)))
         @if !snapshot.interactions.is_empty() {
             (section_panel("interactions", &container! {
                 @for interaction in &snapshot.interactions {
@@ -194,15 +195,15 @@ pub fn home_content(
         (composer_panel(&composer(snapshot, context)))
     };
     application_content(
-        &header,
-        &notices,
-        &session_navigation(
+        header,
+        notices,
+        session_navigation(
             sessions,
             snapshot.session_id,
             &snapshot.catalog_status,
             context,
         ),
-        &body,
+        body,
     )
 }
 

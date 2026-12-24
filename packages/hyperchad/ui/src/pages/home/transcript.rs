@@ -11,7 +11,7 @@ use hyperchad::template::{Containers, container};
 
 use super::adapters::{json_panel, render_tool_contribution};
 use super::components::{
-    MessageArticle, conversation_timeline, disclosure, empty_state, message_article,
+    MessageArticle, Moved, conversation_timeline, disclosure, empty_state, message_article,
     truncation_notice,
 };
 use super::permissions::permission_history;
@@ -21,6 +21,10 @@ use super::tools::render_tool_lifecycle_with_context;
 const MAX_INLINE_MESSAGE_CHARS: usize = 100_000;
 
 fn bounded_message_text(text: &str) -> (Cow<'_, str>, bool) {
+    // Every character takes at least a byte, so a text this short needs no counting.
+    if text.len() <= MAX_INLINE_MESSAGE_CHARS {
+        return (Cow::Borrowed(text), false);
+    }
     let Some((byte_index, _)) = text.char_indices().nth(MAX_INLINE_MESSAGE_CHARS) else {
         return (Cow::Borrowed(text), false);
     };
@@ -50,7 +54,7 @@ pub(super) fn transcript_section(
     snapshot: &SessionViewSnapshot,
     context: &impl PresentationContext,
 ) -> Containers {
-    conversation_timeline(&container! {
+    conversation_timeline(container! {
             @if snapshot.transcript.has_older_history {
                 @if let (Some(session_id), Some(anchor_sequence)) = (snapshot.session_id, snapshot.transcript.source_start_sequence) {
                     form hx-post=(context.action_target(PresentationAction::MoveHistoryWindow)) hx-target="#bcode-web-shell" hx-swap=this margin-bottom=((space::MD)) {
@@ -72,7 +76,7 @@ pub(super) fn transcript_section(
                     @if should_render_transcript_item(item)
                         && !is_superseded_tool_request(&snapshot.transcript.items, index)
                         && !is_active_interaction_summary(item, &snapshot.interactions) {
-                        (transcript_item_with_context(item, snapshot.session_id, context))
+                        (Moved::new(transcript_item_with_context(item, snapshot.session_id, context)))
                     }
                 }
             }
@@ -145,15 +149,15 @@ fn transcript_item_with_context(
             }
         },
     );
-    message_article(&MessageArticle {
+    message_article(MessageArticle {
         id: &item_id,
         label: item_label(&item.kind),
         streaming: item.streaming,
         background,
         accent,
         margins: (margin_left, margin_right),
-        content: &transcript_item_body_with_context(&item.kind, session_id, context),
-        developer_detail: &developer_detail,
+        content: transcript_item_body_with_context(&item.kind, session_id, context),
+        developer_detail,
     })
 }
 
@@ -172,7 +176,7 @@ pub(super) fn message_content(message: &ChatMessageView) -> Containers {
     };
     container! {
         div {
-            (content)
+            (Moved::new(content))
             @if truncated {
                 (truncation_notice("Message truncated for display."))
             }

@@ -1,7 +1,9 @@
 //! Reusable semantic presentation primitives for application states.
 
+use std::cell::RefCell;
+
 use hyperchad::actions::logic::if_responsive;
-use hyperchad::template::{Containers, container};
+use hyperchad::template::{Containers, RenderContainer, container};
 use hyperchad::transformer::models::LayoutDirection;
 
 use super::theme::{color, radius, space, surface, typeface, width};
@@ -45,21 +47,44 @@ pub(super) fn status_notice(title: &str, detail: Option<&str>, tone: StatusTone)
     }
 }
 
+/// Containers a template takes over instead of copying.
+///
+/// A template renders an expression through a reference, so interpolating `Containers` copies the
+/// whole tree below it, once for every level it is nested. The transcript is most of a page and
+/// sits several levels deep; each live update would copy it at every one of them.
+pub(super) struct Moved(RefCell<Containers>);
+
+impl Moved {
+    pub(super) const fn new(containers: Containers) -> Self {
+        Self(RefCell::new(containers))
+    }
+}
+
+impl RenderContainer for Moved {
+    type Error = std::convert::Infallible;
+
+    /// Hand the containers over; a template renders each expression once.
+    fn render_to(&self, containers: &mut Containers) -> Result<(), Self::Error> {
+        containers.append(&mut self.0.borrow_mut());
+        Ok(())
+    }
+}
+
 /// Render the replaceable application content inside the stable browser shell.
 pub(super) fn application_content(
-    header: &Containers,
-    notices: &Containers,
-    navigation: &Containers,
-    content: &Containers,
+    header: Containers,
+    notices: Containers,
+    navigation: Containers,
+    content: Containers,
 ) -> Containers {
     container! {
         div #bcode-application-content {
-            (header)
-            (notices)
+            (Moved::new(header))
+            (Moved::new(notices))
             div #application-layout direction=(if_responsive("tablet").then::<LayoutDirection>(LayoutDirection::Column).or_else(LayoutDirection::Row)) gap=(space::S18) align-items=start {
-                (navigation)
+                (Moved::new(navigation))
                 main #conversation-main flex=1 min-width=0 max-width=(if_responsive("tablet").then::<i32>(width::FLUID).or_else(width::CONTENT)) {
-                    (content)
+                    (Moved::new(content))
                 }
             }
         }
@@ -67,11 +92,11 @@ pub(super) fn application_content(
 }
 
 /// Render a reusable timeline region with history controls and semantic items.
-pub(super) fn conversation_timeline(content: &Containers) -> Containers {
+pub(super) fn conversation_timeline(content: Containers) -> Containers {
     container! {
         section #conversation-timeline background=(surface::PANEL) border=((1, surface::BORDER)) border-radius=(radius::PANEL) padding=(space::LG) margin-bottom=(space::S18) {
             h2 color=(color::STRONG) font-size=(typeface::SECTION) margin-bottom=(space::S14) { "transcript" }
-            (content)
+            (Moved::new(content))
         }
     }
 }
@@ -84,20 +109,20 @@ pub(super) struct MessageArticle<'a> {
     pub(super) background: &'a str,
     pub(super) accent: &'a str,
     pub(super) margins: (i32, i32),
-    pub(super) content: &'a Containers,
-    pub(super) developer_detail: &'a Containers,
+    pub(super) content: Containers,
+    pub(super) developer_detail: Containers,
 }
 
 /// Render a reusable semantic message article.
-pub(super) fn message_article(article: &MessageArticle<'_>) -> Containers {
+pub(super) fn message_article(article: MessageArticle<'_>) -> Containers {
     container! {
         section id=(article.id) data-content-kind="message-article" background=(article.background) border-left=((2, surface::BORDER)) border-radius=(radius::CARD) padding=(space::MD) margin-left=(article.margins.0) margin-right=(article.margins.1) margin-bottom=(space::S10) {
             header justify-content=space-between margin-bottom=(space::SM) color=(article.accent) font-size=(typeface::DETAIL) {
                 span { (article.label) }
                 @if article.streaming { span { "live" } }
             }
-            (article.content)
-            (article.developer_detail)
+            (Moved::new(article.content))
+            (Moved::new(article.developer_detail))
         }
     }
 }
