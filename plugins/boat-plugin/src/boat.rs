@@ -298,20 +298,26 @@ fn unix_seconds(time: &str) -> Option<u64> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::io::Write as _;
 
     /// A `boat` that logs its arguments and answers from `script`.
     fn fake(script: &str) -> (Boat, tempfile::TempDir) {
         let directory = tempfile::tempdir().expect("directory");
         let program = directory.path().join("boat");
         let log = directory.path().join("log");
-        std::fs::write(
-            &program,
-            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", log.display()),
-        )
-        .expect("script");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("permissions");
+        let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", log.display());
+        // Another process writes it. A program this one is still writing cannot run, and programs
+        // started by other tests meanwhile would keep it open.
+        let mut writer = Command::new("sh")
+            .args(["-c", r#"cat >"$0" && chmod 755 "$0""#])
+            .arg(&program)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("shell");
+        let mut input = writer.stdin.take().expect("input");
+        input.write_all(script.as_bytes()).expect("script");
+        drop(input);
+        assert!(writer.wait().expect("shell").success());
         (Boat { program }, directory)
     }
 

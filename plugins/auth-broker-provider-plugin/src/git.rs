@@ -103,16 +103,14 @@ mod tests {
         let directory = tempfile::tempdir().expect("directory");
         let home = directory.path();
         let program = home.join("it's bcode");
-        std::fs::write(
-            &program,
-            "#!/bin/sh\necho username=x\necho \"password=$2-$6-$7\"\n",
-        )
-        .expect("program");
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(&program, mode).expect("mode");
-        }
+        // Another process writes it: Linux does not run a program while any process has it open for
+        // writing, and the ones other tests start would inherit that from this one.
+        let written = Command::new("sh")
+            .args(["-c", r#"printf '%s\n' "$1" >"$0" && chmod 700 "$0""#])
+            .arg(&program)
+            .arg("#!/bin/sh\necho username=x\necho \"password=$2-$6-$7\"")
+            .status();
+        assert!(written.expect("shell").success());
         let device = home.join("device.json");
         for _ in 0..2 {
             connect(&device, &program, "github", Some(home)).expect("connect");
