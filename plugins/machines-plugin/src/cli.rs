@@ -143,7 +143,8 @@ async fn run(command: Operation) -> Result<(), String> {
         }
         Operation::Shell { name } => attach(&providers, &name, true, None).await,
         Operation::Run { name, command } => {
-            attach(&providers, &name, false, Some(&command_line(&command))).await
+            let command = setup::login(&command_line(&command));
+            attach(&providers, &name, false, Some(&command)).await
         }
         Operation::Start { name, hours } => {
             let (provider, machine) = find(&providers, &name).await?;
