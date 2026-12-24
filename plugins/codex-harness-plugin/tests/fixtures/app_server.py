@@ -35,6 +35,9 @@ def marker(text="result-fixture-end", item_id="marker"):
 def completed(status="completed"):
     emit({"method": "turn/completed", "params": {"threadId": "native-thread", "turn": turn(status)}})
 
+with open("server.pid", "w", encoding="utf-8") as pid:
+    pid.write(str(os.getpid()))
+
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get("method")

@@ -1,5 +1,6 @@
 #![cfg(unix)]
 //! Behavioral offline subprocess tests. They never launch Codex or contact a provider.
+use bcode_codex_harness_plugin::CodexHarness;
 use bcode_codex_harness_plugin::{
     auth::CodexAuth,
     session::CodexSession,
@@ -1503,54 +1504,36 @@ fn queue_scope(
     }
 }
 
-fn invoke_plugin(
-    plugin: &bcode_codex_harness_plugin::CodexHarnessPlugin,
-    interface_id: &str,
-    operation: &str,
-    payload: Vec<u8>,
-) -> bcode_plugin_sdk::ServiceResponse {
-    use bcode_plugin_sdk::prelude::ConcurrentRustPlugin as _;
-    plugin.invoke_service_concurrent(bcode_plugin_sdk::NativeServiceContext {
+fn invocation() -> bcode_plugin_sdk::NativeServiceContext {
+    bcode_plugin_sdk::NativeServiceContext {
         plugin_id: "bcode.codex-harness".into(),
         request: bcode_plugin_sdk::ServiceRequest {
-            interface_id: interface_id.into(),
-            operation: operation.into(),
-            payload,
+            interface_id: String::new(),
+            operation: String::new(),
+            payload: Vec::new(),
         },
         config: bcode_plugin_sdk::PluginConfigContext::default(),
         events: bcode_plugin_sdk::ServiceEventEmitter::default(),
         cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
         bridge: bcode_plugin_sdk::ServiceBridge::default(),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-    })
+    }
 }
 
 fn invoke_harness(
-    plugin: &bcode_codex_harness_plugin::CodexHarnessPlugin,
+    harness: &CodexHarness,
     request: &bcode_harness_models::HarnessRequest,
 ) -> bcode_harness_models::HarnessServiceResponse {
-    let response = invoke_plugin(
-        plugin,
-        bcode_harness_models::contract::INTERFACE_ID_STR,
-        request.kind.operation().as_str(),
-        bcode_harness_models::encode_harness_request(request).unwrap(),
-    );
-    assert!(response.error.is_none(), "{:?}", response.error);
-    bcode_harness_models::decode_response_frame(&response.payload).unwrap()
+    harness.serve(request, &invocation()).unwrap()
 }
 
 fn invoke_tool_queue(
-    plugin: &bcode_codex_harness_plugin::CodexHarnessPlugin,
+    harness: &CodexHarness,
     request: &bcode_harness_models::ManagedToolQueueRequest,
 ) -> bcode_harness_models::ManagedToolQueueResponse {
-    let response = invoke_plugin(
-        plugin,
-        bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
-        request.operation(),
-        bcode_harness_models::encode_tool_queue_request(request).unwrap(),
-    );
-    assert!(response.error.is_none(), "{:?}", response.error);
-    bcode_harness_models::decode_response_frame(&response.payload).unwrap()
+    harness
+        .tool_queue(request.clone(), &invocation().cancellation)
+        .unwrap()
 }
 
 #[test]
@@ -1610,7 +1593,7 @@ fn thread_start_advertises_bridged_tools_with_parent_assistance_and_ephemeral_st
 }
 
 #[test]
-fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
+fn bridged_tool_call_end_to_end_via_the_tool_queue() {
     use bcode_harness_models::{
         HarnessInstance, HarnessObserveRequest, HarnessOpenRequest, HarnessRequest,
         HarnessRequestKind, HarnessServiceResponseKind, HarnessSessionTarget,
@@ -1618,7 +1601,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
         ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolResponse,
     };
     let (temp, launch) = fixture();
-    let plugin = bcode_codex_harness_plugin::CodexHarnessPlugin::default();
+    let harness = CodexHarness::default();
     let instance = HarnessInstance {
         instance_id: "codex-instance".into(),
         plugin_id: "bcode.codex-harness".into(),
@@ -1632,7 +1615,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
         },
     };
     let open = invoke_harness(
-        &plugin,
+        &harness,
         &HarnessRequest {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "req-open".into(),
@@ -1661,7 +1644,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
     let scope = queue_scope("bcode-session", 7, "bridge-e2e");
     assert_eq!(
         invoke_tool_queue(
-            &plugin,
+            &harness,
             &ManagedToolQueueRequest::Bind {
                 scope: scope.clone()
             }
@@ -1671,7 +1654,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
     // Wrong generation is rejected.
     assert_eq!(
         invoke_tool_queue(
-            &plugin,
+            &harness,
             &ManagedToolQueueRequest::Bind {
                 scope: queue_scope("bcode-session", 8, "bridge-wrong-gen"),
             },
@@ -1680,7 +1663,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
     );
 
     let submit = invoke_harness(
-        &plugin,
+        &harness,
         &HarnessRequest {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: "req-submit".into(),
@@ -1712,7 +1695,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
     let prepare = loop {
         assert!(Instant::now() < deadline, "timed out waiting for Prepare");
         let obs = invoke_harness(
-            &plugin,
+            &harness,
             &HarnessRequest {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: format!("req-obs-{}", all_observations.len()),
@@ -1735,7 +1718,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
             all_observations.extend(page.observations);
         }
         if let ManagedToolQueueResponse::Requests { mut requests } = invoke_tool_queue(
-            &plugin,
+            &harness,
             &ManagedToolQueueRequest::Drain {
                 scope: scope.clone(),
             },
@@ -1767,7 +1750,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
     let prep_hash = "c".repeat(64);
     assert_eq!(
         invoke_tool_queue(
-            &plugin,
+            &harness,
             &ManagedToolQueueRequest::Complete {
                 scope: scope.clone(),
                 response: ManagedToolResponse {
@@ -1784,7 +1767,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
     );
 
     let ManagedToolQueueResponse::Requests { mut requests } = invoke_tool_queue(
-        &plugin,
+        &harness,
         &ManagedToolQueueRequest::Drain {
             scope: scope.clone(),
         },
@@ -1803,7 +1786,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
 
     assert_eq!(
         invoke_tool_queue(
-            &plugin,
+            &harness,
             &ManagedToolQueueRequest::Complete {
                 scope: scope.clone(),
                 response: ManagedToolResponse {
@@ -1824,7 +1807,7 @@ fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
     let mut terminal = false;
     while Instant::now() < deadline && !terminal {
         let obs = invoke_harness(
-            &plugin,
+            &harness,
             &HarnessRequest {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id: format!("req-obs-end-{}", all_observations.len()),
@@ -2279,4 +2262,64 @@ fn server_request_resolved_and_turn_interrupt_clean_up_pending_bridged_calls() {
         );
         assert_eq!(session.drain_tool_queue(&scope).unwrap(), Vec::new());
     }
+}
+
+#[test]
+fn a_release_ends_the_native_process() {
+    use bcode_harness_models::{
+        HarnessInstance, HarnessOpenRequest, HarnessRequest, HarnessRequestKind,
+        HarnessServiceResponseKind,
+    };
+    let (temp, launch) = fixture();
+    let namespace = launch.codex_home.to_string_lossy().into_owned();
+    let harness = CodexHarness::default();
+    let opened = invoke_harness(
+        &harness,
+        &HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "open".into(),
+            instance: HarnessInstance {
+                instance_id: "codex-instance".into(),
+                plugin_id: "bcode.codex-harness".into(),
+                executable: launch.executable.to_string_lossy().into_owned(),
+                config_namespace: namespace.clone(),
+                auth: HarnessAuthBinding {
+                    provider_id: "bcode.codex".into(),
+                    profile: "native".into(),
+                    credential_namespace: namespace,
+                    custody: AuthCustodyMode::NativeManaged,
+                },
+            },
+            kind: HarnessRequestKind::Open {
+                request: HarnessOpenRequest {
+                    context: None,
+                    open_id: "open-1".into(),
+                    session_id: "bcode-session".into(),
+                    generation: 7,
+                    working_directory: temp.path().to_string_lossy().into_owned(),
+                    resume: None,
+                    parent_assistance: None,
+                    bridged_tools: Vec::new(),
+                },
+            },
+        },
+    );
+    assert!(matches!(
+        opened.kind,
+        HarnessServiceResponseKind::Opened { .. }
+    ));
+    let pid = std::fs::read_to_string(temp.path().join("server.pid")).unwrap();
+    assert!(is_running(&pid));
+    harness.release();
+    assert!(!is_running(&pid), "the native process outlived the release");
+}
+
+/// Whether a process, running or not yet reaped, has the id `pid`.
+fn is_running(pid: &str) -> bool {
+    std::process::Command::new("sh")
+        .args(["-c", "kill -0 \"$1\"", "sh", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
 }

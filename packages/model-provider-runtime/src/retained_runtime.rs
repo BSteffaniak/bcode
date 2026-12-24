@@ -86,6 +86,34 @@ impl RetainedRuntime {
             None => Ok(()),
         }
     }
+
+    /// Run `work`, which ends what the plugin's operations left behind, on a started runtime,
+    /// then [`Self::release`] it.
+    ///
+    /// No runtime is started for it: a plugin that never ran an operation left nothing behind,
+    /// and an earlier release already ran its work.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::run_blocking`] and [`Self::release`]. The runtime is
+    /// released even when `work` panicked.
+    pub async fn release_after(
+        &self,
+        work: impl FnOnce() + Send + 'static,
+        timeout: Duration,
+    ) -> Result<(), ProviderRuntimeError> {
+        *self.released.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        let ended = if self.runtime.get().is_some() {
+            match self.run_blocking(work).await {
+                Err(ProviderRuntimeError::ShuttingDown) => Ok(()),
+                ended => ended,
+            }
+        } else {
+            Ok(())
+        };
+        self.release(timeout).await?;
+        ended
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +180,37 @@ mod tests {
             retained.get(),
             Err(ProviderRuntimeError::ShuttingDown)
         ));
+    }
+
+    #[test]
+    fn a_release_ends_what_operations_left_behind_once_and_starts_nothing() {
+        let ends = std::sync::Arc::new(AtomicUsize::new(0));
+        let end = || {
+            let ends = std::sync::Arc::clone(&ends);
+            move || {
+                ends.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let unused = RetainedRuntime::starting_with(unexpected);
+        host().block_on(unused.release_after(end(), WAIT)).unwrap();
+        assert_eq!(ends.load(Ordering::SeqCst), 0);
+        let used = RetainedRuntime::default();
+        host().block_on(async {
+            used.run_blocking(|| ()).await.unwrap();
+            used.release_after(end(), WAIT).await.unwrap();
+            used.release_after(end(), WAIT).await.unwrap();
+        });
+        assert_eq!(ends.load(Ordering::SeqCst), 1);
+        let failing = RetainedRuntime::default();
+        host().block_on(async {
+            failing.run_blocking(|| ()).await.unwrap();
+            let failed = failing
+                .release_after(|| panic!("a failing end"), WAIT)
+                .await;
+            assert!(matches!(failed, Err(ProviderRuntimeError::TaskDropped)));
+            let refused = failing.run_blocking(|| ()).await;
+            assert!(matches!(refused, Err(ProviderRuntimeError::ShuttingDown)));
+        });
     }
 
     #[test]

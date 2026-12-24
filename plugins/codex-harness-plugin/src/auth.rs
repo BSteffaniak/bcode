@@ -22,6 +22,11 @@ pub struct CodexAuth {
     ephemeral_verified: bool,
 }
 impl CodexAuth {
+    /// Flag set once the login's native process has been physically reaped.
+    pub(crate) fn reap_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.server.reap_flag()
+    }
+
     /// Start native auth inspection in an explicitly admitted namespace.
     ///
     /// # Errors

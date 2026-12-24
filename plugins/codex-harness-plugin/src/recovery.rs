@@ -7,60 +7,30 @@ use bcode_harness_models::{
     HARNESS_RECOVERY_SCHEMA_VERSION, HARNESS_SCHEMA_VERSION, HarnessControlRequest,
     HarnessInstance, HarnessOpenRequest, HarnessRecoveryRequest, HarnessRecoveryRequestKind,
     HarnessRecoveryResponse, HarnessRecoveryResponseKind, HarnessRequest, HarnessRequestKind,
-    HarnessSessionTarget, MAX_HARNESS_ID_BYTES, MAX_HARNESS_WIRE_BYTES,
+    HarnessSessionTarget,
 };
-use bcode_plugin_sdk::prelude::{NativeServiceContext, ServiceResponse};
-use std::sync::atomic::Ordering;
+use bcode_plugin_sdk::NativeServiceContext;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Bounded wait for the supervisor to reap a just-released native process.
-const REAP_WAIT: Duration = Duration::from_secs(3);
+pub const REAP_WAIT: Duration = Duration::from_secs(3);
 
 impl PluginState {
-    pub(crate) fn recovery_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        self.recovery_evidence(context).map_or_else(
-            |_| {
-                ServiceResponse::error(
-                    "recovery_unavailable",
-                    "Exact recovery evidence unavailable",
-                )
-            },
-            |response| {
-                bcode_plugin_sdk::harness::harness_frame(&response).unwrap_or_else(|_| {
-                    ServiceResponse::error("invalid_response", "Recovery response encoding failed")
-                })
-            },
-        )
-    }
-
-    fn recovery_evidence(
+    pub(crate) fn recovery_evidence(
         &self,
+        operation: &str,
+        request: HarnessRecoveryRequest,
         context: &NativeServiceContext,
     ) -> Result<HarnessRecoveryResponse, CodexError> {
-        if context.request.payload.len() > MAX_HARNESS_WIRE_BYTES {
-            return Err(CodexError::Bounds);
-        }
-        let request: HarnessRecoveryRequest = bcode_harness_models::decode_recovery_request(
-            &context.request.operation,
-            &context.request.payload,
-        )
-        .map_err(|_| CodexError::Protocol)?;
-        if request.schema_version != HARNESS_RECOVERY_SCHEMA_VERSION
-            || request.request_id.trim().is_empty()
-            || request.request_id.len() > MAX_HARNESS_ID_BYTES
-            || request.instance.plugin_id != PLUGIN_ID
-        {
+        if request.validate().is_err() || request.instance.plugin_id != PLUGIN_ID {
             return Err(CodexError::Protocol);
         }
-        request
-            .instance
-            .validate()
-            .map_err(|_| CodexError::Configuration)?;
         let configuration = Config::from_context(context)?;
         configuration.validate_instance(&request.instance)?;
         let kind = match request.kind {
             HarnessRecoveryRequestKind::PrepareResume { request: open } => {
-                if context.request.operation != "prepare_resume" {
+                if operation != "prepare_resume" {
                     return Err(CodexError::Protocol);
                 }
                 let expected = configuration
@@ -71,7 +41,7 @@ impl PluginState {
                 HarnessRecoveryResponseKind::ResumeValidated { request: open }
             }
             HarnessRecoveryRequestKind::ReleaseTransport { request: control } => {
-                if context.request.operation != "release_transport" {
+                if operation != "release_transport" {
                     return Err(CodexError::Protocol);
                 }
                 let HarnessSessionTarget::Confirmed { session: binding } = &control.target else {
@@ -114,14 +84,22 @@ fn validate_release(
     if close != requested {
         return Err(CodexError::Uncertain);
     }
-    let deadline = Instant::now() + REAP_WAIT;
+    if wait_reaped(reaped, Instant::now() + REAP_WAIT) {
+        Ok(())
+    } else {
+        Err(CodexError::Uncertain)
+    }
+}
+
+/// Whether the supervisor reaped the process of `reaped` by `deadline`.
+pub fn wait_reaped(reaped: &AtomicBool, deadline: Instant) -> bool {
     while !reaped.load(Ordering::SeqCst) {
         if Instant::now() >= deadline {
-            return Err(CodexError::Uncertain);
+            return false;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
+    true
 }
 
 /// Whether a binding's recorded native version may be resumed.
