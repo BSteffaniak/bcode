@@ -5,6 +5,7 @@ description = "Session import plugin contract types for bcode"
 edition     = { workspace = true }
 keywords    = ["bcode", "session", "import"]
 license     = { workspace = true }
+links       = "bcode_session_import"
 name        = "bcode_session_import"
 readme      = { workspace = true }
 repository  = { workspace = true }

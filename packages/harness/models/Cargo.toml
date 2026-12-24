@@ -5,6 +5,7 @@ description = "Portable versioned managed execution harness contracts"
 edition     = { workspace = true }
 keywords    = ["bcode", "harness", "session"]
 license     = { workspace = true }
+links       = "bcode_harness_models"
 name        = "bcode_harness_models"
 readme      = { workspace = true }
 repository  = { workspace = true }

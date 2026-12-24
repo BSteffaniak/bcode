@@ -5,6 +5,7 @@ description = "Catalog, run list and run view data the bcode workflow UI exchang
 edition     = { workspace = true }
 keywords    = ["bcode", "workflow"]
 license     = { workspace = true }
+links       = "bcode_workflow_ui_models"
 name        = "bcode_workflow_ui_models"
 readme      = { workspace = true }
 repository  = { workspace = true }

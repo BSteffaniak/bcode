@@ -5,6 +5,7 @@ description = "Portable provider authentication contracts for bcode"
 edition     = { workspace = true }
 keywords    = ["auth", "bcode", "models", "plugin"]
 license     = { workspace = true }
+links       = "bcode_provider_auth_models"
 name        = "bcode_provider_auth_models"
 readme      = { workspace = true }
 repository  = { workspace = true }

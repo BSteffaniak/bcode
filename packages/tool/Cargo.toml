@@ -5,6 +5,7 @@ description = "Model-callable tool contract types for bcode"
 edition     = { workspace = true }
 keywords    = ["bcode", "tool", "plugin"]
 license     = { workspace = true }
+links       = "bcode_tool"
 name        = "bcode_tool"
 readme      = { workspace = true }
 repository  = { workspace = true }

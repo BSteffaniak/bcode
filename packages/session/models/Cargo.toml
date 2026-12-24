@@ -5,6 +5,7 @@ description = "Session protocol models for bcode"
 edition     = { workspace = true }
 keywords    = ["bcode", "session", "models"]
 license     = { workspace = true }
+links       = "bcode_session_models"
 name        = "bcode_session_models"
 readme      = { workspace = true }
 repository  = { workspace = true }

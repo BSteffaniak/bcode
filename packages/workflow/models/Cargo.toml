@@ -5,6 +5,7 @@ description = "Portable workflow definitions, durable records and run projection
 edition     = { workspace = true }
 keywords    = ["bcode", "workflow"]
 license     = { workspace = true }
+links       = "bcode_workflow_models"
 name        = "bcode_workflow_models"
 readme      = { workspace = true }
 repository  = { workspace = true }

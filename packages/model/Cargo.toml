@@ -5,6 +5,7 @@ description = "Model provider contract types for bcode"
 edition     = { workspace = true }
 keywords    = ["bcode", "model", "provider"]
 license     = { workspace = true }
+links       = "bcode_model"
 name        = "bcode_model"
 readme      = { workspace = true }
 repository  = { workspace = true }

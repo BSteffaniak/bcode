@@ -10,6 +10,11 @@
 //! compiled against its own imports, and the generated module's `SERVICE_PACKAGES` carries
 //! every package the contract reaches.
 //!
+//! No crate reads another crate's directory by a guessed path, so each one builds from its own
+//! packaged sources (a vendored build unpacks every crate on its own). The crate that owns an
+//! importable schema publishes the schema's path, and the paths of the schemas it imports, as
+//! `links` metadata; Cargo passes them to the build scripts of its direct dependents.
+//!
 //! Panics are the error channel: a build script fails the build by panicking.
 
 use std::collections::BTreeMap;
@@ -19,72 +24,72 @@ use std::path::{Path, PathBuf};
 use bmux_plugin_schema::ast::Schema;
 use bmux_plugin_schema::codegen_rust::{ImportInfo, ImportMap};
 
-/// BPDL packages other contracts import: package id, schema path from the workspace root,
-/// and the Rust path of the module its owning crate generates it into.
+/// BPDL packages other contracts import: package id, schema path within the owning crate, and
+/// the Rust path of the module that crate generates it into.
+///
+/// The Rust path names the owning crate, whose manifest must set `links` (to its package name).
+/// A contract crate importing one depends on that crate directly (as it must anyway, to name
+/// the generated types).
 pub const IMPORTABLE: &[(&str, &str, &str)] = &[
     (
         "bcode.harness",
-        "packages/harness/models/bpdl/harness.bpdl",
+        "bpdl/harness.bpdl",
         "::bcode_harness_models::bpdl",
     ),
     (
         "bcode.judgement",
-        "packages/model/bpdl/judgement.bpdl",
+        "bpdl/judgement.bpdl",
         "::bcode_model::judgement_bpdl",
     ),
     (
         "bcode.model_provider",
-        "packages/model/bpdl/model-provider.bpdl",
+        "bpdl/model-provider.bpdl",
         "::bcode_model::bpdl",
     ),
     (
         "bcode.native_delegation",
-        "packages/session/models/bpdl/native-delegation.bpdl",
+        "bpdl/native-delegation.bpdl",
         "::bcode_session_models::native_delegation_bpdl",
     ),
     (
         "bcode.provider_auth",
-        "packages/provider-auth/models/bpdl/provider-auth.bpdl",
+        "bpdl/provider-auth.bpdl",
         "::bcode_provider_auth_models::provider_auth_bpdl",
     ),
     (
         "bcode.provider_auth_managed",
-        "packages/provider-auth/models/bpdl/managed-auth.bpdl",
+        "bpdl/managed-auth.bpdl",
         "::bcode_provider_auth_models::managed::bpdl",
     ),
     (
         "bcode.session_import",
-        "packages/session-import/bpdl/session-import.bpdl",
+        "bpdl/session-import.bpdl",
         "::bcode_session_import::bpdl",
     ),
     (
         "bcode.session_models",
-        "packages/session/models/bpdl/provider-output.bpdl",
+        "bpdl/provider-output.bpdl",
         "::bcode_session_models::bpdl",
     ),
     (
         "bcode.shell_command_analysis",
-        "packages/shell-command-analysis/models/bpdl/shell-command-analysis.bpdl",
+        "bpdl/shell-command-analysis.bpdl",
         "::bcode_shell_command_analysis_models::bpdl",
     ),
-    (
-        "bcode.tool",
-        "packages/tool/bpdl/tool.bpdl",
-        "::bcode_tool::bpdl",
-    ),
+    ("bcode.tool", "bpdl/tool.bpdl", "::bcode_tool::bpdl"),
     (
         "bcode.tui_visual_adapter",
-        "packages/plugin/models/bpdl/tui-visual-adapter.bpdl",
+        "bpdl/tui-visual-adapter.bpdl",
         "::bcode_plugin_models::tui_visual::bpdl",
     ),
     (
         "bcode.workflow_contracts",
-        "packages/workflow/models/bpdl/workflow-contracts.bpdl",
+        "bpdl/workflow-contracts.bpdl",
         "::bcode_workflow_models::bpdl",
     ),
     (
         "bcode.workflow_ui",
-        "packages/workflow-ui/models/bpdl/workflow-ui.bpdl",
+        "bpdl/workflow-ui.bpdl",
         "::bcode_workflow_ui_models::bpdl",
     ),
 ];
@@ -114,10 +119,25 @@ pub const BMUX_IMPORTABLE: &[(&str, &str, &str)] = &[(
 /// # Panics
 ///
 /// When a schema cannot be read or does not compile, an import is in neither
-/// [`IMPORTABLE`] nor [`BMUX_IMPORTABLE`], or the output cannot be written.
+/// [`IMPORTABLE`] nor [`BMUX_IMPORTABLE`] or is owned by a crate the caller does not depend
+/// on, the calling crate owns an importable schema without setting `links`, or the output
+/// cannot be written.
 pub fn generate(schema_path: &str, output: &str) {
-    let mut resolver = Resolver::default();
-    let (schema, imports) = resolver.load(Path::new(schema_path));
+    let mut resolver = Resolver::from_environment();
+    let path = resolver.manifest_dir.join(schema_path);
+    let (schema, imports) = resolver.load(&path);
+    let published = resolver.published(&schema.plugin.plugin_id, &path);
+    assert!(
+        published.is_empty() || std::env::var_os("CARGO_MANIFEST_LINKS").is_some(),
+        "{} owns the importable BPDL package {}: set `links = \"{}\"` in its [package], so the \
+         crates importing it learn the schema's path",
+        resolver.crate_name,
+        schema.plugin.plugin_id,
+        resolver.crate_name,
+    );
+    for (key, path) in published {
+        println!("cargo::metadata={key}={}", path.display());
+    }
     let browser =
         std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|architecture| architecture == "wasm32");
     let mut generated = if browser {
@@ -126,7 +146,7 @@ pub fn generate(schema_path: &str, output: &str) {
         bmux_plugin_schema::codegen_rust::emit_with_imports(&schema, &imports)
     };
     let packages =
-        std::iter::once(&schema).chain(resolver.reached.iter().map(|(_, schema)| schema));
+        std::iter::once(&schema).chain(resolver.reached.iter().map(|reached| &reached.schema));
     let _ = write!(
         generated,
         "\n/// The contract's lowered BPDL packages, its own first, without documentation.\n\
@@ -138,26 +158,115 @@ pub fn generate(schema_path: &str, output: &str) {
         .unwrap_or_else(|error| panic!("write generated {output}: {error}"));
 }
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+/// The metadata key naming where a package's schema is, as dependents' build scripts see it
+/// after `DEP_<LINKS>_`.
+fn metadata_key(package: &str) -> String {
+    format!(
+        "BPDL_{}",
+        package.replace(['.', '-'], "_").to_ascii_uppercase()
+    )
 }
 
-/// Where an importable schema's source comes from.
-enum Source {
-    /// A Bcode schema: its path from the workspace root.
-    Workspace(&'static str),
-    /// A BMUX schema: the build-script variable naming the path its owning crate publishes.
-    Dependency(&'static str),
+/// The crate an [`IMPORTABLE`] Rust path belongs to.
+fn owner(crate_path: &str) -> &str {
+    let path = crate_path.trim_start_matches("::");
+    path.split_once("::").map_or(path, |(owner, _)| owner)
+}
+
+/// An imported package: its id, where its schema is, and the compiled schema.
+struct Reached {
+    package: String,
+    path: PathBuf,
+    schema: Schema,
 }
 
 /// Compiles schemas with their imports, remembering every imported package once, in the
 /// order first reached.
-#[derive(Default)]
 struct Resolver {
-    reached: Vec<(String, Schema)>,
+    /// The crate whose build script runs, and its directory.
+    crate_name: String,
+    manifest_dir: PathBuf,
+    /// Schemas the crate's dependencies publish, by [`metadata_key`].
+    dependencies: BTreeMap<String, PathBuf>,
+    reached: Vec<Reached>,
 }
 
 impl Resolver {
+    /// The resolver of the running build script.
+    fn from_environment() -> Self {
+        let dependencies = std::env::vars_os()
+            .filter_map(|(name, path)| {
+                let name = name.into_string().ok()?;
+                let (_, package) = name.strip_prefix("DEP_")?.split_once("_BPDL_")?;
+                Some((format!("BPDL_{package}"), PathBuf::from(path)))
+            })
+            .collect();
+        Self {
+            crate_name: std::env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME is set"),
+            manifest_dir: std::env::var_os("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set")
+                .into(),
+            dependencies,
+            reached: Vec::new(),
+        }
+    }
+
+    /// The metadata this crate publishes for `package`, just loaded from `path`: the paths of
+    /// its schema and of every schema it reaches, when the crate owns it and others import it.
+    fn published(&self, package: &str, path: &Path) -> Vec<(String, PathBuf)> {
+        let owned = IMPORTABLE
+            .iter()
+            .any(|(id, _, crate_path)| *id == package && owner(crate_path) == self.crate_name);
+        if !owned {
+            return Vec::new();
+        }
+        std::iter::once((metadata_key(package), path.to_owned()))
+            .chain(
+                self.reached
+                    .iter()
+                    .map(|reached| (metadata_key(&reached.package), reached.path.clone())),
+            )
+            .collect()
+    }
+
+    /// Where the schema of an importable package is, and the Rust path of its module.
+    fn locate(&self, package: &str) -> (PathBuf, &'static str) {
+        if let Some((_, schema, crate_path)) = IMPORTABLE.iter().find(|(id, _, _)| *id == package) {
+            let owner = owner(crate_path);
+            let path = if owner == self.crate_name {
+                self.manifest_dir.join(schema)
+            } else {
+                self.dependencies
+                    .get(&metadata_key(package))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "BPDL package {package}: no dependency of {} publishes its schema; \
+                             {} must depend on {owner}, which owns it",
+                            self.crate_name, self.crate_name
+                        )
+                    })
+                    .clone()
+            };
+            return (path, crate_path);
+        }
+        let Some((_, variable, crate_path)) =
+            BMUX_IMPORTABLE.iter().find(|(id, _, _)| *id == package)
+        else {
+            panic!(
+                "BPDL package {package} is not importable; add it to \
+                 bcode_bpdl_build::IMPORTABLE (or BMUX_IMPORTABLE for a BMUX crate's)"
+            )
+        };
+        println!("cargo:rerun-if-env-changed={variable}");
+        let path = std::env::var_os(variable).unwrap_or_else(|| {
+            panic!(
+                "BPDL package {package}: {variable} is not set; the importing crate \
+                 must depend on the crate that owns it"
+            )
+        });
+        (path.into(), crate_path)
+    }
+
     /// Compile the schema at `path` against its imports, and the import map its code is
     /// generated with.
     fn load(&mut self, path: &Path) -> (Schema, ImportMap) {
@@ -185,37 +294,20 @@ impl Resolver {
     }
 
     fn import(&mut self, package: &str) -> (Schema, &'static str) {
-        let bcode = IMPORTABLE
+        let (path, crate_path) = self.locate(package);
+        if let Some(reached) = self
+            .reached
             .iter()
-            .find(|(id, _, _)| *id == package)
-            .map(|(_, path, crate_path)| (Source::Workspace(path), *crate_path));
-        let bmux = BMUX_IMPORTABLE
-            .iter()
-            .find(|(id, _, _)| *id == package)
-            .map(|(_, variable, crate_path)| (Source::Dependency(variable), *crate_path));
-        let Some((source, crate_path)) = bcode.or(bmux) else {
-            panic!(
-                "BPDL package {package} is not importable; add it to \
-                 bcode_bpdl_build::IMPORTABLE (or BMUX_IMPORTABLE for a BMUX crate's)"
-            )
-        };
-        if let Some((_, schema)) = self.reached.iter().find(|(id, _)| id == package) {
-            return (schema.clone(), crate_path);
+            .find(|reached| reached.package == package)
+        {
+            return (reached.schema.clone(), crate_path);
         }
-        let (schema, _) = match source {
-            Source::Workspace(path) => self.load(&workspace_root().join(path)),
-            Source::Dependency(variable) => {
-                println!("cargo:rerun-if-env-changed={variable}");
-                let path = std::env::var_os(variable).unwrap_or_else(|| {
-                    panic!(
-                        "BPDL package {package}: {variable} is not set; the importing crate \
-                         must depend on the crate that owns it"
-                    )
-                });
-                self.load(Path::new(&path))
-            }
-        };
-        self.reached.push((package.to_owned(), schema.clone()));
+        let (schema, _) = self.load(&path);
+        self.reached.push(Reached {
+            package: package.to_owned(),
+            path,
+            schema: schema.clone(),
+        });
         (schema, crate_path)
     }
 }
@@ -244,4 +336,101 @@ fn service_packages<'a>(schemas: impl IntoIterator<Item = &'a Schema>) -> String
     let mut packages = serde_json::to_value(packages).expect("lowered packages serialize");
     without_docs(&mut packages);
     packages.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A build script's resolver for `crate_name` at `manifest_dir`, seeing what its direct
+    /// `dependencies` published.
+    fn resolver(
+        crate_name: &str,
+        manifest_dir: &Path,
+        dependencies: &[Vec<(String, PathBuf)>],
+    ) -> Resolver {
+        Resolver {
+            crate_name: crate_name.to_owned(),
+            manifest_dir: manifest_dir.to_owned(),
+            dependencies: dependencies.iter().flatten().cloned().collect(),
+            reached: Vec::new(),
+        }
+    }
+
+    /// What `crate_name`, unpacked alone at `manifest_dir`, publishes for `package`.
+    fn publish(
+        crate_name: &str,
+        manifest_dir: &Path,
+        package: &str,
+        source: &str,
+        dependencies: &[Vec<(String, PathBuf)>],
+    ) -> Vec<(String, PathBuf)> {
+        let (_, file, _) = IMPORTABLE.iter().find(|(id, _, _)| *id == package).unwrap();
+        let path = manifest_dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+        let mut resolver = resolver(crate_name, manifest_dir, dependencies);
+        let (schema, _) = resolver.load(&path);
+        resolver.published(&schema.plugin.plugin_id, &path)
+    }
+
+    /// Crates unpacked in unrelated directories, as vendoring does, import each other's
+    /// schemas, and an owner passes on the ones its own schema reaches.
+    #[test]
+    fn imports_resolve_through_what_dependencies_publish() {
+        let vendor = tempfile::tempdir().unwrap();
+        let session = publish(
+            "bcode_session_models",
+            &vendor.path().join("session"),
+            "bcode.session_models",
+            "plugin bcode.session_models version 1;\n",
+            &[],
+        );
+        let import = publish(
+            "bcode_session_import",
+            &vendor.path().join("import"),
+            "bcode.session_import",
+            "plugin bcode.session_import version 1;\n",
+            &[],
+        );
+        let model = publish(
+            "bcode_model",
+            &vendor.path().join("model"),
+            "bcode.model_provider",
+            "plugin bcode.model_provider version 1;\n\
+             import session = bcode.session_models;\n\
+             import history = bcode.session_import;\n",
+            &[session, import],
+        );
+        let importer = vendor.path().join("importer.bpdl");
+        std::fs::write(
+            &importer,
+            "plugin bcode.importer version 1;\nimport model = bcode.model_provider;\n",
+        )
+        .unwrap();
+        // Only the model crate is a direct dependency.
+        let mut resolver = resolver("bcode_importer", vendor.path(), &[model]);
+        let (_, imports) = resolver.load(&importer);
+        assert_eq!(imports["model"].crate_path, "::bcode_model::bpdl");
+        let reached: Vec<_> = resolver
+            .reached
+            .iter()
+            .map(|reached| reached.package.as_str())
+            .collect();
+        assert_eq!(
+            reached,
+            [
+                "bcode.session_models",
+                "bcode.session_import",
+                "bcode.model_provider"
+            ]
+        );
+        assert_eq!(resolver.published("bcode.importer", &importer), []);
+    }
+
+    #[test]
+    #[should_panic(expected = "bcode_importer must depend on bcode_tool")]
+    fn an_import_no_dependency_publishes_names_the_missing_dependency() {
+        let _ = resolver("bcode_importer", Path::new("."), &[]).locate("bcode.tool");
+    }
 }

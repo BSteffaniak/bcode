@@ -5,6 +5,7 @@ description = "Portable plugin discovery metadata for bcode"
 edition     = { workspace = true }
 keywords    = ["bcode", "plugin", "metadata"]
 license     = { workspace = true }
+links       = "bcode_plugin_models"
 name        = "bcode_plugin_models"
 readme      = { workspace = true }
 repository  = { workspace = true }

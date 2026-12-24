@@ -5,6 +5,7 @@ description = "Owned shell command analysis contract types for Bcode"
 edition     = { workspace = true }
 keywords    = ["bcode", "policy", "shell", "syntax"]
 license     = { workspace = true }
+links       = "bcode_shell_command_analysis_models"
 name        = "bcode_shell_command_analysis_models"
 readme      = { workspace = true }
 repository  = { workspace = true }
