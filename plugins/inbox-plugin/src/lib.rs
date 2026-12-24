@@ -27,13 +27,19 @@ pub use error::InboxError;
 
 pub use bcode_inbox_plugin_models as models;
 
+use bcode_command::contract::v1::Commands;
 use bcode_command::{
-    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
 };
-use bcode_inbox_plugin_models::{INBOX_PLUGIN_ID, INBOX_SURFACE_KIND, contract};
-use bcode_plugin_sdk::prelude::*;
+use bcode_inbox_plugin_models::{
+    INBOX_PLUGIN_ID, INBOX_SURFACE_KIND, InboxSummary, SummaryRequest, contract,
+};
+use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::activation::{self, ActivationContributions};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 /// The command `/inbox` (and the palette's "Inbox: Open") runs.
 pub const OPEN_COMMAND: &str = bcode_inbox_plugin_models::INBOX_OPEN_COMMAND;
@@ -46,32 +52,58 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 
 /// The inbox plugin.
 #[derive(Default)]
-pub struct InboxPlugin;
+pub struct InboxPlugin {
+    runtime: RetainedRuntime,
+}
 
-impl RustPlugin for InboxPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
+impl Plugin for InboxPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn Commands>()
+            .provide::<dyn contract::v1::Inbox>()
+            .extend::<activation::point::Point>();
     }
 
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        registrar
-            .register(&open_command())
-            .map_err(|error| PluginError::failed(error.to_string()))
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
+    }
+}
+
+impl activation::point::Behavior for InboxPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[open_command()], &[]))
+    }
+}
+
+impl Commands for InboxPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "inbox commands are contributed, not listed",
+        )))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if command_service::is_command_request(&context.request) {
-            return command_service::serve(&context.request, |request| {
-                Ok(invoke_command(&request))
-            });
-        }
-        if context.request.interface_id == contract::INTERFACE_ID_STR {
-            return service::invoke(&context.request);
-        }
-        ServiceResponse::error(
-            "unsupported_interface",
-            "unsupported inbox plugin service interface",
-        )
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(Ok(invoke_command(&request)))
+    }
+}
+
+impl contract::v1::Inbox for InboxPlugin {
+    fn summary(
+        &self,
+        _cx: &Call,
+        request: SummaryRequest,
+    ) -> impl Future<Output = author::Result<InboxSummary>> + Send {
+        service::summary(&self.runtime, request)
     }
 }
 
@@ -136,34 +168,23 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(tui::tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
-    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-        contract::INTERFACE_ID,
-        contract::SERVICE_CONTRACT,
-        bcode_inbox_plugin_models::bpdl::SERVICE_PACKAGES,
-    ))
 }
 
-bcode_plugin_sdk::define_plugin!(
-    serial InboxPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+bcode_plugin_sdk::declared_plugin!(
+    InboxPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            contract::SERVICE_DESCRIPTOR,
+            bcode_inbox_plugin_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );
-
-/// Bind host-authorized invocation capabilities to the shared definition.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_registrations::<InboxPlugin>(
-        plugin_definition().metadata,
-        product_registrations(),
-        host,
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -175,7 +196,7 @@ mod tests {
         let command = open_command();
         assert_eq!(command.slash.as_ref().unwrap().name, "inbox");
         // The host runs `/inbox` even from a session whose working directory is gone, as it
-        // reads the declaration the registrar delivers.
+        // reads the declaration the plugin contributes.
         let delivered: CommandContribution =
             serde_json::from_value(serde_json::to_value(&command).unwrap()).unwrap();
         assert_eq!(
@@ -195,22 +216,7 @@ mod tests {
                 std::path::Path::new("/tmp"),
             )),
         };
-        let mut plugin = InboxPlugin;
-        let response = plugin.invoke_service(NativeServiceContext {
-            plugin_id: INBOX_PLUGIN_ID.to_owned(),
-            request: command_service::invoke_request(request).unwrap(),
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: ServiceBridge::new(
-                None,
-                std::ptr::null_mut(),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            ),
-            transient_progress_limits: TransientProgressLimits::default(),
-        });
-        assert!(response.error.is_none());
-        let response = command_service::decode_response(&response.payload).unwrap();
+        let response = invoke_command(&request);
         assert_eq!(
             response.effects,
             [CommandEffect::OpenPluginSurface {

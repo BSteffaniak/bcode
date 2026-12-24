@@ -14,17 +14,19 @@ version     = { workspace = true }
 crate-type = ["rlib"]
 
 [dependencies]
-async-trait                  = { workspace = true }
-bcode_client                 = { workspace = true }
-bcode_command                = { workspace = true }
-bcode_config                 = { workspace = true }
-bcode_inbox_plugin_models    = { workspace = true }
-bcode_ipc                    = { workspace = true }
-bcode_plugin_sdk             = { workspace = true, features = ["tui"] }
-bcode_session_models         = { workspace = true }
+async-trait = { workspace = true }
+bcode_client = { workspace = true }
+bcode_command = { workspace = true }
+bcode_config = { workspace = true }
+bcode_inbox_plugin_models = { workspace = true }
+bcode_ipc = { workspace = true }
+bcode_model_provider_runtime = { workspace = true }
+bcode_plugin_sdk = { workspace = true, features = ["tui"] }
+bcode_session_models = { workspace = true }
 bcode_workflow_plugin_models = { workspace = true }
-bmux_keyboard                = { workspace = true }
-bmux_tui                     = { workspace = true }
+bmux_keyboard = { workspace = true }
+bmux_plugin_sdk = { workspace = true }
+bmux_tui = { workspace = true }
 bmux_tui_components = { workspace = true, features = [
     "empty-state",
     "key-hint-bar",
