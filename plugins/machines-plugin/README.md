@@ -1,8 +1,10 @@
 # Machines
 
 `bcode machine` runs Bcode on remote machines. It is the same for every service: a plugin that
-serves `machine-provider/v1` adds its machines here. [boat.dev](../boat-plugin/README.md) is
-bundled. Both plugins can be disabled, and nothing else depends on them.
+serves `machine-provider/v1` adds its machines here. Bundled are
+[boat.dev](../boat-plugin/README.md), [GitHub Actions](../github-machines-plugin/README.md) and
+[computers you reach over SSH](../ssh-plugin/README.md). Each plugin can be disabled, and nothing
+else depends on them.
 
 ```text
 bcode machine create work            # create, wait, set up
@@ -16,14 +18,23 @@ bcode machine extend work --hours 4
 bcode machine stop work              # keeps the disk
 bcode machine start work
 bcode machine delete work
+
+bcode machine add user@host          # a computer you already have, over SSH
 ```
 
 Any number of machines can run at once. What an agent does there, including how it uses Git, is
 decided by its instructions and that machine's Bcode permissions. This plugin prescribes nothing.
 
-A machine that comes without Bcode gets it in `create` and `setup`: the published Linux release of
+A machine that comes without Bcode gets it in `create` and `setup`: the published release of
 your version, checked against its checksum, or the newest release when yours is not published. To use
 your own build instead, set `bcode` below to a Linux program or release archive.
+
+## Computers you already have
+
+`add` takes whatever `ssh` does, such as a name from `~/.ssh/config`. Bcode is installed there when it
+is missing and nothing else is changed: your files, Git name, setup script and broker stay out of it,
+and Claude Code keeps its sign-in unless you pass `--claude`. `open`, `run`, `shell` and `sessions`
+then work as on any machine. `delete` only forgets the computer.
 
 ## Prepared machines
 
@@ -50,8 +61,8 @@ permissions. Leave out anything that holds a credential.
 
 ```toml
 [plugins.config."bcode.machines"]
-provider = "boat"     # needed only when several are ready
-copy_of = "base"      # default for `create`; `--plain` skips it, as does a machine that is gone
+provider = "boat"     # for `create`; needed only when several are ready
+copy_of = "base"      # default for `create`; skipped with `--plain`, once it is gone, or for another provider
 size = "default"      # the provider's name
 hours = 2             # until a machine stops by itself
 bcode = "/home/me/bcode-linux"   # for machines without Bcode, instead of the release
@@ -71,8 +82,9 @@ daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
-lasting credential. The broker lists it under its provider's identifier, as in `list --json`. `delete` ends its access first. `setup` repeats all of this with a new
-identity, for example after a failure.
+lasting credential. The broker lists it under its provider's identifier, as in
+`list --json`. `delete` ends its access first. `setup` repeats all of this with a new identity, for
+example after a failure.
 
 ## Claude Code on your subscription
 
@@ -98,4 +110,5 @@ it. The token lasts a year and any number of machines can use it at once.
 
 Serve `machine-provider/v1` (`packages/machines/models/bpdl/machine-provider.bpdl`) from a plugin.
 Naming, waiting, setup and the commands stay here. Only show machines created through the provider,
-and create them without the account's own secrets.
+and create them without the account's own secrets. A provider of computers that already exist sets
+`existing`; it is used by `add` instead of `create`.

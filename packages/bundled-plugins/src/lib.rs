@@ -201,6 +201,10 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(auth_broker_provider_plugin());
     #[cfg(feature = "static-bundled-boat-plugin")]
     plugins.push(boat_plugin());
+    #[cfg(feature = "static-bundled-github-machines-plugin")]
+    plugins.push(github_machines_plugin());
+    #[cfg(feature = "static-bundled-ssh-plugin")]
+    plugins.push(ssh_plugin());
     #[cfg(feature = "static-bundled-machines-plugin")]
     plugins.push(machines_plugin());
     #[cfg(feature = "static-bundled-openai-compatible-provider-plugin")]
@@ -283,6 +287,23 @@ fn boat_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
         bcode_boat_plugin::PLUGIN_MANIFEST,
         bcode_boat_plugin::plugin_definition,
+    )
+}
+
+#[cfg(feature = "static-bundled-github-machines-plugin")]
+fn github_machines_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_github_machines_plugin::PLUGIN_MANIFEST,
+        bcode_github_machines_plugin::plugin_definition,
+    )
+    .with_cli_registration(bcode_github_machines_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-ssh-plugin")]
+fn ssh_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_ssh_plugin::PLUGIN_MANIFEST,
+        bcode_ssh_plugin::plugin_definition,
     )
 }
 

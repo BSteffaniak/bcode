@@ -32,6 +32,7 @@ bcode_feedback_plugin                   = { workspace = true, optional = true }
 bcode_file_references_plugin            = { workspace = true, optional = true }
 bcode_filesystem_plugin                 = { workspace = true, optional = true }
 bcode_git_plugin                        = { workspace = true, optional = true }
+bcode_github_machines_plugin            = { workspace = true, optional = true }
 bcode_github_review_publisher_plugin    = { workspace = true, optional = true }
 bcode_graphite_plugin                   = { workspace = true, optional = true }
 bcode_harness_plugin                    = { workspace = true, optional = true }
@@ -57,6 +58,7 @@ bcode_session_derivation_plugin         = { workspace = true, optional = true }
 bcode_session_milestones_plugin         = { workspace = true, optional = true }
 bcode_shell_plugin                      = { workspace = true, optional = true }
 bcode_skills_plugin                     = { workspace = true, optional = true }
+bcode_ssh_plugin                        = { workspace = true, optional = true }
 bcode_tantivy_session_search_plugin     = { workspace = true, optional = true }
 bcode_usage_plugin                      = { workspace = true, optional = true }
 bcode_vim_edit_plugin                   = { workspace = true, optional = true }
@@ -155,6 +157,7 @@ static-bundled-filesystem-plugin = [
     "bcode_filesystem_plugin/tui",
 ]
 static-bundled-git-plugin = ["dep:bcode_git_plugin", "bcode_git_plugin/tui"]
+static-bundled-github-machines-plugin = ["dep:bcode_github_machines_plugin"]
 static-bundled-github-review-publisher-plugin = [
     "dep:bcode_github_review_publisher_plugin",
 ]
@@ -175,6 +178,7 @@ static-bundled-opencode-session-import-plugin = [
 ]
 static-bundled-page-plugin = ["bcode_page_plugin/tui", "dep:bcode_page_plugin"]
 static-bundled-pi-session-import-plugin = ["dep:bcode_pi_session_import_plugin"]
+static-bundled-ssh-plugin = ["dep:bcode_ssh_plugin"]
 # Every bundled plugin. Hosts that link another Lua (mlua allows one Lua per build, and the
 # workflow Lua plugin links Lua 5.4) take `static-bundled-plugins-without-lua` instead.
 static-bundled-plugins = [
@@ -215,6 +219,8 @@ static-bundled-plugins-without-lua = [
     "static-bundled-auth-broker-plugin",
     "static-bundled-auth-broker-provider-plugin",
     "static-bundled-boat-plugin",
+    "static-bundled-github-machines-plugin",
+    "static-bundled-ssh-plugin",
     "static-bundled-machines-plugin",
     "static-bundled-opencode-session-import-plugin",
     "static-bundled-pi-session-import-plugin",

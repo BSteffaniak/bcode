@@ -33,6 +33,10 @@ struct Cli {
 enum Operation {
     /// Create a machine, wait for it and set it up.
     Create(Create),
+    /// Use a computer you already have, reached over SSH, as a machine.
+    ///
+    /// Installs Bcode there when it is missing and leaves everything else as it is.
+    Add(Add),
     /// Show the machines of every provider.
     List {
         #[arg(long)]
@@ -93,6 +97,8 @@ enum Operation {
         forget: bool,
     },
     /// End a machine's access and delete it with its disk.
+    ///
+    /// A computer added with `add` is only taken off the list.
     Delete { name: String },
 }
 
@@ -120,6 +126,21 @@ struct Create {
     /// Leave the machine as the provider made it.
     #[arg(long)]
     no_setup: bool,
+}
+
+#[derive(Debug, Args)]
+struct Add {
+    /// Where it is, such as `user@host` or a name from `~/.ssh/config`.
+    address: String,
+    /// What to call it [default: its host name].
+    #[arg(long)]
+    name: Option<String>,
+    /// Provider that reaches it.
+    #[arg(long)]
+    provider: Option<String>,
+    /// Sign Claude Code in there, in place of the sign-in it has.
+    #[arg(long, value_name = "SIGN_IN")]
+    claude: Option<ClaudeSignIn>,
 }
 
 /// The command contribution for statically linked hosts.
@@ -153,6 +174,7 @@ async fn run(command: Operation) -> Result<(), String> {
     let providers = providers::all(&client).await?;
     match command {
         Operation::Create(arguments) => create(&providers, &config, arguments).await,
+        Operation::Add(arguments) => add(&providers, &config, arguments).await,
         Operation::List { json } => list(&providers, json).await,
         Operation::Sessions { name, json } => sessions(&providers, name.as_deref(), json).await,
         Operation::Open {
@@ -160,12 +182,12 @@ async fn run(command: Operation) -> Result<(), String> {
             directory,
             session,
         } => {
-            let command = open_command(directory.as_deref(), session);
+            let command = setup::login(&open_command(directory.as_deref(), session));
             attach(&providers, &name, true, Some(&command)).await
         }
         Operation::Shell { name } => attach(&providers, &name, true, None).await,
         Operation::Run { name, command } => {
-            let command = setup::login(&command_line(&command));
+            let command = setup::login_shell(&command_line(&command));
             attach(&providers, &name, false, Some(&command)).await
         }
         Operation::Start { name, hours } => {
@@ -186,8 +208,8 @@ async fn run(command: Operation) -> Result<(), String> {
             provider.stop(&machine.id).await.map(drop)
         }
         Operation::Setup { name, claude } => {
-            let sign_in = claude_sign_in(claude, &config)?;
             let (provider, machine) = find(&providers, &name).await?;
+            let sign_in = claude_sign_in(claude, &config, provider.info.existing)?;
             setup::prepare(provider, &machine, &config, sign_in.as_ref()).await
         }
         // Handled above: it needs neither providers nor a daemon.
@@ -201,11 +223,16 @@ async fn run(command: Operation) -> Result<(), String> {
     }
 }
 
-/// Read the token only for machines that may use it.
+/// Read the token only for machines that may use it. A computer the user already had keeps its own
+/// sign-in unless they choose one for it.
 fn claude_sign_in(
     choice: Option<ClaudeSignIn>,
     config: &MachinesConfig,
+    existing: bool,
 ) -> Result<Option<SignIn>, String> {
+    if existing && choice.is_none() {
+        return Ok(None);
+    }
     let choice = choice.or(config.claude);
     let token = match choice {
         None | Some(ClaudeSignIn::Subscription) => claude::saved_token()?,
@@ -238,15 +265,20 @@ async fn create(
     let sign_in = if no_setup {
         None
     } else {
-        claude_sign_in(claude, config)?
+        claude_sign_in(claude, config, false)?
     };
     let lifetime_seconds = lifetime(hours.or(config.hours))?;
+    let named = provider.as_deref().or(config.provider.as_deref());
     let source = match (copy_of, &config.copy_of) {
         (Some(source), _) => Some(source),
-        (None, Some(source)) if !plain => usual_source(providers, source).await?,
+        (None, Some(source)) if !plain => usual_source(providers, source, named).await?,
         _ => None,
     };
-    let named = provider.as_deref().or(config.provider.as_deref());
+    // Sizes are named by their provider, so the usual one is not for another.
+    let usual_size = config
+        .size
+        .clone()
+        .filter(|_| provider.is_none() || provider == config.provider);
     // A copy has to be made where the original is.
     let (provider, copy_of) = match source {
         Some(source) => {
@@ -259,20 +291,14 @@ async fn create(
             }
             (owner, Some(machine.id))
         }
-        None => (providers::choose(providers, named)?, None),
+        None => (providers::choose(providers, named, false)?, None),
     };
-    if provider
-        .machines()
-        .await?
-        .iter()
-        .any(|old| old.name == name)
-    {
-        return Err(format!("there is already a machine called {name}"));
-    }
+    unused(provider, &name).await?;
     let request = MachineCreateRequest {
         name: name.clone(),
         copy_of,
-        size: size.or_else(|| config.size.clone()),
+        address: None,
+        size: size.or(usual_size),
         lifetime_seconds,
     };
     let machine = provider.create(request).await?;
@@ -291,14 +317,78 @@ async fn create(
     Ok(())
 }
 
+async fn add(
+    providers: &[Provider<'_>],
+    config: &MachinesConfig,
+    arguments: Add,
+) -> Result<(), String> {
+    let Add {
+        address,
+        name,
+        provider,
+        claude,
+    } = arguments;
+    let name = name.unwrap_or_else(|| host_name(&address).to_owned());
+    check_name(&name).map_err(|error| format!("{error}; choose one with --name"))?;
+    let sign_in = claude_sign_in(claude, config, true)?;
+    let provider = providers::choose(providers, provider.as_deref(), true)?;
+    unused(provider, &name).await?;
+    let machine = provider
+        .create(MachineCreateRequest {
+            name: name.clone(),
+            copy_of: None,
+            address: Some(address),
+            size: None,
+            lifetime_seconds: 0,
+        })
+        .await?;
+    setup::prepare(provider, &machine, config, sign_in.as_ref())
+        .await
+        .map_err(|error| {
+            format!(
+                "{name} was added but not set up: {error}\n\
+                 Try again with `bcode machine setup {name}`."
+            )
+        })?;
+    println!("{name}");
+    Ok(())
+}
+
+/// The host in an address such as `user@host` or `ssh://user@host:22`.
+fn host_name(address: &str) -> &str {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    host.split([':', '/']).next().unwrap_or(host)
+}
+
+async fn unused(provider: &Provider<'_>, name: &str) -> Result<(), String> {
+    let machines = provider.machines().await?;
+    if machines.iter().any(|old| old.name == name) {
+        return Err(format!("there is already a machine called {name}"));
+    }
+    Ok(())
+}
+
 /// The machine new ones usually copy, unless it is gone: providers delete those that stay off for
-/// long. While a provider cannot be asked, the name is kept and looking it up explains why.
-async fn usual_source(providers: &[Provider<'_>], source: &str) -> Result<Option<String>, String> {
+/// long. It also does not serve machines of another provider. While a provider cannot be asked,
+/// the name is kept and looking it up explains why.
+async fn usual_source(
+    providers: &[Provider<'_>],
+    source: &str,
+    named: Option<&str>,
+) -> Result<Option<String>, String> {
     let known = all_machines(providers).await?;
-    let gone = !known.iter().any(|(_, machine)| machine.name == source)
+    let owner = known
+        .iter()
+        .find(|(_, machine)| machine.name == source)
+        .map(|(owner, _)| &*owner.info.provider_id);
+    if owner.is_some() && named.is_some() && owner != named {
+        return Ok(None);
+    }
+    let gone = owner.is_none()
         && providers
             .iter()
-            .all(|provider| provider.info.problem.is_none());
+            .all(|provider| provider.info.problem.is_none() || provider.info.not_set_up);
     if gone {
         eprintln!("{source}, which new machines copy, no longer exists; starting without it");
     }
@@ -331,18 +421,24 @@ async fn wait(provider: &Provider<'_>, mut machine: Machine) -> Result<Machine, 
     }
 }
 
-/// The machines of every ready provider. The others' problems are shown.
+/// The machines of every ready provider. The others' problems are shown, unless they were never
+/// set up and there are machines without them.
 async fn all_machines<'a, 'b>(
     providers: &'b [Provider<'a>],
 ) -> Result<Vec<(&'b Provider<'a>, Machine)>, String> {
     let mut machines = Vec::new();
     for provider in providers {
-        if let Some(problem) = &provider.info.problem {
-            eprintln!("{}: {problem}", provider.info.display_name);
-            continue;
+        if provider.info.problem.is_none() {
+            for machine in provider.machines().await? {
+                machines.push((provider, machine));
+            }
         }
-        for machine in provider.machines().await? {
-            machines.push((provider, machine));
+    }
+    for Provider { info, .. } in providers {
+        if let Some(problem) = &info.problem
+            && (!info.not_set_up || machines.is_empty())
+        {
+            eprintln!("{}: {problem}", info.display_name);
         }
     }
     Ok(machines)
@@ -397,6 +493,7 @@ async fn find<'a, 'b>(
     found.pop().ok_or_else(|| {
         let problems: String = providers
             .iter()
+            .filter(|provider| !provider.info.not_set_up)
             .filter_map(|provider| {
                 let problem = provider.info.problem.as_ref()?;
                 Some(format!("\n{}: {problem}", provider.info.display_name))
@@ -432,11 +529,11 @@ async fn attach(
 }
 
 fn open_command(directory: Option<&str>, session: Option<SessionId>) -> String {
-    setup::login(&match (directory, session) {
+    match (directory, session) {
         (_, Some(session)) => format!("exec bcode tui {session}"),
         (Some(directory), None) => format!("cd {} && exec bcode", setup::quote(directory)),
         (None, None) => "exec bcode".to_owned(),
-    })
+    }
 }
 
 /// Ask every running machine at once. One that does not answer hides none of the others.
@@ -597,11 +694,30 @@ mod tests {
     }
 
     #[test]
+    fn an_added_computer_is_named_after_its_host_and_keeps_its_sign_in() {
+        for (address, name) in [
+            ("box", "box"),
+            ("me@studio.local", "studio.local"),
+            ("ssh://me@10.0.0.2:2222", "10.0.0.2"),
+        ] {
+            assert_eq!(host_name(address), name);
+        }
+        let config = MachinesConfig {
+            claude: Some(ClaudeSignIn::None),
+            ..MachinesConfig::default()
+        };
+        assert_eq!(claude_sign_in(None, &config, true), Ok(None));
+        assert_eq!(claude_sign_in(None, &config, false), Ok(Some(SignIn::None)));
+        let chosen = claude_sign_in(Some(ClaudeSignIn::None), &config, true);
+        assert_eq!(chosen, Ok(Some(SignIn::None)));
+    }
+
+    #[test]
     fn a_session_is_opened_by_its_identifier() {
         let id = SessionId::new();
         let parsed = parse(&["open", "box", "--session", &id.to_string()]);
         assert!(matches!(parsed, Ok(Operation::Open { session: Some(found), .. }) if found == id));
-        assert!(open_command(None, Some(id)).contains(&format!("exec bcode tui {id}")));
+        assert_eq!(open_command(None, Some(id)), format!("exec bcode tui {id}"));
         assert!(parse(&["open", "box", "--session", "x; reboot"]).is_err());
     }
 

@@ -18,6 +18,12 @@ interface machine-provider {
         display_name: string,
         /// What the user has to do before the provider can be used. Absent when it is ready.
         @default problem: string?,
+        /// Whether that is because the user never set the provider up. Its problem then only
+        /// matters to someone who wants to use it.
+        @default not_set_up: bool,
+        /// Whether its machines are computers the user already has. They are added by address;
+        /// the provider cannot make, copy, start or stop them, and deleting one only forgets it.
+        @default existing: bool,
     }
 
     /// Where a machine is in its life.
@@ -60,6 +66,8 @@ interface machine-provider {
         @default copy_of: string?,
         /// The provider's name for a size. Its ordinary size otherwise.
         @default size: string?,
+        /// Where the computer is, for a provider of existing ones.
+        @default address: string?,
         /// Seconds until it stops by itself.
         lifetime_seconds: u64,
     }

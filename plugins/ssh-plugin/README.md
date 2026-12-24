@@ -1,0 +1,21 @@
+# SSH machines
+
+Makes a computer you already reach with `ssh` one of your [`bcode machine`](../machines-plugin/README.md)
+machines. It uses the installed `ssh` command with your own `~/.ssh/config`, keys and agent.
+
+```text
+bcode machine add me@studio.local       # called "studio.local"
+bcode machine add build-box --name big  # a name from ~/.ssh/config works too
+bcode machine open big code/project
+bcode machine delete big                # off the list; the computer keeps everything
+```
+
+* `add` installs Bcode there when it is missing, in `~/.local`, and changes nothing else. The files,
+  Git author, script and credentials configured for new machines are left out. `--claude subscription`
+  or `--claude broker` signs Claude Code in as well, which replaces the sign-in it has there.
+* Linux and macOS computers work, with any login shell. They need `sh`, `base64` and, to install
+  Bcode, `curl` and `tar`.
+* A computer that asks for a password or a host key confirmation works in commands that you run in a
+  terminal. Keys with an agent are easier: several commands connect more than once.
+* The list is in `~/.local/share/ssh-machines`, which `bmux machine` shares.
+* Bcode cannot create, copy, start or stop these computers, nor set when they stop.

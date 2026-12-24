@@ -137,16 +137,22 @@ pub async fn all(client: &BcodeClient) -> Result<Vec<Provider<'_>>, String> {
     Ok(providers)
 }
 
-/// The provider to create a machine with: the named one, or the only one that is ready.
+/// The provider to make a machine with, or with `existing` to add a computer with: the named one,
+/// or the only one that is ready.
 pub fn choose<'a, 'b>(
     providers: &'b [Provider<'a>],
     named: Option<&str>,
+    existing: bool,
 ) -> Result<&'b Provider<'a>, String> {
     let infos: Vec<_> = providers.iter().map(|provider| &provider.info).collect();
-    choose_index(&infos, named).map(|index| &providers[index])
+    choose_index(&infos, named, existing).map(|index| &providers[index])
 }
 
-fn choose_index(providers: &[&MachineProviderInfo], named: Option<&str>) -> Result<usize, String> {
+fn choose_index(
+    providers: &[&MachineProviderInfo],
+    named: Option<&str>,
+    existing: bool,
+) -> Result<usize, String> {
     let explain = |info: &MachineProviderInfo| {
         info.problem
             .as_ref()
@@ -163,17 +169,34 @@ fn choose_index(providers: &[&MachineProviderInfo], named: Option<&str>) -> Resu
                     known.join(", ")
                 )
             })?;
-        return explain(providers[index]).map_or(Ok(index), Err);
+        let info = providers[index];
+        return match explain(info) {
+            Some(problem) => Err(problem),
+            None if info.existing == existing => Ok(index),
+            None if existing => Err(format!(
+                "{} makes its own machines; use `bcode machine create`",
+                info.display_name
+            )),
+            None => Err(format!(
+                "{} machines are computers you already have; use `bcode machine add`",
+                info.display_name
+            )),
+        };
     }
-    let ready: Vec<_> = (0..providers.len())
+    let fitting: Vec<_> = (0..providers.len())
+        .filter(|index| providers[*index].existing == existing)
+        .collect();
+    let ready: Vec<_> = fitting
+        .iter()
+        .copied()
         .filter(|index| providers[*index].problem.is_none())
         .collect();
     match ready[..] {
         [index] => Ok(index),
-        [] if providers.is_empty() => Err("no machine provider plugin is enabled".to_owned()),
-        [] => Err(providers
+        [] if fitting.is_empty() => Err("no machine provider plugin is enabled".to_owned()),
+        [] => Err(fitting
             .iter()
-            .filter_map(|info| explain(info))
+            .filter_map(|index| explain(providers[*index]))
             .collect::<Vec<_>>()
             .join("\n")),
         _ => Err(format!(
@@ -196,6 +219,8 @@ mod tests {
             provider_id: id.into(),
             display_name: id.to_uppercase(),
             problem: problem.map(str::to_owned),
+            not_set_up: false,
+            existing: false,
         }
     }
 
@@ -206,14 +231,27 @@ mod tests {
             info("two", None),
             info("out", Some("sign in")),
         );
-        assert_eq!(choose_index(&[&out, &one], None), Ok(1));
-        assert_eq!(choose_index(&[&one, &two], Some("two")), Ok(1));
-        assert!(choose_index(&[&one, &two], None).is_err());
-        assert!(choose_index(&[&one], Some("missing")).is_err());
+        assert_eq!(choose_index(&[&out, &one], None, false), Ok(1));
+        assert_eq!(choose_index(&[&one, &two], Some("two"), false), Ok(1));
+        assert!(choose_index(&[&one, &two], None, false).is_err());
+        assert!(choose_index(&[&one], Some("missing"), false).is_err());
         for named in [None, Some("out")] {
-            let error = choose_index(&[&out], named).expect_err("not ready");
+            let error = choose_index(&[&out], named, false).expect_err("not ready");
             assert_eq!(error, "OUT is not ready: sign in");
         }
-        assert!(choose_index(&[], None).is_err());
+        assert!(choose_index(&[], None, false).is_err());
+    }
+
+    #[test]
+    fn existing_computers_are_added_and_never_created() {
+        let service = info("service", None);
+        let mut own = info("own", None);
+        own.existing = true;
+        let both = [&service, &own];
+        assert_eq!(choose_index(&both, None, false), Ok(0));
+        assert_eq!(choose_index(&both, None, true), Ok(1));
+        assert!(choose_index(&both, Some("own"), false).is_err());
+        assert!(choose_index(&both, Some("service"), true).is_err());
+        assert!(choose_index(&[&service], None, true).is_err());
     }
 }

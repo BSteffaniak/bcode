@@ -50,6 +50,8 @@ members = [
     "plugins/auth-broker-plugin",
     "plugins/auth-broker-provider-plugin",
     "plugins/boat-plugin",
+    "plugins/ssh-plugin",
+    "plugins/github-machines-plugin",
     "plugins/machines-plugin",
     "plugins/opencode-session-import-plugin",
     "plugins/pi-session-import-plugin",
@@ -326,6 +328,7 @@ bcode_git_live                          = { version = "0.0.1-alpha.1", default-f
 bcode_git_models                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/git/models" }
 bcode_git_plugin                        = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/git-plugin" }
 bcode_git_ui                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/git-ui" }
+bcode_github_machines_plugin            = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/github-machines-plugin" }
 bcode_github_review_publisher_plugin    = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/github-review-publisher-plugin" }
 bcode_graphite_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/graphite-plugin" }
 bcode_hello_plugin                      = { version = "0.0.1-alpha.1", default-features = false, path = "examples/hello-plugin" }
@@ -405,6 +408,7 @@ bcode_shell_plugin                      = { version = "0.0.1-alpha.1", default-f
 bcode_skill                             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/skill" }
 bcode_skill_models                      = { version = "0.0.1-alpha.1", default-features = false, path = "packages/skill/models" }
 bcode_skills_plugin                     = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/skills-plugin" }
+bcode_ssh_plugin                        = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/ssh-plugin" }
 bcode_syntax_render                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/syntax-render" }
 bcode_tantivy_session_search_plugin     = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/tantivy-session-search-plugin" }
 bcode_tesseract_ocr                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/tesseract-ocr" }

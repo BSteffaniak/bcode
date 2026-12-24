@@ -38,7 +38,7 @@ pub async fn ensure(
         Ok(())
     } else {
         Err(format!(
-            "Bcode is installed on {} in ~/.local/bin, which its login shell does not have on PATH",
+            "Bcode was installed on {} but does not start there",
             machine.name
         ))
     }
@@ -64,7 +64,7 @@ new=$(mktemp -d "$HOME/.local/lib/bcode.XXXXXX")
 trap 'rm -rf "$new"' EXIT
 {source}
 mkdir "$new/bcode"
-if tar -xzf "$new/archive" -C "$new/bcode" 2>/dev/null; then
+if tar -xf "$new/archive" -C "$new/bcode" 2>/dev/null; then
     rm "$new/archive"
 else
     mv "$new/archive" "$new/bcode/bcode"
@@ -89,8 +89,10 @@ fn download(releases: &str) -> String {
     format!(
         r#"wanted=v{version}
 case "$(uname -s) $(uname -m)" in
-"Linux x86_64") target=x86_64-unknown-linux-gnu ;;
-"Linux aarch64" | "Linux arm64") target=aarch64-unknown-linux-gnu ;;
+"Linux x86_64") file=x86_64-unknown-linux-gnu.tar.gz ;;
+"Linux aarch64" | "Linux arm64") file=aarch64-unknown-linux-gnu.tar.gz ;;
+"Darwin x86_64") file=x86_64-apple-darwin.zip ;;
+"Darwin arm64") file=aarch64-apple-darwin.zip ;;
 *)
     echo "no Bcode is published for $(uname -s) $(uname -m)" >&2
     exit 1
@@ -99,7 +101,7 @@ esac
 command -v curl >/dev/null || {{ echo "installing Bcode needs curl" >&2; exit 1; }}
 releases={releases}
 tag=$wanted
-if ! curl -fsL -o "$new/checksum" "$releases/download/$tag/bcode-$tag-$target.tar.gz.sha256"; then
+if ! curl -fsL -o "$new/checksum" "$releases/download/$tag/bcode-$tag-$file.sha256"; then
     latest=$(curl -fsSL -o /dev/null -w '%{{url_effective}}' "$releases/latest")
     tag=${{latest##*/tag/}}
     case "$tag" in
@@ -109,11 +111,11 @@ if ! curl -fsL -o "$new/checksum" "$releases/download/$tag/bcode-$tag-$target.ta
         ;;
     esac
     echo "Bcode $wanted is not published, so this is the newest release, $tag" >&2
-    curl -fsSL -o "$new/checksum" "$releases/download/$tag/bcode-$tag-$target.tar.gz.sha256"
+    curl -fsSL -o "$new/checksum" "$releases/download/$tag/bcode-$tag-$file.sha256"
 fi
-curl -fsSL --retry 2 -o "$new/archive" "$releases/download/$tag/bcode-$tag-$target.tar.gz"
+curl -fsSL --retry 2 -o "$new/archive" "$releases/download/$tag/bcode-$tag-$file"
 read -r expected _ <"$new/checksum"
-actual=$(sha256sum "$new/archive")
+actual=$(sha256sum "$new/archive" 2>/dev/null || shasum -a 256 "$new/archive")
 if [ "$expected" != "${{actual%% *}}" ]; then
     echo "the download of Bcode $tag does not match its checksum" >&2
     exit 1
@@ -156,7 +158,7 @@ mod tests {
     fn install(home: &Path, source: &str, input: &[u8]) -> Output {
         let script = format!(
             "uname() {{ case $1 in -s) echo Linux ;; -m) echo x86_64 ;; esac; }}\n\
-             command -v sha256sum >/dev/null || sha256sum() {{ shasum -a 256 \"$@\"; }}\n{}",
+             {}",
             install_script(source)
         );
         let mut child = Command::new("sh")

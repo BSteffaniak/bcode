@@ -106,10 +106,15 @@ impl Sandbox {
 
 impl Boat {
     pub fn describe(&self) -> MachineProviderInfo {
+        let failure = self.list().err();
         MachineProviderInfo {
             provider_id: "boat".to_owned(),
             display_name: "boat.dev".to_owned(),
-            problem: self.list().err().map(|failure| failure.message),
+            not_set_up: failure
+                .as_ref()
+                .is_some_and(|failure| failure.code == "boat_missing"),
+            problem: failure.map(|failure| failure.message),
+            existing: false,
         }
     }
 
@@ -347,6 +352,7 @@ esac"#;
             name: "work".into(),
             copy_of: copy_of.map(str::to_owned),
             size: None,
+            address: None,
             lifetime_seconds: 60,
         }
     }

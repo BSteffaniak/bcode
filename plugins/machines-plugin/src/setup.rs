@@ -21,9 +21,25 @@ pub fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-/// A command line that sees the machine's login environment, where tools are on `PATH`.
-pub fn login(command: &str) -> String {
+/// The user's command line, in the machine's login shell.
+pub fn login_shell(command: &str) -> String {
     format!("exec \"${{SHELL:-sh}}\" -lc {}", quote(command))
+}
+
+/// Where programs are usually installed. A login shell may leave these out for a command over SSH,
+/// as fish does with nix-darwin.
+const PROGRAMS: &str = "$HOME/.local/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$(id -un)/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin";
+
+/// A POSIX command line that sees the environment of the machine's login shell, whichever shell
+/// that is, and finds a Bcode installed by this plugin or in a usual place.
+pub fn login(command: &str) -> String {
+    use base64::Engine as _;
+    let command = format!("PATH=\"$PATH:{PROGRAMS}\"; export PATH; {command}");
+    // Shells disagree on quoting, but not about letters and digits.
+    let command = base64::engine::general_purpose::STANDARD.encode(command);
+    login_shell(&format!(
+        "exec sh -c 'eval \"$(echo {command} | base64 -d)\"'"
+    ))
 }
 
 /// Run a shell command line on the machine and return what it prints.
@@ -80,7 +96,8 @@ async fn broker(config: &MachinesConfig, arguments: &[&str]) -> Result<(), Strin
 }
 
 /// Prepare the machine as configured. Repeating it gives the machine a new identity and ends the
-/// access of its earlier one, which is also how a copied machine gets its own.
+/// access of its earlier one, which is also how a copied machine gets its own. A computer the user
+/// already had only gets Bcode and a sign-in chosen for it.
 pub async fn prepare(
     provider: &Provider<'_>,
     machine: &Machine,
@@ -89,14 +106,15 @@ pub async fn prepare(
 ) -> Result<(), String> {
     // The broker is set up with it.
     install::ensure(provider, machine, config.bcode.as_deref()).await?;
+    let own = provider.info.existing;
     // Before anything adds its own settings beside those in the files.
-    if !config.files.is_empty() {
+    if !own && !config.files.is_empty() {
         let files = home_paths(&config.files)?;
         let home = std::env::home_dir().ok_or("the home directory is unknown")?;
         let archive = archive(&home, &files).await?;
         remote(provider, machine, &login(&unpack_command(&files)), &archive).await?;
     }
-    if config.git_author {
+    if !own && config.git_author {
         let command = author_command(&author("name").await?, &author("email").await?);
         remote(provider, machine, &login(&command), &[]).await?;
     }
@@ -120,6 +138,7 @@ pub async fn prepare(
         .broker
         .iter()
         .flat_map(|settings| [claude, settings.codex.as_ref(), settings.github.as_ref()])
+        .take(if own { 1 } else { 3 })
         .flatten()
         .collect();
     credentials.sort();
@@ -143,10 +162,10 @@ pub async fn prepare(
             arguments.extend(["--daily-tokens", limit]);
         }
         broker(config, &arguments).await?;
-        let connect = connect_command(settings, claude);
+        let connect = connect_command(settings, claude, own);
         remote(provider, machine, &login(&connect), &[]).await?;
     }
-    if let Some(script) = &config.setup {
+    if let Some(script) = config.setup.as_ref().filter(|_| !own) {
         let script = std::fs::read(script)
             .map_err(|error| format!("could not read {}: {error}", script.display()))?;
         remote(provider, machine, &login("sh -s"), &script).await?;
@@ -245,12 +264,12 @@ fn init_command(url: &str, name: &str) -> String {
     )
 }
 
-fn connect_command(settings: &BrokerConfig, claude: Option<&String>) -> String {
+fn connect_command(settings: &BrokerConfig, claude: Option<&String>, own: bool) -> String {
     let mut command = format!("bcode auth-broker connect --device {IDENTITY}");
     for (option, credential) in [
         ("--claude", claude),
-        ("--codex", settings.codex.as_ref()),
-        ("--github", settings.github.as_ref()),
+        ("--codex", settings.codex.as_ref().filter(|_| !own)),
+        ("--github", settings.github.as_ref().filter(|_| !own)),
     ] {
         if let Some(credential) = credential {
             let _ = write!(command, " {option} {}", quote(credential));
@@ -342,11 +361,15 @@ mod tests {
             daily_tokens: None,
         };
         let claude = settings.claude.clone();
-        assert!(connect_command(&settings, claude.as_ref()).ends_with(".json\" --claude 'plan'"));
+        assert!(
+            connect_command(&settings, claude.as_ref(), false).ends_with(".json\" --claude 'plan'")
+        );
         settings.codex = Some("chat gpt".into());
         settings.github = Some("git".into());
         assert!(
-            connect_command(&settings, None).ends_with(".json\" --codex 'chat gpt' --github 'git'")
+            connect_command(&settings, None, false)
+                .ends_with(".json\" --codex 'chat gpt' --github 'git'")
         );
+        assert!(connect_command(&settings, None, true).ends_with(".json\""));
     }
 }

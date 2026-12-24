@@ -1,0 +1,18 @@
+id      = "bcode.github-machines"
+name    = "Bcode GitHub Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Remote machines on GitHub Actions runners"
+interface_id = "machine-provider/v1"
+name         = "GitHub Machines"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_github_machines_plugin.dylib"
+type        = "native"

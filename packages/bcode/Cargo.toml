@@ -269,6 +269,10 @@ static-bundled-git-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-git-plugin",
 ]
+static-bundled-github-machines-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-github-machines-plugin",
+]
 static-bundled-machines-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-machines-plugin",
@@ -276,6 +280,10 @@ static-bundled-machines-plugin = [
 static-bundled-page-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-page-plugin",
+]
+static-bundled-ssh-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-ssh-plugin",
 ]
 # Interactive `bcode git` client; part of `distribution`, omit it to opt out.
 git-ui = ["static-bundled-git-plugin", "bcode_bundled_plugins/git-ui"]

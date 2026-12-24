@@ -1,0 +1,18 @@
+id      = "bcode.ssh"
+name    = "Bcode SSH Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Your own computers, over SSH"
+interface_id = "machine-provider/v1"
+name         = "SSH Machines"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_ssh_plugin.dylib"
+type        = "native"
