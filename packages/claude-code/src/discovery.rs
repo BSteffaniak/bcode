@@ -70,9 +70,9 @@ pub fn parse_version(output: &[u8]) -> Result<String, Error> {
 }
 
 /// Inspect local native-account readiness, without granting runtime/login capability support.
-/// Unknown protocol shapes and alternative billing routes are rejected rather than guessed.
+/// Unknown protocol shapes are rejected rather than guessed.
 /// # Errors
-/// Exact version changed, native process failed, namespace/route mismatch or malformed status.
+/// Exact version changed, native process failed, namespace mismatch or malformed status.
 pub async fn inspect_installed_account(options: &LaunchOptions) -> Result<AuthStatus, Error> {
     if options.billing_route != crate::BillingRoute::NativeAccount {
         return Err(Error::InvalidConfiguration(

@@ -201,6 +201,7 @@ fn discover(input: &SearchEnvironment) -> HarnessCandidatesResponseKind {
             config_namespace: config_namespace.into(),
             custody: HarnessAuthCustody::NativeManaged,
             readiness,
+            sign_in: None,
         });
     }
     HarnessCandidatesResponseKind::Candidates {

@@ -74,11 +74,10 @@ must normalize/redact them, correlate them to its generation, and fence ownershi
 
 `CLAUDE_CONFIG_DIR` scopes native configuration but must not be treated as a proven
 universal credential-isolation guarantee: current authentication documentation
-also describes account/profile modes with storage outside that directory. Only
-explicitly verified native-account/API-key routes are admitted; profile, token,
-custom endpoint and third-party routes fail closed. Managed policy is not bypassed.
-Environment credentials and settings-helper precedence are checked by native
-status before a stream launch. External changes after that check remain a native
+also describes account/profile modes with storage outside that directory. `BillingRoute::NativeAccount` admits every sign-in the tool supports and leaves the
+choice between them to it; `AuthStatus::sign_in` says which one it made. With
+`BillingRoute::ApiKey` the delivered key is the only one, and variables that would
+replace or redirect it are rejected. Managed policy is not bypassed. External changes after that check remain a native
 namespace ownership concern for the embedding host.
 
 ## Protocol references

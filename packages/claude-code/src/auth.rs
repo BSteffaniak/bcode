@@ -31,19 +31,48 @@ pub enum AuthMethod {
     ApiKeyHelper,
     #[serde(rename = "third_party")]
     ThirdParty,
+    /// A method newer than this driver.
+    #[serde(other)]
+    Other,
 }
 /// Local native readiness only; this is not a remote credential verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthStatus {
     pub logged_in: bool,
     pub method: AuthMethod,
+    /// Native name of the service that answers, such as `firstParty` or `bedrock`.
+    pub provider: Option<String>,
     pub config_directory: PathBuf,
+}
+impl AuthStatus {
+    /// What the installation is signed in with, in words.
+    #[must_use]
+    pub fn sign_in(&self) -> Option<&'static str> {
+        if !self.logged_in {
+            return None;
+        }
+        Some(match self.method {
+            AuthMethod::None | AuthMethod::Other => return None,
+            AuthMethod::ClaudeAccount => "Claude account",
+            AuthMethod::OAuthToken => "access token",
+            AuthMethod::ApiKey => "API key",
+            AuthMethod::ApiKeyHelper => "key helper",
+            AuthMethod::ThirdParty => match self.provider.as_deref() {
+                Some("bedrock" | "mantle") => "Amazon Bedrock",
+                Some("vertex") => "Google Vertex AI",
+                Some("foundry") => "Microsoft Foundry",
+                _ => "cloud provider",
+            },
+        })
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeStatus {
     logged_in: bool,
     auth_method: AuthMethod,
+    #[serde(default)]
+    api_provider: Option<String>,
     config_directory: PathBuf,
 }
 /// An explicit native terminal handoff.
@@ -96,6 +125,7 @@ pub async fn probed_auth_status(options: &LaunchOptions) -> Result<(AuthStatus, 
             AuthStatus {
                 logged_in: true,
                 method: AuthMethod::ApiKey,
+                provider: None,
                 config_directory: options.config_directory.clone(),
             },
             version,
@@ -131,11 +161,7 @@ pub fn validated_status(
         return Err(Error::Protocol);
     }
     let acceptable = match options.billing_route {
-        BillingRoute::NativeAccount => matches!(
-            native.auth_method,
-            // A key helper in the tool's own settings is a sign-in the user set up there.
-            AuthMethod::None | AuthMethod::ClaudeAccount | AuthMethod::ApiKeyHelper
-        ),
+        BillingRoute::NativeAccount => true,
         BillingRoute::ApiKey => matches!(native.auth_method, AuthMethod::None | AuthMethod::ApiKey),
     };
     if !acceptable {
@@ -146,6 +172,7 @@ pub fn validated_status(
     Ok(AuthStatus {
         logged_in: native.logged_in,
         method: native.auth_method,
+        provider: native.api_provider,
         config_directory: native.config_directory,
     })
 }
@@ -307,13 +334,25 @@ mod tests {
                 Err(Error::Protocol)
             ));
             let api = br#"{"loggedIn":true,"authMethod":"api_key","configDirectory":"/isolated/native-config"}"#;
-            assert!(matches!(
-                validated_status(&options, true, api),
-                Err(Error::InvalidConfiguration(_))
-            ));
-            let helper = br#"{"loggedIn":true,"authMethod":"api_key_helper","configDirectory":"/isolated/native-config"}"#;
-            let status = validated_status(&options, true, helper).unwrap();
-            assert_eq!(status.method, AuthMethod::ApiKeyHelper);
+            // Every sign-in the tool reports is the user's own choice there.
+            for (method, provider, sign_in) in [
+                ("claude.ai", "firstParty", Some("Claude account")),
+                ("oauth_token", "firstParty", Some("access token")),
+                ("api_key", "firstParty", Some("API key")),
+                ("api_key_helper", "firstParty", Some("key helper")),
+                ("third_party", "bedrock", Some("Amazon Bedrock")),
+                ("third_party", "vertex", Some("Google Vertex AI")),
+                ("third_party", "foundry", Some("Microsoft Foundry")),
+                ("third_party", "added_later", Some("cloud provider")),
+                ("added_later", "firstParty", None),
+            ] {
+                let native = serde_json::json!({
+                    "loggedIn": true, "authMethod": method, "apiProvider": provider,
+                    "configDirectory": "/isolated/native-config"
+                });
+                let status = validated_status(&options, true, native.to_string().as_bytes());
+                assert_eq!(status.unwrap().sign_in(), sign_in, "{method}");
+            }
             let mut api_options = options;
             api_options.billing_route = BillingRoute::ApiKey;
             assert!(validated_status(&api_options, true, api).is_ok());

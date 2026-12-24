@@ -46,6 +46,9 @@ pub struct Normalizer {
     reported_cost_micros: Option<u64>,
     /// Kinds of skipped native frames already reported, so each is reported once.
     skipped_reported: std::collections::BTreeSet<String>,
+    /// Whether to say, once, that an API key is what this process signs in with. A key in the
+    /// environment outranks the user's subscription and is billed separately.
+    pub report_api_key: bool,
     /// Kind and description of running background tasks, by native task id.
     task_descriptions: BTreeMap<String, (&'static str, String)>,
 }
@@ -75,6 +78,7 @@ impl Normalizer {
             model: None,
             reported_cost_micros: None,
             skipped_reported: std::collections::BTreeSet::new(),
+            report_api_key: false,
             task_descriptions: BTreeMap::new(),
         }
     }
@@ -236,10 +240,11 @@ impl Normalizer {
                 kinds.extend(normalized);
             }
             Event::Message(NativeMessage::System(value)) => {
-                if value.get("subtype").and_then(Value::as_str) == Some("init")
-                    && let Some(model) = display::model_identity(value.get("model"))
-                {
-                    self.model = Some(model);
+                if value.get("subtype").and_then(Value::as_str) == Some("init") {
+                    if let Some(model) = display::model_identity(value.get("model")) {
+                        self.model = Some(model);
+                    }
+                    kinds.extend(self.api_key_notice(&value));
                 }
                 // Earlier turns were summarized: context Bcode added in them is gone.
                 if value.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
@@ -335,6 +340,16 @@ impl Normalizer {
         }
     }
 
+    fn api_key_notice(&mut self, init: &Value) -> Option<HarnessObservationKind> {
+        if !self.report_api_key || init["apiKeySource"] != "ANTHROPIC_API_KEY" {
+            return None;
+        }
+        self.report_api_key = false;
+        Some(HarnessObservationKind::Diagnostic {
+            code: "native_api_key".into(),
+            message: "signed in with ANTHROPIC_API_KEY, which is billed to that key and not to a Claude subscription".into(),
+        })
+    }
     /// A diagnostic for a native frame the transport skipped, the first time that kind of
     /// frame is skipped. Informational notices (progress, keep-alive) report nothing.
     fn skipped_frame(&mut self, value: &Value) -> Option<HarnessObservationKind> {

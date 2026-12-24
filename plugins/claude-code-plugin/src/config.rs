@@ -1,4 +1,4 @@
-//! Explicit, non-secret launch configuration. Never copy ambient authentication variables.
+//! Explicit, non-secret launch configuration.
 use bcode_claude_code::{
     BillingRoute, LaunchOptions, Limits, NativeAuthSupport, NativeEnvironment, SettingsInheritance,
     SettlementSupport,
@@ -7,12 +7,31 @@ use bcode_harness_models::{HarnessAuthCustody, HarnessFailure, HarnessInstance};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Whether Claude Code may sign in with the daemon's environment, as it does in a terminal.
+    /// Without it only its own login and settings count.
+    #[serde(default = "enabled")]
+    pub environment_sign_in: bool,
     #[serde(default)]
     pub instances: BTreeMap<String, InstanceConfig>,
 }
+
+impl Config {
+    /// Settle what one instance uses from the setting for all of them.
+    pub fn settled(mut self) -> Self {
+        if !self.environment_sign_in {
+            for instance in self.instances.values_mut() {
+                if let ApiBilling::Native { environment } = &mut instance.billing {
+                    *environment = false;
+                }
+            }
+        }
+        self
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceConfig {
@@ -35,16 +54,29 @@ pub struct InstanceConfig {
     /// Explicit inherited settings sources; None preserves native defaults and managed policy.
     pub setting_sources: Option<Vec<String>>,
 }
-#[derive(Default, Deserialize)]
+const fn enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApiBilling {
-    #[default]
-    Native,
+    Native {
+        /// As [`Config::environment_sign_in`], for this instance.
+        #[serde(default = "enabled")]
+        environment: bool,
+    },
     ApiKey {
         provider_id: String,
         profile: String,
         credential_namespace: String,
     },
+}
+
+impl Default for ApiBilling {
+    fn default() -> Self {
+        Self::Native { environment: true }
+    }
 }
 
 /// The credential the host admits for one invocation.
@@ -116,7 +148,7 @@ impl InstanceConfig {
         instance: &HarnessInstance,
     ) -> Result<Option<bcode_plugin_sdk::PluginCredentialSelection>, HarnessFailure> {
         match &self.billing {
-            ApiBilling::Native
+            ApiBilling::Native { .. }
                 if instance.auth.custody == HarnessAuthCustody::NativeManaged
                     && instance.auth.provider_id == "claude-code"
                     && instance.auth.credential_namespace == instance.config_namespace =>
@@ -150,7 +182,7 @@ impl InstanceConfig {
 
     /// Validate non-secret launch selection for catalog inspection, without fetching credentials.
     /// # Errors
-    /// Rejects mismatched launch selection or unsupported ambient authentication routes.
+    /// Rejects mismatched launch selection.
     pub fn inspection_options(
         &self,
         instance: &HarnessInstance,
@@ -257,35 +289,11 @@ impl InstanceConfig {
         {
             return Err(HarnessFailure::Policy);
         }
-        // Fail closed instead of silently removing an ambient route and spending on another account.
-        for key in [
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_PROFILE",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-        ] {
-            if std::env::var_os(key).is_some() {
-                return Err(HarnessFailure::Policy);
-            }
-        }
-        let mut environment = BTreeMap::new();
-        for key in [
-            "HOME",
-            "USER",
-            "PATH",
-            "TMPDIR",
-            "LANG",
-            "LC_ALL",
-            "SYSTEMROOT",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                environment.insert(key.into(), value);
-            }
-        }
+        // A selected API key is the only sign-in of its process.
+        let environment = crate::environment::launch(matches!(
+            self.billing,
+            ApiBilling::Native { environment: true }
+        ));
         Ok(LaunchOptions {
             executable: self.executable.clone(),
             expected_version: self.exact_version.clone(),

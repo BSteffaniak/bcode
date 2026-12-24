@@ -104,6 +104,7 @@ fn native_setup_request() -> HarnessNativeSetupRequest {
         config_namespace: instance.config_namespace.clone(),
         custody: instance.auth.custody,
         readiness: bcode_harness_models::HarnessCandidateReadiness::ExistingNativeLogin,
+        sign_in: None,
     };
     let request = HarnessPrepareCandidateRequest {
         schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,

@@ -502,8 +502,10 @@ projection so display filtering is identical.
 
 ### Explicit Claude API-key custody
 
-Claude native-account login remains the default (`billing.route = "native"`). API billing is a
-separate, explicit route; it never imports native subscription credentials or falls back to them.
+Claude Code's own sign-in remains the default (`billing.route = "native"`): its login, its settings
+or the daemon's sign-in variables, in its own order. See the
+[plugin's README](../plugins/claude-code-plugin/README.md). This section is about the separate,
+explicit route for a key that Bcode keeps; it never imports native credentials or falls back to them.
 The API route requires a `VaultManaged` instance and an exact plugin-owned `sshenv` auth profile.
 No key belongs in plugin configuration, instance catalogs, or command arguments.
 
@@ -550,8 +552,8 @@ storage-profile name, not a display label. The profile's declared credential map
 the owning plugin's registered API-key field. Current caller authorization and canonical
 managed-session ownership are rechecked for every credential lookup. Matching configuration alone
 never grants access. Missing, changed or revoked ownership, wrong custody/provider/profile/namespace,
-unavailable material and cancellation fail closed. Ambient API keys and alternate native billing
-routes remain rejected rather than silently selecting another account.
+unavailable material and cancellation fail closed. Sign-in variables of the daemon's environment do
+not reach a process on this route, so they cannot select another account.
 
 Local API readiness means that exact credential material is available for the selected launch;
 it is not remote verification. API launch does not execute native-account `auth status` or login.

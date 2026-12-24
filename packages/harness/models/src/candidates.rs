@@ -55,6 +55,9 @@ impl HarnessInstallationCandidate {
         if let Some(key) = &self.executable.file_key {
             id(key)?;
         }
+        if let Some(sign_in) = &self.sign_in {
+            id(sign_in)?;
+        }
         if let Some(path) = &self.executable.invocation_path {
             text(path)?;
             if !std::path::Path::new(path).is_absolute() {

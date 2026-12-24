@@ -8,6 +8,7 @@ mod candidates;
 mod capabilities;
 mod config;
 mod diagnostics;
+mod environment;
 mod execution;
 mod live;
 mod model_selection;
@@ -565,7 +566,7 @@ bcode_plugin_sdk::harness_provider!(ClaudeCodePlugin, serve);
 impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for ClaudeCodePlugin {
     async fn discover_candidates(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: bcode_harness_models::HarnessCandidatesRequest,
     ) -> author::Result<bcode_harness_models::HarnessCandidatesResponse> {
         if request.validate().is_err() {
@@ -574,13 +575,17 @@ impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for Claude
                 "Incompatible candidate discovery request",
             ));
         }
-        self.on_runtime(async move { candidates::discover_response(&request).await })
+        let environment = inspects_environment(
+            cx,
+            bcode_harness_models::candidates_contract::OP_DISCOVER_CANDIDATES.as_str(),
+        );
+        self.on_runtime(async move { candidates::discover_response(&request, environment).await })
             .await?
     }
 
     async fn prepare_candidate(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: bcode_harness_models::HarnessPrepareCandidateRequest,
     ) -> author::Result<bcode_harness_models::HarnessPrepareCandidateResponse> {
         if request.validate().is_err() || request.candidate.plugin_id != PLUGIN_ID {
@@ -589,7 +594,11 @@ impl bcode_harness_models::candidates_contract::v1::HarnessCandidates for Claude
                 "Incompatible candidate preparation request",
             ));
         }
-        self.on_runtime(async move { candidates::prepare_response(&request).await })
+        let environment = inspects_environment(
+            cx,
+            bcode_harness_models::candidates_contract::OP_PREPARE_CANDIDATE.as_str(),
+        );
+        self.on_runtime(async move { candidates::prepare_response(&request, environment).await })
             .await?
     }
 }
@@ -702,7 +711,19 @@ fn service_context(
 fn configuration(context: &NativeServiceContext) -> author::Result<Config> {
     context
         .config()
+        .map(Config::settled)
         .map_err(|_| Error::service("invalid_config", "Invalid Claude harness configuration"))
+}
+
+/// Whether installations are inspected with the daemon's sign-in variables, as they would run.
+fn inspects_environment(cx: &Call, operation: &str) -> bool {
+    service_context(
+        cx,
+        bcode_harness_models::candidates_contract::INTERFACE_ID_STR,
+        operation,
+    )
+    .and_then(|context| configuration(&context))
+    .is_ok_and(|config| config.environment_sign_in)
 }
 
 fn state_unavailable() -> Error {
@@ -1878,6 +1899,7 @@ async fn prepare_stream(
         open.resume.is_none(),
     );
     normalizer.enable_retention();
+    normalizer.report_api_key = matches!(selected.billing, config::ApiBilling::Native { .. });
     normalizer.assistance_grant = admitted_assistance_grant;
     let stream = Arc::new(Mutex::new(StreamState {
         wake: Arc::default(),
@@ -2224,6 +2246,7 @@ fn prepare_handoff(
     }
     let config: Config = context
         .config()
+        .map(Config::settled)
         .map_err(|_| Error::service("invalid_config", "Invalid native handoff configuration"))?;
     let Some(selected) = config.instances.get(&request.instance.instance_id) else {
         return Err(Error::service(

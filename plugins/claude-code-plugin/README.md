@@ -48,11 +48,20 @@ Resolved plugin configuration is a typed `instances` map. Each instance has:
   explicit native sources (an empty list excludes optional sources). Managed
   policy is never bypassed.
 
-Only explicitly selected native-account custody with auth provider ID `claude-code`
-is implemented. Ambient API-key,
-cloud, alternate endpoint, and token routes fail closed instead of silently
-changing billing. The process receives a narrow non-auth environment allowlist.
-No native credential files, keychains, or token stores are read.
+Claude Code signs in the way it does in a terminal. With `billing.route = "native"`, the
+default, it uses its own login, its settings, or the daemon's sign-in variables, in
+[its own order](https://code.claude.com/docs/en/authentication): Bedrock, Vertex, Foundry and
+other cloud providers, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `apiKeyHelper`,
+`CLAUDE_CODE_OAUTH_TOKEN`, a profile, then a Claude account. The process receives those
+variables, proxy and certificate settings and a few basic ones, and nothing else of the daemon's
+environment. Bcode reads no native credential files, keychains, or token stores.
+
+* An `ANTHROPIC_API_KEY` in the environment comes before a Claude subscription and is billed
+  separately. Bcode shows a notice in each session that uses one.
+* `environment_sign_in = false` in `[plugins.config."bcode.claude-code"]` leaves the sign-in
+  variables out, for example when that key is meant for something else.
+* The variables are those of the shell that started the daemon. After changing them, run
+  `bcode server stop`.
 
 The host must admit each operation under current canonical session ownership and
 serialize mutations before dispatch. Plugin binding comparisons are additional

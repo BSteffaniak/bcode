@@ -65,22 +65,8 @@ impl SearchEnvironment {
         })
     }
 
-    fn trusted_host() -> Result<Self, HarnessFailure> {
+    fn trusted_host(sign_in: bool) -> Result<Self, HarnessFailure> {
         // These are deployment-controlled launch inputs, never service request fields.
-        // Do not reinterpret an explicitly selected alternative billing route as subscription.
-        for key in [
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-        ] {
-            if std::env::var_os(key).is_some() {
-                return Err(HarnessFailure::Policy);
-            }
-        }
         let path = std::env::var_os("PATH").ok_or(HarnessFailure::Unavailable)?;
         let home = std::env::var_os("HOME").ok_or(HarnessFailure::Unavailable)?;
         let mut result = Self::from_values(
@@ -88,19 +74,7 @@ impl SearchEnvironment {
             home.into(),
             std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
         )?;
-        for key in [
-            "HOME",
-            "USER",
-            "PATH",
-            "TMPDIR",
-            "LANG",
-            "LC_ALL",
-            "SYSTEMROOT",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                result.environment.0.insert(key.into(), value);
-            }
-        }
+        result.environment = NativeEnvironment(crate::environment::launch(sign_in));
         Ok(result)
     }
 }
@@ -183,17 +157,11 @@ fn executable_identity(
 }
 
 fn readiness(
-    status: Result<bcode_claude_code::AuthStatus, bcode_claude_code::Error>,
+    status: &Result<bcode_claude_code::AuthStatus, bcode_claude_code::Error>,
 ) -> HarnessCandidateReadiness {
     use bcode_claude_code::AuthMethod;
     match status {
-        Ok(status)
-            if status.logged_in
-                && matches!(
-                    status.method,
-                    AuthMethod::ClaudeAccount | AuthMethod::ApiKeyHelper
-                ) =>
-        {
+        Ok(status) if status.logged_in && status.method != AuthMethod::None => {
             HarnessCandidateReadiness::ExistingNativeLogin
         }
         Ok(status) if !status.logged_in && status.method == AuthMethod::None => {
@@ -239,7 +207,7 @@ async fn discover(
                 ..Limits::default()
             },
         };
-        let status = readiness(bcode_claude_code::inspect_installed_account(&options).await);
+        let status = bcode_claude_code::inspect_installed_account(&options).await;
         // Never publish evidence collected across an observable executable replacement.
         if executable_identity(&executable).ok().flatten().as_ref() != Some(&identity) {
             complete = false;
@@ -255,7 +223,11 @@ async fn discover(
                 .ok_or(HarnessFailure::Policy)?
                 .into(),
             custody: HarnessAuthCustody::NativeManaged,
-            readiness: status,
+            readiness: readiness(&status),
+            sign_in: status
+                .ok()
+                .and_then(|status| status.sign_in())
+                .map(str::to_owned),
         });
     }
     Ok(HarnessCandidatesResponseKind::Candidates {
@@ -325,8 +297,10 @@ fn prepare_from_discovery(
 }
 
 /// Search the trusted launch environment again; nothing is retained between requests.
-async fn fresh_candidates() -> Result<HarnessCandidatesResponseKind, HarnessFailure> {
-    let input = SearchEnvironment::trusted_host()?;
+async fn fresh_candidates(
+    environment: bool,
+) -> Result<HarnessCandidatesResponseKind, HarnessFailure> {
+    let input = SearchEnvironment::trusted_host(environment)?;
     tokio::time::timeout(std::time::Duration::from_secs(12), discover(input))
         .await
         .map_err(|_| HarnessFailure::Unavailable)?
@@ -335,12 +309,13 @@ async fn fresh_candidates() -> Result<HarnessCandidatesResponseKind, HarnessFail
 /// The bounded installed candidates, or why they could not be searched.
 pub async fn discover_response(
     request: &HarnessCandidatesRequest,
+    environment: bool,
 ) -> author::Result<HarnessCandidatesResponse> {
     let response = HarnessCandidatesResponse {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: request.request_id.clone(),
         plugin_id: PLUGIN_ID.into(),
-        kind: fresh_candidates()
+        kind: fresh_candidates(environment)
             .await
             .unwrap_or_else(|response| HarnessCandidatesResponseKind::Failure { response }),
     };
@@ -355,8 +330,9 @@ pub async fn discover_response(
 /// Only fresh trusted search output may be prepared. Never execute a request-supplied path.
 pub async fn prepare_response(
     request: &HarnessPrepareCandidateRequest,
+    environment: bool,
 ) -> author::Result<HarnessPrepareCandidateResponse> {
-    let result = fresh_candidates()
+    let result = fresh_candidates(environment)
         .await
         .and_then(|fresh| prepare_from_discovery(request, fresh));
     let response = HarnessPrepareCandidateResponse {
@@ -429,6 +405,7 @@ mod tests {
             config_namespace: "/native/account".into(),
             custody: HarnessAuthCustody::NativeManaged,
             readiness: HarnessCandidateReadiness::ExistingNativeLogin,
+            sign_in: None,
         };
         let request = HarnessPrepareCandidateRequest {
             schema_version: HARNESS_SCHEMA_VERSION,
@@ -527,6 +504,7 @@ mod tests {
             config_namespace: "/native/account".into(),
             custody: HarnessAuthCustody::NativeManaged,
             readiness: HarnessCandidateReadiness::ExistingNativeLogin,
+            sign_in: None,
         };
         // Untested drift and unknown status prepare reviewable settings without attestations.
         for (version, readiness) in [
@@ -772,32 +750,37 @@ mod tests {
     }
 
     #[test]
-    fn injected_status_never_promotes_other_routes_or_unknown_evidence() {
+    fn any_native_sign_in_is_ready_and_unknown_evidence_is_not() {
         let status = |logged_in, method| {
             Ok(bcode_claude_code::AuthStatus {
                 logged_in,
                 method,
+                provider: None,
                 config_directory: "/native/account".into(),
             })
         };
         assert_eq!(
-            readiness(status(true, bcode_claude_code::AuthMethod::ClaudeAccount)),
+            readiness(&status(true, bcode_claude_code::AuthMethod::ClaudeAccount)),
             HarnessCandidateReadiness::ExistingNativeLogin
         );
         assert_eq!(
-            readiness(status(true, bcode_claude_code::AuthMethod::ApiKeyHelper)),
+            readiness(&status(true, bcode_claude_code::AuthMethod::ApiKeyHelper)),
             HarnessCandidateReadiness::ExistingNativeLogin
         );
         assert_eq!(
-            readiness(status(false, bcode_claude_code::AuthMethod::None)),
+            readiness(&status(false, bcode_claude_code::AuthMethod::None)),
             HarnessCandidateReadiness::LoginRequired
         );
         assert_eq!(
-            readiness(status(true, bcode_claude_code::AuthMethod::ApiKey)),
+            readiness(&status(true, bcode_claude_code::AuthMethod::OAuthToken)),
+            HarnessCandidateReadiness::ExistingNativeLogin
+        );
+        assert_eq!(
+            readiness(&status(true, bcode_claude_code::AuthMethod::None)),
             HarnessCandidateReadiness::Unknown
         );
         assert_eq!(
-            readiness(Err(bcode_claude_code::Error::Protocol)),
+            readiness(&Err(bcode_claude_code::Error::Protocol)),
             HarnessCandidateReadiness::Unsupported
         );
     }

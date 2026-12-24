@@ -24,6 +24,7 @@ fn proposal() -> HarnessNativeSetupRequest {
         config_namespace: "/native/config".into(),
         custody: AuthCustodyMode::NativeManaged,
         readiness: HarnessCandidateReadiness::LoginRequired,
+        sign_in: None,
     };
     let request = HarnessPrepareCandidateRequest {
         schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,

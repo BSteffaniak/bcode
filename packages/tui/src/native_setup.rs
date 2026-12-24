@@ -143,7 +143,7 @@ pub async fn run(
                     detail: format!(
                         "{} · {} · {} · {}",
                         candidate.native_version,
-                        readiness_label(candidate.readiness),
+                        readiness_label(candidate),
                         home_relative(candidate.executable.invocation()),
                         home_relative(&candidate.config_namespace)
                     ),
@@ -261,12 +261,15 @@ fn home_relative(path: &str) -> String {
         .unwrap_or_else(|| path.to_owned())
 }
 
-const fn readiness_label(readiness: HarnessCandidateReadiness) -> &'static str {
-    match readiness {
-        HarnessCandidateReadiness::ExistingNativeLogin => "signed in",
-        HarnessCandidateReadiness::LoginRequired => "sign-in required",
-        HarnessCandidateReadiness::Unsupported => "unsupported version",
-        HarnessCandidateReadiness::Unknown => "sign-in status unknown",
+fn readiness_label(candidate: &HarnessInstallationCandidate) -> String {
+    match (candidate.readiness, &candidate.sign_in) {
+        (HarnessCandidateReadiness::ExistingNativeLogin, Some(sign_in)) => {
+            format!("signed in with {sign_in}")
+        }
+        (HarnessCandidateReadiness::ExistingNativeLogin, None) => "signed in".into(),
+        (HarnessCandidateReadiness::LoginRequired, _) => "sign-in required".into(),
+        (HarnessCandidateReadiness::Unsupported, _) => "unsupported version".into(),
+        (HarnessCandidateReadiness::Unknown, _) => "sign-in status unknown".into(),
     }
 }
 

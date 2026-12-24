@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 /// Prepare namespace-specific login handoff data without launching or reading credentials.
 ///
 /// # Errors
-/// Rejects unsupported versions/custody, mismatched namespace/executable, credential-bearing
-/// environments, nonabsolute paths, and malformed identifiers. This does not verify a remote account.
+/// Rejects unsupported versions/custody, mismatched namespace/executable, nonabsolute paths, and malformed identifiers. This does not verify a remote account.
 pub fn native_login_handoff_data(
     instance: &HarnessInstance,
     options: &LaunchOptions,
@@ -30,24 +29,7 @@ pub fn native_login_handoff_data(
     {
         return Err(HarnessFailure::Policy);
     }
-    let allowed = [
-        "HOME",
-        "USER",
-        "PATH",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "SYSTEMROOT",
-    ];
-    if options
-        .environment
-        .0
-        .keys()
-        .any(|key| !allowed.contains(&key.as_str()))
-    {
-        return Err(HarnessFailure::Policy);
-    }
-    let mut environment = options.environment.0.clone();
+    let mut environment = crate::environment::for_login(&options.environment.0);
     if environment
         .values()
         .any(|value| value.len() > MAX_HARNESS_TEXT_BYTES || value.contains('\0'))

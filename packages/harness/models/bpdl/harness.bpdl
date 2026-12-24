@@ -824,6 +824,8 @@ interface harness-candidates {
         config_namespace: string,
         custody: auth.auth-custody-mode,
         readiness: harness-candidate-readiness,
+        /// What it is signed in with, when the tool says so.
+        sign_in: string?,
     }
 
     /// Discovery outcome.

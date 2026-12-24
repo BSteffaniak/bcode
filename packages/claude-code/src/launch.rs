@@ -7,11 +7,11 @@ use std::{
 };
 use tokio::process::Command;
 
-/// Explicit billing selection; no fallback between native subscription and API credentials.
+/// Who decides how Claude Code signs in. Bcode never falls back from one to the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BillingRoute {
-    /// Whatever sign-in the tool itself is set up with: a Claude account, or a key helper in
-    /// its settings.
+    /// Claude Code does, from its own login, its settings and the sign-in variables it is
+    /// given: a Claude account, a token, an API key, a key helper or a cloud provider.
     NativeAccount,
     /// An API key Bcode delivers to this process.
     ApiKey,
@@ -133,31 +133,25 @@ impl LaunchOptions {
         {
             return Err(Error::InvalidConfiguration("reserved environment override"));
         }
-        // Alternate cloud endpoints/profile credentials must not silently change billing.
-        for key in [
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_PROFILE",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-        ] {
-            if env.contains_key(key) {
+        if self.billing_route == BillingRoute::ApiKey {
+            // These outrank the key, or send it elsewhere.
+            let redirected = env.keys().any(|key| {
+                key.starts_with("CLAUDE_CODE_USE_")
+                    || matches!(key.as_str(), "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_BASE_URL")
+            });
+            if redirected {
                 return Err(Error::InvalidConfiguration(
-                    "unsupported ambient authentication route",
+                    "another sign-in would replace the selected API key",
                 ));
             }
-        }
-        let route_matches = match (self.billing_route, env.get("ANTHROPIC_API_KEY")) {
-            (BillingRoute::NativeAccount, None) => true,
-            (BillingRoute::ApiKey, Some(key)) => !key.trim().is_empty(),
-            _ => false,
-        };
-        if !route_matches {
-            return Err(Error::InvalidConfiguration(
-                "explicit billing route does not match credentials",
-            ));
+            if env
+                .get("ANTHROPIC_API_KEY")
+                .is_none_or(|key| key.trim().is_empty())
+            {
+                return Err(Error::InvalidConfiguration(
+                    "the selected API key is missing",
+                ));
+            }
         }
         if let Some(id) = &self.resume_session_id {
             validate_id(id)?;
@@ -377,14 +371,19 @@ mod tests {
     #[test]
     fn billing_route_requires_explicit_nonblank_api_credentials() {
         let mut options = options();
-        assert!(options.validate().is_ok());
-        for key in ["", " ", "\t\n", "fixture-key"] {
-            options
-                .environment
-                .0
-                .insert("ANTHROPIC_API_KEY".into(), key.into());
-            assert!(options.validate().is_err());
+        // Claude Code itself chooses between the sign-ins it is given.
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+        ] {
+            assert!(options.validate().is_ok());
+            options.environment.0.insert(key.into(), "fixture".into());
         }
+        assert!(options.validate().is_ok());
+        options.environment.0.clear();
         options.billing_route = BillingRoute::ApiKey;
         options.environment.0.remove("ANTHROPIC_API_KEY");
         assert!(options.validate().is_err());
@@ -400,10 +399,17 @@ mod tests {
             .0
             .insert("ANTHROPIC_API_KEY".into(), "fixture-key".into());
         assert!(options.validate().is_ok());
-        options
-            .environment
-            .0
-            .insert("ANTHROPIC_AUTH_TOKEN".into(), "alternate-route".into());
-        assert!(options.validate().is_err());
+        for key in [
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+        ] {
+            let mut redirected = options.clone();
+            redirected
+                .environment
+                .0
+                .insert(key.into(), "alternate-route".into());
+            assert!(redirected.validate().is_err(), "{key}");
+        }
     }
 }

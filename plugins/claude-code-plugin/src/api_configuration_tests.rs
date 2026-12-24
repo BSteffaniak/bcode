@@ -272,6 +272,36 @@ fn api_configuration_rejects_selection_mismatch_and_missing_host_grant() {
 }
 
 #[test]
+fn native_billing_takes_the_environment_unless_told_not_to() {
+    use serde_json::json;
+    let environment =
+        |billing: serde_json::Value| match serde_json::from_value::<super::ApiBilling>(billing) {
+            Ok(super::ApiBilling::Native { environment }) => Some(environment),
+            _ => None,
+        };
+    assert_eq!(environment(json!({"route":"native"})), Some(true));
+    assert_eq!(
+        environment(json!({"route":"native","environment":false})),
+        Some(false)
+    );
+    assert_eq!(environment(json!({"route":"native","key":"x"})), None);
+    let settled = |settings: serde_json::Value| {
+        let config: super::Config = serde_json::from_value(settings).unwrap();
+        let instance = config.settled().instances.remove("i").unwrap();
+        matches!(
+            instance.billing,
+            super::ApiBilling::Native { environment: true }
+        )
+    };
+    let instances =
+        json!({"i": {"executable": "/c", "config_directory": "/d", "exact_version": "1"}});
+    assert!(settled(json!({"instances": instances})));
+    assert!(!settled(
+        json!({"environment_sign_in": false, "instances": instances})
+    ));
+}
+
+#[test]
 fn open_options_carry_bcode_context_for_new_and_resumed_processes() {
     let config = configured();
     let instance = instance();

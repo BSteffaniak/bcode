@@ -350,7 +350,7 @@ async fn ambiguous_process_exit_never_becomes_success() {
     session.close().await;
 }
 #[tokio::test(flavor = "current_thread")]
-async fn unverified_mode_never_settles_and_unintended_api_key_is_rejected() {
+async fn unverified_mode_never_settles_and_a_selected_api_key_cannot_be_replaced() {
     let mut fake = Fake::new("normal");
     fake.options.settlement_support = SettlementSupport::Unknown;
     let mut session = fake.start().await;
@@ -363,10 +363,13 @@ async fn unverified_mode_never_settles_and_unintended_api_key_is_rejected() {
     let _ = receive(&mut session).await.expect("idle");
     assert_eq!(session.settlement(), Settlement::Unsupported);
     session.close().await;
-    fake.options
-        .environment
-        .0
-        .insert("ANTHROPIC_API_KEY".into(), "not-a-real-key".into());
+    fake.options.billing_route = BillingRoute::ApiKey;
+    for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+        fake.options
+            .environment
+            .0
+            .insert(name.into(), "not-a-real-key".into());
+    }
     assert!(matches!(
         ClaudeSession::spawn(fake.options).await,
         Err(Error::InvalidConfiguration(_))

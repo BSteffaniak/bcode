@@ -1287,10 +1287,35 @@ fn handoff_is_explicit_namespace_specific_and_nonexecuting() {
         .environment
         .0
         .insert("ANTHROPIC_API_KEY".into(), "must-not-extract".into());
-    assert!(native_login_handoff_data(&instance, &options).is_err());
-    options.environment.0.clear();
+    // Signing in to an account passes on no other credential.
+    let handoff = native_login_handoff_data(&instance, &options).unwrap();
+    assert!(!handoff.environment.contains_key("ANTHROPIC_API_KEY"));
     options.config_directory = "/different/claude".into();
     assert!(native_login_handoff_data(&instance, &options).is_err());
+}
+#[test]
+fn a_native_api_key_is_reported_once_and_other_sign_ins_are_not() {
+    let init = |source: &str| {
+        Event::Message(NativeMessage::System(
+            json!({"subtype":"init","apiKeySource":source}),
+        ))
+    };
+    let notices = |observations: Vec<HarnessObservation>| {
+        observations
+            .iter()
+            .filter(|observation| {
+                matches!(&observation.kind, HarnessObservationKind::Diagnostic { code, .. }
+                    if code == "native_api_key")
+            })
+            .count()
+    };
+    let mut normalizer = normalizer();
+    // A key Bcode delivers was the user's explicit choice.
+    assert_eq!(notices(normalizer.event(init("ANTHROPIC_API_KEY"))), 0);
+    normalizer.report_api_key = true;
+    assert_eq!(notices(normalizer.event(init("none"))), 0);
+    assert_eq!(notices(normalizer.event(init("ANTHROPIC_API_KEY"))), 1);
+    assert_eq!(notices(normalizer.event(init("ANTHROPIC_API_KEY"))), 0);
 }
 #[test]
 fn unrelated_native_subagents_are_not_bcode_children() {
