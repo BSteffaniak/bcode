@@ -14,11 +14,10 @@ use bcode_model::judgement::{
 use bcode_plugin_sdk::categorization::contract::{
     Categorization, CategorizeRequest, CategorizeResponse, RankRequest, RankResponse, client,
 };
-use bcode_plugin_sdk::{
-    NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse, ServiceResponse,
-};
+use bcode_plugin_sdk::{NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_session_models::{MAX_CATEGORIZATION_REQUEST_BYTES, MAX_CATEGORIZATION_SOURCE_BYTES};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bmux_plugin_sdk::author;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -304,30 +303,39 @@ pub fn rank(request: &RankRequest) -> Result<RankResponse, &'static str> {
     })
 }
 
-/// Decode bounded native service data and return the portable advisory ranking.
-pub(crate) fn invoke_rank(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.payload.len() > 65_536 {
-        return ServiceResponse::error("invalid_request", "ranking input exceeds bound");
-    }
-    match bcode_plugin_sdk::decode_endpoint_request::<client::RankEndpoint>(&context.request) {
-        Ok(client::RankRequest { request }) => rank(&request).map_or_else(
-            |_| ServiceResponse::error("invalid_request", "invalid ranking input"),
-            |response| bcode_plugin_sdk::endpoint_response::<client::RankEndpoint>(&response),
-        ),
-        Err(response) => response,
-    }
+/// Whether `request` is at most `maximum` bytes on the wire.
+fn within<E: bcode_plugin_sdk::TypedServiceEndpoint>(request: &E::Request, maximum: usize) -> bool
+where
+    E::Request: Serialize,
+{
+    bcode_plugin_sdk::endpoint_request_payload::<E>(request)
+        .is_ok_and(|payload| payload.len() <= maximum)
 }
 
-pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    // Reject oversized or unknown fields without echoing untrusted payloads.
+/// Rank a bounded request, refusing it without echoing its contents.
+pub(crate) fn rank_bounded(request: RankRequest) -> author::Result<RankResponse> {
+    let call = client::RankRequest { request };
+    if !within::<client::RankEndpoint>(&call, 65_536) {
+        return Err(author::Error::service(
+            "invalid_request",
+            "ranking input exceeds bound",
+        ));
+    }
+    rank(&call.request)
+        .map_err(|_| author::Error::service("invalid_request", "invalid ranking input"))
+}
+
+/// Ask the host's judgement for advisory labels; anything it cannot answer yields none.
+pub(crate) fn categorize(
+    context: &NativeServiceContext,
+    request: CategorizeRequest,
+) -> CategorizeResponse {
+    let call = client::CategorizeRequest { request };
     let result = (|| {
-        if context.request.payload.len() > MAX_CATEGORIZATION_REQUEST_BYTES {
+        if !within::<client::CategorizeEndpoint>(&call, MAX_CATEGORIZATION_REQUEST_BYTES) {
             return None;
         }
-        let client::CategorizeRequest { request } = bcode_plugin_sdk::decode_endpoint_request::<
-            client::CategorizeEndpoint,
-        >(&context.request)
-        .ok()?;
+        let request = &call.request;
         if request.newest_request.len() > MAX_CATEGORIZATION_SOURCE_BYTES {
             return None;
         }
@@ -360,17 +368,15 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
             return None;
         };
         Some(apply_optional(
-            &request,
+            request,
             &query,
             judgement::read_optional_response_payload(payload).ok()?,
         ))
     })();
-    bcode_plugin_sdk::endpoint_response::<client::CategorizeEndpoint>(&result.unwrap_or(
-        CategorizeResponse {
-            categorization: None,
-            observation: None,
-        },
-    ))
+    result.unwrap_or(CategorizeResponse {
+        categorization: None,
+        observation: None,
+    })
 }
 
 #[cfg(test)]
@@ -436,37 +442,25 @@ mod tests {
     }
 
     #[test]
-    fn native_rank_routes_without_optional_bridge_and_decodes_portable_response() {
-        use bcode_plugin_sdk::RustPlugin;
-        let request = RankRequest {
+    fn ranking_needs_no_host_and_refuses_oversized_requests() {
+        use bcode_plugin_sdk::categorization::contract::v1::SessionCategorization as _;
+        let plugin = crate::SessionDerivationPlugin::default();
+        let ranked = |request| {
+            futures::executor::block_on(
+                plugin.rank(&bmux_plugin_sdk::author::Call::detached(), request),
+            )
+        };
+        let mut request = RankRequest {
             version: 1,
             task: Some("documentation".into()),
             domain: Some("tooling".into()),
             candidates: vec![card(None, "other"), card(Some("documentation"), "tooling")],
         };
-        let expected = rank(&request).unwrap();
-        let context = NativeServiceContext {
-            plugin_id: "bcode.session-derivation".into(),
-            request: bcode_plugin_sdk::endpoint_request::<client::RankEndpoint>(
-                &client::RankRequest { request },
-            )
-            .unwrap(),
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: bcode_plugin_sdk::ServiceBridge::new(
-                None,
-                std::ptr::null_mut(),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            ),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        };
-        let mut plugin = crate::SessionDerivationPlugin;
-        let reply = plugin.invoke_service(context);
-        assert!(reply.error.is_none());
-        let portable =
-            bcode_plugin_sdk::decode_endpoint_response::<client::RankEndpoint>(&reply).unwrap();
-        assert_eq!(portable, expected);
+        assert_eq!(ranked(request.clone()).unwrap(), rank(&request).unwrap());
+        request.task = Some("x".repeat(65_536));
+        let refused = ranked(request).unwrap_err();
+        assert_eq!(refused.service_code(), Some("invalid_request"));
+        assert!(!refused.to_string().contains("xxx"));
     }
 
     #[test]
@@ -577,10 +571,11 @@ mod tests {
             };
             let context = NativeServiceContext {
                 plugin_id: "bcode.session-derivation".into(),
-                request: bcode_plugin_sdk::endpoint_request::<client::CategorizeEndpoint>(
-                    &client::CategorizeRequest { request },
-                )
-                .unwrap(),
+                request: bcode_plugin_sdk::ServiceRequest {
+                    interface_id: "session-categorization/v1".into(),
+                    operation: "categorize".into(),
+                    payload: Vec::new(),
+                },
                 config: bcode_plugin_sdk::PluginConfigContext::default(),
                 events: bcode_plugin_sdk::ServiceEventEmitter::default(),
                 cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
@@ -591,7 +586,7 @@ mod tests {
                 ),
                 transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
             };
-            let reply = invoke(&context);
+            let decoded = categorize(&context, request);
             drop(context);
             let captured = callback.captured.into_inner().unwrap();
             assert_eq!(captured.len(), 1);
@@ -617,10 +612,6 @@ mod tests {
                     }]}
                 }))
             );
-            assert!(reply.error.is_none());
-            let decoded =
-                bcode_plugin_sdk::decode_endpoint_response::<client::CategorizeEndpoint>(&reply)
-                    .unwrap();
             assert!(decoded.categorization.is_none());
             assert_eq!(decoded.observation, expected.map(Into::into));
         }

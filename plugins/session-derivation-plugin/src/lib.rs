@@ -6,16 +6,23 @@
 
 pub mod categorization;
 
+use bcode_command::contract::v1::Commands;
 use bcode_command::{
-    CommandAction, CommandContribution, CommandEffect, CommandExecution, CommandOwner,
+    CommandAction, CommandContribution, CommandEffect, CommandExecution, CommandList, CommandOwner,
     CommandSessionRequirement, CommandSurface, InvokeCommandRequest, InvokeCommandResponse,
     SessionOpenFocus, SlashCommandContribution,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::activation::{self, ActivationContributions};
+use bcode_plugin_sdk::categorization::contract as categories;
 use bcode_plugin_sdk::session_derivation::contract::{self as derivation, client};
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, TypedServiceEndpoint};
+use bcode_plugin_sdk::{
+    NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse, ServiceEventEmitter,
+    TypedServiceEndpoint,
+};
 use bcode_session_models::{SESSION_DERIVATION_CONTRACT_VERSION, SessionDerivationOperationId};
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_tui::event::Event;
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::{LocalRect, PaintCx};
@@ -23,51 +30,108 @@ use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::time::Duration;
 
 const PLUGIN_ID: &str = "bcode.session-derivation";
 const FORK_COMMAND_ID: &str = "session-derivation.fork";
 const CLONE_COMMAND_ID: &str = "session-derivation.clone";
 const COPY_SESSION_ID_COMMAND_ID: &str = "session-derivation.copy-session-id";
 
+/// Fork, clone and copy-id commands, and session categorization.
 #[derive(Default)]
-pub struct SessionDerivationPlugin;
+pub struct SessionDerivationPlugin {
+    runtime: RetainedRuntime,
+}
 
-impl RustPlugin for SessionDerivationPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
+impl SessionDerivationPlugin {
+    /// Run `work`, which waits for the host's answers, on the plugin's own runtime, so that the
+    /// host's executor stays free to produce them.
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> author::Result<T> {
+        let unavailable =
+            |_| author::Error::service("unavailable", "session derivation runtime unavailable");
+        self.runtime
+            .get()
+            .map_err(unavailable)?
+            .execute(async move { work() })
+            .await
+            .map_err(unavailable)
+    }
+}
+
+impl Plugin for SessionDerivationPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn Commands>()
+            .provide::<dyn categories::v1::SessionCategorization>()
+            .extend::<activation::point::Point>();
     }
 
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        for command in commands() {
-            registrar
-                .register(&command)
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        Ok(())
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
+    }
+}
+
+impl activation::point::Behavior for SessionDerivationPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&commands(), &[]))
+    }
+}
+
+impl Commands for SessionDerivationPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "session derivation commands are contributed, not listed",
+        )))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        {
-            use bcode_plugin_sdk::categorization::contract;
-            if context.request.interface_id == contract::INTERFACE_ID_STR {
-                if context.request.operation == contract::OP_RANK.as_str() {
-                    return categorization::invoke_rank(&context);
-                }
-                if context.request.operation == contract::OP_CATEGORIZE.as_str() {
-                    return categorization::invoke(&context);
-                }
-            }
-        }
-        if !command_service::is_command_request(&context.request)
-            || context.request.operation != bcode_command::contract::OP_INVOKE.as_str()
-        {
-            return ServiceResponse::error("unsupported_operation", "unsupported operation");
-        }
-        let request = match command_service::decode_invoke(&context.request) {
-            Ok(request) => request,
-            Err(response) => return response,
-        };
-        invoke_command(&context, request)
+    async fn invoke(
+        &self,
+        cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> author::Result<InvokeCommandResponse> {
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            PLUGIN_ID,
+            bcode_command::contract::INTERFACE_ID_STR,
+            bcode_command::contract::OP_INVOKE.as_str(),
+            ServiceEventEmitter::default(),
+        )?;
+        self.run(move || invoke_command(&context, request)).await?
+    }
+}
+
+impl categories::v1::SessionCategorization for SessionDerivationPlugin {
+    async fn categorize(
+        &self,
+        cx: &Call,
+        request: categories::CategorizeRequest,
+    ) -> author::Result<categories::CategorizeResponse> {
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            PLUGIN_ID,
+            categories::INTERFACE_ID_STR,
+            categories::OP_CATEGORIZE.as_str(),
+            ServiceEventEmitter::default(),
+        )?;
+        self.run(move || categorization::categorize(&context, request))
+            .await
+    }
+
+    fn rank(
+        &self,
+        _cx: &Call,
+        request: categories::RankRequest,
+    ) -> impl Future<Output = author::Result<categories::RankResponse>> + Send {
+        std::future::ready(categorization::rank_bounded(request))
     }
 }
 
@@ -124,15 +188,21 @@ fn command(id: &str, slash_name: &str, title: &str, description: &str) -> Comman
 fn invoke_command(
     context: &NativeServiceContext,
     request: InvokeCommandRequest,
-) -> ServiceResponse {
+) -> author::Result<InvokeCommandResponse> {
     let Some(command_context) = request.context else {
-        return ServiceResponse::error("session_required", "command requires session context");
+        return Err(author::Error::service(
+            "session_required",
+            "command requires session context",
+        ));
     };
     let Some(session_id) = command_context.session() else {
-        return ServiceResponse::error("session_required", "command requires an active session");
+        return Err(author::Error::service(
+            "session_required",
+            "command requires an active session",
+        ));
     };
     if request.command_id == COPY_SESSION_ID_COMMAND_ID {
-        return command_service::respond(&copy_session_id_response(session_id));
+        return Ok(copy_session_id_response(session_id));
     }
     let snapshot = match call_derivation_service::<client::SnapshotEndpoint>(
         context,
@@ -144,32 +214,33 @@ fn invoke_command(
         },
     ) {
         Ok(snapshot) => snapshot,
-        Err(error) => return ServiceResponse::error("snapshot_failed", error),
+        Err(error) => return Err(author::Error::service("snapshot_failed", error)),
     };
     let args = parse_arguments(request.args.get("arguments").map_or("", String::as_str));
-    let (operation_kind, cutoff_sequence, selected_source_sequence, default_prefix) = match request
-        .command_id
-        .as_str()
-    {
-        CLONE_COMMAND_ID => ("clone", snapshot.latest_sequence, None, "clone"),
-        FORK_COMMAND_ID => {
-            let Some(sequence) = args
-                .get("sequence")
-                .and_then(|value| value.parse::<u64>().ok())
-            else {
-                return prompt_selection_fallback(
-                    context,
-                    &request.command_id,
-                    session_id,
-                    snapshot.generation,
-                );
-            };
-            ("fork", sequence.saturating_sub(1), Some(sequence), "fork")
-        }
-        _ => {
-            return ServiceResponse::error("unknown_command", "unknown session derivation command");
-        }
-    };
+    let (operation_kind, cutoff_sequence, selected_source_sequence, default_prefix) =
+        match request.command_id.as_str() {
+            CLONE_COMMAND_ID => ("clone", snapshot.latest_sequence, None, "clone"),
+            FORK_COMMAND_ID => {
+                let Some(sequence) = args
+                    .get("sequence")
+                    .and_then(|value| value.parse::<u64>().ok())
+                else {
+                    return prompt_selection_fallback(
+                        context,
+                        &request.command_id,
+                        session_id,
+                        snapshot.generation,
+                    );
+                };
+                ("fork", sequence.saturating_sub(1), Some(sequence), "fork")
+            }
+            _ => {
+                return Err(author::Error::service(
+                    "unknown_command",
+                    "unknown session derivation command",
+                ));
+            }
+        };
     let destination_name = args.get("name").cloned().or_else(|| {
         snapshot
             .title
@@ -189,7 +260,7 @@ fn invoke_command(
             },
         ) {
             Ok(text) => Some(text),
-            Err(error) => return ServiceResponse::error("prompt_failed", error),
+            Err(error) => return Err(author::Error::service("prompt_failed", error)),
         },
         None => None,
     };
@@ -215,15 +286,15 @@ fn invoke_command(
         &client::DeriveRequest { request: derive },
     ) {
         Ok(outcome) => outcome,
-        Err(error) => return ServiceResponse::error("derivation_failed", error),
+        Err(error) => return Err(author::Error::service("derivation_failed", error)),
     };
     let derivation::TerminalOutcome::Succeeded { session } = outcome else {
-        return ServiceResponse::error(
+        return Err(author::Error::service(
             "derivation_incomplete",
             "session derivation did not succeed",
-        );
+        ));
     };
-    command_service::respond(&InvokeCommandResponse {
+    Ok(InvokeCommandResponse {
         success: true,
         message: Some(format!("Created {}", session.title)),
         updated_model: None,
@@ -245,7 +316,7 @@ fn prompt_selection_fallback(
     invocation_id: &str,
     session_id: bcode_session_models::SessionId,
     generation: u64,
-) -> ServiceResponse {
+) -> author::Result<InvokeCommandResponse> {
     let page = match call_derivation_service::<client::PromptsEndpoint>(
         context,
         invocation_id,
@@ -259,17 +330,20 @@ fn prompt_selection_fallback(
         },
     ) {
         Ok(page) => page,
-        Err(error) => return ServiceResponse::error("prompts_failed", error),
+        Err(error) => return Err(author::Error::service("prompts_failed", error)),
     };
     if page.candidates.is_empty() {
-        return ServiceResponse::error("no_prompts", "no user prompts are available to fork");
+        return Err(author::Error::service(
+            "no_prompts",
+            "no user prompts are available to fork",
+        ));
     }
     let mut text = String::from("Select a prompt sequence and run `/fork sequence=<n>`:\n\n");
     for candidate in &page.candidates {
         let preview = candidate.preview.replace('\n', " ");
         let _ = writeln!(text, "* `{}` — {}", candidate.sequence, preview);
     }
-    command_service::respond(&InvokeCommandResponse {
+    Ok(InvokeCommandResponse {
         success: true,
         message: Some("Select a prompt to fork".to_owned()),
         updated_model: None,
@@ -574,29 +648,23 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(session_derivation_tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
-    .with_service_contract(bcode_plugin_sdk::categorization::service_contract())
 }
 
-bcode_plugin_sdk::define_plugin!(
-    serial SessionDerivationPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+bcode_plugin_sdk::declared_plugin!(
+    SessionDerivationPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            categories::SERVICE_DESCRIPTOR,
+            bcode_plugin_sdk::categorization::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );
-/// Bind host-authorized invocation capabilities to the shared definition.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_registrations::<SessionDerivationPlugin>(
-        plugin_definition().metadata,
-        product_registrations(),
-        host,
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -675,9 +743,7 @@ mod tests {
                 &std::env::temp_dir(),
             )),
         };
-        let response = invoke_command(&context, request.clone());
-        assert_eq!(response.error, None);
-        let response = command_service::decode_response(&response.payload).expect("copy response");
+        let response = invoke_command(&context, request.clone()).expect("copy response");
         assert!(response.success);
         assert_eq!(
             response.effects,
@@ -692,9 +758,9 @@ mod tests {
             ]
         );
         request.context.as_mut().expect("context").session_id = None;
-        assert!(invoke_command(&context, request.clone()).error.is_some());
+        assert!(invoke_command(&context, request.clone()).is_err());
         request.context = None;
-        assert!(invoke_command(&context, request).error.is_some());
+        assert!(invoke_command(&context, request).is_err());
     }
 
     #[test]
@@ -741,5 +807,47 @@ mod tests {
                 ("sequence".to_owned(), "42".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn a_failed_runtime_start_is_reported_and_retried() {
+        use bcode_model_provider_runtime::{ProviderRuntime, ProviderRuntimeError};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FAILED: AtomicBool = AtomicBool::new(false);
+        let plugin = SessionDerivationPlugin {
+            runtime: RetainedRuntime::starting_with(|| {
+                if FAILED.swap(true, Ordering::SeqCst) {
+                    ProviderRuntime::new()
+                } else {
+                    Err(ProviderRuntimeError::StartupDropped)
+                }
+            }),
+        };
+        let failed = futures::executor::block_on(plugin.run(|| ())).unwrap_err();
+        assert_eq!(failed.service_code(), Some("unavailable"));
+        futures::executor::block_on(plugin.run(|| ())).unwrap();
+    }
+
+    #[test]
+    fn work_an_abandoned_call_left_running_ends_before_deactivation_does() {
+        use futures::FutureExt as _;
+        let plugin = SessionDerivationPlugin::default();
+        let (started, running) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = std::sync::mpsc::channel();
+        let mut call = Box::pin(plugin.run(move || {
+            started.send(()).unwrap();
+            let _ = finished.recv();
+            ended.send(()).unwrap();
+        }));
+        assert!((&mut call).now_or_never().is_none());
+        running.recv().unwrap();
+        // The caller stops waiting while the work still waits for its host.
+        drop(call);
+        finish.send(()).unwrap();
+        futures::executor::block_on(plugin.runtime.release(Duration::from_secs(5))).unwrap();
+        end.try_recv().expect("deactivation waited for the work");
+        let refused = futures::executor::block_on(plugin.run(|| ())).unwrap_err();
+        assert_eq!(refused.service_code(), Some("unavailable"));
     }
 }
