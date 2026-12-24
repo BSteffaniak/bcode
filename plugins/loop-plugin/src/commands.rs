@@ -465,7 +465,7 @@ async fn continue_run<A: PluginApplication>(
 
 /// Answer an invocation of `/loop` or `/goal`.
 #[must_use]
-pub fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
+pub async fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
     let arguments = request.args.get("arguments").map_or("", String::as_str);
     let (template, parsed) = match request.command_id.as_str() {
         LOOP_COMMAND => (templates::LOOP, parse_loop(arguments)),
@@ -493,10 +493,7 @@ pub fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
             .and_then(bcode_command::CommandInvocationContext::caller_execution)
             .into(),
     };
-    let answered = runs::block_on(async move {
-        act(&Workflows::default_endpoint(), template, action, launch).await
-    });
-    match answered {
+    match act(&Workflows::default_endpoint(), template, action, launch).await {
         Ok(answer) => reply(answer),
         Err(error) => text(format!("/{template}: {error}"), false),
     }

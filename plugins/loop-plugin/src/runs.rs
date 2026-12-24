@@ -636,24 +636,3 @@ pub fn succeeded(snapshot: &RunSnapshot) -> bool {
             Some("complete" | "achieved")
         )
 }
-
-/// Run `future` to completion on a runtime of its own, from synchronous plugin code.
-///
-/// # Errors
-///
-/// * The future's own error, or a failure to build the runtime.
-pub fn block_on<F, T>(future: F) -> Result<T, String>
-where
-    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
-    T: Send + 'static,
-{
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())?
-            .block_on(future)
-    })
-    .join()
-    .map_err(|_| "the loop plugin's worker panicked".to_owned())?
-}

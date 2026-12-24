@@ -17,11 +17,13 @@ crate-type = ["rlib"]
 bcode_client                 = { workspace = true }
 bcode_command                = { workspace = true }
 bcode_model                  = { workspace = true }
+bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }
 bcode_session_models         = { workspace = true }
 bcode_tool                   = { workspace = true }
 bcode_workflow_models        = { workspace = true }
 bcode_workflow_plugin_models = { workspace = true }
+bmux_plugin_sdk              = { workspace = true }
 clap                         = { workspace = true, features = ["derive", "std"] }
 serde                        = { workspace = true, features = ["derive", "std"] }
 serde_json                   = { workspace = true }

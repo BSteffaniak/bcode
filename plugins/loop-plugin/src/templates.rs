@@ -4,9 +4,7 @@
 //! any definition and catalogs it after every discovery root, so a workspace file with the same
 //! name shadows it.
 
-use bcode_plugin_sdk::prelude::*;
 use bcode_workflow_models::Format;
-use bcode_workflow_models::contract::template::client::DescribeEndpoint;
 use bcode_workflow_models::contract::{CONTRACT_VERSION, TemplateDescriptor, TemplatesDescription};
 
 /// The `/loop` template's name.
@@ -32,14 +30,4 @@ pub fn description() -> TemplatesDescription {
             })
             .collect(),
     }
-}
-
-/// Answer a `workflow-template/v1` call: its checked request frame in, its checked response
-/// frame out.
-#[must_use]
-pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(&context.request)
-        .map_or_else(std::convert::identity, |()| {
-            bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&description())
-        })
 }

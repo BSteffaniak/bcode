@@ -6,8 +6,8 @@
 use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
 };
-use bcode_plugin_sdk::loop_advisory::progress_contract::client;
 use bcode_plugin_sdk::prelude::*;
+use bmux_plugin_sdk::author;
 use std::collections::BTreeMap;
 
 /// Progress contract types, generated from `progress-monitoring/v1`.
@@ -216,37 +216,37 @@ fn apply_optional(input: &ProgressRequest, response: OptionalResponse) -> Progre
     }
 }
 
-pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.payload.len() > MAX_INPUT_BYTES {
-        return ServiceResponse::error("invalid_request", "progress input exceeds byte limit");
+/// Answer one observation. An unusable request is refused; a call that was cancelled or got no
+/// judgement answers without advice.
+///
+/// # Errors
+/// Returns `invalid_request` for an unsupported or oversized request.
+pub fn respond(
+    context: &NativeServiceContext,
+    input: &ProgressRequest,
+) -> author::Result<ProgressResponse> {
+    if !valid(input) {
+        return Err(author::Error::service(
+            "invalid_request",
+            "unsupported or oversized progress input",
+        ));
     }
-    super::answer::<client::ObserveEndpoint>(
-        &context.request,
-        |client::ObserveRequest { request: input }| {
-            if !valid(&input) {
-                return Err(ServiceResponse::error(
-                    "invalid_request",
-                    "unsupported or oversized progress input",
-                ));
-            }
-            let mut response = if context.cancellation.is_cancelled() {
-                None
-            } else {
-                let ProgressScope::Session { id } = &input.scope;
-                observe(&context.bridge, id, &input)
-            }
-            .unwrap_or(ProgressResponse {
-                version: 1,
-                advice: None,
-                observation: None,
-                trigger: None,
-            });
-            if context.cancellation.is_cancelled() {
-                response.advice = None;
-            }
-            Ok(response)
-        },
-    )
+    let mut response = if context.cancellation.is_cancelled() {
+        None
+    } else {
+        let ProgressScope::Session { id } = &input.scope;
+        observe(&context.bridge, id, input)
+    }
+    .unwrap_or(ProgressResponse {
+        version: 1,
+        advice: None,
+        observation: None,
+        trigger: None,
+    });
+    if context.cancellation.is_cancelled() {
+        response.advice = None;
+    }
+    Ok(response)
 }
 
 fn probabilities(response: &judgement::Response) -> Option<BTreeMap<&str, f64>> {
@@ -268,6 +268,7 @@ fn probabilities(response: &judgement::Response) -> Option<BTreeMap<&str, f64>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::loop_advisory::progress_contract;
 
     fn input(scope: ProgressScope) -> ProgressRequest {
         ProgressRequest {
@@ -630,13 +631,12 @@ mod tests {
                 };
                 let input = input(scope);
                 let context = NativeServiceContext {
-                    plugin_id: super::super::PLUGIN_ID.into(),
-                    request: bcode_plugin_sdk::endpoint_request::<client::ObserveEndpoint>(
-                        &client::ObserveRequest {
-                            request: input.clone(),
-                        },
-                    )
-                    .unwrap(),
+                    plugin_id: crate::commands::PLUGIN_ID.into(),
+                    request: ServiceRequest {
+                        interface_id: progress_contract::INTERFACE_ID_STR.into(),
+                        operation: progress_contract::OP_OBSERVE.as_str().into(),
+                        payload: Vec::new(),
+                    },
                     config: bcode_plugin_sdk::PluginConfigContext::default(),
                     events: ServiceEventEmitter::default(),
                     cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
@@ -647,13 +647,7 @@ mod tests {
                     ),
                     transient_progress_limits: TransientProgressLimits::default(),
                 };
-                let response = super::super::LoopPlugin.invoke_service(context);
-                assert!(response.error.is_none());
-                let response =
-                    bcode_plugin_sdk::decode_endpoint_response::<client::ObserveEndpoint>(
-                        &response,
-                    )
-                    .unwrap();
+                let response = respond(&context, &input).unwrap();
                 assert_eq!(response.version, 1);
                 assert_eq!(response.trigger, Some(TriggerDisposition::Triggered));
                 assert_eq!(response.advice.is_some(), mode == 1);

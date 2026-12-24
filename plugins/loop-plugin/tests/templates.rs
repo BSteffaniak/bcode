@@ -5,11 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use bcode_loop_plugin::LoopPlugin;
 use bcode_loop_plugin::continuation::{CLARIFICATION_SIGNAL, answer_value, continuation};
+use bcode_loop_plugin::{judge, templates};
 use bcode_plugin_sdk::{
-    ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ServiceBridge,
-    ServiceCancellation, ServiceEventEmitter, ServiceRequest, TransientProgressLimits,
+    ServiceBridge, ServiceResponse, decode_endpoint_request_payload, endpoint_response,
 };
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
 use bcode_workflow::models::contract::{step, template};
@@ -45,23 +44,8 @@ impl PluginServices for Services {
     }
 
     async fn call(&self, call: PluginCall) -> Result<Value, PluginCallError> {
-        let serve = |interface_id: String, operation: String, payload: Vec<u8>| {
-            LoopPlugin.invoke_service_concurrent(NativeServiceContext {
-                plugin_id: PLUGIN_ID.into(),
-                request: ServiceRequest {
-                    interface_id,
-                    operation,
-                    payload,
-                },
-                config: PluginConfigContext::default(),
-                events: ServiceEventEmitter::default(),
-                cancellation: ServiceCancellation::default(),
-                bridge: ServiceBridge::default(),
-                transient_progress_limits: TransientProgressLimits::default(),
-            })
-        };
         bcode_workflow::testing::bridge_contract_call(&call, |payload| {
-            let response = serve(call.interface_id.clone(), call.operation.clone(), payload);
+            let response = serve(&call.interface_id, &call.operation, &payload);
             match response.error {
                 None => Ok(response.payload),
                 Some(error) => Err(PluginCallError::Service {
@@ -71,6 +55,24 @@ impl PluginServices for Services {
             }
         })
     }
+}
+
+/// Answer a workflow contribution call as the plugin's `workflow-step/v1` and
+/// `workflow-template/v1` do, without a judgement model.
+fn serve(interface_id: &str, operation: &str, payload: &[u8]) -> ServiceResponse {
+    use step::client::{DescribeEndpoint as DescribeSteps, RunEndpoint};
+    use template::client::DescribeEndpoint as DescribeTemplates;
+    if interface_id == template::INTERFACE_ID_STR {
+        return endpoint_response::<DescribeTemplates>(&templates::description());
+    }
+    if operation == step::OP_RUN.as_str() {
+        let call = decode_endpoint_request_payload::<RunEndpoint>(payload).expect("a run request");
+        return endpoint_response::<RunEndpoint>(&judge::run(
+            &call.request,
+            &ServiceBridge::default(),
+        ));
+    }
+    endpoint_response::<DescribeSteps>(&judge::description())
 }
 
 /// Stand-in agents. Text agents report their step; schema agents answer by step: a plan (or,

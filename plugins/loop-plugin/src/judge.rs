@@ -12,10 +12,8 @@ use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, SetupSelection, State,
 };
 use bcode_plugin_sdk::prelude::*;
-use bcode_workflow_models::contract::step::client::{DescribeEndpoint, RunEndpoint};
 use bcode_workflow_models::contract::{
     CONTRACT_VERSION, StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
-    TypedServiceEndpoint as _,
 };
 use bcode_workflow_models::{EffectClass, FailureClass};
 use serde::{Deserialize, Serialize};
@@ -561,8 +559,9 @@ fn failed(class: FailureClass, code: &str, message: impl Into<String>) -> StepRu
     }
 }
 
-/// Run one phase of a `loop.judge` task.
-fn run(request: &StepRunRequest, bridge: &ServiceBridge) -> StepRunResponse {
+/// Run one phase of a `loop.judge` task, reaching a judgement model through `bridge`.
+#[must_use]
+pub fn run(request: &StepRunRequest, bridge: &ServiceBridge) -> StepRunResponse {
     if request.kind != format!("{NAMESPACE}.{OP}") {
         return failed(
             FailureClass::Terminal,
@@ -589,31 +588,6 @@ fn run(request: &StepRunRequest, bridge: &ServiceBridge) -> StepRunResponse {
             output: serde_json::to_value(output).unwrap_or(Value::Null),
         },
         Err(failure) => failed(FailureClass::Terminal, failure.code, failure.message),
-    }
-}
-
-/// Answer a `workflow-step/v1` call: its checked request frame in, its checked response
-/// frame out.
-#[must_use]
-pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    if request.operation == DescribeEndpoint::OPERATION.as_str() {
-        bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(request)
-            .map_or_else(std::convert::identity, |()| {
-                bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&description())
-            })
-    } else if request.operation == RunEndpoint::OPERATION.as_str() {
-        bcode_plugin_sdk::decode_endpoint_request::<RunEndpoint>(request).map_or_else(
-            std::convert::identity,
-            |call| {
-                bcode_plugin_sdk::endpoint_response::<RunEndpoint>(&run(
-                    &call.request,
-                    &context.bridge,
-                ))
-            },
-        )
-    } else {
-        ServiceResponse::error("unsupported_operation", "unsupported loop step operation")
     }
 }
 

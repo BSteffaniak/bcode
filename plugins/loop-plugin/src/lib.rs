@@ -14,9 +14,19 @@
 //! * [`continuation`]: continuing a finished run and answering a goal's clarification;
 //! * [`session_progress`] and [`tool_result_triage`]: advisory services for ordinary sessions.
 
-use bcode_plugin_sdk::loop_advisory::{progress_contract, triage_contract};
+use bcode_command::contract::v1::Commands;
+use bcode_command::{CommandList, InvokeCommandRequest, InvokeCommandResponse};
+use bcode_model_provider_runtime::{ProviderRuntimeError, RetainedRuntime};
+use bcode_plugin_sdk::activation;
+use bcode_plugin_sdk::loop_advisory::progress_contract::{self, v1::ProgressMonitoring};
+use bcode_plugin_sdk::loop_advisory::triage_contract::{self, v1::ToolResultTriage};
 use bcode_plugin_sdk::prelude::*;
-use bcode_workflow_models::contract::{step, template};
+use bcode_workflow_models::contract::{
+    StepKindsDescription, StepRunRequest, StepRunResponse, TemplatesDescription, step, template,
+};
+use bmux_plugin_sdk::OperationId;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use std::time::Duration;
 
 mod cli;
 pub mod commands;
@@ -29,73 +39,156 @@ pub mod templates;
 /// Typed loop-owned settled-result advisory service.
 pub mod tool_result_triage;
 
-#[cfg(test)]
-const PLUGIN_ID: &str = commands::PLUGIN_ID;
-
-/// The loop plugin. It holds no state, so calls run concurrently.
+/// The loop plugin. Its calls share no state, so they run concurrently.
 #[derive(Default)]
-pub struct LoopPlugin;
+pub struct LoopPlugin {
+    /// Calls wait here for the host and the workflow service, not on the host's executor.
+    runtime: RetainedRuntime,
+}
 
-impl RustPlugin for LoopPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
-    }
-
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        self.register_commands_concurrent(registrar)
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_service_concurrent(context)
+impl LoopPlugin {
+    /// Run `work`, which waits for the host's answers, with the call's product context.
+    async fn answer<T: Send + 'static>(
+        &self,
+        cx: &Call,
+        interface: &str,
+        operation: OperationId,
+        work: impl FnOnce(&NativeServiceContext) -> T + Send + 'static,
+    ) -> author::Result<T> {
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            commands::PLUGIN_ID,
+            interface,
+            operation.as_str(),
+            ServiceEventEmitter::default(),
+        )?;
+        self.runtime
+            .run_blocking(move || work(&context))
+            .await
+            .map_err(unavailable)
     }
 }
 
-impl ConcurrentRustPlugin for LoopPlugin {
-    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        for command in commands::contributions() {
-            registrar
-                .register(&command)
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        Ok(())
+fn unavailable(_: ProviderRuntimeError) -> author::Error {
+    author::Error::service("unavailable", "loop runtime unavailable")
+}
+
+impl Plugin for LoopPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn ProgressMonitoring>()
+            .provide::<dyn ToolResultTriage>()
+            .provide::<dyn template::v1::WorkflowTemplate>()
+            .provide::<dyn step::v1::WorkflowStep>()
+            .provide::<dyn Commands>()
+            .extend::<activation::point::Point>();
     }
 
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        let request = &context.request;
-        match request.interface_id.as_str() {
-            progress_contract::INTERFACE_ID_STR
-                if request.operation == progress_contract::OP_OBSERVE.as_str() =>
-            {
-                session_progress::invoke(&context)
-            }
-            triage_contract::INTERFACE_ID_STR
-                if request.operation == triage_contract::OP_TRIAGE.as_str() =>
-            {
-                tool_result_triage::invoke(&context)
-            }
-            step::INTERFACE_ID_STR => judge::invoke(&context),
-            template::INTERFACE_ID_STR => templates::invoke(&context),
-            _ if command_service::is_command_request(request) => {
-                command_service::serve(request, |command| Ok(commands::respond(&command)))
-            }
-            _ => ServiceResponse::error("unsupported_operation", "unsupported loop operation"),
-        }
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
     }
 }
 
-/// Answer one advisory call with its checked response frame.
-fn answer<E>(
-    request: &ServiceRequest,
-    respond: impl FnOnce(E::Request) -> Result<E::Response, ServiceResponse>,
-) -> ServiceResponse
-where
-    E: bcode_plugin_sdk::TypedServiceEndpoint,
-    E::Request: serde::de::DeserializeOwned,
-    E::Response: serde::Serialize,
-{
-    match bcode_plugin_sdk::decode_endpoint_request::<E>(request).and_then(respond) {
-        Ok(response) => bcode_plugin_sdk::endpoint_response::<E>(&response),
-        Err(error) => error,
+/// `/loop` and `/goal`, contributed when the plugin activates.
+impl activation::point::Behavior for LoopPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&commands::contributions(), &[]))
+    }
+}
+
+impl Commands for LoopPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "loop commands are contributed, not listed",
+        )))
+    }
+
+    async fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> author::Result<InvokeCommandResponse> {
+        self.runtime
+            .get()
+            .map_err(unavailable)?
+            .execute(async move { commands::respond(&request).await })
+            .await
+            .map_err(unavailable)
+    }
+}
+
+impl ProgressMonitoring for LoopPlugin {
+    async fn observe(
+        &self,
+        cx: &Call,
+        request: progress_contract::ProgressRequest,
+    ) -> author::Result<progress_contract::ProgressResponse> {
+        self.answer(
+            cx,
+            progress_contract::INTERFACE_ID_STR,
+            progress_contract::OP_OBSERVE,
+            move |context| session_progress::respond(context, &request),
+        )
+        .await?
+    }
+}
+
+impl ToolResultTriage for LoopPlugin {
+    async fn triage(
+        &self,
+        cx: &Call,
+        request: triage_contract::TriageRequest,
+    ) -> author::Result<triage_contract::TriageResponse> {
+        self.answer(
+            cx,
+            triage_contract::INTERFACE_ID_STR,
+            triage_contract::OP_TRIAGE,
+            move |context| tool_result_triage::respond(context, &request),
+        )
+        .await?
+    }
+}
+
+impl template::v1::WorkflowTemplate for LoopPlugin {
+    fn describe(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<TemplatesDescription>> + Send {
+        std::future::ready(Ok(templates::description()))
+    }
+}
+
+impl step::v1::WorkflowStep for LoopPlugin {
+    fn describe(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<StepKindsDescription>> + Send {
+        std::future::ready(Ok(judge::description()))
+    }
+
+    async fn run(&self, cx: &Call, request: StepRunRequest) -> author::Result<StepRunResponse> {
+        self.answer(cx, step::INTERFACE_ID_STR, step::OP_RUN, move |context| {
+            judge::run(&request, &context.bridge)
+        })
+        .await
+    }
+
+    /// `loop.judge` starts nothing a later call could abort.
+    fn abort(
+        &self,
+        _cx: &Call,
+        _request: step::StepAbortRequest,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "unsupported loop step operation",
+        )))
     }
 }
 
@@ -105,28 +198,39 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-/// Component capabilities retained by the shared plugin instance.
-#[must_use]
-pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+/// The plugin's command line.
+fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli_registration()),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
-    .with_service_contract(bcode_plugin_sdk::loop_advisory::progress_service_contract())
-    .with_service_contract(bcode_plugin_sdk::loop_advisory::triage_service_contract())
-    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-        step::INTERFACE_ID,
-        step::SERVICE_CONTRACT,
-        bcode_workflow_models::bpdl::SERVICE_PACKAGES,
-    ))
-    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-        template::INTERFACE_ID,
-        template::SERVICE_CONTRACT,
-        bcode_workflow_models::bpdl::SERVICE_PACKAGES,
-    ))
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent LoopPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+// Identity and service declarations come from the embedded manifest only.
+bcode_plugin_sdk::declared_plugin!(
+    LoopPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            progress_contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_sdk::loop_advisory::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            triage_contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_sdk::loop_advisory::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            template::SERVICE_DESCRIPTOR,
+            bcode_workflow_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            step::SERVICE_DESCRIPTOR,
+            bcode_workflow_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );

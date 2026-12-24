@@ -8,8 +8,8 @@ use bcode_model::judgement::{
     self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
 };
 use bcode_plugin_sdk::loop_advisory::progress_contract::TriggerDisposition;
-use bcode_plugin_sdk::loop_advisory::triage_contract::client;
 use bcode_plugin_sdk::prelude::*;
+use bmux_plugin_sdk::author;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Triage contract types, generated from `tool-result-triage/v1`.
@@ -17,8 +17,6 @@ pub use bcode_plugin_sdk::loop_advisory::triage_contract::{
     Advisory, Category, TriageRequest, TriageResponse,
 };
 
-/// Maximum encoded service request size.
-pub const MAX_INPUT_BYTES: usize = 16_384;
 /// Maximum UTF-8 diagnostic excerpt size supplied by the application.
 pub const MAX_EXCERPT_BYTES: usize = 8_192;
 const QUESTION_ID: &str = "diagnostic_category";
@@ -56,33 +54,30 @@ const fn no_advice(trigger: Option<TriggerDisposition>) -> TriageResponse {
     }
 }
 
-/// Invoke the diagnostic service. Unsupported envelopes fail closed; optional access failures
+/// Answer one diagnostic request. Unsupported requests fail closed; optional access failures
 /// produce an absent advisory. The cancellation-aware bridge owns dispatch and transport.
-#[must_use]
-pub fn invoke(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.payload.len() > MAX_INPUT_BYTES {
-        return ServiceResponse::error("invalid_request", "diagnostic input exceeds limit");
+///
+/// # Errors
+/// Returns `invalid_request` for an unsupported or oversized request.
+pub fn respond(
+    context: &NativeServiceContext,
+    input: &TriageRequest,
+) -> author::Result<TriageResponse> {
+    if !valid_input(input) {
+        return Err(author::Error::service(
+            "invalid_request",
+            "unsupported or oversized diagnostic input",
+        ));
     }
-    super::answer::<client::TriageEndpoint>(
-        &context.request,
-        |client::TriageRequest { request: input }| {
-            if !valid_input(&input) {
-                return Err(ServiceResponse::error(
-                    "invalid_request",
-                    "unsupported or oversized diagnostic input",
-                ));
-            }
-            let mut response = if context.cancellation.is_cancelled() {
-                no_advice(None)
-            } else {
-                classify(&context.bridge, &input).unwrap_or(no_advice(None))
-            };
-            if context.cancellation.is_cancelled() {
-                response.advisory = None;
-            }
-            Ok(response)
-        },
-    )
+    let mut response = if context.cancellation.is_cancelled() {
+        no_advice(None)
+    } else {
+        classify(&context.bridge, input).unwrap_or(no_advice(None))
+    };
+    if context.cancellation.is_cancelled() {
+        response.advisory = None;
+    }
+    Ok(response)
 }
 
 fn valid_input(input: &TriageRequest) -> bool {
@@ -340,6 +335,7 @@ fn apply(request: &OptionalRequest, response: &judgement::Response) -> Option<Ad
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::loop_advisory::triage_contract;
     use std::{
         ffi::c_void,
         sync::atomic::{AtomicUsize, Ordering},
@@ -516,11 +512,9 @@ mod tests {
             calls: AtomicUsize::new(0),
             response: serde_json::json!({"response":null}),
         };
-        let context = context(&request, bridge(&fixture));
+        let context = context(bridge(&fixture));
         context.cancellation.cancel();
-        let reply = invoke(&context);
-        let response =
-            bcode_plugin_sdk::decode_endpoint_response::<client::TriageEndpoint>(&reply).unwrap();
+        let response = respond(&context, &request).unwrap();
         assert!(response.advisory.is_none());
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     }
@@ -546,9 +540,8 @@ mod tests {
                 })
                 .unwrap(),
             };
-            let response = invoke(&context(&input(), bridge(&fixture)));
-            assert!(response.error.is_none());
-            let response = decoded(&response);
+            let response = respond(&context(bridge(&fixture)), &input());
+            let response = response.unwrap();
             assert!(response.advisory.is_none());
             assert_eq!(response.observation, Some(observation.into()));
             assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
@@ -608,19 +601,14 @@ mod tests {
         assert_eq!(unavailable.trigger, Some(TriggerDisposition::Triggered));
     }
 
-    fn decoded(response: &ServiceResponse) -> TriageResponse {
-        bcode_plugin_sdk::decode_endpoint_response::<client::TriageEndpoint>(response).unwrap()
-    }
-
-    fn context(request: &TriageRequest, bridge: ServiceBridge) -> NativeServiceContext {
+    fn context(bridge: ServiceBridge) -> NativeServiceContext {
         NativeServiceContext {
             plugin_id: "bcode.loop".into(),
-            request: bcode_plugin_sdk::endpoint_request::<client::TriageEndpoint>(
-                &client::TriageRequest {
-                    request: request.clone(),
-                },
-            )
-            .unwrap(),
+            request: ServiceRequest {
+                interface_id: triage_contract::INTERFACE_ID_STR.into(),
+                operation: triage_contract::OP_TRIAGE.as_str().into(),
+                payload: Vec::new(),
+            },
             config: bcode_plugin_sdk::PluginConfigContext::default(),
             events: ServiceEventEmitter::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
@@ -637,47 +625,42 @@ mod tests {
                 "answers": {QUESTION_ID: {"kind": "choice", "selected": "auth",
                     "probabilities": null, "confidence": null}}, "usage": null }}),
         };
-        let response = invoke(&context(&input(), bridge(&fixture)));
-        assert!(response.error.is_none());
-        let response = decoded(&response);
+        let response = respond(&context(bridge(&fixture)), &input());
+        let response = response.unwrap();
         assert_eq!(response.advisory.unwrap().category, Category::Auth);
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 
-        let response = invoke(&context(&input(), ServiceBridge::default()));
-        assert!(response.error.is_none());
-        let response = decoded(&response);
+        let response = respond(&context(ServiceBridge::default()), &input());
+        let response = response.unwrap();
         assert_eq!(response, no_advice(Some(TriggerDisposition::Triggered)));
 
         let mut successful = input();
         successful.is_error = false;
-        let response = invoke(&context(&successful, bridge(&fixture)));
-        assert!(response.error.is_none());
-        let response = decoded(&response);
+        let response = respond(&context(bridge(&fixture)), &successful);
+        let response = response.unwrap();
         assert_eq!(response, no_advice(Some(TriggerDisposition::NotApplicable)));
         let mut uncertain_error = input();
         uncertain_error.output_excerpt = "unrecognized diagnostic".into();
-        let response = invoke(&context(&uncertain_error, bridge(&fixture)));
-        assert!(response.error.is_none());
-        let response = decoded(&response);
+        let response = respond(&context(bridge(&fixture)), &uncertain_error);
+        let response = response.unwrap();
         assert_eq!(response.trigger, Some(TriggerDisposition::NotApplicable));
         assert!(response.advisory.is_none());
         assert!(response.observation.is_none());
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 
-        let cancelled = context(&input(), bridge(&fixture));
+        let cancelled = context(bridge(&fixture));
         cancelled.cancellation.cancel();
-        let response = invoke(&cancelled);
-        assert!(response.error.is_none());
-        let response = decoded(&response);
+        let response = respond(&cancelled, &input());
+        let response = response.unwrap();
         assert_eq!(response, no_advice(None));
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 
         let mut invalid = input();
         invalid.version = 2;
-        assert!(invoke(&context(&invalid, bridge(&fixture))).error.is_some());
-        let mut oversized = context(&input(), bridge(&fixture));
-        oversized.request.payload = vec![b' '; MAX_INPUT_BYTES + 1];
-        assert!(invoke(&oversized).error.is_some());
+        assert!(respond(&context(bridge(&fixture)), &invalid).is_err());
+        let mut oversized = input();
+        oversized.output_excerpt = "x".repeat(MAX_EXCERPT_BYTES + 1);
+        assert!(respond(&context(bridge(&fixture)), &oversized).is_err());
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
     }
 
