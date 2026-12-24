@@ -564,7 +564,8 @@ async fn remove(
     changed(removed)
 }
 
-/// Tools show their user the message, and do not repeat the request.
+/// Coding tools show their user this message at once. They repeat a 403 or 429 for up to minutes, or
+/// hide its message.
 fn limit_reached(now: u64) -> Response {
     let minutes = until_tomorrow(now).div_ceil(60);
     let message = format!(
@@ -573,10 +574,10 @@ fn limit_reached(now: u64) -> Response {
         minutes / 60,
         minutes % 60
     );
-    let error = serde_json::json!({ "type": "permission_error", "message": message });
+    let error = serde_json::json!({ "type": "invalid_request_error", "message": message });
     let body =
         serde_json::json!({ "type": "error", "code": "daily_limit_reached", "error": error });
-    (StatusCode::FORBIDDEN, Json(body)).into_response()
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
 async fn relay(
@@ -1035,7 +1036,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let (status, body) = send(&tokens[0]).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("daily_limit_reached"), "{body}");
         assert_eq!(send(&tokens[1]).await.0, StatusCode::OK);
     }
