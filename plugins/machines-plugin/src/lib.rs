@@ -11,19 +11,14 @@ mod config;
 mod providers;
 mod setup;
 
-use bcode_plugin_sdk::RustPlugin;
+use bmux_plugin_sdk::author::{Declarations, Plugin};
 
 /// Machine commands. The plugin has no daemon-side behavior of its own.
 #[derive(Default)]
 pub struct MachinesPlugin;
 
-impl RustPlugin for MachinesPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        bcode_plugin_sdk::definition::ProductRegistrations {
-            cli: Some(cli::registration()),
-            ..Default::default()
-        }
-    }
+impl Plugin for MachinesPlugin {
+    fn declare(_: &mut Declarations<Self>) {}
 }
 
 /// Return the plugin-owned local CLI contribution for bundled hosts.
@@ -32,4 +27,23 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-bcode_plugin_sdk::define_plugin!(serial MachinesPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::declared_plugin!(
+    MachinesPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [],
+    frontend = bcode_plugin_sdk::definition::ProductRegistrations {
+        cli: Some(cli::registration()),
+        ..Default::default()
+    },
+);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn definition_is_the_embedded_declaration() {
+        assert_eq!(
+            super::plugin_definition().metadata.plugin_id,
+            "bcode.machines"
+        );
+    }
+}
