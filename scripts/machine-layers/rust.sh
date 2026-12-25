@@ -23,6 +23,13 @@ if [ "$slots" -lt 1 ]; then slots=1; fi
 cat >"$HOME/.local/bin/rustc-slots" <<EOF
 #!/usr/bin/env bash
 # Run a compiler in one of the machine's slots, so that builds cannot exhaust its memory together.
+# Cargo first asks for the compiler's version. What it built before may still be on its way to a new
+# machine, and is not built again when Cargo waits here.
+arriving="\${XDG_STATE_HOME:-\$HOME/.local/state}/bcode/arriving"
+if [ -e "\$arriving" ]; then
+    echo "waiting for earlier builds to arrive" >&2
+    flock -s "\$arriving" true || true
+fi
 case " \$* " in *" --crate-name "*) ;; *) exec "\$@" ;; esac
 # Clippy starts compilers itself. One of these would wait for the slot of the one that waits for it.
 [ -z "\${RUSTC_SLOT:-}" ] || exec "\$@"

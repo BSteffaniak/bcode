@@ -213,7 +213,9 @@ always = "command -v make >/dev/null || sudo apt-get install -y make"
 * `always` is a short script for every machine, also one that has the layer already. Use it for what
   is outside the kept paths, such as system packages.
 * `later` names directories within the kept ones that a machine can do without at first, such as
-  caches. Each of their entries appears as a whole, and never replaces one made there meanwhile.
+  caches and builds. Each of their entries appears as a whole, and never replaces one made there
+  meanwhile. Until all are there, `~/.local/state/bcode/arriving` is locked: what needs them can
+  wait with `flock -s`. Layers that have to run do so by themselves.
 * A layer that neither keeps anything nor has a `repository` is not packed and runs on each machine.
 * What is packed replaces what a new machine has at these paths. Nothing is unpacked on a computer you
   `add`ed.
@@ -222,7 +224,7 @@ always = "command -v make >/dev/null || sudo apt-get install -y make"
   their layers from the start.
 * A pack replaces the one before it. A layer that changed since then runs on top of the pack.
 * Machines get links to the packed files that expire after two hours, and no key to the store.
-* The machines need Linux with `bash`, `curl`, `zstd` and GNU `tar`.
+* The machines need Linux with `bash`, `curl`, `flock`, `zstd` and GNU `tar`.
 
 ### Copied
 

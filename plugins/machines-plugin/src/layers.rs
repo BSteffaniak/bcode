@@ -5,6 +5,7 @@
 //! them too. Nothing here needs more from a provider than a way to run commands.
 use crate::{
     config::{self, LayerConfig},
+    packs,
     providers::Provider,
     setup::{login, quote, remote},
 };
@@ -236,6 +237,7 @@ cd {directory} || exit 1
 note="$notes"/{name}
 if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {update}
     echo '{PRESENT}'; exit 0; fi
+{arrived}
 mkdir -p "$notes" && rm -f "$note" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 trap 'rm -f "$script"' EXIT
 cat >"$script" && chmod 700 "$script" && cd || exit 1
@@ -246,6 +248,7 @@ esac || exit 1
 echo {key} >"$note"
 "#,
         name = quote(&layer.name),
+        arrived = packs::arrived(),
         key = layer.key,
         again = if run == Run::All { "false && " } else { "" },
     )

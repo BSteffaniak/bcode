@@ -17,20 +17,21 @@ keeps = [
     ".local/bin/settle-target",
     ".local/bin/trim-target",
 ]
-exclude = [".cargo/credentials*", "share/doc"]
+exclude = [".cargo/credentials*", "share/doc", "target/.rustc_info.json"]
 
 [plugins.config."bcode.machines".layers.bcode]
 needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bcode"
 script = "~/bcode/scripts/machine-layers/bcode.sh"
 keeps = [".local/bin/bcode"]
-later = ["bcode/target/debug/incremental"]
+later = ["bcode/target"]                 # Cargo waits for it
 
 [plugins.config."bcode.machines".layers.bmux]
 needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bmux"
 script = "~/bcode/scripts/machine-layers/bmux.sh"
 keeps = [".local/bin/bmux", ".local/state/machine-base-bmux"]
+later = ["bmux/target"]
 
 [plugins.config."bcode.machines".profiles.dev]
 layers = ["bcode", "bmux"]

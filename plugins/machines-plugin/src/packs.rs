@@ -116,7 +116,7 @@ impl<'a> Packs<'a> {
         let system = remote(provider, machine, &login(&bash(&system_script())), &[]).await?;
         let system = answer(&system)?.trim();
         if system.is_empty() {
-            return Err("unpacking needs bash, curl, zstd and GNU tar there".to_owned());
+            return Err("unpacking needs bash, curl, flock, zstd and GNU tar there".to_owned());
         }
         let Some(pack) = self.index.systems.get(system) else {
             eprintln!("{}: nothing is packed for {system}", machine.name);
@@ -300,7 +300,7 @@ const SYSTEM: &str = r#"
 set -euo pipefail
 export LC_ALL=C
 system() {
-    for tool in curl zstd xargs; do command -v "$tool" >/dev/null || return 0; done
+    for tool in curl flock zstd xargs; do command -v "$tool" >/dev/null || return 0; done
     case "$(tar --version 2>/dev/null)" in *'GNU tar'*) ;; *) return 0 ;; esac
     (. /etc/os-release && echo "$(uname -s) $(uname -m) ${ID:-} ${VERSION_ID:-} $HOME")
 }
@@ -338,10 +338,11 @@ fn plan_script(layers: &[Layer]) -> Result<String, String> {
     }
     Ok(format!(
         r#"{SYSTEM}
+{arrived}
 work="$HOME/.cache/bcode-pack"
 rm -rf "$work"; mkdir -p "$work/lists"; chmod 700 "$work"; cd "$work"
 system=$(system)
-[ -n "$system" ] || {{ echo "packing needs bash, curl, zstd and GNU tar" >&2; exit 1; }}
+[ -n "$system" ] || {{ echo "packing needs bash, curl, flock, zstd and GNU tar" >&2; exit 1; }}
 keep() {{
     local path=$1
     case $path in /*) ;; *) path=$HOME/$path ;; esac
@@ -393,8 +394,17 @@ list <paths; first=$number
 skip=(-false{skip})
 if [ -s later ]; then list <later; fi
 echo '{MARK}'; echo "$system"; echo "$first"; echo "$number"; cat paths; sed 's/^/later /' later
-"#
+"#,
+        arrived = arrived(),
     ))
+}
+
+/// Locked on the machine while parts of its pack still arrive.
+const ARRIVING: &str = "${XDG_STATE_HOME:-$HOME/.local/state}/bcode/arriving";
+
+/// Shell command that waits until all of a pack is there.
+pub fn arrived() -> String {
+    format!("if [ -e \"{ARRIVING}\" ]; then flock -s \"{ARRIVING}\" true || true; fi")
 }
 
 const PACK_PART: &str = r#"
@@ -484,7 +494,7 @@ arrive() {{
 }}
 later() {{
     set -euo pipefail
-    trap 'cd; rm -rf "$work"' EXIT
+    trap 'cd; rm -rf "$work" "$arriving"' EXIT
     export root=$work/later
     mkdir "$root"
     parts {next} "$(wc -l <links)"
@@ -492,7 +502,12 @@ later() {{
 export work
 export -f arrive later
 if [ "$(wc -l <links)" -gt {first} ]; then
+    export arriving="{ARRIVING}"
+    mkdir -p "${{arriving%/*}}"
+    # Held until that process ends, however it does.
+    exec {{lock}}>"$arriving"; flock "$lock"
     nohup nice bash -c later </dev/null >/dev/null 2>&1 &
+    exec {{lock}}>&-
 else
     cd; rm -rf "$work"
 fi
@@ -628,11 +643,17 @@ mod tests {
         // As if the machine was used before the rest arrived.
         let unpack = unpack_script(&pack).replace(
             "    mkdir \"$root\"\n",
-            "    mkdir \"$root\"; mkdir -p \"$HOME/web/state [1]/two\"; echo made >\"$HOME/web/state [1]/two/new\"\n",
+            "    sleep 1; mkdir \"$root\"; mkdir -p \"$HOME/web/state [1]/two\"; echo made >\"$HOME/web/state [1]/two/new\"\n",
         );
         run(&unpack, &lines(&links));
         run(
-            "while [ -e web/.bcode-replaced ] || [ -e .cache/bcode-pack ]; do sleep 0.1; done; touch -d '2020-01-02 03:04:05.123456789' web",
+            &format!(
+                "{}
+                [ ! -e .cache/bcode-pack ] || exit 1
+                while [ -e web/.bcode-replaced ]; do sleep 0.1; done
+                touch -d '2020-01-02 03:04:05.123456789' web",
+                arrived()
+            ),
             "",
         );
         let rest = |all: &str| -> Vec<String> {
