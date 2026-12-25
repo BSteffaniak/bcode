@@ -7,8 +7,8 @@ export MACHINE_BASE_BUILD=1
 
 trim-target
 cargo build --locked -p bcode --features app,static-bundled-plugins
-# A copy, so that building Bcode does not replace the one that is running.
-install -m 755 target/debug/bcode "$HOME/.local/bin/bcode"
+# A copy, so that building Bcode does not replace the one that is running. Symbols are most of it.
+install -s -m 755 target/debug/bcode "$HOME/.local/bin/bcode"
 # A new commit rebuilds the largest crates. With this state that takes seconds, not ten minutes.
 MACHINE_BASE_BUILD='' cargo clippy --locked --workspace --all-targets
 
