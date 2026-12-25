@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 
 use bcode_plugin_sdk::interaction::InteractionInput;
@@ -44,18 +44,7 @@ use bmux_tui::paint::{LocalRect, PaintCx};
 use crate::transcript_v2_host::pages::{PageCancellation, PageLayoutWorker, live};
 
 /// `[page]` configuration page surfaces open with.
-static ENGINE_CONFIG: std::sync::RwLock<live::PageEngineConfig> =
-    std::sync::RwLock::new(live::PageEngineConfig {
-        scripts: true,
-        limits: bmux_html::models::ResourceLimits {
-            island_max_px: bmux_html::models::ResourceLimits::DEFAULT_ISLAND_MAX_PX,
-            max_asset_bytes: bmux_html::models::ResourceLimits::DEFAULT_MAX_ASSET_BYTES,
-            script_memory_bytes: bmux_html::models::ResourceLimits::DEFAULT_SCRIPT_MEMORY_BYTES,
-            script_turn_ms: bmux_html::models::ResourceLimits::DEFAULT_SCRIPT_TURN_MS,
-            storage_bytes: bmux_html::models::ResourceLimits::DEFAULT_STORAGE_BYTES,
-        },
-        max_library_bytes: bcode_page_models::DEFAULT_MAX_LIBRARY_BYTES,
-    });
+static ENGINE_CONFIG: LazyLock<RwLock<live::PageEngineConfig>> = LazyLock::new(RwLock::default);
 
 /// Apply `[page]` configuration to page surfaces opened from now on.
 pub fn set_engine_config(config: &live::PageEngineConfig) {
