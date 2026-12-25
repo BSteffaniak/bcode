@@ -2235,10 +2235,18 @@ fn verify_windows_signature(binary: &Path) -> Result<()> {
 }
 
 fn sign_macos_release_binary(binary: &Path) -> Result<()> {
-    let identity = env::var("APPLE_CODESIGN_IDENTITY").map_err(|_| {
-        format_error("APPLE_CODESIGN_IDENTITY is required for macOS release signing")
-    })?;
-    sign_macos_binary(binary, &identity, true)
+    if let Some(identity) = nonempty_env("APPLE_CODESIGN_IDENTITY") {
+        return sign_macos_binary(binary, &identity, true);
+    }
+    // Apple silicon runs no program without a signature, but accepts one without an identity.
+    // The hardened runtime would keep such a program from loading plugin libraries.
+    println!("APPLE_CODESIGN_IDENTITY not set; signing ad hoc");
+    sign_macos_binary(binary, "-", false)
+}
+
+/// A variable's value. Workflows pass secrets that do not exist as empty ones.
+fn nonempty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
 fn sign_macos_binary(binary: &Path, identity: &str, hardened_runtime: bool) -> Result<()> {
@@ -2269,15 +2277,20 @@ fn verify_macos_signature(binary: &Path) -> Result<()> {
 }
 
 fn notarize_macos_archive(archive: &Path) -> Result<()> {
-    let Ok(apple_id) = env::var("APPLE_ID") else {
+    // Apple notarizes only what a Developer ID signed.
+    if nonempty_env("APPLE_CODESIGN_IDENTITY").is_none() {
+        println!("APPLE_CODESIGN_IDENTITY not set; skipping notarization");
+        return Ok(());
+    }
+    let Some(apple_id) = nonempty_env("APPLE_ID") else {
         println!("APPLE_ID not set; skipping notarization");
         return Ok(());
     };
-    let password = env::var("APPLE_APP_SPECIFIC_PASSWORD").map_err(|_| {
+    let password = nonempty_env("APPLE_APP_SPECIFIC_PASSWORD").ok_or_else(|| {
         format_error("APPLE_APP_SPECIFIC_PASSWORD is required when APPLE_ID is set")
     })?;
-    let team_id = env::var("APPLE_TEAM_ID")
-        .map_err(|_| format_error("APPLE_TEAM_ID is required when APPLE_ID is set"))?;
+    let team_id = nonempty_env("APPLE_TEAM_ID")
+        .ok_or_else(|| format_error("APPLE_TEAM_ID is required when APPLE_ID is set"))?;
 
     run_command(
         Command::new("xcrun")
@@ -4143,7 +4156,7 @@ fn print_help() {
            * x86_64-unknown-linux-gnu\n\
            * x86_64-pc-windows-msvc\n\n\
          macOS release env:\n\
-           * APPLE_CODESIGN_IDENTITY\n\
+           * APPLE_CODESIGN_IDENTITY, or the program is signed ad hoc\n\
            * APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization\n\n\
          macOS dev signing:\n\
            * defaults to `Bcode Dev`\n\

@@ -235,10 +235,16 @@ jobs:
         env:
           APPLE_CODESIGN_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CODESIGN_CERTIFICATE_P12_BASE64 }}
           APPLE_CODESIGN_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CODESIGN_CERTIFICATE_PASSWORD }}
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
         run: |
           set -euo pipefail
+          if [[ -z "$APPLE_CODESIGN_CERTIFICATE_P12_BASE64$APPLE_CODESIGN_CERTIFICATE_PASSWORD$APPLE_CODESIGN_IDENTITY" ]]; then
+            printf '%s\n' 'macOS programs are signed ad hoc: no Apple certificate is configured.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           test -n "$APPLE_CODESIGN_CERTIFICATE_P12_BASE64"
           test -n "$APPLE_CODESIGN_CERTIFICATE_PASSWORD"
+          test -n "$APPLE_CODESIGN_IDENTITY"
           CERTIFICATE_PATH="$RUNNER_TEMP/bcode-release-signing.p12"
           KEYCHAIN_PATH="$RUNNER_TEMP/bcode-release-signing.keychain-db"
           echo "$APPLE_CODESIGN_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERTIFICATE_PATH"

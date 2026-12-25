@@ -133,12 +133,13 @@ distribution is supported.
 
 ## macOS release signing
 
-macOS release builds require a stable Apple Developer ID signing identity. This
-is what lets Keychain recognize updated Bcode binaries as the same trusted
-program instead of repeatedly asking users to allow device-sealed credential
-access.
+With a stable Apple Developer ID signing identity, Keychain recognizes updated
+Bcode binaries as the same trusted program instead of repeatedly asking users to
+allow device-sealed credential access, and programs downloaded with a browser
+open without a warning. Without one, release builds are signed ad hoc: they run
+on every Mac, and downloads with `curl` are not affected.
 
-Required local environment:
+Environment for a Developer ID:
 
 ```sh
 export APPLE_CODESIGN_IDENTITY="Developer ID Application: Example, Inc. (TEAMID)"
