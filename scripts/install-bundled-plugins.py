@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Package selected bundled plugin crates as shared-ABI dynamic components.
 
-Each crate packages itself (role features plus `define_plugin!`) through the
+Each crate packages itself (role features plus `declared_plugin!`) through the
 selected shared packager; no wrapper crate is generated. Each artifact is
 installed immutably, with the crate's embedded declaration as its sidecar, and
 replaces the plugin's previously installed artifact of that component, so the

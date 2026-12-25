@@ -7,10 +7,10 @@ factory call; static registration must retain the definition rather than a globa
 implementation singleton. Thin dynamic packaging uses BMUX's export macro, not
 Bcode's legacy export macros.
 
-Every bundled plugin declares itself on BMUX's author API with `declared_plugin!`
+Every plugin crate, `examples/hello-plugin` included, declares itself on BMUX's author API with `declared_plugin!`
 (`impl Plugin`, generated BPDL providers). What this file says of `define_plugin!`,
-`RustPlugin` and `ConcurrentRustPlugin` applies to the `hello-plugin` example and to
-test fixtures, which are all that still use them.
+`RustPlugin` and `ConcurrentRustPlugin` applies to test fixtures, which are all that
+still use them.
 
 ## Author declaration
 

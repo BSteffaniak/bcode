@@ -17,14 +17,21 @@ crate-type = ["rlib"]
 features = ["tui"]
 
 [dependencies]
-bcode_plugin_sdk           = { workspace = true }
-bcode_provider_auth_models = { workspace = true }
-bcode_session_models       = { workspace = true }
-bcode_tool                 = { workspace = true }
-bmux_keyboard              = { workspace = true, optional = true }
-bmux_text_edit             = { workspace = true, optional = true }
-bmux_tui                   = { workspace = true, optional = true }
-serde_json                 = { workspace = true }
+bcode_model_provider_runtime = { workspace = true }
+bcode_plugin_sdk             = { workspace = true }
+bcode_provider_auth_models   = { workspace = true }
+bcode_session_models         = { workspace = true }
+bcode_tool                   = { workspace = true }
+bmux_ipc                     = { workspace = true }
+bmux_keyboard                = { workspace = true, optional = true }
+bmux_plugin_sdk              = { workspace = true }
+bmux_text_edit               = { workspace = true, optional = true }
+bmux_tui                     = { workspace = true, optional = true }
+serde                        = { workspace = true, features = ["derive", "std"] }
+serde_json                   = { workspace = true }
+
+[build-dependencies]
+bcode_bpdl_build = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
@@ -39,3 +46,9 @@ tui = [
     "dep:bmux_keyboard",
     "dep:bmux_text_edit",
 ]
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc`, `bmux_plugin_sdk` and
+# `serde`; machete cannot trace OUT_DIR.
+# `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
+ignored = ["bcode_bpdl_build", "bmux_ipc", "bmux_plugin_sdk", "serde"]

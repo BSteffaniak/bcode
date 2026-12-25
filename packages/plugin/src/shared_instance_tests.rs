@@ -12,6 +12,10 @@ pub fn fixture_config(plugin_id: &str) -> crate::ResolvedPluginConfig {
 
 #[cfg(test)]
 mod tests {
+    use bcode_hello_plugin::contract::HelloEvent;
+    use bcode_hello_plugin::contract::client::{
+        EchoEndpoint, EchoRequest, EmitEventEndpoint, EventCountEndpoint, WaitCancelledEndpoint,
+    };
     use std::{future::Future, pin::Pin, sync::Arc};
 
     struct Driver(Option<tokio::runtime::Runtime>);
@@ -120,6 +124,15 @@ mod tests {
                 ))),
             },
         )
+    }
+
+    fn echo(
+        plugin: &crate::LoadedPlugin,
+        message: &str,
+    ) -> Result<String, crate::PluginServiceCallError> {
+        plugin.invoke_endpoint::<EchoEndpoint>(&EchoRequest {
+            message: message.to_owned(),
+        })
     }
 
     fn hello() -> crate::LoadedPlugin {
@@ -296,35 +309,43 @@ mod tests {
         let second = hello();
         first.activate().expect("first activation");
         second.activate().expect("second activation");
-        let payload = vec![0, 255, 128];
-        let response = first
-            .invoke_service("example-hello/v1", "echo", payload.clone())
-            .expect("typed invoke");
-        assert_eq!(response.payload, payload);
+        let message = "\0\u{ff}\u{1f600} unchanged";
+        assert_eq!(echo(&first, message).expect("typed invoke"), message);
         first
             .handle_event("example.event", Vec::new())
             .expect("first event");
         assert_eq!(
             first
-                .invoke_service("example-hello/v1", "event-count", Vec::new())
-                .expect("first state")
-                .payload,
-            b"1"
+                .invoke_endpoint::<EventCountEndpoint>(&())
+                .expect("first state"),
+            1
         );
         assert_eq!(
             second
-                .invoke_service("example-hello/v1", "event-count", Vec::new())
-                .expect("second state")
-                .payload,
-            b"0"
+                .invoke_endpoint::<EventCountEndpoint>(&())
+                .expect("second state"),
+            0
         );
         let mut events = Vec::new();
         first
-            .invoke_service_with_events("example-hello/v1", "emit-event", Vec::new(), |event| {
-                events.push(event);
-            })
+            .invoke_service_with_events(
+                "example-hello/v1",
+                "emit-event",
+                bcode_plugin_sdk::endpoint_request_payload::<EmitEventEndpoint>(&()).unwrap(),
+                |event| events.push(event),
+            )
             .expect("live events");
-        assert_eq!(events, vec![b"hello-event".to_vec()]);
+        assert_eq!(
+            events
+                .iter()
+                .map(
+                    |event| bmux_plugin_sdk::decode_service_message::<HelloEvent>(event)
+                        .expect("hello event")
+                        .text
+                )
+                .collect::<Vec<_>>(),
+            ["hello-event"]
+        );
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         cancellation.cancel();
         assert!(
@@ -332,7 +353,8 @@ mod tests {
                 .invoke_service_with_bridge(
                     "example-hello/v1",
                     "wait-cancelled",
-                    Vec::new(),
+                    bcode_plugin_sdk::endpoint_request_payload::<WaitCancelledEndpoint>(&())
+                        .unwrap(),
                     |_| {},
                     |_, _| Err("unavailable".to_string()),
                     &cancellation
@@ -344,10 +366,7 @@ mod tests {
             .register_commands(&mut commands)
             .expect("snapshot registration");
         first.deactivate().expect("first cleanup");
-        let response = second
-            .invoke_service("example-hello/v1", "echo", vec![1])
-            .expect("independent instance");
-        assert_eq!(response.payload, vec![1]);
+        assert_eq!(echo(&second, "1").expect("independent instance"), "1");
         second.deactivate().expect("second cleanup");
     }
 
@@ -373,10 +392,8 @@ mod tests {
                 crate::LoadedPluginBackend::Shared(_)
             ));
             assert_eq!(
-                host.invoke_service("example.hello", "example-hello/v1", "echo", vec![7])
-                    .expect("typed service")
-                    .payload,
-                vec![7]
+                echo(&host.loaded_plugins()[0], "7").expect("typed service"),
+                "7"
             );
         }
     }
@@ -626,11 +643,7 @@ mod tests {
             );
             assert_eq!(revoked.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(deactivated.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert!(
-                plugin
-                    .invoke_service("example-hello/v1", "echo", Vec::new())
-                    .is_err()
-            );
+            assert!(echo(&plugin, "").is_err());
             plugin.deactivate().expect("idempotent cleanup");
             assert_eq!(deactivated.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
@@ -710,11 +723,7 @@ mod tests {
             let _ = teardown.join().expect("teardown thread");
         });
         plugin.deactivate().expect("settled explicit cleanup retry");
-        assert!(
-            plugin
-                .invoke_service("example-hello/v1", "echo", Vec::new())
-                .is_err()
-        );
+        assert!(echo(&plugin, "").is_err());
     }
 
     #[test]
@@ -912,13 +921,7 @@ mod tests {
             assert_ne!(observations[0].instance, observations[1].instance);
         }
         frontend.deactivate().expect("frontend cleanup");
-        assert_eq!(
-            backend
-                .invoke_service("example-hello/v1", "echo", vec![9])
-                .expect("independent backend")
-                .payload,
-            vec![9]
-        );
+        assert_eq!(echo(&backend, "9").expect("independent backend"), "9");
         backend.deactivate().expect("backend cleanup");
     }
 
@@ -927,10 +930,6 @@ mod tests {
         let plugin = hello();
         plugin.activate().expect("activation");
         plugin.deactivate().expect("cleanup");
-        assert!(
-            plugin
-                .invoke_service("example-hello/v1", "echo", Vec::new())
-                .is_err()
-        );
+        assert!(echo(&plugin, "").is_err());
     }
 }

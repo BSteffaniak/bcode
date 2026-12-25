@@ -7,158 +7,306 @@
 #[cfg(feature = "tui")]
 mod frontend;
 
+/// The example service contract generated from `bpdl/hello.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/hello.rs"));
+}
+
+/// Interface identity, operations and endpoints of `example-hello/v1`.
+pub use bpdl::example_hello as contract;
+
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bcode_model_provider_runtime::RetainedRuntime;
+use bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND;
 use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::tui_visual::{self, contract as visual};
+use bcode_plugin_sdk::{activation, tool_service};
+use bcode_tool::{
+    ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
+    ToolPreparationResponse,
+};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
+
+const PLUGIN_ID: &str = "example.hello";
 
 /// Events the `emit-flood` operation emits.
 pub const EMIT_FLOOD_EVENTS: u32 = 1024;
 
+/// How long `wait-cancelled` waits.
+const CANCELLATION_WAIT: Duration = Duration::from_secs(5);
+
 /// Example plugin used by smoke tests.
 #[derive(Default)]
 pub struct HelloPlugin {
-    event_count: usize,
+    event_count: AtomicU64,
+    /// Runs the operations that block on the host's answer.
+    runtime: RetainedRuntime,
 }
 
-fn render_shell_visual(context: &NativeServiceContext) -> Option<ServiceResponse> {
-    if context.request.interface_id != bcode_plugin_sdk::tui_visual::contract::INTERFACE_ID_STR {
-        return None;
+impl Plugin for HelloPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::ExampleHello>()
+            .provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn visual::v1::TuiVisualAdapter>()
+            .extend::<activation::point::Point>()
+            .on_event(Self::count_event);
     }
-    let request = match bcode_plugin_sdk::tui_visual::decode_render(&context.request) {
-        Ok(request) => request,
-        Err(response) => return Some(response),
-    };
-    Some(bcode_plugin_sdk::tui_visual::render_response(
-        bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
-            version: bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
-            render_mode: "transcript_block".to_owned(),
-            anchors: Vec::new(),
-            title: Some("Hello user shell".to_owned()),
-            timeout_ms: None,
-            rows: vec![bcode_plugin_sdk::tui_visual::SerializedTuiRow {
-                spans: vec![bcode_plugin_sdk::tui_visual::SerializedTuiSpan {
-                    text: format!("hello dynamic {}", request.invocation_id),
-                    role: Some(bcode_plugin_sdk::tui_visual::SerializedTuiStyleRole::Accent),
-                    foreground: bcode_plugin_sdk::tui_visual::SerializedTuiColor::LightCyan,
-                    modifiers: vec![bcode_plugin_sdk::tui_visual::SerializedTuiModifier::Bold],
-                }],
-            }],
-        },
-    ))
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
+    }
 }
 
-impl RustPlugin for HelloPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-            .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract());
-        #[cfg(feature = "tui")]
-        let registrations = registrations.with_frontend(frontend::registry);
-        registrations
-    }
-    fn activate(&mut self) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    fn register_auth_providers(&mut self, registrar: AuthRegistrar) -> Result<(), PluginError> {
-        registrar
-            .register(&hello_auth_provider())
-            .map_err(|error| PluginError::failed(error.to_string()))
-    }
-
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if let Some(response) = render_shell_visual(&context) {
-            return response;
-        }
-        if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
-            return bcode_plugin_sdk::tool_service::serve(
-                &context.request,
-                || {
-                    Err(ServiceResponse::error(
-                        "unsupported_operation",
-                        "hello lists no tools",
-                    ))
-                },
-                |preparation| {
-                    bcode_plugin_sdk::prepare_tool(
-                        &preparation,
-                        [hello_bridge_definition()],
-                        |_request, _definition| {
-                            Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only())
-                        },
-                    )
-                },
-                |request| {
-                    if request.name != "hello_bridge" {
-                        return Err(ServiceResponse::error("unsupported_tool", request.name));
+impl HelloPlugin {
+    /// Count one host event of a topic the manifest subscribes to.
+    fn count_event(
+        &self,
+        event: bmux_plugin_sdk::PluginEvent,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        let counted = if event.kind.as_str() == PRODUCT_EVENT_KIND {
+            serde_json::from_value::<PluginEvent>(event.payload)
+                .map(|event| {
+                    if matches!(
+                        event.topic.as_str(),
+                        "example.event" | "bcode.session.event"
+                    ) {
+                        self.event_count.fetch_add(1, Ordering::Relaxed);
                     }
-                    bridge_tool_response(&context, &request.tool_call_id)
-                },
-            );
-        }
-        if context.request.interface_id != "example-hello/v1" {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported hello service interface",
-            );
-        }
-        match context.request.operation.as_str() {
-            "echo" => ServiceResponse::ok(context.request.payload),
-            "bridge-exchange" => {
-                let request = ServiceBridgeRequest::Exchange(bcode_tool::ToolExchangeRequest {
-                    invocation_id: "hello-invocation".to_string(),
-                    exchange_id: "hello-exchange".to_string(),
-                    producer_id: "example.hello".to_string(),
-                    schema: "example.hello.exchange".to_string(),
-                    schema_version: 1,
-                    payload: serde_json::Value::Null,
-                    response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
-                });
-                match context.bridge.request(&request) {
-                    Ok(response) => ServiceResponse::json(&response).unwrap_or_else(|error| {
-                        ServiceResponse::error("bridge_response_encode_failed", error.to_string())
-                    }),
-                    Err(error) => ServiceResponse::error("bridge_failed", error.to_string()),
-                }
-            }
-            "emit-event" => {
-                context.events.emit(b"hello-event");
-                ServiceResponse::text("event-emitted")
-            }
-            "emit-flood" => {
-                // More events than a consumer's credit window holds: each emit waits for credit,
-                // and the first refused emit (the stream ended) stops the flood.
-                let emitted = (0..EMIT_FLOOD_EVENTS)
-                    .take_while(|index| context.events.try_emit(&index.to_le_bytes()).is_ok())
-                    .count();
-                ServiceResponse::text(emitted.to_string())
-            }
-            "bridge-all" => bridge_responses(&context, "hello-invocation"),
-            "wait-cancelled" => {
-                if context
-                    .cancellation
-                    .wait_cancelled(std::time::Duration::from_secs(5))
-                {
-                    ServiceResponse::text("cancelled")
-                } else {
-                    ServiceResponse::text("timeout")
-                }
-            }
-            "abort-process" => std::process::abort(),
-            "event-count" => ServiceResponse::text(self.event_count.to_string()),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported hello service operation",
-            ),
-        }
+                })
+                .map_err(|_| author::Error::failed("invalid product event"))
+        } else {
+            Ok(())
+        };
+        std::future::ready(counted)
     }
 
-    fn handle_event(&mut self, context: NativeEventContext) -> Result<(), PluginError> {
-        if context.event.topic == "example.event" || context.event.topic == "bcode.session.event" {
-            self.event_count += 1;
+    /// Make `requests` of the host in order. Each blocks until the host answers, so they run
+    /// on the plugin's own runtime, never on the host's executor.
+    async fn ask_host(
+        &self,
+        context: NativeServiceContext,
+        requests: Vec<ServiceBridgeRequest>,
+    ) -> author::Result<Vec<ServiceBridgeResponse>> {
+        self.runtime
+            .run_blocking(move || {
+                requests
+                    .iter()
+                    .map(|request| context.bridge.request(request))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await
+            .map_err(|error| author::Error::service("unavailable", error.to_string()))?
+            .map_err(|error| author::Error::service("bridge_failed", error.to_string()))
+    }
+}
+
+/// The product service context of the example operation `cx` serves.
+fn service_context(
+    cx: &Call,
+    operation: &bmux_plugin_sdk::OperationId,
+) -> author::Result<NativeServiceContext> {
+    bcode_plugin_sdk::definition::product_service_context(
+        cx,
+        PLUGIN_ID,
+        contract::INTERFACE_ID_STR,
+        operation.as_str(),
+        ServiceEventEmitter::default(),
+    )
+}
+
+fn response_json(response: &ServiceBridgeResponse) -> author::Result<serde_json::Value> {
+    serde_json::to_value(response)
+        .map_err(|error| author::Error::service("bridge_response_encode_failed", error.to_string()))
+}
+
+impl contract::v1::ExampleHello for HelloPlugin {
+    fn echo(
+        &self,
+        _cx: &Call,
+        message: String,
+    ) -> impl Future<Output = author::Result<String>> + Send {
+        std::future::ready(Ok(message))
+    }
+
+    async fn bridge_exchange(&self, cx: &Call) -> author::Result<serde_json::Value> {
+        let context = service_context(cx, &contract::OP_BRIDGE_EXCHANGE)?;
+        let [exchange, ..] = bridge_requests("hello-invocation");
+        let responses = self.ask_host(context, vec![exchange]).await?;
+        response_json(&responses[0])
+    }
+
+    async fn bridge_all(&self, cx: &Call) -> author::Result<Vec<serde_json::Value>> {
+        let context = service_context(cx, &contract::OP_BRIDGE_ALL)?;
+        self.ask_host(context, bridge_requests("hello-invocation").into())
+            .await?
+            .iter()
+            .map(response_json)
+            .collect()
+    }
+
+    async fn emit_event(
+        &self,
+        _cx: &Call,
+        events: TypedServiceEventSink<contract::HelloEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<String> {
+        // An event nobody reads any more is not a failure of the operation.
+        let _ = events
+            .emit(contract::HelloEvent {
+                text: "hello-event".to_owned(),
+            })
+            .await;
+        Ok("event-emitted".to_owned())
+    }
+
+    async fn emit_flood(
+        &self,
+        _cx: &Call,
+        events: TypedServiceEventSink<contract::FloodEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<u32> {
+        for index in 0..EMIT_FLOOD_EVENTS {
+            if events.emit(contract::FloodEvent { index }).await.is_err() {
+                return Ok(index);
+            }
         }
-        Ok(())
+        Ok(EMIT_FLOOD_EVENTS)
+    }
+
+    async fn wait_cancelled(&self, cx: &Call) -> author::Result<bool> {
+        let cancellation = cx.cancellation().cloned().unwrap_or_default();
+        self.runtime
+            .run_blocking(move || {
+                bcode_plugin_sdk::ServiceCancellation::from_shared(cancellation)
+                    .wait_cancelled(CANCELLATION_WAIT)
+            })
+            .await
+            .map_err(|error| author::Error::service("unavailable", error.to_string()))
+    }
+
+    fn event_count(&self, _cx: &Call) -> impl Future<Output = author::Result<u64>> + Send {
+        std::future::ready(Ok(self.event_count.load(Ordering::Relaxed)))
+    }
+
+    fn abort_process(&self, _cx: &Call) -> impl Future<Output = author::Result<()>> + Send {
+        std::future::poll_fn(|_| std::process::abort())
+    }
+}
+
+/// One tool, which uses every bridge operation of its invocation.
+impl bcode_tool::contract::v2::Tool for HelloPlugin {
+    fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(Ok(ToolList::with_runtime_stable_discovery(
+            vec![hello_bridge_definition()],
+            |_tool| bcode_tool::ToolDiscoveryPolicy::new(true),
+        )))
+    }
+
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        request: ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<ToolPreparationResponse>> + Send {
+        std::future::ready(
+            bcode_plugin_sdk::prepare_tool(
+                &request,
+                [hello_bridge_definition()],
+                |_request, _definition| Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only()),
+            )
+            .map_err(author::Error::from),
+        )
+    }
+
+    async fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        events: TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<ToolInvocationResponse> {
+        if request.name != "hello_bridge" {
+            return Err(author::Error::service("unsupported_tool", request.name));
+        }
+        let context = tool_service::invocation_context(
+            cx,
+            PLUGIN_ID,
+            ServiceEventEmitter::from_tool_events(events),
+        )?;
+        self.ask_host(context, bridge_requests(&request.tool_call_id).into())
+            .await?;
+        Ok(ToolInvocationResponse {
+            output: request.tool_call_id,
+            is_error: false,
+            content: Vec::new(),
+            full_output: None,
+            result: None,
+        })
+    }
+}
+
+/// Replacement cards for the shell tool, used by dynamic visual adapter tests.
+impl visual::v1::TuiVisualAdapter for HelloPlugin {
+    fn render(
+        &self,
+        _cx: &Call,
+        request: visual::VisualRenderRequest,
+    ) -> impl Future<Output = author::Result<visual::VisualRenderResponse>> + Send {
+        std::future::ready(Ok(shell_card(&request.into())))
+    }
+
+    fn artifact_chunk(
+        &self,
+        _cx: &Call,
+        _request: visual::ArtifactChunkDelivery,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        std::future::ready(Err(author::Error::service(
+            "unsupported_operation",
+            "hello cards read no artifacts",
+        )))
+    }
+}
+
+fn shell_card(request: &tui_visual::RenderTuiVisualRequest) -> visual::VisualRenderResponse {
+    let response = tui_visual::RenderTuiVisualResponse {
+        version: tui_visual::TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
+        render_mode: "transcript_block".to_owned(),
+        anchors: Vec::new(),
+        title: Some("Hello user shell".to_owned()),
+        timeout_ms: None,
+        rows: vec![tui_visual::SerializedTuiRow {
+            spans: vec![tui_visual::SerializedTuiSpan {
+                text: format!("hello dynamic {}", request.invocation_id),
+                role: Some(tui_visual::SerializedTuiStyleRole::Accent),
+                foreground: tui_visual::SerializedTuiColor::LightCyan,
+                modifiers: vec![tui_visual::SerializedTuiModifier::Bold],
+            }],
+        }],
+    };
+    tui_visual::RenderTuiVisualPresentedResponse::from(response).into()
+}
+
+/// The example authentication provider, contributed when the plugin activates.
+impl activation::point::Behavior for HelloPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(&[], &[hello_auth_provider()]))
     }
 }
 
@@ -195,42 +343,12 @@ fn bridge_requests(invocation_id: &str) -> [ServiceBridgeRequest; 4] {
     ]
 }
 
-fn bridge_responses(context: &NativeServiceContext, invocation_id: &str) -> ServiceResponse {
-    let responses = bridge_requests(invocation_id)
-        .iter()
-        .map(|request| context.bridge.request(request))
-        .collect::<Result<Vec<_>, _>>();
-    match responses {
-        Ok(responses) => ServiceResponse::json(&responses).unwrap_or_else(|error| {
-            ServiceResponse::error("bridge_response_encode_failed", error.to_string())
-        }),
-        Err(error) => ServiceResponse::error("bridge_failed", error.to_string()),
-    }
-}
-
 fn hello_bridge_definition() -> bcode_tool::ToolDefinition {
     bcode_tool::ToolDefinition {
         name: "hello_bridge".to_string(),
         description: "Exercise every generic invocation capability".to_string(),
         input_schema: serde_json::json!({"type": "object"}),
     }
-}
-
-fn bridge_tool_response(
-    context: &NativeServiceContext,
-    invocation_id: &str,
-) -> Result<bcode_tool::ToolInvocationResponse, ServiceResponse> {
-    let response = bridge_responses(context, invocation_id);
-    if response.error.is_some() {
-        return Err(response);
-    }
-    Ok(bcode_tool::ToolInvocationResponse {
-        output: invocation_id.to_string(),
-        is_error: false,
-        content: Vec::new(),
-        full_output: None,
-        result: None,
-    })
 }
 
 fn hello_auth_provider() -> bcode_provider_auth_models::AuthProviderContribution {
@@ -259,4 +377,28 @@ fn hello_auth_provider() -> bcode_provider_auth_models::AuthProviderContribution
     }
 }
 
-bcode_plugin_sdk::define_plugin!(serial HelloPlugin, include_str!("../bcode-plugin.toml"));
+/// The TUI frontend, in builds that have one.
+#[cfg_attr(not(feature = "tui"), allow(clippy::missing_const_for_fn))]
+fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
+    #[cfg(feature = "tui")]
+    let registrations = registrations.with_frontend(frontend::registry);
+    registrations
+}
+
+bcode_plugin_sdk::declared_plugin!(
+    HelloPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES),
+        (
+            bcode_tool::contract::SERVICE_DESCRIPTOR,
+            bcode_tool::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            visual::SERVICE_DESCRIPTOR,
+            tui_visual::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
+);

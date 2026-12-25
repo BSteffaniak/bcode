@@ -7,7 +7,7 @@ artifacts, for roots that hold one build of each plugin.
 The packager is taken from the BMUX revision this workspace actually resolves
 `bmux_plugin_sdk` to (`cargo metadata`): the git-pinned checkout, or a local
 path patch when one is selected. Plugin crates package themselves wrapper-free
-(`define_plugin!` plus the `dynamic-backend`/`dynamic-frontend` role features);
+(`declared_plugin!` plus the `dynamic-backend`/`dynamic-frontend` role features);
 see docs/dynamic-plugin-packaging.md. `BMUX_PLUGIN_PACKAGER` overrides the
 location only to test other tooling.
 """

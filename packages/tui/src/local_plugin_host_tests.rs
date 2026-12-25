@@ -1,6 +1,7 @@
 //! Every local TUI plugin host grants explicit activation, exactly as its launcher,
 //! setup flow or presentation loader builds it in production.
 use super::*;
+use bcode_hello_plugin::contract::client::{EchoEndpoint, EchoRequest};
 
 const HELLO_MANIFEST: &str = include_str!("../../../examples/hello-plugin/bcode-plugin.toml");
 
@@ -19,32 +20,26 @@ fn hello_selection() -> bcode_plugin::PluginSelection {
     }
 }
 
+fn echo_request() -> EchoRequest {
+    EchoRequest {
+        message: "activated".to_owned(),
+    }
+}
+
 fn assert_host_echo(mut host: bcode_plugin::PluginHost) {
-    let response = host
-        .invoke_service(
-            "example.hello",
-            "example-hello/v1",
-            "echo",
-            b"activated".to_vec(),
-        )
+    let answer = host
+        .invoke_endpoint::<EchoEndpoint>("example.hello", &echo_request())
         .expect("selected plugin serves through its activation");
-    assert!(response.error.is_none());
-    assert_eq!(response.payload, b"activated");
+    assert_eq!(answer, "activated");
     host.deactivate_all().unwrap();
 }
 
 async fn assert_runtime_echo(runtime: bcode_plugin::PluginRuntimeHost) {
-    let response = runtime
-        .invoke_service(
-            "example.hello",
-            "example-hello/v1",
-            "echo",
-            b"activated".to_vec(),
-        )
+    let answer = runtime
+        .invoke_endpoint::<EchoEndpoint>("example.hello", &echo_request())
         .await
         .expect("selected plugin serves through its activation");
-    assert!(response.error.is_none());
-    assert_eq!(response.payload, b"activated");
+    assert_eq!(answer, "activated");
 }
 
 #[tokio::test]

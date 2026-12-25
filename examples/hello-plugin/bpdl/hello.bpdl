@@ -1,0 +1,51 @@
+/// The hello example: one small operation for every capability a plugin
+/// invocation has. Smoke tests and loader tests call them.
+plugin example.hello version 1;
+
+capability EXAMPLE_HELLO = example.hello.service;
+
+/// The example service. Its operations share one interface, so every one is a `command`.
+@capability(EXAMPLE_HELLO)
+@interface-version(1)
+interface example-hello {
+    /// The event `emit-event` emits.
+    record hello-event {
+        /// The event's text.
+        text: string,
+    }
+
+    /// One event of an `emit-flood`.
+    record flood-event {
+        /// Zero-based position of the event in the flood.
+        index: u32,
+    }
+
+    /// Answer the message unchanged.
+    command echo(message: string) -> string;
+
+    /// Ask the host one exchange and answer its resolution.
+    command bridge-exchange() -> json;
+
+    /// Use every bridge operation of the invocation once and answer the host's
+    /// responses in order: exchange, input, nested service, artifact.
+    command bridge-all() -> list<json>;
+
+    /// Emit one event, then answer `event-emitted`.
+    command emit-event() -> string emits hello-event;
+
+    /// Emit more events than a consumer's credit window holds, waiting for
+    /// credit before each one; stop at the first refused emit (the stream
+    /// ended). Answers how many events were emitted.
+    command emit-flood() -> u32 emits flood-event;
+
+    /// Wait at most five seconds for the call to be cancelled, and answer
+    /// whether it was.
+    command wait-cancelled() -> bool;
+
+    /// How many subscribed host events this instance received.
+    command event-count() -> u64;
+
+    /// Abort the process the plugin runs in, for tests of native crash
+    /// containment.
+    command abort-process() -> unit;
+}

@@ -238,6 +238,7 @@ pub fn load_plugin_runtime_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_hello_plugin::contract::client::{EchoEndpoint, EchoRequest};
 
     const HELLO_MANIFEST: &str = include_str!("../../../examples/hello-plugin/bcode-plugin.toml");
 
@@ -248,17 +249,14 @@ mod tests {
         )
     }
 
-    fn echo(host: &bcode_plugin::PluginHost) -> Vec<u8> {
-        let response = host
-            .invoke_service(
-                "example.hello",
-                "example-hello/v1",
-                "echo",
-                b"ping".to_vec(),
-            )
-            .expect("activated hello serves");
-        assert!(response.error.is_none());
-        response.payload
+    fn echo(host: &bcode_plugin::PluginHost) -> String {
+        host.invoke_endpoint::<EchoEndpoint>(
+            "example.hello",
+            &EchoRequest {
+                message: "ping".to_owned(),
+            },
+        )
+        .expect("activated hello serves")
     }
 
     /// The real packaged hello backend's installed plugin root (BMUX's packaged layout).
@@ -308,7 +306,7 @@ mod tests {
                 .driver,
         );
         let mut host = load_plugin_host(&selection, Vec::new(), &[hello()], configs).unwrap();
-        assert_eq!(echo(&host), b"ping");
+        assert_eq!(echo(&host), "ping");
         assert!(
             driver.upgrade().is_some(),
             "the host owns its runtime scope"
@@ -331,7 +329,7 @@ mod tests {
             BTreeMap::new(),
         )
         .expect("discovered native plugin loads with explicit activation");
-        assert_eq!(echo(&host), b"ping");
+        assert_eq!(echo(&host), "ping");
         host.deactivate_all().unwrap();
     }
 

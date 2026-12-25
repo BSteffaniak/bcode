@@ -45,8 +45,8 @@ EOF
 "${root}/target/debug/bcode" plugin list --root "${workdir}/plugins" | grep "example.hello" >/dev/null
 "${root}/target/debug/bcode" plugin services --root "${workdir}/plugins" | grep "example-hello/v1" >/dev/null
 "${root}/target/debug/bcode" plugin check --root "${workdir}/plugins" | grep $'example.hello\tOK' >/dev/null
-"${root}/target/debug/bcode" plugin invoke --root "${workdir}/plugins" example.hello example-hello/v1 echo "hello service" | grep "hello service" >/dev/null
-"${root}/target/debug/bcode" plugin call --root "${workdir}/plugins" example-hello/v1 echo "hello routed service" | grep "hello routed service" >/dev/null
+"${root}/target/debug/bcode" plugin invoke --root "${workdir}/plugins" example.hello example-hello/v1 echo '{"message":"hello service"}' | grep "hello service" >/dev/null
+"${root}/target/debug/bcode" plugin call --root "${workdir}/plugins" example-hello/v1 echo '{"message":"hello routed service"}' | grep "hello routed service" >/dev/null
 "${root}/target/debug/bcode" plugin publish --root "${workdir}/plugins" example.event "hello event" | grep $'delivered\t1' >/dev/null
 
 export XDG_CONFIG_HOME="${workdir}/config"
@@ -62,8 +62,8 @@ for _ in {1..50}; do
     sleep 0.1
 done
 "${root}/target/debug/bcode" plugin services --daemon | grep "example-hello/v1" >/dev/null
-"${root}/target/debug/bcode" plugin invoke --daemon example.hello example-hello/v1 echo "hello daemon service" | grep "hello daemon service" >/dev/null
-"${root}/target/debug/bcode" plugin call --daemon example-hello/v1 echo "hello daemon routed service" | grep "hello daemon routed service" >/dev/null
+"${root}/target/debug/bcode" plugin invoke --daemon example.hello example-hello/v1 echo '{"message":"hello daemon service"}' | grep "hello daemon service" >/dev/null
+"${root}/target/debug/bcode" plugin call --daemon example-hello/v1 echo '{"message":"hello daemon routed service"}' | grep "hello daemon routed service" >/dev/null
 session_id="$("${root}/target/debug/bcode" session create plugin-event-smoke)"
 "${root}/target/debug/bcode" send "${session_id}" "plugin event smoke" >/dev/null
 session_event_count="$("${root}/target/debug/bcode" plugin call --daemon example-hello/v1 event-count)"

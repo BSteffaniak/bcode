@@ -5208,121 +5208,14 @@ impl PluginRuntimeHost {
         decode_service_response(response)
     }
 
-    /// Invoke a typed service operation with explicit scope, deadline, and caller cancellation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when encoding, invocation, cancellation, timeout, service response, or
-    /// decoding fails.
-    #[allow(clippy::too_many_arguments, clippy::significant_drop_tightening)]
-    pub async fn invoke_service_json_scoped_cancellable<Q, R>(
-        &self,
-        plugin_id: &str,
-        interface_id: impl Into<String>,
-        operation: impl Into<String>,
-        request: &Q,
-        scope: PluginInvocationScope,
-        timeout: std::time::Duration,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<R, PluginServiceCallError>
-    where
-        Q: Serialize + Sync,
-        R: DeserializeOwned,
-    {
-        let response = self
-            .invoke_service_json_response_scoped_cancellable(
-                plugin_id,
-                interface_id,
-                operation,
-                request,
-                scope,
-                timeout,
-                cancellation,
-            )
-            .await?;
-        decode_service_response(response)
-    }
-
-    /// Invoke a JSON request while retaining the complete service response envelope.
-    ///
-    /// A successful invocation may contain a service error. Callers must inspect
-    /// `response.error` before decoding content; error payloads may carry typed
-    /// domain metadata and must never be treated as successful content. Neither
-    /// error messages nor payloads are safe to expose without domain normalization.
-    ///
-    /// # Errors
-    /// Returns an error when encoding, admission, invocation, cancellation, or the
-    /// deadline fails. Provider service errors remain in the returned envelope.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn invoke_service_json_response_scoped_cancellable<Q>(
-        &self,
-        plugin_id: &str,
-        interface_id: impl Into<String>,
-        operation: impl Into<String>,
-        request: &Q,
-        scope: PluginInvocationScope,
-        timeout: std::time::Duration,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<ServiceResponse, PluginServiceCallError>
-    where
-        Q: Serialize + Sync,
-    {
-        self.invoke_service_json_response_with_bridge_scoped_cancellable(
-            plugin_id,
-            interface_id,
-            operation,
-            request,
-            scope,
-            None,
-            timeout,
-            cancellation,
-        )
-        .await
-    }
-
-    /// Invoke a cancellable JSON service with a host-authorized invocation bridge.
+    /// Invoke a cancellable service with an encoded payload, such as the checked request frame
+    /// of a BPDL-generated contract, and a host-authorized invocation bridge.
     ///
     /// The bridge uses the same admission, deadline and abandonment lifecycle as
     /// the service. Callers must bind bridge authority to the selected invocation;
     /// providing a bridge does not itself authorize credential or other mutations.
-    /// Service errors remain in the envelope and require domain normalization.
-    ///
-    /// # Errors
-    /// Returns encoding, admission, invocation, cancellation or deadline failures,
-    /// including bridge kinds unsupported by the selected runtime.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn invoke_service_json_response_with_bridge_scoped_cancellable<Q>(
-        &self,
-        plugin_id: &str,
-        interface_id: impl Into<String>,
-        operation: impl Into<String>,
-        request: &Q,
-        scope: PluginInvocationScope,
-        bridge: Option<PluginInvocationBridge>,
-        timeout: std::time::Duration,
-        cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<ServiceResponse, PluginServiceCallError>
-    where
-        Q: Serialize + Sync,
-    {
-        let payload = serde_json::to_vec(request).map_err(PluginServiceCallError::RequestEncode)?;
-        self.invoke_service_response_with_bridge_scoped_cancellable(
-            plugin_id,
-            interface_id,
-            operation,
-            payload,
-            scope,
-            bridge,
-            timeout,
-            cancellation,
-        )
-        .await
-    }
-
-    /// Invoke a cancellable service with an encoded payload, such as the checked request frame
-    /// of a BPDL-generated contract, under the same deadline, cancellation and bridge
-    /// lifecycle as [`Self::invoke_service_json_response_with_bridge_scoped_cancellable`].
-    /// Service errors remain in the envelope and require domain normalization.
+    /// A successful invocation may contain a service error: callers inspect
+    /// `response.error` before decoding content, and normalize it before exposing it.
     ///
     /// # Errors
     /// Returns admission, invocation, cancellation or deadline failures, including bridge kinds
@@ -6774,6 +6667,11 @@ mod service_config_view_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_hello_plugin::contract::client::{
+        AbortProcessEndpoint, BridgeAllEndpoint, BridgeExchangeEndpoint, EmitEventEndpoint,
+        EmitFloodEndpoint, WaitCancelledEndpoint,
+    };
+    use bcode_hello_plugin::contract::{FloodEvent, HelloEvent};
     static BLOCKED_BRIDGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use semver::Version;
     use std::path::PathBuf;
@@ -6928,6 +6826,11 @@ library = "libdisabled.dylib"
     /// Definition for registrations whose manifests are only read.
     fn manifest_only_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
         unreachable!("manifest-only registrations are never loaded")
+    }
+
+    /// The checked request frame of a hello operation without parameters.
+    fn hello_request<E: bmux_plugin_sdk::TypedServiceEndpoint<Request = ()>>() -> Vec<u8> {
+        bcode_plugin_sdk::endpoint_request_payload::<E>(&()).expect("hello request")
     }
 
     fn bundled_hello_registration() -> StaticBundledPlugin {
@@ -8328,28 +8231,43 @@ library = "libexample_plugin.dylib"
             .invoke_service_with_bridge(
                 "example-hello/v1",
                 "emit-event",
-                Vec::new(),
+                hello_request::<EmitEventEndpoint>(),
                 |event| events.push(event),
                 |_, _| Err("bridge is unused".to_string()),
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
             .expect("event invocation should complete");
-        assert_eq!(event_response.payload, b"event-emitted");
-        assert_eq!(events, vec![b"hello-event".to_vec()]);
+        assert_eq!(
+            decode_endpoint_service_response::<EmitEventEndpoint>(&event_response).unwrap(),
+            "event-emitted"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .map(
+                    |event| bmux_plugin_sdk::decode_service_message::<HelloEvent>(event)
+                        .expect("hello event")
+                        .text
+                )
+                .collect::<Vec<_>>(),
+            ["hello-event"]
+        );
 
         let response = plugin
             .invoke_service_with_bridge(
                 "example-hello/v1",
                 "bridge-all",
-                Vec::new(),
+                hello_request::<BridgeAllEndpoint>(),
                 |_| {},
                 hello_bridge_response,
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
             .expect("bridge invocation should complete");
-        let responses = response
-            .payload_json::<Vec<ServiceBridgeResponse>>()
-            .expect("bridge responses should decode");
+        let responses = decode_endpoint_service_response::<BridgeAllEndpoint>(&response)
+            .expect("bridge responses should decode")
+            .into_iter()
+            .map(|response| serde_json::from_value::<ServiceBridgeResponse>(response).unwrap())
+            .collect::<Vec<_>>();
         assert!(matches!(responses[0], ServiceBridgeResponse::Exchange(_)));
         assert!(matches!(responses[1], ServiceBridgeResponse::Input(_)));
         assert!(matches!(responses[2], ServiceBridgeResponse::Service(_)));
@@ -8363,7 +8281,7 @@ library = "libexample_plugin.dylib"
             task_plugin.invoke_service_with_bridge(
                 "example-hello/v1",
                 "wait-cancelled",
-                Vec::new(),
+                hello_request::<WaitCancelledEndpoint>(),
                 |_| {},
                 |_, _| Err("bridge is unused".to_string()),
                 &task_cancellation,
@@ -8377,7 +8295,7 @@ library = "libexample_plugin.dylib"
             .expect("cancellation invocation should complete");
 
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(response.payload, b"cancelled");
+        assert!(decode_endpoint_service_response::<WaitCancelledEndpoint>(&response).unwrap());
     }
 
     fn assert_blocked_plugin_bridge_wakes_on_cancellation(plugin: &Arc<LoadedPlugin>) {
@@ -8394,7 +8312,7 @@ library = "libexample_plugin.dylib"
             task_plugin.invoke_service_with_bridge(
                 "example-hello/v1",
                 "bridge-exchange",
-                Vec::new(),
+                hello_request::<BridgeExchangeEndpoint>(),
                 |_| {},
                 |_, callback_cancellation| {
                     let _ = started_tx.send(());
@@ -8511,7 +8429,7 @@ library = "libexample_plugin.dylib"
                 "example.hello",
                 "example-hello/v1",
                 "emit-event",
-                Vec::new(),
+                hello_request::<EmitEventEndpoint>(),
                 PluginInvocationScope::Global,
                 Some(bridge.clone()),
             )
@@ -8521,11 +8439,11 @@ library = "libexample_plugin.dylib"
             Err(PluginLoadError::UnsupportedAsyncBridge { .. })
         ));
         let json = runtime
-            .invoke_service_json_response_with_bridge_scoped_cancellable(
+            .invoke_service_response_with_bridge_scoped_cancellable(
                 "example.hello",
                 "example-hello/v1",
                 "emit-event",
-                &(),
+                hello_request::<EmitEventEndpoint>(),
                 PluginInvocationScope::Global,
                 Some(bridge.clone()),
                 Duration::from_secs(5),
@@ -8543,7 +8461,7 @@ library = "libexample_plugin.dylib"
                 "example.hello",
                 "example-hello/v1",
                 "emit-event",
-                Vec::new(),
+                hello_request::<EmitEventEndpoint>(),
                 PluginInvocationScope::Global,
                 Some(bridge),
             )
@@ -8569,7 +8487,7 @@ library = "libexample_plugin.dylib"
                 "example.hello",
                 "example-hello/v1",
                 "wait-cancelled",
-                Vec::new(),
+                hello_request::<WaitCancelledEndpoint>(),
                 PluginInvocationScope::Global,
                 Duration::from_millis(25),
             )
@@ -8606,11 +8524,11 @@ library = "libexample_plugin.dylib"
             ))
         });
         let response = runtime
-            .invoke_service_json_response_with_bridge_scoped_cancellable(
+            .invoke_service_response_with_bridge_scoped_cancellable(
                 "example.hello",
                 "example-hello/v1",
                 "bridge-exchange",
-                &(),
+                hello_request::<BridgeExchangeEndpoint>(),
                 PluginInvocationScope::Global,
                 Some(bridge),
                 Duration::from_secs(5),
@@ -8619,8 +8537,10 @@ library = "libexample_plugin.dylib"
             .await
             .unwrap();
         drop(runtime);
-        assert!(response.error.is_none());
-        let decoded: ServiceBridgeResponse = serde_json::from_slice(&response.payload).unwrap();
+        let decoded: ServiceBridgeResponse = serde_json::from_value(
+            decode_endpoint_service_response::<BridgeExchangeEndpoint>(&response).unwrap(),
+        )
+        .unwrap();
         assert!(matches!(
             decoded,
             ServiceBridgeResponse::Exchange(bcode_tool::ToolExchangeResolution::Responded { payload })
@@ -8651,11 +8571,11 @@ library = "libexample_plugin.dylib"
             Err("bridge cancelled".into())
         });
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-        let call = runtime.invoke_service_json_response_with_bridge_scoped_cancellable(
+        let call = runtime.invoke_service_response_with_bridge_scoped_cancellable(
             "example.hello",
             "example-hello/v1",
             "bridge-exchange",
-            &(),
+            hello_request::<BridgeExchangeEndpoint>(),
             PluginInvocationScope::Global,
             Some(bridge),
             Duration::from_secs(5),
@@ -8687,12 +8607,13 @@ library = "libexample_plugin.dylib"
             .expect("static hello host should load");
         let runtime = PluginRuntimeHost::from(host);
         let response = runtime
-            .invoke_service_json_response_scoped_cancellable(
+            .invoke_service_response_with_bridge_scoped_cancellable(
                 "example.hello",
                 "example-hello/v1",
                 "unknown-operation",
-                &serde_json::Value::Null,
+                hello_request::<EmitEventEndpoint>(),
                 PluginInvocationScope::Global,
+                None,
                 Duration::from_secs(5),
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
@@ -8716,11 +8637,9 @@ library = "libexample_plugin.dylib"
         });
         let started = Instant::now();
         let error = runtime
-            .invoke_service_json_scoped_cancellable::<_, serde_json::Value>(
+            .invoke_endpoint_scoped_cancellable::<WaitCancelledEndpoint>(
                 "example.hello",
-                "example-hello/v1",
-                "wait-cancelled",
-                &serde_json::Value::Null,
+                &(),
                 PluginInvocationScope::Global,
                 Duration::from_secs(5),
                 &cancellation,
@@ -8747,10 +8666,8 @@ library = "libexample_plugin.dylib"
             .await
             .unwrap();
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-        let call = runtime.invoke_service_json_scoped_cancellable::<_, serde_json::Value>(
+        let call = runtime.invoke_endpoint_scoped_cancellable::<WaitCancelledEndpoint>(
             "example.hello",
-            "example-hello/v1",
-            "wait-cancelled",
             &(),
             PluginInvocationScope::Global,
             Duration::from_secs(5),
@@ -8773,10 +8690,8 @@ library = "libexample_plugin.dylib"
         let uncancelled = bcode_plugin_sdk::ServiceCancellation::default();
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            runtime.invoke_service_json_scoped_cancellable::<_, serde_json::Value>(
+            runtime.invoke_endpoint_scoped_cancellable::<WaitCancelledEndpoint>(
                 "example.hello",
-                "example-hello/v1",
-                "wait-cancelled",
                 &(),
                 PluginInvocationScope::Global,
                 Duration::from_millis(20),
@@ -9086,7 +9001,7 @@ library = "libexample_plugin.dylib"
             "example.hello",
             "example-hello/v1",
             "wait-cancelled",
-            Vec::new(),
+            hello_request::<WaitCancelledEndpoint>(),
         ));
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -9149,7 +9064,7 @@ library = "libexample_plugin.dylib"
                 "example.hello",
                 "example-hello/v1",
                 "emit-flood",
-                Vec::new(),
+                hello_request::<EmitFloodEndpoint>(),
             )
             .await
             .expect("start flood");
@@ -9161,7 +9076,9 @@ library = "libexample_plugin.dylib"
                 .expect("flood stream")
             {
                 StreamingServiceInvocationEvent::Event(payload) => {
-                    assert_eq!(payload, next.to_le_bytes());
+                    let event: FloodEvent =
+                        bmux_plugin_sdk::decode_service_message(&payload).expect("flood event");
+                    assert_eq!(event.index, next);
                     next += 1;
                     // Drain slower than the producer so it reaches the window bound.
                     if next.is_multiple_of(64) {
@@ -9175,10 +9092,8 @@ library = "libexample_plugin.dylib"
         };
         assert_eq!(next, bcode_hello_plugin::EMIT_FLOOD_EVENTS);
         assert_eq!(
-            response.payload,
+            decode_endpoint_service_response::<EmitFloodEndpoint>(&response).unwrap(),
             bcode_hello_plugin::EMIT_FLOOD_EVENTS
-                .to_string()
-                .into_bytes()
         );
     }
 
@@ -9192,7 +9107,7 @@ library = "libexample_plugin.dylib"
                 "example.hello",
                 "example-hello/v1",
                 "emit-flood",
-                Vec::new(),
+                hello_request::<EmitFloodEndpoint>(),
             )
             .await
             .expect("start flood");
@@ -9242,7 +9157,7 @@ library = "libexample_plugin.dylib"
                 "example.hello",
                 "example-hello/v1",
                 "wait-cancelled",
-                Vec::new(),
+                hello_request::<WaitCancelledEndpoint>(),
             )
             .await
             .expect("start pending service");
@@ -9598,7 +9513,7 @@ library = "libexample_plugin.dylib"
         let _ = plugin.0.invoke_service_with_events(
             "example-hello/v1",
             "abort-process",
-            Vec::new(),
+            hello_request::<AbortProcessEndpoint>(),
             |_| {},
         );
         panic!("aborting dynamic plugin unexpectedly returned");

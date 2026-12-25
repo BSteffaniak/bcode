@@ -4,8 +4,7 @@ Bcode plugin crates package themselves as dynamic libraries. No wrapper crate is
 generated or checked in. The packaging runtime belongs to BMUX. Bcode owns the
 plugin crates and the thin layer that reads their product manifests:
 `bcode_plugin_sdk::declared_plugin!` for plugins on BMUX's author API (`impl Plugin`
-with BPDL-generated providers), which every bundled plugin uses. The legacy
-`define_plugin!` adapter remains for the `hello-plugin` example until it moves too.
+with BPDL-generated providers).
 
 ## How a crate packages itself
 
@@ -18,9 +17,9 @@ with BPDL-generated providers), which every bundled plugin uses. The legacy
   dynamic-frontend = []
   ```
 
-- `declared_plugin!` (and `define_plugin!`) emits `plugin_definition()` and passes
-  it to BMUX's `packaged_entry!`, which it reaches through `bcode_plugin_sdk`. The entry symbol exists only when BMUX's
-  packager builds the crate. The packager runs
+- `declared_plugin!` emits `plugin_definition()` and passes it to BMUX's
+  `packaged_entry!`, which it reaches through `bcode_plugin_sdk`. The entry symbol
+  exists only when BMUX's packager builds the crate. The packager runs
   `cargo rustc --lib --crate-type cdylib --no-default-features --features
   <component features>,dynamic-<role>` with `--cfg bmux_plugin_dylib`. The
   entry exports only that role, as BMUX's `plugin!` does. Crates never name the

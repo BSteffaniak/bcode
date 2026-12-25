@@ -1,5 +1,6 @@
 //! Local CLI plugin hosts grant explicit activation exactly as the CLI entry points do.
 use super::*;
+use bcode_hello_plugin::contract::client::{EchoEndpoint, EchoRequest};
 
 const HELLO_MANIFEST: &str = include_str!("../../../examples/hello-plugin/bcode-plugin.toml");
 
@@ -32,12 +33,27 @@ fn discovered_hello(root: &Path) -> Vec<bcode_plugin::RegisteredPlugin> {
     discover_plugins_for_cli(&[root.to_path_buf()]).unwrap()
 }
 
+/// The hello plugin's answer to `message`, called through the plugin providing its interface.
+fn echo(
+    host: &bcode_plugin::PluginHost,
+    message: &str,
+) -> Result<String, bcode_plugin::PluginServiceCallError> {
+    let request = bcode_plugin::endpoint_service_request::<EchoEndpoint>(&EchoRequest {
+        message: message.to_owned(),
+    })?;
+    let response = host.invoke_service_by_interface(
+        &request.interface_id,
+        request.operation,
+        request.payload,
+    )?;
+    bcode_plugin::decode_endpoint_service_response::<EchoEndpoint>(&response)
+}
+
 fn assert_echo(mut host: bcode_plugin::PluginHost) {
-    let response = host
-        .invoke_service_by_interface("example-hello/v1", "echo", b"activated".to_vec())
-        .expect("selected plugin serves through its activation");
-    assert!(response.error.is_none());
-    assert_eq!(response.payload, b"activated");
+    assert_eq!(
+        echo(&host, "activated").expect("selected plugin serves through its activation"),
+        "activated"
+    );
     host.deactivate_all().unwrap();
 }
 
@@ -141,10 +157,8 @@ fn plugin_invoke_does_not_fall_back_to_the_bundled_copy_of_a_broken_library() {
         1
     );
     let roots = [copy.path().to_path_buf()];
-    let served = plugin_invoke_host(&hello_config(), &roots, vec![hello()]).is_ok_and(|host| {
-        host.invoke_service_by_interface("example-hello/v1", "echo", b"bundled".to_vec())
-            .is_ok()
-    });
+    let served = plugin_invoke_host(&hello_config(), &roots, vec![hello()])
+        .is_ok_and(|host| echo(&host, "bundled").is_ok());
     assert!(
         !served,
         "a broken library must not be hidden by the bundled plugin"
