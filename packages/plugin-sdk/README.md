@@ -1,72 +1,43 @@
-# Bcode product adapters on the shared plugin runtime
+# Bcode plugins on the shared plugin runtime
 
-`definition` adapts existing `RustPlugin` and `ConcurrentRustPlugin` implementations
-into BMUX `PluginDefinition` factories. This is a migration adapter, not a loader,
-ABI, executor or activation-admission implementation. Instances are fresh for each
-factory call; static registration must retain the definition rather than a global
-implementation singleton. Thin dynamic packaging uses BMUX's export macro, not
-Bcode's legacy export macros.
-
-Every plugin crate, `examples/hello-plugin` included, declares itself on BMUX's author API with `declared_plugin!`
-(`impl Plugin`, generated BPDL providers). What this file says of `define_plugin!`,
-`RustPlugin` and `ConcurrentRustPlugin` applies to test fixtures, which are all that
-still use them.
+A Bcode plugin is a BMUX plugin: it implements `bmux_plugin_sdk::author::Plugin` and the
+service traits generated from its BPDL contracts, and BMUX loads, admits and runs it. This
+crate adds what is Bcode's: the product manifest, the frontend registries, and the host
+services of a tool or model invocation. It has no loader, ABI or executor of its own.
 
 ## Author declaration
 
-`define_plugin!` derives identity/version/service contracts from the existing
-manifest (no repeated metadata struct):
-
 ```rust,ignore
-bcode_plugin_sdk::define_plugin!(serial MyPlugin, MANIFEST);
+impl Plugin for MyPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::MyService>();
+    }
+}
+
+bcode_plugin_sdk::declared_plugin!(
+    MyPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)],
+);
 ```
 
-It calls `RustPlugin::component_registrations()`. Override that inert hook to
-return real CLI/frontend factories. The factory uses `SharedInvocationHost` with
-the live shared invocation service port, not a permanently missing-host
-implementation. Do not infer native function pointers from TOML or hardcode plugin
-identities in the SDK.
+`examples/hello-plugin` is a complete example. The macro emits `PLUGIN_MANIFEST` and
+`plugin_definition()`, whose identity, version and service contracts come from the manifest,
+and the library entry symbol when the packager builds the crate. The definition is inert:
+each host creates its own instances from it.
 
-The generated `plugin_definition()` is inert and export-free. Metadata declares
-backend/frontend roles and product contracts. The typed service provider supports
-existing product requests and responses without encoding them again. Resolve
-`dyn BcodePluginService` from the shared typed registry using capability
-`bcode.product`, kind `Command`, interface `bcode.product-plugin/v1`. All operations
-still carry their original interface ID; this registry identity is only the
-migration adapter's native provider identity, not authorization for arbitrary
-services. Host authorization and admission must precede native dispatch too.
-
-Exclusive implementations serialize independent callers on the implementation
-lock. A nested entry from a call that already holds that lock reports
-`plugin_busy` instead of waiting on its own parent.
-Use the concurrent adapter for nested service behavior; do not treat this temporary
-legacy adaptation as a new runtime concurrency policy.
+The manifest's `concurrency` decides how calls are admitted, for bundled and dynamic plugins
+alike.
 
 ## Host binding
 
-Portable operations retain the service's existing payload bytes; configuration,
-credentials, workspace grants and executable callbacks are **not** accepted from
-those bytes. Construct a definition through either `_with_registrations` function
-with a per-instance resolver:
-
-```rust,ignore
-concurrent_plugin_definition_with_registrations::<MyPlugin>(metadata, registrations, |scope| {
-    product_host.for_instance(scope)
-})
-```
-
-`ProductInvocationHost::resolve(&PluginCallContext)` must verify that the invocation
-is live and belongs to this instance, then return `ProductInvocationContext` with
-host-resolved config, progress limits and a retained product `ServiceBridge`.
-`SharedInvocationHost` is the default resolver: it requires the explicit live
-`PluginCallContext.host_services` supplied by shared runtime wiring. It queries
-`invocation-host/v1` (`definition::invocation_host`, declared in
-`bpdl/invocation-host.bpdl`) operation `invocation-context` for
-`ProductInvocationSettings { config, transient_progress_limits }`. Missing ports
-fail closed. Custom resolvers remain available for product hosts.
-Native typed calls already carry host-bound `NativeServiceContext`.
-The host is responsible for cancellation/admission fencing and capability lifetime
-on both paths; a registry handle alone does not confer authority.
+Configuration, credentials, workspace grants and the host's callbacks are **not** accepted
+from a request's payload. `definition::product_invocation(&Call)` (or
+`tool_service::invocation_context` for a tool) asks the host that made the call for them: it
+queries `invocation-host/v1` (`definition::invocation_host`, declared in
+`bpdl/invocation-host.bpdl`) operation `invocation-context` through the invocation's own
+host port. A call without one fails closed. The host is responsible for
+cancellation/admission fencing and capability lifetime.
 
 `ProductHostBridge::request` supplies a safe Rust-native invocation port through
 `ServiceBridge::from_owned`. The bridge retains operation-family validation,
@@ -94,22 +65,15 @@ do not advance their authority on rejected events.
 
 Commands and authentication providers are contributed through the BPDL extension
 point `bcode.activation.activation-contributions/v1` (`bcode_plugin_models::activation`).
-A plugin on the shared author API extends it (`d.extend::<activation::point::Point>()`
-and `activation::point::Behavior`); the legacy adapter collects its command and
-auth-provider hooks once after activation and answers the same point. The host reads
-the contributions once for each plugin whose declaration lists the point, decodes each
-owning product contribution, and publishes it only for the actual successful activation. On partial failure,
-shared host cleanup must deactivate the instance; adapter errors do not authorize
-unloading. Successful deactivation clears the snapshot; failed cleanup retains it.
-
-Concurrent implementations owning commands or subscribed events implement
-`register_commands_concurrent` and `handle_event_concurrent` respectively. The legacy mutable hooks cannot safely be
-called through a concurrent shared implementation.
+A plugin extends it (`d.extend::<activation::point::Point>()` and
+`activation::point::Behavior`). The host reads the contributions once, from the backend of
+each plugin whose declaration lists the point, and publishes them only for the actual
+successful activation. On partial failure, shared host cleanup must deactivate the
+instance; errors do not authorize unloading. Successful deactivation clears the snapshot; failed cleanup retains it.
 
 Shared host events use kind `bcode.product-event/v1` and a serialized Bcode
 `PluginEvent` as the JSON value. This retains the original topic and arbitrary byte
-payload; it never guesses whether original bytes are JSON. Other event kinds are
-rejected by the adapter.
+payload; it never guesses whether original bytes are JSON.
 
 Definitions project Bcode manifests additively into the generic declaration fields:
 service `capability = "bcode.product"` / `kind = "command"`, compatible concurrency
@@ -120,8 +84,7 @@ creating an empty declaration. This projection does not grant host capability ac
 
 ## Component registrations
 
-Attach actual registrations to the same declaration rather than mutating a legacy
-static vtable:
+A plugin with a frontend names its registrations in the same declaration:
 
 ```rust,ignore
 fn product_registrations() -> ProductRegistrations {
@@ -140,8 +103,9 @@ bcode_plugin_sdk::declared_plugin!(
 ```
 
 `BcodePluginService::cli_registration()` and `frontend_registry()` return these
-only for the selected `Frontend` role. A frontend component never invokes backend
-activation hooks or backend service operations. TUI construction is a factory,
+only from the `Frontend` component, under capability `bcode.product`, kind `Command`,
+interface `bcode.product-plugin/v1`. A frontend component never runs backend activation or
+service operations. TUI construction is a factory,
 not one global registry shared by hosts. CLI/TUI features remain independent of
 `static-bundled`; an rlib can supply either static or dynamic packaging.
 
@@ -210,8 +174,7 @@ merely supplying an empty adapter is not rich frontend support.
 
 `with_frontend(factory)` automatically installs exactly one B3 portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
-Both serial and concurrent definitions take this path; backend components do not
-install or advertise it. The current contract is **`tui-frontend/v6`, version 6**,
+Backend components do not install or advertise it. The current contract is **`tui-frontend/v6`, version 6**,
 declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
 component extension call carries the generated client's invocation of one operation
 (`Request::call`); the answer is that operation's response frame (`Response::frame`).
@@ -360,11 +323,3 @@ Only `StaticCliOutcome` and its product host action have gained serialization fo
 the portable CLI owner; parser layouts do not enter the ABI. Existing product
 contracts (providers, tools, auth, generation, interaction, composer and
 workspace grants) retain their payloads and authorization semantics.
-
-Emitter/registrar values are now cloneable owned ports rather than `Copy` values.
-Consumers reusing them must clone explicitly. Legacy raw callback constructors,
-export macros and static vtables remain only until all production consumers and
-thin packaging are migrated. They must not become a parallel permanent runtime.
-
-This source stage is unverified. Formatting, compilation, focused behavioral tests,
-architecture checks, plugin rebuilds and full integration validation are deferred.

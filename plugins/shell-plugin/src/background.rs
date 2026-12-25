@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::background_job::{
     JobRequest, MAX_NOTIFICATION_TEXT_BYTES, Notification, RegisterRequest, StatusResponse,
-    TerminateResponse, contract, host_contract,
+    TerminateResponse, host_contract,
 };
 use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_tool::{ToolInvocationResponse, ToolInvocationServiceRequest};
@@ -1153,33 +1153,6 @@ impl BackgroundJobs {
             let _ =
                 supervisor::stop_recorded(&process, Stop::Kill, &mut supervisor::Strays::default());
         }
-    }
-
-    /// Answer one `background-job/v1` call with the generated client's checked frames.
-    #[must_use]
-    pub fn respond(
-        &self,
-        request: &bcode_plugin_sdk::ServiceRequest,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
-        use contract::client::{StatusEndpoint, TerminateEndpoint};
-        let operation = request.operation.as_str();
-        if operation == contract::OP_STATUS.as_str() {
-            return match decode_endpoint_request::<StatusEndpoint>(request) {
-                Ok(call) => endpoint_response::<StatusEndpoint>(&self.status(&call.request)),
-                Err(response) => response,
-            };
-        }
-        if operation == contract::OP_TERMINATE.as_str() {
-            return match decode_endpoint_request::<TerminateEndpoint>(request) {
-                Ok(call) => endpoint_response::<TerminateEndpoint>(&self.terminate(&call.request)),
-                Err(response) => response,
-            };
-        }
-        bcode_plugin_sdk::ServiceResponse::error(
-            "unsupported_operation",
-            format!("background jobs do not support {operation}"),
-        )
     }
 }
 

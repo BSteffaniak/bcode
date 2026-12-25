@@ -171,9 +171,7 @@ pub struct SharedNative {
     unused_invocations: Mutex<Vec<bmux_plugin_runtime::InvocationScope>>,
     // The artifact's embedded declaration as the shared host projected it.
     declaration: String,
-    // Whether the artifact declares the product adapter contract.
-    product_adapter: bool,
-    // A declared component's streaming operations.
+    // The component's streaming operations.
     streaming: std::collections::BTreeSet<(String, String)>,
     // Whether the declaration contributes to the activation-contributions extension point.
     contributes: bool,
@@ -311,8 +309,6 @@ impl SharedNative {
         if embedded != *manifest {
             return Err(error(&manifest.id, "embedded_manifest_mismatch"));
         }
-        let product_adapter =
-            bcode_plugin_sdk::definition::declares_product_adapter(artifact.metadata());
         let execution = artifact
             .create(host.runtime, role, &host.native.available_capabilities)
             .map_err(|_| error(&manifest.id, "shared_native_create"))?;
@@ -368,9 +364,9 @@ impl SharedNative {
             )),
             unused_invocations: Mutex::new(Vec::new()),
             streaming: streaming_operations(&declaration),
-            contributes: contributes_activation(&declaration),
+            contributes: role == bmux_plugin_sdk::definition::ComponentRole::Backend
+                && contributes_activation(&declaration),
             declaration,
-            product_adapter,
         })
     }
 
@@ -790,13 +786,11 @@ impl SharedNative {
         let dispatch = Arc::new(super::shared_invocation_host::InvocationDispatch::new(
             binding,
         ));
-        // The product adapter streams its events; a declared component streams only
-        // the operations its contracts declare as emitting events.
-        let streaming = self.product_adapter
-            || self.streaming.contains(&(
-                context.request.interface_id.clone(),
-                context.request.operation.clone(),
-            ));
+        // A component streams only the operations its contracts declare as emitting events.
+        let streaming = self.streaming.contains(&(
+            context.request.interface_id.clone(),
+            context.request.operation.clone(),
+        ));
         let admitted = self.admit_active(&context.plugin_id, "native_stream_admission", || {
             if streaming {
                 self.execution.begin_streaming_with_dispatch(

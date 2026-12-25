@@ -56,7 +56,6 @@ bcode_bpdl_build = { workspace = true }
 [dev-dependencies]
 bcode_plugin_sdk = { path = ".", features = ["tui"] }
 tempfile         = { workspace = true }
-trybuild         = { workspace = true }
 
 [features]
 default = []

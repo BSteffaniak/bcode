@@ -22,7 +22,7 @@ use contract::client::{
     ArtifactChunkEndpoint, ArtifactChunkRequest, RenderEndpoint, RenderRequest,
 };
 
-use crate::{ServiceRequest, ServiceResponse};
+use crate::ServiceRequest;
 
 /// The `render` invocation carrying `request`.
 ///
@@ -47,22 +47,6 @@ pub fn decode_render_response(payload: &[u8]) -> Result<RenderTuiVisualPresented
         .try_into()
 }
 
-/// Read a `render` invocation, for an adapter answering it.
-///
-/// # Errors
-///
-/// Returns the `unsupported_interface`, `unsupported_operation` or `invalid_request`
-/// response to answer with.
-pub fn decode_render(request: &ServiceRequest) -> Result<RenderTuiVisualRequest, ServiceResponse> {
-    crate::decode_endpoint_request::<RenderEndpoint>(request).map(|call| call.request.into())
-}
-
-/// Answer a `render` with its response frame.
-#[must_use]
-pub fn render_response(response: impl Into<RenderTuiVisualPresentedResponse>) -> ServiceResponse {
-    crate::endpoint_response::<RenderEndpoint>(&response.into().into())
-}
-
 /// The `artifact-chunk` invocation carrying `request`.
 ///
 /// # Errors
@@ -74,37 +58,6 @@ pub fn artifact_chunk_request(
     crate::endpoint_request::<ArtifactChunkEndpoint>(&ArtifactChunkRequest {
         request: request.clone().into(),
     })
-}
-
-/// Read an `artifact-chunk` invocation, for an adapter receiving it.
-///
-/// # Errors
-///
-/// Returns the `unsupported_interface`, `unsupported_operation` or `invalid_request`
-/// response to answer with, including for chunk bytes that are not base64.
-pub fn decode_artifact_chunk(
-    request: &ServiceRequest,
-) -> Result<SerializedTuiArtifactChunkRequest, ServiceResponse> {
-    crate::decode_endpoint_request::<ArtifactChunkEndpoint>(request)?
-        .request
-        .try_into()
-        .map_err(|error: String| ServiceResponse::error("invalid_request", error))
-}
-
-/// Acknowledge an `artifact-chunk` with its response frame.
-#[must_use]
-pub fn artifact_chunk_accepted() -> ServiceResponse {
-    crate::endpoint_response::<ArtifactChunkEndpoint>(&())
-}
-
-/// The adapter contract a plugin serving visual adapters declares in its registrations.
-#[must_use]
-pub const fn service_contract() -> crate::definition::ProductServiceContract {
-    crate::definition::ProductServiceContract::new(
-        contract::INTERFACE_ID,
-        contract::SERVICE_CONTRACT,
-        bpdl::SERVICE_PACKAGES,
-    )
 }
 
 #[cfg(test)]
@@ -135,7 +88,8 @@ mod tests {
     fn render_and_artifact_frames_round_trip() {
         let call = render_request(&request()).unwrap();
         assert_eq!(call.interface_id, contract::INTERFACE_ID_STR);
-        assert_eq!(decode_render(&call).unwrap(), request());
+        let read = crate::decode_endpoint_request::<RenderEndpoint>(&call).unwrap();
+        assert_eq!(RenderTuiVisualRequest::from(read.request), request());
         let response = RenderTuiVisualResponse {
             version: TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
             render_mode: "inline".into(),
@@ -159,7 +113,9 @@ mod tests {
                 }),
             }],
         };
-        let answered = render_response(response.clone());
+        let answered = crate::endpoint_response::<RenderEndpoint>(
+            &RenderTuiVisualPresentedResponse::from(response.clone()).into(),
+        );
         assert_eq!(
             decode_render_response(&answered.payload).unwrap(),
             RenderTuiVisualPresentedResponse::from(response)
@@ -183,7 +139,11 @@ mod tests {
             },
         };
         let call = artifact_chunk_request(&chunk).unwrap();
-        assert_eq!(decode_artifact_chunk(&call).unwrap(), chunk);
-        assert!(decode_render(&call).is_err());
+        let read = crate::decode_endpoint_request::<ArtifactChunkEndpoint>(&call).unwrap();
+        assert_eq!(
+            SerializedTuiArtifactChunkRequest::try_from(read.request).unwrap(),
+            chunk
+        );
+        assert!(crate::decode_endpoint_request::<RenderEndpoint>(&call).is_err());
     }
 }

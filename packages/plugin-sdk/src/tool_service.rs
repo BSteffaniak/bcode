@@ -1,60 +1,17 @@
-//! Serving the generated `tool/v2` contract from a product plugin.
+//! The host context and frames of the generated `tool/v2` contract.
 //!
-//! A tool owner answers the three operations with typed values; requests and
-//! responses cross as the generated client's checked frames. A failure to
-//! run an operation is the call's error (a [`ServiceResponse`] error); a
-//! tool's own error result is [`ToolInvocationResponse::is_error`].
+//! A failure to run an operation is the call's error (a service error); a tool's own error
+//! result is [`ToolInvocationResponse::is_error`](bcode_tool::ToolInvocationResponse::is_error).
 
 use bcode_tool::contract::client::{InvokeToolEndpoint, ListToolsEndpoint, PrepareToolEndpoint};
-use bcode_tool::{
-    ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
-    ToolPreparationResponse,
-};
+use bcode_tool::{ToolInvocationRequest, ToolPreparationRequest};
 
-use crate::{
-    NativeServiceContext, ServiceEventEmitter, ServiceRequest, ServiceResponse,
-    decode_endpoint_request, endpoint_response,
-};
+use crate::{NativeServiceContext, ServiceEventEmitter, ServiceRequest};
 
 /// Whether `request` is addressed to the tool contract.
 #[must_use]
 pub fn is_tool_request(request: &ServiceRequest) -> bool {
     request.interface_id == bcode_tool::contract::INTERFACE_ID_STR
-}
-
-/// Answer one tool-contract request.
-///
-/// Each handler runs only for its own operation, after its request decoded;
-/// an undecodable request or unknown operation is answered without calling
-/// any handler.
-#[must_use]
-pub fn serve(
-    request: &ServiceRequest,
-    list: impl FnOnce() -> Result<ToolList, ServiceResponse>,
-    prepare: impl FnOnce(ToolPreparationRequest) -> Result<ToolPreparationResponse, ServiceResponse>,
-    invoke: impl FnOnce(ToolInvocationRequest) -> Result<ToolInvocationResponse, ServiceResponse>,
-) -> ServiceResponse {
-    use bcode_tool::contract::{OP_INVOKE_TOOL, OP_LIST_TOOLS, OP_PREPARE_TOOL};
-    let operation = request.operation.as_str();
-    let answer = if operation == OP_LIST_TOOLS.as_str() {
-        decode_endpoint_request::<ListToolsEndpoint>(request)
-            .and_then(|()| list())
-            .map(|value| endpoint_response::<ListToolsEndpoint>(&value))
-    } else if operation == OP_PREPARE_TOOL.as_str() {
-        decode_endpoint_request::<PrepareToolEndpoint>(request)
-            .and_then(|request| prepare(request.request))
-            .map(|value| endpoint_response::<PrepareToolEndpoint>(&value))
-    } else if operation == OP_INVOKE_TOOL.as_str() {
-        decode_endpoint_request::<InvokeToolEndpoint>(request)
-            .and_then(|request| invoke(request.request))
-            .map(|value| endpoint_response::<InvokeToolEndpoint>(&value))
-    } else {
-        Err(ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported tool service operation",
-        ))
-    };
-    answer.unwrap_or_else(|response| response)
 }
 
 /// The product service context of the tool operation `cx` serves.

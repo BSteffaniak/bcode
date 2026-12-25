@@ -143,35 +143,16 @@ impl bcode_plugin_sdk::background_job::contract::v1::BackgroundJob for ShellPlug
     }
 }
 
-/// Answer one service request with checked frames through the same handlers the generated
-/// providers use; the crate's authorization parity and command tests drive the plugin here.
+/// Run one prepared tool call with an explicit product context: what the `tool/v2` provider
+/// does with the context the host resolved. The crate's integration tests supply their own
+/// host bridge here.
 #[doc(hidden)]
 #[must_use]
-pub fn invoke_service(context: &NativeServiceContext) -> ServiceResponse {
-    invoke_shell_service(context)
-}
-
-fn invoke_shell_service(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.interface_id == bcode_workflow_models::contract::step::INTERFACE_ID.as_str()
-    {
-        return crate::workflow_step::jobs().respond(&context.request);
-    }
-    if context.request.interface_id == bcode_plugin_sdk::background_job::contract::INTERFACE_ID_STR
-    {
-        return crate::background::jobs().respond(&context.request);
-    }
-    if !tool_service::is_tool_request(&context.request) {
-        return ServiceResponse::error(
-            "unsupported_interface",
-            "unsupported shell plugin service interface",
-        );
-    }
-    tool_service::serve(
-        &context.request,
-        || Ok(list_tools()),
-        |preparation| prepare_shell_tool(&preparation),
-        |invocation| Ok(invoke_tool(context, invocation)),
-    )
+pub fn invoke_tool_with_context(
+    context: &NativeServiceContext,
+    request: ToolInvocationRequest,
+) -> ToolInvocationResponse {
+    invoke_tool(context, request)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -3160,10 +3141,7 @@ mod tests {
                 })
                 .unwrap(),
             };
-            let mut service_context = context.clone();
-            service_context.request =
-                bcode_plugin_sdk::tool_service::invoke_tool_request(request).unwrap();
-            let encoded = serde_json::to_vec(&service_context).unwrap();
+            let encoded = serde_json::to_vec(context).unwrap();
             let mut decoded: NativeServiceContext = serde_json::from_slice(&encoded).unwrap();
             // Runtime callbacks are deliberately not serialized in the portable context.
             decoded.bridge = ServiceBridge::new(
@@ -3171,10 +3149,7 @@ mod tests {
                 std::ptr::from_ref(&input_state).cast_mut().cast(),
                 bcode_plugin_sdk::ServiceCancellation::default(),
             );
-            bcode_plugin_sdk::decode_endpoint_response::<
-                bcode_tool::contract::client::InvokeToolEndpoint,
-            >(&invoke_shell_service(&decoded))
-            .unwrap()
+            invoke_tool(&decoded, request)
         };
         for invalid in [
             json!(null),

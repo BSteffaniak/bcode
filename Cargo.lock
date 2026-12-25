@@ -3547,7 +3547,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 1.2.2+spec-1.1.0",
- "trybuild",
  "uuid",
  "zeroize",
 ]
@@ -4241,6 +4240,7 @@ dependencies = [
  "bmux_tui",
  "bmux_tui_components",
  "dunce",
+ "futures 0.3.34",
  "hex",
  "libc",
  "ruff_formatter",

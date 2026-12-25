@@ -67,6 +67,7 @@ windows-sys = { workspace = true, optional = true, features = [
 [dev-dependencies]
 bcode_session        = { workspace = true }
 bcode_session_models = { workspace = true }
+futures              = { workspace = true, features = ["executor"] }
 tempfile             = { workspace = true }
 tokio                = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
@@ -90,13 +91,13 @@ fail-on-warnings = []
 job-supervisor = ["dep:libc", "dep:windows-sys"]
 native = [
     "job-supervisor",
-    "workflow-step",
     "dep:bcode_agent_profile",
     "dep:bcode_config",
     "dep:bcode_plugin_sdk",
     "dep:bcode_shell_command_analysis",
     "dep:bcode_shell_command_analysis_models",
     "dep:bcode_tool",
+    "dep:bcode_workflow_models",
     "dep:bmux_plugin_sdk",
     "dep:dunce",
     "dep:hex",
@@ -117,12 +118,6 @@ presentation = [
     "dep:shuck-parser",
     "dep:shuck-ast",
     "bcode_tui_components/plugin-visual",
-]
-# The `shell.exec` workflow step ([`workflow_step`]), served through `workflow-step/v1`.
-workflow-step = [
-    "dep:bcode_plugin_sdk",
-    "dep:bcode_workflow_models",
-    "dep:libc",
 ]
 # Frontend capability for hosts that run the native implementation; it is
 # independent of packaging. `presentation` alone stays renderer-only (browser).

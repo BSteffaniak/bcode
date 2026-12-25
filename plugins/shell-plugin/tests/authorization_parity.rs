@@ -4,37 +4,29 @@
 #![allow(clippy::multiple_crate_versions)]
 
 use bcode_agent_profile::{ToolPolicyOperation, tool_policy_authorization_metadata};
-use bcode_plugin_sdk::{
-    NativeServiceContext, PluginConfigContext, ServiceBridge, ServiceCancellation,
-    ServiceEventEmitter,
-};
+use bcode_shell_plugin::ShellPlugin;
+use bcode_tool::contract::v2::Tool as _;
 use bcode_tool::{ToolInvocationDescriptor, ToolPreparationRequest, ToolPreparationResponse};
+use bmux_plugin_sdk::author::Call;
 
-fn context(source: &str) -> NativeServiceContext {
-    let request = ToolPreparationRequest {
-        invocation: ToolInvocationDescriptor {
-            invocation_id: "parity".to_owned(),
-            tool_name: "shell.run".to_owned(),
-            arguments: serde_json::json!({"command": source}),
+/// The plugin's own preparation of one tool call.
+fn prepare(tool_name: &str, arguments: serde_json::Value) -> ToolPreparationResponse {
+    futures::executor::block_on(ShellPlugin.prepare_tool(
+        &Call::detached(),
+        ToolPreparationRequest {
+            invocation: ToolInvocationDescriptor {
+                invocation_id: "parity".to_owned(),
+                tool_name: tool_name.to_owned(),
+                arguments,
+            },
+            host_context: Vec::new(),
         },
-        host_context: Vec::new(),
-    };
-    NativeServiceContext {
-        plugin_id: "bcode.shell".to_owned(),
-        request: bcode_plugin_sdk::tool_service::prepare_tool_request(request).unwrap(),
-        config: PluginConfigContext::default(),
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
-        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-    }
+    ))
+    .expect("shell preparation")
 }
 
 fn preparation(source: &str) -> ToolPreparationResponse {
-    bcode_plugin_sdk::decode_endpoint_response::<bcode_tool::contract::client::PrepareToolEndpoint>(
-        &bcode_shell_plugin::invoke_service(&context(source)),
-    )
-    .expect("shell preparation should decode")
+    prepare("shell.run", serde_json::json!({"command": source}))
 }
 
 #[test]
@@ -61,24 +53,6 @@ fn concurrent_entrypoint_produces_stable_authorization_facts() {
         assert_eq!(command.as_deref(), Some(source));
         assert_ne!(analysis.is_some(), analysis_error.is_some());
     }
-}
-
-fn prepare(tool_name: &str, arguments: serde_json::Value) -> ToolPreparationResponse {
-    let mut context = context("unused");
-    context.request =
-        bcode_plugin_sdk::tool_service::prepare_tool_request(ToolPreparationRequest {
-            invocation: ToolInvocationDescriptor {
-                invocation_id: "parity".to_owned(),
-                tool_name: tool_name.to_owned(),
-                arguments,
-            },
-            host_context: Vec::new(),
-        })
-        .unwrap();
-    bcode_plugin_sdk::decode_endpoint_response::<bcode_tool::contract::client::PrepareToolEndpoint>(
-        &bcode_shell_plugin::invoke_service(&context),
-    )
-    .expect("shell preparation should decode")
 }
 
 #[test]

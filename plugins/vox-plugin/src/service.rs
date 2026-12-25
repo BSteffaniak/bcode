@@ -136,11 +136,15 @@ pub fn dispatch(request: &ServiceRequest, control: &mut dyn LocalControl) -> Ser
     if request.payload.len() > MAX_REQUEST_BYTES {
         return ServiceResponse::error(REQUEST_TOO_LARGE.0, REQUEST_TOO_LARGE.1);
     }
-    if bcode_plugin_sdk::command_service::is_command_request(request) {
-        return bcode_plugin_sdk::command_service::serve(request, |request| {
-            command(&request, Some(control))
-                .map_err(|(code, message)| ServiceResponse::error(code, message))
-        });
+    if request.interface_id == bcode_command::contract::INTERFACE_ID_STR {
+        type Endpoint = bcode_command::contract::client::InvokeEndpoint;
+        return match decode_endpoint_request::<Endpoint>(request) {
+            Ok(call) => match command(&call.request, Some(control)) {
+                Ok(response) => endpoint_response::<Endpoint>(&response),
+                Err((code, message)) => ServiceResponse::error(code, message),
+            },
+            Err(response) => response,
+        };
     }
     if request.interface_id == vox_actions::INTERFACE_ID_STR {
         type Endpoint = vox_actions::client::ActionEndpoint;

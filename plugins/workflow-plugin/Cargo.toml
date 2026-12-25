@@ -60,7 +60,7 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-bcode_shell_plugin = { workspace = true, features = ["workflow-step"] }
+bcode_shell_plugin = { workspace = true, features = ["native"] }
 bcode_workflow     = { workspace = true, features = ["testing"] }
 bmux_keyboard      = { workspace = true }
 tempfile           = { workspace = true }

@@ -9,7 +9,9 @@
 //! response frame. [`InteractionResourceRequest`] and [`InteractionResourceResponse`] stay
 //! the routing types the native path shares.
 
-use super::{Mutex, PluginCallContext, PluginCommandError, PluginResult};
+use std::sync::Mutex;
+
+use super::{PluginCallContext, PluginCommandError, PluginResult};
 use std::collections::BTreeMap;
 
 /// The interaction resource contract generated from `bpdl/interaction-resources.bpdl`.

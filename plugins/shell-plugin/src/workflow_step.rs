@@ -37,7 +37,6 @@
 //! `idempotent`, starts it again.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::convert::identity;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -45,12 +44,9 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
-use bcode_workflow_models::contract::step::client::{AbortEndpoint, DescribeEndpoint, RunEndpoint};
 use bcode_workflow_models::contract::{
     CONTRACT_VERSION, HANDLE_UNKNOWN_CODE, INVALID_CONFIG_CODE, StepAbortRequest,
     StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
-    TypedServiceEndpoint as _,
 };
 use bcode_workflow_models::{EffectClass, FailureClass};
 use serde::Deserialize;
@@ -381,37 +377,6 @@ pub fn jobs() -> &'static Jobs {
 impl Jobs {
     fn lock(&self) -> std::sync::MutexGuard<'_, JobsState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Answer one `workflow-step/v1` call: its checked request frame in, its checked
-    /// response frame (or a service error) out.
-    #[must_use]
-    pub fn respond(&self, request: &ServiceRequest) -> ServiceResponse {
-        let operation = request.operation.as_str();
-        if operation == DescribeEndpoint::OPERATION.as_str() {
-            bcode_plugin_sdk::decode_endpoint_request::<DescribeEndpoint>(request)
-                .map_or_else(identity, |()| {
-                    bcode_plugin_sdk::endpoint_response::<DescribeEndpoint>(&describe())
-                })
-        } else if operation == RunEndpoint::OPERATION.as_str() {
-            bcode_plugin_sdk::decode_endpoint_request::<RunEndpoint>(request)
-                .map_or_else(identity, |call| {
-                    bcode_plugin_sdk::endpoint_response::<RunEndpoint>(&self.run(&call.request))
-                })
-        } else if operation == AbortEndpoint::OPERATION.as_str() {
-            bcode_plugin_sdk::decode_endpoint_request::<AbortEndpoint>(request).map_or_else(
-                identity,
-                |call| {
-                    self.abort(&call.request);
-                    bcode_plugin_sdk::endpoint_response::<AbortEndpoint>(&())
-                },
-            )
-        } else {
-            ServiceResponse::error(
-                "unsupported_operation",
-                format!("shell.exec does not support {operation}"),
-            )
-        }
     }
 
     /// Run one phase of a `shell.exec` task.

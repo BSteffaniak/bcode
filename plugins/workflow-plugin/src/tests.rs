@@ -140,20 +140,18 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
         if call.plugin_id == SHELL_PLUGIN {
             return tokio::task::spawn_blocking(move || {
                 bcode_workflow::testing::bridge_contract_call(&call, |payload| {
-                    let response = bcode_shell_plugin::workflow_step::jobs().respond(
-                        &bcode_plugin_sdk::ServiceRequest {
-                            interface_id: call.interface_id.clone(),
-                            operation: call.operation.clone(),
-                            payload,
-                        },
+                    use bcode_workflow::models::contract::step::v1::WorkflowStep;
+                    use bmux_plugin_sdk::author::{Call, Provides};
+                    let provider = <dyn WorkflowStep as Provides<
+                        bcode_shell_plugin::ShellPlugin,
+                    >>::portable(
+                        Arc::new(bcode_shell_plugin::ShellPlugin), Call::detached()
                     );
-                    match response.error {
-                        None => Ok(response.payload),
-                        Some(error) => Err(bcode_workflow::PluginCallError::Service {
-                            code: error.code,
-                            message: error.message,
-                        }),
-                    }
+                    tokio::runtime::Handle::current()
+                        .block_on(provider.dispatch_checked(&call.operation, &payload, None))
+                        .map_err(|error| {
+                            bcode_workflow::PluginCallError::Transport(error.to_string())
+                        })
                 })
             })
             .await

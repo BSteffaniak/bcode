@@ -22,8 +22,7 @@ enum Phase {
     Destroyed,
 }
 struct Publication {
-    /// The product adapter's registries; absent for a component declared on the shared
-    /// author API, which publishes no product adapter.
+    /// The frontend component's product registries; absent for a backend.
     product: Option<Arc<dyn BcodePluginService>>,
     snapshot: Snapshot,
 }
@@ -62,9 +61,7 @@ pub struct SharedInstance {
     retirements: std::sync::Condvar,
     // The definition's embedded declaration as the shared host projected it.
     declaration: String,
-    // Whether the definition declares the product adapter contract.
-    product_adapter: bool,
-    // A declared component's streaming operations.
+    // The component's streaming operations.
     streaming: std::collections::BTreeSet<(String, String)>,
     // Whether the declaration contributes to the activation-contributions extension point.
     contributes: bool,
@@ -137,8 +134,6 @@ impl SharedInstance {
         if embedded != *manifest {
             return Err(error(&manifest.id, "embedded_manifest_mismatch"));
         }
-        let product_adapter =
-            bcode_plugin_sdk::definition::declares_product_adapter(&definition.metadata);
         let scope = InstanceScope::new(host.runtime);
         let context = PluginCreateContext {
             cli_command: None,
@@ -182,9 +177,9 @@ impl SharedInstance {
             retained: Mutex::new(None),
             retirements: std::sync::Condvar::new(),
             streaming: super::shared_native::streaming_operations(&declaration),
-            contributes: super::shared_native::contributes_activation(&declaration),
+            contributes: role == ComponentRole::Backend
+                && super::shared_native::contributes_activation(&declaration),
             declaration,
-            product_adapter,
         });
         *instance.retained.lock().expect("fresh retention") = Some(instance.clone());
         Ok(instance)
@@ -721,13 +716,8 @@ impl SharedInstance {
                 ));
             }
         }
-        // Only the product adapter serves product registries and activation contributions;
-        // a component declared on the shared author API serves its contracts alone.
-        // Product registries are published by the product adapter and by the frontend of a
-        // plugin whose backend is declared on the shared author API.
-        if self.product_adapter && product.is_none() {
-            return Err(error(id, "product_provider_missing"));
-        }
+        // The frontend component publishes product registries; a backend serves its contracts
+        // alone.
         let product = product
             .transpose()
             .map_err(|error| self.failure(id, "product_provider_type", error.to_string()))?;
@@ -924,17 +914,12 @@ impl SharedInstance {
             cancellation,
             host_services: Some(host_services),
         };
-        // The product adapter streams its events; a declared component streams only the
-        // operations its contracts declare as emitting events.
+        // A component streams only the operations its contracts declare as emitting events.
         let streams = self.streaming.contains(&(
             streaming.service.request.service.interface_id.clone(),
             streaming.service.request.operation.clone(),
         ));
-        let response = if self.product_adapter {
-            // The adapter runs synchronous author code that may own its own runtime, so it
-            // runs on this calling thread, never inside the serving reactor.
-            run_on_caller(implementation.invoke_streaming(call, streaming))
-        } else if streams {
+        let response = if streams {
             self.host
                 .drive(implementation.invoke_streaming(call, streaming))
         } else {
@@ -1047,12 +1032,7 @@ impl SharedInstance {
             (admission, implementation)
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
-            // As for service calls: synchronous adapter handlers stay on this thread.
-            if self.product_adapter {
-                run_on_caller(implementation.event(event))
-            } else {
-                self.host.drive(implementation.event(event))
-            }
+            self.host.drive(implementation.event(event))
         }));
         drop(admission);
         match result {
@@ -1486,28 +1466,6 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
                 )
             })?
         })
-    }
-}
-
-/// Drive `work` to completion on the calling thread, parking between wakes.
-fn run_on_caller<T>(work: impl std::future::Future<Output = T>) -> T {
-    struct Unpark(std::thread::Thread);
-    impl std::task::Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut context = std::task::Context::from_waker(&waker);
-    let mut work = std::pin::pin!(work);
-    loop {
-        if let std::task::Poll::Ready(value) = work.as_mut().poll(&mut context) {
-            return value;
-        }
-        std::thread::park();
     }
 }
 

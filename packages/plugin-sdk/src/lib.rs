@@ -44,7 +44,7 @@ pub mod tui_visual;
 pub mod workspace_access;
 pub use workspace_access::WorkspaceContext;
 
-/// The shared SDK, for macro expansions in plugin crates (`define_plugin!`).
+/// The shared SDK, for macro expansions in plugin crates (`declared_plugin!`).
 #[doc(hidden)]
 pub use bmux_plugin_sdk as __shared;
 
@@ -56,8 +56,6 @@ pub use bcode_agent_profile::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolic
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::marker::PhantomData;
-use std::rc::Rc;
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -98,12 +96,6 @@ pub mod session_status {
 pub use session_status::session_status::{
     SessionStatusContribution, SessionStatusRequest, SessionStatusResponse,
 };
-
-/// ABI-safe callback used by plugins to register command contributions during activation.
-pub type CommandRegistrationCallback = extern "C" fn(*const u8, usize, *mut c_void);
-
-/// ABI-safe callback used by plugins to register authentication providers during activation.
-pub type AuthRegistrationCallback = extern "C" fn(*const u8, usize, *mut c_void);
 
 /// ABI-safe callback used by plugins to emit incremental service events.
 pub type ServiceEventCallback = extern "C" fn(*const u8, usize, *mut c_void);
@@ -352,156 +344,6 @@ impl ServiceCancellation {
                 return false;
             }
         }
-    }
-}
-
-/// Cloneable command registrar scoped to plugin activation.
-///
-/// Registrars cannot leave the activation thread or be shared between threads.
-///
-/// ```compile_fail
-/// fn require_send<T: Send>() {}
-/// require_send::<bcode_plugin_sdk::CommandRegistrar>();
-/// ```
-///
-/// ```compile_fail
-/// fn require_sync<T: Sync>() {}
-/// require_sync::<bcode_plugin_sdk::CommandRegistrar>();
-/// ```
-#[derive(Debug, Clone, Default)]
-pub struct CommandRegistrar {
-    collected: Option<Arc<Mutex<Vec<bcode_command::CommandContribution>>>>,
-    callback: Option<CommandRegistrationCallback>,
-    user_data: usize,
-    not_send_or_sync: PhantomData<Rc<()>>,
-}
-
-impl CommandRegistrar {
-    pub(crate) fn collect(into: Arc<Mutex<Vec<bcode_command::CommandContribution>>>) -> Self {
-        Self {
-            collected: Some(into),
-            ..Self::default()
-        }
-    }
-
-    /// Create a registrar from raw ABI callback parts.
-    #[must_use]
-    pub fn new(callback: Option<CommandRegistrationCallback>, user_data: *mut c_void) -> Self {
-        Self {
-            callback,
-            user_data: user_data as usize,
-            not_send_or_sync: PhantomData,
-            collected: None,
-        }
-    }
-
-    /// Return whether command registration is available.
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        self.callback.is_some() || self.collected.is_some()
-    }
-
-    /// Register a command contribution with the host.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the contribution cannot be serialized.
-    pub fn register(
-        &self,
-        contribution: &bcode_command::CommandContribution,
-    ) -> Result<(), serde_json::Error> {
-        if let Some(collected) = &self.collected {
-            collected
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(contribution.clone());
-            return Ok(());
-        }
-        let payload = serde_json::to_vec(contribution)?;
-        if let Some(callback) = self.callback {
-            callback(
-                payload.as_ptr(),
-                payload.len(),
-                self.user_data as *mut c_void,
-            );
-        }
-        Ok(())
-    }
-}
-
-/// Cloneable authentication-provider registrar scoped to plugin activation.
-///
-/// Registrars cannot leave the activation thread or be shared between threads.
-///
-/// ```compile_fail
-/// fn require_send<T: Send>() {}
-/// require_send::<bcode_plugin_sdk::AuthRegistrar>();
-/// ```
-///
-/// ```compile_fail
-/// fn require_sync<T: Sync>() {}
-/// require_sync::<bcode_plugin_sdk::AuthRegistrar>();
-/// ```
-#[derive(Debug, Clone, Default)]
-pub struct AuthRegistrar {
-    collected: Option<Arc<Mutex<Vec<bcode_provider_auth_models::AuthProviderContribution>>>>,
-    callback: Option<AuthRegistrationCallback>,
-    user_data: usize,
-    not_send_or_sync: PhantomData<Rc<()>>,
-}
-
-impl AuthRegistrar {
-    pub(crate) fn collect(
-        into: Arc<Mutex<Vec<bcode_provider_auth_models::AuthProviderContribution>>>,
-    ) -> Self {
-        Self {
-            collected: Some(into),
-            ..Self::default()
-        }
-    }
-
-    /// Create a registrar from raw ABI callback parts.
-    #[must_use]
-    pub fn new(callback: Option<AuthRegistrationCallback>, user_data: *mut c_void) -> Self {
-        Self {
-            callback,
-            user_data: user_data as usize,
-            not_send_or_sync: PhantomData,
-            collected: None,
-        }
-    }
-
-    /// Return whether authentication-provider registration is available.
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        self.callback.is_some() || self.collected.is_some()
-    }
-
-    /// Register an authentication provider contribution with the host.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the contribution cannot be serialized.
-    pub fn register(
-        &self,
-        contribution: &bcode_provider_auth_models::AuthProviderContribution,
-    ) -> Result<(), serde_json::Error> {
-        if let Some(collected) = &self.collected {
-            collected
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(contribution.clone());
-            return Ok(());
-        }
-        let payload = serde_json::to_vec(contribution)?;
-        if let Some(callback) = self.callback {
-            callback(
-                payload.as_ptr(),
-                payload.len(),
-                self.user_data as *mut c_void,
-            );
-        }
-        Ok(())
     }
 }
 
@@ -2468,35 +2310,6 @@ impl ServiceResponse {
     }
 }
 
-/// Serve one product invocation through a BPDL-generated provider adapter.
-///
-/// The request carries the generated client's frame for one operation of the
-/// adapter's interface; the response carries the generated response frame.
-/// Product providers are synchronous, so the operation must complete when first
-/// polled: a provider that suspends is reported as `provider_pending`, never
-/// waited on inside the invocation.
-#[must_use]
-pub fn serve_generated(
-    provider: &dyn bmux_plugin_sdk::typed_dispatch::PortableServiceProvider,
-    request: &ServiceRequest,
-) -> ServiceResponse {
-    if request.interface_id != provider.descriptor().interface_id.as_str() {
-        return ServiceResponse::error("unsupported_interface", "unsupported service interface");
-    }
-    let mut dispatch = provider.dispatch_checked(&request.operation, &request.payload, None);
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    match dispatch.as_mut().poll(&mut context) {
-        std::task::Poll::Ready(Ok(payload)) => ServiceResponse::ok(payload),
-        std::task::Poll::Ready(Err(_)) => {
-            ServiceResponse::error("invalid_request", "invalid service request")
-        }
-        std::task::Poll::Pending => ServiceResponse::error(
-            "provider_pending",
-            "service provider did not finish synchronously",
-        ),
-    }
-}
-
 /// Decode a product invocation as one operation of a BPDL-generated contract.
 ///
 /// The request must name `E`'s interface and operation and carry its checked
@@ -2726,127 +2539,6 @@ pub fn is_unsupported_service_code(code: &str) -> bool {
     )
 }
 
-/// Trait implemented by native Rust plugins.
-pub trait RustPlugin: Default + Send + 'static {
-    /// Declare actual component-local factories for both packaging modes.
-    /// This hook is inert: do not activate, access credentials or mutate host state.
-    /// `define_plugin!` uses it.
-    #[must_use]
-    fn component_registrations() -> definition::ProductRegistrations {
-        definition::ProductRegistrations::default()
-    }
-    /// Called when the host activates the plugin.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when activation fails.
-    fn activate(&mut self) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    /// Called when the host provides activation-time command registration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when command registration fails.
-    fn register_commands(&mut self, _registrar: CommandRegistrar) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    /// Called when the host provides activation-time authentication-provider registration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when authentication-provider registration fails.
-    fn register_auth_providers(&mut self, _registrar: AuthRegistrar) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    /// Called when the host deactivates the plugin.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when deactivation fails.
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    /// Invoke a plugin-provided service operation.
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        ServiceResponse::error(
-            "unsupported_service",
-            format!(
-                "plugin '{}' does not support service '{}:{}'",
-                context.plugin_id, context.request.interface_id, context.request.operation
-            ),
-        )
-    }
-
-    /// Handle a subscribed host event.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when event handling fails.
-    fn handle_event(&mut self, _context: NativeEventContext) -> Result<(), PluginError> {
-        Ok(())
-    }
-}
-
-/// Trait implemented by native Rust plugins that can handle service calls without holding the
-/// SDK-managed plugin instance mutex for the duration of the call.
-pub trait ConcurrentRustPlugin: RustPlugin + Sync {
-    /// Called when the host activates the plugin using shared plugin state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when activation fails.
-    fn activate_concurrent(&self) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    /// Called when the host deactivates the plugin using shared plugin state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when deactivation fails.
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    /// Register host command contributions using shared plugin state.
-    ///
-    /// # Errors
-    /// Returns registration failures. Override when the concurrent plugin owns commands.
-    fn register_commands_concurrent(
-        &self,
-        _registrar: CommandRegistrar,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    /// Handle a subscribed host event with shared plugin state.
-    ///
-    /// Like [`RustPlugin::handle_event`], the default acknowledges the event
-    /// without plugin-side processing.
-    ///
-    /// # Errors
-    /// Returns an error when event processing fails.
-    fn handle_event_concurrent(&self, _context: NativeEventContext) -> Result<(), PluginError> {
-        Ok(())
-    }
-
-    /// Invoke a plugin-provided service operation with shared plugin state.
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        ServiceResponse::error(
-            "unsupported_service",
-            format!(
-                "plugin '{}' does not support service '{}:{}'",
-                context.plugin_id, context.request.interface_id, context.request.operation
-            ),
-        )
-    }
-}
-
 use std::future::Future;
 use std::pin::Pin;
 
@@ -2943,12 +2635,10 @@ impl std::fmt::Debug for StaticCliRegistration {
 
 /// Common imports for plugin authors.
 pub mod prelude {
-    /// Return registered shared-runtime migration adapters.
+    pub use crate::ProductHostBridge;
     pub use crate::definition::{
         BcodePluginService, PluginDefinition, PluginMetadata, ProductComponentExtension,
-        ProductInvocationContext, ProductInvocationHost, ProductRegistrations,
-        SharedInvocationHost, SharedProductHostBridge,
-        concurrent_plugin_definition_with_registrations, rust_plugin_definition_with_registrations,
+        ProductInvocationContext, ProductRegistrations, SharedProductHostBridge,
     };
     #[cfg(feature = "tui")]
     pub use crate::tui::{
@@ -2962,19 +2652,17 @@ pub mod prelude {
         WorkspaceResourceRequest,
     };
     pub use crate::{
-        AuthRegistrar, CURRENT_PLUGIN_ABI_VERSION, CommandRegistrar, ConcurrentRustPlugin,
-        DEFAULT_TRANSIENT_PROGRESS_MAX_ENCODED_BYTES, DEFAULT_TRANSIENT_PROGRESS_MIN_INTERVAL_MS,
-        EXIT_ERROR, NativeEventContext, NativeServiceContext, PluginError, PluginEvent,
-        PresentationUpdateError, PrimaryPresentationPublisher, RustPlugin, ServiceBridge,
-        ServiceBridgeCallback, ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse,
-        ServiceError, ServiceEventCallback, ServiceEventEmitter, ServiceRequest, ServiceResponse,
-        TransientProgressError, TransientProgressLimits, TransientProgressPublisher, call_endpoint,
-        command_service, decode_endpoint_request, decode_endpoint_request_payload,
-        decode_endpoint_response, decode_endpoint_response_payload, endpoint_request,
-        endpoint_request_payload, endpoint_response, prepare_tool, prepare_tool_from_definitions,
-        serve_generated, tool_service,
+        CURRENT_PLUGIN_ABI_VERSION, DEFAULT_TRANSIENT_PROGRESS_MAX_ENCODED_BYTES,
+        DEFAULT_TRANSIENT_PROGRESS_MIN_INTERVAL_MS, EXIT_ERROR, NativeEventContext,
+        NativeServiceContext, PluginError, PluginEvent, PresentationUpdateError,
+        PrimaryPresentationPublisher, ServiceBridge, ServiceBridgeCallback, ServiceBridgeError,
+        ServiceBridgeRequest, ServiceBridgeResponse, ServiceError, ServiceEventCallback,
+        ServiceEventEmitter, ServiceRequest, ServiceResponse, TransientProgressError,
+        TransientProgressLimits, TransientProgressPublisher, call_endpoint, command_service,
+        decode_endpoint_request, decode_endpoint_request_payload, decode_endpoint_response,
+        decode_endpoint_response_payload, endpoint_request, endpoint_request_payload,
+        endpoint_response, prepare_tool, prepare_tool_from_definitions, tool_service,
     };
-    pub use crate::{ProductHostBridge, define_plugin};
 }
 
 #[cfg(test)]

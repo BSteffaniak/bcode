@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MANIFEST: &str = "id = \"bcode.adapter-test\"\nversion = \"1.0.0\"\n";
@@ -85,13 +86,13 @@ fn streaming_adapter_retains_sink_and_exact_invocation_identity() {
 
 #[test]
 fn portable_dispatch_without_bound_product_host_fails_closed() {
-    let call = PluginCallContext {
+    let call = bmux_plugin_sdk::author::Call::from_invocation(PluginCallContext {
         invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
         cancellation: bmux_plugin_sdk::ServiceCancellation::new(),
         host_services: None,
         callback_execution: None,
-    };
-    assert!(SharedInvocationHost.resolve(&call).is_err());
+    });
+    assert!(product_invocation(&call).is_err());
 }
 
 #[derive(Debug)]
@@ -236,13 +237,14 @@ fn injected_shared_host_resolves_context_and_preserves_live_ports() {
             .unwrap(),
         )
     });
-    let call = PluginCallContext {
+    let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
+    let call = bmux_plugin_sdk::author::Call::from_invocation(PluginCallContext {
         invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
-        cancellation: bmux_plugin_sdk::ServiceCancellation::new(),
+        cancellation: cancellation.clone(),
         host_services: Some(services),
         callback_execution: None,
-    };
-    let resolved = SharedInvocationHost.resolve(&call).unwrap();
+    });
+    let resolved = product_invocation(&call).unwrap();
     assert!(
         resolved
             .bridge
@@ -252,7 +254,7 @@ fn injected_shared_host_resolves_context_and_preserves_live_ports() {
             })
             .is_ok()
     );
-    call.cancellation.cancel();
+    cancellation.cancel();
     assert_eq!(
         resolved
             .bridge

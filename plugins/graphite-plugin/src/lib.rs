@@ -62,9 +62,6 @@ mod tests {
     fn the_declaration_is_valid() {
         let definition = plugin_definition();
         assert_eq!(definition.metadata.plugin_id, "bcode.graphite");
-        assert!(!bcode_plugin_sdk::definition::declares_product_adapter(
-            &definition.metadata
-        ));
     }
 
     #[test]

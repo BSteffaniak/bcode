@@ -46,8 +46,6 @@ pub use bpdl::prompt_contribution::{
     PromptAudience, PromptContributionRequest, PromptContributionResponse, PromptSection,
 };
 
-use crate::{ServiceRequest, ServiceResponse};
-
 /// Most sections one contributor may return.
 pub const MAX_SECTIONS: usize = 4;
 /// Maximum byte length of a section heading.
@@ -97,31 +95,11 @@ impl PromptSection {
     }
 }
 
-/// Answer one `prompt-contribution/v1` call with the sections `sections` composes.
-///
-/// The answer is the generated client's checked frame. A request this SDK cannot read, or
-/// another operation, contributes nothing.
-#[must_use]
-pub fn respond(
-    request: &ServiceRequest,
-    sections: impl FnOnce(&PromptContributionRequest) -> Vec<PromptSection>,
-) -> ServiceResponse {
-    use contract::client::ContributeEndpoint;
-    let sections = if request.operation == contract::OP_CONTRIBUTE.as_str() {
-        crate::decode_endpoint_request::<ContributeEndpoint>(request)
-            .map(|call| sections(&call.request))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    crate::endpoint_response::<ContributeEndpoint>(&PromptContributionResponse { sections })
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         MAX_HEADING_BYTES, MAX_SECTION_BYTES, PromptAudience, PromptContributionRequest,
-        PromptContributionResponse, PromptSection, ServiceRequest, contract, respond,
+        PromptContributionResponse, PromptSection,
     };
 
     #[test]
@@ -162,26 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_requests_contribute_nothing() {
-        use contract::client::{ContributeEndpoint, ContributeRequest};
-        let section = || vec![PromptSection::new("Heading", "Text.")];
-        let mut request = crate::endpoint_request::<ContributeEndpoint>(&ContributeRequest {
-            request: PromptContributionRequest {
-                session_id: "s".into(),
-                ..Default::default()
-            },
-        })
-        .unwrap();
-        let answer = |request: &ServiceRequest| {
-            crate::decode_endpoint_response::<ContributeEndpoint>(&respond(request, |_| section()))
-                .unwrap()
-                .sections
-        };
-        assert_eq!(answer(&request), section());
-        // A request this SDK cannot read contributes nothing.
-        request.payload = b"not a request frame".to_vec();
-        assert_eq!(answer(&request), Vec::new());
-        // Nor does an audience it does not know.
+    fn unknown_audiences_are_unreadable() {
         assert!(
             serde_json::from_value::<PromptContributionRequest>(serde_json::json!({
                 "session_id": "s", "audience": "something_new"

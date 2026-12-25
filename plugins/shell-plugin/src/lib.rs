@@ -38,7 +38,7 @@ mod shell_summary;
 mod terminal_clean;
 #[cfg(feature = "native")]
 mod wait_clock;
-#[cfg(feature = "workflow-step")]
+#[cfg(feature = "native")]
 pub mod workflow_step;
 
 #[cfg(any(feature = "native", feature = "presentation"))]

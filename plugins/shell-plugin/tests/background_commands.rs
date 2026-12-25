@@ -3,7 +3,7 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! `shell.run` with `background: true` and `shell.job` through the plugin's service entry, with
+//! `shell.run` with `background: true` and `shell.job` through the plugin's tool provider, with
 //! the host context a daemon supplies and a fake host that accepts job registrations.
 
 /// Runs the job supervisor when this test binary is started as one: the host context names a
@@ -17,18 +17,20 @@ fn supervisor_process() {
     }
 }
 
+use bcode_plugin_sdk::background_job::contract::v1::BackgroundJob as _;
 use bcode_plugin_sdk::background_job::{JobRequest, StatusResponse};
-use bcode_plugin_sdk::tool_service::{invoke_tool_request, prepare_tool_request};
 use bcode_plugin_sdk::{
     NativeServiceContext, PluginConfigContext, ProductHostBridge, ServiceBridge,
     ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation,
     ServiceEventEmitter, ServiceRequest,
 };
-use bcode_tool::contract::client::{InvokeToolEndpoint, PrepareToolEndpoint};
+use bcode_shell_plugin::ShellPlugin;
+use bcode_tool::contract::v2::Tool as _;
 use bcode_tool::{
     ToolHostContextEntry, ToolInvocationDescriptor, ToolInvocationRequest,
     ToolInvocationServiceResolution, ToolPreparationRequest,
 };
+use bmux_plugin_sdk::author::Call;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,10 +64,14 @@ impl ProductHostBridge for FakeHost {
     }
 }
 
-fn context(request: ServiceRequest) -> NativeServiceContext {
+fn context(host: &Arc<FakeHost>) -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: "bcode.shell".to_owned(),
-        request,
+        request: ServiceRequest {
+            interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
+            operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
+            payload: Vec::new(),
+        },
         // An explicit shell section keeps the user's configuration out of the test.
         config: PluginConfigContext {
             config: json!({"shell": {"env": {"mode": "inherit"}}}),
@@ -73,7 +79,10 @@ fn context(request: ServiceRequest) -> NativeServiceContext {
         },
         events: ServiceEventEmitter::default(),
         cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::default(),
+        bridge: ServiceBridge::from_owned(
+            Arc::clone(host) as Arc<dyn ProductHostBridge>,
+            ServiceCancellation::default(),
+        ),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     }
 }
@@ -138,37 +147,27 @@ impl Session {
 
     /// Prepare and invoke one tool call as the daemon does.
     fn call(&self, call_id: &str, tool: &str, arguments: Value) -> (Value, bool) {
-        let prepared = bcode_plugin_sdk::decode_endpoint_response::<PrepareToolEndpoint>(
-            &bcode_shell_plugin::invoke_service(&context(
-                prepare_tool_request(ToolPreparationRequest {
-                    invocation: ToolInvocationDescriptor {
-                        invocation_id: call_id.to_owned(),
-                        tool_name: tool.to_owned(),
-                        arguments: arguments.clone(),
-                    },
-                    host_context: self.host_context(),
-                })
-                .unwrap(),
-            )),
-        )
+        let prepared = futures::executor::block_on(ShellPlugin.prepare_tool(
+            &Call::detached(),
+            ToolPreparationRequest {
+                invocation: ToolInvocationDescriptor {
+                    invocation_id: call_id.to_owned(),
+                    tool_name: tool.to_owned(),
+                    arguments: arguments.clone(),
+                },
+                host_context: self.host_context(),
+            },
+        ))
         .expect("preparation");
-        let mut invoke = context(
-            invoke_tool_request(ToolInvocationRequest {
+        let response = bcode_shell_plugin::invoke_tool_with_context(
+            &context(&self.host),
+            ToolInvocationRequest {
                 tool_call_id: call_id.to_owned(),
                 name: tool.to_owned(),
                 arguments,
                 preparation_descriptor: prepared.descriptor,
-            })
-            .unwrap(),
+            },
         );
-        invoke.bridge = ServiceBridge::from_owned(
-            Arc::clone(&self.host) as Arc<dyn ProductHostBridge>,
-            ServiceCancellation::default(),
-        );
-        let response = bcode_plugin_sdk::decode_endpoint_response::<InvokeToolEndpoint>(
-            &bcode_shell_plugin::invoke_service(&invoke),
-        )
-        .expect("invocation");
         let value = serde_json::from_str(&response.output)
             .unwrap_or_else(|_| Value::String(response.output.clone()));
         (value, response.is_error)
@@ -176,17 +175,13 @@ impl Session {
 }
 
 fn status(job_id: &str) -> StatusResponse {
-    use bcode_plugin_sdk::background_job::contract::client::{StatusEndpoint, StatusRequest};
-    let request = bcode_plugin_sdk::endpoint_request::<StatusEndpoint>(&StatusRequest {
-        request: JobRequest {
+    futures::executor::block_on(ShellPlugin.status(
+        &Call::detached(),
+        JobRequest {
             job_id: job_id.to_owned(),
             artifact_root: None,
         },
-    })
-    .unwrap();
-    bcode_plugin_sdk::decode_endpoint_response::<StatusEndpoint>(
-        &bcode_shell_plugin::invoke_service(&context(request)),
-    )
+    ))
     .expect("status")
 }
 

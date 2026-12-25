@@ -10,7 +10,7 @@ use super::{PRODUCT_EVENT_KIND, PluginMetadata};
 /// declaration hosts read and the shared author API checks `extend` calls against.
 pub(super) fn shared_metadata(
     mut metadata: PluginMetadata,
-    contracts: &[super::ProductServiceContract],
+    contracts: &[super::ServedContract],
     extensions: &[(String, Vec<u8>)],
 ) -> (PluginMetadata, Option<String>) {
     let Some(manifest) = metadata.manifest_toml.as_deref() else {
@@ -30,7 +30,7 @@ pub(super) fn shared_metadata(
 
 fn project(
     manifest: &str,
-    contracts: &[super::ProductServiceContract],
+    contracts: &[super::ServedContract],
     extensions: &[(String, Vec<u8>)],
 ) -> Result<String, ()> {
     let mut value: toml::Value = toml::from_str(manifest).map_err(|_| ())?;
@@ -147,7 +147,7 @@ fn project(
 ///
 /// A contract whose packages do not parse or resolve is left out, so JSON calls to
 /// it are refused for want of a schema; typed callers and plugin loading are unaffected.
-fn service_schemas(served: &[&super::ProductServiceContract]) -> Option<toml::Value> {
+fn service_schemas(served: &[&super::ServedContract]) -> Option<toml::Value> {
     use bmux_plugin_schema::ir::{Package, PackageSet};
     let mut set = PackageSet::new();
     let mut parsed: Vec<&str> = Vec::new();
@@ -203,6 +203,7 @@ fn service_schemas(served: &[&super::ProductServiceContract]) -> Option<toml::Va
 
 #[cfg(test)]
 mod tests {
+    use super::super::ServedContract;
     use super::project;
 
     #[test]
@@ -287,26 +288,25 @@ library = "example.dylib"
 
     #[test]
     fn served_generated_contracts_declare_schemas_for_json_callers() {
-        use super::super::ProductServiceContract;
         use std::fmt::Write as _;
         // model-provider/v1 imports the session-import package, which the
         // session-import contract declares too: one shared closure serves both.
         let contracts = [
-            ProductServiceContract::new(
-                bcode_tool::contract::INTERFACE_ID,
-                bcode_tool::contract::SERVICE_CONTRACT,
-                bcode_tool::bpdl::SERVICE_PACKAGES,
-            ),
-            ProductServiceContract::new(
-                bcode_model::contract::INTERFACE_ID,
-                bcode_model::contract::SERVICE_CONTRACT,
-                bcode_model::bpdl::SERVICE_PACKAGES,
-            ),
-            ProductServiceContract::new(
-                bcode_session_import::contract::INTERFACE_ID,
-                bcode_session_import::contract::SERVICE_CONTRACT,
-                bcode_session_import::bpdl::SERVICE_PACKAGES,
-            ),
+            ServedContract {
+                interface_id: bcode_tool::contract::INTERFACE_ID,
+                contract: bcode_tool::contract::SERVICE_CONTRACT,
+                packages: bcode_tool::bpdl::SERVICE_PACKAGES,
+            },
+            ServedContract {
+                interface_id: bcode_model::contract::INTERFACE_ID,
+                contract: bcode_model::contract::SERVICE_CONTRACT,
+                packages: bcode_model::bpdl::SERVICE_PACKAGES,
+            },
+            ServedContract {
+                interface_id: bcode_session_import::contract::INTERFACE_ID,
+                contract: bcode_session_import::contract::SERVICE_CONTRACT,
+                packages: bcode_session_import::bpdl::SERVICE_PACKAGES,
+            },
         ];
         let mut manifest = "id = 'bcode.example'\nname = 'Example'\nversion = '1.0.0'\n".to_owned();
         for contract in &contracts {
@@ -349,11 +349,11 @@ library = "example.dylib"
              [[services]]\ninterface_id = 'example/v1'\nname = 'Generated'\n\
              [[services]]\ninterface_id = 'bcode.other/v1'\nname = 'Hand-written'\n\
              [runtime]\ntype = 'native'\nlibrary = 'example.dylib'\n",
-            &[super::super::ProductServiceContract::new(
-                bmux_plugin_sdk::InterfaceId::from_static("example/v1"),
-                &CONTRACT,
-                "[]",
-            )],
+            &[ServedContract {
+                interface_id: bmux_plugin_sdk::InterfaceId::from_static("example/v1"),
+                contract: &CONTRACT,
+                packages: "[]",
+            }],
             &[],
         )
         .unwrap();
