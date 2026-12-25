@@ -2713,10 +2713,22 @@ fn smoke_test_release_archive_in(
         TesseractPackaging::Dynamic => smoke_test_extracted_tesseract(extraction, target_kind)?,
     }
     if target_kind == TargetKind::Windows {
-        smoke_test_windows_shell_tool(&binary, extraction)?;
-        smoke_test_windows_path_security(&binary, extraction)?;
-        smoke_test_windows_dpapi(&binary, extraction)?;
-        smoke_test_windows_daemon(&binary, extraction)?;
+        // A build takes an hour, so report everything that is wrong with it.
+        let failures = [
+            ("shell", smoke_test_windows_shell_tool(&binary, extraction)),
+            (
+                "paths",
+                smoke_test_windows_path_security(&binary, extraction),
+            ),
+            ("sign-in", smoke_test_windows_dpapi(&binary, extraction)),
+            ("server", smoke_test_windows_daemon(&binary, extraction)),
+        ]
+        .into_iter()
+        .filter_map(|(name, result)| result.err().map(|error| format!("{name}: {error}")))
+        .collect::<Vec<_>>();
+        if !failures.is_empty() {
+            return Err(format_error(failures.join("\n")));
+        }
         if windows_signing_requested()? {
             verify_windows_signature(&binary)?;
         }
@@ -3489,7 +3501,7 @@ fn smoke_test_windows_dpapi(binary: &Path, extraction: &Path) -> Result<()> {
     fs::write(
         &config,
         format!(
-            "[auth.profiles.windows-smoke]\nprovider_id = \"xai\"\nowner_plugin_id = \"bcode.xai\"\nbackend = \"sshenv\"\nscheme = \"api_key\"\n\n[auth.profiles.windows-smoke.settings]\nprofile = \"windows-smoke\"\nvault = {:?}\ndevice_seal = \"required\"\ndevice_seal_backend = \"windows-dpapi-current-user\"\ndevice_seal_strict = \"true\"\n",
+            "[auth.profiles.windows-smoke]\nprovider_id = \"xai\"\nowner_plugin_id = \"bcode.openai-compatible\"\nbackend = \"sshenv\"\nscheme = \"api_key\"\n\n[auth.profiles.windows-smoke.settings]\nprofile = \"windows-smoke\"\nvault = {:?}\ndevice_seal = \"required\"\ndevice_seal_backend = \"windows-dpapi-current-user\"\ndevice_seal_strict = \"true\"\n",
             vault.display().to_string()
         ),
     )?;
@@ -3506,7 +3518,7 @@ fn smoke_test_windows_dpapi(binary: &Path, extraction: &Path) -> Result<()> {
     ]);
     windows_auth_smoke_environment(&mut login, extraction, &smoke_root, &config);
     let login_output = command_output(&mut login)?;
-    if !login_output.contains("Authentication saved") {
+    if !login_output.to_lowercase().contains("authentication saved") {
         return Err(format_error(
             "packaged DPAPI login did not report successful enrollment",
         ));

@@ -1578,7 +1578,7 @@ impl LoadedPlugin {
             operation,
             payload,
             on_event,
-            |_, _| Err("invocation bridge is unavailable".to_string()),
+            |request, _| answer_without_host(&request),
             &bcode_plugin_sdk::ServiceCancellation::default(),
         )
     }
@@ -1881,6 +1881,17 @@ impl LoadedPlugin {
     #[must_use]
     pub const fn is_library_retained(&self) -> bool {
         matches!(self.backend, LoadedPluginBackend::SharedNative(_))
+    }
+}
+
+/// Answer a plugin's request to its host in an invocation that has none.
+fn answer_without_host(request: &ServiceBridgeRequest) -> Result<ServiceBridgeResponse, String> {
+    match request {
+        // Nobody can send it any. It can still do its work.
+        ServiceBridgeRequest::ReceiveInput { .. } => Ok(ServiceBridgeResponse::Input(
+            bcode_tool::ToolInvocationInputResolution::Closed,
+        )),
+        _ => Err("invocation bridge is unavailable".to_string()),
     }
 }
 
@@ -6767,6 +6778,20 @@ mod tests {
     use semver::Version;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_invocation_without_a_host_can_do_without_input() {
+        let request = ServiceBridgeRequest::ReceiveInput {
+            invocation_id: "call-1".to_string(),
+            timeout_ms: Some(1),
+        };
+        assert!(matches!(
+            super::answer_without_host(&request),
+            Ok(ServiceBridgeResponse::Input(
+                bcode_tool::ToolInvocationInputResolution::Closed
+            ))
+        ));
+    }
 
     #[test]
     fn claude_code_manifest_presents_native_tools_without_diagnostics() {

@@ -316,6 +316,15 @@ jobs:
             throw "Windows release verification did not execute extracted-product acceptance"
           }
 
+      - name: Keep an artifact that failed its checks
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rejected-${{ inputs.commit_sha }}-${{ matrix.target }}
+          path: target/dist/bcode-${{ inputs.version }}-${{ matrix.target }}.*
+          if-no-files-found: ignore
+          retention-days: 3
+
       - name: Smoke-test bundled Tesseract
         if: runner.os == 'Windows'
         run: cargo xtask smoke-test-tesseract --target ${{ matrix.target }}
