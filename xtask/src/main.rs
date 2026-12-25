@@ -18,7 +18,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -3848,10 +3848,15 @@ fn smoke_test_windows_daemon(binary: &Path, extraction: &Path) -> Result<()> {
         }
         (Ok(_), Err(error)) => Err(error),
         (Ok(state), Ok(())) => {
-            if Path::new(&state.registry_path).exists() {
-                return Err(format_error(
-                    "Windows daemon registry record remained after graceful shutdown",
-                ));
+            // Stopping answers while the daemon is still shutting down.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Path::new(&state.registry_path).exists() {
+                if Instant::now() >= deadline {
+                    return Err(format_error(
+                        "Windows daemon registry record remained after graceful shutdown",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
             let stale_image = smoke_root
                 .join("state")
