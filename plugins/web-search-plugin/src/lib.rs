@@ -3181,6 +3181,7 @@ mod tests {
             events: ServiceEventEmitter::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
             bridge: ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         };
         ProviderCredentials::new(native_context.credentials())

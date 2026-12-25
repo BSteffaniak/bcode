@@ -42,6 +42,7 @@ pub use bcode_plugin_models::partial_json;
 pub mod tui;
 pub mod tui_visual;
 pub mod workspace_access;
+pub use definition::{InvocationHost, InvocationHostPort};
 pub use workspace_access::WorkspaceContext;
 
 /// The shared SDK, for macro expansions in plugin crates (`declared_plugin!`).
@@ -1550,19 +1551,6 @@ pub trait ProductHostBridge: std::fmt::Debug + Send + Sync {
         &self,
         request: &ServiceBridgeRequest,
     ) -> Result<ServiceBridgeResponse, ServiceBridgeError>;
-
-    /// Read the exact host-admitted credential `selection` names for this invocation.
-    ///
-    /// # Errors
-    /// Fails closed: a host without credential delivery, a denied or exhausted selection,
-    /// cancellation or malformed material are all [`PluginCredentialError::Unavailable`].
-    fn credential(
-        &self,
-        selection: &PluginCredentialSelection,
-    ) -> Result<SensitiveCredential, PluginCredentialError> {
-        let _ = selection;
-        Err(PluginCredentialError::Unavailable)
-    }
 }
 
 /// Cloneable bounded request/reply bridge scoped to one native service invocation.
@@ -1810,6 +1798,9 @@ pub struct NativeServiceContext {
     pub cancellation: ServiceCancellation,
     #[serde(skip)]
     pub bridge: ServiceBridge,
+    /// The invocation's asynchronous host services.
+    #[serde(skip)]
+    pub host: InvocationHostPort,
     /// Host-advertised limits for transient progress produced by this invocation.
     #[serde(default)]
     pub transient_progress_limits: TransientProgressLimits,
@@ -1953,19 +1944,8 @@ impl PluginConfigContext {
     }
 }
 
-/// Independently versioned sensitive callback envelope. Old loaders reject this prefix.
-pub const SENSITIVE_CREDENTIAL_PREFIX: &[u8] = b"bcode-sensitive-credential/v1\n";
-/// Exact non-secret selection; possession of these fields grants no access.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PluginCredentialSelection {
-    pub instance_id: String,
-    pub provider_id: String,
-    pub profile: String,
-    pub credential_namespace: String,
-    pub custody: bcode_provider_auth_models::managed::AuthCustodyMode,
-    pub credential_id: String,
-}
+/// Exact non-secret selection of one credential; possession of it grants no access.
+pub use definition::invocation_host::credential_contract::CredentialSelection as PluginCredentialSelection;
 impl PluginCredentialSelection {
     /// Validate only bounds and identifiers, never authorization.
     /// # Errors
@@ -2018,58 +1998,6 @@ impl SensitiveCredential {
 }
 
 impl NativeServiceContext {
-    /// Fetch exact host-admitted credentials without ordinary bridge serialization.
-    /// Missing, old, denied or cancelled hosts fail closed.
-    /// # Errors
-    /// Rejects invalid selection, missing admission, cancellation or malformed callback output.
-    pub fn credential(
-        &self,
-        selection: &PluginCredentialSelection,
-    ) -> Result<SensitiveCredential, PluginCredentialError> {
-        selection.validate()?;
-        if self.cancellation.is_cancelled() || self.bridge.cancellation.is_cancelled() {
-            return Err(PluginCredentialError::Unavailable);
-        }
-        if let Some(owned) = &self.bridge.owned {
-            let credential = owned.credential(selection);
-            if self.cancellation.is_cancelled() || self.bridge.cancellation.is_cancelled() {
-                return Err(PluginCredentialError::Unavailable);
-            }
-            return credential;
-        }
-        let callback = self
-            .bridge
-            .callback
-            .ok_or(PluginCredentialError::Unavailable)?;
-        let mut request = SENSITIVE_CREDENTIAL_PREFIX.to_vec();
-        request
-            .extend(serde_json::to_vec(selection).map_err(|_| PluginCredentialError::Unavailable)?);
-        if request.len() > 8192 {
-            return Err(PluginCredentialError::Unavailable);
-        }
-        let mut output = vec![0_u8; 16_384];
-        let mut length = 0;
-        let status = callback(
-            request.as_ptr(),
-            request.len(),
-            output.as_mut_ptr(),
-            output.len(),
-            &raw mut length,
-            self.bridge.user_data as *mut c_void,
-        );
-        if status != SERVICE_BRIDGE_STATUS_OK
-            || length > output.len()
-            || self.cancellation.is_cancelled()
-            || self.bridge.cancellation.is_cancelled()
-        {
-            output.fill(0);
-            return Err(PluginCredentialError::Unavailable);
-        }
-        output.truncate(length);
-        let value = String::from_utf8(output).map_err(|_| PluginCredentialError::Unavailable)?;
-        SensitiveCredential::new(value)
-    }
-
     /// Return semantic credentials scoped to this host-bound plugin invocation.
     #[must_use]
     pub fn credentials(&self) -> PluginCredentials<'_> {
@@ -3115,6 +3043,7 @@ mod tests {
             events: ServiceEventEmitter::default(),
             cancellation: ServiceCancellation::default(),
             bridge: ServiceBridge::default(),
+            host: crate::InvocationHostPort::default(),
             transient_progress_limits: TransientProgressLimits::default(),
         };
         assert_eq!(context.credentials().get("exa", "api_key"), Some("owned"));
@@ -3161,6 +3090,7 @@ mod tests {
             ),
             cancellation: ServiceCancellation::default(),
             bridge: ServiceBridge::default(),
+            host: crate::InvocationHostPort::default(),
             transient_progress_limits: TransientProgressLimits {
                 max_encoded_bytes: 1024,
                 min_interval_ms: 7,

@@ -648,6 +648,7 @@ mod tests {
                         (&raw mut mode).cast(),
                         bcode_plugin_sdk::ServiceCancellation::default(),
                     ),
+                    host: bcode_plugin_sdk::InvocationHostPort::default(),
                     transient_progress_limits: TransientProgressLimits::default(),
                 };
                 let response = respond(&context, &input).unwrap();

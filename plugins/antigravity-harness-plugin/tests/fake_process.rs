@@ -636,6 +636,7 @@ fn invoke_harness(
         events: bcode_plugin_sdk::ServiceEventEmitter::default(),
         cancellation: ServiceCancellation::default(),
         bridge: ServiceBridge::default(),
+        host: bcode_plugin_sdk::InvocationHostPort::default(),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     };
     harness.serve(&request, &context).expect("served").kind

@@ -83,6 +83,7 @@ fn context(host: &Arc<FakeHost>) -> NativeServiceContext {
             Arc::clone(host) as Arc<dyn ProductHostBridge>,
             ServiceCancellation::default(),
         ),
+        host: bcode_plugin_sdk::InvocationHostPort::default(),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     }
 }

@@ -5,6 +5,8 @@
 /// resolutions are the tool models' JSON.
 plugin bcode.invocation_host version 1;
 
+import auth = bcode.provider_auth_managed;
+
 capability PRODUCT = bcode.product;
 
 /// Invocation settings and bridge operations. Every operation is a command.
@@ -66,18 +68,41 @@ interface invocation-host {
 /// Exact host-admitted credentials for the admitted invocation, read one selection at a
 /// time. Only a plugin that declares invocation credential delivery is offered a resolver;
 /// the host bounds reads per invocation and answers nothing after cancellation. The
-/// material never reaches events, diagnostics or ordinary bridge responses.
+/// material never reaches events, diagnostics or ordinary bridge responses. A read waits
+/// for the host, so it is answered on the asynchronous route only.
 @capability(PRODUCT)
 @interface-version(1)
 interface invocation-credential {
-    /// One credential's material.
+    /// Exact non-secret selection; possession of these fields grants no access, the host
+    /// admits it against the invocation.
     @strict
-    record credential {
-        /// The credential, for the selected process environment or transport only.
-        @secret value: string,
+    record credential-selection {
+        /// The harness instance the credential is for.
+        instance_id: string,
+        /// The authentication provider that declares the credential.
+        provider_id: string,
+        /// The provider profile that holds it.
+        profile: string,
+        /// Canonical identity of the actual credential storage.
+        credential_namespace: string,
+        /// Who keeps the credential.
+        custody: auth.auth-custody-mode,
+        /// The credential of the profile.
+        credential_id: string,
     }
 
-    /// Read the credential `selection` names (a `PluginCredentialSelection`); possession
-    /// of the selection grants nothing, the host admits it against the invocation.
-    command read(selection: json) -> credential;
+    /// The answer to one read.
+    @tag("answer")
+    variant credential-answer {
+        /// The credential's material.
+        delivered {
+            /// The credential, for the selected process environment or transport only.
+            @secret value: string,
+        },
+        /// The host admits no such read. The reason is not told.
+        refused,
+    }
+
+    /// Read the credential `selection` names.
+    command read(selection: credential-selection) -> credential-answer;
 }

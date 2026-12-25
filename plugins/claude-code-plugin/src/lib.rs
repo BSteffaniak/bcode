@@ -796,7 +796,7 @@ impl ClaudeCodePlugin {
             return reply(&request, failure(HarnessFailure::Unavailable));
         };
         let credential = if launches_native_process(&request.kind) {
-            InvocationCredential::read(&context, &selected, &request.instance)
+            InvocationCredential::read(&context, &selected, &request.instance).await
         } else {
             InvocationCredential::none()
         };
@@ -839,13 +839,17 @@ impl ClaudeCodePlugin {
             bcode_harness_models::models_contract::INTERFACE_ID_STR,
             operation,
         )?;
-        let selected = configuration(&context)?
+        let selected = match configuration(&context)?
             .instances
             .remove(&request.instance.instance_id)
-            .map(|selected| {
-                let credential = InvocationCredential::read(&context, &selected, &request.instance);
-                (selected, credential)
-            });
+        {
+            Some(selected) => {
+                let credential =
+                    InvocationCredential::read(&context, &selected, &request.instance).await;
+                Some((selected, credential))
+            }
+            None => None,
+        };
         self.on_state(move |mut state| async move {
             let result = match selected {
                 Some((selected, credential)) => {

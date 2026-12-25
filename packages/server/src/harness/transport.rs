@@ -563,34 +563,32 @@ impl HarnessPluginTransport {
             let runtime = tokio::runtime::Handle::current();
             let resolver: bcode_plugin::SensitiveCredentialResolver =
                 Arc::new(move |selection, cancellation| {
-                    if cancellation.is_cancelled() {
-                        return Err(());
-                    }
-                    let admission = crate::harness::CanonicalManagedAdmission::new(
-                        crate::harness::CanonicalHarnessStore::new(&state),
-                    );
-                    // The SDK callback may run inside the plugin's own Tokio runtime.
-                    // Enter the host runtime on a bounded scoped thread, never nested block_on.
-                    let secret = std::thread::scope(|scope| {
-                        scope
-                            .spawn(|| {
-                                runtime.block_on(async {
-                                    tokio::time::timeout(
-                                        CALL_TIMEOUT,
-                                        admission.credential(&caller, &owner, &call, selection),
-                                    )
-                                    .await
-                                    .map_err(|_| ())?
-                                    .map_err(|_| ())
-                                })
-                            })
-                            .join()
+                    let (state, runtime) = (Arc::clone(&state), runtime.clone());
+                    let (caller, owner, call) = (caller.clone(), owner.clone(), Arc::clone(&call));
+                    Box::pin(async move {
+                        if cancellation.is_cancelled() {
+                            return Err(());
+                        }
+                        // A plugin may await this on its own runtime; the vault and the
+                        // database belong to the host's.
+                        let read = runtime.spawn(async move {
+                            let admission = crate::harness::CanonicalManagedAdmission::new(
+                                crate::harness::CanonicalHarnessStore::new(&state),
+                            );
+                            tokio::time::timeout(
+                                CALL_TIMEOUT,
+                                admission.credential(&caller, &owner, &call, &selection),
+                            )
+                            .await
                             .map_err(|_| ())?
-                    })?;
-                    if cancellation.is_cancelled() {
-                        return Err(());
-                    }
-                    Ok(secret)
+                            .map_err(|_| ())
+                        });
+                        let secret = read.await.map_err(|_| ())??;
+                        if cancellation.is_cancelled() {
+                            return Err(());
+                        }
+                        Ok(secret)
+                    })
                 });
             bcode_plugin::PluginInvocationBridge::new(|_, _| {
                 Err("unsupported bridge operation".into())
@@ -599,7 +597,7 @@ impl HarnessPluginTransport {
         } else {
             // Suppress legacy serialized secret maps even when no admission exists.
             bcode_plugin::PluginInvocationBridge::new(|_, _| Err("unadmitted bridge".into()))
-                .with_credentials(Arc::new(|_, _| Err(())))
+                .with_credentials(Arc::new(|_, _| Box::pin(std::future::ready(Err(())))))
         })
     }
 

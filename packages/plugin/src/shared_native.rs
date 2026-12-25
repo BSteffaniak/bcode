@@ -761,6 +761,7 @@ impl SharedNative {
     pub(super) fn invoke(
         &self,
         context: &bcode_plugin_sdk::NativeServiceContext,
+        authority: super::shared_invocation_host::HostAuthority,
     ) -> Result<bcode_plugin_sdk::ServiceResponse, PluginLoadError> {
         if context.cancellation.is_cancelled() {
             return Err(error(&context.plugin_id, "cancelled_before_admission"));
@@ -784,7 +785,7 @@ impl SharedNative {
             context: context.clone(),
         };
         let dispatch = Arc::new(super::shared_invocation_host::InvocationDispatch::new(
-            binding,
+            binding, authority,
         ));
         // A component streams only the operations its contracts declare as emitting events.
         let streaming = self.streaming.contains(&(

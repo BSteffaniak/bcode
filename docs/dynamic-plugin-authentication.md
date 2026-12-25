@@ -144,8 +144,8 @@ At invocation time, the host resolves the selected profile and supplies only the
 
 A plugin whose manifest declares `credential_delivery = "invocation"` (the default is
 `"configuration"`) never receives the configuration secret map. It reads credentials only through
-the invocation-bound sensitive callback, and only for an invocation the host admitted and attached
-a resolver to. The host refuses that callback to every plugin without the declaration.
+the credential service of the invocation, and only for an invocation the host admitted and attached
+a resolver to. The host refuses that service to every plugin without the declaration.
 
 Refresh persistence and security inspection use the host service `provider-auth/v1`, declared in `packages/provider-auth/models/bpdl/provider-auth.bpdl` and generated into `bcode_provider_auth_models::host_contract` (`update-credentials`, `inspect-security`, `begin-refresh`, `commit-refresh`). A plugin sends the generated request types over its invocation bridge, which carries them as the JSON the JSON bridge reads; credential values are `@secret`, so the generated types never print them. Plugins submit semantic provider/profile IDs and credential replacements; caller ownership, vault location, storage keys, device-seal policy, and mutation are derived and validated by the host. A `None` replacement removes an optional credential atomically with the other updates.
 

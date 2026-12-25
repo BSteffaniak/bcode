@@ -157,7 +157,9 @@ use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -166,12 +168,17 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+/// The pending answer to one credential read; every refusal is alike.
+pub type CredentialAnswer =
+    Pin<Box<dyn Future<Output = Result<bcode_plugin_sdk::SensitiveCredential, ()>> + Send>>;
+
 /// Sensitive invocation-only credential resolver. Never stores or serializes secret material.
+/// Its answer is awaited, so it must not block the thread that polls it.
 pub type SensitiveCredentialResolver = Arc<
     dyn Fn(
-            &bcode_plugin_sdk::PluginCredentialSelection,
-            &bcode_plugin_sdk::ServiceCancellation,
-        ) -> Result<bcode_plugin_sdk::SensitiveCredential, ()>
+            bcode_plugin_sdk::PluginCredentialSelection,
+            bcode_plugin_sdk::ServiceCancellation,
+        ) -> CredentialAnswer
         + Send
         + Sync,
 >;
@@ -182,11 +189,7 @@ struct ServiceCallbackState<'a> {
 
 // Bridge calls can synchronously wait for nested work that emits service events.
 // Never serialize those events behind the mutable bridge handler's callback gate.
-// Sensitive credential reads arrive through the bridge callback, so the resolver for
-// this exact invocation is bound here explicitly, never through ambient thread state.
 struct ServiceBridgeCallbackState<'a> {
-    credentials: Option<SensitiveCredentialResolver>,
-    credential_reads: usize,
     on_bridge: &'a mut dyn FnMut(
         ServiceBridgeRequest,
         bcode_plugin_sdk::ServiceCancellation,
@@ -277,43 +280,6 @@ fn service_bridge_callback_with_state(
         return SERVICE_BRIDGE_STATUS_CANCELLED;
     }
     let request = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-    if let Some(encoded) = request.strip_prefix(bcode_plugin_sdk::SENSITIVE_CREDENTIAL_PREFIX) {
-        // This reply deliberately bypasses ordinary bridge responses, serde and events.
-        if state.credential_reads >= 4 {
-            return SERVICE_BRIDGE_STATUS_FAILED;
-        }
-        state.credential_reads += 1;
-        if encoded.len() > 8192 {
-            return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
-        }
-        let Ok(selection) =
-            serde_json::from_slice::<bcode_plugin_sdk::PluginCredentialSelection>(encoded)
-        else {
-            return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
-        };
-        if selection.validate().is_err() {
-            return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
-        }
-        let Some(resolver) = &state.credentials else {
-            return SERVICE_BRIDGE_STATUS_FAILED;
-        };
-        let Ok(secret) = resolver(&selection, &state.cancellation) else {
-            return SERVICE_BRIDGE_STATUS_FAILED;
-        };
-        if state.cancellation.is_cancelled() {
-            return SERVICE_BRIDGE_STATUS_CANCELLED;
-        }
-        let bytes = secret.expose().as_bytes();
-        if output_ptr.is_null() || output_capacity < bytes.len() {
-            return SERVICE_BRIDGE_STATUS_FAILED;
-        }
-        // SAFETY: the callback supplies a writable buffer of output_capacity bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), output_ptr, bytes.len());
-            *output_len = bytes.len();
-        }
-        return SERVICE_BRIDGE_STATUS_OK;
-    }
     let Ok(request) = serde_json::from_slice::<ServiceBridgeRequest>(request) else {
         return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
     };
@@ -436,7 +402,7 @@ pub enum PluginCredentialDelivery {
     /// with this delivery is refused invocation-bound sensitive credential reads.
     #[default]
     Configuration,
-    /// Credentials arrive only through the invocation-bound sensitive callback, for
+    /// Credentials arrive only through the credential service of the invocation, for
     /// exactly the call the host admitted; the service configuration never carries a
     /// secret map, even when no resolver is offered.
     Invocation,
@@ -1621,7 +1587,7 @@ impl LoadedPlugin {
         has_invocation_credentials: bool,
     ) -> Result<BTreeMap<String, String>, PluginLoadError> {
         // Credential material is never ordinary configuration for a plugin that
-        // takes credentials only through invocation-bound sensitive callbacks.
+        // takes credentials only through the invocation's credential service.
         let invocation_only =
             self.manifest.credential_delivery == PluginCredentialDelivery::Invocation;
         if invocation_only || has_invocation_credentials {
@@ -1713,6 +1679,7 @@ impl LoadedPlugin {
             events: bcode_plugin_sdk::ServiceEventEmitter::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
             bridge: bcode_plugin_sdk::ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         };
         self.invoke_shared_service(
@@ -1758,8 +1725,6 @@ impl LoadedPlugin {
                 None => CallbackRegistration::new(&mut event_state),
             };
             let mut bridge_state = ServiceBridgeCallbackState {
-                credentials,
-                credential_reads: 0,
                 on_bridge,
                 cancellation: cancellation.clone(),
             };
@@ -1786,13 +1751,14 @@ impl LoadedPlugin {
             drop(events);
             response
         };
+        let authority = shared_invocation_host::HostAuthority { credentials };
         match &self.backend {
-            LoadedPluginBackend::SharedNative(instance) => {
-                install(context, None, &|context| instance.invoke(&context))
-            }
+            LoadedPluginBackend::SharedNative(instance) => install(context, None, &|context| {
+                instance.invoke(&context, authority.clone())
+            }),
             LoadedPluginBackend::Shared(instance) => {
                 instance.validate_selection(&self.config, &self.manifest.id)?;
-                instance.invoke(context, |context, invocation, run| {
+                instance.invoke(context, &authority, |context, invocation, run| {
                     install(context, Some(invocation), run)
                 })?
             }
@@ -6724,6 +6690,8 @@ fn plugin_subscribes_to(plugin: &LoadedPlugin, topic: &str) -> bool {
 }
 
 #[cfg(test)]
+mod invocation_service_tests;
+#[cfg(test)]
 mod service_config_view_tests;
 
 #[cfg(test)]
@@ -8151,7 +8119,7 @@ library = "libexample_plugin.dylib"
         );
     }
 
-    fn load_dynamic_hello_plugin() -> ActivatedNativeTestPlugin {
+    pub fn load_dynamic_hello_plugin() -> ActivatedNativeTestPlugin {
         // Keep the embedded declaration unchanged. The selected artifact is
         // deployment data, not a reason to rewrite the product manifest.
         let manifest = toml::from_str::<PluginManifest>(include_str!(
@@ -8172,7 +8140,7 @@ library = "libexample_plugin.dylib"
     }
 
     /// The bundled build output of the hello plugin's shared definition.
-    fn load_static_hello_plugin() -> ActivatedNativeTestPlugin {
+    pub fn load_static_hello_plugin() -> ActivatedNativeTestPlugin {
         let manifest = toml::from_str::<PluginManifest>(include_str!(
             "../../../examples/hello-plugin/bcode-plugin.toml"
         ))
@@ -9351,7 +9319,7 @@ library = "libexample_plugin.dylib"
         ActivatedNativeTestPlugin(Arc::new(plugin))
     }
 
-    struct ActivatedNativeTestPlugin(Arc<LoadedPlugin>);
+    pub struct ActivatedNativeTestPlugin(pub Arc<LoadedPlugin>);
 
     impl Drop for ActivatedNativeTestPlugin {
         fn drop(&mut self) {
@@ -12569,8 +12537,6 @@ library = "libexample_plugin.dylib"
             ))
         };
         let mut bridge_state = ServiceBridgeCallbackState {
-            credentials: None,
-            credential_reads: 0,
             on_bridge: &mut on_bridge,
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
         };
@@ -12836,73 +12802,8 @@ library = "libexample_plugin.dylib"
 }
 
 #[cfg(test)]
-mod sensitive_credential_tests {
+mod manifest_declaration_tests {
     use super::*;
-
-    fn read_credential(state: &mut ServiceBridgeCallbackState<'_>) -> (i32, Vec<u8>) {
-        let selection = bcode_plugin_sdk::PluginCredentialSelection {
-            instance_id: "selected".into(),
-            provider_id: "test-api".into(),
-            profile: "profile".into(),
-            credential_namespace: "namespace".into(),
-            custody: bcode_provider_auth_models::managed::AuthCustodyMode::VaultManaged,
-            credential_id: "api_key".into(),
-        };
-        let mut request = bcode_plugin_sdk::SENSITIVE_CREDENTIAL_PREFIX.to_vec();
-        request.extend(serde_json::to_vec(&selection).unwrap());
-        let mut output = [0_u8; 64];
-        let mut length = 0;
-        let status = service_bridge_callback_with_state(
-            request.as_ptr(),
-            request.len(),
-            output.as_mut_ptr(),
-            output.len(),
-            &raw mut length,
-            state,
-        );
-        (status, output[..length].to_vec())
-    }
-
-    #[test]
-    fn plugin_without_invocation_credential_delivery_is_refused_credentials() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&reads);
-        let resolver: SensitiveCredentialResolver = Arc::new(move |_, _| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            bcode_plugin_sdk::SensitiveCredential::new("granted-secret".into()).map_err(|_| ())
-        });
-        let mut ordinary = |_, _| Err("sensitive reads never reach the ordinary bridge".into());
-
-        // The default manifest declares no credential delivery: the host drops the
-        // offered resolver, so the plugin's read fails before the resolver runs.
-        let undeclared = tests::test_manifest("undeclared");
-        assert_eq!(
-            undeclared.credential_delivery,
-            PluginCredentialDelivery::Configuration
-        );
-        let mut state = ServiceBridgeCallbackState {
-            credentials: undeclared.admitted_credentials(Some(Arc::clone(&resolver))),
-            credential_reads: 0,
-            on_bridge: &mut ordinary,
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-        };
-        assert!(state.credentials.is_none());
-        assert_eq!(
-            read_credential(&mut state),
-            (SERVICE_BRIDGE_STATUS_FAILED, Vec::new())
-        );
-        assert_eq!(reads.load(Ordering::SeqCst), 0);
-
-        // The same offer to a plugin declaring invocation delivery is honored.
-        let mut declared = tests::test_manifest("declared");
-        declared.credential_delivery = PluginCredentialDelivery::Invocation;
-        state.credentials = declared.admitted_credentials(Some(resolver));
-        assert_eq!(
-            read_credential(&mut state),
-            (SERVICE_BRIDGE_STATUS_OK, b"granted-secret".to_vec())
-        );
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-    }
 
     #[test]
     fn credential_delivery_decodes_from_the_manifest_and_defaults_to_configuration() {
@@ -12939,106 +12840,6 @@ library = "libtest.so"
             claude.credential_delivery,
             PluginCredentialDelivery::Invocation
         );
-    }
-
-    #[test]
-    fn raw_sensitive_reply_never_enters_events_or_ordinary_bridge_and_cancellation_denies() {
-        let selection = bcode_plugin_sdk::PluginCredentialSelection {
-            instance_id: "selected".into(),
-            provider_id: "test-api".into(),
-            profile: "profile".into(),
-            credential_namespace: "namespace".into(),
-            custody: bcode_provider_auth_models::managed::AuthCustodyMode::VaultManaged,
-            credential_id: "api_key".into(),
-        };
-        let exact = selection.clone();
-        let resolver: SensitiveCredentialResolver = Arc::new(move |requested, cancelled| {
-            if requested != &exact || cancelled.is_cancelled() {
-                return Err(());
-            }
-            bcode_plugin_sdk::SensitiveCredential::new("synthetic-secret".into()).map_err(|_| ())
-        });
-        let ordinary_count = std::cell::Cell::new(0);
-        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
-        let mut ordinary = |_, _| {
-            ordinary_count.set(ordinary_count.get() + 1);
-            Err("must not route sensitive replies through ordinary bridge".into())
-        };
-        // Event delivery uses a separate callback state with no credential access, so
-        // sensitive replies are structurally unable to reach service events.
-        let mut state = ServiceBridgeCallbackState {
-            credentials: Some(resolver),
-            credential_reads: 0,
-            on_bridge: &mut ordinary,
-            cancellation,
-        };
-        let mut request = bcode_plugin_sdk::SENSITIVE_CREDENTIAL_PREFIX.to_vec();
-        request.extend(serde_json::to_vec(&selection).unwrap());
-        let mut output = [0_u8; 64];
-        let mut length = 0;
-        assert_eq!(
-            service_bridge_callback_with_state(
-                request.as_ptr(),
-                request.len(),
-                output.as_mut_ptr(),
-                output.len(),
-                &raw mut length,
-                &mut state,
-            ),
-            SERVICE_BRIDGE_STATUS_OK
-        );
-        assert_eq!(&output[..length], b"synthetic-secret");
-        output.fill(0);
-        // Validly shaped but ungranted profile must not be forwarded to the
-        // ordinary bridge or leave material in the caller's response buffer.
-        let mut wrong = selection;
-        wrong.profile = "ungranted".into();
-        let mut wrong_request = bcode_plugin_sdk::SENSITIVE_CREDENTIAL_PREFIX.to_vec();
-        wrong_request.extend(serde_json::to_vec(&wrong).unwrap());
-        assert_eq!(
-            service_bridge_callback_with_state(
-                wrong_request.as_ptr(),
-                wrong_request.len(),
-                output.as_mut_ptr(),
-                output.len(),
-                &raw mut length,
-                &mut state,
-            ),
-            SERVICE_BRIDGE_STATUS_FAILED
-        );
-        assert!(output.iter().all(|byte| *byte == 0));
-        // Revocation/cancellation during the resolver, not just before entry,
-        // must prevent raw secret bytes from being copied to the plugin.
-        state.credentials = Some(Arc::new(|_, cancellation| {
-            cancellation.cancel();
-            bcode_plugin_sdk::SensitiveCredential::new("must-not-be-delivered".into())
-                .map_err(|_| ())
-        }));
-        assert_eq!(
-            service_bridge_callback_with_state(
-                request.as_ptr(),
-                request.len(),
-                output.as_mut_ptr(),
-                output.len(),
-                &raw mut length,
-                &mut state,
-            ),
-            SERVICE_BRIDGE_STATUS_CANCELLED
-        );
-        assert!(output.iter().all(|byte| *byte == 0));
-        assert_eq!(
-            service_bridge_callback_with_state(
-                request.as_ptr(),
-                request.len(),
-                output.as_mut_ptr(),
-                output.len(),
-                &raw mut length,
-                &mut state,
-            ),
-            SERVICE_BRIDGE_STATUS_CANCELLED
-        );
-        assert!(output.iter().all(|byte| *byte == 0));
-        assert_eq!(ordinary_count.get(), 0);
     }
 
     #[test]

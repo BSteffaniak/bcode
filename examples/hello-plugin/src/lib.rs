@@ -24,6 +24,7 @@ pub mod bpdl {
 pub use bpdl::example_hello as contract;
 
 use std::future::Future;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND;
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::tui_visual::{self, contract as visual};
-use bcode_plugin_sdk::{activation, tool_service};
+use bcode_plugin_sdk::{InvocationHostPort, PluginCredentialSelection, activation, tool_service};
 use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
     ToolPreparationResponse,
@@ -53,6 +54,8 @@ pub struct HelloPlugin {
     event_count: AtomicU64,
     /// Runs the operations that block on the host's answer.
     runtime: RetainedRuntime,
+    /// Host services that outlived the call they belong to.
+    kept_host: Mutex<Option<InvocationHostPort>>,
 }
 
 impl Plugin for HelloPlugin {
@@ -129,6 +132,19 @@ fn service_context(
     )
 }
 
+/// Whether the host delivers the example credential through `host`.
+async fn credential_delivered(host: &InvocationHostPort) -> bool {
+    let selection = PluginCredentialSelection {
+        instance_id: "hello".to_owned(),
+        provider_id: "example-hello".to_owned(),
+        profile: "example".to_owned(),
+        credential_namespace: "example".to_owned(),
+        custody: bcode_provider_auth_models::managed::AuthCustodyMode::VaultManaged,
+        credential_id: "api_key".to_owned(),
+    };
+    host.credential(&selection).await.is_ok()
+}
+
 fn response_json(response: &ServiceBridgeResponse) -> author::Result<serde_json::Value> {
     serde_json::to_value(response)
         .map_err(|error| author::Error::service("bridge_response_encode_failed", error.to_string()))
@@ -197,6 +213,40 @@ impl contract::v1::ExampleHello for HelloPlugin {
             })
             .await
             .map_err(|error| author::Error::service("unavailable", error.to_string()))
+    }
+
+    async fn read_credentials(&self, cx: &Call, count: u32) -> author::Result<Vec<bool>> {
+        let host = service_context(cx, &contract::OP_READ_CREDENTIALS)?.host;
+        let mut delivered = Vec::new();
+        for _ in 0..count {
+            delivered.push(credential_delivered(&host).await);
+        }
+        Ok(delivered)
+    }
+
+    async fn read_credential_cancelled(&self, cx: &Call) -> author::Result<bool> {
+        let host = service_context(cx, &contract::OP_READ_CREDENTIAL_CANCELLED)?.host;
+        self.wait_cancelled(cx).await?;
+        Ok(credential_delivered(&host).await)
+    }
+
+    fn keep_host(&self, cx: &Call) -> impl Future<Output = author::Result<()>> + Send {
+        std::future::ready(service_context(cx, &contract::OP_KEEP_HOST).map(|context| {
+            *self
+                .kept_host
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context.host);
+        }))
+    }
+
+    async fn use_kept_host(&self, _cx: &Call) -> author::Result<bool> {
+        let kept = self
+            .kept_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| author::Error::service("no_host", "call keep-host first"))?;
+        Ok(credential_delivered(&kept).await)
     }
 
     fn event_count(&self, _cx: &Call) -> impl Future<Output = author::Result<u64>> + Send {

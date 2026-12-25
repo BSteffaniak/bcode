@@ -1516,6 +1516,7 @@ fn invocation() -> bcode_plugin_sdk::NativeServiceContext {
         events: bcode_plugin_sdk::ServiceEventEmitter::default(),
         cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
         bridge: bcode_plugin_sdk::ServiceBridge::default(),
+        host: bcode_plugin_sdk::InvocationHostPort::default(),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     }
 }

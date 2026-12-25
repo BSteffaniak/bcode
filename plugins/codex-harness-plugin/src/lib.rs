@@ -1485,6 +1485,7 @@ mod tests {
             events: ServiceEventEmitter::default(),
             cancellation,
             bridge: bcode_plugin_sdk::ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         }
     }

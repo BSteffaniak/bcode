@@ -10,12 +10,14 @@ pub mod extensions;
 pub mod host_session;
 pub mod host_session_models;
 pub mod invocation_host;
+pub mod invocation_services;
 mod manifest;
 pub mod resources;
 pub use activation_resources::{ActivationResource, ActivationResources};
 #[cfg(feature = "tui")]
 pub use extensions::{PortableFrontendAdapter, SelectedProductFrontend};
 pub use extensions::{ProductExtensionDescriptor, ProductExtensionPort, ProductExtensions};
+pub use invocation_services::{InvocationHost, InvocationHostPort};
 #[cfg(test)]
 mod tests;
 
@@ -93,6 +95,8 @@ pub struct ProductInvocationContext {
     /// Retained host port preserving workspace grants, tools, and
     /// generation/interaction/composer operations with normal authorization.
     pub bridge: crate::ServiceBridge,
+    /// The invocation's asynchronous host services.
+    pub host: InvocationHostPort,
 }
 
 /// Outcome of one dispatched product host bridge operation.
@@ -223,6 +227,7 @@ pub fn product_service_context(
             cx.cancellation().cloned().unwrap_or_default(),
         ),
         bridge: invocation.bridge,
+        host: invocation.host,
         transient_progress_limits: invocation.transient_progress_limits,
     })
 }
@@ -249,12 +254,14 @@ fn resolve_invocation(
     }
     let settings = invocation_host::decode_settings(&bytes)
         .map_err(|_| PluginError::failed("invalid Bcode invocation context"))?;
+    let cancellation = ServiceCancellation::from_shared(cancellation);
     Ok(ProductInvocationContext {
         config: settings.config,
         transient_progress_limits: settings.transient_progress_limits,
+        host: InvocationHostPort::new(services.clone(), cancellation.clone()),
         bridge: crate::ServiceBridge::from_owned(
             Arc::new(SharedProductHostBridge(services)),
-            ServiceCancellation::from_shared(cancellation),
+            cancellation,
         ),
     })
 }
@@ -315,27 +322,6 @@ impl crate::ProductHostBridge for SharedProductHostBridge {
         }
         let (operation, payload) = invocation_host::bridge_call(request)?;
         self.call(&operation, &payload)
-    }
-
-    fn credential(
-        &self,
-        selection: &crate::PluginCredentialSelection,
-    ) -> Result<crate::SensitiveCredential, crate::PluginCredentialError> {
-        let request = invocation_host::credential_request(selection)
-            .map_err(|_| crate::PluginCredentialError::Unavailable)?;
-        let mut response = self
-            .0
-            .invoke(bmux_plugin_sdk::HostServiceRequest::new(
-                invocation_host::CAPABILITY,
-                bmux_plugin_sdk::ServiceKind::Command,
-                invocation_host::credential_contract::INTERFACE_ID_STR,
-                invocation_host::credential_contract::OP_READ.as_str(),
-                &request,
-            ))
-            .map_err(|_| crate::PluginCredentialError::Unavailable)?;
-        let credential = invocation_host::decode_credential(&response);
-        zeroize::Zeroize::zeroize(&mut response);
-        credential
     }
 }
 

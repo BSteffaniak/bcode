@@ -1,9 +1,12 @@
-//! Synthetic credential callback coverage; never opens a vault or native process.
+//! Synthetic credential host coverage; never opens a vault or native process.
 use super::*;
+use bcode_plugin_sdk::definition::invocation_services::HostAnswer;
 use bcode_plugin_sdk::{
-    NativeServiceContext, PluginConfigContext, PluginCredentialSelection, ServiceBridge,
+    InvocationHost, InvocationHostPort, NativeServiceContext, PluginConfigContext,
+    PluginCredentialError, PluginCredentialSelection, SensitiveCredential, ServiceBridge,
     ServiceCancellation, ServiceRequest,
 };
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Grant {
@@ -11,43 +14,29 @@ struct Grant {
     live: AtomicBool,
 }
 
-extern "C" fn credential_callback(
-    input: *const u8,
-    length: usize,
-    output: *mut u8,
-    capacity: usize,
-    written: *mut usize,
-    data: *mut std::ffi::c_void,
-) -> i32 {
-    if input.is_null() || output.is_null() || written.is_null() || data.is_null() {
-        return bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_FAILED;
+impl Grant {
+    fn new(selection: &PluginCredentialSelection, live: bool) -> Arc<Self> {
+        Arc::new(Self {
+            selection: selection.clone(),
+            live: AtomicBool::new(live),
+        })
     }
-    // SAFETY: the test retains Grant and SDK-owned buffers for this synchronous call.
-    let (grant, bytes) = unsafe {
-        (
-            &*data.cast::<Grant>(),
-            std::slice::from_raw_parts(input, length),
-        )
-    };
-    let Some(encoded) = bytes.strip_prefix(bcode_plugin_sdk::SENSITIVE_CREDENTIAL_PREFIX) else {
-        return bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_FAILED;
-    };
-    let Ok(selection) = serde_json::from_slice::<PluginCredentialSelection>(encoded) else {
-        return bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_FAILED;
-    };
-    if !grant.live.load(Ordering::SeqCst) || selection != grant.selection {
-        return bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_FAILED;
+}
+
+impl InvocationHost for Grant {
+    fn credential(
+        &self,
+        selection: PluginCredentialSelection,
+    ) -> HostAnswer<Result<SensitiveCredential, PluginCredentialError>> {
+        let granted = self.live.load(Ordering::SeqCst) && selection == self.selection;
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            if !granted {
+                return Err(PluginCredentialError::Unavailable);
+            }
+            SensitiveCredential::new("synthetic-api-material".into())
+        })
     }
-    let secret = b"synthetic-api-material";
-    if capacity < secret.len() {
-        return bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_FAILED;
-    }
-    // SAFETY: capacity was checked and written points to the SDK's live length variable.
-    unsafe {
-        std::ptr::copy_nonoverlapping(secret.as_ptr(), output, secret.len());
-        *written = secret.len();
-    }
-    bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_OK
 }
 
 fn instance() -> HarnessInstance {
@@ -75,7 +64,8 @@ fn configured() -> InstanceConfig {
     .expect("non-secret configuration")
 }
 
-fn context(grant: &Grant) -> NativeServiceContext {
+fn context(grant: &Arc<Grant>) -> NativeServiceContext {
+    let cancellation = ServiceCancellation::default();
     NativeServiceContext {
         plugin_id: crate::PLUGIN_ID.into(),
         request: ServiceRequest {
@@ -85,27 +75,24 @@ fn context(grant: &Grant) -> NativeServiceContext {
         },
         config: PluginConfigContext::default(),
         events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: ServiceBridge::new(
-            Some(credential_callback),
-            std::ptr::from_ref(grant).cast_mut().cast(),
-            ServiceCancellation::default(),
+        cancellation: cancellation.clone(),
+        bridge: ServiceBridge::default(),
+        host: InvocationHostPort::serving(
+            Arc::clone(grant) as Arc<dyn InvocationHost>,
+            cancellation,
         ),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     }
 }
 
-#[test]
-fn exact_api_selection_and_revoked_or_cancelled_callback_fail_closed() {
+#[tokio::test]
+async fn exact_api_selection_and_revoked_or_cancelled_callback_fail_closed() {
     let config = configured();
     let instance = instance();
     let selection = config.credential_selection(&instance).unwrap().unwrap();
-    let grant = Grant {
-        selection: selection.clone(),
-        live: AtomicBool::new(true),
-    };
+    let grant = Grant::new(&selection, true);
     let context = context(&grant);
-    let secret = context.credential(&selection).unwrap();
+    let secret = context.host.credential(&selection).await.unwrap();
     assert_eq!(secret.expose(), "synthetic-api-material");
     assert!(!format!("{secret:?}").contains("synthetic-api-material"));
     for field in 0..5 {
@@ -117,26 +104,23 @@ fn exact_api_selection_and_revoked_or_cancelled_callback_fail_closed() {
             3 => wrong.custody = HarnessAuthCustody::NativeManaged,
             _ => wrong.credential_id = "unrelated".into(),
         }
-        assert!(context.credential(&wrong).is_err());
+        assert!(context.host.credential(&wrong).await.is_err());
     }
     grant.live.store(false, Ordering::SeqCst);
-    assert!(context.credential(&selection).is_err());
+    assert!(context.host.credential(&selection).await.is_err());
     grant.live.store(true, Ordering::SeqCst);
     context.cancellation.cancel();
-    assert!(context.credential(&selection).is_err());
+    assert!(context.host.credential(&selection).await.is_err());
 }
 
-#[test]
-fn selected_api_secret_enters_only_api_environment() {
+#[tokio::test]
+async fn selected_api_secret_enters_only_api_environment() {
     let config = configured();
     let instance = instance();
     let selection = config.credential_selection(&instance).unwrap().unwrap();
-    let grant = Grant {
-        selection: selection.clone(),
-        live: AtomicBool::new(true),
-    };
+    let grant = Grant::new(&selection, true);
     let context = context(&grant);
-    let credential = InvocationCredential::read(&context, &config, &instance);
+    let credential = InvocationCredential::read(&context, &config, &instance).await;
     let mut options = LaunchOptions {
         executable: "/isolated/claude".into(),
         expected_version: "fixture".into(),
@@ -190,17 +174,14 @@ async fn api_inspection_is_nonsecret_and_does_not_require_credential_readiness()
     ));
 }
 
-#[test]
-fn a_delivered_credential_serves_only_its_own_selection_and_a_live_call() {
+#[tokio::test]
+async fn a_delivered_credential_serves_only_its_own_selection_and_a_live_call() {
     let config = configured();
     let instance = instance();
     let selection = config.credential_selection(&instance).unwrap().unwrap();
-    let grant = Grant {
-        selection: selection.clone(),
-        live: AtomicBool::new(true),
-    };
+    let grant = Grant::new(&selection, true);
     let context = context(&grant);
-    let delivered = InvocationCredential::read(&context, &config, &instance);
+    let delivered = InvocationCredential::read(&context, &config, &instance).await;
     assert!(delivered.for_selection(&selection).is_ok());
     let mut other = selection.clone();
     other.profile = "other".into();
@@ -215,15 +196,15 @@ fn a_delivered_credential_serves_only_its_own_selection_and_a_live_call() {
     assert!(delivered.for_selection(&selection).is_err());
     grant.live.store(false, Ordering::SeqCst);
     let context = self::context(&grant);
-    let denied = InvocationCredential::read(&context, &config, &instance);
+    let denied = InvocationCredential::read(&context, &config, &instance).await;
     assert_eq!(
         denied.for_selection(&selection).unwrap_err(),
         HarnessFailure::Authentication
     );
 }
 
-#[test]
-fn api_configuration_rejects_selection_mismatch_and_missing_host_grant() {
+#[tokio::test]
+async fn api_configuration_rejects_selection_mismatch_and_missing_host_grant() {
     let config = configured();
     let instance = instance();
     assert!(config.credential_selection(&instance).unwrap().is_some());
@@ -242,28 +223,25 @@ fn api_configuration_rejects_selection_mismatch_and_missing_host_grant() {
             // the sensitive host callback must independently reject a different ID.
             let mut selection = config.credential_selection(&instance).unwrap().unwrap();
             selection.instance_id = wrong.instance_id;
-            let grant = Grant {
-                selection: config.credential_selection(&instance).unwrap().unwrap(),
-                live: AtomicBool::new(true),
-            };
-            assert!(context(&grant).credential(&selection).is_err());
+            let grant = Grant::new(
+                &config.credential_selection(&instance).unwrap().unwrap(),
+                true,
+            );
+            assert!(context(&grant).host.credential(&selection).await.is_err());
         } else {
             assert!(config.credential_selection(&wrong).is_err());
         }
     }
     // The old semantic map must not satisfy the sensitive accessor.
     let selection = config.credential_selection(&instance).unwrap().unwrap();
-    let denied = Grant {
-        selection: selection.clone(),
-        live: AtomicBool::new(false),
-    };
+    let denied = Grant::new(&selection, false);
     let mut missing = context(&denied);
-    missing.bridge = ServiceBridge::default();
+    missing.host = InvocationHostPort::default();
     missing.config.secrets.insert(
         format!("{}/claude-code/api_key", crate::PLUGIN_ID),
         "unrelated-secret".into(),
     );
-    assert!(missing.credential(&selection).is_err());
+    assert!(missing.host.credential(&selection).await.is_err());
     assert!(
         config
             .options(&instance, "/isolated/work".into(), None)
@@ -301,17 +279,14 @@ fn native_billing_takes_the_environment_unless_told_not_to() {
     ));
 }
 
-#[test]
-fn open_options_carry_bcode_context_for_new_and_resumed_processes() {
+#[tokio::test]
+async fn open_options_carry_bcode_context_for_new_and_resumed_processes() {
     let config = configured();
     let instance = instance();
     let selection = config.credential_selection(&instance).unwrap().unwrap();
-    let grant = Grant {
-        selection,
-        live: AtomicBool::new(true),
-    };
+    let grant = Grant::new(&selection, true);
     let context = context(&grant);
-    let credential = InvocationCredential::read(&context, &config, &instance);
+    let credential = InvocationCredential::read(&context, &config, &instance).await;
     let mut open = bcode_harness_models::HarnessOpenRequest {
         open_id: "open".into(),
         session_id: "062eb7ca-1970-4e5c-9f2e-43121a388b11".into(),

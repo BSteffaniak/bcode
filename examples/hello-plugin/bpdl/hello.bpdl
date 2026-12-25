@@ -42,6 +42,21 @@ interface example-hello {
     /// whether it was.
     command wait-cancelled() -> bool;
 
+    /// Read one credential from the host `count` times, one after another, and answer which
+    /// reads delivered it, never the credential.
+    command read-credentials(count: u32) -> list<bool>;
+
+    /// Wait for the call to be cancelled, then read one credential and answer whether the
+    /// host delivered it.
+    command read-credential-cancelled() -> bool;
+
+    /// Keep this call's host services after it ends.
+    command keep-host() -> unit;
+
+    /// Read one credential through the host services `keep-host` kept, and answer whether
+    /// the host delivered it.
+    command use-kept-host() -> bool;
+
     /// How many subscribed host events this instance received.
     command event-count() -> u64;
 

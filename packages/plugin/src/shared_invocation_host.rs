@@ -1,9 +1,20 @@
 //! Retained exact-invocation product authority; no ambient or polling-thread binding.
+use bcode_plugin_sdk::definition::invocation_services::{self, HostAnswer};
 use bcode_plugin_sdk::definition::{
     ProductHostOutcome, ProductInvocationSettings, invocation_host,
 };
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
+use bcode_plugin_sdk::{
+    PluginCredentialError, PluginCredentialSelection, SensitiveCredential, ServiceBridgeRequest,
+    ServiceBridgeResponse,
+};
 use bcode_tool::{ToolArtifactWriteRequest, ToolArtifactWriteResolution};
+use bmux_plugin_sdk::HostServiceDispatch;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Credentials one invocation may ask for, answered or refused.
+const MAX_CREDENTIAL_READS: usize = 4;
+
 /// Exact selected owner identity; IDs validate binding, never confer authority.
 #[derive(Clone)]
 pub struct Binding {
@@ -14,31 +25,153 @@ pub struct Binding {
     pub context: bcode_plugin_sdk::NativeServiceContext,
 }
 
+/// What the host grants one invocation beyond its plugin's own settings.
+#[derive(Clone, Default)]
+pub struct HostAuthority {
+    /// Answers the invocation's credential reads; `None` refuses them all.
+    pub credentials: Option<crate::SensitiveCredentialResolver>,
+}
+
 /// Per-operation retained product authority. The shared loader must install this
 /// only on its newly allocated invocation; never bind it instance-wide.
 pub struct InvocationDispatch {
     binding: Binding,
     partial: PartialArtifact,
+    host: Arc<AuthorizedHost>,
+}
+
+/// The asynchronous services of one invocation, within its authority.
+struct AuthorizedHost {
+    authority: HostAuthority,
+    credential_reads: AtomicUsize,
+    cancellation: bcode_plugin_sdk::ServiceCancellation,
+}
+
+impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
+    fn credential(
+        &self,
+        selection: PluginCredentialSelection,
+    ) -> HostAnswer<Result<SensitiveCredential, PluginCredentialError>> {
+        // Every read counts, also a refused one, so a plugin cannot probe for selections.
+        let answer = (self.credential_reads.fetch_add(1, Ordering::SeqCst) < MAX_CREDENTIAL_READS)
+            .then_some(self.authority.credentials.as_ref())
+            .flatten()
+            .map(|resolve| resolve(selection, self.cancellation.clone()));
+        let cancellation = self.cancellation.clone();
+        Box::pin(async move {
+            let credential = answer.ok_or(PluginCredentialError::Unavailable)?.await;
+            // Cancelled while the host resolved it: the material is not handed out.
+            credential
+                .ok()
+                .filter(|_| !cancellation.is_cancelled())
+                .ok_or(PluginCredentialError::Unavailable)
+        })
+    }
+}
+
+/// The host services `dispatch` offers the author of `invocation`, on both routes.
+pub fn bound_services(
+    dispatch: Arc<impl HostServiceDispatch + 'static>,
+    invocation: &bmux_plugin_runtime::InvocationScope,
+) -> bmux_plugin_sdk::definition::PluginHostServices {
+    let asynchronous = Arc::clone(&dispatch);
+    let async_scope = invocation.clone();
+    let scope = invocation.clone();
+    bmux_plugin_sdk::definition::PluginHostServices::new(move |request| {
+        dispatch.invoke(&scope, request)
+    })
+    .with_async(move |request| asynchronous.invoke_async(&async_scope, request))
 }
 
 /// The artifact this invocation is sending in parts, and how many have arrived.
 type PartialArtifact = std::sync::Mutex<Option<(usize, ToolArtifactWriteRequest)>>;
 impl InvocationDispatch {
     #[must_use]
-    pub const fn new(binding: Binding) -> Self {
+    pub fn new(binding: Binding, authority: HostAuthority) -> Self {
+        let cancellation = binding.context.cancellation.clone();
         Self {
             binding,
             partial: std::sync::Mutex::new(None),
+            host: Arc::new(AuthorizedHost {
+                authority,
+                credential_reads: AtomicUsize::new(0),
+                cancellation,
+            }),
         }
     }
+
+    /// Admit one call of the bound invocation, which is held until the call settles.
+    fn admit(
+        &self,
+        invocation: &bmux_plugin_runtime::InvocationScope,
+        request: &bmux_plugin_sdk::HostServiceRequest<'_>,
+    ) -> bmux_plugin_sdk::Result<bmux_plugin_runtime::AdmissionGuard> {
+        let binding = &self.binding;
+        if invocation.runtime_id() != binding.runtime
+            || invocation.instance_id() != binding.instance
+            || invocation.id() != binding.invocation
+            || invocation
+                .activation_id()
+                .map_err(|_| protocol("invocation activation unavailable"))?
+                != binding.activation
+            || request.capability != invocation_host::CAPABILITY
+            || request.payload.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES
+            || (request.interface != invocation_host::contract::INTERFACE_ID_STR
+                && !invocation_services::serves(request.interface))
+        {
+            return Err(protocol("invocation host authority mismatch"));
+        }
+        let admission = invocation
+            .try_admit()
+            .map_err(|_| protocol("invocation host is closed"))?;
+        if binding.context.cancellation.is_cancelled() {
+            return Err(bmux_plugin_sdk::PluginError::InvocationCancelled);
+        }
+        if request.kind != bmux_plugin_sdk::ServiceKind::Command {
+            return Err(protocol("invocation host requires command semantics"));
+        }
+        Ok(admission)
+    }
 }
-impl bmux_plugin_sdk::HostServiceDispatch for InvocationDispatch {
+
+impl HostServiceDispatch for InvocationDispatch {
     fn invoke(
         &self,
         invocation: &bmux_plugin_runtime::InvocationScope,
         request: bmux_plugin_sdk::HostServiceRequest<'_>,
     ) -> bmux_plugin_sdk::Result<Vec<u8>> {
-        dispatch_bound(&self.binding, &self.partial, invocation, &request)
+        let _admission = self.admit(invocation, &request)?;
+        if request.interface != invocation_host::contract::INTERFACE_ID_STR {
+            return Err(protocol("this invocation service is asynchronous"));
+        }
+        dispatch_bound(&self.binding, &self.partial, &request)
+    }
+
+    fn invoke_async(
+        &self,
+        invocation: &bmux_plugin_runtime::InvocationScope,
+        request: bmux_plugin_sdk::HostServiceOwnedRequest,
+    ) -> bmux_plugin_sdk::definition::PluginFuture<'static, bmux_plugin_sdk::Result<Vec<u8>>> {
+        // Admission happens before scheduling, under the same runtime protocol as closure.
+        let admission = self.admit(invocation, &request.as_request());
+        let host: Arc<dyn bcode_plugin_sdk::InvocationHost> = self.host.clone();
+        let cancellation = self.binding.context.cancellation.clone();
+        Box::pin(async move {
+            let _admission = admission?;
+            if !invocation_services::serves(&request.interface) {
+                // These operations block until the host answers; they never run on the
+                // thread that polls the plugin.
+                return Err(protocol("this invocation service is synchronous"));
+            }
+            tokio::select! {
+                biased;
+                // A completed answer is authoritative even when cancellation arrived with it.
+                answer = invocation_services::serve(host, request) => answer,
+                () = cancellation.cancelled() => {
+                    Err(bmux_plugin_sdk::PluginError::InvocationCancelled)
+                }
+            }
+        })
     }
 }
 enum Joined {
@@ -89,50 +222,12 @@ fn join_artifact_part(
     }))
 }
 
+/// Answer one admitted synchronous call.
 fn dispatch_bound(
     binding: &Binding,
     partial: &PartialArtifact,
-    invocation: &bmux_plugin_runtime::InvocationScope,
     request: &bmux_plugin_sdk::HostServiceRequest<'_>,
 ) -> bmux_plugin_sdk::Result<Vec<u8>> {
-    if invocation.runtime_id() != binding.runtime
-        || invocation.instance_id() != binding.instance
-        || invocation.id() != binding.invocation
-        || invocation
-            .activation_id()
-            .map_err(|_| protocol("invocation activation unavailable"))?
-            != binding.activation
-        || request.capability != invocation_host::CAPABILITY
-        || request.payload.len() > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES
-        || (request.interface != invocation_host::contract::INTERFACE_ID_STR
-            && request.interface != invocation_host::credential_contract::INTERFACE_ID_STR)
-    {
-        return Err(protocol("invocation host authority mismatch"));
-    }
-    let _admission = invocation
-        .try_admit()
-        .map_err(|_| protocol("invocation host is closed"))?;
-    if binding.context.cancellation.is_cancelled() {
-        return Err(bmux_plugin_sdk::PluginError::InvocationCancelled);
-    }
-    if request.kind != bmux_plugin_sdk::ServiceKind::Command {
-        return Err(protocol("invocation host requires command semantics"));
-    }
-    if request.interface == invocation_host::credential_contract::INTERFACE_ID_STR {
-        if request.operation != invocation_host::credential_contract::OP_READ.as_str() {
-            return Err(protocol("invalid invocation credential operation"));
-        }
-        let selection = invocation_host::decode_credential_request(request.payload)
-            .ok_or_else(|| protocol("invalid invocation credential selection"))?;
-        // The host's invocation bridge admits the selection and bounds reads; any
-        // refusal fails closed without detail.
-        let credential = binding
-            .context
-            .credential(&selection)
-            .map_err(|_| protocol("invocation credential unavailable"))?;
-        return invocation_host::credential_response(&credential)
-            .map_err(|_| protocol("invocation credential encoding failed"));
-    }
     if request.operation == invocation_host::contract::OP_INVOCATION_CONTEXT.as_str() {
         if !invocation_host::is_context_request(request.payload) {
             return Err(protocol("unexpected invocation context payload"));
@@ -191,7 +286,7 @@ impl ExtensionDispatch {
             .map_err(|_| protocol("selected extension invocation closed"))
     }
 }
-impl bmux_plugin_sdk::HostServiceDispatch for ExtensionDispatch {
+impl HostServiceDispatch for ExtensionDispatch {
     fn open_retained_host_v2(
         &self,
         invocation: &bmux_plugin_runtime::InvocationScope,
@@ -241,7 +336,6 @@ fn protocol(details: &str) -> bmux_plugin_sdk::PluginError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bmux_plugin_sdk::HostServiceDispatch;
 
     fn context(label: &str) -> bcode_plugin_sdk::NativeServiceContext {
         bcode_plugin_sdk::NativeServiceContext {
@@ -264,6 +358,7 @@ mod tests {
             events: bcode_plugin_sdk::ServiceEventEmitter::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
             bridge: bcode_plugin_sdk::ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         }
     }
@@ -286,13 +381,16 @@ mod tests {
         invocation: &bmux_plugin_runtime::InvocationScope,
         context: bcode_plugin_sdk::NativeServiceContext,
     ) -> InvocationDispatch {
-        InvocationDispatch::new(Binding {
-            runtime: invocation.runtime_id(),
-            instance: invocation.instance_id(),
-            activation: invocation.activation_id().expect("activation"),
-            invocation: invocation.id(),
-            context,
-        })
+        InvocationDispatch::new(
+            Binding {
+                runtime: invocation.runtime_id(),
+                instance: invocation.instance_id(),
+                activation: invocation.activation_id().expect("activation"),
+                invocation: invocation.id(),
+                context,
+            },
+            HostAuthority::default(),
+        )
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -451,8 +549,6 @@ mod tests {
                 ))
             };
             let mut state = crate::ServiceBridgeCallbackState {
-                credentials: None,
-                credential_reads: 0,
                 on_bridge: &mut handler,
                 cancellation,
             };
@@ -604,5 +700,161 @@ mod tests {
         instance.close().expect("instance close");
         runtime.block_on(instance.drain()).expect("instance drain");
         instance.finish().expect("instance retire");
+    }
+
+    fn credential_call(
+        selection: &PluginCredentialSelection,
+    ) -> bmux_plugin_sdk::HostServiceOwnedRequest {
+        use invocation_host::credential_contract as credential;
+        bmux_plugin_sdk::HostServiceOwnedRequest::new(
+            invocation_host::CAPABILITY,
+            bmux_plugin_sdk::ServiceKind::Command,
+            credential::INTERFACE_ID_STR,
+            credential::OP_READ.as_str(),
+            bcode_plugin_sdk::endpoint_request_payload::<credential::client::ReadEndpoint>(
+                &credential::client::ReadRequest {
+                    selection: selection.clone(),
+                },
+            )
+            .expect("read frame"),
+        )
+    }
+
+    /// Whether `dispatch` delivers `selection`, and the credential it delivers.
+    async fn read(
+        dispatch: &InvocationDispatch,
+        invocation: &bmux_plugin_runtime::InvocationScope,
+        selection: &PluginCredentialSelection,
+    ) -> bmux_plugin_sdk::Result<Option<String>> {
+        use invocation_host::credential_contract as credential;
+        let frame = dispatch
+            .invoke_async(invocation, credential_call(selection))
+            .await?;
+        let answer = bcode_plugin_sdk::decode_endpoint_response_payload::<
+            credential::client::ReadEndpoint,
+        >(&frame)?;
+        // Neither the answer's nor the credential's text form shows the material.
+        assert!(!format!("{answer:?}").contains("synthetic-secret"));
+        Ok(match answer {
+            credential::CredentialAnswer::Delivered { value } => Some(value),
+            credential::CredentialAnswer::Refused => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn credential_reads_need_the_exact_grant_of_their_own_live_invocation() {
+        let instance = bmux_plugin_runtime::InstanceScope::new(
+            bmux_plugin_runtime::PluginRuntimeScopeId::new(),
+        );
+        let activation = instance
+            .begin_activation(bmux_plugin_runtime::PluginConcurrencyConfig::Concurrent)
+            .expect("activation");
+        activation.mark_active().expect("active");
+        let invocation = activation.begin_invocation().expect("invocation");
+        let sibling = activation.begin_invocation().expect("sibling");
+        let selection = PluginCredentialSelection {
+            instance_id: "selected".into(),
+            provider_id: "test-api".into(),
+            profile: "profile".into(),
+            credential_namespace: "namespace".into(),
+            custody: bcode_provider_auth_models::managed::AuthCustodyMode::VaultManaged,
+            credential_id: "api_key".into(),
+        };
+        let exact = selection.clone();
+        let granted: crate::SensitiveCredentialResolver = Arc::new(move |requested, _| {
+            let granted = requested == exact;
+            Box::pin(async move {
+                if !granted {
+                    return Err(());
+                }
+                SensitiveCredential::new("synthetic-secret".into()).map_err(|_| ())
+            })
+        });
+        let bound = |credentials, context: bcode_plugin_sdk::NativeServiceContext| {
+            let binding = dispatch(&invocation, context).binding;
+            InvocationDispatch::new(binding, HostAuthority { credentials })
+        };
+
+        let host = bound(Some(Arc::clone(&granted)), context("first"));
+        assert_eq!(
+            read(&host, &invocation, &selection).await.expect("answer"),
+            Some("synthetic-secret".to_owned())
+        );
+        let mut other = selection.clone();
+        other.profile = "ungranted".into();
+        assert_eq!(
+            read(&host, &invocation, &other).await.expect("answer"),
+            None
+        );
+        other.profile = "not a name".into();
+        assert_eq!(
+            read(&host, &invocation, &other).await.expect("answer"),
+            None
+        );
+        assert!(
+            read(&host, &sibling, &selection).await.is_err(),
+            "another invocation cannot borrow this one's grant"
+        );
+        assert!(
+            host.invoke(&invocation, credential_call(&selection).as_request())
+                .is_err(),
+            "a read waits for the host, so it has no synchronous route"
+        );
+        let mut oversized = credential_call(&selection);
+        oversized.payload.resize(8193, 0);
+        assert!(host.invoke_async(&invocation, oversized).await.is_err());
+
+        let host = bound(None, context("undeclared"));
+        assert_eq!(
+            read(&host, &invocation, &selection).await.expect("answer"),
+            None
+        );
+
+        // Cancelled by the time the host resolved it: the material is withheld.
+        let revoked = context("revoked");
+        let cancellation = revoked.cancellation.clone();
+        let host = bound(
+            Some(Arc::new(move |_, _| {
+                cancellation.cancel();
+                Box::pin(async {
+                    SensitiveCredential::new("synthetic-secret".into()).map_err(|_| ())
+                })
+            })),
+            revoked,
+        );
+        assert_eq!(
+            read(&host, &invocation, &selection).await.expect("answer"),
+            None
+        );
+        assert!(matches!(
+            read(&host, &invocation, &selection).await,
+            Err(bmux_plugin_sdk::PluginError::InvocationCancelled)
+        ));
+
+        for scope in [invocation, sibling] {
+            scope.close().expect("close");
+            scope.drain().await.expect("drain");
+            scope.finish().expect("finish");
+        }
+        activation.close().expect("close activation");
+        activation.drain().await.expect("drain activation");
+        activation.finish().expect("finish activation");
+        instance.close().expect("close instance");
+        instance.drain().await.expect("drain instance");
+        instance.finish().expect("finish instance");
+    }
+
+    #[test]
+    fn only_a_plugin_declaring_invocation_delivery_is_offered_credentials() {
+        let resolver: crate::SensitiveCredentialResolver =
+            Arc::new(|_, _| Box::pin(std::future::ready(Err(()))));
+        let mut manifest = crate::tests::test_manifest("undeclared");
+        assert!(
+            manifest
+                .admitted_credentials(Some(Arc::clone(&resolver)))
+                .is_none()
+        );
+        manifest.credential_delivery = crate::PluginCredentialDelivery::Invocation;
+        assert!(manifest.admitted_credentials(Some(resolver)).is_some());
     }
 }

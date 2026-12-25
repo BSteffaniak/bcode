@@ -81,8 +81,8 @@ impl Default for ApiBilling {
 
 /// The credential the host admits for one invocation.
 ///
-/// Read from the host before the operation reaches the plugin's runtime: the host answers
-/// synchronously, and the readers of other sessions share that runtime.
+/// Read from the host before the operation reaches the plugin's runtime, which the readers of
+/// other sessions share.
 pub struct InvocationCredential {
     delivered: Option<(
         bcode_plugin_sdk::PluginCredentialSelection,
@@ -95,21 +95,22 @@ impl InvocationCredential {
     /// Ask the host for the credential `selected` names, if its billing route has one.
     ///
     /// A refusal is kept and reported by the launch that needs the credential.
-    pub fn read(
+    pub async fn read(
         context: &bcode_plugin_sdk::NativeServiceContext,
         selected: &InstanceConfig,
         instance: &HarnessInstance,
     ) -> Self {
-        let delivered = selected
-            .credential_selection(instance)
-            .ok()
-            .flatten()
-            .map(|selection| {
+        let delivered = match selected.credential_selection(instance) {
+            Ok(Some(selection)) => {
                 let credential = context
+                    .host
                     .credential(&selection)
+                    .await
                     .map_err(|_| HarnessFailure::Authentication);
-                (selection, credential)
-            });
+                Some((selection, credential))
+            }
+            _ => None,
+        };
         Self {
             delivered,
             cancellation: context.cancellation.clone(),

@@ -667,6 +667,7 @@ mod tests {
             events: bcode_plugin_sdk::ServiceEventEmitter::default(),
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
             bridge: bcode_plugin_sdk::ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         }
     }
@@ -686,16 +687,20 @@ mod tests {
                     panic!("shared");
                 };
                 instance
-                    .invoke(context(), |context, _, _| {
-                        started_tx.send(()).expect("started");
-                        assert!(
-                            context
-                                .cancellation
-                                .wait_cancelled(std::time::Duration::from_secs(2))
-                        );
-                        cancelled_tx.send(()).expect("cancelled");
-                        release_rx.recv().expect("delayed cleanup release");
-                    })
+                    .invoke(
+                        context(),
+                        &crate::shared_invocation_host::HostAuthority::default(),
+                        |context, _, _| {
+                            started_tx.send(()).expect("started");
+                            assert!(
+                                context
+                                    .cancellation
+                                    .wait_cancelled(std::time::Duration::from_secs(2))
+                            );
+                            cancelled_tx.send(()).expect("cancelled");
+                            release_rx.recv().expect("delayed cleanup release");
+                        },
+                    )
                     .expect("settlement");
             });
             started_rx.recv().expect("admitted");
@@ -733,7 +738,11 @@ mod tests {
         let crate::LoadedPluginBackend::Shared(instance) = &plugin.backend else {
             panic!("shared");
         };
-        let result: Result<(), _> = instance.invoke(context(), |_, _, _| panic!("author panic"));
+        let result: Result<(), _> = instance.invoke(
+            context(),
+            &crate::shared_invocation_host::HostAuthority::default(),
+            |_, _, _| panic!("author panic"),
+        );
         assert!(result.is_err());
         assert_ne!(plugin.shared_failure_details(), Vec::<String>::new());
         plugin

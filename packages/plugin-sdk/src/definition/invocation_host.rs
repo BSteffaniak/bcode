@@ -266,67 +266,7 @@ pub fn decode_outcome(payload: &[u8]) -> bmux_plugin_sdk::Result<ProductHostOutc
     )
 }
 
-/// The `invocation-credential` `read` request frame for `selection`.
-///
-/// # Errors
-///
-/// Returns an error when the frame cannot be encoded.
-pub fn credential_request(
-    selection: &crate::PluginCredentialSelection,
-) -> bmux_plugin_sdk::Result<Vec<u8>> {
-    crate::endpoint_request_payload::<credential_contract::client::ReadEndpoint>(
-        &credential_contract::client::ReadRequest {
-            selection: serde_json::to_value(selection).map_err(|error| json_error(&error))?,
-        },
-    )
-}
-
-/// Read an `invocation-credential` `read` request frame; `None` when `payload` is not the
-/// frame or its selection is not a valid [`crate::PluginCredentialSelection`].
-#[must_use]
-pub fn decode_credential_request(payload: &[u8]) -> Option<crate::PluginCredentialSelection> {
-    let call = crate::decode_endpoint_request_payload::<credential_contract::client::ReadEndpoint>(
-        payload,
-    )
-    .ok()?;
-    let selection: crate::PluginCredentialSelection =
-        serde_json::from_value(call.selection).ok()?;
-    selection.validate().ok()?;
-    Some(selection)
-}
-
-/// The `read` response frame carrying `credential`.
-///
-/// # Errors
-///
-/// Returns an error when the frame cannot be encoded.
-pub fn credential_response(
-    credential: &crate::SensitiveCredential,
-) -> bmux_plugin_sdk::Result<Vec<u8>> {
-    let mut response = credential_contract::Credential {
-        value: credential.expose().to_owned(),
-    };
-    let frame = response_frame(&response);
-    zeroize::Zeroize::zeroize(&mut response.value);
-    frame
-}
-
-/// Read a `read` response frame. The frame bytes are left to the caller to clear.
-///
-/// # Errors
-///
-/// Fails closed when `payload` is not the frame or its material is not a valid credential.
-pub fn decode_credential(
-    payload: &[u8],
-) -> Result<crate::SensitiveCredential, crate::PluginCredentialError> {
-    let credential = crate::decode_endpoint_response_payload::<
-        credential_contract::client::ReadEndpoint,
-    >(payload)
-    .map_err(|_| crate::PluginCredentialError::Unavailable)?;
-    crate::SensitiveCredential::new(credential.value)
-}
-
-fn response_frame(response: &impl serde::Serialize) -> bmux_plugin_sdk::Result<Vec<u8>> {
+pub(super) fn response_frame(response: &impl serde::Serialize) -> bmux_plugin_sdk::Result<Vec<u8>> {
     bmux_plugin_sdk::encode_service_message(response)
         .map(|payload| bmux_plugin_sdk::service_contract::encode_response(&payload))
 }

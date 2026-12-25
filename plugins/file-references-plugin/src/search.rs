@@ -516,6 +516,7 @@ mod tests {
                 std::ptr::null_mut(),
                 ServiceCancellation::default(),
             ),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: TransientProgressLimits::default(),
         };
         let result = search(&context, &request).unwrap();
@@ -526,6 +527,7 @@ mod tests {
         );
         let unbound = NativeServiceContext {
             bridge: ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
             ..context
         };
         assert!(search(&unbound, &request).is_err());

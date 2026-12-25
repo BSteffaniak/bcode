@@ -589,6 +589,7 @@ mod tests {
                     std::ptr::from_ref(&callback).cast_mut().cast(),
                     bcode_plugin_sdk::ServiceCancellation::default(),
                 ),
+                host: bcode_plugin_sdk::InvocationHostPort::default(),
                 transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
             };
             let decoded = categorize(&context, request);

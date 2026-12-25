@@ -1,6 +1,7 @@
-id      = "example.hello"
-name    = "Hello Example Plugin"
-version = "0.0.1"
+credential_delivery = "invocation"
+id                  = "example.hello"
+name                = "Hello Example Plugin"
+version             = "0.0.1"
 
 [[tui_surfaces]]
 description = "One real surface for selected native and portable frontend parity"

@@ -749,6 +749,7 @@ fn authorized_service_invocation_returns_only_paths() {
             std::ptr::from_ref(&grant).cast_mut().cast(),
             cancellation,
         ),
+        host: bcode_plugin_sdk::InvocationHostPort::default(),
         transient_progress_limits: TransientProgressLimits::default(),
     };
     let response = searched(&context);
@@ -837,6 +838,7 @@ fn missing_bridge_and_caller_supplied_root_fail_closed() {
         events: ServiceEventEmitter::default(),
         cancellation: ServiceCancellation::default(),
         bridge: ServiceBridge::default(),
+        host: bcode_plugin_sdk::InvocationHostPort::default(),
         transient_progress_limits: TransientProgressLimits::default(),
     };
     assert_eq!(

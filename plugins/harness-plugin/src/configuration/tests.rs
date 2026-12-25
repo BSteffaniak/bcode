@@ -54,6 +54,7 @@ pub(super) fn context(config: Value) -> NativeServiceContext {
         events: ServiceEventEmitter::default(),
         cancellation: ServiceCancellation::default(),
         bridge: ServiceBridge::default(),
+        host: bcode_plugin_sdk::InvocationHostPort::default(),
         transient_progress_limits: TransientProgressLimits::default(),
     }
 }

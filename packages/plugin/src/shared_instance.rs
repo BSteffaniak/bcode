@@ -797,6 +797,7 @@ impl SharedInstance {
     pub(super) fn invoke<R>(
         &self,
         context: bcode_plugin_sdk::NativeServiceContext,
+        authority: &super::shared_invocation_host::HostAuthority,
         work: impl FnOnce(
             bcode_plugin_sdk::NativeServiceContext,
             &InvocationScope,
@@ -856,7 +857,7 @@ impl SharedInstance {
                 return Err(error(&id, "invocation_cancelled_before_effects"));
             }
             Ok(work(context, &invocation, &|context| {
-                self.run_service(&implementation, &invocation, context)
+                self.run_service(&implementation, &invocation, context, authority.clone())
             }))
         }));
         self.state
@@ -884,6 +885,7 @@ impl SharedInstance {
         implementation: &Arc<dyn PluginInstance>,
         invocation: &InvocationScope,
         context: bcode_plugin_sdk::NativeServiceContext,
+        authority: super::shared_invocation_host::HostAuthority,
     ) -> Result<bcode_plugin_sdk::ServiceResponse, PluginLoadError> {
         let id = context.plugin_id.clone();
         let cancellation = context.cancellation.link_shared();
@@ -903,11 +905,12 @@ impl SharedInstance {
             invocation: invocation.id(),
             context,
         };
-        let dispatch = super::shared_invocation_host::InvocationDispatch::new(binding);
-        let scope = invocation.clone();
-        let host_services = bmux_plugin_sdk::definition::PluginHostServices::new(move |request| {
-            bmux_plugin_sdk::HostServiceDispatch::invoke(&dispatch, &scope, request)
-        });
+        let host_services = super::shared_invocation_host::bound_services(
+            Arc::new(super::shared_invocation_host::InvocationDispatch::new(
+                binding, authority,
+            )),
+            invocation,
+        );
         let call = PluginCallContext {
             callback_execution: Some(callback_execution),
             invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
@@ -1364,44 +1367,38 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
                 events: bcode_plugin_sdk::ServiceEventEmitter::default(),
                 cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
                 bridge: bcode_plugin_sdk::ServiceBridge::default(),
+                host: bcode_plugin_sdk::InvocationHostPort::default(),
                 transient_progress_limits: self.host.progress_limits,
             };
 
-            Self::invoke(self, context, |_, invocation, _| {
-                let dispatch = Arc::new(super::shared_invocation_host::ExtensionDispatch {
-                    invocation: invocation.clone(),
-                    services,
-                });
-                let asynchronous = dispatch.clone();
-                let async_scope = invocation.clone();
-                let bound = invocation.clone();
-                let host = bmux_plugin_sdk::definition::PluginHostServices::new(move |request| {
-                    bmux_plugin_sdk::HostServiceDispatch::invoke(dispatch.as_ref(), &bound, request)
-                })
-                .with_async(move |request| {
-                    bmux_plugin_sdk::HostServiceDispatch::invoke_async(
-                        asynchronous.as_ref(),
-                        &async_scope,
-                        request,
-                    )
-                });
-                let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
-                let callback_execution = self
-                    .callback_context(invocation, cancellation.clone())
-                    .map_err(|_| {
-                        bmux_plugin_sdk::PluginCommandError::unavailable(
-                            "callback authority unavailable",
-                        )
-                    })?;
-                let call = PluginCallContext {
-                    callback_execution: Some(callback_execution),
-                    invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
-                    cancellation,
-                    host_services: Some(host),
-                };
-                self.host
-                    .drive(implementation.extension(call, contract, payload))
-            })
+            Self::invoke(
+                self,
+                context,
+                &super::shared_invocation_host::HostAuthority::default(),
+                |_, invocation, _| {
+                    let dispatch = Arc::new(super::shared_invocation_host::ExtensionDispatch {
+                        invocation: invocation.clone(),
+                        services,
+                    });
+                    let host = super::shared_invocation_host::bound_services(dispatch, invocation);
+                    let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
+                    let callback_execution = self
+                        .callback_context(invocation, cancellation.clone())
+                        .map_err(|_| {
+                            bmux_plugin_sdk::PluginCommandError::unavailable(
+                                "callback authority unavailable",
+                            )
+                        })?;
+                    let call = PluginCallContext {
+                        callback_execution: Some(callback_execution),
+                        invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
+                        cancellation,
+                        host_services: Some(host),
+                    };
+                    self.host
+                        .drive(implementation.extension(call, contract, payload))
+                },
+            )
             .map_err(|_| {
                 bmux_plugin_sdk::PluginCommandError::unavailable(
                     "selected extension execution failed",
@@ -1439,27 +1436,33 @@ impl bcode_plugin_sdk::definition::ProductExtensionPort for SharedInstance {
                 events: bcode_plugin_sdk::ServiceEventEmitter::default(),
                 cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
                 bridge: bcode_plugin_sdk::ServiceBridge::default(),
+                host: bcode_plugin_sdk::InvocationHostPort::default(),
                 transient_progress_limits: self.host.progress_limits,
             };
 
-            Self::invoke(self, context, |_, invocation, _| {
-                let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
-                let callback_execution = self
-                    .callback_context(invocation, cancellation.clone())
-                    .map_err(|_| {
-                        bmux_plugin_sdk::PluginCommandError::unavailable(
-                            "callback authority unavailable",
-                        )
-                    })?;
-                let call = PluginCallContext {
-                    callback_execution: Some(callback_execution),
-                    invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
-                    cancellation,
-                    host_services: Some(self.bound_host_services()),
-                };
-                self.host
-                    .drive(implementation.extension(call, contract, payload))
-            })
+            Self::invoke(
+                self,
+                context,
+                &super::shared_invocation_host::HostAuthority::default(),
+                |_, invocation, _| {
+                    let cancellation = bmux_plugin_sdk::ServiceCancellation::new();
+                    let callback_execution = self
+                        .callback_context(invocation, cancellation.clone())
+                        .map_err(|_| {
+                            bmux_plugin_sdk::PluginCommandError::unavailable(
+                                "callback authority unavailable",
+                            )
+                        })?;
+                    let call = PluginCallContext {
+                        callback_execution: Some(callback_execution),
+                        invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
+                        cancellation,
+                        host_services: Some(self.bound_host_services()),
+                    };
+                    self.host
+                        .drive(implementation.extension(call, contract, payload))
+                },
+            )
             .map_err(|_| {
                 bmux_plugin_sdk::PluginCommandError::unavailable(
                     "selected extension execution failed",
