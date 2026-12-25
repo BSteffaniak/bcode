@@ -313,33 +313,18 @@ fn stable_usefulness_partition_retains_each_band_and_protected_slots() {
 }
 
 #[test]
-fn actual_service_dispatch_roundtrip_supports_both_features() {
-    use bcode_plugin_sdk::advisory_selection::skills_contract::client;
+fn the_service_prepares_and_applies_both_features() {
+    use bcode_plugin_sdk::advisory_selection::skills_contract;
     for purpose in [Purpose::Context, Purpose::Recommendations] {
         let input = selection(purpose);
-        let prepare_request = bcode_plugin_sdk::endpoint_request::<client::PrepareEndpoint>(
-            &client::PrepareRequest {
-                request: input.clone(),
-            },
-        )
-        .unwrap();
-        let prepared = crate::selection_service(&prepare_request);
-        let prepared =
-            bcode_plugin_sdk::decode_endpoint_response::<client::PrepareEndpoint>(&prepared)
-                .unwrap();
+        let prepared = crate::prepare_selection(input.clone()).unwrap();
         assert!(prepared.judgement.is_some());
         let advice = advice(input, 0.1, 0.9);
-        let request =
-            bcode_plugin_sdk::endpoint_request::<client::ApplyEndpoint>(&client::ApplyRequest {
-                request: bcode_plugin_sdk::advisory_selection::skills_contract::ApplyRequest {
-                    selection: advice.selection,
-                    judgement: advice.judgement.into(),
-                },
-            })
-            .unwrap();
-        let result = crate::selection_service(&request);
-        let result =
-            bcode_plugin_sdk::decode_endpoint_response::<client::ApplyEndpoint>(&result).unwrap();
+        let result = crate::apply_selection(skills_contract::ApplyRequest {
+            selection: advice.selection,
+            judgement: advice.judgement.into(),
+        })
+        .unwrap();
         assert_eq!(result.ordered_ids, ["high", "explicit", "low"]);
     }
 }

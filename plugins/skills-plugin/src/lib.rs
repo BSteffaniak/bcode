@@ -15,15 +15,18 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
+use bcode_command::contract::v1::Commands;
 use bcode_command::{
-    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    CommandAction, CommandContribution, CommandEffect, CommandList, CommandOwner, CommandSurface,
     InvokeCommandRequest, InvokeCommandResponse,
 };
 use bcode_model::judgement::OptionalResponse;
-use bcode_plugin_sdk::advisory_selection::{context_contract, skills_contract};
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::activation;
+use bcode_plugin_sdk::advisory_selection::context_contract::{self, v1::ContextSelection};
+use bcode_plugin_sdk::advisory_selection::skills_contract::{self, v1::SkillsSelection};
 use bcode_skill::{SkillRegistry, SkillRegistryOptions, SkillSourceRoot};
 use bcode_skill_models::SkillSourceKind;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::composition::{Column, TextBlock};
 use bmux_tui::event::Event;
@@ -38,58 +41,176 @@ use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy, TextView
 #[derive(Default)]
 pub struct SkillsPlugin;
 
-impl RustPlugin for SkillsPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
-    }
-
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        for command in skills_palette_command_contributions() {
-            registrar
-                .register(&command)
-                .map_err(|error| PluginError::failed(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == context_contract::INTERFACE_ID_STR {
-            return context_selection_service(&context.request);
-        }
-        if context.request.interface_id == skills_contract::INTERFACE_ID_STR {
-            return selection_service(&context.request);
-        }
-        if !command_service::is_command_request(&context.request) {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported skills plugin service interface",
-            );
-        }
-        invoke_command_service(&context.request)
+impl Plugin for SkillsPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn Commands>()
+            .provide::<dyn SkillsSelection>()
+            .provide::<dyn ContextSelection>()
+            .extend::<activation::point::Point>();
     }
 }
 
-fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
-        return ServiceResponse::error(
+/// The skill palette commands, contributed when the plugin activates.
+impl activation::point::Behavior for SkillsPlugin {
+    fn contributions(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
+        std::future::ready(activation::contributions(
+            &skills_palette_command_contributions(),
+            &[],
+        ))
+    }
+}
+
+impl Commands for SkillsPlugin {
+    fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
+        std::future::ready(Err(author::Error::service(
             "unsupported_operation",
-            "unsupported skills command operation",
-        );
+            "skill commands are contributed, not listed",
+        )))
     }
-    let Ok(request) = command_service::decode_invoke(request) else {
-        return ServiceResponse::error(
-            "invalid_request",
-            "invalid skills command invocation request",
-        );
-    };
-    match request.command_id.as_str() {
-        "skills.list" | "skills.active" => command_route_response(&request),
-        _ => ServiceResponse::error("unknown_command", "unknown skills command"),
+
+    fn invoke(
+        &self,
+        _cx: &Call,
+        request: InvokeCommandRequest,
+    ) -> impl Future<Output = author::Result<InvokeCommandResponse>> + Send {
+        std::future::ready(match request.command_id.as_str() {
+            "skills.list" | "skills.active" => Ok(open_surface(&request)),
+            _ => Err(author::Error::service(
+                "unknown_command",
+                "unknown skills command",
+            )),
+        })
     }
 }
 
-fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
-    command_service::respond(&InvokeCommandResponse {
+impl SkillsSelection for SkillsPlugin {
+    fn prepare(
+        &self,
+        _cx: &Call,
+        request: skills_contract::SelectionRequest,
+    ) -> impl Future<Output = author::Result<skills_contract::PreparedSelection>> + Send {
+        std::future::ready(prepare_selection(request))
+    }
+
+    fn apply(
+        &self,
+        _cx: &Call,
+        request: skills_contract::ApplyRequest,
+    ) -> impl Future<Output = author::Result<skills_contract::SelectionResult>> + Send {
+        std::future::ready(apply_selection(request))
+    }
+}
+
+impl ContextSelection for SkillsPlugin {
+    fn prepare(
+        &self,
+        _cx: &Call,
+        request: context_contract::SelectionRequest,
+    ) -> impl Future<Output = author::Result<context_contract::PreparedSelection>> + Send {
+        std::future::ready(prepare_context_selection(request))
+    }
+
+    fn apply(
+        &self,
+        _cx: &Call,
+        request: context_contract::ApplyRequest,
+    ) -> impl Future<Output = author::Result<context_contract::SelectionResult>> + Send {
+        std::future::ready(apply_context_selection(request))
+    }
+}
+
+/// Largest `skills-selection/v1` request frame served.
+const MAX_SELECTION_BYTES: usize = 96 * 1024;
+/// Largest `context-selection/v1` request frame served.
+const MAX_CONTEXT_SELECTION_BYTES: usize = 128 * 1024;
+
+/// Refuse a request whose frame takes more than `limit` bytes, before looking at its
+/// candidates.
+fn admit<E>(request: &E::Request, limit: usize, refusal: &str) -> author::Result<()>
+where
+    E: bcode_plugin_sdk::TypedServiceEndpoint,
+{
+    let within = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
+        .is_ok_and(|frame| frame.len() <= limit);
+    if within {
+        Ok(())
+    } else {
+        Err(author::Error::service("invalid_request", refusal))
+    }
+}
+
+fn prepare_selection(
+    request: skills_contract::SelectionRequest,
+) -> author::Result<skills_contract::PreparedSelection> {
+    let call = skills_contract::client::PrepareRequest { request };
+    admit::<skills_contract::client::PrepareEndpoint>(
+        &call,
+        MAX_SELECTION_BYTES,
+        "selection input exceeds size limit",
+    )?;
+    Ok(skills_contract::PreparedSelection {
+        judgement: selection::prepare(&call.request).judgement.map(Into::into),
+    })
+}
+
+fn apply_selection(
+    request: skills_contract::ApplyRequest,
+) -> author::Result<skills_contract::SelectionResult> {
+    let call = skills_contract::client::ApplyRequest { request };
+    admit::<skills_contract::client::ApplyEndpoint>(
+        &call,
+        MAX_SELECTION_BYTES,
+        "selection input exceeds size limit",
+    )?;
+    let judgement = OptionalResponse::try_from(call.request.judgement).map_err(|_| {
+        author::Error::service("invalid_request", "invalid selection result request")
+    })?;
+    Ok(selection::apply(&selection::ApplyRequest {
+        selection: call.request.selection,
+        judgement,
+    }))
+}
+
+fn prepare_context_selection(
+    request: context_contract::SelectionRequest,
+) -> author::Result<context_contract::PreparedSelection> {
+    let call = context_contract::client::PrepareRequest { request };
+    admit::<context_contract::client::PrepareEndpoint>(
+        &call,
+        MAX_CONTEXT_SELECTION_BYTES,
+        "context selection input exceeds size limit",
+    )?;
+    Ok(context_contract::PreparedSelection {
+        judgement: context_selection::prepare(&call.request)
+            .judgement
+            .map(Into::into),
+    })
+}
+
+fn apply_context_selection(
+    request: context_contract::ApplyRequest,
+) -> author::Result<context_contract::SelectionResult> {
+    let call = context_contract::client::ApplyRequest { request };
+    admit::<context_contract::client::ApplyEndpoint>(
+        &call,
+        MAX_CONTEXT_SELECTION_BYTES,
+        "context selection input exceeds size limit",
+    )?;
+    let judgement = OptionalResponse::try_from(call.request.judgement).map_err(|_| {
+        author::Error::service("invalid_request", "invalid context selection advice")
+    })?;
+    Ok(context_selection::apply(&context_selection::ApplyRequest {
+        selection: call.request.selection,
+        judgement,
+    }))
+}
+
+/// Open the surface the command is named after.
+fn open_surface(request: &InvokeCommandRequest) -> InvokeCommandResponse {
+    InvokeCommandResponse {
         success: true,
         message: None,
         updated_model: None,
@@ -100,7 +221,7 @@ fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
             instance_id: request.command_id.clone(),
             options: serde_json::to_value(&request.args).unwrap_or(serde_json::Value::Null),
         }],
-    })
+    }
 }
 
 fn skills_palette_command_contributions() -> Vec<CommandContribution> {
@@ -137,85 +258,6 @@ fn skills_command(id: &str, title: &str, description: &str) -> CommandContributi
     }
 }
 
-fn context_selection_service(request: &ServiceRequest) -> ServiceResponse {
-    use context_contract::client;
-    if request.payload.len() > 128 * 1024 {
-        return ServiceResponse::error(
-            "invalid_request",
-            "context selection input exceeds size limit",
-        );
-    }
-    if request.operation == context_contract::OP_PREPARE.as_str() {
-        return answer::<client::PrepareEndpoint>(request, |call| {
-            Ok(context_contract::PreparedSelection {
-                judgement: context_selection::prepare(&call.request)
-                    .judgement
-                    .map(Into::into),
-            })
-        });
-    }
-    if request.operation == context_contract::OP_APPLY.as_str() {
-        return answer::<client::ApplyEndpoint>(request, |call| {
-            let selection = call.request.selection;
-            let judgement = OptionalResponse::try_from(call.request.judgement).map_err(|_| {
-                ServiceResponse::error("invalid_request", "invalid context selection advice")
-            })?;
-            Ok(context_selection::apply(&context_selection::ApplyRequest {
-                selection,
-                judgement,
-            }))
-        });
-    }
-    ServiceResponse::error(
-        "unsupported_operation",
-        "unknown context selection operation",
-    )
-}
-
-fn selection_service(request: &ServiceRequest) -> ServiceResponse {
-    use skills_contract::client;
-    // Bound decoding before accepting caller-provided strings or candidate collections.
-    if request.payload.len() > 96 * 1024 {
-        return ServiceResponse::error("invalid_request", "selection input exceeds size limit");
-    }
-    if request.operation == skills_contract::OP_PREPARE.as_str() {
-        return answer::<client::PrepareEndpoint>(request, |call| {
-            Ok(skills_contract::PreparedSelection {
-                judgement: selection::prepare(&call.request).judgement.map(Into::into),
-            })
-        });
-    }
-    if request.operation == skills_contract::OP_APPLY.as_str() {
-        return answer::<client::ApplyEndpoint>(request, |call| {
-            let selection = call.request.selection;
-            let judgement = OptionalResponse::try_from(call.request.judgement).map_err(|_| {
-                ServiceResponse::error("invalid_request", "invalid selection result request")
-            })?;
-            Ok(selection::apply(&selection::ApplyRequest {
-                selection,
-                judgement,
-            }))
-        });
-    }
-    ServiceResponse::error("unsupported_operation", "unknown selection operation")
-}
-
-/// Answer one selection call with its checked response frame.
-fn answer<E>(
-    request: &ServiceRequest,
-    respond: impl FnOnce(E::Request) -> Result<E::Response, ServiceResponse>,
-) -> ServiceResponse
-where
-    E: bcode_plugin_sdk::TypedServiceEndpoint,
-    E::Request: serde::de::DeserializeOwned,
-    E::Response: serde::Serialize,
-{
-    match bcode_plugin_sdk::decode_endpoint_request::<E>(request).and_then(respond) {
-        Ok(response) => bcode_plugin_sdk::endpoint_response::<E>(&response),
-        Err(error) => error,
-    }
-}
-
 #[cfg(test)]
 mod shared_definition_tests {
     #[test]
@@ -233,38 +275,35 @@ mod shared_definition_tests {
     }
 }
 
-/// Component capabilities retained by the same shared plugin instance.
-#[must_use]
-pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+/// The plugin's command line and terminal surfaces.
+fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli_registration()),
         frontend: Some(skills_tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
-    .with_service_contract(bcode_plugin_sdk::advisory_selection::skills_service_contract())
-    .with_service_contract(bcode_plugin_sdk::advisory_selection::context_service_contract())
 }
 
-bcode_plugin_sdk::define_plugin!(
-    serial SkillsPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+// Identity and service declarations come from the embedded manifest only.
+bcode_plugin_sdk::declared_plugin!(
+    SkillsPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            skills_contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_sdk::advisory_selection::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            context_contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_sdk::advisory_selection::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );
-/// Bind host-authorized invocation capabilities to the shared definition.
-#[must_use]
-pub fn plugin_definition_with_host(
-    host: impl Fn(
-        bcode_plugin_sdk::definition::PluginCreateContext,
-    ) -> std::sync::Arc<dyn bcode_plugin_sdk::definition::ProductInvocationHost>
-    + Send
-    + Sync
-    + 'static,
-) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_registrations::<SkillsPlugin>(
-        plugin_definition().metadata,
-        product_registrations(),
-        host,
-    )
-}
 
 #[must_use]
 pub fn skills_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
@@ -654,33 +693,66 @@ mod tests {
     }
 
     #[test]
-    fn skills_plugin_registers_palette_commands_from_plugin_code() {
-        extern "C" fn register_command(
-            payload: *const u8,
-            payload_len: usize,
-            user_data: *mut std::ffi::c_void,
-        ) {
-            assert!(!payload.is_null());
-            assert!(!user_data.is_null());
-            let bytes = unsafe { std::slice::from_raw_parts(payload, payload_len) };
-            let contribution = serde_json::from_slice::<CommandContribution>(bytes)
-                .expect("command contribution should decode");
-            let registry = unsafe { &mut *(user_data.cast::<bcode_command::CommandRegistry>()) };
-            registry.register(contribution);
-        }
-
-        let mut plugin = SkillsPlugin;
+    fn contributes_its_palette_commands() {
         let mut registry = bcode_command::CommandRegistry::new();
-        plugin
-            .register_commands(CommandRegistrar::new(
-                Some(register_command),
-                std::ptr::from_mut(&mut registry).cast::<std::ffi::c_void>(),
-            ))
-            .expect("skills plugin should register commands");
-
+        for command in skills_palette_command_contributions() {
+            registry.register(command);
+        }
         let commands = registry.commands_for_surface(&CommandSurface::Palette);
-
         assert!(commands.iter().any(|command| command.id == "skills.list"));
         assert!(commands.iter().any(|command| command.id == "skills.active"));
+    }
+
+    #[test]
+    fn oversized_selections_are_refused_before_they_are_considered() {
+        let candidate = |bytes| skills_contract::Candidate {
+            id: "one".into(),
+            description: "d".repeat(bytes),
+            protected: false,
+        };
+        let request = |bytes| skills_contract::SelectionRequest {
+            purpose: skills_contract::Purpose::Context,
+            task: "task".into(),
+            candidates: vec![candidate(bytes)],
+        };
+        let advice = || {
+            OptionalResponse {
+                observation: None,
+                response: None,
+            }
+            .into()
+        };
+        assert!(prepare_selection(request(MAX_SELECTION_BYTES / 2)).is_ok());
+        for refused in [
+            prepare_selection(request(MAX_SELECTION_BYTES)).map(drop),
+            apply_selection(skills_contract::ApplyRequest {
+                selection: request(MAX_SELECTION_BYTES),
+                judgement: advice(),
+            })
+            .map(drop),
+        ] {
+            let error = refused.unwrap_err();
+            assert_eq!(error.service_code(), Some("invalid_request"));
+            assert!(error.to_string().contains("exceeds size limit"), "{error}");
+        }
+
+        let request = |bytes| context_contract::SelectionRequest {
+            task: "t".repeat(bytes),
+            candidates: Vec::new(),
+            budget_bytes: None,
+        };
+        assert!(prepare_context_selection(request(MAX_CONTEXT_SELECTION_BYTES / 2)).is_ok());
+        for refused in [
+            prepare_context_selection(request(MAX_CONTEXT_SELECTION_BYTES)).map(drop),
+            apply_context_selection(context_contract::ApplyRequest {
+                selection: request(MAX_CONTEXT_SELECTION_BYTES),
+                judgement: advice(),
+            })
+            .map(drop),
+        ] {
+            let error = refused.unwrap_err();
+            assert_eq!(error.service_code(), Some("invalid_request"));
+            assert!(error.to_string().contains("exceeds size limit"), "{error}");
+        }
     }
 }
