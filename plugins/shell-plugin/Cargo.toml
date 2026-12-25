@@ -22,37 +22,41 @@ features = ["native"]
 features = ["native", "presentation"]
 
 [dependencies]
-bcode_agent_profile                 = { workspace = true, optional = true }
-bcode_config                        = { workspace = true, optional = true }
-bcode_plugin_models                 = { workspace = true, optional = true }
-bcode_plugin_sdk                    = { workspace = true, optional = true }
-bcode_shell_command_analysis        = { workspace = true, optional = true }
+bcode_agent_profile = { workspace = true, optional = true }
+bcode_config = { workspace = true, optional = true }
+bcode_plugin_models = { workspace = true, optional = true }
+bcode_plugin_sdk = { workspace = true, optional = true }
+bcode_shell_command_analysis = { workspace = true, optional = true }
 bcode_shell_command_analysis_models = { workspace = true, optional = true }
-bcode_tool                          = { workspace = true, optional = true }
-bcode_tui_components                = { workspace = true, optional = true }
-bcode_workflow_models               = { workspace = true, optional = true }
-bmux_keyboard                       = { workspace = true, optional = true }
-bmux_plugin_sdk                     = { workspace = true, optional = true }
-bmux_pty                            = { workspace = true, optional = true }
-bmux_terminal_grid                  = { workspace = true, optional = true }
-bmux_tui                            = { workspace = true, optional = true }
-bmux_tui_components                 = { workspace = true, optional = true }
-dunce                               = { workspace = true, optional = true }
-hex                                 = { workspace = true, optional = true }
-libc                                = { workspace = true, optional = true }
-ruff_formatter                      = { workspace = true, optional = true }
-ruff_python_formatter               = { workspace = true, optional = true }
-serde                               = { workspace = true, features = ["derive", "std"] }
-serde_json                          = { workspace = true }
-sha2                                = { workspace = true, optional = true }
-shuck-ast                           = { workspace = true, optional = true }
-shuck-parser                        = { workspace = true, optional = true }
-tempfile                            = { workspace = true, optional = true }
-tokio                               = { workspace = true, features = ["rt"], optional = true }
-tree-sitter                         = { workspace = true, optional = true }
-tree-sitter-javascript              = { workspace = true, optional = true }
-tree-sitter-python                  = { workspace = true, optional = true }
-url                                 = { workspace = true, optional = true }
+bcode_tool = { workspace = true, optional = true }
+bcode_tui_components = { workspace = true, optional = true }
+bcode_workflow_models = { workspace = true, optional = true }
+bmux_keyboard = { workspace = true, optional = true }
+bmux_plugin_sdk = { workspace = true, optional = true }
+bmux_pty = { workspace = true, optional = true }
+bmux_terminal_grid = { workspace = true, optional = true }
+bmux_tui = { workspace = true, optional = true }
+bmux_tui_components = { workspace = true, optional = true }
+dunce = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+ruff_formatter = { workspace = true, optional = true }
+ruff_python_formatter = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
+shuck-ast = { workspace = true, optional = true }
+shuck-parser = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = [
+    "macros",
+    "rt",
+    "sync",
+], optional = true }
+tree-sitter = { workspace = true, optional = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = [

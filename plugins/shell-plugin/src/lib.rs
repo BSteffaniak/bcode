@@ -24,6 +24,8 @@
 pub mod background;
 #[cfg(feature = "native")]
 mod contracts;
+#[cfg(feature = "native")]
+mod invocation_input;
 #[cfg(feature = "job-supervisor")]
 pub mod job_supervisor;
 #[cfg(feature = "presentation")]

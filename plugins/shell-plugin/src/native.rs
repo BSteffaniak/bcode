@@ -1,3 +1,4 @@
+use crate::invocation_input::Inputs;
 use bcode_config::{
     ShellToolConfig, ShellToolEnvAutoFallback, ShellToolEnvConfig, ShellToolEnvMode,
     ShellToolOutputConfig, ShellToolPreludeGateTarget, default_config_paths_from_with_environment,
@@ -74,21 +75,19 @@ impl bcode_tool::contract::v2::Tool for ShellPlugin {
         std::future::ready(prepare_shell_tool(&request).map_err(author::Error::from))
     }
 
-    fn invoke_tool(
+    async fn invoke_tool(
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
-    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
-        std::future::ready(
-            tool_service::invocation_context(
-                cx,
-                SHELL_PLUGIN_ID,
-                ServiceEventEmitter::from_tool_events(events),
-            )
-            .map(|context| invoke_tool(&context, request)),
-        )
+    ) -> author::Result<ToolInvocationResponse> {
+        let context = tool_service::invocation_context(
+            cx,
+            SHELL_PLUGIN_ID,
+            ServiceEventEmitter::from_tool_events(events),
+        )?;
+        Ok(invoke_tool_with_context(context, request).await)
     }
 }
 
@@ -147,12 +146,24 @@ impl bcode_plugin_sdk::background_job::contract::v1::BackgroundJob for ShellPlug
 /// does with the context the host resolved. The crate's integration tests supply their own
 /// host bridge here.
 #[doc(hidden)]
-#[must_use]
-pub fn invoke_tool_with_context(
-    context: &NativeServiceContext,
+pub async fn invoke_tool_with_context(
+    context: NativeServiceContext,
     request: ToolInvocationRequest,
 ) -> ToolInvocationResponse {
-    invoke_tool(context, request)
+    let host = context.host.clone();
+    let cancellation = context.cancellation.clone();
+    let takes_input = host.is_available() && request.name == SHELL_RUN_TOOL_NAME;
+    invocation_input::run(host, cancellation, takes_input, move |inputs| {
+        invoke_tool(&context, request, &StdMutex::new(inputs))
+    })
+    .await
+    .unwrap_or_else(|error| ToolInvocationResponse {
+        output: error,
+        is_error: true,
+        content: Vec::new(),
+        full_output: None,
+        result: None,
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -489,6 +500,7 @@ fn list_tools() -> ToolList {
 fn invoke_tool(
     context: &NativeServiceContext,
     request: ToolInvocationRequest,
+    inputs: &StdMutex<Inputs>,
 ) -> ToolInvocationResponse {
     let descriptor = match serde_json::from_value::<ShellPreparationDescriptor>(
         request.preparation_descriptor.clone(),
@@ -574,7 +586,7 @@ fn invoke_tool(
                 session_cwd: descriptor.workspace_root.as_deref(),
                 artifact_dir: descriptor.artifact_root.as_deref(),
                 bcode_runtime: descriptor.bcode_runtime.as_ref(),
-                input_bridge: Some(&context.bridge),
+                inputs: Some(inputs),
                 primary_presentation: Some(Arc::clone(&primary_presentation)),
             },
         ),
@@ -1099,7 +1111,7 @@ struct TerminalRunPaths<'a> {
     session_cwd: Option<&'a Path>,
     artifact_dir: Option<&'a Path>,
     bcode_runtime: Option<&'a bcode_tool::ToolBcodeRuntimeContext>,
-    input_bridge: Option<&'a ServiceBridge>,
+    inputs: Option<&'a StdMutex<Inputs>>,
     primary_presentation: Option<Arc<StdMutex<PrimaryPresentationPublisher>>>,
 }
 
@@ -1225,39 +1237,26 @@ struct ShellAppliedResize {
     rows: u16,
 }
 
-struct ShellInvocationActionReader {
-    bridge: ServiceBridge,
-    invocation_id: String,
+struct ShellInvocationActionReader<'a> {
+    inputs: &'a StdMutex<Inputs>,
     started: Instant,
     recording: Option<recording::AsyncShellRecordingResizeSender>,
     applied_resizes: Arc<StdMutex<Vec<ShellAppliedResize>>>,
 }
 
-impl ShellInvocationActionReader {
+impl ShellInvocationActionReader<'_> {
     fn poll(&self, terminal: &dyn terminal_process::TerminalChild) -> Result<(), String> {
         // Bound each input batch so a resize flood cannot starve timeout/cancellation checks.
         for _ in 0..32 {
-            let response = self
-                .bridge
-                .request(&ServiceBridgeRequest::ReceiveInput {
-                    invocation_id: self.invocation_id.clone(),
-                    timeout_ms: Some(1),
-                })
-                .map_err(|error| format!("shell input routing failed: {error}"))?;
-            let ServiceBridgeResponse::Input(resolution) = response else {
-                return Err("shell input request returned unexpected bridge response".to_string());
+            let next = self
+                .inputs
+                .lock()
+                .map_err(|_| "shell input state poisoned".to_owned())?
+                .try_recv();
+            let Ok(input) = next else {
+                break;
             };
-            let input = match resolution {
-                bcode_tool::ToolInvocationInputResolution::Received { input } => input,
-                bcode_tool::ToolInvocationInputResolution::TimedOut
-                | bcode_tool::ToolInvocationInputResolution::Closed => break,
-                bcode_tool::ToolInvocationInputResolution::Cancelled => {
-                    return Err("shell input routing cancelled".to_string());
-                }
-                bcode_tool::ToolInvocationInputResolution::Failed { code, message } => {
-                    return Err(format!("shell input routing failed ({code}): {message}"));
-                }
-            };
+            let input = input?;
             if input.producer_id != "bcode.shell"
                 || input.schema != SHELL_INVOCATION_INPUT_SCHEMA
                 || input.schema_version != 1
@@ -1409,7 +1408,7 @@ fn wait_for_terminal_shell_status(
     clock: &crate::wait_clock::WaitClock,
     tool_call_id: &str,
     events: &ServiceEventEmitter,
-    control: Option<&ShellInvocationActionReader>,
+    control: Option<&ShellInvocationActionReader<'_>>,
     updates: Option<&TerminalCaptureUpdates>,
 ) -> Result<TerminalShellStatus, String> {
     let started = clock.now();
@@ -1917,15 +1916,12 @@ fn run_terminal_shell_command_inner(
             }
         };
     let applied_resizes = Arc::new(StdMutex::new(Vec::new()));
-    let control = paths
-        .input_bridge
-        .map(|bridge| ShellInvocationActionReader {
-            bridge: bridge.clone(),
-            invocation_id: tool_call_id.to_owned(),
-            started,
-            recording,
-            applied_resizes: Arc::clone(&applied_resizes),
-        });
+    let control = paths.inputs.map(|inputs| ShellInvocationActionReader {
+        inputs,
+        started,
+        recording,
+        applied_resizes: Arc::clone(&applied_resizes),
+    });
     let status = match wait_for_terminal_shell_status(
         &mut *child,
         cancellation,
@@ -3031,6 +3027,7 @@ pub fn shell_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::definition::invocation_services::Input;
 
     #[cfg(unix)]
     #[test]
@@ -3125,9 +3122,6 @@ mod tests {
             host: bcode_plugin_sdk::InvocationHostPort::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         };
-        let input_state = TestResizeInputState {
-            next: std::sync::atomic::AtomicUsize::new(4),
-        };
         let invoke = |context: &NativeServiceContext, _id: &str| {
             let request = ToolInvocationRequest {
                 tool_call_id: "test-active-resize".to_string(),
@@ -3143,14 +3137,9 @@ mod tests {
                 .unwrap(),
             };
             let encoded = serde_json::to_vec(context).unwrap();
-            let mut decoded: NativeServiceContext = serde_json::from_slice(&encoded).unwrap();
             // Runtime callbacks are deliberately not serialized in the portable context.
-            decoded.bridge = ServiceBridge::new(
-                Some(test_resize_input_bridge),
-                std::ptr::from_ref(&input_state).cast_mut().cast(),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            );
-            invoke_tool(&decoded, request)
+            let decoded: NativeServiceContext = serde_json::from_slice(&encoded).unwrap();
+            futures::executor::block_on(invoke_tool_with_context(decoded, request))
         };
         for invalid in [
             json!(null),
@@ -3794,60 +3783,32 @@ mod tests {
             });
     }
 
-    struct TestResizeInputState {
-        next: std::sync::atomic::AtomicUsize,
+    /// One shell input with `payload`.
+    fn shell_input(payload: serde_json::Value) -> Input {
+        Input {
+            input_id: "input".to_owned(),
+            producer_id: "bcode.shell".to_owned(),
+            schema: SHELL_INVOCATION_INPUT_SCHEMA.to_owned(),
+            schema_version: SHELL_SCHEMA_VERSION,
+            payload,
+        }
     }
 
-    #[cfg(unix)]
-    extern "C" fn test_resize_input_bridge(
-        request_ptr: *const u8,
-        request_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        user_data: *mut c_void,
-    ) -> i32 {
-        // SAFETY: the test keeps this state alive through the terminal invocation.
-        let state = unsafe { &*user_data.cast::<TestResizeInputState>() };
-        // SAFETY: the SDK supplies this callback with a valid request buffer.
-        let request = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let request: ServiceBridgeRequest =
-            serde_json::from_slice(request).expect("input bridge request");
-        let ServiceBridgeRequest::ReceiveInput {
-            invocation_id,
-            timeout_ms: _,
-        } = request
-        else {
-            panic!("expected input request");
-        };
-        assert_eq!(invocation_id, "test-active-resize");
-        let index = state.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if index == 0 {
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        let response = if index < 4 {
-            let (columns, rows) = if index < 2 { (100, 30) } else { (132, 40) };
-            ServiceBridgeResponse::Input(bcode_tool::ToolInvocationInputResolution::Received {
-                input: bcode_tool::ToolInvocationInput {
-                    invocation_id,
-                    input_id: format!("resize-{index}"),
-                    producer_id: "bcode.shell".to_string(),
-                    schema: SHELL_INVOCATION_INPUT_SCHEMA.to_owned(),
-                    schema_version: SHELL_SCHEMA_VERSION,
-                    payload: json!({"type":"resize","columns":columns,"rows":rows}),
-                },
-            })
-        } else {
-            ServiceBridgeResponse::Input(bcode_tool::ToolInvocationInputResolution::Closed)
-        };
-        let encoded = serde_json::to_vec(&response).expect("input bridge response");
-        assert!(encoded.len() <= output_capacity);
-        // SAFETY: the SDK supplies a response buffer with `output_capacity` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-            *output_len = encoded.len();
-        }
-        bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_OK
+    /// Send `payloads` once the command has had `delay` to start.
+    fn send_inputs(
+        delay: Duration,
+        payloads: impl IntoIterator<Item = serde_json::Value> + Send + 'static,
+    ) -> StdMutex<Inputs> {
+        let (sender, inputs) = tokio::sync::mpsc::channel(8);
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            for payload in payloads {
+                sender
+                    .blocking_send(Ok(shell_input(payload)))
+                    .expect("the command takes input");
+            }
+        });
+        StdMutex::new(inputs)
     }
     fn isolated_config_environment(name: &str) -> bcode_config::ConfigEnvironmentSnapshot {
         let root = std::env::temp_dir().join(format!(
@@ -4028,7 +3989,7 @@ mod tests {
                 bcode_runtime: Some(&runtime),
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4136,7 +4097,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4172,7 +4133,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4255,7 +4216,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4298,7 +4259,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4345,7 +4306,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4355,60 +4316,13 @@ mod tests {
         assert!(response.output.contains("\"exit_code\":1"));
     }
 
-    extern "C" fn test_typed_input_bridge(
-        request_ptr: *const u8,
-        request_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        user_data: *mut c_void,
-    ) -> i32 {
-        // SAFETY: the test keeps this state alive through the terminal invocation.
-        let state = unsafe { &*user_data.cast::<TestResizeInputState>() };
-        // SAFETY: the SDK supplies this callback with a valid request buffer.
-        let request = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let request: ServiceBridgeRequest =
-            serde_json::from_slice(request).expect("input bridge request");
-        let ServiceBridgeRequest::ReceiveInput { invocation_id, .. } = request else {
-            panic!("expected input request");
-        };
-        let index = state.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Typed once the command has had time to start reading.
-        let response = if index == 20 {
-            ServiceBridgeResponse::Input(bcode_tool::ToolInvocationInputResolution::Received {
-                input: bcode_tool::ToolInvocationInput {
-                    invocation_id,
-                    input_id: "typed-0".to_owned(),
-                    producer_id: "bcode.shell".to_string(),
-                    schema: SHELL_INVOCATION_INPUT_SCHEMA.to_owned(),
-                    schema_version: SHELL_SCHEMA_VERSION,
-                    payload: json!({"type": "input", "text": "hello\r"}),
-                },
-            })
-        } else {
-            ServiceBridgeResponse::Input(bcode_tool::ToolInvocationInputResolution::TimedOut)
-        };
-        let encoded = serde_json::to_vec(&response).expect("input bridge response");
-        assert!(encoded.len() <= output_capacity);
-        // SAFETY: the SDK supplies a response buffer with `output_capacity` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-            *output_len = encoded.len();
-        }
-        bcode_plugin_sdk::SERVICE_BRIDGE_STATUS_OK
-    }
-
     #[test]
     fn typed_input_reaches_the_running_command() {
         let environment = isolated_config_environment("typed-input");
         let artifact_dir = tempfile::tempdir().expect("artifact dir");
-        let input_state = TestResizeInputState {
-            next: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let bridge = ServiceBridge::new(
-            Some(test_typed_input_bridge),
-            std::ptr::from_ref(&input_state).cast_mut().cast(),
-            bcode_plugin_sdk::ServiceCancellation::default(),
+        let inputs = send_inputs(
+            Duration::from_millis(200),
+            [json!({"type": "input", "text": "hello\r"})],
         );
         let response = run_terminal_shell_command_with_environment(
             ServiceEventEmitter::default(),
@@ -4435,7 +4349,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(artifact_dir.path()),
-                input_bridge: Some(&bridge),
+                inputs: Some(&inputs),
                 primary_presentation: None,
             },
             &environment,
@@ -4475,7 +4389,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(artifact_dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4501,18 +4415,76 @@ mod tests {
         assert_eq!(output["retained_output_bytes"], head.len() + tail.len());
     }
 
+    #[test]
+    fn malformed_input_ends_the_command_with_its_reason() {
+        let too_long = "x".repeat(crate::contracts::MAX_SHELL_INPUT_BYTES + 1);
+        let mut foreign = shell_input(json!({}));
+        foreign.schema = "other".to_owned();
+        for (input, reason) in [
+            (
+                Ok(shell_input(
+                    json!({"type": "resize", "columns": 0, "rows": 4}),
+                )),
+                "terminal resize dimensions must be positive",
+            ),
+            (
+                Ok(shell_input(json!({"type": "input", "text": too_long}))),
+                "typed shell input is too large",
+            ),
+            (Ok(foreign), "unsupported shell invocation input schema"),
+            (
+                Err("shell input routing failed (gone): no route".to_owned()),
+                "shell input routing failed (gone): no route",
+            ),
+        ] {
+            let (sender, inputs) = tokio::sync::mpsc::channel(1);
+            sender.try_send(input).expect("queued");
+            let started = Instant::now();
+            let response = run_terminal_shell_command_with_environment(
+                ServiceEventEmitter::default(),
+                &bcode_plugin_sdk::ServiceCancellation::default(),
+                bcode_plugin_sdk::TransientProgressLimits::default(),
+                "test-malformed-input",
+                &ShellRunArguments {
+                    background: None,
+                    leave_running: None,
+                    command: if cfg!(windows) {
+                        "powershell -NoLogo -NoProfile -Command Read-Host".to_owned()
+                    } else {
+                        "read line".to_owned()
+                    },
+                    cwd: None,
+                    timeout_ms: Some(60_000),
+                    columns: Some(80),
+                    rows: Some(24),
+                    format_commands: None,
+                },
+                json!({}),
+                TerminalRunPaths {
+                    bcode_runtime: None,
+                    session_cwd: None,
+                    artifact_dir: None,
+                    inputs: Some(&StdMutex::new(inputs)),
+                    primary_presentation: None,
+                },
+                &isolated_config_environment("malformed-input"),
+            );
+            assert!(response.is_error);
+            assert_eq!(response.output, reason);
+            assert!(started.elapsed() < Duration::from_secs(50));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn active_terminal_control_resize_reaches_pty_and_recording() {
         let environment = isolated_config_environment("active-resize-recording");
         let artifact_dir = tempfile::tempdir().expect("artifact dir");
-        let input_state = TestResizeInputState {
-            next: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let bridge = ServiceBridge::new(
-            Some(test_resize_input_bridge),
-            std::ptr::from_ref(&input_state).cast_mut().cast(),
-            bcode_plugin_sdk::ServiceCancellation::default(),
+        // Repeated sizes are applied once.
+        let inputs = send_inputs(
+            Duration::from_millis(40),
+            [(100, 30), (100, 30), (132, 40), (132, 40)]
+                .map(|(columns, rows)| json!({"type":"resize","columns":columns,"rows":rows})),
         );
         let response = run_terminal_shell_command_with_environment(
             ServiceEventEmitter::default(),
@@ -4534,7 +4506,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(artifact_dir.path()),
-                input_bridge: Some(&bridge),
+                inputs: Some(&inputs),
                 primary_presentation: None,
             },
             &environment,
@@ -4595,7 +4567,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(artifact_dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4663,7 +4635,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(artifact_dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4833,7 +4805,7 @@ mod tests {
                     bcode_runtime: None,
                     session_cwd: None,
                     artifact_dir: Some(artifact_dir.path()),
-                    input_bridge: None,
+                    inputs: None,
                     primary_presentation: None,
                 },
                 &environment,
@@ -4899,7 +4871,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4950,7 +4922,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -4996,7 +4968,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
         );
@@ -5214,7 +5186,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -5508,7 +5480,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -5558,7 +5530,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -5594,7 +5566,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -5635,7 +5607,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -5676,7 +5648,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -5844,7 +5816,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: Some(dir.path()),
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             &environment,
@@ -6727,7 +6699,7 @@ mod tests {
                 bcode_runtime: None,
                 session_cwd: None,
                 artifact_dir: None,
-                input_bridge: None,
+                inputs: None,
                 primary_presentation: None,
             },
             Some(&ShellToolConfig::default()),

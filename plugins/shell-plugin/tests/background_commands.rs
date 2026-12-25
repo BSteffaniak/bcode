@@ -160,15 +160,15 @@ impl Session {
             },
         ))
         .expect("preparation");
-        let response = bcode_shell_plugin::invoke_tool_with_context(
-            &context(&self.host),
+        let response = futures::executor::block_on(bcode_shell_plugin::invoke_tool_with_context(
+            context(&self.host),
             ToolInvocationRequest {
                 tool_call_id: call_id.to_owned(),
                 name: tool.to_owned(),
                 arguments,
                 preparation_descriptor: prepared.descriptor,
             },
-        );
+        ));
         let value = serde_json::from_str(&response.output)
             .unwrap_or_else(|_| Value::String(response.output.clone()));
         (value, response.is_error)
