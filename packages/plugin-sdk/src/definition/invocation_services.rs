@@ -904,6 +904,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn artifact_pieces_above_the_bound_together_store_nothing() {
+        // A plugin that skips the check of its own port meets the same bound at the host.
+        let host = Arc::new(Kept::default());
+        let services = InvocationServices::new(Arc::clone(&host) as Arc<dyn InvocationHost>);
+        let half = MAX_ARTIFACT_BYTES / 2;
+        let pieces = |last_len| {
+            [(half, 0, false), (last_len, 1, true)]
+                .map(|(len, index, last)| artifact("large", vec![0; len], Some((index, last))))
+        };
+        let [first, last] = pieces(half + 1);
+        let begun = services.write_artifact(first).await;
+        assert_eq!(begun.expect("held"), ArtifactOutcome::Held);
+        assert_eq!(
+            services.write_artifact(last).await.expect("answered"),
+            ArtifactOutcome::TooLarge {
+                max_bytes: MAX_ARTIFACT_BYTES as u64
+            }
+        );
+        assert!(host.artifacts.lock().expect("artifacts").is_empty());
+        // The bound itself is allowed.
+        let [first, last] = pieces(half);
+        assert!(services.write_artifact(first).await.is_ok());
+        assert!(matches!(
+            services.write_artifact(last).await,
+            Ok(ArtifactOutcome::Written { byte_len, .. }) if byte_len == MAX_ARTIFACT_BYTES as u64
+        ));
+    }
+
+    #[tokio::test]
     async fn an_input_wait_carries_its_bound_to_the_host() {
         let host = Arc::new(Kept::default());
         let port = port(Arc::clone(&host) as Arc<dyn InvocationHost>);

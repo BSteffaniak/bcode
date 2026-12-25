@@ -75,6 +75,6 @@ tui = [
 # `switchy` is named only to select its Tokio backend for hosts (outside
 # `cfg(bmux_plugin_dylib)`); the SDK reaches switchy through bmux, never by name.
 # `bcode_bpdl_build` runs only in build.rs, which machete cannot trace.
-# The BPDL code build.rs generates into OUT_DIR references `switchy_uuid`; machete cannot
+# The BPDL code build.rs generates into OUT_DIR references `bmux_codec`; machete cannot
 # trace OUT_DIR.
-ignored = ["bcode_bpdl_build", "switchy", "switchy_uuid"]
+ignored = ["bcode_bpdl_build", "bmux_codec", "switchy"]
