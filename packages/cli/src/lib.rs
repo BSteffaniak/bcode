@@ -7995,7 +7995,10 @@ fn auth_security(
 ) -> Result<(), CliError> {
     let status = auth_security_status(provider, profile_name, explicit_vault)?;
     if let Some(required_backend) = required_backend
-        && status.device_seal_backend.as_deref() != Some(required_backend)
+        && !status
+            .device_seal_backend
+            .as_deref()
+            .is_some_and(|used| is_device_seal_backend(used, required_backend))
     {
         return Err(CliError::LoginProfile(format!(
             "Auth profile '{profile_name}' uses device seal backend {:?}; required '{required_backend}'.",
@@ -8003,6 +8006,16 @@ fn auth_security(
         )));
     }
     print_json_line(&status)
+}
+
+/// Whether a vault's `used` backend is the one that settings call `required`. Vaults record two
+/// of them under shorter names.
+fn is_device_seal_backend(used: &str, required: &str) -> bool {
+    used == required
+        || matches!(
+            (used, required),
+            ("windows-dpapi", "windows-dpapi-current-user") | ("tpm", "linux-tpm")
+        )
 }
 
 fn handle_auth_usage_command(command: AuthUsageCommand) -> Result<(), CliError> {
@@ -21086,6 +21099,20 @@ mod auth_cli_tests {
             require_backend.as_deref(),
             Some("windows-dpapi-current-user")
         );
+    }
+
+    #[test]
+    fn a_required_device_seal_backend_may_have_its_name_from_the_settings() {
+        for (used, required, same) in [
+            ("macos-keychain", "macos-keychain", true),
+            ("windows-dpapi", "windows-dpapi", true),
+            ("windows-dpapi", "windows-dpapi-current-user", true),
+            ("tpm", "linux-tpm", true),
+            ("local-file", "windows-dpapi-current-user", false),
+            ("macos-keychain", "macos-keychain-device-only", false),
+        ] {
+            assert_eq!(is_device_seal_backend(used, required), same, "{required}");
+        }
     }
 
     #[test]

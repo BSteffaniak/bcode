@@ -7282,8 +7282,9 @@ impl std::fmt::Display for StateLocationId {
 /// reaches only a daemon that resolved the same pair, and opening a session under a
 /// different state root *or* a different config directory starts a separate daemon.
 ///
-/// Paths are canonicalized when they exist so two clients naming the same directory
-/// through different but equivalent paths agree on the identity. A path that cannot
+/// Paths are canonicalized as far as they exist so two clients naming the same directory
+/// through different but equivalent paths agree on the identity, also when one of them
+/// asks before the directory is created. A path that cannot
 /// be canonicalized is used as given rather than failing, because identity
 /// derivation must stay infallible on routing paths; resolution and validation of a
 /// usable location is owned by [`resolve_state_location_set`].
@@ -7291,14 +7292,30 @@ impl std::fmt::Display for StateLocationId {
 pub fn runtime_scope_id(state_root: &Path, config_dir: &Path) -> String {
     use sha2::{Digest as _, Sha256};
 
-    let state_root = fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf());
-    let config_dir = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let state_root = canonicalize_existing_part(state_root);
+    let config_dir = canonicalize_existing_part(config_dir);
     let mut hasher = Sha256::new();
     hasher.update(state_root.as_os_str().as_encoded_bytes());
     hasher.update([0]);
     hasher.update(config_dir.as_os_str().as_encoded_bytes());
     let digest = hex::encode(hasher.finalize());
     digest[..32].to_owned()
+}
+
+/// Canonicalize the part of `path` that exists, and keep the rest: the canonical path that a
+/// directory will have once it is created there.
+fn canonicalize_existing_part(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|existing| {
+            let canonical = fs::canonicalize(existing).ok()?;
+            let rest = path.strip_prefix(existing).ok()?;
+            Some(if rest.as_os_str().is_empty() {
+                canonical
+            } else {
+                canonical.join(rest)
+            })
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// One resolved, validated durable state location.
@@ -14328,6 +14345,23 @@ on_timeout = "deterministic"
             direct, indirect,
             "two clients naming the same directory must agree on the scope identity"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_scope_identity_survives_the_creation_of_its_directories() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        std::fs::create_dir(temp.path().join("home")).expect("home");
+        let home = temp.path().join("linked");
+        std::os::unix::fs::symlink(temp.path().join("home"), &home).expect("link");
+        let state = home.join("state").join("bcode");
+        let config = home.join("config").join("bcode");
+
+        let before = super::runtime_scope_id(&state, &config);
+        std::fs::create_dir_all(&state).expect("state root");
+        std::fs::create_dir_all(&config).expect("config dir");
+
+        assert_eq!(before, super::runtime_scope_id(&state, &config));
     }
 
     #[test]

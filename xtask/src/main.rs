@@ -3546,7 +3546,7 @@ fn smoke_test_windows_dpapi(binary: &Path, extraction: &Path) -> Result<()> {
         || !status.profile_exists
         || !status.profile_device_sealed
         || !status.policy_satisfied
-        || status.device_seal_backend.as_deref() != Some("windows-dpapi-current-user")
+        || status.device_seal_backend.as_deref() != Some("windows-dpapi")
     {
         return Err(format_error(format!(
             "packaged DPAPI security status was incomplete: {status:?}"
@@ -3777,7 +3777,7 @@ fn smoke_test_windows_daemon(binary: &Path, extraction: &Path) -> Result<()> {
     isolated_environment(&mut start);
     if let Err(error) = run_command(&mut start) {
         let mut force_stop = Command::new(binary);
-        force_stop.args(["server", "stop", "--force"]);
+        force_stop.args(["server", "stop", "--force", "--yes"]);
         isolated_environment(&mut force_stop);
         let _ = force_stop.status();
         return Err(error);
@@ -3812,7 +3812,7 @@ fn smoke_test_windows_daemon(binary: &Path, extraction: &Path) -> Result<()> {
     match (result, stop_result) {
         (Err(error), _) => {
             let mut force_stop = Command::new(binary);
-            force_stop.args(["server", "stop", "--force"]);
+            force_stop.args(["server", "stop", "--force", "--yes"]);
             isolated_environment(&mut force_stop);
             let _ = force_stop.status();
             Err(error)
