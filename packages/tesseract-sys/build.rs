@@ -247,8 +247,6 @@ mod android {
     ///   Android, but only 32-bit ARM uses it (runtime NEON detection);
     ///   64-bit ABIs always have NEON/SSE detection without it. A stub package
     ///   satisfies the lookup without downloading `cpu_features`.
-    /// * The Leptonica TIFF probe is a `try_run`, which cannot run when cross
-    ///   compiling; Leptonica is built without TIFF, so answer "unsupported".
     pub(super) fn configure_tesseract(config: &mut cmake::Config, build_root: &Path) {
         configure(config);
         if !super::target_os_is("android") {
@@ -269,10 +267,7 @@ mod android {
             "if(NOT TARGET CpuFeatures::ndk_compat)\n  add_library(CpuFeatures::ndk_compat INTERFACE IMPORTED)\nendif()\n",
         )
         .expect("failed to write cpu_features stub package");
-        config
-            .define("CpuFeaturesNdkCompat_DIR", &package_dir)
-            .define("LEPT_TIFF_RESULT", "1")
-            .define("LEPT_TIFF_RESULT__TRYRUN_OUTPUT", "");
+        config.define("CpuFeaturesNdkCompat_DIR", &package_dir);
     }
 
     fn ndk_root() -> PathBuf {
@@ -411,6 +406,10 @@ mod vendored {
             .define("DISABLE_ARCHIVE", "ON")
             .define("DISABLE_CURL", "ON")
             .define("DISABLE_TIFF", "ON")
+            // The Leptonica TIFF probe is a `try_run`, which cannot run when cross compiling.
+            // Leptonica is built without TIFF, so answer "unsupported".
+            .define("LEPT_TIFF_RESULT", "1")
+            .define("LEPT_TIFF_RESULT__TRYRUN_OUTPUT", "")
             .define("INSTALL_CONFIGS", "OFF")
             .define("USE_OPENCL", "OFF")
             .define("OPENMP_BUILD", "OFF")

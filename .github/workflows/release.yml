@@ -91,7 +91,8 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-15-intel
+          # The Intel runners do not finish in time.
+          - os: macos-latest
             target: x86_64-apple-darwin
           # The oldest images there are: programs need at least the glibc they were built with.
           - os: ubuntu-22.04
