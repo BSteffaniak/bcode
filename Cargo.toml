@@ -453,8 +453,6 @@ bmux_codec = { default-features = false, features = [
     "serde",
     "positional",
     "typed-stable",
-    "compression-lz4",
-    "compression-zstd",
 ], version = "0.0.1-alpha.5" }
 bmux_color = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_config_composition = { version = "0.0.1-alpha.5", default-features = false }
