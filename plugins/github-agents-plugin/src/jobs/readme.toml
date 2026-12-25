@@ -1,0 +1,17 @@
+title = "README accuracy"
+commit = "docs({package}): correct the README"
+edits = ["README.md"]
+needs = "README.md"
+root = true
+prompt = '''
+Make `README.md` in the directory `{path}` accurate. It belongs to `{package}`.
+
+Check every claim against the code, the manifests and the other documents: names, commands, options,
+settings, defaults, paths, links, examples and what is said to work or not. Then correct what is
+wrong, remove what no longer exists, and add what someone needs to use it and cannot find there.
+
+Leave alone what is correct. Do not rephrase, reorder or restyle it, and do not add badges, lists of
+features or praise. A README that is right needs no change, which is a good result.
+
+Change no other file.
+'''

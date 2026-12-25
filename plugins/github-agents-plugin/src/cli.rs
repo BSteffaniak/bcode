@@ -1,0 +1,280 @@
+//! `bcode github-agents`: the stages of a run, as the workflow calls them.
+use crate::{
+    agent::Agents,
+    finish,
+    job::{Job, Part},
+    plan::{self, Selection},
+    work::{State, Work},
+};
+use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "github-agents",
+    about = "Many agents at once in GitHub workflows, one for each part of a repository"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Operation,
+}
+
+#[derive(Debug, Subcommand)]
+enum Operation {
+    /// Select the parts to work on and spread them over runners.
+    Plan {
+        /// The job: a file in `.github/agents`, or `readme` or `rustdoc`.
+        job: String,
+        /// Only these packages, separated by commas.
+        #[arg(long, value_delimiter = ',', conflicts_with = "all")]
+        parts: Vec<String>,
+        /// Every package, not only those that changed since the job's last run.
+        #[arg(long)]
+        all: bool,
+        /// Runners to use at most.
+        #[arg(long, default_value_t = 10)]
+        runners: usize,
+        /// Packages for one runner. There are more when the runners do not suffice.
+        #[arg(long, default_value_t = 8)]
+        per_runner: usize,
+    },
+    /// Run the agents of one runner. They change nothing outside of the reports.
+    Work {
+        /// The job.
+        job: String,
+        /// This runner's packages, as `plan` wrote them.
+        #[arg(long)]
+        parts: String,
+        /// Directory for the reports.
+        #[arg(long)]
+        reports: PathBuf,
+        /// Agents to run at once.
+        #[arg(long, default_value_t = 4)]
+        at_once: usize,
+        /// Model to use.
+        #[arg(long)]
+        model: Option<String>,
+        /// What to observe besides, for this run.
+        #[arg(long, default_value = "")]
+        guidance: String,
+        /// Claude Code's program.
+        #[arg(long, default_value = "claude")]
+        claude: PathBuf,
+    },
+    /// Commit the changes and run the job's check of the whole repository.
+    Verify {
+        /// The job.
+        job: String,
+        /// Directory with the reports.
+        #[arg(long)]
+        reports: PathBuf,
+    },
+    /// Commit the changes, push them to a new branch and open a pull request.
+    Finish {
+        /// The job.
+        job: String,
+        /// Directory with the reports.
+        #[arg(long)]
+        reports: PathBuf,
+        /// The repository, as OWNER/REPOSITORY.
+        #[arg(long, env = "GITHUB_REPOSITORY")]
+        repository: String,
+        /// Name of the new branch.
+        #[arg(long)]
+        branch: String,
+        /// What `verify` found: `passed` or `failed`.
+        #[arg(long)]
+        verified: Option<String>,
+    },
+}
+
+/// The command contribution for statically linked hosts.
+#[must_use]
+pub fn registration() -> StaticCliRegistration {
+    StaticCliRegistration {
+        requires_daemon: |_| false,
+        command: Cli::command,
+        invoke,
+        invoke_with_execution: None,
+    }
+}
+
+fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
+    Box::pin(async move {
+        let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
+        execute(cli.command)?;
+        Ok(StaticCliOutcome::default())
+    })
+}
+
+fn execute(command: Operation) -> Result<(), String> {
+    let root = std::env::current_dir().map_err(|error| error.to_string())?;
+    match command {
+        Operation::Plan {
+            job: name,
+            parts,
+            all,
+            runners,
+            per_runner,
+        } => plan_run(&root, &name, parts, all, (runners, per_runner)),
+        Operation::Work {
+            job,
+            parts,
+            reports,
+            at_once,
+            model,
+            guidance,
+            claude,
+        } => {
+            let job = Job::load(&root, &job)?;
+            let parts: Vec<Part> =
+                serde_json::from_str(&parts).map_err(|error| format!("--parts: {error}"))?;
+            let agents = Agents {
+                program: claude,
+                model: model
+                    .filter(|model| !model.is_empty())
+                    .or_else(|| job.model.clone()),
+                time: Duration::from_secs(job.minutes * 60),
+            };
+            Work {
+                root: &root,
+                job: &job,
+                agents: &agents,
+                guidance: &guidance,
+            }
+            .run(parts, at_once, &reports)
+        }
+        Operation::Verify { job: name, reports } => {
+            let job = Job::load(&root, &name)?;
+            let mut reports = finish::reports(&reports)?;
+            let commits = finish::commit(&root, &name, &job, &mut reports)?;
+            let Some(command) = job.verify.as_ref().filter(|_| commits > 0) else {
+                return Ok(());
+            };
+            let passed = finish::verify(&root, command)?;
+            tell("verified", if passed { "passed" } else { "failed" })?;
+            if passed {
+                Ok(())
+            } else {
+                Err(format!("`{command}` fails with the changes"))
+            }
+        }
+        Operation::Finish {
+            job: name,
+            reports,
+            repository,
+            branch,
+            verified,
+        } => finish_run(
+            &root,
+            &name,
+            &reports,
+            &repository,
+            &branch,
+            verified.as_deref(),
+        ),
+    }
+}
+
+fn plan_run(
+    root: &Path,
+    name: &str,
+    mut parts: Vec<String>,
+    all: bool,
+    (runners, per_runner): (usize, usize),
+) -> Result<(), String> {
+    let job = Job::load(root, name)?;
+    for part in &mut parts {
+        *part = part.trim().to_owned();
+    }
+    parts.retain(|part| !part.is_empty());
+    let selection = match (all, parts.is_empty()) {
+        (true, _) => Selection::All,
+        (false, false) => Selection::Named(parts),
+        (false, true) => Selection::Changed,
+    };
+    let parts = plan::select(root, name, &job, &selection)?;
+    let count = parts.len();
+    let groups = plan::spread(root, parts, runners, per_runner);
+    println!("{count} parts on {} runners", groups.len());
+    for (index, group) in groups.iter().enumerate() {
+        let names: Vec<_> = group.iter().map(|part| part.name.as_str()).collect();
+        println!("{}: {}", index + 1, names.join(", "));
+    }
+    // A matrix may not be empty.
+    tell("any", if count == 0 { "false" } else { "true" })?;
+    tell(
+        "groups",
+        &serde_json::to_string(&groups).map_err(|error| error.to_string())?,
+    )?;
+    tell(
+        "verify",
+        if job.verify.is_some() {
+            "true"
+        } else {
+            "false"
+        },
+    )
+}
+
+fn finish_run(
+    root: &Path,
+    name: &str,
+    reports: &Path,
+    repository: &str,
+    branch: &str,
+    verified: Option<&str>,
+) -> Result<(), String> {
+    let job = Job::load(root, name)?;
+    let mut reports = finish::reports(reports)?;
+    let commits = finish::commit(root, name, &job, &mut reports)?;
+    let verified = match verified {
+        Some("passed") => Some(true),
+        Some("failed") => Some(false),
+        _ => None,
+    };
+    let mut text = finish::describe(&reports, verified);
+    if commits > 0 {
+        let base = finish::default_branch(root, repository)?;
+        let address = finish::publish(root, repository, &base, branch, &job.title, &text)?;
+        println!("{address}");
+        text = format!("[{}]({address})\n\n{text}", job.title);
+    }
+    summarize(&text)?;
+    println!("{text}");
+    let worked = reports
+        .iter()
+        .any(|report| matches!(report.state, State::Changed | State::Unchanged));
+    if worked || reports.is_empty() {
+        Ok(())
+    } else {
+        Err("no part got done".to_owned())
+    }
+}
+
+/// Tells the workflow's later steps a value.
+fn tell(name: &str, value: &str) -> Result<(), String> {
+    append("GITHUB_OUTPUT", &format!("{name}={value}\n"))
+}
+
+/// Adds to the page of the run.
+fn summarize(text: &str) -> Result<(), String> {
+    append("GITHUB_STEP_SUMMARY", text)
+}
+
+fn append(variable: &str, text: &str) -> Result<(), String> {
+    let Some(path) = std::env::var_os(variable) else {
+        return Ok(());
+    };
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|error| format!("{variable}: {error}"))
+}

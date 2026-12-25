@@ -1,0 +1,96 @@
+# GitHub agents
+
+Runs many agents at once in GitHub workflows, one for each package of a repository, and opens one pull
+request with what they changed. Bundled are jobs that keep READMEs (`readme`) and Rust documentation
+(`rustdoc`) accurate.
+
+## Use it
+
+Add a workflow to your repository, for example `.github/workflows/rustdoc.yml`:
+
+```yaml
+name: Rustdoc accuracy
+on:
+  workflow_dispatch:
+    inputs:
+      packages: { type: string }
+      all: { type: boolean }
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  agents:
+    uses: BSteffaniak/bcode/.github/workflows/agents.yml@master
+    with:
+      job: rustdoc
+      packages: ${{ inputs.packages }}
+      all: ${{ inputs.all }}
+    secrets:
+      claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+```
+
+The agents sign in with one of two secrets:
+
+* `claude-code-oauth-token`: a Claude subscription, by the token that `claude setup-token` prints. It
+  lasts a year. The agents share the limits of that account with everything else that uses it.
+* `anthropic-api-key`: an API key, billed by use. It comes first when both are set.
+
+Allow workflows to open pull requests in the repository's settings, under Actions, or pass a
+`github-token` that may. Without either, the changes are on a branch and the run links to it. GitHub
+starts no other workflows for a pull request that its own token opened; with a `github-token` of
+another account or app it does.
+
+## What a run does
+
+1. **Plan** selects the packages that changed since the job's last merged run and those it did not
+   finish, or all, or those you name, and spreads them over runners. The commits of a run say what it
+   covered. When nothing needed a change there are no commits, and the next run looks again.
+2. **Work** runs several agents on each runner, each in a checkout of its own. They can read and edit
+   files and nothing else: they run no commands and hold no right to change anything on GitHub.
+   Changes outside of what the job allows are dropped. When the job's check fails, the agent gets one
+   chance to repair it.
+3. **Check** runs the job's check of the whole repository once, with all changes.
+4. **Finish** commits each package's changes and opens the pull request, which lists what each agent
+   did, what failed and what is left.
+
+When the sign-in's limit is reached, the agents that have finished keep their work and the other
+packages are left for the next run.
+
+| Input | |
+| --- | --- |
+| `job` | `readme`, `rustdoc` or one of your own |
+| `packages`, `all` | which packages, instead of those that changed |
+| `guidance` | what the agents should observe besides, for this run |
+| `model` | Claude model |
+| `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, 4 agents at once |
+| `bcode` | release of Bcode to use; it has to have this plugin |
+| `setup` | shell commands that install what the check of the whole repository needs |
+
+## Your own jobs
+
+A job is a file `.github/agents/NAME.toml`. It can start from a bundled one and say what differs:
+
+```toml
+extends = "rustdoc"
+context = ["AGENTS.md", "docs/style.md"]   # every agent reads these first
+```
+
+or describe everything:
+
+```toml
+title = "Changelog upkeep"                 # of the pull request
+commit = "docs({package}): update the changelog"
+needs = "CHANGELOG.md"                     # only packages with this file
+root = true                                # the repository as a whole, too
+edits = ["CHANGELOG.md"]                   # what may change, below the package's directory
+check = "npx markdownlint {path}/CHANGELOG.md"   # after each agent
+verify = "cargo test --workspace"          # once, with all changes
+minutes = 20                               # for one agent
+prompt = "Bring CHANGELOG.md of {package} in {path} up to date with the code."
+```
+
+`only_docs = true` accepts changes to Rust's `///` and `//!` comments alone, so that a run cannot
+change what the code does. Packages are those of the Cargo workspace.
+
+The checks run in the job that has the sign-in, but without it in their environment. Only let people
+you trust start these workflows and change the files they read.

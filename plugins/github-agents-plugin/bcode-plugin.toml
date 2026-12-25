@@ -1,0 +1,10 @@
+id      = "bcode.github-agents"
+name    = "Bcode GitHub Agents"
+version = "0.0.1"
+
+categories = ["development"]
+
+[runtime]
+abi_version = 5
+library     = "libbcode_github_agents_plugin.dylib"
+type        = "native"

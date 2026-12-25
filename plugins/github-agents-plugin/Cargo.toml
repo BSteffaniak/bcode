@@ -1,0 +1,32 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Many agents at once in GitHub workflows, one for each part of a repository"
+edition     = { workspace = true }
+keywords    = ["bcode", "github", "plugin", "workflow"]
+license     = { workspace = true }
+name        = "bcode_github_agents_plugin"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+bcode_plugin_sdk = { workspace = true }
+bmux_plugin_sdk  = { workspace = true }
+clap             = { workspace = true, features = ["derive", "env", "std"] }
+globset          = { workspace = true }
+serde            = { workspace = true, features = ["derive", "std"] }
+serde_json       = { workspace = true }
+tempfile         = { workspace = true }
+toml             = { workspace = true, features = ["parse", "serde"] }
+
+[features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
+default          = []
+dynamic-backend  = []
+dynamic-frontend = []
+fail-on-warnings = []

@@ -1,0 +1,270 @@
+# Agents that work on every part of a repository at once and open one pull request.
+# Call it from a workflow of your own; see plugins/github-agents-plugin/README.md.
+name: Agents
+
+on:
+  workflow_call:
+    inputs:
+      job:
+        description: A job in .github/agents, or `readme` or `rustdoc`
+        type: string
+        required: true
+      packages:
+        description: Only these packages, separated by commas
+        type: string
+        default: ""
+      all:
+        description: Every package, not only those that changed since the job's last run
+        type: boolean
+        default: false
+      guidance:
+        description: What the agents should observe besides
+        type: string
+        default: ""
+      model:
+        description: Model to use
+        type: string
+        default: ""
+      runners:
+        description: Runners to use at most
+        type: number
+        default: 10
+      per-runner:
+        description: Packages for one runner, unless there are too many
+        type: number
+        default: 8
+      at-once:
+        description: Agents at once on each runner
+        type: number
+        default: 4
+      bcode:
+        description: Release of Bcode to use, or `source` to build the checkout, which has to be Bcode's
+        type: string
+        default: latest
+      setup:
+        description: Shell commands that prepare the check of the whole repository
+        type: string
+        default: ""
+    secrets:
+      claude-code-oauth-token:
+        description: A Claude subscription's token, from `claude setup-token`
+      anthropic-api-key:
+        description: An API key, billed by use
+      github-token:
+        description: Token that opens the pull request, so that it starts other workflows
+
+permissions:
+  contents: read
+
+env:
+  CLAUDE_CODE_VERSION: 2.1.355
+
+jobs:
+  bcode:
+    name: Get Bcode
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        if: inputs.bcode == 'source'
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v5
+        if: inputs.bcode == 'source'
+        id: built
+        with:
+          path: bin
+          key: agents-bcode-${{ runner.arch }}-${{ github.sha }}
+      - name: Build
+        if: inputs.bcode == 'source' && steps.built.outputs.cache-hit != 'true'
+        env:
+          CARGO_INCREMENTAL: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential libssl-dev pkg-config
+          cargo build --locked -p bcode --features app,static-bundled-plugins
+          mkdir -p bin
+          strip -o bin/bcode target/debug/bcode
+      - name: Download
+        if: inputs.bcode != 'source'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.bcode }}
+        run: |
+          if [ "$VERSION" = latest ]; then
+            VERSION=$(gh release list --repo BSteffaniak/bcode --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
+          fi
+          gh release download "$VERSION" --repo BSteffaniak/bcode --pattern '*-x86_64-unknown-linux-gnu.tar.gz*'
+          sha256sum --check ./*.sha256
+          mkdir -p bin
+          tar -xzf ./*.tar.gz --strip-components=1 -C bin
+      - name: Pack
+        run: |
+          file=$(find bin -type f -name bcode | head -n 1)
+          "$file" --version
+          tar -czf bcode.tar.gz -C "$(dirname "$file")" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bcode
+          path: bcode.tar.gz
+          retention-days: 1
+
+  plan:
+    name: Plan
+    needs: bcode
+    runs-on: ubuntu-24.04
+    outputs:
+      any: ${{ steps.plan.outputs.any }}
+      groups: ${{ steps.plan.outputs.groups }}
+      verify: ${{ steps.plan.outputs.verify }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        run: |
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - name: Plan
+        id: plan
+        env:
+          JOB: ${{ inputs.job }}
+          PACKAGES: ${{ inputs.packages }}
+          ALL: ${{ inputs.all }}
+          RUNNERS: ${{ inputs.runners }}
+          PER_RUNNER: ${{ inputs.per-runner }}
+        run: |
+          if [ "$ALL" = true ]; then
+            set -- --all
+          else
+            set -- --parts "$PACKAGES"
+          fi
+          bcode github-agents plan "$JOB" --runners "$RUNNERS" --per-runner "$PER_RUNNER" "$@"
+
+  # Agents run here. This job can change nothing on GitHub.
+  work:
+    name: Work (${{ strategy.job-index }})
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJson(needs.plan.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        run: |
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - name: Install Claude Code
+        run: npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+      - name: Work
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude-code-oauth-token }}
+          ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          JOB: ${{ inputs.job }}
+          PARTS: ${{ toJson(matrix.group) }}
+          MODEL: ${{ inputs.model }}
+          GUIDANCE: ${{ inputs.guidance }}
+          AT_ONCE: ${{ inputs.at-once }}
+        run: |
+          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+          if [ -z "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            echo "::error::Neither claude-code-oauth-token nor anthropic-api-key is set"
+            exit 1
+          fi
+          bcode github-agents work "$JOB" --parts "$PARTS" --reports "$RUNNER_TEMP/reports" \
+            --at-once "$AT_ONCE" --model "$MODEL" --guidance "$GUIDANCE"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify:
+    name: Check everything
+    needs: [plan, work]
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' && needs.plan.outputs.verify == 'true' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        run: |
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: reports-*
+          path: ${{ runner.temp }}/reports
+      - name: Prepare
+        if: inputs.setup != ''
+        env:
+          SETUP: ${{ inputs.setup }}
+        run: bash -euo pipefail -c "$SETUP"
+      - name: Check
+        id: verify
+        env:
+          JOB: ${{ inputs.job }}
+        run: bcode github-agents verify "$JOB" --reports "$RUNNER_TEMP/reports"
+
+  finish:
+    name: Open the pull request
+    needs: [plan, work, verify]
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+          token: ${{ secrets.github-token || github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: bcode
+          path: ${{ runner.temp }}/bcode
+      - name: Install Bcode
+        run: |
+          tar -xzf "$RUNNER_TEMP/bcode/bcode.tar.gz" -C "$RUNNER_TEMP/bcode"
+          echo "$RUNNER_TEMP/bcode" >>"$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: reports-*
+          path: ${{ runner.temp }}/reports
+      - name: Finish
+        env:
+          GH_TOKEN: ${{ secrets.github-token || github.token }}
+          JOB: ${{ inputs.job }}
+          BRANCH: agents/${{ inputs.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          VERIFIED: ${{ needs.verify.outputs.verified }}
+        run: |
+          bcode github-agents finish "$JOB" --reports "$RUNNER_TEMP/reports" --branch "$BRANCH" \
+            --verified "$VERIFIED"

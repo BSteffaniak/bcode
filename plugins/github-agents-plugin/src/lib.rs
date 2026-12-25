@@ -1,0 +1,42 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+//! Agents in GitHub workflows: one for each part of a repository, many at once, one pull request.
+//!
+//! A run has three stages, each a job of the workflow. `plan` selects the parts and spreads them over
+//! runners. `work` runs the agents, which hold no right to change anything on GitHub, and keeps their
+//! changes as patches. `finish` commits the patches and opens the pull request.
+
+mod agent;
+mod cli;
+mod finish;
+mod git;
+mod job;
+mod plan;
+mod work;
+
+use bmux_plugin_sdk::author::{Declarations, Plugin};
+
+/// Commands for agents in workflows.
+#[derive(Default)]
+pub struct GithubAgentsPlugin;
+
+impl Plugin for GithubAgentsPlugin {
+    fn declare(_: &mut Declarations<Self>) {}
+}
+
+/// Return the plugin-owned local CLI contribution for bundled hosts.
+#[must_use]
+pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
+    cli::registration()
+}
+
+bcode_plugin_sdk::declared_plugin!(
+    GithubAgentsPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [],
+    frontend = bcode_plugin_sdk::definition::ProductRegistrations {
+        cli: Some(cli::registration()),
+        ..Default::default()
+    },
+);

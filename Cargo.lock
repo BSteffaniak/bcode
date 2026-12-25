@@ -1877,6 +1877,7 @@ dependencies = [
  "bcode_file_references_plugin",
  "bcode_filesystem_plugin",
  "bcode_git_plugin",
+ "bcode_github_agents_plugin",
  "bcode_github_machines_plugin",
  "bcode_github_review_publisher_plugin",
  "bcode_graphite_plugin",
@@ -2794,6 +2795,20 @@ dependencies = [
  "clap",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "bcode_github_agents_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "clap",
+ "globset",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

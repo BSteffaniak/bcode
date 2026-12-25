@@ -1,0 +1,26 @@
+title = "Rustdoc accuracy"
+commit = "docs({package}): complete and correct the documentation"
+edits = ["src/**/*.rs"]
+needs = "src"
+only_docs = true
+check = "cargo fmt -p {package} -- --check"
+verify = "cargo doc --workspace --no-deps --locked"
+prompt = '''
+Make the documentation of the Rust package `{package}` in `{path}` accurate and complete.
+
+Read the code before you judge its documentation. For what other packages can use, make sure that:
+
+* every module, type, trait, function, method, constant and field that a reader cannot understand from
+  its name alone has a documentation comment that says what it is for,
+* functions that return `Result` have an `# Errors` section that says when they fail, and those that
+  can panic have `# Panics`; unsafe ones have `# Safety`,
+* what the documentation claims is what the code does.
+
+Correct what is wrong first; that matters most. Leave alone what is correct: do not rephrase it, and
+do not restate names or types in other words. Private items need documentation only where the present
+one is wrong. Do not add code examples.
+
+Change nothing but lines that begin with `///` or `//!`, in `{path}/src`. Code, attributes and other
+comments must stay exactly as they are; a change to them discards all your work. Follow the style of
+the code around, and wrap lines as it does.
+'''

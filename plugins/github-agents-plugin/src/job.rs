@@ -1,0 +1,201 @@
+//! What agents do: a job of the repository, or one that comes with Bcode.
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::Deserialize;
+use std::path::Path;
+
+/// Where a repository describes its jobs.
+pub const DIRECTORY: &str = ".github/agents";
+
+const BUNDLED: [(&str, &str); 2] = [
+    ("readme", include_str!("jobs/readme.toml")),
+    ("rustdoc", include_str!("jobs/rustdoc.toml")),
+];
+
+/// One job, done for each part of a repository by an agent of its own.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    /// Title of the pull request.
+    pub title: String,
+    /// What to do. `{package}` and `{path}` stand for the part's name and directory.
+    pub prompt: String,
+    /// Files of the repository that every agent is told to read first.
+    #[serde(default)]
+    pub context: Vec<String>,
+    /// Only packages that have this file.
+    pub needs: Option<String>,
+    /// Whether the repository as a whole is a part too, beside its packages.
+    #[serde(default)]
+    pub root: bool,
+    /// The files an agent may change, below the part's directory. Other changes are dropped.
+    pub edits: Vec<String>,
+    /// Whether nothing but Rust's documentation comments may change.
+    #[serde(default)]
+    pub only_docs: bool,
+    /// Command that has to succeed after each agent. It gets one chance to repair what fails.
+    pub check: Option<String>,
+    /// Command that checks the whole repository once, with everyone's changes.
+    pub verify: Option<String>,
+    /// First line of each commit.
+    pub commit: String,
+    /// Model to use, unless the run names one.
+    pub model: Option<String>,
+    /// Minutes one agent may take.
+    #[serde(default = "default_minutes")]
+    pub minutes: u64,
+}
+
+const fn default_minutes() -> u64 {
+    20
+}
+
+/// One part of the repository.
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct Part {
+    /// Name of the package.
+    pub name: String,
+    /// Directory in the repository, `.` for all of it.
+    pub path: String,
+}
+
+impl Part {
+    /// This file's path in the repository.
+    pub fn file(&self, file: &str) -> String {
+        if self.path == "." {
+            file.to_owned()
+        } else {
+            format!("{}/{file}", self.path)
+        }
+    }
+
+    /// The text with this part's name and directory put in.
+    pub fn fill(&self, text: &str) -> String {
+        text.replace("{package}", &self.name)
+            .replace("{path}", &self.path)
+    }
+}
+
+impl Job {
+    /// The repository's job of this name, else the bundled one. A repository's job that names a
+    /// bundled one in `extends` only has to say what differs.
+    pub fn load(root: &Path, name: &str) -> Result<Self, String> {
+        if !name
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || "-_".contains(letter))
+        {
+            return Err(format!("`{name}` cannot be the name of a job"));
+        }
+        let path = root.join(DIRECTORY).join(format!("{name}.toml"));
+        let table = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let mut own: toml::Table = toml::from_str(&text)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                match own.remove("extends") {
+                    Some(base) => {
+                        let base = base.as_str().and_then(bundled).ok_or_else(|| {
+                            format!("{}: `extends` names no bundled job", path.display())
+                        })??;
+                        base.into_iter().chain(own).collect()
+                    }
+                    None => own,
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => bundled(name)
+                .ok_or_else(|| {
+                    format!("there is no job `{name}`: {} is missing", path.display())
+                })??,
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let job: Self = table
+            .try_into()
+            .map_err(|error| format!("job `{name}`: {error}"))?;
+        job.editable()?;
+        Ok(job)
+    }
+
+    /// The files an agent may change.
+    pub fn editable(&self) -> Result<GlobSet, String> {
+        let mut set = GlobSetBuilder::new();
+        for pattern in &self.edits {
+            set.add(
+                GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        set.build().map_err(|error| error.to_string())
+    }
+}
+
+fn bundled(name: &str) -> Option<Result<toml::Table, String>> {
+    let (_, text) = BUNDLED.iter().find(|(bundled, _)| *bundled == name)?;
+    Some(toml::from_str(text).map_err(|error| error.to_string()))
+}
+
+/// Whether two versions of a Rust file differ in documentation comments and blank lines alone.
+pub fn only_docs_differ(before: &str, after: &str) -> bool {
+    fn code(text: &str) -> impl Iterator<Item = &str> {
+        text.lines().map(str::trim_end).filter(|line| {
+            let line = line.trim_start();
+            let doc =
+                line.starts_with("//!") || (line.starts_with("///") && !line.starts_with("////"));
+            !doc && !line.is_empty()
+        })
+    }
+    code(before).eq(code(after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_jobs_can_be_used_and_adapted() {
+        let root = tempfile::tempdir().expect("root");
+        for (name, _) in BUNDLED {
+            Job::load(root.path(), name).expect(name);
+        }
+        let directory = root.path().join(DIRECTORY);
+        std::fs::create_dir_all(&directory).expect("directory");
+        std::fs::write(
+            directory.join("docs.toml"),
+            "extends = 'rustdoc'\ntitle = 'Ours'\n",
+        )
+        .expect("job");
+        let job = Job::load(root.path(), "docs").expect("job");
+        assert_eq!(job.title, "Ours");
+        assert!(job.only_docs, "the rest is the bundled one's");
+        std::fs::write(directory.join("odd.toml"), "extends = 'rustdoc'\nwat = 1\n").expect("job");
+        assert!(Job::load(root.path(), "odd").is_err());
+        assert!(Job::load(root.path(), "none").is_err());
+        assert!(Job::load(root.path(), "../rustdoc").is_err());
+    }
+
+    #[test]
+    fn a_job_edits_only_its_files() {
+        let root = tempfile::tempdir().expect("root");
+        let editable = Job::load(root.path(), "rustdoc")
+            .and_then(|job| job.editable())
+            .expect("patterns");
+        assert!(editable.is_match("src/lib.rs"));
+        assert!(editable.is_match("src/deep/er/mod.rs"));
+        assert!(!editable.is_match("models/src/lib.rs"), "another package");
+        assert!(!editable.is_match("Cargo.toml"));
+    }
+
+    #[test]
+    fn code_and_ordinary_comments_are_not_documentation() {
+        let before = "// why\nfn a() {}\n";
+        assert!(only_docs_differ(
+            before,
+            "//! Mod.\n\n// why\n/// Does.\nfn a() {}\n"
+        ));
+        assert!(!only_docs_differ(before, "/// Does.\nfn a() {}\n"));
+        assert!(!only_docs_differ(before, "// why\nfn a() { b() }\n"));
+        assert!(!only_docs_differ(
+            before,
+            "// why\n//// not docs\nfn a() {}\n"
+        ));
+    }
+}

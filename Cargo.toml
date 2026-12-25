@@ -51,6 +51,7 @@ members = [
     "plugins/auth-broker-provider-plugin",
     "plugins/boat-plugin",
     "plugins/ssh-plugin",
+    "plugins/github-agents-plugin",
     "plugins/github-machines-plugin",
     "plugins/s3-store-plugin",
     "plugins/machines-plugin",
@@ -329,6 +330,7 @@ bcode_git_live                          = { version = "0.0.1-alpha.1", default-f
 bcode_git_models                        = { version = "0.0.1-alpha.1", default-features = false, path = "packages/git/models" }
 bcode_git_plugin                        = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/git-plugin" }
 bcode_git_ui                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/git-ui" }
+bcode_github_agents_plugin              = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/github-agents-plugin" }
 bcode_github_machines_plugin            = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/github-machines-plugin" }
 bcode_github_review_publisher_plugin    = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/github-review-publisher-plugin" }
 bcode_graphite_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/graphite-plugin" }
