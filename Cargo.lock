@@ -1802,6 +1802,7 @@ dependencies = [
  "bcode_command",
  "bcode_config",
  "bcode_ipc",
+ "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_worktree_models",
