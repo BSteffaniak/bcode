@@ -1136,6 +1136,8 @@ mod bundled {
         });
     }
 
+    const DOWNLOAD_ATTEMPTS: u32 = 7;
+
     fn download_verified(url: &str, expected_sha256: &str) -> Vec<u8> {
         let cache_path = artifact_cache_path(url, expected_sha256);
         if let Some(bytes) = read_valid_cached_artifact(&cache_path, expected_sha256) {
@@ -1156,7 +1158,8 @@ mod bundled {
             .expect("failed to build HTTP client");
 
         let mut errors = Vec::new();
-        for attempt in 1..=5 {
+        // A server that is too busy may need a minute or two.
+        for attempt in 1..=DOWNLOAD_ATTEMPTS {
             match download_attempt(&client, url, expected_sha256) {
                 Ok(bytes) => {
                     write_cached_artifact(&cache_path, &bytes);
@@ -1164,8 +1167,8 @@ mod bundled {
                 }
                 Err(error) => {
                     errors.push(format!("attempt {attempt}: {error}"));
-                    if attempt < 5 {
-                        thread::sleep(Duration::from_secs(attempt * 2));
+                    if attempt < DOWNLOAD_ATTEMPTS {
+                        thread::sleep(Duration::from_secs(1 << attempt));
                     }
                 }
             }

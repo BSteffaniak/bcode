@@ -2941,6 +2941,22 @@ fn write_windows_ocr_fixture(path: &Path) -> Result<()> {
         .map_err(|error| format_error(format!("failed to write OCR smoke fixture: {error}")))
 }
 
+/// The service message that carries a preparation, as the host sends it.
+fn tool_preparation_json(
+    request: &bcode_tool::ToolPreparationRequest,
+) -> serde_json::Result<String> {
+    serde_json::to_string(&bcode_tool::contract::client::PrepareToolRequest {
+        request: request.clone(),
+    })
+}
+
+/// The service message that carries an invocation, as the host sends it.
+fn tool_invocation_json(request: &bcode_tool::ToolInvocationRequest) -> serde_json::Result<String> {
+    serde_json::to_string(&bcode_tool::contract::client::InvokeToolRequest {
+        request: request.clone(),
+    })
+}
+
 fn tool_preparation_payload(
     invocation_id: &str,
     tool_name: &str,
@@ -2993,7 +3009,7 @@ fn smoke_test_packaged_ocr(
         "bcode.ocr",
         bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
-        &serde_json::to_string(&prepare)
+        &tool_preparation_json(&prepare)
             .map_err(|error| format_error(format!("failed to encode OCR preparation: {error}")))?,
     ]);
     packaged_ocr_smoke_environment(
@@ -3019,7 +3035,7 @@ fn smoke_test_packaged_ocr(
         "bcode.ocr",
         bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
-        &serde_json::to_string(&invocation)
+        &tool_invocation_json(&invocation)
             .map_err(|error| format_error(format!("failed to encode OCR invocation: {error}")))?,
     ]);
     packaged_ocr_smoke_environment(
@@ -3148,7 +3164,7 @@ fn smoke_test_windows_shell_tool(binary: &Path, extraction: &Path) -> Result<()>
         "bcode.shell",
         bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
-        &serde_json::to_string(&preparation).map_err(|error| {
+        &tool_preparation_json(&preparation).map_err(|error| {
             format_error(format!("failed to encode Shell preparation: {error}"))
         })?,
     ]);
@@ -3168,7 +3184,7 @@ fn smoke_test_windows_shell_tool(binary: &Path, extraction: &Path) -> Result<()>
         "bcode.shell",
         bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
-        &serde_json::to_string(&invocation)
+        &tool_invocation_json(&invocation)
             .map_err(|error| format_error(format!("failed to encode Shell invocation: {error}")))?,
     ]);
     windows_product_smoke_environment(&mut invoke_command, extraction, &smoke_root, None);
@@ -3204,7 +3220,7 @@ fn smoke_test_windows_shell_timeout(
         "bcode.shell",
         bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
-        &serde_json::to_string(&timeout_preparation).map_err(|error| {
+        &tool_preparation_json(&timeout_preparation).map_err(|error| {
             format_error(format!(
                 "failed to encode Shell timeout preparation: {error}"
             ))
@@ -3227,7 +3243,7 @@ fn smoke_test_windows_shell_timeout(
         "bcode.shell",
         bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
-        &serde_json::to_string(&timeout_invocation).map_err(|error| {
+        &tool_invocation_json(&timeout_invocation).map_err(|error| {
             format_error(format!(
                 "failed to encode Shell timeout invocation: {error}"
             ))
@@ -3443,18 +3459,22 @@ fn smoke_test_windows_path_security(binary: &Path, extraction: &Path) -> Result<
         "bcode.ocr",
         bcode_tool::contract::INTERFACE_ID_STR,
         bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
-        &serde_json::to_string(&preparation).map_err(|error| {
+        &tool_preparation_json(&preparation).map_err(|error| {
             format_error(format!(
                 "failed to encode path-security preparation: {error}"
             ))
         })?,
     ]);
     windows_product_smoke_environment(&mut command, extraction, &smoke_root, None);
-    let output = command_output(&mut command)?;
-    if !output.starts_with("ERROR\tinvalid_preparation\t") || !output.contains("escapes workspace")
+    let answer = match command_output(&mut command) {
+        Ok(output) => output,
+        Err(error) => error.to_string(),
+    };
+    if !answer.contains("plugin service error invalid_preparation:")
+        || !answer.contains("escapes workspace")
     {
         return Err(format_error(format!(
-            "packaged path-security smoke did not reject reparse-point escape: {output}"
+            "packaged path-security smoke did not reject reparse-point escape: {answer}"
         )));
     }
     fs::remove_dir_all(smoke_root)?;
