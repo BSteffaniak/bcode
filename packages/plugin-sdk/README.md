@@ -7,27 +7,25 @@ factory call; static registration must retain the definition rather than a globa
 implementation singleton. Thin dynamic packaging uses BMUX's export macro, not
 Bcode's legacy export macros.
 
+Every bundled plugin declares itself on BMUX's author API with `declared_plugin!`
+(`impl Plugin`, generated BPDL providers). What this file says of `define_plugin!`,
+`RustPlugin` and `ConcurrentRustPlugin` applies to the `hello-plugin` example and to
+test fixtures, which are all that still use them.
+
 ## Author declaration
 
-The common forms derive identity/version/service contracts from the existing
+`define_plugin!` derives identity/version/service contracts from the existing
 manifest (no repeated metadata struct):
 
 ```rust,ignore
 bcode_plugin_sdk::define_plugin!(serial MyPlugin, MANIFEST);
-bcode_plugin_sdk::define_plugin!(concurrent MyConcurrentPlugin, MANIFEST);
 ```
 
-Both call `RustPlugin::component_registrations()` by default. Override that inert
-hook to return real CLI/frontend factories; the macro also accepts
-`registrations = ...` and `host = ...`. Explicit host injection uses the same
-product factory as static and dynamic packaging. Without a custom resolver the
-factory uses `SharedInvocationHost` with the live shared invocation service port,
-not a permanently missing-host implementation. Do not infer native function
-pointers from TOML or hardcode plugin identities in the SDK.
-
-```rust,ignore
-bcode_plugin_sdk::define_plugin!(concurrent MyPlugin, metadata = metadata());
-```
+It calls `RustPlugin::component_registrations()`. Override that inert hook to
+return real CLI/frontend factories. The factory uses `SharedInvocationHost` with
+the live shared invocation service port, not a permanently missing-host
+implementation. Do not infer native function pointers from TOML or hardcode plugin
+identities in the SDK.
 
 The generated `plugin_definition()` is inert and export-free. Metadata declares
 backend/frontend roles and product contracts. The typed service provider supports
@@ -48,11 +46,11 @@ legacy adaptation as a new runtime concurrency policy.
 
 Portable operations retain the service's existing payload bytes; configuration,
 credentials, workspace grants and executable callbacks are **not** accepted from
-those bytes. Construct a definition through either `_with_host` function (or the
-`host = ...` macro argument) with a per-instance resolver:
+those bytes. Construct a definition through either `_with_registrations` function
+with a per-instance resolver:
 
 ```rust,ignore
-concurrent_plugin_definition_with_host::<MyPlugin>(metadata, |scope| {
+concurrent_plugin_definition_with_registrations::<MyPlugin>(metadata, registrations, |scope| {
     product_host.for_instance(scope)
 })
 ```
@@ -65,7 +63,7 @@ host-resolved config, progress limits and a retained product `ServiceBridge`.
 `invocation-host/v1` (`definition::invocation_host`, declared in
 `bpdl/invocation-host.bpdl`) operation `invocation-context` for
 `ProductInvocationSettings { config, transient_progress_limits }`. Missing ports
-fail closed. Custom `_with_host` resolvers remain available for product hosts.
+fail closed. Custom resolvers remain available for product hosts.
 Native typed calls already carry host-bound `NativeServiceContext`.
 The host is responsible for cancellation/admission fencing and capability lifetime
 on both paths; a registry handle alone does not confer authority.
@@ -126,14 +124,18 @@ Attach actual registrations to the same declaration rather than mutating a legac
 static vtable:
 
 ```rust,ignore
-bcode_plugin_sdk::define_plugin!(MyPlugin,
-    metadata = metadata_with_backend_and_frontend_roles(),
-    registrations = {
-        let registrations = ProductRegistrations::default().with_cli(cli_registration());
-        #[cfg(feature = "tui")]
-        let registrations = registrations.with_frontend(tui_registry);
-        registrations
-    },
+fn product_registrations() -> ProductRegistrations {
+    let registrations = ProductRegistrations::default().with_cli(cli_registration());
+    #[cfg(feature = "tui")]
+    let registrations = registrations.with_frontend(tui_registry);
+    registrations
+}
+
+bcode_plugin_sdk::declared_plugin!(
+    MyPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)],
+    frontend = product_registrations(),
 );
 ```
 

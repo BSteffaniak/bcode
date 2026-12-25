@@ -2730,7 +2730,7 @@ pub fn is_unsupported_service_code(code: &str) -> bool {
 pub trait RustPlugin: Default + Send + 'static {
     /// Declare actual component-local factories for both packaging modes.
     /// This hook is inert: do not activate, access credentials or mutate host state.
-    /// Manifest-form `define_plugin!` uses it unless registrations are supplied.
+    /// `define_plugin!` uses it.
     #[must_use]
     fn component_registrations() -> definition::ProductRegistrations {
         definition::ProductRegistrations::default()
@@ -2947,10 +2947,8 @@ pub mod prelude {
     pub use crate::definition::{
         BcodePluginService, PluginDefinition, PluginMetadata, ProductComponentExtension,
         ProductInvocationContext, ProductInvocationHost, ProductRegistrations,
-        SharedInvocationHost, SharedProductHostBridge, concurrent_plugin_definition,
-        concurrent_plugin_definition_with_host, concurrent_plugin_definition_with_registrations,
-        rust_plugin_definition, rust_plugin_definition_with_host,
-        rust_plugin_definition_with_registrations,
+        SharedInvocationHost, SharedProductHostBridge,
+        concurrent_plugin_definition_with_registrations, rust_plugin_definition_with_registrations,
     };
     #[cfg(feature = "tui")]
     pub use crate::tui::{

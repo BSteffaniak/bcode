@@ -39,15 +39,6 @@ pub use bpdl::settled_turn_observer as contract;
 
 mod wire;
 
-/// The registration that declares the `settled-turn-observer/v1` contract an observer serves.
-#[must_use]
-pub const fn service_contract() -> crate::definition::ProductServiceContract {
-    crate::definition::ProductServiceContract::new(
-        contract::INTERFACE_ID,
-        contract::SERVICE_CONTRACT,
-        bpdl::SERVICE_PACKAGES,
-    )
-}
 pub use wire::{
     ObserverCall, decode_review_response, host_review_request, observe_response,
     read_host_review_request, review_payload, review_response,

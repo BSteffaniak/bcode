@@ -4,8 +4,8 @@ Bcode plugin crates package themselves as dynamic libraries. No wrapper crate is
 generated or checked in. The packaging runtime belongs to BMUX. Bcode owns the
 plugin crates and the thin layer that reads their product manifests:
 `bcode_plugin_sdk::declared_plugin!` for plugins on BMUX's author API (`impl Plugin`
-with BPDL-generated providers), and the legacy `define_plugin!` adapter that plugins
-not yet migrated still use.
+with BPDL-generated providers), which every bundled plugin uses. The legacy
+`define_plugin!` adapter remains for the `hello-plugin` example until it moves too.
 
 ## How a crate packages itself
 

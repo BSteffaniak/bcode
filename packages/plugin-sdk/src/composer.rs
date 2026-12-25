@@ -2,8 +2,8 @@
 //!
 //! Activation must be bounded and perform no filesystem/network IO. Search runs
 //! through `composer/v1` ([`contract`]) off the input/render thread, as the generated
-//! `search` frames ([`composer_search_payload`], [`decode_composer_search`],
-//! [`composer_search_response`] and [`decode_composer_snapshot`]). Each enabled plugin
+//! `search` frames ([`composer_search_payload`], [`decode_composer_search`] and
+//! [`decode_composer_snapshot`]). Each enabled plugin
 //! supplies its own registry through its existing native UI factory. Registry
 //! replacement drops local adapters; callers cancel searches and discard snapshots.
 
@@ -34,12 +34,6 @@ pub fn decode_composer_search(payload: &[u8]) -> Option<ComposerSearchRequest> {
     crate::decode_endpoint_request_payload::<SearchEndpoint>(payload)
         .ok()
         .map(|call| call.request.into())
-}
-
-/// Answer a `search` with its checked response frame carrying `snapshot`.
-#[must_use]
-pub fn composer_search_response(snapshot: ComposerSnapshot) -> crate::ServiceResponse {
-    crate::endpoint_response::<SearchEndpoint>(&snapshot.into())
 }
 
 /// Decode and validate a bounded service reply before exposing its candidates.
@@ -384,7 +378,7 @@ mod tests {
     fn snapshot_decode_is_bounded_and_revision_fenced() {
         let request = search_request();
         let snapshot = ready_snapshot(&request);
-        let reply = composer_search_response(snapshot.clone()).payload;
+        let reply = crate::endpoint_response::<SearchEndpoint>(&snapshot.clone().into()).payload;
         assert_eq!(
             decode_composer_snapshot(&reply, &request).unwrap(),
             snapshot

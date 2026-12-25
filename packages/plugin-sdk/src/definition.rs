@@ -1343,27 +1343,10 @@ impl ProductImplementation for FrontendOnly {
     }
 }
 
-/// Adapt an existing exclusive implementation without global singleton state.
+/// Create one product adapter retaining actual component registrations.
 ///
 /// The host owns lifecycle admission; concurrent or recursive exclusive calls
-/// fail explicitly. Use the concurrent adapter for callbacks that make nested calls.
-#[must_use]
-pub fn rust_plugin_definition<P: RustPlugin>(metadata: PluginMetadata) -> PluginDefinition {
-    rust_plugin_definition_with_host::<P>(metadata, |_| Arc::new(SharedInvocationHost))
-}
-
-/// Adapt an exclusive implementation with a host-bound invocation resolver.
-///
-/// The resolver factory is invoked once per loaded instance, not at discovery.
-#[must_use]
-pub fn rust_plugin_definition_with_host<P: RustPlugin>(
-    metadata: PluginMetadata,
-    host: impl Fn(PluginCreateContext) -> Arc<dyn ProductInvocationHost> + Send + Sync + 'static,
-) -> PluginDefinition {
-    rust_plugin_definition_with_registrations::<P>(metadata, P::component_registrations(), host)
-}
-
-/// Create one product adapter retaining actual component registrations.
+/// fail explicitly. `host` is invoked once per loaded instance, not at discovery.
 #[must_use]
 pub fn rust_plugin_definition_with_registrations<P: RustPlugin>(
     metadata: PluginMetadata,
@@ -1396,27 +1379,6 @@ pub fn rust_plugin_definition_with_registrations<P: RustPlugin>(
             host: host(scope),
         }) as Arc<dyn PluginInstance>)
     })
-}
-
-/// Adapt an existing concurrent implementation; each factory call creates fresh state.
-#[must_use]
-pub fn concurrent_plugin_definition<P: ConcurrentRustPlugin>(
-    metadata: PluginMetadata,
-) -> PluginDefinition {
-    concurrent_plugin_definition_with_host::<P>(metadata, |_| Arc::new(SharedInvocationHost))
-}
-
-/// Adapt a concurrent implementation with a host-bound invocation resolver.
-#[must_use]
-pub fn concurrent_plugin_definition_with_host<P: ConcurrentRustPlugin>(
-    metadata: PluginMetadata,
-    host: impl Fn(PluginCreateContext) -> Arc<dyn ProductInvocationHost> + Send + Sync + 'static,
-) -> PluginDefinition {
-    concurrent_plugin_definition_with_registrations::<P>(
-        metadata,
-        P::component_registrations(),
-        host,
-    )
 }
 
 /// Create one concurrent product adapter retaining actual component registrations.
@@ -1757,7 +1719,7 @@ macro_rules! declared_plugin {
 /// Declare a product implementation: emits `plugin_definition()`, and the
 /// single dynamic-library entry symbol when the BMUX packager builds the crate.
 ///
-/// The manifest forms also emit `PLUGIN_MANIFEST`, the manifest text.
+/// It also emits `PLUGIN_MANIFEST`, the manifest text.
 ///
 /// The packager runs `cargo rustc --crate-type cdylib --features dynamic-<role>`
 /// with `--cfg bmux_plugin_dylib`; only then does the expansion export the entry,
@@ -1766,44 +1728,16 @@ macro_rules! declared_plugin {
 /// `dynamic-backend`/`dynamic-frontend` role features and never name the cfg.
 #[macro_export]
 macro_rules! define_plugin {
-    (concurrent $plugin:ty, metadata = $metadata:expr, registrations = $registrations:expr $(,)?) => {
-        pub fn plugin_definition() -> $crate::definition::PluginDefinition {
-            $crate::definition::concurrent_plugin_definition_with_registrations::<$plugin>(
-                $metadata, $registrations, |_| std::sync::Arc::new($crate::definition::SharedInvocationHost))
-        }
-        $crate::__shared::packaged_entry!(plugin_definition);
-    };
-    ($plugin:ty, metadata = $metadata:expr, registrations = $registrations:expr $(,)?) => {
-        pub fn plugin_definition() -> $crate::definition::PluginDefinition {
-            $crate::definition::rust_plugin_definition_with_registrations::<$plugin>(
-                $metadata, $registrations, |_| std::sync::Arc::new($crate::definition::SharedInvocationHost))
-        }
-        $crate::__shared::packaged_entry!(plugin_definition);
-    };
-    (serial $plugin:ty, $manifest:expr, registrations = $registrations:expr $(,)?) => {
-        /// This plugin's product manifest, for hosts that register it without its source tree.
-        pub const PLUGIN_MANIFEST: &str = $manifest;
-        pub fn plugin_definition() -> $crate::definition::PluginDefinition {
-            $crate::definition::rust_plugin_definition_from_manifest::<$plugin>(PLUGIN_MANIFEST, $registrations)
-                .expect("embedded Bcode plugin declaration must be valid")
-        }
-        $crate::__shared::packaged_entry!(plugin_definition);
-    };
-    (concurrent $plugin:ty, $manifest:expr, registrations = $registrations:expr $(,)?) => {
-        /// This plugin's product manifest, for hosts that register it without its source tree.
-        pub const PLUGIN_MANIFEST: &str = $manifest;
-        pub fn plugin_definition() -> $crate::definition::PluginDefinition {
-            $crate::definition::concurrent_plugin_definition_from_manifest::<$plugin>(PLUGIN_MANIFEST, $registrations)
-                .expect("embedded Bcode plugin declaration must be valid")
-        }
-        $crate::__shared::packaged_entry!(plugin_definition);
-    };
     (serial $plugin:ty, $manifest:expr $(,)?) => {
-        $crate::define_plugin!(serial $plugin, $manifest,
-            registrations = <$plugin as $crate::RustPlugin>::component_registrations());
-    };
-    (concurrent $plugin:ty, $manifest:expr $(,)?) => {
-        $crate::define_plugin!(concurrent $plugin, $manifest,
-            registrations = <$plugin as $crate::RustPlugin>::component_registrations());
+        /// This plugin's product manifest, for hosts that register it without its source tree.
+        pub const PLUGIN_MANIFEST: &str = $manifest;
+        pub fn plugin_definition() -> $crate::definition::PluginDefinition {
+            $crate::definition::rust_plugin_definition_from_manifest::<$plugin>(
+                PLUGIN_MANIFEST,
+                <$plugin as $crate::RustPlugin>::component_registrations(),
+            )
+            .expect("embedded Bcode plugin declaration must be valid")
+        }
+        $crate::__shared::packaged_entry!(plugin_definition);
     };
 }

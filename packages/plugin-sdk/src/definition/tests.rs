@@ -451,15 +451,6 @@ interface_id = "bcode.example/v2"
 class = "service"
 "#);
 }
-mod manifest_concurrent {
-    use super::*;
-    crate::define_plugin!(concurrent Counter, r#"
-id = "bcode.manifest-concurrent"
-version = "2.0.0"
-[[services]]
-interface_id = "bcode.example/v1"
-"#);
-}
 
 #[test]
 fn manifest_macro_derives_metadata_and_keeps_registration_hook() {
@@ -478,7 +469,16 @@ fn manifest_macro_derives_metadata_and_keeps_registration_hook() {
     frontend.role = ComponentRole::Frontend;
     let instance = definition.create(frontend).unwrap();
     assert!(provider(instance.as_ref()).cli_registration().is_some());
-    let concurrent = manifest_concurrent::plugin_definition();
+    let concurrent = concurrent_plugin_definition_from_manifest::<Counter>(
+        r#"
+id = "bcode.manifest-concurrent"
+version = "2.0.0"
+[[services]]
+interface_id = "bcode.example/v1"
+"#,
+        ProductRegistrations::default(),
+    )
+    .unwrap();
     assert_eq!(concurrent.metadata.plugin_id, "bcode.manifest-concurrent");
     assert!(
         concurrent

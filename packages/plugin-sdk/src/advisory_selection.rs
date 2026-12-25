@@ -34,28 +34,6 @@ pub use bpdl::context_selection as context_contract;
 /// `apply`.
 pub use bpdl::skills_selection as skills_contract;
 
-/// The registration that declares the `skills-selection/v1` contract a selection provider
-/// serves.
-#[must_use]
-pub const fn skills_service_contract() -> crate::definition::ProductServiceContract {
-    crate::definition::ProductServiceContract::new(
-        skills_contract::INTERFACE_ID,
-        skills_contract::SERVICE_CONTRACT,
-        bpdl::SERVICE_PACKAGES,
-    )
-}
-
-/// The registration that declares the `context-selection/v1` contract a selection provider
-/// serves.
-#[must_use]
-pub const fn context_service_contract() -> crate::definition::ProductServiceContract {
-    crate::definition::ProductServiceContract::new(
-        context_contract::INTERFACE_ID,
-        context_contract::SERVICE_CONTRACT,
-        bpdl::SERVICE_PACKAGES,
-    )
-}
-
 impl From<JudgementContextSource> for context_contract::Source {
     fn from(source: JudgementContextSource) -> Self {
         match source {

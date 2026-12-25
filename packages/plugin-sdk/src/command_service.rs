@@ -5,8 +5,8 @@
 //! run a command is the call's error (a [`ServiceResponse`] error); a
 //! command's own failure is [`InvokeCommandResponse::success`] `false`.
 
-use bcode_command::contract::client::{InvokeEndpoint, InvokeRequest, ListEndpoint};
-use bcode_command::{CommandList, InvokeCommandRequest, InvokeCommandResponse};
+use bcode_command::contract::client::{InvokeEndpoint, InvokeRequest};
+use bcode_command::{InvokeCommandRequest, InvokeCommandResponse};
 
 use crate::{ServiceRequest, ServiceResponse, decode_endpoint_request, endpoint_response};
 
@@ -26,31 +26,15 @@ pub fn serve(
     request: &ServiceRequest,
     invoke: impl FnOnce(InvokeCommandRequest) -> Result<InvokeCommandResponse, ServiceResponse>,
 ) -> ServiceResponse {
-    decode_invoke(request)
-        .and_then(invoke)
+    decode_endpoint_request::<InvokeEndpoint>(request)
+        .and_then(|request| invoke(request.request))
         .map_or_else(|response| response, |response| respond(&response))
-}
-
-/// The invocation `request` carries.
-///
-/// # Errors
-///
-/// Returns the response refusing a request for another interface or
-/// operation, or one that does not decode.
-pub fn decode_invoke(request: &ServiceRequest) -> Result<InvokeCommandRequest, ServiceResponse> {
-    decode_endpoint_request::<InvokeEndpoint>(request).map(|request| request.request)
 }
 
 /// The response carrying a command's outcome.
 #[must_use]
 pub fn respond(response: &InvokeCommandResponse) -> ServiceResponse {
     endpoint_response::<InvokeEndpoint>(response)
-}
-
-/// The response carrying an owner's commands.
-#[must_use]
-pub fn list_response(commands: &CommandList) -> ServiceResponse {
-    endpoint_response::<ListEndpoint>(commands)
 }
 
 /// The checked request frame of one command invocation.

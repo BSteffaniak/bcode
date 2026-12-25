@@ -25,17 +25,6 @@ pub mod bpdl {
 /// `categorize` and `rank`.
 pub use bpdl::session_categorization as contract;
 
-/// The registration that declares the `session-categorization/v1` contract a categorization
-/// provider serves.
-#[must_use]
-pub const fn service_contract() -> crate::definition::ProductServiceContract {
-    crate::definition::ProductServiceContract::new(
-        contract::INTERFACE_ID,
-        contract::SERVICE_CONTRACT,
-        bpdl::SERVICE_PACKAGES,
-    )
-}
-
 impl From<contract::Categorization> for SessionCategorization {
     fn from(labels: contract::Categorization) -> Self {
         Self {
