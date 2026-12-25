@@ -1,0 +1,32 @@
+# Prints the sessions that are in use, as "STATE SHOWN ID": an agent is "working", or they are
+# just "shown", in as many terminals as the number says. A session's children go on with it.
+in_use() {
+    # Bcode does not tell who looks at a session, but its programs in terminals do. One that was
+    # started without a session most likely shows the newest.
+    terminals=$(ps -u "$(id -u)" -o tty= -o args= | grep -v '^ *?' | sed -n 's/^ *[^ ]* *\([^ ]*\/\)*bcode\( tui \(.*\)\)*$/:\3/p')
+    bcode session list --all-directories --json 2>/dev/null </dev/null | grep '"parent_id":null' |
+        sed -n 's/.*"id":"\([0-9a-f-]*\)".*"updated_at_ms":\([0-9]*\).*/\2 \1/p' | sort -rn | head -n 50 |
+        while read -r _ id; do
+            shown=$(printf '%s\n' "$terminals" | grep -c "^:$id")
+            if [ "$terminals" = : ]; then
+                shown=1
+                terminals=
+            fi
+            case $(bcode session activity "$id" 2>/dev/null </dev/null | head -n 1) in
+            *'"running"'* | *'"queued"'* | *'_wait"'*) echo "working $shown $id" ;;
+            *) [ "$shown" = 0 ] || echo "shown $shown $id" ;;
+            esac
+        done
+}
+
+# End what agents are doing, so that their sessions can go on elsewhere.
+pause_work() {
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        working=$(in_use | sed -n 's/^working [0-9]* //p')
+        [ -n "$working" ] || return 0
+        for id in $working; do
+            bcode cancel "$id" >/dev/null 2>&1 </dev/null
+        done
+        sleep 1
+    done
+}

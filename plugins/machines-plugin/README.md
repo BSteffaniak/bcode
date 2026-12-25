@@ -18,6 +18,7 @@ bcode machine extend work --hours 4
 bcode machine stop work              # keeps the disk
 bcode machine start work
 bcode machine delete work
+bcode machine continue work          # go on with the work of one that ended
 
 bcode machine create work --profile web   # a kind of machine you described; see below
 bcode machine apply work --with api  # add a layer to it
@@ -233,6 +234,37 @@ Where a provider can copy machines, `copy_of = "base"` in the profile starts new
 instead when there are some for the provider. Keep one such machine for each profile that is worth
 it, so that none carries the builds of another.
 
+## Machines that run out of time
+
+Some machines are gone when their time is up, such as GitHub's runners. With a
+[store](../s3-store-plugin/README.md), what is only on them is saved while they run: every ten minutes
+when something changed, and twice shortly before the end.
+
+* **Saved** are the Git checkouts in the home directory, up to three directories deep, with commits,
+  branches and stashes that no remote has and with staged, changed and new files; and the sessions of
+  Bcode, Claude Code and Codex. What Git ignores is not, nor is anything outside of checkouts.
+* **Work in progress moves on by itself.** When an agent is working or a session is open as the end
+  comes near, a machine like it takes over under the same name: agents are told to go on, and `open`
+  shows the session there. A machine that nobody uses just ends.
+* **This computer moves it.** It has the sign-ins, so machines need no right to create others. A small
+  process waits in the background for as long as there are such machines; Bcode and every
+  `bcode machine` command start it when needed. When this computer was off at the end, it goes on as
+  soon as Bcode runs again, within a day. The log is `machines/watch.log` in Bcode's state directory.
+* **Otherwise** `bcode machine continue NAME` goes on whenever you like, on a new machine or, with
+  `--as`, under another name. Saved work is kept for 30 days, or until `delete NAME --discard`.
+
+Running programs do not move: an agent's turn is ended and it is asked to go on. A checkout whose
+remote no longer has the commits it builds on cannot be put back; what was saved of it is then in
+`~/unrestored`.
+
+The machine only gets links that store these two files and expire with it. The store holds your
+unpublished work, so keep it private. `save_work = true` also saves the work of machines that keep
+their disk, for `continue` to copy; `save_work = false` turns all of this off, and
+`auto_continue = false` leaves going on to you.
+
+`delete` refuses while a running machine's checkouts hold work that was not pushed, unless told
+`--discard`.
+
 ## Configuration
 
 Everything is optional, and comes from your own configuration only: a repository's `bcode.toml` could
@@ -255,6 +287,8 @@ git_author = true     # or `false` for none; `true` also requires both to be kno
 github = "machine"    # or "host", "broker" or "none"; see above
 claude = "subscription"   # or "broker" or "none"; see below
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
+save_work = true      # or `false`; by default for machines that keep nothing
+auto_continue = true  # work in progress there moves on to a new machine by itself
 
 [plugins.config."bcode.machines".broker]
 url = "https://broker.example"

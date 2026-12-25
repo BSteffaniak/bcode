@@ -23,8 +23,8 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
   never changes yours. Edit it to install tools or to change `permissions`, which decide what Git may do
   there: `contents: write` lets the machine push to that repository. `bcode github-machines workflow`
   prints the original.
-* **Limits.** A machine lasts at most 6 hours, set when it is created, and keeps nothing afterwards: push
-  what you want to keep. It cannot be stopped, started, extended or copied. Machines count towards your
+* **Limits.** A machine lasts at most 6 hours, set when it is created, and keeps nothing afterwards. Work
+  in progress [moves on to a new one](../machines-plugin/README.md#machines-that-run-out-of-time). It cannot be stopped, started, extended or copied. Machines count towards your
   account's Actions minutes and its limit of jobs at once; when that is reached, a new one waits.
 * **Size** is a runner label, such as `ubuntu-24.04`, `ubuntu-24.04-arm` or `macos-15`.
 * **Connection.** Runners take no incoming connections. The workflow starts an SSH server that accepts

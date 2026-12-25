@@ -8,6 +8,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// The workflow, as it is added to a repository.
@@ -21,6 +22,9 @@ const UNSUPPORTED: &str = "machine_unsupported";
 const MOST_MINUTES: u64 = 360;
 /// Keeps these identifiers apart from other providers'.
 const ID_PREFIX: &str = "gh-";
+
+/// Tells apart what this process does at once.
+static ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
 /// Why an operation failed.
 #[derive(Debug)]
@@ -498,8 +502,9 @@ impl Github {
             {
                 return Ok(None);
             }
-            // Another process may do the same. Whoever is first puts the files in place whole.
-            let new = folder.join(format!("new-{}", std::process::id()));
+            // Others may do the same. Whoever is first puts the files in place whole.
+            let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+            let new = folder.join(format!("new-{}-{attempt}", std::process::id()));
             let _ = std::fs::remove_dir_all(&new);
             std::fs::create_dir_all(&new).map_err(|error| Failure::file(&new, &error))?;
             self.gh(

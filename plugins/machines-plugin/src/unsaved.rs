@@ -6,15 +6,16 @@ use std::{fmt::Write as _, time::Duration};
 const LIMIT: Duration = Duration::from_secs(30);
 
 /// Prints changed files, commits that no remote has, stashes and the directory of each checkout.
-/// Other tools' own checkouts are in hidden directories.
-const LOOK: &str = r#"cd && find . -maxdepth 4 \( -name '.?*' ! -name .git -o -name target -o -name node_modules \) -prune -o -name .git -print 2>/dev/null |
-while read -r git; do
-    at=${git%/.git}
+const LOOK: &str = concat!(
+    include_str!("checkouts.sh"),
+    r#"cd
+checkouts | while IFS= read -r at; do
     changed=$(git -C "$at" status --porcelain 2>/dev/null </dev/null | wc -l)
     commits=$(git -C "$at" rev-list HEAD --branches --not --remotes 2>/dev/null </dev/null | wc -l)
     stashes=$(git -C "$at" stash list 2>/dev/null </dev/null | wc -l)
-    echo $changed $commits $stashes "${at#./}"
-done"#;
+    echo $changed $commits $stashes "$at"
+done"#
+);
 
 /// What would be lost with the machine, one line for each checkout. Empty when nothing would.
 pub async fn on(provider: &Provider<'_>, machine: &Machine) -> Result<String, String> {

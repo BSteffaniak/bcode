@@ -61,6 +61,11 @@ pub struct MachinesConfig {
     pub setup: Option<PathBuf>,
     /// Gives each new machine its own access to the owner's auth broker.
     pub broker: Option<BrokerConfig>,
+    /// Whether it saves its work to the store for another machine. One that keeps nothing once it
+    /// is off does so otherwise.
+    pub save_work: Option<bool>,
+    /// Whether work that is in progress when such a machine ends moves on to a new one by itself.
+    pub auto_continue: Option<bool>,
 }
 
 impl MachinesConfig {

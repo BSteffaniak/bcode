@@ -162,6 +162,20 @@ fn only_machines_that_have_not_ended_are_listed() {
 }
 
 #[test]
+fn a_runner_can_be_asked_for_by_several_at_once() {
+    let (github, directory) = fake();
+    std::thread::scope(|scope| {
+        let asked: Vec<_> = (0..8).map(|_| scope.spawn(|| github.get("gh-2"))).collect();
+        for asked in asked {
+            let machine = asked.join().expect("thread").expect("machine");
+            assert_eq!(machine.state, MachineState::Running);
+        }
+    });
+    let left = std::fs::read_dir(directory.path().join("home/runs/2")).expect("folder");
+    assert_eq!(left.count(), 1, "nothing is left behind");
+}
+
+#[test]
 fn an_ended_run_explains_itself_and_other_runs_are_never_touched() {
     let (github, directory) = fake();
     let ended = github.get("gh-3").expect("ended");

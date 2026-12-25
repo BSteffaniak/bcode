@@ -6,6 +6,7 @@
 //! This plugin knows no service. Every enabled plugin that serves `machine-provider/v1` offers its
 //! machines here.
 
+mod carry;
 mod channel;
 mod claude;
 pub mod cli;
@@ -20,15 +21,27 @@ mod setup;
 mod share;
 mod stores;
 mod unsaved;
+mod work;
 
-use bmux_plugin_sdk::author::{Declarations, Plugin};
+use bmux_plugin_sdk::author::{self, Declarations, Plugin};
+use std::future::{Future, ready};
 
-/// Machine commands. The plugin has no daemon-side behavior of its own.
+/// Machine commands.
 #[derive(Default)]
 pub struct MachinesPlugin;
 
 impl Plugin for MachinesPlugin {
     fn declare(_: &mut Declarations<Self>) {}
+
+    /// Go on with the work of machines that ended while this computer was off. This runs as the
+    /// daemon starts.
+    fn activate(
+        &self,
+        _cx: &mut author::Activation,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        carry::wake();
+        ready(Ok(()))
+    }
 }
 
 /// Return the plugin-owned local CLI contribution for bundled hosts.
