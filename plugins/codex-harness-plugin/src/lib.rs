@@ -1472,7 +1472,7 @@ mod tests {
         );
     }
 
-    fn context(cancellation: ServiceCancellation) -> NativeServiceContext {
+    pub fn context(cancellation: ServiceCancellation) -> NativeServiceContext {
         NativeServiceContext {
             plugin_id: PLUGIN_ID.into(),
             request: bcode_plugin_sdk::ServiceRequest {

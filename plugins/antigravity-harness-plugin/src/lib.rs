@@ -1542,7 +1542,7 @@ mod tests {
         assert_eq!(confirmed(&target), Err(AcpError::Unsupported));
     }
 
-    fn instance() -> HarnessInstance {
+    pub fn instance() -> HarnessInstance {
         HarnessInstance {
             instance_id: "antigravity".into(),
             plugin_id: PLUGIN_ID.into(),

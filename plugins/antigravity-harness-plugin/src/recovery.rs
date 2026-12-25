@@ -132,3 +132,77 @@ pub fn wait_reaped(reaped: &AtomicBool, expired: impl Fn() -> bool) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcode_harness_models::{
+        HARNESS_SCHEMA_VERSION, HarnessContractError, HarnessSessionBinding, MAX_HARNESS_WIRE_BYTES,
+    };
+
+    use crate::tests::instance;
+
+    fn open() -> HarnessOpenRequest {
+        HarnessOpenRequest {
+            context: None,
+            open_id: "resume-open".into(),
+            session_id: "session".into(),
+            generation: 2,
+            working_directory: "/work".into(),
+            resume: Some(HarnessSessionBinding {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                session_id: "session".into(),
+                instance_id: "antigravity".into(),
+                native_session_id: "native".into(),
+                native_version: "1.5.15".into(),
+                generation: 2,
+            }),
+            parent_assistance: None,
+            bridged_tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_oversized_recovery_request_is_refused() {
+        let context = NativeServiceContext {
+            plugin_id: PLUGIN_ID.into(),
+            request: bcode_plugin_sdk::ServiceRequest {
+                interface_id: String::new(),
+                operation: String::new(),
+                payload: Vec::new(),
+            },
+            config: bcode_plugin_sdk::PluginConfigContext::default(),
+            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+            bridge: bcode_plugin_sdk::ServiceBridge::default(),
+            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        };
+        let evidence = |working_directory: String| {
+            let request = HarnessRecoveryRequest {
+                schema_version: HARNESS_RECOVERY_SCHEMA_VERSION,
+                request_id: "recovery".into(),
+                instance: instance(),
+                kind: HarnessRecoveryRequestKind::PrepareResume {
+                    request: HarnessOpenRequest {
+                        working_directory,
+                        ..open()
+                    },
+                },
+            };
+            let bounds = request.validate();
+            let answer = AntigravityHarness::default()
+                .recovery_evidence("prepare_resume", request, &context)
+                .map(|response| response.request_id);
+            (bounds, answer)
+        };
+        assert_eq!(evidence("/work".into()), (Ok(()), Ok("recovery".into())));
+        // The same request, over the contract's limit by its size alone.
+        assert_eq!(
+            evidence(format!("/{}", "w".repeat(MAX_HARNESS_WIRE_BYTES))),
+            (
+                Err(HarnessContractError::BoundsExceeded),
+                Err(AcpError::Protocol)
+            )
+        );
+    }
+}

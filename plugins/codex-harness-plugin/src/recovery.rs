@@ -163,7 +163,10 @@ pub fn validate_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_harness_models::{HarnessAuthBinding, HarnessAuthCustody, HarnessSessionBinding};
+    use bcode_harness_models::{
+        HarnessAuthBinding, HarnessAuthCustody, HarnessContractError, HarnessSessionBinding,
+        MAX_HARNESS_WIRE_BYTES,
+    };
     use std::sync::{Arc, atomic::AtomicBool};
 
     fn instance() -> HarnessInstance {
@@ -261,6 +264,38 @@ mod tests {
         assert_eq!(
             validate_release(Some(&pending), &close),
             Err(CodexError::Uncertain)
+        );
+    }
+
+    #[test]
+    fn an_oversized_recovery_request_is_refused() {
+        let context = crate::tests::context(bcode_plugin_sdk::ServiceCancellation::default());
+        let evidence = |working_directory: String| {
+            let request = HarnessRecoveryRequest {
+                schema_version: HARNESS_RECOVERY_SCHEMA_VERSION,
+                request_id: "recovery".into(),
+                instance: instance(),
+                kind: HarnessRecoveryRequestKind::PrepareResume {
+                    request: HarnessOpenRequest {
+                        working_directory,
+                        ..open(2, "01a1bd78-1a93-7ae1-85af-30a00aa6d93c", "0.164.0")
+                    },
+                },
+            };
+            let bounds = request.validate();
+            let answer = PluginState::default()
+                .recovery_evidence("prepare_resume", request, &context)
+                .map(|response| response.request_id);
+            (bounds, answer)
+        };
+        assert_eq!(evidence("/work".into()), (Ok(()), Ok("recovery".into())));
+        // The same request, over the contract's limit by its size alone.
+        assert_eq!(
+            evidence(format!("/{}", "w".repeat(MAX_HARNESS_WIRE_BYTES))),
+            (
+                Err(HarnessContractError::BoundsExceeded),
+                Err(CodexError::Protocol)
+            )
         );
     }
 }
