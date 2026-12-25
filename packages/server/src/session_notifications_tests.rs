@@ -3,7 +3,7 @@
 
 use super::*;
 use bcode_plugin_sdk::child_outcome::{
-    ChildOutcome, ComposeRequest, ComposeResponse, Notification,
+    ChildOutcome, ComposeRequest, ComposeResponse, Notification, contract,
 };
 use bcode_session_models::delegation::{
     NativeAdmissionResponse, NativeDelegateRequest, NativeDelegationLimits,
@@ -13,7 +13,9 @@ use bcode_session_models::native_delegation_bpdl::native_delegation as native_de
 use bcode_session_models::{
     SessionChildCreateRequest, SubmissionRecord, SubmissionStatus, SubmissionTarget,
 };
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use session_notifications::{Delivery, SessionNotification};
+use std::future::Future;
 
 const PLUGIN: &str = "bcode.harness";
 const NOTIFIER_MANIFEST: &str = "id='bcode.harness'\nname='Notifier'\nversion='0.0.1'\n[[services]]\ninterface_id='child-outcome-notifier/v1'\nname='Notifier'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
@@ -25,21 +27,23 @@ static COMPOSED: std::sync::Mutex<Vec<SessionId>> = std::sync::Mutex::new(Vec::n
 #[derive(Default)]
 struct FakeNotifier;
 
-impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
-    fn invoke_service(
-        &mut self,
-        context: bcode_plugin_sdk::NativeServiceContext,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        use bcode_plugin_sdk::child_outcome::contract::client::ComposeEndpoint;
-        let request: ComposeRequest =
-            bcode_plugin_sdk::decode_endpoint_request::<ComposeEndpoint>(&context.request)
-                .unwrap()
-                .request;
+impl Plugin for FakeNotifier {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::ChildOutcomeNotifier>();
+    }
+}
+
+impl contract::v1::ChildOutcomeNotifier for FakeNotifier {
+    fn compose(
+        &self,
+        _cx: &Call,
+        request: ComposeRequest,
+    ) -> impl Future<Output = author::Result<ComposeResponse>> + Send {
         COMPOSED
             .lock()
             .unwrap()
             .push(SessionId::from(request.child.session_id));
-        bcode_plugin_sdk::endpoint_response::<ComposeEndpoint>(&ComposeResponse {
+        std::future::ready(Ok(ComposeResponse {
             notification: Some(Notification {
                 text: format!(
                     "automatic message from Bcode: child {} {}",
@@ -48,7 +52,7 @@ impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
                 ),
                 display_label: "Delegated child update".into(),
             }),
-        })
+        }))
     }
 }
 
@@ -80,13 +84,14 @@ impl Fixture {
                     bcode_fake_provider_plugin::plugin_definition,
                 ),
                 bcode_plugin::StaticBundledPlugin::from_definition(NOTIFIER_MANIFEST, || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                    fixture_definition!(
                         FakeNotifier,
-                    >(
                         NOTIFIER_MANIFEST,
-                        <FakeNotifier as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                        [(
+                            contract::SERVICE_DESCRIPTOR,
+                            bcode_plugin_sdk::child_outcome::bpdl::SERVICE_PACKAGES
+                        )]
                     )
-                    .expect("fixture definition")
                 }),
             ],
         )

@@ -2843,7 +2843,6 @@ fn bounded_message(message: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
     use bcode_session_models::SessionId;
     use bcode_session_search::{
         CURRENT_NORMALIZATION_VERSION, CURRENT_SEARCH_POLICY_VERSION,
@@ -2852,7 +2851,9 @@ pub(crate) mod tests {
         SessionSearchCapabilities, SessionSearchContentRoute, SessionSearchHit,
         SessionSearchLocator, SessionSearchPlanPolicy, SessionSearchRouteMode, SessionSearchStatus,
     };
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use switchy::database::query::FilterableQuery as _;
@@ -3013,16 +3014,8 @@ pub(crate) mod tests {
         std::sync::Mutex<BTreeMap<&'static str, StatefulProviderCheckpoint>>,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
     static STATEFUL_APPLY_PUBLISHED: AtomicBool = AtomicBool::new(false);
-    static STATEFUL_APPLY_RELEASE: std::sync::LazyLock<(
-        std::sync::Mutex<bool>,
-        std::sync::Condvar,
-    )> = std::sync::LazyLock::new(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
-
-    #[derive(Debug)]
-    struct TestProviderInstance {
-        provider_id: &'static str,
-        behavior: TestProviderBehavior,
-    }
+    static STATEFUL_APPLY_RELEASE: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+        std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
 
     fn provider_capabilities(provider_id: &str) -> SessionSearchCapabilities {
         SessionSearchCapabilities {
@@ -3090,375 +3083,389 @@ pub(crate) mod tests {
         }
     }
 
-    /// A provider response: `value`'s checked response frame.
-    fn service_response(value: &impl serde::Serialize) -> ServiceResponse {
-        let payload =
-            bmux_plugin_sdk::encode_service_message(value).expect("test service response encodes");
-        ServiceResponse::ok(bmux_plugin_sdk::service_contract::encode_response(&payload))
-    }
-
     /// Behaviors selected for the providers loaded by the current test.
     static PROVIDER_BEHAVIORS: std::sync::Mutex<BTreeMap<&'static str, TestProviderBehavior>> =
         std::sync::Mutex::new(BTreeMap::new());
 
-    /// Shared-definition provider whose behavior is selected by its plugin identity.
+    /// The provider `PROVIDER_IDS[INDEX]`, whose behavior is selected by its plugin identity.
     #[derive(Default)]
-    struct TestProvider;
+    struct TestProvider<const INDEX: usize>;
 
-    impl bcode_plugin_sdk::RustPlugin for TestProvider {}
+    impl<const INDEX: usize> TestProvider<INDEX> {
+        const ID: &'static str = PROVIDER_IDS[INDEX];
 
-    impl bcode_plugin_sdk::ConcurrentRustPlugin for TestProvider {
-        fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-            let provider = PROVIDER_BEHAVIORS
+        fn behavior() -> TestProviderBehavior {
+            *PROVIDER_BEHAVIORS
                 .lock()
                 .expect("provider behaviors")
-                .get_key_value(context.plugin_id.as_str())
-                .map(|(provider_id, behavior)| TestProviderInstance {
-                    provider_id,
-                    behavior: *behavior,
-                })
-                .expect("selected test provider behavior");
-            test_provider_service(&provider, &context)
+                .get(Self::ID)
+                .expect("selected test provider behavior")
         }
     }
 
-    fn unavailable_response() -> ServiceResponse {
-        ServiceResponse::error("plugin_unavailable", "plugin service invocation failed")
+    impl<const INDEX: usize> Plugin for TestProvider<INDEX> {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn contract::v1::SessionSearch>();
+        }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn test_provider_service(
-        provider: &TestProviderInstance,
-        context: &NativeServiceContext,
-    ) -> ServiceResponse {
-        let operation = context.request.operation.as_str();
-        match operation {
-            _ if operation == contract::OP_CAPABILITIES.as_str()
-                && matches!(provider.behavior, TestProviderBehavior::FutureCapability) =>
-            {
-                let mut value = serde_json::to_value(contract::SessionSearchCapabilities::from(
-                    provider_capabilities(provider.provider_id),
-                ))
-                .expect("capabilities encode");
-                value["features"] = serde_json::json!(["terms", "future_semantic_search"]);
-                service_response(&value)
+    fn unavailable() -> author::Error {
+        author::Error::service("plugin_unavailable", "plugin service invocation failed")
+    }
+
+    /// Wait up to five seconds for the call's cancellation: the slow provider's one answer.
+    async fn slow_answer(cx: &Call, cancelled: &AtomicBool) -> author::Error {
+        let waiter = crate::fixture_plugin::cancelled(cx.cancellation());
+        let observed = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .is_ok();
+        cancelled.store(observed, Ordering::SeqCst);
+        if observed {
+            author::Error::service("cancelled", "cancelled by host")
+        } else {
+            author::Error::service("not_cancelled", "host cancellation was not observed")
+        }
+    }
+
+    /// Store the checkpoint a batch publishes, then wait for the test to release the
+    /// response. Whether the batch was already published.
+    async fn stateful_apply(
+        provider_id: &'static str,
+        request: &ApplySearchRecordsRequest,
+    ) -> bool {
+        {
+            let mut checkpoints = STATEFUL_CHECKPOINTS.lock().expect("stateful checkpoints");
+            if checkpoints.get(provider_id).is_some_and(|checkpoint| {
+                checkpoint.generation.fingerprint == request.generation.fingerprint
+                    && request
+                        .indexed_through_sequence
+                        .is_some_and(|sequence| sequence <= checkpoint.indexed_through_sequence)
+            }) {
+                return true;
             }
-            _ if operation == contract::OP_CAPABILITIES.as_str() => {
-                service_response(&contract::SessionSearchCapabilities::from(
-                    provider_capabilities(provider.provider_id),
-                ))
-            }
-            _ if operation == contract::OP_STATUS.as_str() => {
-                if matches!(provider.behavior, TestProviderBehavior::GatedStatus) {
-                    STATUS_STARTED.store(true, Ordering::SeqCst);
-                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                    while !STATUS_RELEASE.load(Ordering::SeqCst) {
-                        if context
-                            .cancellation
-                            .wait_cancelled(Duration::from_millis(10))
-                        {
-                            STATUS_CANCELLED.store(true, Ordering::SeqCst);
-                            return ServiceResponse::error(
-                                "cancelled",
-                                "status bootstrap cancelled",
-                            );
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            break;
-                        }
-                    }
-                }
-                let mut status = provider_status(provider.provider_id);
-                if matches!(provider.behavior, TestProviderBehavior::IncompatiblePolicy) {
-                    status.state = SearchProviderState::Degraded;
-                    status.degraded_reason = Some(
-                        "configured content policy is incompatible; explicit rebuild required"
-                            .to_owned(),
-                    );
-                }
-                if matches!(provider.behavior, TestProviderBehavior::FutureStatus) {
-                    status.record_schema_version = CURRENT_SEARCH_RECORD_VERSION.saturating_add(1);
-                }
-                if matches!(provider.behavior, TestProviderBehavior::Stateful)
-                    && let Some(checkpoint) = STATEFUL_CHECKPOINTS
-                        .lock()
-                        .expect("stateful checkpoints")
-                        .get(provider.provider_id)
-                        .cloned()
-                {
-                    status.document_count = 1;
-                    status.coverage = vec![bcode_session_search::SessionSearchCoverage {
-                        generation: checkpoint.generation,
-                        content_kinds: BTreeSet::from([SearchContentKind::UserMessage]),
-                        indexed_through_sequence: Some(checkpoint.indexed_through_sequence),
-                        complete: true,
-                        indexed_text_bytes: checkpoint.indexed_text_bytes,
-                        skipped_records: 0,
-                        truncated_records: 0,
-                        exclusions: Vec::new(),
-                    }];
-                }
-                service_response(&contract::SessionSearchStatus::from(status))
-            }
-            _ if operation == contract::OP_APPLY_BATCH.as_str() => {
-                if matches!(provider.behavior, TestProviderBehavior::UnavailableApply) {
-                    return unavailable_response();
-                }
-                if let Some((code, message)) = match provider.behavior {
-                    TestProviderBehavior::QuotaApply => {
-                        Some(("quota_exceeded", "provider quota exhausted"))
-                    }
-                    TestProviderBehavior::CorruptApply => {
-                        Some(("corrupt_index", "provider index is corrupt"))
-                    }
-                    TestProviderBehavior::StaleApply => {
-                        Some(("stale_generation", "provider generation is stale"))
-                    }
-                    TestProviderBehavior::IncompatiblePolicy => Some((
-                        "content_disabled",
-                        "provider content policy is incompatible; explicit rebuild required",
-                    )),
-                    TestProviderBehavior::Fast
-                    | TestProviderBehavior::Slow
-                    | TestProviderBehavior::Malformed
-                    | TestProviderBehavior::FutureStatus
-                    | TestProviderBehavior::FutureCapability
-                    | TestProviderBehavior::Crash
-                    | TestProviderBehavior::RejectCleanup
-                    | TestProviderBehavior::Stateful
-                    | TestProviderBehavior::GatedStatus
-                    | TestProviderBehavior::UnavailableApply => None,
-                } {
-                    return ServiceResponse::error(code, message);
-                }
-                let request = ApplySearchRecordsRequest::from(
-                    bcode_plugin_sdk::decode_endpoint_request::<client::ApplyBatchEndpoint>(
-                        &context.request,
-                    )
-                    .expect("apply batch request")
-                    .request,
-                );
-                if matches!(provider.behavior, TestProviderBehavior::Slow) {
-                    SLOW_APPLY_STARTED.store(true, Ordering::SeqCst);
-                    let cancelled = context
-                        .cancellation
-                        .wait_cancelled(Duration::from_millis(5_000));
-                    SLOW_APPLY_CANCELLED.store(cancelled, Ordering::SeqCst);
-                    let acknowledgment = {
-                        let mut sender = SLOW_APPLY_ACK.lock().unwrap();
-                        sender.take()
-                    };
-                    if let Some(acknowledgment) = acknowledgment {
-                        let _ = acknowledgment.send(cancelled);
-                    }
-                    return if cancelled {
-                        ServiceResponse::error("cancelled", "cancelled by host")
-                    } else {
-                        ServiceResponse::error(
-                            "not_cancelled",
-                            "host cancellation was not observed",
-                        )
-                    };
-                }
-                assert!(request.records.iter().all(|record| {
-                    matches!(
-                        record.content_kind,
-                        SearchContentKind::SessionTitle
-                            | SearchContentKind::UserMessage
-                            | SearchContentKind::AssistantMessage
-                            | SearchContentKind::SystemMessage
-                            | SearchContentKind::ShellCommand
-                            | SearchContentKind::ToolError
-                            | SearchContentKind::Compaction
-                    )
-                }));
-                APPLY_BATCH_CALLS.fetch_add(1, Ordering::SeqCst);
-                let duplicate = if matches!(provider.behavior, TestProviderBehavior::Stateful) {
-                    let mut checkpoints =
-                        STATEFUL_CHECKPOINTS.lock().expect("stateful checkpoints");
-                    let duplicate =
-                        checkpoints
-                            .get(provider.provider_id)
-                            .is_some_and(|checkpoint| {
-                                checkpoint.generation.fingerprint == request.generation.fingerprint
-                                    && request.indexed_through_sequence.is_some_and(|sequence| {
-                                        sequence <= checkpoint.indexed_through_sequence
-                                    })
-                            });
-                    if !duplicate {
-                        checkpoints.insert(
-                            provider.provider_id,
-                            StatefulProviderCheckpoint {
-                                generation: request.generation.clone(),
-                                indexed_through_sequence: request
-                                    .indexed_through_sequence
-                                    .unwrap_or(0),
-                                indexed_text_bytes: request
-                                    .expected_previous_session_text_bytes
-                                    .saturating_add(
-                                        request
-                                            .records
-                                            .iter()
-                                            .map(|record| record.indexed_bytes)
-                                            .sum(),
-                                    ),
-                            },
-                        );
-                        drop(checkpoints);
-                        STATEFUL_APPLY_PUBLISHED.store(true, Ordering::SeqCst);
-                        let (release, changed) = &*STATEFUL_APPLY_RELEASE;
-                        let mut release = release.lock().expect("stateful apply release");
-                        while !*release {
-                            release = changed.wait(release).expect("stateful apply release wait");
-                        }
-                        drop(release);
-                    }
-                    duplicate
-                } else {
-                    false
-                };
-                service_response(&contract::ApplySearchRecordsResponse::from(
-                    ApplySearchRecordsResponse {
-                        batch_id: request.batch_id,
-                        outcome: if duplicate {
-                            bcode_session_search::ApplyBatchOutcome::Duplicate
-                        } else {
-                            bcode_session_search::ApplyBatchOutcome::Applied
-                        },
-                        applied_records: request.records.len(),
-                        indexed_through_sequence: request.indexed_through_sequence.unwrap_or_else(
-                            || {
-                                request
-                                    .records
-                                    .last()
-                                    .map_or(0, |record| record.locator.sequence)
-                            },
+            checkpoints.insert(
+                provider_id,
+                StatefulProviderCheckpoint {
+                    generation: request.generation.clone(),
+                    indexed_through_sequence: request.indexed_through_sequence.unwrap_or(0),
+                    indexed_text_bytes: request
+                        .expected_previous_session_text_bytes
+                        .saturating_add(
+                            request
+                                .records
+                                .iter()
+                                .map(|record| record.indexed_bytes)
+                                .sum(),
                         ),
-                    },
-                ))
+                },
+            );
+        }
+        let mut release = STATEFUL_APPLY_RELEASE.subscribe();
+        STATEFUL_APPLY_PUBLISHED.store(true, Ordering::SeqCst);
+        release
+            .wait_for(|released| *released)
+            .await
+            .expect("stateful apply release");
+        false
+    }
+
+    impl<const INDEX: usize> contract::v1::SessionSearch for TestProvider<INDEX> {
+        async fn search(
+            &self,
+            cx: &Call,
+            request: contract::SessionSearchRequest,
+        ) -> author::Result<contract::SessionSearchResponse> {
+            match Self::behavior() {
+                TestProviderBehavior::Slow => {
+                    SLOW_SEARCH_STARTED.store(true, Ordering::SeqCst);
+                    let answer = slow_answer(cx, &SLOW_SEARCH_CANCELLED).await;
+                    SLOW_SEARCH_FINISHED.store(true, Ordering::SeqCst);
+                    Err(answer)
+                }
+                TestProviderBehavior::Crash => Err(unavailable()),
+                _ => SessionSearchRequest::try_from(request)
+                    .map(|request| provider_search_response(Self::ID, &request).into())
+                    .map_err(|error| author::Error::service("invalid_request", error.to_string())),
             }
-            _ if operation == contract::OP_REMOVE_SESSION.as_str() => {
-                let _request = bcode_plugin_sdk::decode_endpoint_request::<
-                    client::RemoveSessionEndpoint,
-                >(&context.request)
-                .expect("remove session request");
-                REMOVE_SESSION_CALLS.fetch_add(1, Ordering::SeqCst);
-                if matches!(provider.behavior, TestProviderBehavior::RejectCleanup) {
-                    ServiceResponse::error(
+        }
+
+        fn capabilities(
+            &self,
+            _cx: &Call,
+        ) -> impl Future<Output = author::Result<contract::SessionSearchCapabilities>> + Send
+        {
+            std::future::ready(Ok(provider_capabilities(Self::ID).into()))
+        }
+
+        async fn status(&self, cx: &Call) -> author::Result<contract::SessionSearchStatus> {
+            let behavior = Self::behavior();
+            if matches!(behavior, TestProviderBehavior::GatedStatus) {
+                STATUS_STARTED.store(true, Ordering::SeqCst);
+                let released = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !STATUS_RELEASE.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+                let cancelled = crate::fixture_plugin::cancelled(cx.cancellation());
+                tokio::select! {
+                    _ = released => {}
+                    () = cancelled => {
+                        STATUS_CANCELLED.store(true, Ordering::SeqCst);
+                        return Err(author::Error::service(
+                            "cancelled",
+                            "status bootstrap cancelled",
+                        ));
+                    }
+                }
+            }
+            let mut status = provider_status(Self::ID);
+            if matches!(behavior, TestProviderBehavior::IncompatiblePolicy) {
+                status.state = SearchProviderState::Degraded;
+                status.degraded_reason = Some(
+                    "configured content policy is incompatible; explicit rebuild required"
+                        .to_owned(),
+                );
+            }
+            if matches!(behavior, TestProviderBehavior::FutureStatus) {
+                status.record_schema_version = CURRENT_SEARCH_RECORD_VERSION.saturating_add(1);
+            }
+            if matches!(behavior, TestProviderBehavior::Stateful)
+                && let Some(checkpoint) = STATEFUL_CHECKPOINTS
+                    .lock()
+                    .expect("stateful checkpoints")
+                    .get(Self::ID)
+                    .cloned()
+            {
+                status.document_count = 1;
+                status.coverage = vec![bcode_session_search::SessionSearchCoverage {
+                    generation: checkpoint.generation,
+                    content_kinds: BTreeSet::from([SearchContentKind::UserMessage]),
+                    indexed_through_sequence: Some(checkpoint.indexed_through_sequence),
+                    complete: true,
+                    indexed_text_bytes: checkpoint.indexed_text_bytes,
+                    skipped_records: 0,
+                    truncated_records: 0,
+                    exclusions: Vec::new(),
+                }];
+            }
+            Ok(status.into())
+        }
+
+        async fn apply_batch(
+            &self,
+            cx: &Call,
+            request: contract::ApplySearchRecordsRequest,
+        ) -> author::Result<contract::ApplySearchRecordsResponse> {
+            let behavior = Self::behavior();
+            if let Some((code, message)) = match behavior {
+                TestProviderBehavior::UnavailableApply => return Err(unavailable()),
+                TestProviderBehavior::QuotaApply => {
+                    Some(("quota_exceeded", "provider quota exhausted"))
+                }
+                TestProviderBehavior::CorruptApply => {
+                    Some(("corrupt_index", "provider index is corrupt"))
+                }
+                TestProviderBehavior::StaleApply => {
+                    Some(("stale_generation", "provider generation is stale"))
+                }
+                TestProviderBehavior::IncompatiblePolicy => Some((
+                    "content_disabled",
+                    "provider content policy is incompatible; explicit rebuild required",
+                )),
+                _ => None,
+            } {
+                return Err(author::Error::service(code, message));
+            }
+            let request = ApplySearchRecordsRequest::from(request);
+            if matches!(behavior, TestProviderBehavior::Slow) {
+                SLOW_APPLY_STARTED.store(true, Ordering::SeqCst);
+                let answer = slow_answer(cx, &SLOW_APPLY_CANCELLED).await;
+                let acknowledgment = SLOW_APPLY_ACK.lock().unwrap().take();
+                if let Some(acknowledgment) = acknowledgment {
+                    let _ = acknowledgment.send(SLOW_APPLY_CANCELLED.load(Ordering::SeqCst));
+                }
+                return Err(answer);
+            }
+            assert!(request.records.iter().all(|record| {
+                matches!(
+                    record.content_kind,
+                    SearchContentKind::SessionTitle
+                        | SearchContentKind::UserMessage
+                        | SearchContentKind::AssistantMessage
+                        | SearchContentKind::SystemMessage
+                        | SearchContentKind::ShellCommand
+                        | SearchContentKind::ToolError
+                        | SearchContentKind::Compaction
+                )
+            }));
+            APPLY_BATCH_CALLS.fetch_add(1, Ordering::SeqCst);
+            let duplicate = matches!(behavior, TestProviderBehavior::Stateful)
+                && stateful_apply(Self::ID, &request).await;
+            Ok(ApplySearchRecordsResponse {
+                batch_id: request.batch_id,
+                outcome: if duplicate {
+                    bcode_session_search::ApplyBatchOutcome::Duplicate
+                } else {
+                    bcode_session_search::ApplyBatchOutcome::Applied
+                },
+                applied_records: request.records.len(),
+                indexed_through_sequence: request.indexed_through_sequence.unwrap_or_else(|| {
+                    request
+                        .records
+                        .last()
+                        .map_or(0, |record| record.locator.sequence)
+                }),
+            }
+            .into())
+        }
+
+        fn remove_session(
+            &self,
+            _cx: &Call,
+            _request: contract::RemoveSessionSearchRequest,
+        ) -> impl Future<Output = author::Result<()>> + Send {
+            REMOVE_SESSION_CALLS.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(
+                if matches!(Self::behavior(), TestProviderBehavior::RejectCleanup) {
+                    Err(author::Error::service(
                         "cleanup_rejected",
                         "credential=super-secret cleanup rejection",
-                    )
+                    ))
                 } else {
-                    service_response(&())
-                }
-            }
-            _ if operation == contract::OP_PURGE.as_str() => {
-                let request = bcode_plugin_sdk::decode_endpoint_request::<client::PurgeEndpoint>(
-                    &context.request,
-                )
-                .expect("purge request")
-                .request;
-                if request.provider_id != provider.provider_id || request.confirmation != "purge" {
-                    ServiceResponse::error("confirmation_required", "exact confirmation required")
-                } else {
-                    service_response(&())
-                }
-            }
-            _ if operation == contract::OP_REBUILD.as_str() => {
-                let request = bcode_plugin_sdk::decode_endpoint_request::<client::RebuildEndpoint>(
-                    &context.request,
-                )
-                .expect("rebuild request")
-                .request;
-                if request.provider_id != provider.provider_id || request.confirmation != "rebuild"
-                {
-                    ServiceResponse::error("confirmation_required", "exact confirmation required")
-                } else {
-                    service_response(&contract::RebuildSessionSearchResponse {
-                        provider_id: provider.provider_id.to_owned(),
+                    Ok(())
+                },
+            )
+        }
+
+        fn purge(
+            &self,
+            _cx: &Call,
+            request: contract::PurgeSessionSearchRequest,
+        ) -> impl Future<Output = author::Result<()>> + Send {
+            std::future::ready(confirmed::<INDEX>(
+                &request.provider_id,
+                &request.confirmation,
+                "purge",
+            ))
+        }
+
+        fn rebuild(
+            &self,
+            _cx: &Call,
+            request: contract::RebuildSessionSearchRequest,
+        ) -> impl Future<Output = author::Result<contract::RebuildSessionSearchResponse>> + Send
+        {
+            std::future::ready(
+                confirmed::<INDEX>(&request.provider_id, &request.confirmation, "rebuild").map(
+                    |()| contract::RebuildSessionSearchResponse {
+                        provider_id: Self::ID.to_owned(),
                         record_schema_version: CURRENT_SEARCH_RECORD_VERSION,
                         normalization_version: bcode_session_search::CURRENT_NORMALIZATION_VERSION,
                         policy_version: bcode_session_search::CURRENT_SEARCH_POLICY_VERSION,
-                    })
-                }
-            }
-            _ if operation == contract::OP_SEARCH.as_str() => match provider.behavior {
-                TestProviderBehavior::Malformed
-                | TestProviderBehavior::FutureStatus
-                | TestProviderBehavior::FutureCapability => ServiceResponse::text("not-json"),
-                TestProviderBehavior::Crash => unavailable_response(),
-                TestProviderBehavior::Fast
-                | TestProviderBehavior::RejectCleanup
-                | TestProviderBehavior::Stateful
-                | TestProviderBehavior::UnavailableApply
-                | TestProviderBehavior::QuotaApply
-                | TestProviderBehavior::CorruptApply
-                | TestProviderBehavior::StaleApply
-                | TestProviderBehavior::GatedStatus
-                | TestProviderBehavior::IncompatiblePolicy => {
-                    match bcode_plugin_sdk::decode_endpoint_request::<client::SearchEndpoint>(
-                        &context.request,
-                    )
-                    .map(|call| SessionSearchRequest::try_from(call.request))
-                    {
-                        Ok(Ok(request)) => {
-                            service_response(&contract::SessionSearchResponse::from(
-                                provider_search_response(provider.provider_id, &request),
-                            ))
-                        }
-                        Ok(Err(error)) => {
-                            ServiceResponse::error("invalid_request", error.to_string())
-                        }
-                        Err(response) => response,
-                    }
-                }
-                TestProviderBehavior::Slow => {
-                    SLOW_SEARCH_STARTED.store(true, Ordering::SeqCst);
-                    let cancelled = context
-                        .cancellation
-                        .wait_cancelled(Duration::from_millis(5_000));
-                    SLOW_SEARCH_CANCELLED.store(cancelled, Ordering::SeqCst);
-                    SLOW_SEARCH_FINISHED.store(true, Ordering::SeqCst);
-                    if cancelled {
-                        ServiceResponse::error("cancelled", "cancelled by host")
-                    } else {
-                        ServiceResponse::error(
-                            "not_cancelled",
-                            "host cancellation was not observed",
-                        )
-                    }
-                }
-            },
-            operation => ServiceResponse::error(
-                "unsupported_operation",
-                format!("unsupported operation {operation}"),
-            ),
+                    },
+                ),
+            )
         }
     }
 
-    fn provider_registration(provider_id: &str) -> bcode_plugin::StaticBundledPlugin {
-        fn definition<const MANIFEST: usize>() -> bcode_plugin_sdk::definition::PluginDefinition {
-            bcode_plugin_sdk::definition::concurrent_plugin_definition_from_manifest::<TestProvider>(
-                PROVIDER_MANIFESTS[MANIFEST],
-                bcode_plugin_sdk::definition::ProductRegistrations::default(),
-            )
-            .expect("test provider definition")
+    fn confirmed<const INDEX: usize>(
+        provider_id: &str,
+        confirmation: &str,
+        expected: &str,
+    ) -> author::Result<()> {
+        if provider_id == PROVIDER_IDS[INDEX] && confirmation == expected {
+            Ok(())
+        } else {
+            Err(author::Error::service(
+                "confirmation_required",
+                "exact confirmation required",
+            ))
         }
-        let (index, definition): (
-            usize,
-            fn() -> bcode_plugin_sdk::definition::PluginDefinition,
-        ) = match provider_id {
-            FAST_PROVIDER_ID => (0, definition::<0>),
-            SLOW_PROVIDER_ID => (1, definition::<1>),
-            MALFORMED_PROVIDER_ID => (2, definition::<2>),
-            FUTURE_PROVIDER_ID => (3, definition::<3>),
-            FUTURE_CAPABILITY_PROVIDER_ID => (4, definition::<4>),
-            CRASH_PROVIDER_ID => (5, definition::<5>),
-            UNAVAILABLE_PROVIDER_ID => (6, definition::<6>),
-            _ => panic!("unknown test provider {provider_id}"),
-        };
-        bcode_plugin::StaticBundledPlugin::from_definition(PROVIDER_MANIFESTS[index], definition)
     }
+
+    /// A provider built from another contract: capabilities with a feature this host does not
+    /// know (`FUTURE_CAPABILITY_PROVIDER_ID`), and a search answer that is no contract message.
+    fn foreign_provider(
+        _call: bmux_plugin_sdk::definition::PluginCallContext,
+        context: &bmux_plugin_sdk::NativeServiceContext,
+    ) -> bmux_plugin_sdk::definition::PluginFuture<
+        'static,
+        author::Result<bmux_plugin_sdk::ServiceResponse>,
+    > {
+        fn framed(value: &impl serde::Serialize) -> bmux_plugin_sdk::ServiceResponse {
+            let payload = bmux_plugin_sdk::encode_service_message(value)
+                .expect("test service response encodes");
+            bmux_plugin_sdk::ServiceResponse::ok(
+                bmux_plugin_sdk::service_contract::encode_response(&payload),
+            )
+        }
+        let provider_id = context.plugin_id.as_str();
+        let operation = context.request.operation.as_str();
+        let response = if operation == contract::OP_CAPABILITIES.as_str() {
+            let capabilities =
+                contract::SessionSearchCapabilities::from(provider_capabilities(provider_id));
+            if provider_id == FUTURE_CAPABILITY_PROVIDER_ID {
+                let mut value = serde_json::to_value(capabilities).expect("capabilities encode");
+                value["features"] = serde_json::json!(["terms", "future_semantic_search"]);
+                framed(&value)
+            } else {
+                framed(&capabilities)
+            }
+        } else if operation == contract::OP_STATUS.as_str() {
+            framed(&contract::SessionSearchStatus::from(provider_status(
+                provider_id,
+            )))
+        } else if operation == contract::OP_SEARCH.as_str() {
+            bmux_plugin_sdk::ServiceResponse::ok(b"not-json".to_vec())
+        } else {
+            bmux_plugin_sdk::ServiceResponse::error("unused", "nothing else is asked")
+        };
+        Box::pin(std::future::ready(Ok(response)))
+    }
+
+    fn provider_registration(provider_id: &str) -> bcode_plugin::StaticBundledPlugin {
+        type Definition = fn() -> bcode_plugin_sdk::definition::PluginDefinition;
+        fn definition<const INDEX: usize>() -> bcode_plugin_sdk::definition::PluginDefinition {
+            fixture_definition!(
+                TestProvider<INDEX>,
+                PROVIDER_MANIFESTS[INDEX],
+                [(
+                    contract::SERVICE_DESCRIPTOR,
+                    bcode_session_search::bpdl::SERVICE_PACKAGES
+                )]
+            )
+        }
+        fn foreign<const INDEX: usize>() -> bcode_plugin_sdk::definition::PluginDefinition {
+            crate::fixture_plugin::raw_definition(PROVIDER_MANIFESTS[INDEX], foreign_provider)
+        }
+        let index = PROVIDER_IDS
+            .iter()
+            .position(|id| *id == provider_id)
+            .expect("known test provider");
+        let definitions: [Definition; 7] = [
+            definition::<0>,
+            definition::<1>,
+            foreign::<2>,
+            definition::<3>,
+            foreign::<4>,
+            definition::<5>,
+            definition::<6>,
+        ];
+        bcode_plugin::StaticBundledPlugin::from_definition(
+            PROVIDER_MANIFESTS[index],
+            definitions[index],
+        )
+    }
+
+    const PROVIDER_IDS: [&str; 7] = [
+        FAST_PROVIDER_ID,
+        SLOW_PROVIDER_ID,
+        MALFORMED_PROVIDER_ID,
+        FUTURE_PROVIDER_ID,
+        FUTURE_CAPABILITY_PROVIDER_ID,
+        CRASH_PROVIDER_ID,
+        UNAVAILABLE_PROVIDER_ID,
+    ];
 
     const PROVIDER_MANIFESTS: [&str; 7] = [
         FAST_PROVIDER_MANIFEST,
@@ -4638,10 +4645,7 @@ pub(crate) mod tests {
             .expect("stateful checkpoints")
             .clear();
         STATEFUL_APPLY_PUBLISHED.store(false, Ordering::SeqCst);
-        *STATEFUL_APPLY_RELEASE
-            .0
-            .lock()
-            .expect("stateful apply release") = true;
+        STATEFUL_APPLY_RELEASE.send_replace(true);
         let state = state_with_providers(&[(FAST_PROVIDER_ID, TestProviderBehavior::Stateful)]);
         let workspace = tempfile::tempdir().expect("workspace");
         let session = state
@@ -4692,10 +4696,7 @@ pub(crate) mod tests {
             .expect("stateful checkpoints")
             .clear();
         STATEFUL_APPLY_PUBLISHED.store(false, Ordering::SeqCst);
-        *STATEFUL_APPLY_RELEASE
-            .0
-            .lock()
-            .expect("stateful apply release") = false;
+        STATEFUL_APPLY_RELEASE.send_replace(false);
         let state = std::sync::Arc::new(state_with_providers(&[(
             FAST_PROVIDER_ID,
             TestProviderBehavior::Stateful,
@@ -4740,11 +4741,7 @@ pub(crate) mod tests {
         .await
         .expect("provider publishes checkpoint");
         first.abort();
-        *STATEFUL_APPLY_RELEASE
-            .0
-            .lock()
-            .expect("stateful apply release") = true;
-        STATEFUL_APPLY_RELEASE.1.notify_all();
+        STATEFUL_APPLY_RELEASE.send_replace(true);
         assert!(
             first
                 .await
@@ -4779,10 +4776,7 @@ pub(crate) mod tests {
             .expect("stateful checkpoints")
             .clear();
         STATEFUL_APPLY_PUBLISHED.store(false, Ordering::SeqCst);
-        *STATEFUL_APPLY_RELEASE
-            .0
-            .lock()
-            .expect("stateful apply release") = false;
+        STATEFUL_APPLY_RELEASE.send_replace(false);
         let state = std::sync::Arc::new(state_with_providers(&[(
             FAST_PROVIDER_ID,
             TestProviderBehavior::Stateful,
@@ -4840,11 +4834,7 @@ pub(crate) mod tests {
             .expect("updated summary");
         state.session_catalog.upsert_native_session(updated).await;
         assert!(state.session_catalog.revision() > revision_started);
-        *STATEFUL_APPLY_RELEASE
-            .0
-            .lock()
-            .expect("stateful apply release") = true;
-        STATEFUL_APPLY_RELEASE.1.notify_all();
+        STATEFUL_APPLY_RELEASE.send_replace(true);
 
         let response = operation
             .await
@@ -4877,10 +4867,7 @@ pub(crate) mod tests {
             .expect("stateful checkpoints")
             .clear();
         STATEFUL_APPLY_PUBLISHED.store(false, Ordering::SeqCst);
-        *STATEFUL_APPLY_RELEASE
-            .0
-            .lock()
-            .expect("stateful apply release") = false;
+        STATEFUL_APPLY_RELEASE.send_replace(false);
         let first_state = std::sync::Arc::new(state_with_providers(&[(
             FAST_PROVIDER_ID,
             TestProviderBehavior::Stateful,
@@ -4925,11 +4912,7 @@ pub(crate) mod tests {
         .await
         .expect("provider checkpoint publication");
         interrupted.abort();
-        *STATEFUL_APPLY_RELEASE
-            .0
-            .lock()
-            .expect("stateful apply release") = true;
-        STATEFUL_APPLY_RELEASE.1.notify_all();
+        STATEFUL_APPLY_RELEASE.send_replace(true);
         assert!(
             interrupted
                 .await

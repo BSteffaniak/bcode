@@ -1,7 +1,9 @@
 //! Real client/host readiness routing without native execution or login authority.
 use super::*;
 use bcode_harness_models::*;
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::harness_provider;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use std::future::Future;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -26,13 +28,25 @@ static STATUS_CALLS: AtomicUsize = AtomicUsize::new(0);
 static MUTATION_CALLS: AtomicUsize = AtomicUsize::new(0);
 #[derive(Default)]
 struct StatusOnly;
-impl RustPlugin for StatusOnly {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        let request: HarnessRequest = bcode_harness_models::decode_harness_request(
-            &context.request.operation,
-            &context.request.payload,
-        )
-        .unwrap();
+impl Plugin for StatusOnly {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::Harness>();
+    }
+}
+harness_provider!(StatusOnly, serve);
+
+impl StatusOnly {
+    #[expect(
+        clippy::unused_self,
+        reason = "the provider macro calls it as a method"
+    )]
+    fn serve(
+        &self,
+        _cx: &Call,
+        operation: HarnessOperation,
+        request: HarnessRequest,
+    ) -> impl Future<Output = author::Result<HarnessServiceResponse>> + Send {
+        assert_eq!(request.kind.operation(), operation);
         let kind = if matches!(
             request.kind,
             HarnessRequestKind::AuthStatus { verify: false }
@@ -55,14 +69,12 @@ impl RustPlugin for StatusOnly {
                 response: HarnessFailure::Unsupported,
             }
         };
-        bcode_harness_models::encode_response_frame(&HarnessServiceResponse {
+        std::future::ready(Ok(HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
-            request_id: request.request_id.clone(),
-            operation: request.kind.operation(),
+            request_id: request.request_id,
+            operation,
             kind,
-        })
-        .map(ServiceResponse::ok)
-        .unwrap()
+        }))
     }
 }
 
@@ -183,11 +195,14 @@ async fn constrained_status_only_readiness_crosses_real_ipc_without_login_or_sub
     let root = tempfile::tempdir().unwrap();
     let (sessions, session_id) = Box::pin(retained_status_fixture(root.path())).await;
     let bundle = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-        bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<StatusOnly>(
+        fixture_definition!(
+            StatusOnly,
             MANIFEST,
-            <StatusOnly as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+            [(
+                bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                bcode_harness_models::bpdl::SERVICE_PACKAGES
+            )]
         )
-        .expect("fixture definition")
     });
     let plugins =
         crate::tests::load_test_plugins(&bcode_plugin::PluginSelection::all_enabled(), &[bundle])

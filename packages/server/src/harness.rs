@@ -66,6 +66,8 @@ mod auth_status_tests;
 #[cfg(test)]
 mod canonical_tests;
 #[cfg(test)]
+mod test_tool_queue;
+#[cfg(test)]
 mod tests;
 
 pub use admission::{CanonicalManagedAdmission, install_canonical_backend};

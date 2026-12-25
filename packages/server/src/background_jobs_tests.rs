@@ -10,7 +10,9 @@ use bcode_session_models::delegation::{
 };
 use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
 use bcode_session_models::{SessionEventKind, SubmissionRecord};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::collections::BTreeSet;
+use std::future::Future;
 
 const PLUGIN: &str = "bcode.fake-jobs";
 const MANIFEST: &str = "id='bcode.fake-jobs'\nname='Jobs'\nversion='0.0.1'\n[[services]]\nclass='control'\ninterface_id='background-job/v1'\nname='Jobs'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
@@ -39,39 +41,44 @@ fn exited(text: &str) -> StatusResponse {
 #[derive(Default)]
 struct FakeJobs;
 
-impl bcode_plugin_sdk::RustPlugin for FakeJobs {
-    fn invoke_service(
-        &mut self,
-        context: bcode_plugin_sdk::NativeServiceContext,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        use bcode_plugin_sdk::{decode_endpoint_request, endpoint_response};
-        use contract::client::{StatusEndpoint, TerminateEndpoint};
-        let terminate = context.request.operation == contract::OP_TERMINATE.as_str();
-        let request = if terminate {
-            decode_endpoint_request::<TerminateEndpoint>(&context.request)
-                .unwrap()
-                .request
-        } else {
-            decode_endpoint_request::<StatusEndpoint>(&context.request)
-                .unwrap()
-                .request
-        };
-        ARTIFACT_ROOTS.lock().unwrap().insert(
-            request.job_id.clone(),
-            request.artifact_root.clone().map(std::path::PathBuf::from),
-        );
-        if terminate {
-            TERMINATED.lock().unwrap().push(request.job_id.clone());
-            let known = JOBS.lock().unwrap().remove(&request.job_id).is_some();
-            return endpoint_response::<TerminateEndpoint>(&TerminateResponse { known });
-        }
+impl Plugin for FakeJobs {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::BackgroundJob>();
+    }
+}
+
+fn record_artifact_root(request: &contract::JobRequest) {
+    ARTIFACT_ROOTS.lock().unwrap().insert(
+        request.job_id.clone(),
+        request.artifact_root.clone().map(std::path::PathBuf::from),
+    );
+}
+
+impl contract::v1::BackgroundJob for FakeJobs {
+    fn status(
+        &self,
+        _cx: &Call,
+        request: contract::JobRequest,
+    ) -> impl Future<Output = author::Result<StatusResponse>> + Send {
+        record_artifact_root(&request);
         let status = JOBS
             .lock()
             .unwrap()
             .get(&request.job_id)
             .cloned()
             .unwrap_or(StatusResponse::Unknown);
-        endpoint_response::<StatusEndpoint>(&status)
+        std::future::ready(Ok(status))
+    }
+
+    fn terminate(
+        &self,
+        _cx: &Call,
+        request: contract::JobRequest,
+    ) -> impl Future<Output = author::Result<TerminateResponse>> + Send {
+        record_artifact_root(&request);
+        let known = JOBS.lock().unwrap().remove(&request.job_id).is_some();
+        TERMINATED.lock().unwrap().push(request.job_id);
+        std::future::ready(Ok(TerminateResponse { known }))
     }
 }
 
@@ -100,11 +107,14 @@ impl Fixture {
                     bcode_fake_provider_plugin::plugin_definition,
                 ),
                 bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<FakeJobs>(
+                    fixture_definition!(
+                        FakeJobs,
                         MANIFEST,
-                        <FakeJobs as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                        [(
+                            contract::SERVICE_DESCRIPTOR,
+                            bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES
+                        )]
                     )
-                    .expect("fixture definition")
                 }),
             ],
         )

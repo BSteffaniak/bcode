@@ -218,7 +218,9 @@ library = "libstartup_surface_fixture.dylib"
 
     #[derive(Default)]
     struct FixturePlugin;
-    impl bcode_plugin_sdk::RustPlugin for FixturePlugin {}
+    impl bmux_plugin_sdk::author::Plugin for FixturePlugin {
+        fn declare(_: &mut bmux_plugin_sdk::author::Declarations<Self>) {}
+    }
 
     type OpenedRequests =
         std::sync::Arc<std::sync::Mutex<Vec<bcode_plugin_sdk::tui::PluginTuiSurfaceOpenRequest>>>;
@@ -266,9 +268,10 @@ library = "libstartup_surface_fixture.dylib"
         let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
             STARTUP_SURFACE_MANIFEST,
             || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<FixturePlugin>(
+                bcode_plugin_sdk::definition::declared_plugin_definition::<FixturePlugin>(
                     STARTUP_SURFACE_MANIFEST,
-                    <FixturePlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                    &[],
+                    &[],
                 )
                 .expect("fixture definition")
             },

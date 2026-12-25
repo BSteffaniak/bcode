@@ -2517,6 +2517,8 @@ pub(crate) async fn open_plugin_tui_surface_from(
 mod tests {
     use super::*;
     use bcode_plugin_sdk::tui::{PluginTuiAction, PluginTuiHost};
+    use bcode_plugin_sdk::tui_visual::contract as visual;
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 
     fn registry_ptr_eq(
         first: &impl std::ops::Deref<Target = PluginTuiRegistry>,
@@ -2627,114 +2629,115 @@ library = "libdynamic_visual_test.dylib"
         }
     }
 
-    impl bcode_plugin_sdk::RustPlugin for DynamicVisualTestPlugin {}
+    impl Plugin for DynamicVisualTestPlugin {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn visual::v1::TuiVisualAdapter>();
+        }
+    }
 
-    impl bcode_plugin_sdk::ConcurrentRustPlugin for DynamicVisualTestPlugin {
-        fn invoke_service_concurrent(
+    impl visual::v1::TuiVisualAdapter for DynamicVisualTestPlugin {
+        async fn render(
             &self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            let operation = context.request.operation.as_str();
-            if operation == bcode_plugin_sdk::tui_visual::contract::OP_RENDER.as_str() {
-                {
-                    let Ok(request) = bcode_plugin_sdk::tui_visual::decode_render(&context.request)
-                    else {
-                        return bcode_plugin_sdk::ServiceResponse::error(
-                            "invalid_request",
-                            "render request did not decode",
-                        );
-                    };
-                    match request.adapter_id.as_str() {
-                        "failure" => bcode_plugin_sdk::ServiceResponse::error(
-                            "test_failure",
-                            "dynamic adapter failed",
-                        ),
-                        "malformed" => bcode_plugin_sdk::tui_visual::render_response(
-                            bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
-                                version: 999,
-                                anchors: Vec::new(),
-                                render_mode: "transcript_block".to_owned(),
-                                title: None,
-                                timeout_ms: None,
-                                rows: Vec::new(),
-                            },
-                        ),
-                        "presented" | "legacy-presented" => presented_test_response(&request),
-                        "timeout" => {
-                            while !context.cancellation.is_cancelled() {
-                                std::thread::sleep(std::time::Duration::from_millis(10));
-                            }
-                            bcode_plugin_sdk::ServiceResponse::error(
-                                "cancelled",
-                                "dynamic adapter was cancelled",
-                            )
-                        }
-                        "success" => {
-                            let artifact_revision = self
-                                .artifact_revisions
-                                .lock()
-                                .unwrap()
-                                .get(&request.invocation_id)
-                                .copied()
-                                .unwrap_or_default();
-                            bcode_plugin_sdk::tui_visual::render_response(
-                                bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
-                                    version:
-                                        bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
-                                    render_mode: "transcript_block".to_owned(),
-                                    title: Some("Dynamic shell".to_owned()),
-                                    anchors: Vec::new(),
-                                    timeout_ms: Some(321),
-                                    rows: vec![bcode_plugin_sdk::tui_visual::SerializedTuiRow {
-                                        spans: vec![bcode_plugin_sdk::tui_visual::SerializedTuiSpan {
-                                            text: request.payload.get("cache_probe").map_or_else(
-                                                || format!("dynamic:{}:artifact-{artifact_revision}", request.adapter_id),
-                                                |_| format!("{}:{}:{:?}", request.payload, request.context.diff_layout, request.context.working_directory),
-                                            ),
-                                            role: Some(
-                                                bcode_plugin_sdk::tui_visual::SerializedTuiStyleRole::Success,
-                                            ),
-                                            foreground:
-                                                bcode_plugin_sdk::tui_visual::SerializedTuiColor::Green,
-                                            modifiers: vec![
-                                                bcode_plugin_sdk::tui_visual::SerializedTuiModifier::Bold,
-                                            ],
-                                        }],
-                                    }],
-                                },
-                            )
-                        }
-                        _ => bcode_plugin_sdk::ServiceResponse::error(
-                            "unknown_adapter",
-                            "adapter id was not exact",
-                        ),
+            cx: &Call,
+            request: visual::VisualRenderRequest,
+        ) -> author::Result<visual::VisualRenderResponse> {
+            use bcode_plugin_sdk::tui_visual::{
+                RenderTuiVisualRequest, RenderTuiVisualResponse, SerializedTuiColor,
+                SerializedTuiModifier, SerializedTuiRow, SerializedTuiSpan, SerializedTuiStyleRole,
+                TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
+            };
+            let request = RenderTuiVisualRequest::from(request);
+            let response = match request.adapter_id.as_str() {
+                "failure" => {
+                    return Err(author::Error::service(
+                        "test_failure",
+                        "dynamic adapter failed",
+                    ));
+                }
+                "malformed" => RenderTuiVisualResponse {
+                    version: 999,
+                    anchors: Vec::new(),
+                    render_mode: "transcript_block".to_owned(),
+                    title: None,
+                    timeout_ms: None,
+                    rows: Vec::new(),
+                },
+                "presented" | "legacy-presented" => {
+                    return Ok(presented_test_response(&request).into());
+                }
+                "timeout" => {
+                    let cancelled = cx.cancellation().expect("host invocation").waiter();
+                    std::future::poll_fn(|cx| cancelled.poll_cancelled(cx)).await;
+                    return Err(author::Error::service(
+                        "cancelled",
+                        "dynamic adapter was cancelled",
+                    ));
+                }
+                "success" => {
+                    let artifact_revision = self
+                        .artifact_revisions
+                        .lock()
+                        .unwrap()
+                        .get(&request.invocation_id)
+                        .copied()
+                        .unwrap_or_default();
+                    RenderTuiVisualResponse {
+                        version: TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
+                        render_mode: "transcript_block".to_owned(),
+                        title: Some("Dynamic shell".to_owned()),
+                        anchors: Vec::new(),
+                        timeout_ms: Some(321),
+                        rows: vec![SerializedTuiRow {
+                            spans: vec![SerializedTuiSpan {
+                                text: request.payload.get("cache_probe").map_or_else(
+                                    || {
+                                        format!(
+                                            "dynamic:{}:artifact-{artifact_revision}",
+                                            request.adapter_id
+                                        )
+                                    },
+                                    |_| {
+                                        format!(
+                                            "{}:{}:{:?}",
+                                            request.payload,
+                                            request.context.diff_layout,
+                                            request.context.working_directory
+                                        )
+                                    },
+                                ),
+                                role: Some(SerializedTuiStyleRole::Success),
+                                foreground: SerializedTuiColor::Green,
+                                modifiers: vec![SerializedTuiModifier::Bold],
+                            }],
+                        }],
                     }
                 }
-            } else if operation
-                == bcode_plugin_sdk::tui_visual::contract::OP_ARTIFACT_CHUNK.as_str()
-            {
-                let Ok(request) =
-                    bcode_plugin_sdk::tui_visual::decode_artifact_chunk(&context.request)
-                else {
-                    return bcode_plugin_sdk::ServiceResponse::error(
-                        "invalid_request",
-                        "artifact request did not decode",
-                    );
-                };
-                self.record_artifact(request.chunk.tool_call_id);
-                bcode_plugin_sdk::tui_visual::artifact_chunk_accepted()
-            } else {
-                bcode_plugin_sdk::ServiceResponse::error(
-                    "unsupported_operation",
-                    "unsupported dynamic visual operation",
-                )
-            }
+                _ => {
+                    return Err(author::Error::service(
+                        "unknown_adapter",
+                        "adapter id was not exact",
+                    ));
+                }
+            };
+            Ok(
+                bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse::from(response)
+                    .into(),
+            )
+        }
+
+        fn artifact_chunk(
+            &self,
+            _cx: &Call,
+            request: visual::ArtifactChunkDelivery,
+        ) -> impl Future<Output = author::Result<()>> + Send {
+            self.record_artifact(request.chunk.tool_call_id);
+            std::future::ready(Ok(()))
         }
     }
 
     fn presented_test_response(
         request: &bcode_plugin_sdk::tui_visual::RenderTuiVisualRequest,
-    ) -> bcode_plugin_sdk::ServiceResponse {
+    ) -> bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse {
         let row = |text: &str| bcode_plugin_sdk::tui_visual::SerializedTuiRow {
             spans: vec![bcode_plugin_sdk::tui_visual::SerializedTuiSpan {
                 text: text.to_owned(),
@@ -2752,61 +2755,74 @@ library = "libdynamic_visual_test.dylib"
                 )
             },
         );
-        bcode_plugin_sdk::tui_visual::render_response(
-            bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse {
-                page: None,
-                response: bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
-                    version: if request.adapter_id == "presented" {
-                        bcode_plugin_sdk::tui_visual::TUI_VISUAL_TOOL_PRESENTATION_VERSION
-                    } else {
-                        4
-                    },
-                    anchors: Vec::new(),
-                    render_mode: "inline".to_owned(),
-                    title: None,
-                    timeout_ms: None,
-                    rows: vec![row("body")],
+        bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse {
+            page: None,
+            response: bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
+                version: if request.adapter_id == "presented" {
+                    bcode_plugin_sdk::tui_visual::TUI_VISUAL_TOOL_PRESENTATION_VERSION
+                } else {
+                    4
                 },
-                presentation: bcode_plugin_sdk::tui_visual::SerializedTuiToolPresentation {
-                    summary: Some(format!("\n  {echoed}\nsecond line")),
-                    target: Some("界".repeat(100)),
-                    sections: vec![
-                        bcode_plugin_sdk::tui_visual::SerializedTuiSection {
-                            name: "output".to_owned(),
-                            label: Some("Output".to_owned()),
-                            rows: vec![row("out 1"), row("out 2")],
-                        },
-                        bcode_plugin_sdk::tui_visual::SerializedTuiSection {
-                            name: "test.files".to_owned(),
-                            label: None,
-                            rows: Vec::new(),
-                        },
-                    ],
-                },
+                anchors: Vec::new(),
+                render_mode: "inline".to_owned(),
+                title: None,
+                timeout_ms: None,
+                rows: vec![row("body")],
             },
-        )
+            presentation: bcode_plugin_sdk::tui_visual::SerializedTuiToolPresentation {
+                summary: Some(format!("\n  {echoed}\nsecond line")),
+                target: Some("界".repeat(100)),
+                sections: vec![
+                    bcode_plugin_sdk::tui_visual::SerializedTuiSection {
+                        name: "output".to_owned(),
+                        label: Some("Output".to_owned()),
+                        rows: vec![row("out 1"), row("out 2")],
+                    },
+                    bcode_plugin_sdk::tui_visual::SerializedTuiSection {
+                        name: "test.files".to_owned(),
+                        label: None,
+                        rows: Vec::new(),
+                    },
+                ],
+            },
+        }
     }
 
     fn dynamic_visual_test_plugin() -> StaticBundledPlugin {
         StaticBundledPlugin::from_definition(DYNAMIC_TEST_MANIFEST, dynamic_visual_test_definition)
     }
 
-    fn dynamic_visual_test_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
-        let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-            .with_service_contract(bcode_plugin_sdk::tui_visual::service_contract());
-        let metadata = bcode_plugin_sdk::definition::metadata_from_manifest(
-            DYNAMIC_TEST_MANIFEST,
-            &registrations,
-        )
-        .expect("fixture metadata");
-        // The fixture implements its services through `ConcurrentRustPlugin`; the
-        // exclusive adapter would only see the unsupported `RustPlugin::invoke_service`
-        // default.
-        bcode_plugin_sdk::definition::concurrent_plugin_definition_with_registrations::<
+    /// The fixture, its frontend serving `frontend`'s registries.
+    fn dynamic_visual_definition(
+        frontend: bcode_plugin_sdk::definition::ProductRegistrations,
+    ) -> bcode_plugin_sdk::definition::PluginDefinition {
+        static SERVICES: &[bmux_plugin_sdk::ServiceInterfaceDescriptor] =
+            &[visual::SERVICE_DESCRIPTOR];
+        static PACKAGES: &[&str] = &[bcode_plugin_sdk::tui_visual::bpdl::SERVICE_PACKAGES];
+        bcode_plugin_sdk::definition::declared_plugin_definition_with_frontend::<
             DynamicVisualTestPlugin,
-        >(metadata, registrations, |_| {
-            Arc::new(bcode_plugin_sdk::definition::SharedInvocationHost)
-        })
+        >(DYNAMIC_TEST_MANIFEST, SERVICES, PACKAGES, frontend)
+        .expect("fixture definition")
+    }
+
+    fn dynamic_visual_test_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+        dynamic_visual_definition(bcode_plugin_sdk::definition::ProductRegistrations::default())
+    }
+
+    /// A plugin of which only the manifest matters.
+    #[derive(Default)]
+    struct ManifestOnly;
+    impl Plugin for ManifestOnly {
+        fn declare(_: &mut Declarations<Self>) {}
+    }
+
+    fn composer_fallback_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
+        bcode_plugin_sdk::definition::declared_plugin_definition::<ManifestOnly>(
+            COMPOSER_FALLBACK_MANIFEST,
+            &[],
+            &[],
+        )
+        .expect("fixture definition")
     }
 
     fn shared_dynamic_visual_test_host() -> PluginHost {
@@ -2873,13 +2889,7 @@ library = "libcomposer_fixture.dylib"
     fn presentation_fallback_retains_composer_only_activation() {
         let bundled = [StaticBundledPlugin::from_definition(
             COMPOSER_FALLBACK_MANIFEST,
-            || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<DynamicVisualTestPlugin>(
- COMPOSER_FALLBACK_MANIFEST,
- <DynamicVisualTestPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
-            },
+            composer_fallback_definition,
         )];
         let extensions = [bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
             "test.composer-fallback",
@@ -2928,13 +2938,7 @@ library = "libcomposer_fixture.dylib"
     fn portable_policy_uses_loaded_manifests_not_registered_factories() {
         let bundled = [StaticBundledPlugin::from_definition(
             COMPOSER_FALLBACK_MANIFEST,
-            || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<DynamicVisualTestPlugin>(
- COMPOSER_FALLBACK_MANIFEST,
- <DynamicVisualTestPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
-            },
+            composer_fallback_definition,
         )];
         let extensions = [bcode_plugin_sdk::tui::StaticPluginTuiExtension::new(
             "test.composer-fallback",
@@ -3022,13 +3026,7 @@ library = "libcomposer_fixture.dylib"
     fn startup_loading_failure_is_not_replaced_with_a_bundled_presentation_host() {
         let invalid_plugin = StaticBundledPlugin::from_definition(
             "not a valid plugin manifest",
-            || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<DynamicVisualTestPlugin>(
- DYNAMIC_TEST_MANIFEST,
- <DynamicVisualTestPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
-            },
+            dynamic_visual_test_definition,
         );
         let result = load_default_host_with_static_bundled(
             &bcode_plugin::PluginSelection::all_enabled(),
@@ -3109,19 +3107,9 @@ library = "libcomposer_fixture.dylib"
             registry.register_factory(Box::new(ProbeFactory));
             registry
         }
-        let registrations =
-            bcode_plugin_sdk::definition::ProductRegistrations::default().with_frontend(registry);
-        let metadata = bcode_plugin_sdk::definition::metadata_from_manifest(
-            DYNAMIC_TEST_MANIFEST,
-            &registrations,
-        )
-        .unwrap();
-        let definition =
-            bcode_plugin_sdk::definition::concurrent_plugin_definition_with_registrations::<
-                DynamicVisualTestPlugin,
-            >(metadata, registrations, |_| {
-                Arc::new(bcode_plugin_sdk::definition::SharedInvocationHost)
-            });
+        let definition = dynamic_visual_definition(
+            bcode_plugin_sdk::definition::ProductRegistrations::default().with_frontend(registry),
+        );
         let instance = bcode_plugin::load_plugin_component_with_config(
             toml::from_str(DYNAMIC_TEST_MANIFEST).unwrap(),
             definition,
@@ -3583,19 +3571,10 @@ library = "libcomposer_fixture.dylib"
             fn registry() -> PluginTuiRegistry {
                 PluginTuiRegistry::default()
             }
-            let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
-                .with_frontend(registry);
-            let metadata = bcode_plugin_sdk::definition::metadata_from_manifest(
-                DYNAMIC_TEST_MANIFEST,
-                &registrations,
-            )
-            .unwrap();
-            let definition =
-                bcode_plugin_sdk::definition::concurrent_plugin_definition_with_registrations::<
-                    DynamicVisualTestPlugin,
-                >(metadata, registrations, |_| {
-                    Arc::new(bcode_plugin_sdk::definition::SharedInvocationHost)
-                });
+            let definition = dynamic_visual_definition(
+                bcode_plugin_sdk::definition::ProductRegistrations::default()
+                    .with_frontend(registry),
+            );
             PluginTuiPresentation::with_selected_frontend_deployments(
                 shared_dynamic_visual_test_host().into(),
                 bcode_config::TuiVisualAdapterConfig::default(),
@@ -3706,19 +3685,9 @@ library = "libcomposer_fixture.dylib"
         fn registry() -> PluginTuiRegistry {
             PluginTuiRegistry::default()
         }
-        let registrations =
-            bcode_plugin_sdk::definition::ProductRegistrations::default().with_frontend(registry);
-        let metadata = bcode_plugin_sdk::definition::metadata_from_manifest(
-            DYNAMIC_TEST_MANIFEST,
-            &registrations,
-        )
-        .unwrap();
-        let definition =
-            bcode_plugin_sdk::definition::concurrent_plugin_definition_with_registrations::<
-                DynamicVisualTestPlugin,
-            >(metadata, registrations, |_| {
-                Arc::new(bcode_plugin_sdk::definition::SharedInvocationHost)
-            });
+        let definition = dynamic_visual_definition(
+            bcode_plugin_sdk::definition::ProductRegistrations::default().with_frontend(registry),
+        );
         let instance = bcode_plugin::load_plugin_component_with_config(
             toml::from_str(DYNAMIC_TEST_MANIFEST).unwrap(),
             definition,
@@ -3735,19 +3704,9 @@ library = "libcomposer_fixture.dylib"
         fn registry() -> PluginTuiRegistry {
             PluginTuiRegistry::default()
         }
-        let registrations =
-            bcode_plugin_sdk::definition::ProductRegistrations::default().with_frontend(registry);
-        let metadata = bcode_plugin_sdk::definition::metadata_from_manifest(
-            DYNAMIC_TEST_MANIFEST,
-            &registrations,
-        )
-        .unwrap();
-        let definition =
-            bcode_plugin_sdk::definition::concurrent_plugin_definition_with_registrations::<
-                DynamicVisualTestPlugin,
-            >(metadata, registrations, |_| {
-                Arc::new(bcode_plugin_sdk::definition::SharedInvocationHost)
-            });
+        let definition = dynamic_visual_definition(
+            bcode_plugin_sdk::definition::ProductRegistrations::default().with_frontend(registry),
+        );
         let manifest = toml::from_str(DYNAMIC_TEST_MANIFEST).unwrap();
         let instance = bcode_plugin::load_plugin_component_with_config(
             manifest,

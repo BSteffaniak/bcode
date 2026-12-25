@@ -1047,10 +1047,16 @@ pub async fn accept_follow_up_submission(
 #[cfg(test)]
 mod tests {
     use super::{INTERFACE_ID, ServiceCancellation, SettledTurn, dispatch, facts, observe};
+    use bcode_plugin_sdk::settled_turn::{
+        FollowUp, HostRequest, ObserverResponse, ReviewNote, ReviewRequest, ReviewResponse, bpdl,
+        contract,
+    };
     use bcode_session_models::{
         ClientId, ModelTurnOutcome, SessionEvent, SessionEventKind, SessionId,
         TurnAdmissionMetadata, TurnPriority,
     };
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+    use std::future::Future;
     use std::{
         collections::BTreeSet,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1062,13 +1068,30 @@ mod tests {
     static FAILURES: AtomicUsize = AtomicUsize::new(0);
     #[derive(Default)]
     struct FailingObserver;
-    impl bcode_plugin_sdk::RustPlugin for FailingObserver {
-        fn invoke_service(
-            &mut self,
-            _: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
+    impl Plugin for FailingObserver {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn contract::v1::SettledTurnObserver>();
+        }
+    }
+    impl contract::v1::SettledTurnObserver for FailingObserver {
+        fn observe(
+            &self,
+            _cx: &Call,
+            _facts: contract::SettledTurn,
+        ) -> impl Future<Output = author::Result<contract::ObserverResponse>> + Send {
             FAILURES.fetch_add(1, Ordering::SeqCst);
-            bcode_plugin_sdk::ServiceResponse::error("fixture_failure", "observer failed")
+            std::future::ready(Err(author::Error::service(
+                "fixture_failure",
+                "observer failed",
+            )))
+        }
+
+        fn review(
+            &self,
+            _cx: &Call,
+            _request: contract::ReviewRequest,
+        ) -> impl Future<Output = author::Result<contract::ReviewResponse>> + Send {
+            std::future::poll_fn(|_| panic!("an observe call"))
         }
     }
     static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1076,29 +1099,33 @@ mod tests {
     static CANCELLED: AtomicBool = AtomicBool::new(false);
     #[derive(Default)]
     struct FakeObserver;
-    impl bcode_plugin_sdk::RustPlugin for FakeObserver {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
+    impl Plugin for FakeObserver {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn contract::v1::SettledTurnObserver>();
+        }
+    }
+    impl contract::v1::SettledTurnObserver for FakeObserver {
+        async fn observe(
+            &self,
+            cx: &Call,
+            facts: contract::SettledTurn,
+        ) -> author::Result<contract::ObserverResponse> {
             CALLS.fetch_add(1, Ordering::SeqCst);
-            let Ok(bcode_plugin_sdk::settled_turn::ObserverCall::Observe(facts)) =
-                bcode_plugin_sdk::settled_turn::ObserverCall::decode(&context.request)
-            else {
-                panic!("an observe call");
-            };
-            assert_eq!(context.request.interface_id, INTERFACE_ID);
             if facts.turn_id == "wait" {
+                let cancelled = crate::fixture_plugin::cancelled(cx.cancellation());
                 STARTED.store(true, Ordering::SeqCst);
-                let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                while !context.cancellation.is_cancelled() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                CANCELLED.store(context.cancellation.is_cancelled(), Ordering::SeqCst);
+                let settled = tokio::time::timeout(Duration::from_secs(3), cancelled).await;
+                CANCELLED.store(settled.is_ok(), Ordering::SeqCst);
             }
-            bcode_plugin_sdk::settled_turn::observe_response(
-                bcode_plugin_sdk::settled_turn::ObserverResponse::NoAction,
-            )
+            Ok(contract::ObserverResponse::NoAction)
+        }
+
+        fn review(
+            &self,
+            _cx: &Call,
+            _request: contract::ReviewRequest,
+        ) -> impl Future<Output = author::Result<contract::ReviewResponse>> + Send {
+            std::future::poll_fn(|_| panic!("an observe call"))
         }
     }
     fn trigger() -> SessionEvent {
@@ -1182,26 +1209,20 @@ mod tests {
                 disabled: BTreeSet::new(),
             },
             &[
-                bcode_plugin::StaticBundledPlugin::from_definition(
-                    FAIL_MANIFEST,
-                    || {
- bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<FailingObserver>(
- FAIL_MANIFEST,
- <FailingObserver as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
- },
-                ),
-                bcode_plugin::StaticBundledPlugin::from_definition(
-                    MANIFEST,
-                    || {
- bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<FakeObserver>(
- MANIFEST,
- <FakeObserver as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
- },
-                ),
+                bcode_plugin::StaticBundledPlugin::from_definition(FAIL_MANIFEST, || {
+                    fixture_definition!(
+                        FailingObserver,
+                        FAIL_MANIFEST,
+                        [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)]
+                    )
+                }),
+                bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
+                    fixture_definition!(
+                        FakeObserver,
+                        MANIFEST,
+                        [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)]
+                    )
+                }),
             ],
         )
         .unwrap();
@@ -1314,14 +1335,11 @@ mod tests {
             &[bcode_plugin::StaticBundledPlugin::from_definition(
                 MANIFEST,
                 || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
-                            FakeObserver,
-                        >(
-                            MANIFEST,
-                            <FakeObserver as bcode_plugin_sdk::RustPlugin>::component_registrations(
-                            ),
-                        )
-                        .expect("fixture definition")
+                    fixture_definition!(
+                        FakeObserver,
+                        MANIFEST,
+                        [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)]
+                    )
                 },
             )],
         )
@@ -1376,57 +1394,64 @@ mod tests {
     /// Asks for review of every turn and follows up with a summary of the context it was given.
     #[derive(Default)]
     struct FakeReviewer;
-    impl bcode_plugin_sdk::RustPlugin for FakeReviewer {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            use bcode_plugin_sdk::settled_turn::{
-                FollowUp, HostRequest, ObserverCall, ObserverResponse, ReviewNote, ReviewResponse,
-            };
-            let call = ObserverCall::decode(&context.request).unwrap();
-            if let ObserverCall::Review(review) = call {
-                REVIEWS.fetch_add(1, Ordering::SeqCst);
-                let trigger = review.context.inputs.last().unwrap();
-                let text = format!(
-                    "inputs={} tools={} names={:?} final={}",
-                    review.context.inputs.len(),
-                    trigger.tool_calls,
-                    trigger.tool_names,
-                    review.context.final_response.unwrap_or_default()
-                );
-                return bcode_plugin_sdk::settled_turn::review_response(ReviewResponse {
-                    summary: Some("reviewed".into()),
-                    note: Some(ReviewNote {
-                        note_id: "review-note".into(),
-                        text: "reviewer decided".into(),
-                    }),
-                    follow_up: Some(FollowUp {
-                        text,
-                        correlation_id: "review:1".into(),
-                        display_label: "Reviewer".into(),
-                    }),
-                });
-            }
-            let ObserverCall::Observe(facts) = call else {
-                unreachable!("review returned above");
-            };
+    impl Plugin for FakeReviewer {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn contract::v1::SettledTurnObserver>();
+        }
+    }
+    impl contract::v1::SettledTurnObserver for FakeReviewer {
+        fn observe(
+            &self,
+            _cx: &Call,
+            facts: contract::SettledTurn,
+        ) -> impl Future<Output = author::Result<contract::ObserverResponse>> + Send {
             let target = if facts.turn_id == "foreign" {
                 "another-turn".to_owned()
             } else {
-                facts.turn_id.clone()
+                facts.turn_id
             };
-            bcode_plugin_sdk::settled_turn::observe_response(ObserverResponse::Application {
+            std::future::ready(Ok(ObserverResponse::Application {
                 request: bcode_plugin_sdk::settled_turn::host_review_request(
                     "review".into(),
                     "review".into(),
                     HostRequest::Review {
-                        session_id: facts.session_id,
+                        session_id: facts.session_id.into(),
                         turn_id: target,
                         orchestration: false,
                     },
                 ),
-            })
+            }
+            .into()))
+        }
+
+        fn review(
+            &self,
+            _cx: &Call,
+            review: contract::ReviewRequest,
+        ) -> impl Future<Output = author::Result<contract::ReviewResponse>> + Send {
+            REVIEWS.fetch_add(1, Ordering::SeqCst);
+            let review = ReviewRequest::from(review);
+            let trigger = review.context.inputs.last().unwrap();
+            let text = format!(
+                "inputs={} tools={} names={:?} final={}",
+                review.context.inputs.len(),
+                trigger.tool_calls,
+                trigger.tool_names,
+                review.context.final_response.unwrap_or_default()
+            );
+            std::future::ready(Ok(ReviewResponse {
+                summary: Some("reviewed".into()),
+                note: Some(ReviewNote {
+                    note_id: "review-note".into(),
+                    text: "reviewer decided".into(),
+                }),
+                follow_up: Some(FollowUp {
+                    text,
+                    correlation_id: "review:1".into(),
+                    display_label: "Reviewer".into(),
+                }),
+            }
+            .into()))
         }
     }
 
@@ -1441,13 +1466,11 @@ mod tests {
             &[bcode_plugin::StaticBundledPlugin::from_definition(
                 REVIEW_MANIFEST,
                 || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                    fixture_definition!(
                         FakeReviewer,
-                    >(
                         REVIEW_MANIFEST,
-                        <FakeReviewer as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                        [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)]
                     )
-                    .expect("fixture definition")
                 },
             )],
         )

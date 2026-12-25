@@ -3,8 +3,11 @@ mod cross_harness;
 mod native_observation;
 mod progress;
 use super::*;
+use crate::harness::test_tool_queue::tool_queue_provider;
 use bcode_harness_models::*;
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::harness_provider;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 
 const MANIFEST: &str = r#"
 id = "test.managed-tools"
@@ -23,27 +26,73 @@ library = "unused-managed-tool-fixture"
 "#;
 #[derive(Default)]
 struct NeverNative;
-impl RustPlugin for NeverNative {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        let request: HarnessRequest = bcode_harness_models::decode_harness_request(
-            &context.request.operation,
-            &context.request.payload,
-        )
-        .unwrap();
+impl Plugin for NeverNative {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::Harness>();
+    }
+}
+harness_provider!(NeverNative, serve);
+
+impl NeverNative {
+    #[expect(
+        clippy::unused_self,
+        reason = "the provider macro calls it as a method"
+    )]
+    fn serve(
+        &self,
+        _cx: &Call,
+        operation: HarnessOperation,
+        request: HarnessRequest,
+    ) -> impl Future<Output = author::Result<HarnessServiceResponse>> + Send + use<> {
+        assert_eq!(request.kind.operation(), operation);
         assert!(
             matches!(request.kind, HarnessRequestKind::Respond { .. }),
             "only explicit offline approval delivery may invoke this fixture"
         );
-        bcode_harness_models::encode_response_frame(&HarnessServiceResponse {
+        std::future::ready(Ok(HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
-            operation: HarnessOperation::Respond,
+            operation,
             kind: HarnessServiceResponseKind::Acknowledged {
                 mutation_id: request.request_id,
             },
-        })
-        .map(ServiceResponse::ok)
-        .unwrap()
+        }))
+    }
+}
+
+/// [`NeverNative`] that also declares the host tool queue, which nothing may call.
+#[derive(Default)]
+struct NeverNativeWithQueue(NeverNative);
+impl Plugin for NeverNativeWithQueue {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::Harness>()
+            .provide::<dyn tool_queue_contract::v1::HarnessToolQueue>();
+    }
+}
+harness_provider!(NeverNativeWithQueue, serve);
+tool_queue_provider!(NeverNativeWithQueue, serve_queue);
+
+impl NeverNativeWithQueue {
+    fn serve(
+        &self,
+        cx: &Call,
+        operation: HarnessOperation,
+        request: HarnessRequest,
+    ) -> impl Future<Output = author::Result<HarnessServiceResponse>> + Send + use<> {
+        self.0.serve(cx, operation, request)
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the provider macro calls it as a method"
+    )]
+    fn serve_queue(
+        &self,
+        _cx: &Call,
+        _operation: &str,
+        _request: ManagedToolQueueRequest,
+    ) -> impl Future<Output = author::Result<ManagedToolQueueResponse>> + Send + use<> {
+        std::future::poll_fn(|_| panic!("nothing may call this fixture's tool queue"))
     }
 }
 
@@ -52,40 +101,62 @@ const STRICT_MANIFEST: &str = "id='test.strict-tools'\nname='Strict tools'\nvers
 /// One read-only tool, `fixture.strict`, that refuses a call without `path` while preparing it.
 #[derive(Default)]
 struct StrictTools;
-impl RustPlugin for StrictTools {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        let definitions = vec![bcode_tool::ToolDefinition {
-            name: "fixture.strict".into(),
-            description: "fixture".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-        }];
-        bcode_plugin_sdk::tool_service::serve(
-            &context.request,
-            || {
-                Ok(bcode_tool::ToolList {
-                    tools: definitions.clone(),
-                    discovery: std::collections::BTreeMap::new(),
-                    cache_policy: None,
-                })
-            },
-            |preparation| {
-                bcode_plugin_sdk::prepare_tool(&preparation, definitions.clone(), |request, _| {
-                    if request.invocation.arguments.get("path").is_none() {
-                        return Err("path is required".into());
-                    }
-                    Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only())
-                })
-            },
-            |_| {
-                Ok(bcode_tool::ToolInvocationResponse {
-                    output: "not invoked".into(),
-                    is_error: true,
-                    content: Vec::new(),
-                    full_output: None,
-                    result: None,
-                })
-            },
+impl Plugin for StrictTools {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn bcode_tool::contract::v2::Tool>();
+    }
+}
+
+fn strict_definitions() -> Vec<bcode_tool::ToolDefinition> {
+    vec![bcode_tool::ToolDefinition {
+        name: "fixture.strict".into(),
+        description: "fixture".into(),
+        input_schema: serde_json::json!({"type": "object"}),
+    }]
+}
+
+impl bcode_tool::contract::v2::Tool for StrictTools {
+    fn list_tools(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolList>> + Send {
+        std::future::ready(Ok(bcode_tool::ToolList {
+            tools: strict_definitions(),
+            discovery: std::collections::BTreeMap::new(),
+            cache_policy: None,
+        }))
+    }
+
+    fn prepare_tool(
+        &self,
+        _cx: &Call,
+        preparation: bcode_tool::ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send {
+        std::future::ready(
+            bcode_plugin_sdk::prepare_tool(&preparation, strict_definitions(), |request, _| {
+                if request.invocation.arguments.get("path").is_none() {
+                    return Err("path is required".into());
+                }
+                Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only())
+            })
+            .map_err(author::Error::from),
         )
+    }
+
+    fn invoke_tool(
+        &self,
+        _cx: &Call,
+        _request: bcode_tool::ToolInvocationRequest,
+        _events: TypedServiceEventSink<bcode_tool::ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> impl Future<Output = author::Result<bcode_tool::ToolInvocationResponse>> + Send {
+        std::future::ready(Ok(bcode_tool::ToolInvocationResponse {
+            output: "not invoked".into(),
+            is_error: true,
+            content: Vec::new(),
+            full_output: None,
+            result: None,
+        }))
     }
 }
 
@@ -201,11 +272,14 @@ fn fixture_server(
     durable: ExternalHarnessOwner,
 ) -> Arc<ServerState> {
     let bundle = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-        bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<NeverNative>(
+        fixture_definition!(
+            NeverNative,
             MANIFEST,
-            <NeverNative as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+            [(
+                bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                bcode_harness_models::bpdl::SERVICE_PACKAGES
+            )]
         )
-        .expect("fixture definition")
     });
     let mut state = Arc::new(crate::tests::test_server_state_with_plugins(
         sessions,
@@ -218,13 +292,14 @@ fn fixture_server(
                     bcode_filesystem_plugin::plugin_definition,
                 ),
                 bcode_plugin::StaticBundledPlugin::from_definition(STRICT_MANIFEST, || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                    fixture_definition!(
                         StrictTools,
-                    >(
                         STRICT_MANIFEST,
-                        <StrictTools as RustPlugin>::component_registrations(),
+                        [(
+                            bcode_tool::contract::SERVICE_DESCRIPTOR,
+                            bcode_tool::bpdl::SERVICE_PACKAGES
+                        )]
                     )
-                    .expect("strict fixture definition")
                 }),
             ],
         )
@@ -954,11 +1029,20 @@ fn covered_fixture_server(
 ) -> Arc<ServerState> {
     let bundle =
         bcode_plugin::StaticBundledPlugin::from_definition(COVERED_BRIDGE_MANIFEST, || {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<NeverNative>(
+            fixture_definition!(
+                NeverNativeWithQueue,
                 COVERED_BRIDGE_MANIFEST,
-                <NeverNative as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                [
+                    (
+                        bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                        bcode_harness_models::bpdl::SERVICE_PACKAGES
+                    ),
+                    (
+                        bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
+                        bcode_harness_models::bpdl::SERVICE_PACKAGES
+                    )
+                ]
             )
-            .expect("fixture definition")
         });
     let mut state = Arc::new(crate::tests::test_server_state_with_plugins(
         sessions,

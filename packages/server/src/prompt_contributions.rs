@@ -140,8 +140,10 @@ fn format_sections(contributions: Vec<Vec<PromptSection>>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_plugin_sdk::{NativeServiceContext, RustPlugin, ServiceResponse};
+    use bcode_plugin_sdk::prompt_contribution::{PromptContributionResponse, bpdl, contract};
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
     use std::collections::BTreeSet;
+    use std::future::Future;
     use std::sync::Mutex;
 
     const GUIDE_MANIFEST: &str = "id='test.guide'\nname='Guide'\nversion='0.0.1'\n[[services]]\ninterface_id='prompt-contribution/v1'\nname='Guide'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
@@ -151,49 +153,46 @@ mod tests {
     static SEEN: Mutex<Vec<PromptContributionRequest>> = Mutex::new(Vec::new());
 
     /// Contributes guidance only while `guide.tool` is offered.
-    #[derive(Default)]
-    struct Guide;
-    impl RustPlugin for Guide {
-        fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-            bcode_plugin_sdk::prompt_contribution::respond(&context.request, |request| {
-                SEEN.lock().unwrap().push(request.clone());
-                if request.offers("guide.tool") {
-                    vec![PromptSection::new("Guide", "Use guide.tool.")]
-                } else {
-                    Vec::new()
-                }
-            })
+    fn guide(request: &PromptContributionRequest) -> Vec<PromptSection> {
+        SEEN.lock().unwrap().push(request.clone());
+        if request.offers("guide.tool") {
+            vec![PromptSection::new("Guide", "Use guide.tool.")]
+        } else {
+            Vec::new()
         }
     }
 
-    #[derive(Default)]
-    struct Alpha;
-    impl RustPlugin for Alpha {
-        fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-            bcode_plugin_sdk::prompt_contribution::respond(&context.request, |_| {
-                vec![PromptSection::new("Alpha", "First by plugin id.")]
-            })
-        }
-    }
-
-    #[derive(Default)]
-    struct Broken;
-    impl RustPlugin for Broken {
-        fn invoke_service(&mut self, _: NativeServiceContext) -> ServiceResponse {
-            ServiceResponse::error("unavailable", "broken contributor")
-        }
-    }
-
+    /// The plugin `$plugin`, contributing what `$answer` returns.
     macro_rules! fixture {
-        ($manifest:expr, $plugin:ty) => {
+        ($manifest:expr, $plugin:ident, $answer:expr) => {{
+            #[derive(Default)]
+            struct $plugin;
+            impl Plugin for $plugin {
+                fn declare(d: &mut Declarations<Self>) {
+                    d.provide::<dyn contract::v1::PromptContribution>();
+                }
+            }
+            impl contract::v1::PromptContribution for $plugin {
+                fn contribute(
+                    &self,
+                    _cx: &Call,
+                    request: PromptContributionRequest,
+                ) -> impl Future<Output = author::Result<PromptContributionResponse>> + Send
+                {
+                    let sections: author::Result<Vec<PromptSection>> = $answer(&request);
+                    std::future::ready(
+                        sections.map(|sections| PromptContributionResponse { sections }),
+                    )
+                }
+            }
             bcode_plugin::StaticBundledPlugin::from_definition($manifest, || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<$plugin>(
+                fixture_definition!(
+                    $plugin,
                     $manifest,
-                    <$plugin as RustPlugin>::component_registrations(),
+                    [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)]
                 )
-                .expect("fixture definition")
             })
-        };
+        }};
     }
 
     fn state(enabled: &[&str]) -> ServerState {
@@ -208,9 +207,15 @@ mod tests {
                 disabled: BTreeSet::new(),
             },
             &[
-                fixture!(GUIDE_MANIFEST, Guide),
-                fixture!(ALPHA_MANIFEST, Alpha),
-                fixture!(BROKEN_MANIFEST, Broken),
+                fixture!(GUIDE_MANIFEST, Guide, |request| Ok(guide(request))),
+                fixture!(ALPHA_MANIFEST, Alpha, |_| Ok(vec![PromptSection::new(
+                    "Alpha",
+                    "First by plugin id."
+                )])),
+                fixture!(BROKEN_MANIFEST, Broken, |_| Err(author::Error::service(
+                    "unavailable",
+                    "broken contributor"
+                ))),
             ],
         )
         .unwrap();

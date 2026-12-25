@@ -3,6 +3,7 @@
 
 use super::*;
 use bcode_plugin_sdk::dispatch_notification::DispatchEvent;
+use bcode_plugin_sdk::{child_outcome, dispatch_notification};
 use bcode_session_models::TurnOrigin;
 use bcode_session_models::delegation::{
     NativeAdmissionResponse, NativeDelegateRequest, NativeDelegationLimits,
@@ -13,6 +14,8 @@ use bcode_session_models::delegation_queue::{
     NativeEnqueueTask, NativeQueueResponse,
 };
 use bcode_session_models::native_delegation_bpdl::native_delegation as native_delegation_contract;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use std::future::Future;
 
 const PLUGIN: &str = "bcode.harness";
 const NOTIFIER_MANIFEST: &str = "id='bcode.harness'\nname='Notifier'\nversion='0.0.1'\n[[services]]\ninterface_id='child-outcome-notifier/v1'\nname='Children'\n[[services]]\ninterface_id='dispatch-notifier/v1'\nname='Queue'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
@@ -21,45 +24,47 @@ const NOTIFIER_MANIFEST: &str = "id='bcode.harness'\nname='Notifier'\nversion='0
 #[derive(Default)]
 struct FakeNotifier;
 
-impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
-    fn invoke_service(
-        &mut self,
-        context: bcode_plugin_sdk::NativeServiceContext,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        use bcode_plugin_sdk::child_outcome::contract::client::ComposeEndpoint as ChildEndpoint;
-        use bcode_plugin_sdk::dispatch_notification::contract::client::ComposeEndpoint as DispatchEndpoint;
-        let text = if context.request.interface_id
-            == bcode_plugin_sdk::dispatch_notification::contract::INTERFACE_ID_STR
-        {
-            let request =
-                bcode_plugin_sdk::decode_endpoint_request::<DispatchEndpoint>(&context.request)
-                    .unwrap()
-                    .request;
-            format!(
-                "queue: task {} {}",
-                request.task.task_id,
-                request.event.as_str()
-            )
-        } else {
-            let request =
-                bcode_plugin_sdk::decode_endpoint_request::<ChildEndpoint>(&context.request)
-                    .unwrap()
-                    .request;
-            format!(
-                "child {} {}",
-                request.child.session_id,
-                request.outcome.as_str()
-            )
-        };
-        // Both notifiers answer the same response.
-        bcode_plugin_sdk::endpoint_response::<ChildEndpoint>(
-            &bcode_plugin_sdk::child_outcome::ComposeResponse {
-                notification: Some(bcode_plugin_sdk::child_outcome::Notification {
-                    text,
-                    display_label: "Update".into(),
-                }),
-            },
-        )
+impl Plugin for FakeNotifier {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn child_outcome::contract::v1::ChildOutcomeNotifier>()
+            .provide::<dyn dispatch_notification::contract::v1::DispatchNotifier>();
+    }
+}
+
+fn worded(text: String) -> child_outcome::ComposeResponse {
+    child_outcome::ComposeResponse {
+        notification: Some(child_outcome::Notification {
+            text,
+            display_label: "Update".into(),
+        }),
+    }
+}
+
+impl child_outcome::contract::v1::ChildOutcomeNotifier for FakeNotifier {
+    fn compose(
+        &self,
+        _cx: &Call,
+        request: child_outcome::contract::ChildOutcomeRequest,
+    ) -> impl Future<Output = author::Result<child_outcome::ComposeResponse>> + Send {
+        std::future::ready(Ok(worded(format!(
+            "child {} {}",
+            request.child.session_id,
+            request.outcome.as_str()
+        ))))
+    }
+}
+
+impl dispatch_notification::contract::v1::DispatchNotifier for FakeNotifier {
+    fn compose(
+        &self,
+        _cx: &Call,
+        request: dispatch_notification::contract::DispatchRequest,
+    ) -> impl Future<Output = author::Result<child_outcome::ComposeResponse>> + Send {
+        std::future::ready(Ok(worded(format!(
+            "queue: task {} {}",
+            request.task.task_id,
+            request.event.as_str()
+        ))))
     }
 }
 
@@ -91,13 +96,7 @@ impl Fixture {
                     bcode_fake_provider_plugin::plugin_definition,
                 ),
                 bcode_plugin::StaticBundledPlugin::from_definition(NOTIFIER_MANIFEST, || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
-                        FakeNotifier,
-                    >(
-                        NOTIFIER_MANIFEST,
-                        <FakeNotifier as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-                    )
-                    .expect("fixture definition")
+                    fixture_definition!(FakeNotifier, NOTIFIER_MANIFEST, [(bcode_plugin_sdk::child_outcome::contract::SERVICE_DESCRIPTOR, bcode_plugin_sdk::child_outcome::bpdl::SERVICE_PACKAGES), (bcode_plugin_sdk::dispatch_notification::contract::SERVICE_DESCRIPTOR, bcode_plugin_sdk::child_outcome::bpdl::SERVICE_PACKAGES)])
                 }),
             ],
         )

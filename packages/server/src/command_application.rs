@@ -317,6 +317,8 @@ impl CommandApplication for CommandApplicationHandle<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+    use std::future::Future;
 
     const BLOCKED_COMMAND_MANIFEST: &str = r#"
 id = "test.blocked-command"
@@ -342,20 +344,35 @@ library = "libtest_blocked_command.dylib"
     #[derive(Default)]
     struct BlockedCommand;
 
-    impl bcode_plugin_sdk::RustPlugin for BlockedCommand {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
+    impl Plugin for BlockedCommand {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn bcode_command::contract::v1::Commands>();
+        }
+    }
+
+    impl bcode_command::contract::v1::Commands for BlockedCommand {
+        fn list(
+            &self,
+            _cx: &Call,
+        ) -> impl Future<Output = author::Result<bcode_command::CommandList>> + Send {
+            std::future::ready(Err(author::Error::service("unused", "nothing lists it")))
+        }
+
+        /// Runs until the call is cancelled.
+        async fn invoke(
+            &self,
+            cx: &Call,
+            _request: bcode_command::InvokeCommandRequest,
+        ) -> author::Result<bcode_command::InvokeCommandResponse> {
             ENTERED_COMMANDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-            while !context.cancellation.is_cancelled() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            if context.cancellation.is_cancelled() {
+            let cancelled = crate::fixture_plugin::cancelled(cx.cancellation());
+            if tokio::time::timeout(std::time::Duration::from_secs(12), cancelled)
+                .await
+                .is_ok()
+            {
                 CANCELLED_COMMANDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            bcode_plugin_sdk::ServiceResponse::error("cancelled", "cancelled")
+            Err(author::Error::service("cancelled", "cancelled"))
         }
     }
 
@@ -381,12 +398,15 @@ library = "libtest_blocked_command.dylib"
                 bcode_plugin::StaticBundledPlugin::from_definition(
                     BLOCKED_COMMAND_MANIFEST,
                     || {
- bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<BlockedCommand>(
- BLOCKED_COMMAND_MANIFEST,
- <BlockedCommand as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
- },
+                        fixture_definition!(
+                            BlockedCommand,
+                            BLOCKED_COMMAND_MANIFEST,
+                            [(
+                                bcode_command::contract::SERVICE_DESCRIPTOR,
+                                bcode_command::bpdl::SERVICE_PACKAGES
+                            )]
+                        )
+                    },
                 ),
                 crate::tests::shared_test_plugin(
                     include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),

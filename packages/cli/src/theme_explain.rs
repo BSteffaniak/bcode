@@ -897,7 +897,9 @@ mod tests {
         /// Never activated: explain reads manifests only.
         #[derive(Default)]
         struct ManifestOnly;
-        impl bcode_plugin_sdk::RustPlugin for ManifestOnly {}
+        impl bmux_plugin_sdk::author::Plugin for ManifestOnly {
+            fn declare(_: &mut bmux_plugin_sdk::author::Declarations<Self>) {}
+        }
         const BUNDLED: &str = r#"
 id = "test.bundled"
 name = "Bundled"
@@ -922,9 +924,10 @@ library = "libbundled.dylib"
         let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
             bundled_manifest,
             || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<ManifestOnly>(
+                bcode_plugin_sdk::definition::declared_plugin_definition::<ManifestOnly>(
                     BUNDLED,
-                    <ManifestOnly as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                    &[],
+                    &[],
                 )
                 .expect("fixture definition")
             },
@@ -1089,7 +1092,9 @@ library = "LIBRARY"
         /// Never activated: explain reads manifests only.
         #[derive(Default)]
         struct ManifestOnly;
-        impl bcode_plugin_sdk::RustPlugin for ManifestOnly {}
+        impl bmux_plugin_sdk::author::Plugin for ManifestOnly {
+            fn declare(_: &mut bmux_plugin_sdk::author::Declarations<Self>) {}
+        }
         const MANIFEST: &str = r#"
 id = "test.git"
 name = "Git"
@@ -1129,9 +1134,10 @@ library = "libgit.dylib"
         let bundled = [bcode_plugin::StaticBundledPlugin::from_definition(
             manifest,
             || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<ManifestOnly>(
+                bcode_plugin_sdk::definition::declared_plugin_definition::<ManifestOnly>(
                     MANIFEST,
-                    <ManifestOnly as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                    &[],
+                    &[],
                 )
                 .expect("fixture definition")
             },

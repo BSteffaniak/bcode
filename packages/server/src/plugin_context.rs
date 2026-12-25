@@ -1202,9 +1202,12 @@ mod tests {
             request,
         )]))
     }
+    use std::future::Future;
     use std::sync::Arc;
 
     use super::*;
+    use bcode_plugin_sdk::{activation, composer};
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 
     #[test]
     fn command_payload_is_typed_and_rejects_unknown_or_invalid_input() {
@@ -1463,52 +1466,70 @@ library = "libtest_command_context.dylib"
         }
     }
 
-    impl bcode_plugin_sdk::RustPlugin for CommandPlugin {
-        fn register_commands(
-            &mut self,
-            registrar: bcode_plugin_sdk::CommandRegistrar,
-        ) -> Result<(), bcode_plugin_sdk::PluginError> {
-            for command in [
-                fixture_command(
-                    "workspace-free",
-                    bcode_command::CommandWorkspaceRequirement::None,
-                ),
-                fixture_command(
-                    "workspace-bound",
-                    bcode_command::CommandWorkspaceRequirement::Required,
-                ),
-            ] {
-                registrar
-                    .register(&command)
-                    .map_err(|error| bcode_plugin_sdk::PluginError::failed(error.to_string()))?;
-            }
-            Ok(())
+    impl Plugin for CommandPlugin {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn bcode_command::contract::v1::Commands>()
+                .extend::<activation::point::Point>();
+        }
+    }
+
+    impl activation::point::Behavior for CommandPlugin {
+        fn contributions(
+            &self,
+            _cx: &Call,
+        ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send
+        {
+            std::future::ready(activation::contributions(
+                &[
+                    fixture_command(
+                        "workspace-free",
+                        bcode_command::CommandWorkspaceRequirement::None,
+                    ),
+                    fixture_command(
+                        "workspace-bound",
+                        bcode_command::CommandWorkspaceRequirement::Required,
+                    ),
+                ],
+                &[],
+            ))
+        }
+    }
+
+    impl bcode_command::contract::v1::Commands for CommandPlugin {
+        fn list(
+            &self,
+            _cx: &Call,
+        ) -> impl Future<Output = author::Result<bcode_command::CommandList>> + Send {
+            std::future::ready(Err(author::Error::service("unused", "nothing lists it")))
         }
 
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            bcode_plugin_sdk::command_service::serve(&context.request, |request| {
-                Ok(bcode_command::InvokeCommandResponse {
-                    effects: vec![bcode_command::CommandEffect::AppendText {
-                        text: request.context.unwrap().working_directory,
-                        format: bcode_command::CommandTextFormat::PlainText,
-                    }],
-                    ..bcode_command::InvokeCommandResponse::new(true, None)
-                })
-            })
+        fn invoke(
+            &self,
+            _cx: &Call,
+            request: bcode_command::InvokeCommandRequest,
+        ) -> impl Future<Output = author::Result<bcode_command::InvokeCommandResponse>> + Send
+        {
+            std::future::ready(Ok(bcode_command::InvokeCommandResponse {
+                effects: vec![bcode_command::CommandEffect::AppendText {
+                    text: request.context.unwrap().working_directory,
+                    format: bcode_command::CommandTextFormat::PlainText,
+                }],
+                ..bcode_command::InvokeCommandResponse::new(true, None)
+            }))
         }
     }
 
     fn command_plugins() -> [bcode_plugin::StaticBundledPlugin; 2] {
         [
             bcode_plugin::StaticBundledPlugin::from_definition(COMMAND_MANIFEST, || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<CommandPlugin>(
+                fixture_definition!(
+                    CommandPlugin,
                     COMMAND_MANIFEST,
-                    <CommandPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                    [(
+                        bcode_command::contract::SERVICE_DESCRIPTOR,
+                        bcode_command::bpdl::SERVICE_PACKAGES
+                    )]
                 )
-                .expect("fixture definition")
             }),
             crate::tests::shared_test_plugin(
                 include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
@@ -2277,16 +2298,17 @@ abi_version = 5
 library = "libtest_composer_dispatch.dylib"
 "#;
 
-    #[derive(Default)]
-    struct DispatchPlugin;
-
-    impl bcode_plugin_sdk::RustPlugin for DispatchPlugin {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            bcode_plugin_sdk::ServiceResponse::ok(context.request.payload)
-        }
+    /// Answers each request with its own payload.
+    fn echo(
+        _call: bmux_plugin_sdk::definition::PluginCallContext,
+        context: &bmux_plugin_sdk::NativeServiceContext,
+    ) -> bmux_plugin_sdk::definition::PluginFuture<
+        'static,
+        author::Result<bmux_plugin_sdk::ServiceResponse>,
+    > {
+        Box::pin(std::future::ready(Ok(
+            bmux_plugin_sdk::ServiceResponse::ok(context.request.payload.clone()),
+        )))
     }
 
     #[tokio::test]
@@ -2294,11 +2316,7 @@ library = "libtest_composer_dispatch.dylib"
         let temp = tempfile::tempdir().unwrap();
         let plugins = [
             bcode_plugin::StaticBundledPlugin::from_definition(DISPATCH_MANIFEST, || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<DispatchPlugin>(
- DISPATCH_MANIFEST,
- <DispatchPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
+                crate::fixture_plugin::raw_definition(DISPATCH_MANIFEST, echo)
             }),
             crate::tests::shared_test_plugin(
                 include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
@@ -2403,75 +2421,87 @@ abi_version = 5
 library = "libtest_wait_second.dylib"
 "#;
 
+    /// A composer whose search calls `test.wait/v1` and waits for it.
     #[derive(Default)]
-    struct WaitPlugin;
-    impl bcode_plugin_sdk::RustPlugin for WaitPlugin {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.interface_id
-                == bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR
-            {
-                let request = bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(
-                    bcode_tool::ToolInvocationServiceRequest {
-                        invocation_id: String::new(),
-                        request_id: "nested-wait".into(),
-                        route_id: None,
-                        interface_id: "test.wait/v1".into(),
-                        operation: "wait".into(),
-                        payload: serde_json::json!({}),
-                    },
-                );
-                return match context.bridge.request(&request) {
-                    Ok(response) => bcode_plugin_sdk::ServiceResponse::json(&response)
-                        .unwrap_or_else(|error| {
-                            bcode_plugin_sdk::ServiceResponse::error("encode", error.to_string())
-                        }),
-                    Err(bcode_plugin_sdk::ServiceBridgeError::Cancelled) => {
-                        bcode_plugin_sdk::ServiceResponse::error("cancelled", "cancelled")
-                    }
-                    Err(error) => {
-                        bcode_plugin_sdk::ServiceResponse::error("bridge", error.to_string())
-                    }
-                };
-            }
-            while !context.cancellation.is_cancelled() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            bcode_plugin_sdk::ServiceResponse::error("cancelled", "cancelled")
+    struct WaitComposer(bcode_model_provider_runtime::RetainedRuntime);
+
+    impl Plugin for WaitComposer {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn composer::contract::v1::Composer>();
         }
+
+        async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+            self.0
+                .release(Duration::from_secs(5))
+                .await
+                .map_err(|error| author::Error::failed(error.to_string()))
+        }
+    }
+
+    impl composer::contract::v1::Composer for WaitComposer {
+        async fn search(
+            &self,
+            cx: &Call,
+            _request: composer::contract::ComposerSearchRequest,
+        ) -> author::Result<composer::contract::ComposerSnapshot> {
+            let context = bcode_plugin_sdk::definition::product_service_context(
+                cx,
+                "test.composer-wait",
+                composer::contract::INTERFACE_ID_STR,
+                composer::contract::OP_SEARCH.as_str(),
+                bcode_plugin_sdk::ServiceEventEmitter::default(),
+            )?;
+            self.0
+                .run_blocking(move || Err(nested_wait(&context.bridge)))
+                .await
+                .map_err(|error| author::Error::service("unavailable", error.to_string()))?
+        }
+    }
+
+    /// Call `test.wait/v1`, which ends only when it is cancelled.
+    fn nested_wait(bridge: &bcode_plugin_sdk::ServiceBridge) -> author::Error {
+        let request = bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(
+            bcode_tool::ToolInvocationServiceRequest {
+                invocation_id: String::new(),
+                request_id: "nested-wait".into(),
+                route_id: None,
+                interface_id: "test.wait/v1".into(),
+                operation: "wait".into(),
+                payload: serde_json::json!({}),
+            },
+        );
+        match bridge.request(&request) {
+            Ok(response) => author::Error::service("nested_wait_returned", format!("{response:?}")),
+            Err(bcode_plugin_sdk::ServiceBridgeError::Cancelled) => {
+                author::Error::service("cancelled", "cancelled")
+            }
+            Err(error) => author::Error::service("bridge", error.to_string()),
+        }
+    }
+
+    /// Serves `test.wait/v1`: runs until the call is cancelled.
+    fn wait_leaf(
+        call: bmux_plugin_sdk::definition::PluginCallContext,
+        _context: &bmux_plugin_sdk::NativeServiceContext,
+    ) -> bmux_plugin_sdk::definition::PluginFuture<
+        'static,
+        author::Result<bmux_plugin_sdk::ServiceResponse>,
+    > {
+        Box::pin(async move {
+            crate::fixture_plugin::cancelled(Some(&call.cancellation)).await;
+            Ok(bmux_plugin_sdk::ServiceResponse::error(
+                "cancelled",
+                "cancelled",
+            ))
+        })
     }
 
     #[tokio::test]
     async fn cancelled_nested_bridge_does_not_poison_static_wait_fixture() {
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         cancellation.cancel();
-        let context = bcode_plugin_sdk::NativeServiceContext {
-            plugin_id: "test.composer-wait".into(),
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-            request: bcode_plugin_sdk::ServiceRequest {
-                interface_id: bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR.into(),
-                operation: "search".into(),
-                payload: Vec::new(),
-            },
-            bridge: bcode_plugin_sdk::ServiceBridge::new(
-                None,
-                std::ptr::null_mut(),
-                cancellation.clone(),
-            ),
-            cancellation,
-        };
-        let fixture = std::sync::Mutex::new(WaitPlugin);
-        let response =
-            bcode_plugin_sdk::RustPlugin::invoke_service(&mut *fixture.lock().unwrap(), context);
-        assert_eq!(response.error.unwrap().code, "cancelled");
-        assert!(
-            fixture.lock().is_ok(),
-            "bridge cancellation must not poison plugin lifecycle state"
-        );
+        let bridge = bcode_plugin_sdk::ServiceBridge::new(None, std::ptr::null_mut(), cancellation);
+        assert_eq!(nested_wait(&bridge).service_code(), Some("cancelled"));
         let temp = crate::tests::test_socket_dir().unwrap();
         let (state, _, stop, server) = start_wait_service(temp.path());
         stop.send(()).unwrap();
@@ -2488,11 +2518,14 @@ library = "libtest_wait_second.dylib"
         tokio::task::JoinHandle<()>,
     ) {
         let plugin = bcode_plugin::StaticBundledPlugin::from_definition(WAIT_MANIFEST, || {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<WaitPlugin>(
+            fixture_definition!(
+                WaitComposer,
                 WAIT_MANIFEST,
-                <WaitPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                [(
+                    composer::contract::SERVICE_DESCRIPTOR,
+                    composer::bpdl::SERVICE_PACKAGES
+                )]
             )
-            .expect("fixture definition")
         });
         let runtime = crate::tests::load_test_plugins(
             &bcode_plugin::PluginSelection {
@@ -2507,13 +2540,7 @@ library = "libtest_wait_second.dylib"
             &[
                 plugin,
                 bcode_plugin::StaticBundledPlugin::from_definition(WAIT_LEAF_MANIFEST, || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
-                            WaitPlugin,
-                        >(
-                            WAIT_LEAF_MANIFEST,
-                            <WaitPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-                        )
-                        .expect("fixture definition")
+                    crate::fixture_plugin::raw_definition(WAIT_LEAF_MANIFEST, wait_leaf)
                 }),
                 crate::tests::shared_test_plugin(
                     include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
@@ -2728,18 +2755,10 @@ library = "libtest_wait_second.dylib"
         let temp = tempfile::tempdir().unwrap();
         let plugins = [
             bcode_plugin::StaticBundledPlugin::from_definition(WAIT_LEAF_MANIFEST, || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<WaitPlugin>(
-                    WAIT_LEAF_MANIFEST,
-                    <WaitPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-                )
-                .expect("fixture definition")
+                crate::fixture_plugin::raw_definition(WAIT_LEAF_MANIFEST, wait_leaf)
             }),
             bcode_plugin::StaticBundledPlugin::from_definition(SECOND_WAIT_MANIFEST, || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<WaitPlugin>(
-                    SECOND_WAIT_MANIFEST,
-                    <WaitPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-                )
-                .expect("fixture definition")
+                crate::fixture_plugin::raw_definition(SECOND_WAIT_MANIFEST, wait_leaf)
             }),
         ];
         let state = super::super::tests::test_server_state_with_plugins(

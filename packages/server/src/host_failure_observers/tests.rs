@@ -6,9 +6,12 @@ use crate::{
     RuntimeCommandContext, SessionEventKind, SessionId, SessionManager, TurnCancelState,
     activity_changes::ActivityCounter, tool_host_retry::ToolBatchOutcome,
 };
-use bcode_plugin_sdk::{NativeServiceContext, RustPlugin, ServiceResponse};
+use bcode_plugin_sdk::host_failure;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,14 +25,19 @@ static OBSERVED: Mutex<Vec<HostFailure>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 struct Observer;
-impl RustPlugin for Observer {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        type Endpoint = bcode_plugin_sdk::host_failure::contract::client::ObserveEndpoint;
-        if let Ok(request) = bcode_plugin_sdk::decode_endpoint_request::<Endpoint>(&context.request)
-        {
-            OBSERVED.lock().unwrap().push(request.failure);
-        }
-        bcode_plugin_sdk::endpoint_response::<Endpoint>(&())
+impl Plugin for Observer {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn host_failure::contract::v1::HostFailureObserver>();
+    }
+}
+impl host_failure::contract::v1::HostFailureObserver for Observer {
+    fn observe(
+        &self,
+        _cx: &Call,
+        failure: HostFailure,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        OBSERVED.lock().unwrap().push(failure);
+        std::future::ready(Ok(()))
     }
 }
 
@@ -55,86 +63,99 @@ fn fixture_definitions() -> Vec<bcode_tool::ToolDefinition> {
     ]
 }
 
-/// Lists tools, echoes the session runtime host context, and rejects missing arguments.
-fn tool_service(
-    context: &NativeServiceContext,
-    definitions: &[bcode_tool::ToolDefinition],
-) -> ServiceResponse {
-    bcode_plugin_sdk::tool_service::serve(
-        &context.request,
-        || {
-            Ok(bcode_tool::ToolList {
-                tools: definitions.to_vec(),
-                discovery: BTreeMap::new(),
-                cache_policy: None,
-            })
-        },
-        |preparation| {
-            bcode_plugin_sdk::prepare_tool(
-                &preparation,
-                definitions.to_vec(),
-                |request, definition| {
-                    if definition.name == "fixture.strict"
-                        && request.invocation.arguments.get("path").is_none()
-                    {
-                        return Err("path is required".into());
-                    }
-                    let runtime = bcode_tool::ToolSessionRuntimeContext::from_host_context(
-                        &request.host_context,
-                    );
-                    Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only()
-                        .with_descriptor(serde_json::to_value(runtime).unwrap()))
-                },
-            )
-        },
-        |invocation| {
-            assert_ne!(invocation.name, "fixture.panic", "fixture panic");
-            Ok(bcode_tool::ToolInvocationResponse {
-                output: invocation.preparation_descriptor.to_string(),
-                is_error: false,
-                content: Vec::new(),
-                full_output: None,
-                result: None,
-            })
-        },
-    )
-}
-
-#[derive(Default)]
-struct FixtureTools;
-impl RustPlugin for FixtureTools {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        tool_service(&context, &fixture_definitions())
+/// Lists `definitions`.
+fn listed(definitions: Vec<bcode_tool::ToolDefinition>) -> bcode_tool::ToolList {
+    bcode_tool::ToolList {
+        tools: definitions,
+        discovery: BTreeMap::new(),
+        cache_policy: None,
     }
 }
 
-#[derive(Default)]
-struct PanickingTools;
-impl RustPlugin for PanickingTools {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        tool_service(
-            &context,
-            &[definition("fixture.panic", serde_json::json!({}))],
-        )
-    }
+/// Echoes the session runtime host context, and rejects missing arguments.
+fn prepared(
+    preparation: &bcode_tool::ToolPreparationRequest,
+    definitions: Vec<bcode_tool::ToolDefinition>,
+) -> author::Result<bcode_tool::ToolPreparationResponse> {
+    bcode_plugin_sdk::prepare_tool(preparation, definitions, |request, definition| {
+        if definition.name == "fixture.strict" && request.invocation.arguments.get("path").is_none()
+        {
+            return Err("path is required".into());
+        }
+        let runtime =
+            bcode_tool::ToolSessionRuntimeContext::from_host_context(&request.host_context);
+        Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only()
+            .with_descriptor(serde_json::to_value(runtime).unwrap()))
+    })
+    .map_err(author::Error::from)
 }
 
-#[derive(Default)]
-struct BrokenTools;
-impl RustPlugin for BrokenTools {
-    fn invoke_service(&mut self, _: NativeServiceContext) -> ServiceResponse {
-        ServiceResponse::error("unavailable", "fixture discovery unavailable")
-    }
+/// `$plugin` serves `tool/v2`, listing `$listed`; `fixture.panic` panics.
+macro_rules! fixture_tools {
+    ($plugin:ident, $listed:expr) => {
+        #[derive(Default)]
+        struct $plugin;
+        impl Plugin for $plugin {
+            fn declare(d: &mut Declarations<Self>) {
+                d.provide::<dyn bcode_tool::contract::v2::Tool>();
+            }
+        }
+        impl bcode_tool::contract::v2::Tool for $plugin {
+            fn list_tools(
+                &self,
+                _cx: &Call,
+            ) -> impl Future<Output = author::Result<bcode_tool::ToolList>> + Send {
+                std::future::ready($listed.map(listed))
+            }
+
+            fn prepare_tool(
+                &self,
+                _cx: &Call,
+                preparation: bcode_tool::ToolPreparationRequest,
+            ) -> impl Future<Output = author::Result<bcode_tool::ToolPreparationResponse>> + Send
+            {
+                std::future::ready(
+                    $listed.and_then(|definitions| prepared(&preparation, definitions)),
+                )
+            }
+
+            fn invoke_tool(
+                &self,
+                _cx: &Call,
+                invocation: bcode_tool::ToolInvocationRequest,
+                _events: TypedServiceEventSink<bcode_tool::ToolEvent>,
+                _cancellation: bmux_plugin_sdk::ServiceCancellation,
+            ) -> impl Future<Output = author::Result<bcode_tool::ToolInvocationResponse>> + Send
+            {
+                assert_ne!(invocation.name, "fixture.panic", "fixture panic");
+                std::future::ready($listed.map(|_| bcode_tool::ToolInvocationResponse {
+                    output: invocation.preparation_descriptor.to_string(),
+                    is_error: false,
+                    content: Vec::new(),
+                    full_output: None,
+                    result: None,
+                }))
+            }
+        }
+    };
 }
+fixture_tools!(FixtureTools, author::Result::Ok(fixture_definitions()));
+fixture_tools!(
+    PanickingTools,
+    author::Result::Ok(vec![definition("fixture.panic", serde_json::json!({}))])
+);
+fixture_tools!(
+    BrokenTools,
+    author::Result::<Vec<bcode_tool::ToolDefinition>>::Err(author::Error::service(
+        "unavailable",
+        "fixture discovery unavailable",
+    ))
+);
 
 macro_rules! fixture {
-    ($manifest:expr, $plugin:ty) => {
+    ($manifest:expr, $plugin:ty, $service:tt) => {
         bcode_plugin::StaticBundledPlugin::from_definition($manifest, || {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<$plugin>(
-                $manifest,
-                <$plugin as RustPlugin>::component_registrations(),
-            )
-            .expect("fixture definition")
+            fixture_definition!($plugin, $manifest, [$service])
         })
     };
 }
@@ -159,10 +180,38 @@ fn fixture_state(sessions: SessionManager, observe: bool, broken: bool) -> crate
             disabled: BTreeSet::new(),
         },
         &[
-            fixture!(OBSERVER_MANIFEST, Observer),
-            fixture!(TOOLS_MANIFEST, FixtureTools),
-            fixture!(PANIC_MANIFEST, PanickingTools),
-            fixture!(BROKEN_MANIFEST, BrokenTools),
+            fixture!(
+                OBSERVER_MANIFEST,
+                Observer,
+                (
+                    host_failure::contract::SERVICE_DESCRIPTOR,
+                    host_failure::bpdl::SERVICE_PACKAGES
+                )
+            ),
+            fixture!(
+                TOOLS_MANIFEST,
+                FixtureTools,
+                (
+                    bcode_tool::contract::SERVICE_DESCRIPTOR,
+                    bcode_tool::bpdl::SERVICE_PACKAGES
+                )
+            ),
+            fixture!(
+                PANIC_MANIFEST,
+                PanickingTools,
+                (
+                    bcode_tool::contract::SERVICE_DESCRIPTOR,
+                    bcode_tool::bpdl::SERVICE_PACKAGES
+                )
+            ),
+            fixture!(
+                BROKEN_MANIFEST,
+                BrokenTools,
+                (
+                    bcode_tool::contract::SERVICE_DESCRIPTOR,
+                    bcode_tool::bpdl::SERVICE_PACKAGES
+                )
+            ),
         ],
     )
     .unwrap();

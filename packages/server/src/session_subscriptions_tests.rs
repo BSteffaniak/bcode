@@ -304,12 +304,13 @@ async fn a_lost_daemon_ends_every_subscription_and_a_replacement_serves_new_ones
 mod plugin_notifications {
     use super::*;
     use bcode_plugin_models::notification::{
-        PluginNotificationChange, PluginNotificationSnapshot, PluginNotificationStatus,
+        PluginNotificationChange, PluginNotificationSnapshot, PluginNotificationStatus, bpdl,
     };
     use bcode_plugin_sdk::notifications::NotificationFeed;
-    use bcode_plugin_sdk::notifications::contract::client::WatchEndpoint;
-    use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
+    use bcode_plugin_sdk::notifications::{PluginNotification, WatchSubject, contract};
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
     use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
+    use std::future::Future;
     use std::sync::LazyLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -324,14 +325,24 @@ mod plugin_notifications {
     #[derive(Default)]
     struct Notifier;
 
-    impl bcode_plugin_sdk::RustPlugin for Notifier {}
+    impl Plugin for Notifier {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn contract::v1::PluginNotificationProvider>();
+        }
+    }
 
-    impl bcode_plugin_sdk::ConcurrentRustPlugin for Notifier {
-        fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
+    impl contract::v1::PluginNotificationProvider for Notifier {
+        fn watch(
+            &self,
+            _cx: &Call,
+            request: WatchSubject,
+            events: TypedServiceEventSink<PluginNotification>,
+            cancellation: bmux_plugin_sdk::ServiceCancellation,
+        ) -> impl Future<Output = author::Result<()>> + Send {
             OPEN_WATCHES.fetch_add(1, Ordering::SeqCst);
-            let response = serve_watch(&FEED, &context);
+            let response = serve_watch(&FEED, &request, &events, cancellation);
             OPEN_WATCHES.fetch_sub(1, Ordering::SeqCst);
-            response
+            std::future::ready(response)
         }
     }
 
@@ -341,11 +352,21 @@ mod plugin_notifications {
     #[derive(Default)]
     struct PassiveNotifier;
 
-    impl bcode_plugin_sdk::RustPlugin for PassiveNotifier {}
+    impl Plugin for PassiveNotifier {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn contract::v1::PluginNotificationProvider>();
+        }
+    }
 
-    impl bcode_plugin_sdk::ConcurrentRustPlugin for PassiveNotifier {
-        fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-            serve_watch(&PASSIVE_FEED, &context)
+    impl contract::v1::PluginNotificationProvider for PassiveNotifier {
+        fn watch(
+            &self,
+            _cx: &Call,
+            request: WatchSubject,
+            events: TypedServiceEventSink<PluginNotification>,
+            cancellation: bmux_plugin_sdk::ServiceCancellation,
+        ) -> impl Future<Output = author::Result<()>> + Send {
+            std::future::ready(serve_watch(&PASSIVE_FEED, &request, &events, cancellation))
         }
     }
 
@@ -353,30 +374,28 @@ mod plugin_notifications {
     #[derive(Default)]
     struct Silent;
 
-    impl bcode_plugin_sdk::RustPlugin for Silent {}
+    impl Plugin for Silent {
+        fn declare(_: &mut Declarations<Self>) {}
+    }
 
-    /// Serve `context` from `feed` when it watches [`INTERFACE`].
-    fn serve_watch(feed: &NotificationFeed, context: &NativeServiceContext) -> ServiceResponse {
-        match bcode_plugin_sdk::decode_endpoint_request::<WatchEndpoint>(&context.request) {
-            Ok(call) if call.request.interface_id == INTERFACE => {
-                let (deliver, ready) = (context.events.clone(), context.events.clone());
-                let failed = |details| bmux_plugin_sdk::PluginError::ServiceProtocol { details };
-                feed.serve(
-                    &TypedServiceEventSink::with_credit(
-                        move |notification| {
-                            let payload = bcode_plugin_models::notification::encode(&notification)
-                                .map_err(failed)?;
-                            deliver.emit_now(&payload).map_err(failed)
-                        },
-                        move |cx| ready.poll_ready(cx).map_err(failed),
-                    ),
-                    &context.cancellation,
-                );
-                bcode_plugin_sdk::endpoint_response::<WatchEndpoint>(&())
-            }
-            Ok(_) => ServiceResponse::error("unsupported_interface", "unsupported"),
-            Err(response) => response,
+    /// Serve the watch of `request` from `feed` when it watches [`INTERFACE`].
+    fn serve_watch(
+        feed: &NotificationFeed,
+        request: &WatchSubject,
+        events: &TypedServiceEventSink<PluginNotification>,
+        cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<()> {
+        if request.interface_id != INTERFACE {
+            return Err(author::Error::service(
+                "unsupported_interface",
+                "unsupported",
+            ));
         }
+        feed.serve(
+            events,
+            &bcode_plugin_sdk::ServiceCancellation::from_shared(cancellation),
+        );
+        Ok(())
     }
 
     /// A manifest declaring [`INTERFACE`], and the notification contract when `notifying`.
@@ -400,19 +419,15 @@ mod plugin_notifications {
     }
 
     fn notifier_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
-        bcode_plugin_sdk::definition::concurrent_plugin_definition_from_manifest::<Notifier>(
+        fixture_definition!(
+            Notifier,
             manifest(NOTIFIER, "concurrent"),
-            bcode_plugin_sdk::definition::ProductRegistrations::default(),
+            [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)]
         )
-        .expect("notifier definition")
     }
 
     fn silent_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
-        bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<Silent>(
-            manifest(SILENT, "exclusive"),
-            bcode_plugin_sdk::definition::ProductRegistrations::default(),
-        )
-        .expect("silent definition")
+        fixture_definition!(Silent, manifest(SILENT, "exclusive"), [])
     }
 
     fn state() -> Arc<ServerState> {
@@ -546,13 +561,11 @@ mod plugin_notifications {
     fn passive_state(root: &std::path::Path) -> Arc<ServerState> {
         const PASSIVE: &str = "test.passive";
         fn definition() -> bcode_plugin_sdk::definition::PluginDefinition {
-            bcode_plugin_sdk::definition::concurrent_plugin_definition_from_manifest::<
+            fixture_definition!(
                 PassiveNotifier,
-            >(
                 manifest(PASSIVE, "concurrent"),
-                bcode_plugin_sdk::definition::ProductRegistrations::default(),
+                [(contract::SERVICE_DESCRIPTOR, bpdl::SERVICE_PACKAGES)]
             )
-            .expect("passive definition")
         }
         let plugins = crate::tests::load_test_plugins(
             &bcode_plugin::PluginSelection::all_enabled(),

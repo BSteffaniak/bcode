@@ -9,6 +9,10 @@
 //! Every provider usage or managed-compaction event must be applied to the exact request boundary
 //! captured before that request was sent rather than inferred from later session history.
 
+#[cfg(test)]
+#[macro_use]
+mod fixture_plugin;
+
 mod account_lifecycle;
 pub(crate) mod account_routing;
 pub(crate) mod artifact_operations;
@@ -38534,13 +38538,11 @@ mod tests {
         const MANIFEST: &str = "id='test.durable-state'\nname='Durable'\nversion='0.0.1'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
         #[derive(Default)]
         struct Fixture;
-        impl bcode_plugin_sdk::RustPlugin for Fixture {}
+        impl bmux_plugin_sdk::author::Plugin for Fixture {
+            fn declare(_: &mut bmux_plugin_sdk::author::Declarations<Self>) {}
+        }
         let plugin = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<Fixture>(
-                MANIFEST,
-                <Fixture as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-            )
-            .unwrap()
+            fixture_definition!(Fixture, MANIFEST, [])
         });
         let configs =
             super::resolve_plugin_configs(&bcode_config::BcodeConfig::default(), &[plugin]);
@@ -40939,6 +40941,12 @@ mod tests {
     static TRIAGE_FIXTURE_CALLS: AtomicUsize = AtomicUsize::new(0);
     static OPTIONAL_OFF_PROVIDER_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+    use bcode_model::judgement::provider_contract;
+    use bcode_plugin_sdk::advisory_selection::context_contract;
+    use bcode_plugin_sdk::categorization::contract as categorization_contract;
+    use bcode_plugin_sdk::loop_advisory::{progress_contract, triage_contract};
+    use bmux_plugin_sdk::author;
+
     #[derive(Default)]
     struct AdvisoryBoundaryFixture;
 
@@ -40962,151 +40970,194 @@ library = "libbcode_test_advisory_boundary.dylib"
 abi_version = 5
 "#;
 
-    impl bcode_plugin_sdk::RustPlugin for AdvisoryBoundaryFixture {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.interface_id
-                == bcode_model::judgement::provider_contract::INTERFACE_ID_STR
-            {
-                OPTIONAL_OFF_PROVIDER_CALLS.fetch_add(1, Ordering::SeqCst);
-                return bcode_plugin_sdk::ServiceResponse::error(
-                    "unexpected_call",
-                    "disabled provider called",
-                );
-            }
-            if context.request.interface_id
-                == bcode_plugin_sdk::categorization::contract::INTERFACE_ID_STR
-            {
-                use bcode_plugin_sdk::categorization::contract::{self, client};
-                let client::CategorizeRequest { request } =
-                    bcode_plugin_sdk::decode_endpoint_request::<client::CategorizeEndpoint>(
-                        &context.request,
-                    )
-                    .unwrap();
-                assert!(
-                    request.newest_request.len()
-                        <= bcode_session_models::MAX_CATEGORIZATION_SOURCE_BYTES
-                );
-                return bcode_plugin_sdk::endpoint_response::<client::CategorizeEndpoint>(
-                    &contract::CategorizeResponse {
-                        categorization: Some(contract::Categorization {
-                            source_sequence: request.source_sequence,
-                            task: "implementation".into(),
-                            domain: "backend".into(),
-                        }),
-                        observation: None,
-                    },
-                );
-            }
-            if context.request.interface_id
-                == bcode_plugin_sdk::advisory_selection::context_contract::INTERFACE_ID_STR
-            {
-                use bcode_plugin_sdk::advisory_selection::context_contract::{self, client};
-                if context.request.operation == context_contract::OP_PREPARE.as_str() {
-                    return bcode_plugin_sdk::endpoint_response::<client::PrepareEndpoint>(
-                        &context_contract::PreparedSelection { judgement: None },
-                    );
-                }
-                let client::ApplyRequest { request } = bcode_plugin_sdk::decode_endpoint_request::<
-                    client::ApplyEndpoint,
-                >(&context.request)
-                .unwrap();
-                let ids = request
-                    .selection
-                    .candidates
-                    .into_iter()
-                    .map(|candidate| candidate.id)
-                    .collect::<Vec<_>>();
-                return bcode_plugin_sdk::endpoint_response::<client::ApplyEndpoint>(
-                    &context_contract::SelectionResult {
-                        ordered_ids: ids.clone(),
-                        included_ids: ids,
-                        applied: false,
-                    },
-                );
-            }
-            if context.request.interface_id
-                == bcode_plugin_sdk::loop_advisory::progress_contract::INTERFACE_ID_STR
-            {
-                return fixture_progress(&context.request);
-            }
-            fixture_triage(&context.request)
+    impl author::Plugin for AdvisoryBoundaryFixture {
+        fn declare(d: &mut author::Declarations<Self>) {
+            d.provide::<dyn context_contract::v1::ContextSelection>()
+                .provide::<dyn progress_contract::v1::ProgressMonitoring>()
+                .provide::<dyn triage_contract::v1::ToolResultTriage>()
+                .provide::<dyn categorization_contract::v1::SessionCategorization>()
+                .provide::<dyn provider_contract::v1::JudgementModelProvider>();
         }
     }
 
-    /// The advisory fixture's progress answer: advice after a repeated failure.
-    fn fixture_progress(
-        request: &bcode_plugin_sdk::ServiceRequest,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        use bcode_plugin_sdk::loop_advisory::progress_contract::{self, client};
-        let client::ObserveRequest { request } =
-            bcode_plugin_sdk::decode_endpoint_request::<client::ObserveEndpoint>(request).unwrap();
-        let latest = request.observations.last().unwrap();
-        let repeated = request.observations.len() > 1
-            && latest.failure_key.is_some()
-            && request.observations[request.observations.len() - 2].failure_key
-                == latest.failure_key;
-        let advice = repeated.then(|| progress_contract::ProgressAdvice {
-            scope: request.scope.clone(),
-            through_sequence: latest.sequence,
-            kind: progress_contract::ProgressAdviceKind::RepeatedFailure,
-            message: "Fixture progress advisory".into(),
-            progress_probability: 0.1,
-            stall_probability: 0.9,
-            drift_probability: 0.0,
-        });
-        bcode_plugin_sdk::endpoint_response::<client::ObserveEndpoint>(
-            &progress_contract::ProgressResponse {
+    fn disabled_provider_called<T>() -> author::Result<T> {
+        OPTIONAL_OFF_PROVIDER_CALLS.fetch_add(1, Ordering::SeqCst);
+        Err(author::Error::service(
+            "unexpected_call",
+            "disabled provider called",
+        ))
+    }
+
+    impl provider_contract::v1::JudgementModelProvider for AdvisoryBoundaryFixture {
+        fn models(
+            &self,
+            _cx: &author::Call,
+            _context: bcode_model::contract::ProviderRequestContext,
+        ) -> impl Future<Output = author::Result<provider_contract::ModelList>> + Send {
+            std::future::ready(disabled_provider_called())
+        }
+
+        fn judge(
+            &self,
+            _cx: &author::Call,
+            _request: provider_contract::ProviderRequest,
+        ) -> impl Future<Output = author::Result<provider_contract::Response>> + Send {
+            std::future::ready(disabled_provider_called())
+        }
+    }
+
+    impl categorization_contract::v1::SessionCategorization for AdvisoryBoundaryFixture {
+        fn categorize(
+            &self,
+            _cx: &author::Call,
+            request: categorization_contract::CategorizeRequest,
+        ) -> impl Future<Output = author::Result<categorization_contract::CategorizeResponse>> + Send
+        {
+            assert!(
+                request.newest_request.len()
+                    <= bcode_session_models::MAX_CATEGORIZATION_SOURCE_BYTES
+            );
+            std::future::ready(Ok(categorization_contract::CategorizeResponse {
+                categorization: Some(categorization_contract::Categorization {
+                    source_sequence: request.source_sequence,
+                    task: "implementation".into(),
+                    domain: "backend".into(),
+                }),
+                observation: None,
+            }))
+        }
+
+        fn rank(
+            &self,
+            _cx: &author::Call,
+            _request: categorization_contract::RankRequest,
+        ) -> impl Future<Output = author::Result<categorization_contract::RankResponse>> + Send
+        {
+            std::future::poll_fn(|_| panic!("a categorize call"))
+        }
+    }
+
+    impl context_contract::v1::ContextSelection for AdvisoryBoundaryFixture {
+        fn prepare(
+            &self,
+            _cx: &author::Call,
+            _request: context_contract::SelectionRequest,
+        ) -> impl Future<Output = author::Result<context_contract::PreparedSelection>> + Send
+        {
+            std::future::ready(Ok(context_contract::PreparedSelection { judgement: None }))
+        }
+
+        fn apply(
+            &self,
+            _cx: &author::Call,
+            request: context_contract::ApplyRequest,
+        ) -> impl Future<Output = author::Result<context_contract::SelectionResult>> + Send
+        {
+            let ids = request
+                .selection
+                .candidates
+                .into_iter()
+                .map(|candidate| candidate.id)
+                .collect::<Vec<_>>();
+            std::future::ready(Ok(context_contract::SelectionResult {
+                ordered_ids: ids.clone(),
+                included_ids: ids,
+                applied: false,
+            }))
+        }
+    }
+
+    /// Advice after a repeated failure.
+    impl progress_contract::v1::ProgressMonitoring for AdvisoryBoundaryFixture {
+        fn observe(
+            &self,
+            _cx: &author::Call,
+            request: progress_contract::ProgressRequest,
+        ) -> impl Future<Output = author::Result<progress_contract::ProgressResponse>> + Send
+        {
+            let latest = request.observations.last().unwrap();
+            let repeated = request.observations.len() > 1
+                && latest.failure_key.is_some()
+                && request.observations[request.observations.len() - 2].failure_key
+                    == latest.failure_key;
+            let advice = repeated.then(|| progress_contract::ProgressAdvice {
+                scope: request.scope.clone(),
+                through_sequence: latest.sequence,
+                kind: progress_contract::ProgressAdviceKind::RepeatedFailure,
+                message: "Fixture progress advisory".into(),
+                progress_probability: 0.1,
+                stall_probability: 0.9,
+                drift_probability: 0.0,
+            });
+            std::future::ready(Ok(progress_contract::ProgressResponse {
                 version: 1,
                 advice,
                 observation: None,
                 trigger: None,
-            },
-        )
+            }))
+        }
     }
 
-    /// The advisory fixture's triage answer: an authorization advisory, or a provider
-    /// failure when the excerpt asks for one.
-    fn fixture_triage(
-        request: &bcode_plugin_sdk::ServiceRequest,
-    ) -> bcode_plugin_sdk::ServiceResponse {
-        use bcode_plugin_sdk::loop_advisory::triage_contract::{self, client};
-        let client::TriageRequest { request } =
-            bcode_plugin_sdk::decode_endpoint_request::<client::TriageEndpoint>(request).unwrap();
-        TRIAGE_FIXTURE_CALLS.fetch_add(1, Ordering::SeqCst);
-        assert!(request.output_excerpt.len() <= 8192);
-        assert!(request.output_excerpt.starts_with("Authentication failed"));
-        if request.output_excerpt.contains("fixture-provider-failure") {
-            return bcode_plugin_sdk::ServiceResponse::error(
-                "unavailable",
-                "normalized fixture failure",
-            );
+    /// An authorization advisory, or a provider failure when the excerpt asks for one.
+    impl triage_contract::v1::ToolResultTriage for AdvisoryBoundaryFixture {
+        fn triage(
+            &self,
+            _cx: &author::Call,
+            request: triage_contract::TriageRequest,
+        ) -> impl Future<Output = author::Result<triage_contract::TriageResponse>> + Send {
+            TRIAGE_FIXTURE_CALLS.fetch_add(1, Ordering::SeqCst);
+            assert!(request.output_excerpt.len() <= 8192);
+            assert!(request.output_excerpt.starts_with("Authentication failed"));
+            std::future::ready(
+                if request.output_excerpt.contains("fixture-provider-failure") {
+                    Err(author::Error::service(
+                        "unavailable",
+                        "normalized fixture failure",
+                    ))
+                } else {
+                    Ok(triage_contract::TriageResponse {
+                        advisory: Some(triage_contract::Advisory {
+                            category: triage_contract::Category::Auth,
+                            message: "Fixture advisory".into(),
+                        }),
+                        observation: None,
+                        trigger: None,
+                    })
+                },
+            )
         }
-        bcode_plugin_sdk::endpoint_response::<client::TriageEndpoint>(
-            &triage_contract::TriageResponse {
-                advisory: Some(triage_contract::Advisory {
-                    category: triage_contract::Category::Auth,
-                    message: "Fixture advisory".into(),
-                }),
-                observation: None,
-                trigger: None,
-            },
-        )
     }
 
     fn advisory_boundary_fixture_state() -> ServerState {
-        let fixture = bcode_plugin::StaticBundledPlugin::from_definition(
-            ADVISORY_FIXTURE_MANIFEST,
-            || {
-                bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<AdvisoryBoundaryFixture>(
- ADVISORY_FIXTURE_MANIFEST,
- <AdvisoryBoundaryFixture as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
-            },
-        );
+        let fixture =
+            bcode_plugin::StaticBundledPlugin::from_definition(ADVISORY_FIXTURE_MANIFEST, || {
+                fixture_definition!(
+                    AdvisoryBoundaryFixture,
+                    ADVISORY_FIXTURE_MANIFEST,
+                    [
+                        (
+                            context_contract::SERVICE_DESCRIPTOR,
+                            bcode_plugin_sdk::advisory_selection::bpdl::SERVICE_PACKAGES
+                        ),
+                        (
+                            progress_contract::SERVICE_DESCRIPTOR,
+                            bcode_plugin_sdk::loop_advisory::bpdl::SERVICE_PACKAGES
+                        ),
+                        (
+                            triage_contract::SERVICE_DESCRIPTOR,
+                            bcode_plugin_sdk::loop_advisory::bpdl::SERVICE_PACKAGES
+                        ),
+                        (
+                            categorization_contract::SERVICE_DESCRIPTOR,
+                            bcode_plugin_sdk::categorization::bpdl::SERVICE_PACKAGES
+                        ),
+                        (
+                            provider_contract::SERVICE_DESCRIPTOR,
+                            bcode_model::judgement_bpdl::SERVICE_PACKAGES
+                        )
+                    ]
+                )
+            });
         let plugins = crate::tests::load_test_plugins(
             &bcode_plugin::PluginSelection {
                 mode: bcode_plugin::PluginSelectionMode::Explicit,
@@ -42270,31 +42321,97 @@ abi_version = 5
     static NON_RETURNING_SEARCH_FINISHED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
-    impl bcode_plugin_sdk::RustPlugin for NonReturningSearchProvider {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.operation == bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str() {
-                NON_RETURNING_SEARCH_STARTED.store(true, Ordering::SeqCst);
-                while !NON_RETURNING_SEARCH_RELEASED.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                NON_RETURNING_SEARCH_FINISHED.store(true, Ordering::SeqCst);
-                return bcode_plugin_sdk::endpoint_response::<
-                    bcode_model::contract::client::NativeWebSearchEndpoint,
-                >(&bcode_model::NativeWebSearchResponse {
-                    provider: "test".to_owned(),
-                    results: Vec::new(),
-                    partial: false,
-                    message: None,
-                });
-            }
-            bcode_plugin_sdk::ServiceResponse::error(
+    impl author::Plugin for NonReturningSearchProvider {
+        fn declare(d: &mut author::Declarations<Self>) {
+            d.provide::<dyn bcode_model::contract::v1::ModelProvider>();
+        }
+    }
+
+    impl NonReturningSearchProvider {
+        fn unsupported<T>() -> std::future::Ready<author::Result<T>> {
+            std::future::ready(Err(author::Error::service(
                 "unsupported_operation",
                 "only native search is supported",
-            )
+            )))
         }
+    }
+
+    impl bcode_model::contract::v1::ModelProvider for NonReturningSearchProvider {
+        fn capabilities(
+            &self,
+            _cx: &author::Call,
+            _request: bcode_model::contract::ProviderCapabilitiesRequest,
+        ) -> impl Future<Output = author::Result<bcode_model::contract::ProviderCapabilities>> + Send
+        {
+            Self::unsupported()
+        }
+
+        fn models(
+            &self,
+            _cx: &author::Call,
+            _request: bcode_model::contract::ModelListRequest,
+        ) -> impl Future<Output = author::Result<bcode_model::contract::ModelList>> + Send {
+            Self::unsupported()
+        }
+
+        fn validate_config(
+            &self,
+            _cx: &author::Call,
+            _request: bcode_model::contract::ValidateConfigRequest,
+        ) -> impl Future<Output = author::Result<bcode_model::contract::ValidateConfigResponse>> + Send
+        {
+            Self::unsupported()
+        }
+
+        fn run_turn(
+            &self,
+            _cx: &author::Call,
+            _request: bcode_model::contract::ModelTurnRequest,
+            _events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<
+                bcode_model::contract::ProviderTurnEvent,
+            >,
+            _cancellation: bmux_plugin_sdk::ServiceCancellation,
+        ) -> impl Future<Output = author::Result<bcode_model::contract::RunTurnResponse>> + Send
+        {
+            Self::unsupported()
+        }
+
+        /// Ignores its cancellation: it ends only when the test releases it.
+        async fn native_web_search(
+            &self,
+            _cx: &author::Call,
+            _request: bcode_model::contract::NativeWebSearchRequest,
+        ) -> author::Result<bcode_model::contract::NativeWebSearchResponse> {
+            NON_RETURNING_SEARCH_STARTED.store(true, Ordering::SeqCst);
+            while !NON_RETURNING_SEARCH_RELEASED.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            NON_RETURNING_SEARCH_FINISHED.store(true, Ordering::SeqCst);
+            Ok(bcode_model::contract::NativeWebSearchResponse {
+                provider: "test".to_owned(),
+                results: Vec::new(),
+                partial: false,
+                message: None,
+            })
+        }
+
+        bcode_plugin_sdk::unsupported_model_operations!(
+            startup_readiness,
+            startup_recommendation,
+            startup_model_choices,
+            history_capabilities,
+            list_history_page,
+            load_history_snapshot,
+            context_management_capabilities,
+            compact_context,
+            verify_image_upload,
+            verify_model,
+            auth_usage,
+            auth_prime,
+            auth_reset_credits,
+            auth_reset_credit_consume,
+            normalize_usage,
+        );
     }
 
     fn non_returning_search_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
@@ -42317,11 +42434,14 @@ abi_version = 5
 library = "test"
 "#;
         bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<NonReturningSearchProvider>(
- MANIFEST,
- <NonReturningSearchProvider as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
+            fixture_definition!(
+                NonReturningSearchProvider,
+                MANIFEST,
+                [(
+                    bcode_model::contract::SERVICE_DESCRIPTOR,
+                    bcode_model::bpdl::SERVICE_PACKAGES
+                )]
+            )
         })
     }
 

@@ -1,26 +1,25 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const MANIFEST: &str = "id = \"bcode.adapter-test\"\nversion = \"1.0.0\"\n";
+
+/// A plugin that only has a frontend.
 #[derive(Default)]
-struct Counter(AtomicUsize);
-impl RustPlugin for Counter {}
-impl ConcurrentRustPlugin for Counter {
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        context.events.emit(&context.request.payload);
-        ServiceResponse::ok(self.0.fetch_add(1, Ordering::SeqCst).to_le_bytes().to_vec())
-    }
+struct Author;
+impl bmux_plugin_sdk::author::Plugin for Author {
+    fn declare(_: &mut bmux_plugin_sdk::author::Declarations<Self>) {}
 }
 
-fn metadata() -> PluginMetadata {
-    PluginMetadata {
-        plugin_id: "bcode.adapter-test".to_owned(),
-        version: "1.0.0".to_owned(),
-        roles: vec![ComponentRole::Backend],
-        required_capabilities: Vec::new(),
-        contracts: Vec::new(),
-        manifest_toml: None,
-    }
+fn with_frontend(frontend: ProductRegistrations) -> PluginDefinition {
+    declared_plugin_definition_with_frontend::<Author>(MANIFEST, &[], &[], frontend).unwrap()
 }
+
+fn frontend_instance(frontend: ProductRegistrations) -> Arc<dyn PluginInstance> {
+    let mut scope = scope("00000000-0000-0000-0000-000000000009");
+    scope.role = ComponentRole::Frontend;
+    with_frontend(frontend).create(scope).unwrap()
+}
+
 fn scope(instance: &str) -> PluginCreateContext {
     serde_json::from_value(serde_json::json!({
         "runtime_scope": "00000000-0000-0000-0000-000000000001",
@@ -29,73 +28,19 @@ fn scope(instance: &str) -> PluginCreateContext {
     }))
     .unwrap()
 }
-fn context() -> NativeServiceContext {
-    NativeServiceContext {
-        plugin_id: "bcode.adapter-test".to_owned(),
-        request: crate::ServiceRequest {
-            interface_id: "bcode.adapter-counter/v1".to_owned(),
-            operation: "next".to_owned(),
-            payload: vec![0, 128, 255],
-        },
-        config: PluginConfigContext::default(),
-        events: ServiceEventEmitter::default(),
-        cancellation: ServiceCancellation::default(),
-        bridge: crate::ServiceBridge::default(),
-        transient_progress_limits: TransientProgressLimits::default(),
-    }
-}
-fn provider(instance: &dyn PluginInstance) -> Arc<dyn BcodePluginService> {
+fn provider(instance: &dyn PluginInstance) -> Option<Arc<dyn BcodePluginService>> {
     let mut registry = TypedServiceRegistry::default();
     instance.register_typed_services(&mut registry).unwrap();
-    registry
-        .get(
-            &bmux_plugin_sdk::HostScope::new("bcode.product").unwrap(),
-            bmux_plugin_sdk::ServiceKind::Command,
-            PRODUCT_SERVICE_INTERFACE,
-        )
-        .unwrap()
-        .provider_as_trait::<dyn BcodePluginService>()
-        .unwrap()
-}
-
-#[test]
-fn exclusive_reentry_fails_instead_of_waiting_on_parent_mutex() {
-    let serial = Serial(Mutex::new(Counter::default()));
-    let response = serial.with(|_| serial.invoke(context())).unwrap();
-    assert_eq!(response.error.unwrap().code, "plugin_busy");
-    // The rejected nested entry leaves the implementation reachable afterwards.
-    assert_eq!(
-        serial.invoke(context()).error.unwrap().code,
-        "unsupported_service"
-    );
-}
-
-#[test]
-fn exclusive_independent_callers_wait_for_the_running_call() {
-    let serial = Arc::new(Serial(Mutex::new(Counter::default())));
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let running = {
-        let serial = Arc::clone(&serial);
-        std::thread::spawn(move || {
-            serial
-                .with(|_| {
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                })
-                .unwrap();
-        })
-    };
-    entered_rx.recv().unwrap();
-    let waiting = {
-        let serial = Arc::clone(&serial);
-        std::thread::spawn(move || serial.invoke(context()))
-    };
-    release_tx.send(()).unwrap();
-    running.join().unwrap();
-    // The queued caller reaches the implementation instead of reporting busy.
-    let response = waiting.join().unwrap();
-    assert_eq!(response.error.unwrap().code, "unsupported_service");
+    Some(
+        registry
+            .get(
+                &bmux_plugin_sdk::HostScope::new("bcode.product").unwrap(),
+                bmux_plugin_sdk::ServiceKind::Command,
+                PRODUCT_SERVICE_INTERFACE,
+            )?
+            .provider_as_trait::<dyn BcodePluginService>()
+            .unwrap(),
+    )
 }
 
 #[test]
@@ -330,21 +275,15 @@ fn cli() -> crate::StaticCliRegistration {
 
 #[test]
 fn actual_cli_registration_is_component_scoped() {
-    let mut metadata = metadata();
-    metadata.roles.push(ComponentRole::Frontend);
-    let definition = concurrent_plugin_definition_with_registrations::<Counter>(
-        metadata,
-        ProductRegistrations::default().with_cli(cli()),
-        |_| Arc::new(SharedInvocationHost),
-    );
+    let definition = with_frontend(ProductRegistrations::default().with_cli(cli()));
     let backend = definition
         .create(scope("00000000-0000-0000-0000-000000000002"))
         .unwrap();
-    assert!(provider(backend.as_ref()).cli_registration().is_none());
+    assert!(provider(backend.as_ref()).is_none());
     let mut frontend_scope = scope("00000000-0000-0000-0000-000000000003");
     frontend_scope.role = ComponentRole::Frontend;
     let frontend = definition.create(frontend_scope).unwrap();
-    let frontend = provider(frontend.as_ref());
+    let frontend = provider(frontend.as_ref()).unwrap();
     assert!(frontend.cli_registration().is_some());
 }
 
@@ -354,21 +293,7 @@ fn attached_cli_discovery_and_classification_use_author_parser() {
         CLASSIFY, DESCRIBE, INVOKE, classify_contract, decode_response_frame, describe_contract,
         invoke_contract, request_frame,
     };
-    let instance = ProductInstance {
-        scope: scope("00000000-0000-0000-0000-000000000009"),
-        implementation: Arc::new(Concurrent(Counter::default())),
-        plugin_id: "bcode.adapter-test".to_owned(),
-        role: ComponentRole::Frontend,
-        registrations: ProductRegistrations::default().with_cli(cli()),
-        contributions: Mutex::new(None),
-        host: Arc::new(SharedInvocationHost),
-        extensions: std::collections::BTreeMap::new(),
-        composer_registry: None,
-        interaction_resources: Arc::new(resources::InteractionResources::new(
-            None,
-            resources::InteractionResourcePolicy::default(),
-        )),
-    };
+    let instance = frontend_instance(ProductRegistrations::default().with_cli(cli()));
     let call = || PluginCallContext {
         invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
         cancellation: bmux_plugin_sdk::ServiceCancellation::new(),
@@ -434,28 +359,26 @@ fn attached_cli_discovery_and_classification_use_author_parser() {
     );
 }
 
-mod manifest_serial {
+mod manifest_macro {
     use super::*;
-    #[derive(Default)]
-    pub struct Author;
-    impl RustPlugin for Author {
-        fn component_registrations() -> ProductRegistrations {
-            ProductRegistrations::default().with_cli(super::cli())
-        }
-    }
-    crate::define_plugin!(serial Author, r#"
-id = "bcode.manifest-serial"
+    crate::declared_plugin!(
+        Author,
+        manifest = r#"
+id = "bcode.manifest-macro"
 version = "1.2.3"
 [[services]]
 interface_id = "bcode.example/v2"
 class = "service"
-"#);
+"#,
+        provides = [],
+        frontend = ProductRegistrations::default().with_cli(super::cli()),
+    );
 }
 
 #[test]
-fn manifest_macro_derives_metadata_and_keeps_registration_hook() {
-    let definition = manifest_serial::plugin_definition();
-    assert_eq!(definition.metadata.plugin_id, "bcode.manifest-serial");
+fn manifest_macro_derives_metadata_and_keeps_frontend_registrations() {
+    let definition = manifest_macro::plugin_definition();
+    assert_eq!(definition.metadata.plugin_id, "bcode.manifest-macro");
     assert_eq!(definition.metadata.version, "1.2.3");
     assert!(
         definition
@@ -468,20 +391,14 @@ fn manifest_macro_derives_metadata_and_keeps_registration_hook() {
     let mut frontend = scope("00000000-0000-0000-0000-000000000004");
     frontend.role = ComponentRole::Frontend;
     let instance = definition.create(frontend).unwrap();
-    assert!(provider(instance.as_ref()).cli_registration().is_some());
-    let concurrent = concurrent_plugin_definition_from_manifest::<Counter>(
-        r#"
-id = "bcode.manifest-concurrent"
-version = "2.0.0"
-[[services]]
-interface_id = "bcode.example/v1"
-"#,
-        ProductRegistrations::default(),
-    )
-    .unwrap();
-    assert_eq!(concurrent.metadata.plugin_id, "bcode.manifest-concurrent");
     assert!(
-        concurrent
+        provider(instance.as_ref())
+            .unwrap()
+            .cli_registration()
+            .is_some()
+    );
+    assert!(
+        definition
             .create(scope("00000000-0000-0000-0000-000000000005"))
             .is_ok()
     );
@@ -492,13 +409,7 @@ interface_id = "bcode.example/v1"
 fn frontend_factory_automatically_installs_scoped_portable_extension() {
     let registrations =
         ProductRegistrations::default().with_frontend(crate::tui::PluginTuiRegistry::default);
-    let mut metadata = metadata();
-    metadata.roles.push(ComponentRole::Frontend);
-    let definition = concurrent_plugin_definition_with_registrations::<Counter>(
-        metadata,
-        registrations.clone(),
-        |_| Arc::new(SharedInvocationHost),
-    );
+    let definition = with_frontend(registrations.clone());
     let backend = scope("00000000-0000-0000-0000-000000000010");
     assert!(
         !registrations
@@ -548,22 +459,9 @@ fn frontend_factory_automatically_installs_scoped_portable_extension() {
 fn selected_descriptor_advertises_frontend_contract_from_declared_factory() {
     // Registration discovery must not depend on populating the runtime extension
     // map first. This is the descriptor queried by actual native selection.
-    let instance = ProductInstance {
-        scope: scope("00000000-0000-0000-0000-000000000011"),
-        implementation: Arc::new(Concurrent(Counter::default())),
-        plugin_id: "bcode.adapter-test".to_owned(),
-        role: ComponentRole::Frontend,
-        registrations: ProductRegistrations::default()
-            .with_frontend(crate::tui::PluginTuiRegistry::default),
-        contributions: Mutex::new(None),
-        host: Arc::new(SharedInvocationHost),
-        extensions: std::collections::BTreeMap::new(),
-        composer_registry: None,
-        interaction_resources: Arc::new(resources::InteractionResources::new(
-            None,
-            resources::InteractionResourcePolicy::default(),
-        )),
-    };
+    let instance = frontend_instance(
+        ProductRegistrations::default().with_frontend(crate::tui::PluginTuiRegistry::default),
+    );
     let call = PluginCallContext {
         invocation_id: bmux_plugin_sdk::PluginInvocationId::new(),
         cancellation: bmux_plugin_sdk::ServiceCancellation::new(),
@@ -586,18 +484,6 @@ fn selected_descriptor_advertises_frontend_contract_from_declared_factory() {
     assert!(reply.contracts.iter().any(|entry| entry.interface
         == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_CONTRACT_ID
         && entry.version == bmux_plugin::surface::embedded::EMBEDDED_SURFACE_VERSION));
-}
-
-#[test]
-fn contribution_collectors_accept_empty_snapshot() {
-    let collected = Arc::new(Mutex::new(Vec::new()));
-    let registrar = crate::CommandRegistrar::collect(collected.clone());
-    assert!(registrar.is_available());
-    // Empty collection is a real successful snapshot, not a missing callback.
-    assert_eq!(
-        encode_collected(&collected).unwrap(),
-        Vec::<serde_json::Value>::new()
-    );
 }
 
 #[test]

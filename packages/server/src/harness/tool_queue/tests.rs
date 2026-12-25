@@ -1,8 +1,10 @@
 //! Fresh Start crosses production admission, canonical delivery and static native transport.
 //! Queue support must not require a target before Open has created that target.
 use super::*;
+use crate::harness::test_tool_queue::tool_queue_provider;
 use bcode_harness_models::*;
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::harness_provider;
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MANIFEST: &str = r#"
@@ -33,7 +35,9 @@ static COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
 static CONFIRMED_CATALOG: AtomicBool = AtomicBool::new(false);
 static FAIL_INSPECT: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
-struct StartQueue {
+struct StartQueue(std::sync::Mutex<StartQueueState>);
+#[derive(Default)]
+struct StartQueueState {
     bind_attempts: usize,
     scope: Option<ManagedToolQueueScope>,
     catalog_pending: bool,
@@ -74,7 +78,7 @@ fn prepared_response(
     }
 }
 
-impl StartQueue {
+impl StartQueueState {
     fn queue_response(&mut self, request: ManagedToolQueueRequest) -> ManagedToolQueueResponse {
         match request {
             ManagedToolQueueRequest::Bind { scope } => {
@@ -131,31 +135,49 @@ impl StartQueue {
     }
 }
 
-impl RustPlugin for StartQueue {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id
-            == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
-        {
-            QUEUES.fetch_add(1, Ordering::SeqCst);
-            let request: ManagedToolQueueRequest = bcode_harness_models::decode_tool_queue_request(
-                &context.request.operation,
-                &context.request.payload,
-            )
-            .unwrap();
-            let response = self.queue_response(request);
-            return bcode_harness_models::encode_response_frame(&response)
-                .map(ServiceResponse::ok)
-                .unwrap();
-        }
-        let request: HarnessRequest = bcode_harness_models::decode_harness_request(
-            &context.request.operation,
-            &context.request.payload,
-        )
-        .unwrap();
+impl Plugin for StartQueue {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::Harness>()
+            .provide::<dyn tool_queue_contract::v1::HarnessToolQueue>();
+    }
+}
+harness_provider!(StartQueue, serve);
+tool_queue_provider!(StartQueue, serve_queue);
+
+impl StartQueue {
+    fn serve_queue(
+        &self,
+        _cx: &Call,
+        operation: &str,
+        request: ManagedToolQueueRequest,
+    ) -> impl Future<Output = author::Result<ManagedToolQueueResponse>> + Send + use<> {
+        assert_eq!(request.operation(), operation);
+        QUEUES.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(self.0.lock().unwrap().queue_response(request)))
+    }
+
+    fn serve(
+        &self,
+        _cx: &Call,
+        operation: HarnessOperation,
+        request: HarnessRequest,
+    ) -> impl Future<Output = author::Result<HarnessServiceResponse>> + Send + use<> {
+        std::future::ready(self.answer(operation, request))
+    }
+
+    fn answer(
+        &self,
+        operation: HarnessOperation,
+        request: HarnessRequest,
+    ) -> author::Result<HarnessServiceResponse> {
+        assert_eq!(request.kind.operation(), operation);
         let kind = match &request.kind {
             HarnessRequestKind::Inspect => {
                 if FAIL_INSPECT.swap(false, Ordering::SeqCst) {
-                    return ServiceResponse::error("unavailable", "fixture inspection unavailable");
+                    return Err(author::Error::service(
+                        "unavailable",
+                        "fixture inspection unavailable",
+                    ));
                 }
                 HarnessServiceResponseKind::Inspection {
                     response: HarnessInspection {
@@ -172,7 +194,7 @@ impl RustPlugin for StartQueue {
             HarnessRequestKind::Submit { submission, .. } => {
                 SUBMITS.fetch_add(1, Ordering::SeqCst);
                 assert!(
-                    self.scope.is_some(),
+                    self.0.lock().unwrap().scope.is_some(),
                     "first input requires an installed host queue"
                 );
                 HarnessServiceResponseKind::Receipt {
@@ -188,14 +210,12 @@ impl RustPlugin for StartQueue {
             }
             _ => panic!("unexpected lifecycle operation"),
         };
-        bcode_harness_models::encode_response_frame(&HarnessServiceResponse {
+        Ok(HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
-            request_id: request.request_id.clone(),
-            operation: request.kind.operation(),
+            request_id: request.request_id,
+            operation,
             kind,
         })
-        .map(ServiceResponse::ok)
-        .unwrap()
     }
 }
 
@@ -212,13 +232,20 @@ fn start_queue_state(sessions: bcode_session::SessionManager) -> ServerState {
             &[bcode_plugin::StaticBundledPlugin::from_definition(
                 MANIFEST,
                 || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
-                            StartQueue,
-                        >(
-                            MANIFEST,
-                            <StartQueue as bcode_plugin_sdk::RustPlugin>::component_registrations(),
-                        )
-                        .expect("fixture definition")
+                    fixture_definition!(
+                        StartQueue,
+                        MANIFEST,
+                        [
+                            (
+                                bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                                bcode_harness_models::bpdl::SERVICE_PACKAGES
+                            ),
+                            (
+                                bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
+                                bcode_harness_models::bpdl::SERVICE_PACKAGES
+                            )
+                        ]
+                    )
                 },
             )],
         )
@@ -839,48 +866,66 @@ library = "unused-bypass-queue-fixture"
 
 #[derive(Default)]
 struct BypassQueuePlugin {
-    scope: Option<ManagedToolQueueScope>,
+    scope: std::sync::Mutex<Option<ManagedToolQueueScope>>,
 }
 
-impl RustPlugin for BypassQueuePlugin {
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id
-            == bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR
-        {
-            let request: ManagedToolQueueRequest = bcode_harness_models::decode_tool_queue_request(
-                &context.request.operation,
-                &context.request.payload,
-            )
-            .unwrap();
-            let response = match request {
-                ManagedToolQueueRequest::Bind { scope } => {
-                    self.scope = Some(scope);
-                    ManagedToolQueueResponse::Bound
+impl Plugin for BypassQueuePlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::Harness>()
+            .provide::<dyn tool_queue_contract::v1::HarnessToolQueue>();
+    }
+}
+harness_provider!(BypassQueuePlugin, serve);
+tool_queue_provider!(BypassQueuePlugin, serve_queue);
+
+impl BypassQueuePlugin {
+    fn serve_queue(
+        &self,
+        _cx: &Call,
+        operation: &str,
+        request: ManagedToolQueueRequest,
+    ) -> impl Future<Output = author::Result<ManagedToolQueueResponse>> + Send + use<> {
+        assert_eq!(request.operation(), operation);
+        let mut bound = self.scope.lock().unwrap();
+        let response = match request {
+            ManagedToolQueueRequest::Bind { scope } => {
+                *bound = Some(scope);
+                ManagedToolQueueResponse::Bound
+            }
+            ManagedToolQueueRequest::Revoke { scope } => {
+                if bound.as_ref() == Some(&scope) {
+                    *bound = None;
                 }
-                ManagedToolQueueRequest::Revoke { scope } => {
-                    if self.scope.as_ref() == Some(&scope) {
-                        self.scope = None;
-                    }
-                    ManagedToolQueueResponse::Revoked
+                ManagedToolQueueResponse::Revoked
+            }
+            ManagedToolQueueRequest::Drain { scope } => {
+                if bound.as_ref() == Some(&scope) {
+                    ManagedToolQueueResponse::Requests { requests: vec![] }
+                } else {
+                    ManagedToolQueueResponse::Rejected
                 }
-                ManagedToolQueueRequest::Drain { scope } => {
-                    if self.scope.as_ref() == Some(&scope) {
-                        ManagedToolQueueResponse::Requests { requests: vec![] }
-                    } else {
-                        ManagedToolQueueResponse::Rejected
-                    }
-                }
-                ManagedToolQueueRequest::Complete { .. } => ManagedToolQueueResponse::Completed,
-            };
-            return bcode_harness_models::encode_response_frame(&response)
-                .map(ServiceResponse::ok)
-                .unwrap();
-        }
-        let request: HarnessRequest = bcode_harness_models::decode_harness_request(
-            &context.request.operation,
-            &context.request.payload,
-        )
-        .unwrap();
+            }
+            ManagedToolQueueRequest::Complete { .. } => ManagedToolQueueResponse::Completed,
+        };
+        drop(bound);
+        std::future::ready(Ok(response))
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the provider macro calls it as a method"
+    )]
+    fn serve(
+        &self,
+        _cx: &Call,
+        operation: HarnessOperation,
+        request: HarnessRequest,
+    ) -> impl Future<Output = author::Result<HarnessServiceResponse>> + Send + use<> {
+        std::future::ready(Ok(Self::answer(operation, request)))
+    }
+
+    fn answer(operation: HarnessOperation, request: HarnessRequest) -> HarnessServiceResponse {
+        assert_eq!(request.kind.operation(), operation);
         let kind = match &request.kind {
             HarnessRequestKind::Inspect => HarnessServiceResponseKind::Inspection {
                 response: HarnessInspection {
@@ -918,14 +963,12 @@ impl RustPlugin for BypassQueuePlugin {
             },
             _ => panic!("unexpected operation"),
         };
-        bcode_harness_models::encode_response_frame(&HarnessServiceResponse {
+        HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
-            request_id: request.request_id.clone(),
-            operation: request.kind.operation(),
+            request_id: request.request_id,
+            operation,
             kind,
-        })
-        .map(ServiceResponse::ok)
-        .unwrap()
+        }
     }
 }
 
@@ -936,13 +979,20 @@ fn bypass_queue_server(sessions: bcode_session::SessionManager) -> Arc<ServerSta
             &bcode_plugin::PluginSelection::all_enabled(),
             &[
                 bcode_plugin::StaticBundledPlugin::from_definition(BYPASS_QUEUE_MANIFEST, || {
-                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                    fixture_definition!(
                         BypassQueuePlugin,
-                    >(
                         BYPASS_QUEUE_MANIFEST,
-                        <BypassQueuePlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                        [
+                            (
+                                bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                                bcode_harness_models::bpdl::SERVICE_PACKAGES
+                            ),
+                            (
+                                bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
+                                bcode_harness_models::bpdl::SERVICE_PACKAGES
+                            )
+                        ]
                     )
-                    .expect("fixture definition")
                 }),
                 bcode_plugin::StaticBundledPlugin::from_definition(
                     include_str!("../../../../../plugins/filesystem-plugin/bcode-plugin.toml"),

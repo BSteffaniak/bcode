@@ -535,14 +535,29 @@ library = "unused-bridge-approval-fixture"
 
     #[derive(Default)]
     struct BridgeApprovalDummyPlugin;
-    impl bcode_plugin_sdk::RustPlugin for BridgeApprovalDummyPlugin {
-        fn invoke_service(
-            &mut self,
-            _context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            bcode_plugin_sdk::ServiceResponse::error("unused", "unused")
+    use bmux_plugin_sdk::author;
+    impl author::Plugin for BridgeApprovalDummyPlugin {
+        fn declare(d: &mut author::Declarations<Self>) {
+            d.provide::<dyn bcode_harness_models::contract::v1::Harness>()
+                .provide::<dyn bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue>();
         }
     }
+    impl BridgeApprovalDummyPlugin {
+        #[expect(
+            clippy::unused_self,
+            reason = "the provider macro calls it as a method"
+        )]
+        fn unused<T, R: Send>(
+            &self,
+            _cx: &author::Call,
+            _operation: T,
+            _request: impl Send,
+        ) -> impl std::future::Future<Output = author::Result<R>> + Send {
+            std::future::ready(Err(author::Error::service("unused", "unused")))
+        }
+    }
+    bcode_plugin_sdk::harness_provider!(BridgeApprovalDummyPlugin, unused);
+    crate::harness::test_tool_queue::tool_queue_provider!(BridgeApprovalDummyPlugin, unused);
 
     struct LiveQueueStub {
         live: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -597,13 +612,20 @@ library = "unused-bridge-approval-fixture"
                 &[bcode_plugin::StaticBundledPlugin::from_definition(
                     BRIDGE_APPROVAL_MANIFEST,
                     || {
-                        bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                        fixture_definition!(
                             BridgeApprovalDummyPlugin,
-                        >(
                             BRIDGE_APPROVAL_MANIFEST,
-                            <BridgeApprovalDummyPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                            [
+                                (
+                                    bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                                    bcode_harness_models::bpdl::SERVICE_PACKAGES
+                                ),
+                                (
+                                    bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
+                                    bcode_harness_models::bpdl::SERVICE_PACKAGES
+                                )
+                            ]
                         )
-                        .expect("fixture definition")
                     },
                 )],
             )

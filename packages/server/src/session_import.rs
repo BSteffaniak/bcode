@@ -1568,14 +1568,66 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fixture_definition<P: bcode_plugin_sdk::RustPlugin>(
+    fn import_definition<P: Plugin + Default>(
         manifest: &'static str,
     ) -> bcode_plugin_sdk::definition::PluginDefinition {
-        bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<P>(
+        fixture_definition!(
+            P,
             manifest,
-            P::component_registrations(),
+            [(
+                contract::SERVICE_DESCRIPTOR,
+                bcode_session_import::bpdl::SERVICE_PACKAGES
+            )]
         )
-        .expect("fixture definition")
+    }
+
+    /// Provide `session-import/v1` through `$plugin`'s `source()`, which may refuse.
+    #[cfg(unix)]
+    macro_rules! import_provider {
+        ([$($generics:tt)*] $plugin:ty) => {
+            #[cfg(unix)]
+            impl $($generics)* Plugin for $plugin {
+                fn declare(d: &mut Declarations<Self>) {
+                    d.provide::<dyn contract::v1::SessionImport>();
+                }
+            }
+
+            #[cfg(unix)]
+            impl $($generics)* contract::v1::SessionImport for $plugin {
+                async fn list_sources(
+                    &self,
+                    _cx: &Call,
+                ) -> author::Result<bcode_session_import::ListImportSourcesResponse> {
+                    Ok(SessionImportService::list_sources(&Self::source()?).await)
+                }
+
+                async fn discover_sessions(
+                    &self,
+                    _cx: &Call,
+                    request: bcode_session_import::DiscoverImportableSessionsRequest,
+                ) -> author::Result<
+                    Result<
+                        bcode_session_import::DiscoverImportableSessionsResponse,
+                        bcode_session_import::ImportFailure,
+                    >,
+                > {
+                    Ok(SessionImportService::discover_sessions(&Self::source()?, request).await)
+                }
+
+                async fn load_session(
+                    &self,
+                    _cx: &Call,
+                    request: bcode_session_import::LoadImportableSessionRequest,
+                ) -> author::Result<
+                    Result<
+                        bcode_session_import::ImportableSession,
+                        bcode_session_import::ImportFailure,
+                    >,
+                > {
+                    Ok(SessionImportService::load_session(&Self::source()?, request).await)
+                }
+            }
+        };
     }
 
     #[cfg(unix)]
@@ -1587,18 +1639,18 @@ mod tests {
     struct CountingImportFixture;
 
     #[cfg(unix)]
-    impl bcode_plugin_sdk::RustPlugin for CountingImportFixture {
-        fn invoke_service(
-            &mut self,
-            _: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
+    impl CountingImportFixture {
+        fn source() -> author::Result<FixtureSource> {
             IMPORT_FIXTURE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            bcode_plugin_sdk::ServiceResponse::error(
+            Err(author::Error::service(
                 "unexpected_call",
                 "must not enumerate invalid requests",
-            )
+            ))
         }
     }
+
+    #[cfg(unix)]
+    import_provider!([] CountingImportFixture);
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1606,7 +1658,7 @@ mod tests {
         let bundle = bcode_plugin::StaticBundledPlugin::from_definition(
             include_str!("../../../plugins/pi-session-import-plugin/bcode-plugin.toml"),
             || {
-                fixture_definition::<CountingImportFixture>(include_str!(
+                import_definition::<CountingImportFixture>(include_str!(
                     "../../../plugins/pi-session-import-plugin/bcode-plugin.toml"
                 ))
             },
@@ -1683,9 +1735,9 @@ mod tests {
 
     #[cfg(unix)]
     #[derive(Default)]
-    struct ImportFixture<const PI: bool, const MODE: u8 = 0>;
+    struct ImportFixture<const PI: bool, const ADVERTISE_PI: bool = false>;
 
-    /// The fixture source behind the generated provider; mode 1 always advertises `pi`.
+    /// The fixture source behind the generated providers.
     #[cfg(unix)]
     struct FixtureSource {
         pi: bool,
@@ -1751,39 +1803,71 @@ mod tests {
     }
 
     #[cfg(unix)]
-    impl<const PI: bool, const MODE: u8> bcode_plugin_sdk::RustPlugin for ImportFixture<PI, MODE> {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            if MODE == 2 {
-                // A failure envelope carrying a plausible success body must still fail.
-                let mut response = bcode_plugin_sdk::serve_generated(
-                    &bcode_session_import::SessionImportProviderAdapter::new(std::sync::Arc::new(
-                        FixtureSource {
-                            pi: true,
-                            advertise_pi: true,
-                        },
-                    )),
-                    &context.request,
-                );
-                response.error = bcode_plugin_sdk::ServiceResponse::error(
-                    "fixture_failure",
-                    "private-fixture-secret",
-                )
-                .error;
-                return response;
-            }
-            bcode_plugin_sdk::serve_generated(
-                &bcode_session_import::SessionImportProviderAdapter::new(std::sync::Arc::new(
-                    FixtureSource {
-                        pi: PI,
-                        advertise_pi: PI || MODE == 1,
-                    },
-                )),
-                &context.request,
-            )
+    impl<const PI: bool, const ADVERTISE_PI: bool> ImportFixture<PI, ADVERTISE_PI> {
+        #[allow(
+            clippy::unnecessary_wraps,
+            reason = "the provider macro accepts a refusing source"
+        )]
+        const fn source() -> author::Result<FixtureSource> {
+            Ok(FixtureSource {
+                pi: PI,
+                advertise_pi: PI || ADVERTISE_PI,
+            })
         }
+    }
+
+    #[cfg(unix)]
+    import_provider!(
+        [<const PI: bool, const ADVERTISE_PI: bool>] ImportFixture<PI, ADVERTISE_PI>
+    );
+
+    /// A failure envelope carrying a plausible success body, which must still fail.
+    #[cfg(unix)]
+    fn failure_with_a_success_body(
+        _call: bmux_plugin_sdk::definition::PluginCallContext,
+        context: &bmux_plugin_sdk::NativeServiceContext,
+    ) -> bmux_plugin_sdk::definition::PluginFuture<
+        'static,
+        author::Result<bmux_plugin_sdk::ServiceResponse>,
+    > {
+        let operation = context.request.operation.clone();
+        Box::pin(async move {
+            let source = FixtureSource {
+                pi: true,
+                advertise_pi: true,
+            };
+            let mut response = if operation == contract::OP_LIST_SOURCES.as_str() {
+                bcode_plugin_sdk::endpoint_response::<client::ListSourcesEndpoint>(
+                    &source.list_sources().await,
+                )
+            } else if operation == contract::OP_DISCOVER_SESSIONS.as_str() {
+                bcode_plugin_sdk::endpoint_response::<client::DiscoverSessionsEndpoint>(
+                    &source
+                        .discover_sessions(
+                            bcode_session_import::DiscoverImportableSessionsRequest::default(),
+                        )
+                        .await,
+                )
+            } else {
+                bcode_plugin_sdk::endpoint_response::<client::LoadSessionEndpoint>(
+                    &source
+                        .load_session(bcode_session_import::LoadImportableSessionRequest {
+                            source_id: "pi".into(),
+                            external_session_id: "fixture".into(),
+                            locator: "fixture-locator".into(),
+                        })
+                        .await,
+                )
+            };
+            assert!(response.error.is_none() && !response.payload.is_empty());
+            Ok(bmux_plugin_sdk::ServiceResponse {
+                payload: std::mem::take(&mut response.payload),
+                error: Some(bmux_plugin_sdk::ServiceError {
+                    code: "fixture_failure".into(),
+                    message: "private-fixture-secret".into(),
+                }),
+            })
+        })
     }
 
     #[cfg(unix)]
@@ -1813,14 +1897,14 @@ mod tests {
         const OPENCODE_MANIFEST: &str =
             include_str!("../../../plugins/opencode-session-import-plugin/bcode-plugin.toml");
         let pi = bcode_plugin::StaticBundledPlugin::from_definition(PI_MANIFEST, || {
-            fixture_definition::<ImportFixture<true, 1>>(PI_MANIFEST)
+            import_definition::<ImportFixture<true, true>>(PI_MANIFEST)
         });
         let duplicate =
             bcode_plugin::StaticBundledPlugin::from_definition(OPENCODE_MANIFEST, || {
-                fixture_definition::<ImportFixture<false, 1>>(OPENCODE_MANIFEST)
+                import_definition::<ImportFixture<false, true>>(OPENCODE_MANIFEST)
             });
         let error = bcode_plugin::StaticBundledPlugin::from_definition(OPENCODE_MANIFEST, || {
-            fixture_definition::<ImportFixture<false, 2>>(OPENCODE_MANIFEST)
+            crate::fixture_plugin::raw_definition(OPENCODE_MANIFEST, failure_with_a_success_body)
         });
         for (provider, expected) in [
             (duplicate, "session_import_ambiguous_source"),
@@ -1900,7 +1984,7 @@ mod tests {
         let pi = bcode_plugin::StaticBundledPlugin::from_definition(
             include_str!("../../../plugins/pi-session-import-plugin/bcode-plugin.toml"),
             || {
-                fixture_definition::<ImportFixture<true>>(include_str!(
+                import_definition::<ImportFixture<true>>(include_str!(
                     "../../../plugins/pi-session-import-plugin/bcode-plugin.toml"
                 ))
             },
@@ -1908,7 +1992,7 @@ mod tests {
         let opencode = bcode_plugin::StaticBundledPlugin::from_definition(
             include_str!("../../../plugins/opencode-session-import-plugin/bcode-plugin.toml"),
             || {
-                fixture_definition::<ImportFixture<false>>(include_str!(
+                import_definition::<ImportFixture<false>>(include_str!(
                     "../../../plugins/opencode-session-import-plugin/bcode-plugin.toml"
                 ))
             },
@@ -2183,6 +2267,10 @@ mod tests {
     }
 
     use super::*;
+    #[cfg(unix)]
+    use bcode_session_import::SessionImportService;
+    #[cfg(unix)]
+    use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 
     #[test]
     fn history_auth_admission_rejects_cancelled_or_expired_work() {
