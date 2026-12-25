@@ -3,6 +3,7 @@ use crate::{
     providers::Provider,
     setup::{login, remote},
 };
+use bcode_claude_code::parse_setup_token as parse_token;
 use bcode_machine_models::Machine;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -10,10 +11,6 @@ use serde_json::{Map, Value};
 use std::{io::Write as _, path::PathBuf};
 
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-/// What `claude setup-token` prints starts with this. An API key does not.
-const TOKEN_PREFIX: &str = "sk-ant-oat";
-/// Shorter ones were cut off while copying.
-const TOKEN_LENGTH: usize = 80;
 /// Separates the settings from what a login shell prints first.
 const MARK: &str = "--- claude settings ---";
 
@@ -43,21 +40,6 @@ pub fn saved_token() -> Result<Option<String>, String> {
             .map_err(|error| format!("{}: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("could not read {}: {error}", path.display())),
-    }
-}
-
-fn parse_token(text: &str) -> Result<String, String> {
-    let token = text.trim();
-    let whole = token.len() >= TOKEN_LENGTH
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
-    if token.starts_with(TOKEN_PREFIX) && whole {
-        Ok(token.to_owned())
-    } else {
-        Err(format!(
-            "this is not a whole token from `claude setup-token`, which starts with {TOKEN_PREFIX}"
-        ))
     }
 }
 

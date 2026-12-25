@@ -1,10 +1,9 @@
-title = "Rustdoc accuracy"
+check = "cargo fmt -p {package} -- --check"
 commit = "docs({package}): complete and correct the documentation"
 edits = ["src/**/*.rs"]
+minutes = 45
 needs = "src"
 only_docs = true
-check = "cargo fmt -p {package} -- --check"
-verify = "cargo doc --workspace --no-deps --locked"
 prompt = '''
 Make the documentation of the Rust package `{package}` in `{path}` accurate and complete.
 
@@ -24,3 +23,5 @@ Change nothing but lines that begin with `///` or `//!`, in `{path}/src`. Code, 
 comments must stay exactly as they are; a change to them discards all your work. Follow the style of
 the code around, and wrap lines as it does.
 '''
+title = "Rustdoc accuracy"
+verify = "cargo doc --workspace --no-deps --locked"

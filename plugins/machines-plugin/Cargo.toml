@@ -15,6 +15,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 base64               = { workspace = true }
+bcode_claude_code    = { workspace = true }
 bcode_client         = { workspace = true }
 bcode_config         = { workspace = true }
 bcode_config_layers  = { workspace = true }

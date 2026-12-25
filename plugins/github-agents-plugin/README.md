@@ -6,7 +6,18 @@ request with what they changed. Bundled are jobs that keep READMEs (`readme`) an
 
 ## Use it
 
-Add a workflow to your repository, for example `.github/workflows/rustdoc.yml`:
+In a checkout of the repository:
+
+```text
+bcode github-agents init            # adds the workflows and asks what to sign in with
+gh workflow run agents-rustdoc.yml  # or start it on the Actions page
+```
+
+`init` shows what the agents can sign in with and lets you add, replace and remove it. Run it again at
+any time: what is right already stays. `--sign-in` and `--sign-out` do the same without asking. Signing
+out deletes the secret; revoke the key or token itself where you made it.
+
+To do it by hand, add a workflow to your repository, for example `.github/workflows/rustdoc.yml`:
 
 ```yaml
 name: Rustdoc accuracy

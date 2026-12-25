@@ -24,6 +24,10 @@ pub fn reports(directory: &Path) -> Result<Vec<Report>, String> {
         Ok(())
     }
     let mut found = Vec::new();
+    // No runner may have got to the point of writing any.
+    if !directory.exists() {
+        return Ok(found);
+    }
     collect(directory, &mut found).map_err(|error| format!("{}: {error}", directory.display()))?;
     found.sort_by(|one, other| one.part.path.cmp(&other.part.path));
     Ok(found)
@@ -37,7 +41,7 @@ pub fn commit(root: &Path, name: &str, job: &Job, reports: &mut [Report]) -> Res
         .collect();
     let left: String = reports
         .iter()
-        .filter(|report| matches!(report.state, State::Left | State::Failed))
+        .filter(|report| report.unfinished || matches!(report.state, State::Left | State::Failed))
         .fold(String::new(), |mut text, report| {
             let _ = writeln!(text, "{LEFT} {}", report.part.name);
             text

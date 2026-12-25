@@ -20,6 +20,8 @@ pub enum Outcome {
     Done { message: String, cost: f64 },
     /// It could not finish, but others may.
     Failed(String),
+    /// Its time is over. What it changed until then may still be good.
+    OutOfTime,
     /// No other agent can work now either: the sign-in is refused, or its limit is reached.
     Stopped(String),
 }
@@ -72,10 +74,7 @@ impl Agents {
             if begin.elapsed() > self.time {
                 child.kill()?;
                 child.wait()?;
-                return Ok(Outcome::Failed(format!(
-                    "not done after {} minutes",
-                    self.time.as_secs() / 60
-                )));
+                return Ok(Outcome::OutOfTime);
             }
             std::thread::sleep(Duration::from_millis(200));
         }

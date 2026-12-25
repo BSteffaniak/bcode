@@ -2801,10 +2801,12 @@ dependencies = [
 name = "bcode_github_agents_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_claude_code",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
  "clap",
  "globset",
+ "rpassword",
  "serde",
  "serde_json",
  "tempfile",
@@ -3098,6 +3100,7 @@ name = "bcode_machines_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
+ "bcode_claude_code",
  "bcode_client",
  "bcode_config",
  "bcode_config_layers",

@@ -11,6 +11,7 @@ mod agent;
 mod cli;
 mod finish;
 mod git;
+mod init;
 mod job;
 mod plan;
 mod work;

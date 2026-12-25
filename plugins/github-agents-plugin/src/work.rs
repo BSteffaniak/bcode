@@ -27,6 +27,9 @@ pub struct Report {
     /// The changes.
     #[serde(default)]
     pub patch: String,
+    /// Whether the agent ran out of time, so that the next run looks at the part again.
+    #[serde(default)]
+    pub unfinished: bool,
 }
 
 /// How the work on a part ended.
@@ -131,10 +134,17 @@ impl Work<'_> {
         let mut spent = 0.0;
         let mut repairs = 1;
         loop {
+            let mut unfinished = false;
             let message = match self.agents.run(checkout, &request) {
                 Outcome::Done { message, cost } => {
                     spent += cost;
                     message
+                }
+                Outcome::OutOfTime => {
+                    unfinished = true;
+                    // There is no time for repairs either.
+                    repairs = 0;
+                    format!("Not finished within {} minutes.", self.job.minutes)
                 }
                 Outcome::Failed(reason) => return ended(part, State::Failed, reason),
                 Outcome::Stopped(reason) => return ended(part, State::Left, reason),
@@ -142,7 +152,9 @@ impl Work<'_> {
             match self.accept(&part, checkout, editable) {
                 Ok(patch) => {
                     return Report {
-                        state: if patch.is_empty() {
+                        state: if patch.is_empty() && unfinished {
+                            State::Failed
+                        } else if patch.is_empty() {
                             State::Unchanged
                         } else {
                             State::Changed
@@ -151,6 +163,7 @@ impl Work<'_> {
                         note: message,
                         cost: spent,
                         patch,
+                        unfinished,
                     };
                 }
                 Err(problem) if repairs > 0 => {
@@ -290,6 +303,7 @@ const fn ended(part: Part, state: State, note: String) -> Report {
         note,
         cost: 0.0,
         patch: String::new(),
+        unfinished: false,
     }
 }
 

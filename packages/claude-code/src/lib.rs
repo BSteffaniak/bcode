@@ -13,6 +13,8 @@ mod launch;
 mod models;
 pub use models::{NativeModel, NativeModelSelection, available_models};
 mod protocol;
+mod setup_token;
+pub use setup_token::parse_setup_token;
 mod transport;
 
 /// Notice type of a native frame the adapter skipped; see the notice's `code`.

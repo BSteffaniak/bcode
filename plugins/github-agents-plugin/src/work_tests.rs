@@ -11,7 +11,7 @@ struct Fake {
 fn fake() -> Fake {
     let root = tempfile::tempdir().expect("root");
     let path = root.path();
-    for name in ["good", "code", "stray", "same"] {
+    for name in ["good", "code", "stray", "same", "slow"] {
         std::fs::create_dir_all(path.join(name).join("src")).expect("directory");
         std::fs::write(path.join(name).join("src/lib.rs"), "fn a() {}\n").expect("file");
     }
@@ -26,6 +26,7 @@ case $request in
 *"work on code"*) echo 'fn b() {}' >>code/src/lib.rs; say false "Did more." ;;
 *"work on stray"*) echo x >stray/other; echo x >>good/src/lib.rs; say false "Strayed." ;;
 *"work on same"*) say false "No changes needed." ;;
+*"work on slow"*) printf '/// A.\nfn a() {}\n' >slow/src/lib.rs; exec sleep 100000 ;;
 *"work on limit"*) say true "You've hit your session limit" ;;
 esac
 "#,
@@ -133,4 +134,16 @@ fn a_limit_leaves_the_rest_for_later() {
     );
     let text = finish::describe(&reports, None);
     assert!(text.contains("session limit"), "{text}");
+}
+
+#[test]
+fn what_an_agent_did_before_its_time_was_over_is_kept() {
+    let mut fake = fake();
+    fake.agents.time = Duration::from_secs(60);
+    let mut reports = work(&fake, &["slow"], 1);
+    assert_eq!(reports[0].state, State::Changed, "{reports:?}");
+    let root = fake.root.path();
+    finish::commit(root, "docs", &job(), &mut reports).expect("commits");
+    let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
+    assert!(message.contains("\nAgent-Left: slow\n"), "{message}");
 }

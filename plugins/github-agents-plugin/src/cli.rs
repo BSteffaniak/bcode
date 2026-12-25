@@ -2,6 +2,7 @@
 use crate::{
     agent::Agents,
     finish,
+    init::{self, Changes, SignIn},
     job::{Job, Part},
     plan::{self, Selection},
     work::{State, Work},
@@ -26,6 +27,22 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Operation {
+    /// Get a repository ready: add the workflows it lacks and choose what its agents sign in with.
+    ///
+    /// Run it again at any time to see the sign-ins and to change them.
+    Init {
+        /// The repository, as OWNER/REPOSITORY [default: the one of this directory].
+        repository: Option<String>,
+        /// Jobs to have a workflow for.
+        #[arg(long, value_delimiter = ',', default_values = ["readme", "rustdoc"])]
+        jobs: Vec<String>,
+        /// Sign in with this, in place of what is there, instead of asking. May be repeated.
+        #[arg(long, value_enum)]
+        sign_in: Vec<SignIn>,
+        /// Sign out of this. May be repeated.
+        #[arg(long, value_enum)]
+        sign_out: Vec<SignIn>,
+    },
     /// Select the parts to work on and spread them over runners.
     Plan {
         /// The job: a file in `.github/agents`, or `readme` or `rustdoc`.
@@ -115,6 +132,17 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
 fn execute(command: Operation) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|error| error.to_string())?;
     match command {
+        Operation::Init {
+            repository,
+            jobs,
+            sign_in,
+            sign_out,
+        } => init::init(
+            &root,
+            repository.as_deref(),
+            &jobs,
+            &Changes { sign_in, sign_out },
+        ),
         Operation::Plan {
             job: name,
             parts,
@@ -250,7 +278,7 @@ fn finish_run(
     let worked = reports
         .iter()
         .any(|report| matches!(report.state, State::Changed | State::Unchanged));
-    if worked || reports.is_empty() {
+    if worked {
         Ok(())
     } else {
         Err("no part got done".to_owned())
