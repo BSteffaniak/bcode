@@ -1064,6 +1064,8 @@ fn smoke_test_tesseract(options: &Options) -> Result<()> {
         options.out_dir.clone()
     };
     ensure_file(&binary)?;
+    // The checks below run it from another directory.
+    let binary = fs::canonicalize(binary)?;
     if options.out_dir == Path::new(DIST_DIR) && !runtime_root.exists() {
         // Static bundled builds carry Tesseract and tessdata in the executable.
         let binary_dir = binary

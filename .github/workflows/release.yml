@@ -313,7 +313,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Release artifact verification failed"
           }
-          if ("${{ matrix.target }}" -eq "x86_64-pc-windows-msvc" -and ($verification -notmatch 'verified extracted artifact identity:' -or $verification -notmatch 'verified packaged version:')) {
+          if ("${{ matrix.target }}" -eq "x86_64-pc-windows-msvc" -and -not ($verification -match 'verified extracted artifact identity:' -and $verification -match 'verified packaged version:')) {
             throw "Windows release verification did not execute extracted-product acceptance"
           }
 
@@ -412,6 +412,8 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
+          # Not the browser bundle, which the programs already contain.
+          pattern: bcode-${{ inputs.commit_sha }}-*
           path: target/dist
           merge-multiple: true
 
