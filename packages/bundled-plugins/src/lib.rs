@@ -203,6 +203,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(boat_plugin());
     #[cfg(feature = "static-bundled-github-machines-plugin")]
     plugins.push(github_machines_plugin());
+    #[cfg(feature = "static-bundled-s3-store-plugin")]
+    plugins.push(s3_store_plugin());
     #[cfg(feature = "static-bundled-ssh-plugin")]
     plugins.push(ssh_plugin());
     #[cfg(feature = "static-bundled-machines-plugin")]
@@ -297,6 +299,15 @@ fn github_machines_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_github_machines_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_github_machines_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-s3-store-plugin")]
+fn s3_store_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_s3_store_plugin::PLUGIN_MANIFEST,
+        bcode_s3_store_plugin::plugin_definition,
+    )
+    .with_cli_registration(bcode_s3_store_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-ssh-plugin")]

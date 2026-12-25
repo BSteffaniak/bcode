@@ -115,6 +115,8 @@ impl Boat {
                 .is_some_and(|failure| failure.code == "boat_missing"),
             problem: failure.map(|failure| failure.message),
             existing: false,
+            no_copies: false,
+            disposable: false,
         }
     }
 

@@ -121,6 +121,8 @@ impl Github {
                 .is_some_and(|failure| failure.code == NOT_CHOSEN),
             problem: failure.map(|failure| failure.message),
             existing: false,
+            no_copies: true,
+            disposable: true,
         }
     }
 

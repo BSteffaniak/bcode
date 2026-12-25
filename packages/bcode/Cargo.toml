@@ -281,6 +281,10 @@ static-bundled-page-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-page-plugin",
 ]
+static-bundled-s3-store-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-s3-store-plugin",
+]
 static-bundled-ssh-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-ssh-plugin",

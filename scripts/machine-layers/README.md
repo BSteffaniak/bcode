@@ -9,16 +9,27 @@ profile = "dev"
 
 [plugins.config."bcode.machines".layers.rust]
 script = "~/bcode/scripts/machine-layers/rust.sh"
+always = "command -v cc pkg-config >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q build-essential libssl-dev pkg-config; }"
+keeps = [
+    ".cargo",
+    "${RUSTUP_HOME:-$HOME/.rustup}",
+    ".local/bin/rustc-slots",
+    ".local/bin/settle-target",
+    ".local/bin/trim-target",
+]
+exclude = [".cargo/credentials*", "share/doc"]
 
 [plugins.config."bcode.machines".layers.bcode]
 needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bcode"
 script = "~/bcode/scripts/machine-layers/bcode.sh"
+keeps = [".local/bin/bcode"]
 
 [plugins.config."bcode.machines".layers.bmux]
 needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bmux"
 script = "~/bcode/scripts/machine-layers/bmux.sh"
+keeps = [".local/bin/bmux", ".local/state/machine-base-bmux"]
 
 [plugins.config."bcode.machines".profiles.dev]
 layers = ["bcode", "bmux"]

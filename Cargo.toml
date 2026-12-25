@@ -52,6 +52,7 @@ members = [
     "plugins/boat-plugin",
     "plugins/ssh-plugin",
     "plugins/github-machines-plugin",
+    "plugins/s3-store-plugin",
     "plugins/machines-plugin",
     "plugins/opencode-session-import-plugin",
     "plugins/pi-session-import-plugin",
@@ -381,6 +382,7 @@ bcode_provider_auth                     = { version = "0.0.1-alpha.1", default-f
 bcode_provider_auth_models              = { version = "0.0.1-alpha.1", default-features = false, path = "packages/provider-auth/models" }
 bcode_question_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/question-plugin" }
 bcode_read_plugin                       = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/read-plugin" }
+bcode_s3_store_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/s3-store-plugin" }
 bcode_sdk_session_import_plugin         = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/sdk-session-import-plugin" }
 bcode_server                            = { version = "0.0.1-alpha.1", default-features = false, path = "packages/server" }
 bcode_session                           = { version = "0.0.1-alpha.1", default-features = false, path = "packages/session" }

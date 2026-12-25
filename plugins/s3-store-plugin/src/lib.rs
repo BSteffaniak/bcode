@@ -1,0 +1,114 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+//! Files for machines in a bucket of any S3-compatible service, such as Cloudflare R2.
+
+mod cli;
+mod s3;
+
+use bcode_machine_models::store::{
+    self, FileContent, FileLinks, FileLinksRequest, FileReadRequest, FileStoreInfo,
+    FileWriteRequest, FilesChanged, FilesDeleteRequest,
+};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use s3::Bucket;
+use std::future::{Future, ready};
+
+/// The store in the user's bucket.
+#[derive(Default)]
+pub struct S3StorePlugin;
+
+impl Plugin for S3StorePlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn store::v1::FileStore>();
+    }
+}
+
+impl store::v1::FileStore for S3StorePlugin {
+    fn describe(&self, _cx: &Call) -> impl Future<Output = author::Result<FileStoreInfo>> + Send {
+        let problem = match s3::saved() {
+            Ok(Some(_)) => None,
+            Ok(None) => Some("run `bcode s3-store login` first".to_owned()),
+            Err(error) => Some(error),
+        };
+        ready(Ok(FileStoreInfo {
+            store_id: "s3".to_owned(),
+            display_name: "S3 storage".to_owned(),
+            problem,
+        }))
+    }
+
+    fn read(
+        &self,
+        _cx: &Call,
+        request: FileReadRequest,
+    ) -> impl Future<Output = author::Result<FileContent>> + Send {
+        ready(answer(|bucket| {
+            bucket
+                .read(&request.name)
+                .map(|content| FileContent { content })
+        }))
+    }
+
+    fn write(
+        &self,
+        _cx: &Call,
+        request: FileWriteRequest,
+    ) -> impl Future<Output = author::Result<FilesChanged>> + Send {
+        ready(answer(|bucket| {
+            bucket
+                .write(&request.name, &request.content)
+                .map(|()| FilesChanged { count: 1 })
+        }))
+    }
+
+    fn links(
+        &self,
+        _cx: &Call,
+        request: FileLinksRequest,
+    ) -> impl Future<Output = author::Result<FileLinks>> + Send {
+        let method = if request.upload { "PUT" } else { "GET" };
+        ready(answer(|bucket| {
+            request
+                .names
+                .iter()
+                .map(|name| bucket.link(method, name, request.lifetime_seconds))
+                .collect::<Result<_, _>>()
+                .map(|links| FileLinks { links })
+        }))
+    }
+
+    fn delete(
+        &self,
+        _cx: &Call,
+        request: FilesDeleteRequest,
+    ) -> impl Future<Output = author::Result<FilesChanged>> + Send {
+        ready(answer(|bucket| {
+            bucket.delete(&request.names).map(|()| FilesChanged {
+                count: request.names.len() as u64,
+            })
+        }))
+    }
+}
+
+fn answer<T>(work: impl FnOnce(&Bucket) -> Result<T, String>) -> author::Result<T> {
+    s3::saved()
+        .and_then(|bucket| bucket.ok_or_else(|| "run `bcode s3-store login` first".to_owned()))
+        .and_then(|bucket| work(&bucket))
+        .map_err(|error| author::Error::service("file_store_failed", error))
+}
+
+bcode_plugin_sdk::declared_plugin!(
+    S3StorePlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [(
+        store::SERVICE_DESCRIPTOR,
+        bcode_machine_models::store_bpdl::SERVICE_PACKAGES
+    )],
+);
+
+/// The commands for statically linked hosts.
+#[must_use]
+pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
+    cli::registration()
+}

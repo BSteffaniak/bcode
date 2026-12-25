@@ -83,7 +83,7 @@ impl Provider<'_> {
 }
 
 /// Call one operation of a selected plugin.
-async fn call<E: TypedServiceEndpoint>(
+pub async fn call<E: TypedServiceEndpoint>(
     client: &BcodeClient,
     plugin_id: &str,
     request: &E::Request,
@@ -221,6 +221,8 @@ mod tests {
             problem: problem.map(str::to_owned),
             not_set_up: false,
             existing: false,
+            no_copies: false,
+            disposable: false,
         }
     }
 

@@ -24,6 +24,10 @@ interface machine-provider {
         /// Whether its machines are computers the user already has. They are added by address;
         /// the provider cannot make, copy, start or stop them, and deleting one only forgets it.
         @default existing: bool,
+        /// Whether `copy_of` is not supported.
+        @default no_copies: bool,
+        /// Whether a machine is gone once it is off. `start` and `stop` are then not supported.
+        @default disposable: bool,
     }
 
     /// Where a machine is in its life.

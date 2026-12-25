@@ -4,10 +4,12 @@ use crate::{
     config::{MachinesConfig, Settings},
     github, install,
     layers::{self, Layer},
+    packs::Packs,
     providers::{self, Provider},
     record::{self, Record},
     setup,
     share::Share,
+    stores,
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{Machine, MachineCreateRequest, MachineState};
@@ -256,9 +258,9 @@ async fn run(command: Operation) -> Result<(), String> {
     let client = client.with_request_timeout(patience);
     let providers = providers::all(&client).await?;
     match command {
-        Operation::Create(arguments) => create(&providers, &settings, arguments).await,
+        Operation::Create(arguments) => create(&client, &providers, &settings, arguments).await,
         Operation::Apply(arguments) => apply(&providers, &settings, arguments).await,
-        Operation::Prepare(arguments) => prepare(&providers, &settings, arguments).await,
+        Operation::Prepare(arguments) => prepare(&client, &providers, &settings, arguments).await,
         Operation::Add(arguments) => add(&providers, &settings, arguments).await,
         Operation::List { json } => list(&providers, json).await,
         Operation::Sessions { name, json } => sessions(&providers, name.as_deref(), json).await,
@@ -533,10 +535,19 @@ async fn apply(
     if machine.state != MachineState::Running {
         return Err(format!("{name} is {}", status(&machine)));
     }
-    layers::apply(provider, &machine, &layers, again).await
+    layers::apply(provider, &machine, &layers, which(again)).await
+}
+
+const fn which(again: bool) -> layers::Run {
+    if again {
+        layers::Run::All
+    } else {
+        layers::Run::Missing
+    }
 }
 
 async fn prepare(
+    client: &BcodeClient,
     providers: &[Provider<'_>],
     settings: &Settings,
     arguments: Prepare,
@@ -563,6 +574,7 @@ async fn prepare(
         Some((owner, _)) => *owner,
         None => providers::choose(providers, named, false)?,
     };
+    let mut packs = packs_to_prepare(client, settings, owner, &layers).await?;
     let record = Record {
         profile,
         ..Record::default()
@@ -606,7 +618,7 @@ async fn prepare(
     )
     .await;
     if result.is_ok() {
-        result = layers::apply(owner, &machine, &layers, again).await;
+        result = layers::apply(owner, &machine, &layers, which(again)).await;
     }
     if result.is_ok() && installed.is_err() {
         result = install::ensure(owner, &machine, program).await;
@@ -625,11 +637,60 @@ async fn prepare(
     }
     signed_out
         .map_err(|error| format!("{name} may still be signed in, so do not copy it: {error}"))?;
-    owner.stop(&machine.id).await?;
-    let machine = owner.get(&machine.id).await?;
-    stopped(owner, machine).await?;
+    finish(owner, &machine, packs.as_mut(), &layers).await?;
     println!("{name}");
     Ok(())
+}
+
+/// Where to pack a machine, if anywhere. Whether it can be of use to other machines shows before
+/// the work of an hour.
+async fn packs_to_prepare<'a>(
+    client: &'a BcodeClient,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    layers: &[Layer],
+) -> Result<Option<Packs<'a>>, String> {
+    if layers.iter().any(Layer::is_packed)
+        && let Some(store) = stores::choose(client, settings.store.as_deref()).await?
+    {
+        return Packs::load(store, layers).await.map(Some);
+    }
+    if provider.info.no_copies || provider.info.disposable {
+        return Err(format!(
+            "{} machines cannot be copied, so preparing one needs a store and layers that say what \
+             they keep",
+            provider.info.display_name
+        ));
+    }
+    Ok(None)
+}
+
+/// Pack a prepared machine and turn it off.
+async fn finish(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    packs: Option<&mut Packs<'_>>,
+    layers: &[Layer],
+) -> Result<(), String> {
+    let packed = match packs {
+        Some(packs) => packs.pack(provider, machine, layers).await,
+        None => Ok(()),
+    };
+    if provider.info.disposable {
+        packed?;
+        return provider.delete(&machine.id).await;
+    }
+    // Without its pack it can still be copied.
+    provider.stop(&machine.id).await?;
+    stopped(provider, provider.get(&machine.id).await?).await?;
+    packed.map_err(|error| format!("{} is ready to copy, but not packed: {error}", machine.name))
+}
+
+/// Unpacking only saves time, so the machine is used without it when it fails.
+async fn unpack(packs: &Packs<'_>, provider: &Provider<'_>, machine: &Machine) {
+    if let Err(error) = packs.unpack(provider, machine).await {
+        eprintln!("{}: its layers run from the start: {error}", machine.name);
+    }
 }
 
 /// The command that adds the layers.
@@ -667,7 +728,33 @@ async fn place<'a, 'b>(
     Ok((owner, Some(source)))
 }
 
+/// What the store has for the layers of a new machine. It only saves time, so machines are made
+/// without it when it cannot be used.
+async fn packed<'a>(
+    client: &'a BcodeClient,
+    settings: &Settings,
+    layers: &[Layer],
+) -> Option<Packs<'a>> {
+    if !layers.iter().any(Layer::is_packed) {
+        return None;
+    }
+    let packs = async {
+        match stores::choose(client, settings.store.as_deref()).await? {
+            Some(store) => Packs::load(store, layers).await.map(Some),
+            None => Ok(None),
+        }
+    };
+    match packs.await {
+        Ok(packs) => packs.filter(|packs| !packs.is_empty()),
+        Err(error) => {
+            eprintln!("starting without a packed machine: {error}");
+            None
+        }
+    }
+}
+
 async fn create(
+    client: &BcodeClient,
     providers: &[Provider<'_>],
     settings: &Settings,
     arguments: Create,
@@ -689,6 +776,14 @@ async fn create(
     let (wanted, layers) = wanted_layers(settings, profile.as_deref(), with)?;
     let usual = settings.unplaced(profile.as_deref())?;
     let named = chosen.as_deref().or(usual.provider.as_deref());
+    let packs = if copy_of.is_some() || no_setup {
+        None
+    } else {
+        packed(client, settings, &layers).await
+    };
+    // A copy may be slow. One is still made where the packs are of another provider's machines.
+    let fitting = |provider: &str| packs.as_ref().is_some_and(|packs| packs.made_on(provider));
+    let plain = plain || named.is_some_and(fitting);
     let usual_copy = usual.copy_of.as_deref().filter(|_| !plain);
     let (provider, source) = place(providers, named, copy_of.as_deref(), usual_copy).await?;
     unused(provider, &name).await?;
@@ -707,6 +802,7 @@ async fn create(
     let lifetime_seconds = lifetime(hours.or(placed.hours))?;
     // The provider's own settings may name another machine to copy.
     let source = match (copy_of, &placed.copy_of) {
+        (None, _) if fitting(provider_id) => None,
         (None, Some(source)) if !plain => {
             usual_source(providers, source, Some(provider_id)).await?
         }
@@ -720,6 +816,7 @@ async fn create(
         wares.share.complete().await?;
         Some(wares)
     };
+    let packs = packs.filter(|_| source.is_none());
     let copy_of = match source {
         Some(source) => {
             let (_, machine) = find(providers, &source).await?;
@@ -737,6 +834,9 @@ async fn create(
     };
     let machine = provider.create(request).await?;
     let machine = wait(provider, machine).await?;
+    if let Some(packs) = packs {
+        unpack(&packs, provider, &machine).await;
+    }
     if let Some(wares) = wares {
         wares.set_up(provider, &machine).await.map_err(|error| {
             format!(
@@ -750,7 +850,7 @@ async fn create(
             )
         })?;
         // After signing in, so that they can reach what the user can.
-        layers::apply(provider, &machine, &layers, false)
+        layers::apply(provider, &machine, &layers, layers::Run::New)
             .await
             .map_err(|error| {
                 format!(

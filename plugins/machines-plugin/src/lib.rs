@@ -12,10 +12,12 @@ mod config;
 mod github;
 mod install;
 mod layers;
+mod packs;
 mod providers;
 mod record;
 mod setup;
 mod share;
+mod stores;
 
 use bmux_plugin_sdk::author::{Declarations, Plugin};
 

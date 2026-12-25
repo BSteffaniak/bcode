@@ -1,0 +1,23 @@
+# S3 store
+
+Keeps files for [`bcode machine`](../machines-plugin/README.md#prepared-machines) in a bucket of
+yours, at any service that speaks S3: Cloudflare R2, Amazon S3, Backblaze B2, MinIO and others.
+Prepared machines are packed into it, and new machines load them from there.
+
+```text
+bcode s3-store login https://ACCOUNT.r2.cloudflarestorage.com/BUCKET
+bcode s3-store logout      # forgets the bucket and its key here; the files stay
+```
+
+`login` asks for an access key and tries it. It also asks for the address when you leave it out. The key needs to read, write and delete objects in this
+bucket, and nothing else. Without a terminal, give its ID and its secret as two lines of standard
+input. `--region` is needed only where the address does not show it.
+
+* **Keep the bucket private.** What is packed may hold your code. Machines never get the key, only
+  links to single files that expire.
+* The key is in `s3-store.json` in Bcode's configuration directory, which only you can read. It is not
+  part of what machines inherit.
+* Requests go through the installed `curl`.
+
+For Cloudflare R2: create a bucket, then an R2 API token with *Object Read & Write* for that bucket
+only. The page then shows the access key and the address to which you add the bucket's name.

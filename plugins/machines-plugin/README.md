@@ -21,7 +21,7 @@ bcode machine delete work
 
 bcode machine create work --profile web   # a kind of machine you described; see below
 bcode machine apply work --with api  # add a layer to it
-bcode machine prepare base --profile web  # a machine for others to copy
+bcode machine prepare base --profile web  # for others to start from
 bcode machine sync work              # send your current settings and credentials again
 
 bcode machine add user@host          # a computer you already have, over SSH
@@ -173,20 +173,60 @@ size = "large"                # also provider, copy_of and hours
 
 ## Prepared machines
 
-Where a provider can copy machines, layers need to run only once:
+Layers can take an hour. They need to run only once when new machines start from what they left:
 
 ```text
 bcode machine prepare base --profile web
 ```
 
 This creates `base`, or starts it again, adds the layers it does not have, and stops it. It is signed
-in as any machine while the layers run, and signed out before it stops, so that it can be copied.
-Sign-ins that a layer or you made there by other means stay; do not make any.
+in as any machine while the layers run, and signed out afterwards. Sign-ins that a layer or you made
+there by other means stay; do not make any.
 
-With `copy_of = "base"` in the profile, its new machines have those layers from the start and run
-only the others. Keep one such machine for each profile that is worth it, so that none carries the
-builds of another. A layer that follows a branch does not run again when the branch moves: use
-`prepare --again` to run all of them once more, on top of what is there.
+A layer that follows a branch does not run again when the branch moves: use `prepare --again` to run
+all of them once more, on top of what is there. New machines bring their checkouts up to date
+themselves, and build only what changed.
+
+### Packed
+
+With a place to keep files, `prepare` also packs what the layers left, and every later `create` with
+these layers starts a plain machine and unpacks it there. This works on every provider and is usually
+the fastest way. Any plugin that serves `file-store/v1` can keep the files; bundled is one for
+[S3-compatible services](../s3-store-plugin/README.md), such as Cloudflare R2:
+
+```text
+bcode s3-store login https://ACCOUNT.r2.cloudflarestorage.com/BUCKET
+```
+
+Say what each layer leaves. A layer with a `repository` keeps its checkout, with the builds in it,
+without being told:
+
+```toml
+[plugins.config."bcode.machines".layers.node]
+run = "curl -fsSL https://example.com/install-node.sh | sh"
+keeps = [".node", "${NPM_CONFIG_CACHE:-$HOME/.npm}"]   # in the home directory, or absolute
+exclude = [".npm/_logs"]                # not worth keeping; may hold `*`
+always = "command -v make >/dev/null || sudo apt-get install -y make"
+```
+
+* `always` is a short script for every machine, also one that has the layer already. Use it for what
+  is outside the kept paths, such as system packages.
+* A layer that neither keeps anything nor has a `repository` is not packed and runs on each machine.
+* What is packed replaces what a new machine has at these paths. Nothing is unpacked on a computer you
+  `add`ed.
+* A pack serves machines with the same system, processor and home directory. Prepare one per
+  provider where these differ; the store keeps them side by side. Machines that no pack fits run
+  their layers from the start.
+* A pack replaces the one before it. A layer that changed since then runs on top of the pack.
+* Machines get links to the packed files that expire after two hours, and no key to the store.
+* The machines need Linux with `bash`, `curl`, `zstd` and GNU `tar`.
+
+### Copied
+
+Where a provider can copy machines, `copy_of = "base"` in the profile starts new ones from a copy of
+`base`. No store is needed, but some providers take minutes to copy a large disk. Packs are used
+instead when there are some for the provider. Keep one such machine for each profile that is worth
+it, so that none carries the builds of another.
 
 ## Configuration
 
@@ -199,6 +239,7 @@ provider = "boat"     # for `create`; needed only when several are ready
 copy_of = "base"      # default for `create`; skipped with `--plain`, once it is gone, or for another provider
 size = "default"      # the provider's name
 hours = 2             # until a machine stops by itself
+store = "s3"          # for prepared machines; needed only when several are ready. "none" uses none
 bcode = "/home/me/bcode-linux"   # for machines without Bcode, instead of the release
 inherit = true        # start with your setup; computers you `add` do not
 config = ["~/machines/bcode.toml"]    # merged over your Bcode configuration
@@ -218,7 +259,8 @@ github = "github"     # broker credential for Git on github.com
 daily_tokens = 5000000  # each machine's limit per UTC day, without cached input
 ```
 
-All but `provider` can also be set in `providers.NAME`, and all of it in `profiles.NAME`.
+All but `provider` and `store` can also be set in `providers.NAME`, and all but `store` in
+`profiles.NAME`.
 
 With a [broker](../auth-broker-plugin/README.md), `create` gives each machine its own identity and
 connects Claude Code, Codex and Git to it, so there is nothing to sign in to. The machine holds no
@@ -251,4 +293,8 @@ it. The token lasts a year and any number of machines can use it at once.
 Serve `machine-provider/v1` (`packages/machines/models/bpdl/machine-provider.bpdl`) from a plugin.
 Naming, waiting, setup and the commands stay here. Only show machines created through the provider,
 and create them without the account's own secrets. A provider of computers that already exist sets
-`existing`; it is used by `add` instead of `create`.
+`existing`; it is used by `add` instead of `create`. Say with `no_copies` and `disposable` what a
+service cannot do; packs then take its place.
+
+To keep packed machines elsewhere, serve `file-store/v1` (`file-store.bpdl` beside it). It needs to
+hand out links that work without its credentials.

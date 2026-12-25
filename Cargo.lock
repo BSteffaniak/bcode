@@ -1901,6 +1901,7 @@ dependencies = [
  "bcode_question_plugin",
  "bcode_read_plugin",
  "bcode_recap_plugin",
+ "bcode_s3_store_plugin",
  "bcode_sdk_session_import_plugin",
  "bcode_session_derivation_plugin",
  "bcode_session_milestones_plugin",
@@ -3764,6 +3765,24 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "bcode_s3_store_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_config",
+ "bcode_machine_models",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "chrono",
+ "clap",
+ "hex",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
 ]
 
 [[package]]

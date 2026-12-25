@@ -1,0 +1,81 @@
+/// Private files kept by one service, which machines read and write through links that expire. A
+/// provider plugin adapts its service to this contract; it says nothing about where machines run.
+plugin bcode.files version 1;
+
+capability FILES = bcode.files.manage;
+
+/// One place for files. Names are relative paths of letters, digits, `-`, `_`, `.`, `+` and `/`.
+@capability(FILES)
+@interface-version(1)
+interface file-store {
+    /// What the store is and whether it can be used now.
+    record file-store-info {
+        /// Short name the user selects the store by.
+        store_id: string,
+        /// Name shown to the user.
+        display_name: string,
+        /// What the user has to do before the store can be used. Absent when it is ready.
+        @default problem: string?,
+    }
+
+    /// Names one file.
+    @strict
+    record file-read-request {
+        name: string,
+    }
+
+    /// A small text file, or nothing when there is none of that name.
+    record file-content {
+        @default content: string?,
+    }
+
+    /// Writes a small text file, replacing an earlier one at once.
+    @strict
+    record file-write-request {
+        name: string,
+        content: string,
+    }
+
+    /// Asks for one link per name.
+    @strict
+    record file-links-request {
+        names: list<string>,
+        /// Links that store a file with an HTTP `PUT` of its whole content, in place of links that
+        /// load one with `GET`.
+        @default upload: bool,
+        /// Seconds until the links expire.
+        lifetime_seconds: u64,
+    }
+
+    /// Links in the order of the names. Whoever has one can use it, so it is a secret until it
+    /// expires. It carries nothing else of the account.
+    record file-links {
+        links: list<string>,
+    }
+
+    /// Names files to delete.
+    @strict
+    record files-delete-request {
+        names: list<string>,
+    }
+
+    /// Confirms a change.
+    record files-changed {
+        count: u64,
+    }
+
+    /// What the store is and whether it can be used now.
+    command describe() -> file-store-info;
+
+    /// Read a small text file.
+    command read(request: file-read-request) -> file-content;
+
+    /// Write a small text file.
+    command write(request: file-write-request) -> files-changed;
+
+    /// Links for files of any size.
+    command links(request: file-links-request) -> file-links;
+
+    /// Delete files. Those that do not exist count as deleted.
+    command delete(request: files-delete-request) -> files-changed;
+}

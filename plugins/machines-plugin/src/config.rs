@@ -145,6 +145,14 @@ pub struct LayerConfig {
     pub run: Option<String>,
     /// Local file that holds the script.
     pub script: Option<PathBuf>,
+    /// Short script to run on every machine, also on one that has the layer from another: for what
+    /// is outside the kept paths, such as packages of the system.
+    pub always: Option<String>,
+    /// Files and directories the script leaves, besides the checkout: relative to the home
+    /// directory, or absolute. They may use the machine's environment variables.
+    pub keeps: Vec<String>,
+    /// Parts of the kept directories to leave out, such as `target/debug/incremental`. May hold `*`.
+    pub exclude: Vec<String>,
 }
 
 /// How new machines sign in.
@@ -182,6 +190,8 @@ pub struct Settings {
     usual_profile: Option<String>,
     /// What profiles are made of, by name.
     pub layers: BTreeMap<String, LayerConfig>,
+    /// Where prepared machines are kept. Needed only when several stores are ready.
+    pub store: Option<String>,
 }
 
 impl Settings {
@@ -204,6 +214,7 @@ impl Settings {
         let mut general: Table = settings.try_into().map_err(|error| message(&error))?;
         let layers = take(&mut general, "layers")?;
         let usual_profile = take(&mut general, "profile")?;
+        let store = take(&mut general, "store")?;
         let providers: BTreeMap<String, Table> = take(&mut general, "providers")?;
         let mut profiles = BTreeMap::new();
         for (name, mut settings) in take::<BTreeMap<String, Table>>(&mut general, "profiles")? {
@@ -225,6 +236,7 @@ impl Settings {
             profiles,
             usual_profile,
             layers,
+            store,
         })
     }
 

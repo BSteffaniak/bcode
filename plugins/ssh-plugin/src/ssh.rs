@@ -79,6 +79,8 @@ impl Ssh {
             problem: (!installed).then(|| "install the ssh command".to_owned()),
             not_set_up: false,
             existing: true,
+            no_copies: true,
+            disposable: false,
         }
     }
 

@@ -1,0 +1,18 @@
+id      = "bcode.s3-store"
+name    = "Bcode S3 Store"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Private files in an S3-compatible bucket"
+interface_id = "file-store/v1"
+name         = "S3 Store"
+
+[concurrency]
+max  = 8
+type = "limited"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_s3_store_plugin.dylib"
+type        = "native"

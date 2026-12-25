@@ -27,6 +27,43 @@ pub struct Layer {
     key: String,
     /// What to clone or update first, and the directory for it. The script runs there.
     repository: Option<(String, String)>,
+    /// What to run on every machine, also where the layer already is.
+    always: Option<String>,
+    keeps: Vec<String>,
+    /// Paths, as endings, of what is not worth keeping.
+    pub exclude: Vec<String>,
+}
+
+impl Layer {
+    /// Whether a pack can hold everything the layer leaves.
+    pub const fn is_packed(&self) -> bool {
+        self.repository.is_some() || !self.keeps.is_empty()
+    }
+
+    /// What the layer leaves, for the machine's shell to expand between double quotes.
+    pub fn keeps(&self) -> Result<Vec<String>, String> {
+        let odd = |path: &&String| {
+            path.is_empty() || path.contains(['"', '`', '\\', '\n']) || path.contains("$(")
+        };
+        if let Some(path) = self.keeps.iter().find(odd) {
+            return Err(format!(
+                "the machine layer {} cannot keep {path:?}",
+                self.name
+            ));
+        }
+        let checkout = self.repository.iter().map(|(_, directory)| directory);
+        Ok(checkout.chain(&self.keeps).cloned().collect())
+    }
+}
+
+/// Which layers run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Run {
+    /// Those the machine does not have.
+    Missing,
+    /// The same, on a machine that nobody has used yet: checkouts are brought up to date as well.
+    New,
+    All,
 }
 
 /// The named layers and everything they need, each once and after what it needs.
@@ -86,6 +123,9 @@ fn visit<'a>(
         script,
         key,
         repository,
+        always: layer.always.clone(),
+        keeps: layer.keeps.clone(),
+        exclude: layer.exclude.clone(),
     });
     Ok(())
 }
@@ -125,18 +165,17 @@ fn checkout(name: &str, address: &str) -> Result<String, String> {
     }
 }
 
-/// Run the layers the machine does not have yet, or all of them `again`, in order. What they print
-/// is shown.
+/// Run the layers in order. What they print is shown.
 pub async fn apply(
     provider: &Provider<'_>,
     machine: &Machine,
     layers: &[Layer],
-    again: bool,
+    run: Run,
 ) -> Result<(), String> {
     for layer in layers {
         let name = &layer.name;
         eprintln!("{}: layer {name}", machine.name);
-        let command = login(&command(layer, again));
+        let command = login(&command(layer, run));
         let output = remote(provider, machine, &command, &layer.script)
             .await
             .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
@@ -148,7 +187,7 @@ pub async fn apply(
 }
 
 /// Run the script on standard input unless its key is noted, and note it once it succeeded.
-fn command(layer: &Layer, again: bool) -> String {
+fn command(layer: &Layer, run: Run) -> String {
     let checkout = layer
         .repository
         .as_ref()
@@ -163,10 +202,26 @@ cd {directory} || exit 1
                 directory = quote(directory),
             )
         });
+    let always = layer.always.as_ref().map_or_else(String::new, |always| {
+        format!(
+            "(cd && exec sh -ec {}) </dev/null >&2 || exit 1\n",
+            quote(always)
+        )
+    });
+    let update = match &layer.repository {
+        // What is there still works when this fails.
+        Some((_, directory)) if run == Run::New => format!(
+            "GIT_TERMINAL_PROMPT=0 git -C {} pull -q --ff-only </dev/null >&2 ||
+    echo 'the checkout stays at an earlier commit' >&2; ",
+            quote(directory)
+        ),
+        _ => String::new(),
+    };
     format!(
-        r#"notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
+        r#"{always}notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
 note="$notes"/{name}
-if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then echo '{PRESENT}'; exit 0; fi
+if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then {update}
+    echo '{PRESENT}'; exit 0; fi
 mkdir -p "$notes" && rm -f "$note" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 trap 'rm -f "$script"' EXIT
 cat >"$script" && chmod 700 "$script" && cd || exit 1
@@ -178,7 +233,7 @@ echo {key} >"$note"
 "#,
         name = quote(&layer.name),
         key = layer.key,
-        again = if again { "false && " } else { "" },
+        again = if run == Run::All { "false && " } else { "" },
     )
 }
 
@@ -253,7 +308,7 @@ mod tests {
 
     fn run(home: &Path, layer: &Layer) -> Output {
         let mut child = Command::new("sh")
-            .args(["-c", &login(&command(layer, false))])
+            .args(["-c", &login(&command(layer, Run::Missing))])
             .env("HOME", home)
             .env("SHELL", "/bin/sh")
             .env_remove("XDG_STATE_HOME")
@@ -300,6 +355,24 @@ mod tests {
         assert_eq!(runs(), "one\ntwo\nbroken\nbroken\ntwo\n");
         let notes = home.path().join(".local/state/bcode/machine-layers");
         assert_eq!(std::fs::read_dir(notes).expect("notes").count(), 1);
+    }
+
+    #[test]
+    fn some_of_a_layer_can_run_on_every_machine() {
+        let home = tempfile::tempdir().expect("home");
+        let layer = LayerConfig {
+            always: Some("echo always >>runs".into()),
+            run: Some("echo once >>runs".into()),
+            ..LayerConfig::default()
+        };
+        let layer = resolved(&[("web".to_owned(), layer)].into(), &["web"])
+            .expect("layers")
+            .remove(0);
+        for _ in 0..2 {
+            assert!(run(home.path(), &layer).status.success());
+        }
+        let runs = std::fs::read_to_string(home.path().join("runs")).expect("runs");
+        assert_eq!(runs, "always\nonce\nalways\n");
     }
 
     #[test]

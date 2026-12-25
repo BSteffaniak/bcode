@@ -23,3 +23,19 @@ pub use bpdl::machine_provider::{
     Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
 };
+
+/// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod store_bpdl {
+    include!(concat!(env!("OUT_DIR"), "/file_store.rs"));
+}
+
+/// Interface identity, operations and endpoints of `file-store/v1`.
+pub use store_bpdl::file_store as store;

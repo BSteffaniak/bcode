@@ -58,6 +58,7 @@ bcode_session_derivation_plugin         = { workspace = true, optional = true }
 bcode_session_milestones_plugin         = { workspace = true, optional = true }
 bcode_shell_plugin                      = { workspace = true, optional = true }
 bcode_skills_plugin                     = { workspace = true, optional = true }
+bcode_s3_store_plugin                   = { workspace = true, optional = true }
 bcode_ssh_plugin                        = { workspace = true, optional = true }
 bcode_tantivy_session_search_plugin     = { workspace = true, optional = true }
 bcode_usage_plugin                      = { workspace = true, optional = true }
@@ -178,6 +179,7 @@ static-bundled-opencode-session-import-plugin = [
 ]
 static-bundled-page-plugin = ["bcode_page_plugin/tui", "dep:bcode_page_plugin"]
 static-bundled-pi-session-import-plugin = ["dep:bcode_pi_session_import_plugin"]
+static-bundled-s3-store-plugin = ["dep:bcode_s3_store_plugin"]
 static-bundled-ssh-plugin = ["dep:bcode_ssh_plugin"]
 # Every bundled plugin. Hosts that link another Lua (mlua allows one Lua per build, and the
 # workflow Lua plugin links Lua 5.4) take `static-bundled-plugins-without-lua` instead.
@@ -220,6 +222,7 @@ static-bundled-plugins-without-lua = [
     "static-bundled-auth-broker-provider-plugin",
     "static-bundled-boat-plugin",
     "static-bundled-github-machines-plugin",
+    "static-bundled-s3-store-plugin",
     "static-bundled-ssh-plugin",
     "static-bundled-machines-plugin",
     "static-bundled-opencode-session-import-plugin",
