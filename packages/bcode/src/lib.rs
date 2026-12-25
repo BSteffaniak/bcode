@@ -12,6 +12,8 @@
 mod history_context;
 #[cfg(feature = "daemon-client")]
 pub use history_context::DaemonHistoryContextProvider;
+#[cfg(feature = "embedded-plugins")]
+mod plugin_invocation_host;
 
 use bcode_agent_permissions::{PermissionAskCallback, ask_callback};
 use bcode_agent_policy::active_tools_for;
@@ -4586,12 +4588,17 @@ async fn execute_plugin_tool(
         tool_name: descriptor.tool_name.clone(),
         message: "embedded plugin bridge requires a native Tokio runtime; no compatible execution host is configured".to_owned(),
     })?;
+    let host_runtime = handle.clone();
     let bridge = bcode_plugin::PluginInvocationBridge::new(move |request, _| {
         drive_plugin_bridge_callback(
             &handle,
             route_plugin_bridge_request(&invocation_scope, request),
         )
-    });
+    })
+    .with_host(Arc::new(plugin_invocation_host::ScopeHost::new(
+        scope.clone(),
+        host_runtime,
+    )));
     let mut invocation = plugins
         .invoke_service_with_events_and_bridge_scoped(
             plugin_id,

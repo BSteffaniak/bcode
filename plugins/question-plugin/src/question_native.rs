@@ -1,13 +1,12 @@
 //! Native service and registration adapters.
 use super::{QUESTION_INLINE_SURFACE, QUESTION_INTERACTION_KIND};
 use bcode_plugin_models::interaction_controller::{controller_contract, durable_contract};
-use bcode_plugin_sdk::{
-    NativeServiceContext, ServiceBridgeRequest, ServiceBridgeResponse, ServiceEventEmitter,
-    prepare_tool, tool_service,
+use bcode_plugin_sdk::definition::invocation_services::{
+    Exchange, ExchangeOutcome, ResponsePolicy,
 };
+use bcode_plugin_sdk::{NativeServiceContext, ServiceEventEmitter, prepare_tool, tool_service};
 use bcode_tool::{
-    ToolCompatibilityAlias, ToolDefinition, ToolExchangeRequest, ToolExchangeResolution,
-    ToolExchangeResponsePolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
+    ToolCompatibilityAlias, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolList,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde_json::{Value, json};
@@ -67,21 +66,19 @@ impl bcode_tool::contract::v2::Tool for QuestionPlugin {
         )
     }
 
-    fn invoke_tool(
+    async fn invoke_tool(
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
-    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
-        std::future::ready(
-            tool_service::invocation_context(
-                cx,
-                "bcode.question",
-                ServiceEventEmitter::from_tool_events(events),
-            )
-            .map(|context| invoke_tool(&context, request)),
-        )
+    ) -> author::Result<ToolInvocationResponse> {
+        let context = tool_service::invocation_context(
+            cx,
+            "bcode.question",
+            ServiceEventEmitter::from_tool_events(events),
+        )?;
+        Ok(invoke_tool(&context, request).await)
     }
 }
 
@@ -198,7 +195,7 @@ fn canonical_input_schema() -> Value {
     })
 }
 
-fn invoke_tool(
+async fn invoke_tool(
     context: &NativeServiceContext,
     invocation: ToolInvocationRequest,
 ) -> ToolInvocationResponse {
@@ -235,7 +232,7 @@ fn invoke_tool(
             Ok(Opened::NoConsumer) => {
                 return question_outcome_from_exchange(
                     &request,
-                    ToolExchangeResolution::NoCompatibleConsumer,
+                    ExchangeOutcome::NoCompatibleConsumer,
                 )
                 .map_or_else(tool_error, |outcome| {
                     question_response(&invocation.tool_call_id, &outcome)
@@ -245,27 +242,24 @@ fn invoke_tool(
             Err(error) => return tool_error(error),
         }
     }
-    let exchange = ServiceBridgeRequest::Exchange(ToolExchangeRequest {
-        invocation_id: invocation.tool_call_id.clone(),
-        exchange_id,
-        producer_id: "bcode.question".to_string(),
-        schema: QUESTION_EXCHANGE_SCHEMA.to_string(),
-        schema_version: 1,
-        payload: question_background::payload(&request),
-        response_policy: if request.questions.iter().any(|question| question.required) {
-            ToolExchangeResponsePolicy::Required
-        } else {
-            ToolExchangeResponsePolicy::Optional
-        },
-    });
-    let response = match context.bridge.request(&exchange) {
-        Ok(ServiceBridgeResponse::Exchange(response)) => response,
-        Ok(_) => {
-            return tool_error("question exchange returned unexpected bridge response".to_string());
-        }
-        Err(error) => {
-            return tool_error(format!("question exchange failed: {error}"));
-        }
+    let asked = context
+        .host
+        .exchange(Exchange {
+            exchange_id,
+            producer_id: "bcode.question".to_string(),
+            schema: QUESTION_EXCHANGE_SCHEMA.to_string(),
+            schema_version: 1,
+            payload: question_background::payload(&request),
+            response_policy: if request.questions.iter().any(|question| question.required) {
+                ResponsePolicy::Required
+            } else {
+                ResponsePolicy::Optional
+            },
+        })
+        .await;
+    let response = match asked {
+        Ok(response) => response,
+        Err(error) => return tool_error(format!("question exchange failed: {error}")),
     };
     let outcome = match question_outcome_from_exchange(&request, response) {
         Ok(outcome) => outcome,
@@ -276,10 +270,10 @@ fn invoke_tool(
 
 fn question_outcome_from_exchange(
     request: &NormalizedQuestionRequest,
-    resolution: ToolExchangeResolution,
+    resolution: ExchangeOutcome,
 ) -> Result<QuestionToolOutcome, String> {
     match resolution {
-        ToolExchangeResolution::Responded { payload } => {
+        ExchangeOutcome::Responded { payload } => {
             let payload = serde_json::from_value::<QuestionResolutionPayload>(payload)
                 .map_err(|error| format!("invalid question response payload: {error}"))?;
             Ok(match payload {
@@ -290,22 +284,18 @@ fn question_outcome_from_exchange(
                 QuestionResolutionPayload::Dismissed => dismissed_outcome(request),
             })
         }
-        ToolExchangeResolution::NoCompatibleConsumer
+        ExchangeOutcome::NoCompatibleConsumer
             if !request.questions.iter().any(|question| question.required) =>
         {
             Ok(unanswered_outcome(request))
         }
-        ToolExchangeResolution::Cancelled => {
-            Err(question_controller::EXCHANGE_CANCELLED.to_string())
-        }
-        ToolExchangeResolution::TimedOut => Err("question exchange timed out".to_string()),
-        ToolExchangeResolution::NoCompatibleConsumer => {
+        ExchangeOutcome::Cancelled => Err(question_controller::EXCHANGE_CANCELLED.to_string()),
+        ExchangeOutcome::TimedOut => Err("question exchange timed out".to_string()),
+        ExchangeOutcome::NoCompatibleConsumer => {
             Err("required question has no compatible consumer".to_string())
         }
-        ToolExchangeResolution::ConsumerDetached => {
-            Err("question exchange consumer detached".to_string())
-        }
-        ToolExchangeResolution::Failed { code, message } => {
+        ExchangeOutcome::ConsumerDetached => Err("question exchange consumer detached".to_string()),
+        ExchangeOutcome::Failed { code, message } => {
             Err(format!("question exchange failed ({code}): {message}"))
         }
     }
@@ -631,7 +621,7 @@ mod tests {
     fn question_exchange_defines_optional_and_required_no_consumer_outcomes() {
         let optional = outcome_request();
         let optional_outcome =
-            question_outcome_from_exchange(&optional, ToolExchangeResolution::NoCompatibleConsumer)
+            question_outcome_from_exchange(&optional, ExchangeOutcome::NoCompatibleConsumer)
                 .expect("optional question may continue unanswered");
         assert_eq!(optional_outcome.status, QuestionRequestStatus::Unanswered);
         assert!(
@@ -644,7 +634,7 @@ mod tests {
         let mut required = optional;
         required.questions[0].required = true;
         assert_eq!(
-            question_outcome_from_exchange(&required, ToolExchangeResolution::NoCompatibleConsumer,),
+            question_outcome_from_exchange(&required, ExchangeOutcome::NoCompatibleConsumer,),
             Err("required question has no compatible consumer".to_owned())
         );
     }
@@ -653,17 +643,17 @@ mod tests {
     fn question_exchange_preserves_cancellation_detach_and_failure_semantics() {
         let request = outcome_request();
         assert_eq!(
-            question_outcome_from_exchange(&request, ToolExchangeResolution::Cancelled),
+            question_outcome_from_exchange(&request, ExchangeOutcome::Cancelled),
             Err("question exchange cancelled".to_owned())
         );
         assert_eq!(
-            question_outcome_from_exchange(&request, ToolExchangeResolution::ConsumerDetached),
+            question_outcome_from_exchange(&request, ExchangeOutcome::ConsumerDetached),
             Err("question exchange consumer detached".to_owned())
         );
         assert_eq!(
             question_outcome_from_exchange(
                 &request,
-                ToolExchangeResolution::Failed {
+                ExchangeOutcome::Failed {
                     code: "route_failed".to_owned(),
                     message: "consumer unavailable".to_owned(),
                 },

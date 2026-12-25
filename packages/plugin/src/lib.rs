@@ -1605,7 +1605,7 @@ impl LoadedPlugin {
         // The caller's closure handles each event as it is emitted: no credit window.
         self.invoke_service_with_config(
             &self.config,
-            None,
+            shared_invocation_host::HostAuthority::default(),
             interface_id,
             operation,
             payload,
@@ -1620,7 +1620,7 @@ impl LoadedPlugin {
     fn invoke_service_with_config(
         &self,
         config: &ResolvedPluginConfig,
-        credentials: Option<SensitiveCredentialResolver>,
+        mut authority: shared_invocation_host::HostAuthority,
         interface_id: impl Into<String>,
         operation: impl Into<String>,
         payload: Vec<u8>,
@@ -1636,15 +1636,13 @@ impl LoadedPlugin {
         let operation = operation.into();
         // An offered resolver withholds the configured credentials either way;
         // only a plugin declaring invocation delivery may read through it.
-        let authority = shared_invocation_host::HostAuthority {
-            configured: self.configured_credentials(
-                config,
-                &interface_id,
-                &operation,
-                credentials.is_some(),
-            ),
-            credentials: self.manifest.admitted_credentials(credentials),
-        };
+        authority.configured = self.configured_credentials(
+            config,
+            &interface_id,
+            &operation,
+            authority.credentials.is_some(),
+        );
+        authority.credentials = self.manifest.admitted_credentials(authority.credentials);
         let context = NativeServiceContext {
             plugin_id: self.manifest.id.clone(),
             request: ServiceRequest {
@@ -2781,6 +2779,7 @@ enum InvocationBridgeHandler {
 #[derive(Clone)]
 pub struct PluginInvocationBridge {
     credentials: Option<SensitiveCredentialResolver>,
+    host: Option<Arc<dyn bcode_plugin_sdk::InvocationHost>>,
     handler: Arc<InvocationBridgeHandler>,
 }
 
@@ -2789,6 +2788,14 @@ impl PluginInvocationBridge {
     #[must_use]
     pub fn with_credentials(mut self, resolver: SensitiveCredentialResolver) -> Self {
         self.credentials = Some(resolver);
+        self
+    }
+
+    /// Answer the invocation's artifacts, input and exchanges with `host`. Without one it has
+    /// nowhere to store artifacts, no input and nobody to ask.
+    #[must_use]
+    pub fn with_host(mut self, host: Arc<dyn bcode_plugin_sdk::InvocationHost>) -> Self {
+        self.host = Some(host);
         self
     }
 
@@ -2816,6 +2823,7 @@ impl PluginInvocationBridge {
     ) -> Self {
         Self {
             credentials: None,
+            host: None,
             handler: Arc::new(InvocationBridgeHandler::Synchronous(Arc::new(handler))),
         }
     }
@@ -2838,6 +2846,7 @@ impl PluginInvocationBridge {
     {
         Self {
             credentials: None,
+            host: None,
             handler: Arc::new(InvocationBridgeHandler::Asynchronous(
                 bcode_plugin_sdk::AsyncServiceBridge::new(move |request, cancellation| {
                     let future = handler(request, cancellation);
@@ -5699,16 +5708,21 @@ fn execute_plugin_service_invocation(
         "plugin service invocation started"
     );
     let bridge = invocation.bridge.clone();
-    // The sensitive resolver is bound to this exact invocation and passed explicitly.
-    let credentials = bridge
+    // What the host grants is bound to this exact invocation and passed explicitly.
+    let authority = bridge
         .as_ref()
-        .and_then(|bridge| bridge.credentials.clone());
+        .map(|bridge| shared_invocation_host::HostAuthority {
+            credentials: bridge.credentials.clone(),
+            configured: None,
+            host: bridge.host.clone(),
+        })
+        .unwrap_or_default();
     let mut delivered_events = 0_u64;
     let capture = invocation.diagnostics.0.clone();
     let invoke = || {
         plugin.invoke_service_with_config(
             invocation.config.as_ref().unwrap_or(&plugin.config),
-            credentials,
+            authority,
             invocation.interface_id,
             invocation.operation,
             invocation.payload,
@@ -6685,8 +6699,8 @@ mod service_config_view_tests;
 mod tests {
     use super::*;
     use bcode_hello_plugin::contract::client::{
-        AbortProcessEndpoint, BridgeAllEndpoint, BridgeExchangeEndpoint, EmitEventEndpoint,
-        EmitFloodEndpoint, WaitCancelledEndpoint,
+        AbortProcessEndpoint, CallNestedServiceEndpoint, EmitEventEndpoint, EmitFloodEndpoint,
+        UseHostServicesEndpoint, WaitCancelledEndpoint,
     };
     use bcode_hello_plugin::contract::{FloodEvent, HelloEvent};
     static BLOCKED_BRIDGE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -8270,25 +8284,32 @@ library = "libexample_plugin.dylib"
             ["hello-event"]
         );
 
-        let response = plugin
-            .invoke_service_with_bridge(
-                "example-hello/v1",
-                "bridge-all",
-                hello_request::<BridgeAllEndpoint>(),
-                |_| {},
-                hello_bridge_response,
-                &bcode_plugin_sdk::ServiceCancellation::default(),
-            )
-            .expect("bridge invocation should complete");
-        let responses = decode_endpoint_service_response::<BridgeAllEndpoint>(&response)
-            .expect("bridge responses should decode")
-            .into_iter()
-            .map(|response| serde_json::from_value::<ServiceBridgeResponse>(response).unwrap())
-            .collect::<Vec<_>>();
-        assert!(matches!(responses[0], ServiceBridgeResponse::Exchange(_)));
-        assert!(matches!(responses[1], ServiceBridgeResponse::Input(_)));
-        assert!(matches!(responses[2], ServiceBridgeResponse::Service(_)));
-        assert!(matches!(responses[3], ServiceBridgeResponse::Artifact(_)));
+        let host = Arc::new(invocation_service_tests::TestHost::answering(
+            serde_json::json!({"answer": true}),
+        ));
+        let response = invocation_service_tests::invoke_with_host(
+            plugin,
+            ("example-hello/v1", "use-host-services"),
+            hello_request::<UseHostServicesEndpoint>(),
+            Arc::clone(&host) as Arc<dyn bcode_plugin_sdk::InvocationHost>,
+            hello_bridge_response,
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        )
+        .expect("host service invocation should complete");
+        let outcomes = decode_endpoint_service_response::<UseHostServicesEndpoint>(&response)
+            .expect("outcomes should decode");
+        assert_eq!(
+            outcomes[0],
+            serde_json::json!({"status": "responded", "payload": {"answer": true}})
+        );
+        assert_eq!(outcomes[1], serde_json::json!({"status": "closed"}));
+        assert!(matches!(
+            serde_json::from_value(outcomes[2].clone()).unwrap(),
+            ServiceBridgeResponse::Service(_)
+        ));
+        assert_eq!(outcomes[3]["status"], "written");
+        assert_eq!(outcomes[3]["byte_len"], 5);
+        assert_eq!(host.artifacts(), [("hello-artifact".to_owned(), 5)]);
 
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
         let task_plugin = Arc::clone(plugin);
@@ -8328,8 +8349,8 @@ library = "libexample_plugin.dylib"
         let task = std::thread::spawn(move || {
             task_plugin.invoke_service_with_bridge(
                 "example-hello/v1",
-                "bridge-exchange",
-                hello_request::<BridgeExchangeEndpoint>(),
+                "call-nested-service",
+                hello_request::<CallNestedServiceEndpoint>(),
                 |_| {},
                 |_, callback_cancellation| {
                     let _ = started_tx.send(());
@@ -8529,13 +8550,13 @@ library = "libexample_plugin.dylib"
         let observed = Arc::clone(&calls);
         let bridge = PluginInvocationBridge::new(move |request, cancellation| {
             assert!(!cancellation.is_cancelled());
-            let ServiceBridgeRequest::Exchange(request) = request else {
+            let ServiceBridgeRequest::InvokeService(request) = request else {
                 panic!("unexpected bridge operation")
             };
             assert_eq!(request.invocation_id, "hello-invocation");
             observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ServiceBridgeResponse::Exchange(
-                bcode_tool::ToolExchangeResolution::Responded {
+            Ok(ServiceBridgeResponse::Service(
+                bcode_tool::ToolInvocationServiceResolution::Responded {
                     payload: serde_json::json!({"authorized": true}),
                 },
             ))
@@ -8544,8 +8565,8 @@ library = "libexample_plugin.dylib"
             .invoke_service_response_with_bridge_scoped_cancellable(
                 "example.hello",
                 "example-hello/v1",
-                "bridge-exchange",
-                hello_request::<BridgeExchangeEndpoint>(),
+                "call-nested-service",
+                hello_request::<CallNestedServiceEndpoint>(),
                 PluginInvocationScope::Global,
                 Some(bridge),
                 Duration::from_secs(5),
@@ -8555,13 +8576,14 @@ library = "libexample_plugin.dylib"
             .unwrap();
         drop(runtime);
         let decoded: ServiceBridgeResponse = serde_json::from_value(
-            decode_endpoint_service_response::<BridgeExchangeEndpoint>(&response).unwrap(),
+            decode_endpoint_service_response::<CallNestedServiceEndpoint>(&response).unwrap(),
         )
         .unwrap();
         assert!(matches!(
             decoded,
-            ServiceBridgeResponse::Exchange(bcode_tool::ToolExchangeResolution::Responded { payload })
-                if payload == serde_json::json!({"authorized": true})
+            ServiceBridgeResponse::Service(
+                bcode_tool::ToolInvocationServiceResolution::Responded { payload },
+            ) if payload == serde_json::json!({"authorized": true})
         ));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -8591,8 +8613,8 @@ library = "libexample_plugin.dylib"
         let call = runtime.invoke_service_response_with_bridge_scoped_cancellable(
             "example.hello",
             "example-hello/v1",
-            "bridge-exchange",
-            hello_request::<BridgeExchangeEndpoint>(),
+            "call-nested-service",
+            hello_request::<CallNestedServiceEndpoint>(),
             PluginInvocationScope::Global,
             Some(bridge),
             Duration::from_secs(5),
@@ -9334,14 +9356,25 @@ library = "libexample_plugin.dylib"
     }
 
     /// Answer as a host that cannot leave a question open, so the tool asks and waits instead.
-    fn without_background_interactions(
-        request: &ServiceBridgeRequest,
-    ) -> Option<ServiceBridgeResponse> {
-        matches!(request, ServiceBridgeRequest::InvokeService(_)).then_some(
-            ServiceBridgeResponse::Service(
+    fn without_background_interactions() -> impl FnMut(
+        ServiceBridgeRequest,
+        bcode_plugin_sdk::ServiceCancellation,
+    ) -> Result<ServiceBridgeResponse, String>
+    + Send {
+        |request, _| {
+            assert!(matches!(request, ServiceBridgeRequest::InvokeService(_)));
+            Ok(ServiceBridgeResponse::Service(
                 bcode_tool::ToolInvocationServiceResolution::Unsupported,
-            ),
-        )
+            ))
+        }
+    }
+
+    /// The answer to the example question.
+    fn answered_yes() -> serde_json::Value {
+        serde_json::json!({
+            "status": "answered",
+            "questions": [{"question_index": 0, "selected": ["yes"]}]
+        })
     }
 
     fn assert_question_exchange_plugin(plugin: &LoadedPlugin) {
@@ -9359,46 +9392,29 @@ library = "libexample_plugin.dylib"
         };
         let request = bcode_plugin_sdk::tool_service::invoke_tool_request(request)
             .expect("question request encodes");
-        let mut requests = Vec::new();
-        let response = plugin
-            .invoke_service_with_bridge(
-                request.interface_id,
-                request.operation,
-                request.payload,
-                |_| {},
-                |request, _| {
-                    if let Some(response) = without_background_interactions(&request) {
-                        return Ok(response);
-                    }
-                    requests.push(request);
-                    Ok(ServiceBridgeResponse::Exchange(
-                        bcode_tool::ToolExchangeResolution::Responded {
-                            payload: serde_json::json!({
-                                "status": "answered",
-                                "questions": [{
-                                    "question_index": 0,
-                                    "selected": ["yes"]
-                                }]
-                            }),
-                        },
-                    ))
-                },
-                &bcode_plugin_sdk::ServiceCancellation::default(),
-            )
-            .expect("question service should invoke");
+        let host = Arc::new(invocation_service_tests::TestHost::answering(answered_yes()));
+        let response = invocation_service_tests::invoke_with_host(
+            plugin,
+            (&request.interface_id, &request.operation),
+            request.payload,
+            Arc::clone(&host) as Arc<dyn bcode_plugin_sdk::InvocationHost>,
+            without_background_interactions(),
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+        )
+        .expect("question service should invoke");
         let response = bcode_plugin_sdk::decode_endpoint_response::<
             bcode_tool::contract::client::InvokeToolEndpoint,
         >(&response)
         .expect("question response decodes");
 
         assert!(!response.is_error);
-        assert_eq!(requests.len(), 1);
-        assert!(matches!(
-            &requests[0],
-            ServiceBridgeRequest::Exchange(request)
-                if request.invocation_id == "question-call"
-                    && request.schema == "bcode.question.request"
-        ));
+        assert_eq!(
+            host.exchanges(),
+            [(
+                "question-call-question".to_owned(),
+                "bcode.question.request".to_owned()
+            )]
+        );
     }
 
     fn assert_pending_question_does_not_block_plugin_services(plugin: &Arc<LoadedPlugin>) {
@@ -9416,38 +9432,15 @@ library = "libexample_plugin.dylib"
         };
         let request = bcode_plugin_sdk::tool_service::invoke_tool_request(request)
             .expect("question request encodes");
-        let (bridge_started_tx, bridge_started_rx) = std::sync::mpsc::sync_channel(1);
-        let (answer_tx, answer_rx) = std::sync::mpsc::sync_channel(1);
+        let (host, bridge_started_rx, answer_tx) = invocation_service_tests::TestHost::waiting();
         let question_plugin = Arc::clone(plugin);
         let question = std::thread::spawn(move || {
-            question_plugin.invoke_service_with_bridge(
-                request.interface_id,
-                request.operation,
+            invocation_service_tests::invoke_with_host(
+                &question_plugin,
+                (&request.interface_id, &request.operation),
                 request.payload,
-                |_| {},
-                |request, _| {
-                    if let Some(response) = without_background_interactions(&request) {
-                        return Ok(response);
-                    }
-                    bridge_started_tx
-                        .send(())
-                        .expect("question bridge start should be observed");
-                    answer_rx
-                        .recv()
-                        .expect("question answer should be delivered");
-                    assert!(matches!(request, ServiceBridgeRequest::Exchange(_)));
-                    Ok(ServiceBridgeResponse::Exchange(
-                        bcode_tool::ToolExchangeResolution::Responded {
-                            payload: serde_json::json!({
-                                "status": "answered",
-                                "questions": [{
-                                    "question_index": 0,
-                                    "selected": ["yes"]
-                                }]
-                            }),
-                        },
-                    ))
-                },
+                Arc::new(host),
+                without_background_interactions(),
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
         });
@@ -9469,7 +9462,9 @@ library = "libexample_plugin.dylib"
         });
         let list_response = list_rx.recv_timeout(Duration::from_secs(1));
 
-        answer_tx.send(()).expect("question answer should send");
+        answer_tx
+            .send(answered_yes())
+            .expect("question answer should send");
         let question_response = question
             .join()
             .expect("question invocation thread should join")

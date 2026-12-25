@@ -1,3 +1,5 @@
+use bcode_plugin_sdk::InvocationHostPort;
+use bcode_plugin_sdk::definition::invocation_services::{Artifact, ArtifactOutcome};
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
@@ -66,21 +68,19 @@ impl<C: path_search::SearchClock + Default + 'static> bcode_tool::contract::v2::
         )
     }
 
-    fn invoke_tool(
+    async fn invoke_tool(
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
-    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
-        std::future::ready(
-            tool_service::invocation_context(
-                cx,
-                FILESYSTEM_PLUGIN_ID,
-                ServiceEventEmitter::from_tool_events(events),
-            )
-            .map(|context| invoke_tool(&context, &request)),
-        )
+    ) -> author::Result<ToolInvocationResponse> {
+        let context = tool_service::invocation_context(
+            cx,
+            FILESYSTEM_PLUGIN_ID,
+            ServiceEventEmitter::from_tool_events(events),
+        )?;
+        Ok(invoke_tool(&context, &request).await)
     }
 }
 
@@ -820,7 +820,7 @@ fn publish_filesystem_result_presentation(
     }
 }
 
-fn invoke_tool(
+async fn invoke_tool(
     context: &NativeServiceContext,
     request: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
@@ -845,7 +845,7 @@ fn invoke_tool(
         None
     };
     if request.name == "filesystem.multi_edit" {
-        return invoke_batch(context, request);
+        return invoke_batch(context, request).await;
     }
     let descriptor = match serde_json::from_value::<FilesystemPreparationDescriptor>(
         request.preparation_descriptor.clone(),
@@ -867,7 +867,7 @@ fn invoke_tool(
     }
     let cwd = descriptor.workspace_root.as_deref();
     let response = match request.name.as_str() {
-        "filesystem.read" => tool_read(arguments, cwd, &request.tool_call_id, &context.bridge),
+        "filesystem.read" => tool_read(arguments, cwd, &request.tool_call_id, &context.host).await,
         "filesystem.write" => tool_write(arguments, None, &request.tool_call_id),
         "filesystem.edit" => match batch_request::snapshot_limits(&context.config.config) {
             Ok(limits) => tool_edit(
@@ -917,7 +917,7 @@ fn invoke_tool(
     response
 }
 
-fn invoke_batch(
+async fn invoke_batch(
     context: &NativeServiceContext,
     request: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
@@ -934,62 +934,86 @@ fn invoke_batch(
     .and_then(|descriptor| {
         let limits = batch_request::snapshot_limits(&context.config.config)?;
         Ok((descriptor, limits))
-    })
-    .and_then(|(descriptor, limits)| {
-        batch_request::execute_with_changes(
-            &request.arguments,
-            &descriptor,
-            limits,
-            &|| context.cancellation.is_cancelled(),
-            &mut |index, old, new| {
-                retain_batch_change(context, &request.tool_call_id, index, old, new)
-            },
-        )
     });
+    let checked = match checked {
+        Ok((descriptor, limits)) => {
+            batch_request::execute_with_changes(
+                &request.arguments,
+                &descriptor,
+                limits,
+                &|| context.cancellation.is_cancelled(),
+                &RetainedChanges {
+                    host: &context.host,
+                    invocation_id: &request.tool_call_id,
+                },
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
     let response = batch_tool_response(checked, &request.tool_call_id);
     publish_filesystem_result_presentation(&mut presentation, &response);
     response
 }
 
-fn retain_batch_change(
-    context: &NativeServiceContext,
-    invocation_id: &str,
-    index: usize,
-    old: &str,
-    new: &str,
-) -> serde_json::Value {
-    // Each source is already bounded by the batch snapshot limits. Store raw UTF-8
-    // separately to avoid JSON escaping amplification and allow bounded text reads.
-    let mut references = serde_json::Map::new();
-    let diff = batch_request::retained_diff(old, new);
-    for (side, text) in [("old", old), ("new", new), ("diff", diff.as_str())] {
-        let value = retain_source_parts(text.as_bytes(), &mut |part, bytes| {
-            let response = context.bridge.request(&ServiceBridgeRequest::WriteArtifact(
-                bcode_tool::ToolArtifactWriteRequest {
-                    invocation_id: invocation_id.to_owned(),
-                    artifact_id: format!("{invocation_id}-batch-{index}-{side}-{part}"),
-                    content_type: "application/octet-stream".to_owned(),
-                    bytes: bytes.to_vec(),
-                    metadata: json!({"schema":"bcode.filesystem.change-source", "version":1, "file_index":index, "side":side}),
-                },
-            ));
-            match response {
-                Ok(ServiceBridgeResponse::Artifact(resolution)) => {
-                    retained_source_value(resolution)
-                }
-                _ => json!({"unavailable":true,"reason":"bridge_unavailable"}),
-            }
-        });
-        references.insert(side.to_owned(), value);
-    }
-    serde_json::Value::Object(references)
+/// Keeps the texts of changes too large for the outcome as artifacts of the invocation.
+struct RetainedChanges<'a> {
+    host: &'a InvocationHostPort,
+    invocation_id: &'a str,
 }
 
-fn retain_source_parts(
-    bytes: &[u8],
-    write: &mut impl FnMut(usize, &[u8]) -> serde_json::Value,
-) -> serde_json::Value {
-    let initial = write(0, bytes);
+impl batch_request::RetainChange for RetainedChanges<'_> {
+    async fn retain(&self, index: usize, old: &str, new: &str) -> serde_json::Value {
+        // Each source is already bounded by the batch snapshot limits. Store raw UTF-8
+        // separately to avoid JSON escaping amplification and allow bounded text reads.
+        let mut references = serde_json::Map::new();
+        let diff = batch_request::retained_diff(old, new);
+        for (side, text) in [("old", old), ("new", new), ("diff", diff.as_str())] {
+            let source = ChangeSource {
+                host: self.host,
+                artifact_id: format!("{}-batch-{index}-{side}", self.invocation_id),
+                metadata: json!({"schema":"bcode.filesystem.change-source", "version":1, "file_index":index, "side":side}),
+            };
+            let value = retain_source_parts(text.as_bytes(), &source).await;
+            references.insert(side.to_owned(), value);
+        }
+        serde_json::Value::Object(references)
+    }
+}
+
+/// Stores the parts of one source, and answers what became of each.
+trait SourceParts: Sync {
+    fn write(&self, part: usize, bytes: &[u8]) -> impl Future<Output = serde_json::Value> + Send;
+}
+
+/// One side of a change, stored with the host.
+struct ChangeSource<'a> {
+    host: &'a InvocationHostPort,
+    artifact_id: String,
+    metadata: serde_json::Value,
+}
+
+impl SourceParts for ChangeSource<'_> {
+    async fn write(&self, part: usize, bytes: &[u8]) -> serde_json::Value {
+        let written = self
+            .host
+            .write_artifact(Artifact {
+                artifact_id: format!("{}-{part}", self.artifact_id),
+                content_type: "application/octet-stream".to_owned(),
+                content: bytes.to_vec(),
+                metadata: self.metadata.clone(),
+                part: None,
+            })
+            .await;
+        written.map_or_else(
+            |_| json!({"unavailable":true,"reason":"bridge_unavailable"}),
+            retained_source_value,
+        )
+    }
+}
+
+async fn retain_source_parts(bytes: &[u8], source: &impl SourceParts) -> serde_json::Value {
+    let initial = source.write(0, bytes).await;
     if initial["reason"] != "size_limit" {
         return initial;
     }
@@ -1004,7 +1028,7 @@ fn retain_source_parts(
     }
     let mut parts = Vec::new();
     for (index, chunk) in bytes.chunks(limit).enumerate() {
-        let mut part = write(index + 1, chunk);
+        let mut part = source.write(index + 1, chunk).await;
         if part["unavailable"] == true {
             return part;
         }
@@ -1014,22 +1038,21 @@ fn retain_source_parts(
     json!({"version":1,"byte_len":bytes.len(),"parts":parts})
 }
 
-fn retained_source_value(resolution: bcode_tool::ToolArtifactWriteResolution) -> serde_json::Value {
-    use bcode_tool::ToolArtifactWriteResolution;
-    match resolution {
-        ToolArtifactWriteResolution::Written {
+fn retained_source_value(outcome: ArtifactOutcome) -> serde_json::Value {
+    match outcome {
+        ArtifactOutcome::Written {
             artifact_id,
             byte_len,
             reference,
         } => {
             json!({"artifact_id":artifact_id,"byte_len":byte_len,"reference":reference})
         }
-        ToolArtifactWriteResolution::TooLarge { max_bytes } => {
+        ArtifactOutcome::TooLarge { max_bytes } => {
             json!({"unavailable":true,"reason":"size_limit","max_bytes":max_bytes})
         }
-        ToolArtifactWriteResolution::Cancelled => json!({"unavailable":true,"reason":"cancelled"}),
+        ArtifactOutcome::Cancelled => json!({"unavailable":true,"reason":"cancelled"}),
         // Do not propagate arbitrary host diagnostics into public result metadata.
-        ToolArtifactWriteResolution::Failed { .. } => {
+        ArtifactOutcome::Failed { .. } | ArtifactOutcome::Held => {
             json!({"unavailable":true,"reason":"storage_failure"})
         }
     }
@@ -1105,34 +1128,37 @@ fn batch_outcome_artifact(tool_call_id: &str, outcome: serde_json::Value) -> Too
     }
 }
 
-fn tool_read(
+async fn tool_read(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
     tool_call_id: &str,
-    bridge: &ServiceBridge,
+    host: &InvocationHostPort,
 ) -> ToolInvocationResponse {
     match serde_json::from_value::<ReadRequest>(arguments) {
-        Ok(request) => read_path_for_tool(
-            &resolve_session_path(cwd, &request.path),
-            &request,
-            cwd.unwrap_or_else(|| Path::new(".")),
-            tool_call_id,
-            Some(bridge),
-        ),
+        Ok(request) => {
+            read_path_for_tool(
+                &resolve_session_path(cwd, &request.path),
+                &request,
+                cwd.unwrap_or_else(|| Path::new(".")),
+                tool_call_id,
+                host,
+            )
+            .await
+        }
         Err(error) => tool_json_error(&error),
     }
 }
 
-fn read_path_for_tool(
+async fn read_path_for_tool(
     path: &Path,
     request: &ReadRequest,
     working_directory: &Path,
     tool_call_id: &str,
-    bridge: Option<&ServiceBridge>,
+    host: &InvocationHostPort,
 ) -> ToolInvocationResponse {
     match image_file_metadata(path) {
         Ok(Some(image)) => {
-            image_tool_response(path, image, working_directory, tool_call_id, bridge)
+            image_tool_response(path, image, working_directory, tool_call_id, host).await
         }
         Ok(None) => match std::fs::read(path) {
             Ok(bytes) => text_tool_response(path, request, &bytes, working_directory, tool_call_id),
@@ -1426,37 +1452,31 @@ fn utf8_boundary_at_or_before_bytes(bytes: &[u8], mut index: usize) -> usize {
 }
 
 /// Store the image's bytes with the session, so a request can carry the picture itself.
-fn store_image(
+async fn store_image(
     path: &Path,
     image: &ImageFileMetadata,
     tool_call_id: &str,
-    bridge: Option<&ServiceBridge>,
+    host: &InvocationHostPort,
 ) -> Result<bcode_tool::ToolArtifactRef, String> {
-    let bridge = bridge
-        .filter(|bridge| bridge.is_available())
-        .ok_or_else(|| "this host does not store images".to_owned())?;
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let request = ServiceBridgeRequest::WriteArtifact(bcode_tool::ToolArtifactWriteRequest {
-        invocation_id: tool_call_id.to_owned(),
-        artifact_id: format!("{tool_call_id}-filesystem-image-bytes"),
-        content_type: image.mime_type.clone(),
-        bytes,
-        metadata: json!({
-            "width": image.width,
-            "height": image.height,
-            "source_path": path.display().to_string(),
-        }),
-    });
-    let resolution = match bridge.request(&request) {
-        Ok(ServiceBridgeResponse::Artifact(resolution)) => resolution,
-        Ok(_) => return Err("the host answered with something else".to_owned()),
-        Err(bcode_plugin_sdk::ServiceBridgeError::RequestTooLarge { .. }) => {
-            return Err("it is too large; read a smaller copy".to_owned());
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    match resolution {
-        bcode_tool::ToolArtifactWriteResolution::Written {
+    if !host.is_available() {
+        return Err("this host does not store images".to_owned());
+    }
+    let written = host
+        .write_artifact(Artifact {
+            artifact_id: format!("{tool_call_id}-filesystem-image-bytes"),
+            content_type: image.mime_type.clone(),
+            content: std::fs::read(path).map_err(|error| error.to_string())?,
+            metadata: json!({
+                "width": image.width,
+                "height": image.height,
+                "source_path": path.display().to_string(),
+            }),
+            part: None,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    match written {
+        ArtifactOutcome::Written {
             artifact_id,
             byte_len,
             reference,
@@ -1474,27 +1494,26 @@ fn store_image(
                 "height": image.height,
             })),
         }),
-        bcode_tool::ToolArtifactWriteResolution::TooLarge { max_bytes } => Err(format!(
+        ArtifactOutcome::TooLarge { max_bytes } => Err(format!(
             "it is larger than {max_bytes} bytes; read a smaller copy"
         )),
-        bcode_tool::ToolArtifactWriteResolution::Cancelled => {
-            Err("the read was cancelled".to_owned())
-        }
-        bcode_tool::ToolArtifactWriteResolution::Failed { message, .. } => Err(message),
+        ArtifactOutcome::Cancelled => Err("the read was cancelled".to_owned()),
+        ArtifactOutcome::Failed { message, .. } => Err(message),
+        ArtifactOutcome::Held => Err("the host stored only a part of it".to_owned()),
     }
 }
 
-fn image_tool_response(
+async fn image_tool_response(
     path: &Path,
     image: ImageFileMetadata,
     working_directory: &Path,
     tool_call_id: &str,
-    bridge: Option<&ServiceBridge>,
+    host: &InvocationHostPort,
 ) -> ToolInvocationResponse {
     let metadata = std::fs::metadata(path);
     let byte_len = metadata.as_ref().map_or(0, std::fs::Metadata::len);
     let mime_type = image.mime_type.clone();
-    let stored = store_image(path, &image, tool_call_id, bridge);
+    let stored = store_image(path, &image, tool_call_id, host).await;
     let outcome = match &stored {
         Ok(_) => {
             "The image is attached for visual inspection when the model accepts images.".to_owned()
@@ -3068,6 +3087,35 @@ mod tests {
             .push(payload.to_vec());
     }
 
+    /// The output of `work`, which waits for nothing: its host answers at once.
+    pub fn settled<T>(work: impl Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(work).poll(&mut context) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("the work waits"),
+        }
+    }
+
+    /// Source parts answered by a function.
+    struct Parts<F>(Mutex<F>);
+
+    impl<F: FnMut(usize, &[u8]) -> serde_json::Value + Send> super::SourceParts for Parts<F> {
+        fn write(
+            &self,
+            part: usize,
+            bytes: &[u8],
+        ) -> impl Future<Output = serde_json::Value> + Send {
+            std::future::ready(self.0.lock().expect("parts")(part, bytes))
+        }
+    }
+
+    fn retain_source_parts(
+        bytes: &[u8],
+        write: impl FnMut(usize, &[u8]) -> serde_json::Value + Send,
+    ) -> serde_json::Value {
+        settled(super::retain_source_parts(bytes, &Parts(Mutex::new(write))))
+    }
+
     fn invoke_tool_with_captured_presentations(
         tool_call_id: &str,
         name: &str,
@@ -3126,7 +3174,7 @@ mod tests {
             filesystem_policy_operation,
         )
         .expect("tool preparation");
-        let response = invoke_tool(
+        let response = settled(invoke_tool(
             &context,
             &ToolInvocationRequest {
                 tool_call_id: tool_call_id.to_owned(),
@@ -3134,7 +3182,7 @@ mod tests {
                 arguments,
                 preparation_descriptor: prepared.descriptor,
             },
-        );
+        ));
         let updates = updates
             .lock()
             .expect("updates")
@@ -3557,7 +3605,7 @@ mod tests {
             "size_limit",
         ] {
             let mut calls = Vec::new();
-            let result = super::retain_source_parts(b"abcdef", &mut |index, bytes| {
+            let result = retain_source_parts(b"abcdef", |index, bytes| {
                 calls.push((index, bytes.to_vec()));
                 match index {
                     0 => json!({"unavailable":true,"reason":"size_limit","max_bytes":2}),
@@ -3583,7 +3631,7 @@ mod tests {
         for limit in [json!(0), json!(1), json!(null), json!("invalid")] {
             let mut calls = 0;
             let failure = json!({"unavailable":true,"reason":"size_limit","max_bytes":limit});
-            let result = super::retain_source_parts(&[0; 65], &mut |_, _| {
+            let result = retain_source_parts(&[0; 65], |_, _| {
                 calls += 1;
                 failure.clone()
             });
@@ -3591,7 +3639,7 @@ mod tests {
             assert_eq!(result, failure);
         }
         let mut calls = 0;
-        let result = super::retain_source_parts(&[0; 64], &mut |index, bytes| {
+        let result = retain_source_parts(&[0; 64], |index, bytes| {
             calls += 1;
             if index == 0 {
                 json!({"unavailable":true,"reason":"size_limit","max_bytes":1})
@@ -3608,7 +3656,7 @@ mod tests {
     fn retained_sources_split_at_host_limit_without_losing_utf8_bytes() {
         let bytes = "🙂abc".repeat(10).into_bytes();
         let mut stored = Vec::new();
-        let retained = super::retain_source_parts(&bytes, &mut |index, part| {
+        let retained = retain_source_parts(&bytes, |index, part| {
             if part.len() > 5 {
                 return json!({"unavailable":true,"reason":"size_limit","max_bytes":5});
             }
@@ -3624,17 +3672,16 @@ mod tests {
 
     #[test]
     fn retained_source_failures_are_bounded_and_secret_safe() {
-        use bcode_tool::ToolArtifactWriteResolution;
         assert_eq!(
-            super::retained_source_value(ToolArtifactWriteResolution::TooLarge { max_bytes: 1024 }),
+            super::retained_source_value(ArtifactOutcome::TooLarge { max_bytes: 1024 }),
             json!({"unavailable":true,"reason":"size_limit","max_bytes":1024})
         );
         assert_eq!(
-            super::retained_source_value(ToolArtifactWriteResolution::Cancelled),
+            super::retained_source_value(ArtifactOutcome::Cancelled),
             json!({"unavailable":true,"reason":"cancelled"})
         );
         assert_eq!(
-            super::retained_source_value(ToolArtifactWriteResolution::Failed {
+            super::retained_source_value(ArtifactOutcome::Failed {
                 code: "private-code".to_owned(),
                 message: "secret".repeat(10000)
             }),
@@ -4058,7 +4105,7 @@ mod tests {
         let file = root.join("file.txt");
         std::fs::write(&file, "one\ntwo\nthree\nfour\n").expect("write file");
 
-        let response = read_path_for_tool(
+        let response = settled(read_path_for_tool(
             &file,
             &ReadRequest {
                 path: file.clone(),
@@ -4067,8 +4114,8 @@ mod tests {
             },
             &root,
             "test-read",
-            None,
-        );
+            &InvocationHostPort::default(),
+        ));
 
         assert!(!response.is_error);
         assert!(response.output.starts_with("two\nthree"));
@@ -4157,7 +4204,7 @@ mod tests {
         }
         std::fs::write(&file, bytes).expect("write image file");
 
-        let response = read_path_for_tool(
+        let response = settled(read_path_for_tool(
             &file,
             &ReadRequest {
                 path: file.clone(),
@@ -4166,8 +4213,8 @@ mod tests {
             },
             &root,
             "test-image",
-            None,
-        );
+            &InvocationHostPort::default(),
+        ));
 
         assert!(!response.is_error);
         assert!(response.output.contains("Read image file [image/png]"));

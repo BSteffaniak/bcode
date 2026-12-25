@@ -23,12 +23,18 @@ interface example-hello {
     /// Answer the message unchanged.
     command echo(message: string) -> string;
 
-    /// Ask the host one exchange and answer its resolution.
-    command bridge-exchange() -> json;
+    /// Ask the host one exchange and answer its outcome.
+    command ask-host() -> json;
 
-    /// Use every bridge operation of the invocation once and answer the host's
-    /// responses in order: exchange, input, nested service, artifact.
-    command bridge-all() -> list<json>;
+    /// Use every host service of the invocation once and answer the outcomes in order:
+    /// exchange, input, nested service, artifact.
+    command use-host-services() -> list<json>;
+
+    /// Call one nested service of the host and answer its response.
+    command call-nested-service() -> json;
+
+    /// Store an artifact of `byte_len` zero bytes with the host and answer the outcome.
+    command store-artifact(byte_len: u64) -> json;
 
     /// Emit one event, then answer `event-emitted`.
     command emit-event() -> string emits hello-event;

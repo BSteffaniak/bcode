@@ -1,6 +1,6 @@
 //! Retained exact-invocation product authority; no ambient or polling-thread binding.
 use bcode_plugin_sdk::definition::invocation_services::{
-    self, ConfiguredCredentials, ConfiguredName, HostAnswer,
+    self, Artifact, ConfiguredCredentials, ConfiguredName, Exchange, HostAnswer, InvocationServices,
 };
 use bcode_plugin_sdk::definition::{
     ProductHostOutcome, ProductInvocationSettings, invocation_host,
@@ -9,10 +9,14 @@ use bcode_plugin_sdk::{
     PluginCredentialError, PluginCredentialSelection, SensitiveCredential, ServiceBridgeRequest,
     ServiceBridgeResponse,
 };
-use bcode_tool::{ToolArtifactWriteRequest, ToolArtifactWriteResolution};
+use bcode_tool::{
+    ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolExchangeResolution,
+    ToolInvocationInputResolution,
+};
 use bmux_plugin_sdk::HostServiceDispatch;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use zeroize::Zeroize as _;
 
 /// Credentials one invocation may ask for, answered or refused.
@@ -35,6 +39,8 @@ pub struct HostAuthority {
     pub credentials: Option<crate::SensitiveCredentialResolver>,
     /// Answers reads of the credentials the plugin's configuration names; `None` refuses them.
     pub configured: Option<ConfiguredSource>,
+    /// Answers the invocation's artifacts, input and exchanges; `None` has none of them.
+    pub host: Option<Arc<dyn bcode_plugin_sdk::InvocationHost>>,
 }
 
 /// The credentials a plugin's own configuration names, resolved when they are read.
@@ -89,8 +95,13 @@ impl ConfiguredSource {
 pub struct InvocationDispatch {
     binding: Binding,
     partial: PartialArtifact,
-    host: Arc<AuthorizedHost>,
+    services: Arc<InvocationServices>,
 }
+
+/// A host without artifacts, input or anyone to ask.
+struct NoHost;
+
+impl bcode_plugin_sdk::InvocationHost for NoHost {}
 
 /// The asynchronous services of one invocation, within its authority.
 pub struct AuthorizedHost {
@@ -116,9 +127,28 @@ impl AuthorizedHost {
     fn admit_credential_read(&self) -> bool {
         self.credential_reads.fetch_add(1, Ordering::SeqCst) < MAX_CREDENTIAL_READS
     }
+
+    fn host(&self) -> &dyn bcode_plugin_sdk::InvocationHost {
+        self.authority.host.as_deref().unwrap_or(&NoHost)
+    }
 }
 
 impl bcode_plugin_sdk::InvocationHost for AuthorizedHost {
+    fn write_artifact(&self, artifact: Artifact) -> HostAnswer<ToolArtifactWriteResolution> {
+        self.host().write_artifact(artifact)
+    }
+
+    fn receive_input(
+        &self,
+        timeout: Option<Duration>,
+    ) -> HostAnswer<ToolInvocationInputResolution> {
+        self.host().receive_input(timeout)
+    }
+
+    fn exchange(&self, exchange: Exchange) -> HostAnswer<ToolExchangeResolution> {
+        self.host().exchange(exchange)
+    }
+
     fn credential(
         &self,
         selection: PluginCredentialSelection,
@@ -191,7 +221,10 @@ impl InvocationDispatch {
         Self {
             binding,
             partial: std::sync::Mutex::new(None),
-            host: Arc::new(AuthorizedHost::new(authority, cancellation)),
+            services: Arc::new(InvocationServices::new(Arc::new(AuthorizedHost::new(
+                authority,
+                cancellation,
+            )))),
         }
     }
 
@@ -250,7 +283,7 @@ impl HostServiceDispatch for InvocationDispatch {
     ) -> bmux_plugin_sdk::definition::PluginFuture<'static, bmux_plugin_sdk::Result<Vec<u8>>> {
         // Admission happens before scheduling, under the same runtime protocol as closure.
         let admission = self.admit(invocation, &request.as_request());
-        let host: Arc<dyn bcode_plugin_sdk::InvocationHost> = self.host.clone();
+        let services = Arc::clone(&self.services);
         let cancellation = self.binding.context.cancellation.clone();
         Box::pin(async move {
             let _admission = admission?;
@@ -262,7 +295,7 @@ impl HostServiceDispatch for InvocationDispatch {
             tokio::select! {
                 biased;
                 // A completed answer is authoritative even when cancellation arrived with it.
-                answer = invocation_services::serve(host, request) => answer,
+                answer = services.serve(request) => answer,
                 () = cancellation.cancelled() => {
                     Err(bmux_plugin_sdk::PluginError::InvocationCancelled)
                 }
@@ -870,7 +903,7 @@ mod tests {
                 binding,
                 HostAuthority {
                     credentials,
-                    configured: None,
+                    ..HostAuthority::default()
                 },
             )
         };
@@ -934,6 +967,170 @@ mod tests {
         for scope in [invocation, sibling] {
             scope.close().expect("close");
             scope.drain().await.expect("drain");
+            scope.finish().expect("finish");
+        }
+        activation.close().expect("close activation");
+        activation.drain().await.expect("drain activation");
+        activation.finish().expect("finish activation");
+        instance.close().expect("close instance");
+        instance.drain().await.expect("drain instance");
+        instance.finish().expect("finish instance");
+    }
+
+    /// Counts what reaches it.
+    #[derive(Default)]
+    struct Reached(AtomicUsize);
+
+    impl bcode_plugin_sdk::InvocationHost for Reached {
+        fn write_artifact(&self, _: Artifact) -> HostAnswer<ToolArtifactWriteResolution> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(ToolArtifactWriteResolution::Cancelled))
+        }
+        fn receive_input(&self, _: Option<Duration>) -> HostAnswer<ToolInvocationInputResolution> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(ToolInvocationInputResolution::TimedOut))
+        }
+        fn exchange(&self, _: Exchange) -> HostAnswer<ToolExchangeResolution> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(ToolExchangeResolution::TimedOut))
+        }
+    }
+
+    /// One well-formed call of each service the invocation's host answers.
+    fn hosted_calls(content: Vec<u8>) -> [bmux_plugin_sdk::HostServiceOwnedRequest; 3] {
+        use bcode_plugin_sdk::definition::invocation_services::ResponsePolicy;
+        use bcode_plugin_sdk::endpoint_request_payload as payload;
+        use invocation_host::{artifact_contract, exchange_contract, input_contract};
+        let call = |interface: &str, operation: &bmux_plugin_sdk::OperationId, payload| {
+            bmux_plugin_sdk::HostServiceOwnedRequest::new(
+                invocation_host::CAPABILITY,
+                bmux_plugin_sdk::ServiceKind::Command,
+                interface,
+                operation.as_str(),
+                payload,
+            )
+        };
+        [
+            call(
+                artifact_contract::INTERFACE_ID_STR,
+                &artifact_contract::OP_WRITE,
+                payload::<artifact_contract::client::WriteEndpoint>(
+                    &artifact_contract::client::WriteRequest {
+                        artifact: Artifact {
+                            artifact_id: "artifact".into(),
+                            content_type: "text/plain".into(),
+                            content,
+                            metadata: serde_json::Value::Null,
+                            part: None,
+                        },
+                    },
+                )
+                .expect("write frame"),
+            ),
+            call(
+                input_contract::INTERFACE_ID_STR,
+                &input_contract::OP_RECEIVE,
+                payload::<input_contract::client::ReceiveEndpoint>(
+                    &input_contract::client::ReceiveRequest { timeout_ms: None },
+                )
+                .expect("receive frame"),
+            ),
+            call(
+                exchange_contract::INTERFACE_ID_STR,
+                &exchange_contract::OP_REQUEST,
+                payload::<exchange_contract::client::RequestEndpoint>(
+                    &exchange_contract::client::RequestRequest {
+                        exchange: Exchange {
+                            exchange_id: "exchange".into(),
+                            producer_id: "test".into(),
+                            schema: "test".into(),
+                            schema_version: 1,
+                            payload: serde_json::Value::Null,
+                            response_policy: ResponsePolicy::Required,
+                        },
+                    },
+                )
+                .expect("exchange frame"),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn artifacts_input_and_exchanges_belong_to_their_own_live_invocation() {
+        let instance = bmux_plugin_runtime::InstanceScope::new(
+            bmux_plugin_runtime::PluginRuntimeScopeId::new(),
+        );
+        let activation = instance
+            .begin_activation(bmux_plugin_runtime::PluginConcurrencyConfig::Concurrent)
+            .expect("activation");
+        activation.mark_active().expect("active");
+        let invocation = activation.begin_invocation().expect("invocation");
+        let sibling = activation.begin_invocation().expect("sibling");
+        let reached = Arc::new(Reached::default());
+        let bound = |context: bcode_plugin_sdk::NativeServiceContext| {
+            let binding = dispatch(&invocation, context).binding;
+            let host = Arc::clone(&reached) as Arc<dyn bcode_plugin_sdk::InvocationHost>;
+            InvocationDispatch::new(
+                binding,
+                HostAuthority {
+                    host: Some(host),
+                    ..HostAuthority::default()
+                },
+            )
+        };
+        let own = context("own");
+        let cancellation = own.cancellation.clone();
+        let host = bound(own);
+        for call in hosted_calls(Vec::new()) {
+            assert!(
+                host.invoke_async(&sibling, call.clone()).await.is_err(),
+                "another invocation cannot use this one's {}",
+                call.interface
+            );
+            assert!(
+                host.invoke(&invocation, call.as_request()).is_err(),
+                "{} waits for the host, so it has no synchronous route",
+                call.interface
+            );
+            for malformed in ["read", "exchange", ""] {
+                let mut call = call.clone();
+                call.operation = malformed.into();
+                assert!(host.invoke_async(&invocation, call).await.is_err());
+            }
+            let mut foreign = call.clone();
+            foreign.capability = "bcode.other".into();
+            assert!(host.invoke_async(&invocation, foreign).await.is_err());
+        }
+        let [oversized, ..] =
+            hosted_calls(vec![0; bcode_plugin_sdk::SERVICE_BRIDGE_MAX_REQUEST_BYTES]);
+        assert!(
+            host.invoke_async(&invocation, oversized).await.is_err(),
+            "one call carries at most the request bound"
+        );
+        assert_eq!(reached.0.load(Ordering::SeqCst), 0);
+
+        for (count, call) in hosted_calls(Vec::new()).into_iter().enumerate() {
+            host.invoke_async(&invocation, call).await.expect("answer");
+            assert_eq!(reached.0.load(Ordering::SeqCst), count + 1);
+        }
+
+        cancellation.cancel();
+        for call in hosted_calls(Vec::new()) {
+            assert!(matches!(
+                host.invoke_async(&invocation, call).await,
+                Err(bmux_plugin_sdk::PluginError::InvocationCancelled)
+            ));
+        }
+        let host = bound(context("ended"));
+        for scope in [&invocation, &sibling] {
+            scope.close().expect("close");
+            scope.drain().await.expect("drain");
+        }
+        for call in hosted_calls(Vec::new()) {
+            assert!(host.invoke_async(&invocation, call).await.is_err());
+        }
+        assert_eq!(reached.0.load(Ordering::SeqCst), 3);
+        for scope in [invocation, sibling] {
             scope.finish().expect("finish");
         }
         activation.close().expect("close activation");

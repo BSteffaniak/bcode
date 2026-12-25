@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::PRODUCT_EVENT_KIND;
+use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, ResponsePolicy};
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::tui_visual::{self, contract as visual};
 use bcode_plugin_sdk::{
@@ -54,7 +55,7 @@ const CANCELLATION_WAIT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct HelloPlugin {
     event_count: AtomicU64,
-    /// Runs the operations that block on the host's answer.
+    /// Runs the calls that block on the host's answer.
     runtime: RetainedRuntime,
     /// Host services that outlived the call they belong to.
     kept_host: Mutex<Option<InvocationHostPort>>,
@@ -100,24 +101,81 @@ impl HelloPlugin {
         std::future::ready(counted)
     }
 
-    /// Make `requests` of the host in order. Each blocks until the host answers, so they run
-    /// on the plugin's own runtime, never on the host's executor.
-    async fn ask_host(
+    /// Use every host service of the invocation once, in order.
+    async fn use_every_host_service(
         &self,
         context: NativeServiceContext,
-        requests: Vec<ServiceBridgeRequest>,
-    ) -> author::Result<Vec<ServiceBridgeResponse>> {
-        self.runtime
-            .run_blocking(move || {
-                requests
-                    .iter()
-                    .map(|request| context.bridge.request(request))
-                    .collect::<Result<Vec<_>, _>>()
-            })
+        invocation_id: String,
+    ) -> author::Result<Vec<serde_json::Value>> {
+        let host = &context.host;
+        let exchange = ask(host).await?;
+        let input = host.receive_input(None).await.map_err(host_failed)?;
+        let nested = self
+            .nested_service(context.bridge.clone(), invocation_id)
+            .await?;
+        let artifact = store(host, b"hello".to_vec()).await?;
+        Ok(vec![exchange, outcome_json(&input)?, nested, artifact])
+    }
+
+    /// Call a service of the host. The call blocks until the host answers, so it runs on the
+    /// plugin's own runtime, never on the thread that polls this plugin.
+    async fn nested_service(
+        &self,
+        bridge: ServiceBridge,
+        invocation_id: String,
+    ) -> author::Result<serde_json::Value> {
+        let request =
+            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
+                invocation_id,
+                request_id: "hello-service".to_owned(),
+                route_id: None,
+                interface_id: "example.nested/v1".to_owned(),
+                operation: "run".to_owned(),
+                payload: serde_json::Value::Null,
+            });
+        let response = self
+            .runtime
+            .run_blocking(move || bridge.request(&request))
             .await
             .map_err(|error| author::Error::service("unavailable", error.to_string()))?
-            .map_err(|error| author::Error::service("bridge_failed", error.to_string()))
+            .map_err(|error| author::Error::service("bridge_failed", error.to_string()))?;
+        outcome_json(&response)
     }
+}
+
+/// Ask the example exchange.
+async fn ask(host: &InvocationHostPort) -> author::Result<serde_json::Value> {
+    let outcome = host
+        .exchange(Exchange {
+            exchange_id: "hello-exchange".to_owned(),
+            producer_id: PLUGIN_ID.to_owned(),
+            schema: "example.hello.exchange".to_owned(),
+            schema_version: 1,
+            payload: serde_json::Value::Null,
+            response_policy: ResponsePolicy::Required,
+        })
+        .await
+        .map_err(host_failed)?;
+    outcome_json(&outcome)
+}
+
+/// Store the example artifact with `content`.
+async fn store(host: &InvocationHostPort, content: Vec<u8>) -> author::Result<serde_json::Value> {
+    let outcome = host
+        .write_artifact(Artifact {
+            artifact_id: "hello-artifact".to_owned(),
+            content_type: "text/plain".to_owned(),
+            content,
+            metadata: serde_json::Value::Null,
+            part: None,
+        })
+        .await
+        .map_err(host_failed)?;
+    outcome_json(&outcome)
+}
+
+fn host_failed(error: impl std::fmt::Display) -> author::Error {
+    author::Error::service("host_failed", error.to_string())
 }
 
 /// The product service context of the example operation `cx` serves.
@@ -147,9 +205,9 @@ async fn credential_delivered(host: &InvocationHostPort) -> bool {
     host.credential(&selection).await.is_ok()
 }
 
-fn response_json(response: &ServiceBridgeResponse) -> author::Result<serde_json::Value> {
-    serde_json::to_value(response)
-        .map_err(|error| author::Error::service("bridge_response_encode_failed", error.to_string()))
+fn outcome_json(outcome: &impl serde::Serialize) -> author::Result<serde_json::Value> {
+    serde_json::to_value(outcome)
+        .map_err(|error| author::Error::service("outcome_encode_failed", error.to_string()))
 }
 
 impl contract::v1::ExampleHello for HelloPlugin {
@@ -161,20 +219,26 @@ impl contract::v1::ExampleHello for HelloPlugin {
         std::future::ready(Ok(message))
     }
 
-    async fn bridge_exchange(&self, cx: &Call) -> author::Result<serde_json::Value> {
-        let context = service_context(cx, &contract::OP_BRIDGE_EXCHANGE)?;
-        let [exchange, ..] = bridge_requests("hello-invocation");
-        let responses = self.ask_host(context, vec![exchange]).await?;
-        response_json(&responses[0])
+    async fn ask_host(&self, cx: &Call) -> author::Result<serde_json::Value> {
+        ask(&service_context(cx, &contract::OP_ASK_HOST)?.host).await
     }
 
-    async fn bridge_all(&self, cx: &Call) -> author::Result<Vec<serde_json::Value>> {
-        let context = service_context(cx, &contract::OP_BRIDGE_ALL)?;
-        self.ask_host(context, bridge_requests("hello-invocation").into())
-            .await?
-            .iter()
-            .map(response_json)
-            .collect()
+    async fn use_host_services(&self, cx: &Call) -> author::Result<Vec<serde_json::Value>> {
+        let context = service_context(cx, &contract::OP_USE_HOST_SERVICES)?;
+        self.use_every_host_service(context, "hello-invocation".to_owned())
+            .await
+    }
+
+    async fn call_nested_service(&self, cx: &Call) -> author::Result<serde_json::Value> {
+        let context = service_context(cx, &contract::OP_CALL_NESTED_SERVICE)?;
+        self.nested_service(context.bridge, "hello-invocation".to_owned())
+            .await
+    }
+
+    async fn store_artifact(&self, cx: &Call, byte_len: u64) -> author::Result<serde_json::Value> {
+        let context = service_context(cx, &contract::OP_STORE_ARTIFACT)?;
+        let length = usize::try_from(byte_len).map_err(host_failed)?;
+        store(&context.host, vec![0; length]).await
     }
 
     async fn emit_event(
@@ -281,7 +345,7 @@ impl contract::v1::ExampleHello for HelloPlugin {
     }
 }
 
-/// One tool, which uses every bridge operation of its invocation.
+/// One tool, which uses every host service of its invocation.
 impl bcode_tool::contract::v2::Tool for HelloPlugin {
     fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
         std::future::ready(Ok(ToolList::with_runtime_stable_discovery(
@@ -320,7 +384,7 @@ impl bcode_tool::contract::v2::Tool for HelloPlugin {
             PLUGIN_ID,
             ServiceEventEmitter::from_tool_events(events),
         )?;
-        self.ask_host(context, bridge_requests(&request.tool_call_id).into())
+        self.use_every_host_service(context, request.tool_call_id.clone())
             .await?;
         Ok(ToolInvocationResponse {
             output: request.tool_call_id,
@@ -381,39 +445,6 @@ impl activation::point::Behavior for HelloPlugin {
     ) -> impl Future<Output = author::Result<activation::ActivationContributions>> + Send {
         std::future::ready(activation::contributions(&[], &[hello_auth_provider()]))
     }
-}
-
-fn bridge_requests(invocation_id: &str) -> [ServiceBridgeRequest; 4] {
-    [
-        ServiceBridgeRequest::Exchange(bcode_tool::ToolExchangeRequest {
-            invocation_id: invocation_id.to_string(),
-            exchange_id: "hello-exchange".to_string(),
-            producer_id: "example.hello".to_string(),
-            schema: "example.hello.exchange".to_string(),
-            schema_version: 1,
-            payload: serde_json::Value::Null,
-            response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
-        }),
-        ServiceBridgeRequest::ReceiveInput {
-            invocation_id: invocation_id.to_string(),
-            timeout_ms: None,
-        },
-        ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-            invocation_id: invocation_id.to_string(),
-            request_id: "hello-service".to_string(),
-            route_id: None,
-            interface_id: "example.nested/v1".to_string(),
-            operation: "run".to_string(),
-            payload: serde_json::Value::Null,
-        }),
-        ServiceBridgeRequest::WriteArtifact(bcode_tool::ToolArtifactWriteRequest {
-            invocation_id: invocation_id.to_string(),
-            artifact_id: "hello-artifact".to_string(),
-            content_type: "text/plain".to_string(),
-            bytes: b"hello".to_vec(),
-            metadata: serde_json::Value::Null,
-        }),
-    ]
 }
 
 fn hello_bridge_definition() -> bcode_tool::ToolDefinition {

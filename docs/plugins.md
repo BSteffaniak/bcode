@@ -144,14 +144,17 @@ Plugin implementations consume semantic credentials through the invocation conte
 constructing host secret keys or opening the vault:
 
 ```rust
-let api_key = context
-    .credentials()
-    .require("example-provider", "api_key")?;
+let credentials = context
+    .host
+    .configured_credentials([("example-provider", "api_key")])
+    .await?;
+let api_key = credentials.get("example-provider", "api_key");
 ```
 
 The provider and credential IDs come from the plugin's registered auth contribution. The host binds
 plugin ownership from the loaded plugin identity, so plugin code never supplies an owner ID, vault
-path, storage profile, or backend key. Missing-credential errors are intentionally secret-safe.
+path, storage profile, or backend key. A credential that is not configured is absent; errors are
+intentionally secret-safe.
 
 Native plugins remain trusted in-process code; this API enforces Bcode's supported ownership and
 custody architecture rather than claiming adversarial sandbox isolation.

@@ -140,7 +140,7 @@ Credential values are accepted only through hidden host prompts or successful te
 
 Plaintext values must not be copied into TOML, runtime JSON, diagnostics, flow state, command arguments, snapshots, or logs. Runtime metadata stores storage keys and profile locations only. Device sealing is host-owned policy and is enforced during mutation.
 
-At invocation time, the host resolves the selected profile and supplies only the credentials declared by the owning method. Normalized application/provider contexts receive canonical credential IDs; unrelated plugins and providers do not receive those values. Plugin code should use `NativeServiceContext::credentials()` and then `get(provider_id, credential_id)` or `require(provider_id, credential_id)`; it must not enumerate the raw secret map or construct host storage keys.
+At invocation time, the host resolves the selected profile and supplies only the credentials declared by the owning method. Normalized application/provider contexts receive canonical credential IDs; unrelated plugins and providers do not receive those values. Plugin code asks for them when it needs them, with `NativeServiceContext::host.configured_credentials([(provider_id, credential_id)])`, and never constructs host storage keys. The plugin's settings carry no secret.
 
 A plugin whose manifest declares `credential_delivery = "invocation"` (the default is
 `"configuration"`) never receives the configuration secret map. It reads credentials only through

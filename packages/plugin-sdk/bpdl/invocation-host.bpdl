@@ -87,6 +87,176 @@ interface invocation-settings {
     command read() -> settings;
 }
 
+/// Artifacts the admitted invocation keeps with its host. The host waits for storage, so a
+/// write is answered on the asynchronous route only.
+@capability(PRODUCT)
+@interface-version(1)
+interface invocation-artifacts {
+    /// Which piece of an artifact too large for one call this is.
+    @strict
+    record artifact-part {
+        /// Zero-based position. Pieces arrive in order.
+        index: u32,
+        /// Whether this piece completes the artifact.
+        last: bool,
+    }
+
+    /// One artifact, or one piece of it.
+    @strict
+    record artifact {
+        /// The producer's name for it, unique within the invocation.
+        artifact_id: string,
+        /// Media type.
+        content_type: string,
+        /// The content.
+        content: bytes,
+        /// What the producer records about it.
+        metadata: json,
+        /// Set when the content is a piece.
+        part: artifact-part?,
+    }
+
+    /// What became of a write.
+    @tag("status")
+    variant artifact-outcome {
+        /// The complete artifact is stored.
+        written {
+            /// The producer's name for it.
+            artifact_id: string,
+            /// Its size.
+            byte_len: u64,
+            /// The host's opaque reference to it.
+            reference: json,
+        },
+        /// The piece is held; the artifact is not stored before the last one.
+        held,
+        /// The invocation or turn was cancelled.
+        cancelled,
+        /// The artifact is larger than the host stores.
+        too_large {
+            /// The host's bound.
+            max_bytes: u64,
+        },
+        /// The host could not store it.
+        failed {
+            /// Stable reason.
+            code: string,
+            /// Diagnostic.
+            message: string,
+        },
+    }
+
+    /// Store `artifact`. The pieces of one artifact come one after another, with no other write
+    /// between them.
+    command write(artifact: artifact) -> artifact-outcome;
+}
+
+/// Input sent to the admitted invocation without being asked for. Answered on the
+/// asynchronous route only.
+@capability(PRODUCT)
+@interface-version(1)
+interface invocation-input {
+    /// One input.
+    @strict
+    record input {
+        /// The sender's name for it.
+        input_id: string,
+        /// Who owns the payload's schema.
+        producer_id: string,
+        /// The payload's schema.
+        schema: string,
+        /// Version of the schema.
+        schema_version: u32,
+        /// The input.
+        payload: json,
+    }
+
+    /// How a wait for input ended.
+    @tag("status")
+    variant input-outcome {
+        /// An input arrived.
+        received {
+            /// The input.
+            input: input,
+        },
+        /// The invocation or turn was cancelled.
+        cancelled,
+        /// The wait ended without an input.
+        timed_out,
+        /// Nobody can send this invocation input any more.
+        closed,
+        /// The host could not deliver input.
+        failed {
+            /// Stable reason.
+            code: string,
+            /// Diagnostic.
+            message: string,
+        },
+    }
+
+    /// Wait for the next input, at most `timeout_ms` milliseconds.
+    command receive(timeout_ms: u64?) -> input-outcome;
+}
+
+/// Questions the admitted invocation asks a person or client. Answered on the asynchronous
+/// route only.
+@capability(PRODUCT)
+@interface-version(1)
+interface invocation-exchange {
+    /// Whether the invocation can go on without an answer.
+    enum response-policy {
+        /// It cannot.
+        required,
+        /// It can.
+        optional,
+    }
+
+    /// One question.
+    @strict
+    record exchange {
+        /// The producer's name for it, unique within the invocation.
+        exchange_id: string,
+        /// Who owns the payload's schema.
+        producer_id: string,
+        /// Schema of the payload and of its answer.
+        schema: string,
+        /// Version of the schema.
+        schema_version: u32,
+        /// The question.
+        payload: json,
+        /// Whether it needs an answer.
+        response_policy: response-policy,
+    }
+
+    /// How a question ended.
+    @tag("status")
+    variant exchange-outcome {
+        /// Someone answered.
+        responded {
+            /// The answer.
+            payload: json,
+        },
+        /// The invocation or turn was cancelled.
+        cancelled,
+        /// The time to answer passed.
+        timed_out,
+        /// Nobody attached understands the schema.
+        no_compatible_consumer,
+        /// Whoever was asked left without answering.
+        consumer_detached,
+        /// The host could not ask.
+        failed {
+            /// Stable reason.
+            code: string,
+            /// Diagnostic.
+            message: string,
+        },
+    }
+
+    /// Ask `exchange` and wait for its end.
+    command request(exchange: exchange) -> exchange-outcome;
+}
+
 /// Exact host-admitted credentials for the admitted invocation, read one selection at a
 /// time. A plugin that declares invocation credential delivery reads selections the host
 /// granted this invocation; any other plugin reads the credentials its own configuration

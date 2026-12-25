@@ -1,12 +1,160 @@
 //! The asynchronous services of one invocation, called by a bundled and a packaged plugin.
 use super::*;
 use bcode_hello_plugin::contract::{self, client};
-use bcode_plugin_sdk::{SensitiveCredential, ServiceCancellation};
+use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, HostAnswer};
+use bcode_plugin_sdk::{
+    InvocationHost, SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES, SensitiveCredential,
+    ServiceCancellation,
+};
+use bcode_tool::{ToolArtifactWriteResolution, ToolExchangeResolution};
 use bmux_plugin_sdk::TypedServiceEndpoint;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use tokio::sync::oneshot;
 
 const SECRET: &str = "granted-secret";
 const PROMPT: Duration = Duration::from_secs(5);
+
+/// A host that answers every exchange alike, stores every artifact and has no input.
+pub struct TestHost {
+    answer: Mutex<ExchangeAnswer>,
+    exchanges: Mutex<Vec<(String, String)>>,
+    artifacts: Mutex<Vec<(String, usize)>>,
+}
+
+enum ExchangeAnswer {
+    Now(serde_json::Value),
+    /// Tells that it was asked, then waits for the answer.
+    Later(
+        std::sync::mpsc::Sender<()>,
+        Option<oneshot::Receiver<serde_json::Value>>,
+    ),
+}
+
+impl TestHost {
+    fn new(answer: ExchangeAnswer) -> Self {
+        Self {
+            answer: Mutex::new(answer),
+            exchanges: Mutex::default(),
+            artifacts: Mutex::default(),
+        }
+    }
+
+    pub fn answering(payload: serde_json::Value) -> Self {
+        Self::new(ExchangeAnswer::Now(payload))
+    }
+
+    /// A host whose first exchange waits: when it is asked, and where its answer goes.
+    pub fn waiting() -> (
+        Self,
+        std::sync::mpsc::Receiver<()>,
+        oneshot::Sender<serde_json::Value>,
+    ) {
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        let (answer, answered) = oneshot::channel();
+        let host = Self::new(ExchangeAnswer::Later(asked, Some(answered)));
+        (host, was_asked, answer)
+    }
+
+    /// The identity and schema of every exchange asked.
+    pub fn exchanges(&self) -> Vec<(String, String)> {
+        self.exchanges.lock().expect("exchanges").clone()
+    }
+
+    /// The identity and size of every artifact stored.
+    pub fn artifacts(&self) -> Vec<(String, usize)> {
+        self.artifacts.lock().expect("artifacts").clone()
+    }
+}
+
+impl InvocationHost for TestHost {
+    fn write_artifact(&self, artifact: Artifact) -> HostAnswer<ToolArtifactWriteResolution> {
+        let byte_len = artifact.content.len();
+        self.artifacts
+            .lock()
+            .expect("artifacts")
+            .push((artifact.artifact_id.clone(), byte_len));
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            ToolArtifactWriteResolution::Written {
+                artifact_id: artifact.artifact_id,
+                byte_len: byte_len as u64,
+                reference: serde_json::json!({"stored": true}),
+            }
+        })
+    }
+
+    fn exchange(&self, exchange: Exchange) -> HostAnswer<ToolExchangeResolution> {
+        self.exchanges
+            .lock()
+            .expect("exchanges")
+            .push((exchange.exchange_id, exchange.schema));
+        let answer = match &mut *self.answer.lock().expect("answer") {
+            ExchangeAnswer::Now(payload) => Ok(payload.clone()),
+            ExchangeAnswer::Later(asked, answer) => {
+                asked.send(()).expect("the test waits");
+                Err(answer.take().expect("one exchange"))
+            }
+        };
+        Box::pin(async move {
+            let payload = match answer {
+                Ok(payload) => payload,
+                Err(answer) => match answer.await {
+                    Ok(payload) => payload,
+                    Err(_) => return ToolExchangeResolution::ConsumerDetached,
+                },
+            };
+            ToolExchangeResolution::Responded { payload }
+        })
+    }
+}
+
+/// Call an operation, named by interface and operation, of an invocation that `host` serves.
+pub fn invoke_with_host(
+    plugin: &LoadedPlugin,
+    (interface, operation): (&str, &str),
+    payload: Vec<u8>,
+    host: Arc<dyn InvocationHost>,
+    on_bridge: impl FnMut(
+        ServiceBridgeRequest,
+        ServiceCancellation,
+    ) -> Result<ServiceBridgeResponse, String>,
+    cancellation: &ServiceCancellation,
+) -> Result<ServiceResponse, PluginLoadError> {
+    plugin.invoke_service_with_config(
+        &plugin.config,
+        shared_invocation_host::HostAuthority {
+            host: Some(host),
+            ..Default::default()
+        },
+        interface,
+        operation,
+        payload,
+        None,
+        |_| {},
+        on_bridge,
+        cancellation,
+    )
+}
+
+/// Call one operation of the hello example in an invocation that `host` serves.
+fn call_hosted<E: TypedServiceEndpoint>(
+    plugin: &LoadedPlugin,
+    request: &E::Request,
+    host: Arc<dyn InvocationHost>,
+    cancellation: &ServiceCancellation,
+) -> E::Response {
+    let response = invoke_with_host(
+        plugin,
+        (contract::INTERFACE_ID_STR, E::OPERATION.as_str()),
+        bcode_plugin_sdk::endpoint_request_payload::<E>(request).expect("request encodes"),
+        host,
+        |_, _| Err("no bridge operation is expected".to_owned()),
+        cancellation,
+    )
+    .expect("the invocation settles");
+    decode_endpoint_service_response::<E>(&response).expect("a typed answer")
+}
 
 /// Call one operation of the hello example with `credentials` offered to the call.
 fn call<E: TypedServiceEndpoint>(
@@ -27,10 +175,14 @@ fn call_with<E: TypedServiceEndpoint>(
     cancellation: &ServiceCancellation,
 ) -> E::Response {
     let mut events = Vec::new();
+    let authority = shared_invocation_host::HostAuthority {
+        credentials,
+        ..Default::default()
+    };
     let response = plugin
         .invoke_service_with_config(
             config,
-            credentials,
+            authority,
             contract::INTERFACE_ID_STR,
             E::OPERATION,
             bcode_plugin_sdk::endpoint_request_payload::<E>(request).expect("request encodes"),
@@ -208,7 +360,107 @@ fn assert_configured_credentials(plugin: &LoadedPlugin) {
     );
 }
 
+/// An artifact arrives whole however many calls carry it, and never above the bound.
+fn assert_artifacts_are_joined_and_bounded(plugin: &LoadedPlugin) {
+    let host = Arc::new(TestHost::answering(serde_json::Value::Null));
+    let store = |byte_len: usize| {
+        call_hosted::<client::StoreArtifactEndpoint>(
+            plugin,
+            &client::StoreArtifactRequest {
+                byte_len: byte_len as u64,
+            },
+            Arc::clone(&host) as Arc<dyn InvocationHost>,
+            &ServiceCancellation::default(),
+        )
+    };
+    let most = SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES;
+    for byte_len in [0, 1_500_000, most] {
+        assert_eq!(
+            store(byte_len),
+            serde_json::json!({
+                "status": "written",
+                "artifact_id": "hello-artifact",
+                "byte_len": byte_len,
+                "reference": {"stored": true},
+            })
+        );
+    }
+    assert_eq!(
+        store(most + 1),
+        serde_json::json!({"status": "too_large", "max_bytes": most})
+    );
+    let stored = |byte_len| ("hello-artifact".to_owned(), byte_len);
+    assert_eq!(
+        host.artifacts(),
+        [stored(0), stored(1_500_000), stored(most)]
+    );
+}
+
+/// An invocation nobody hosts has nobody to ask and nowhere to store anything.
+fn assert_an_invocation_without_a_host_is_told_so(plugin: &LoadedPlugin) {
+    let live = ServiceCancellation::default();
+    let asked = call_with::<client::AskHostEndpoint>(plugin, &plugin.config, &(), None, &live);
+    assert_eq!(
+        asked,
+        serde_json::json!({"status": "no_compatible_consumer"})
+    );
+    let request = client::StoreArtifactRequest { byte_len: 1 };
+    let stored =
+        call_with::<client::StoreArtifactEndpoint>(plugin, &plugin.config, &request, None, &live);
+    assert_eq!(stored["status"], "failed");
+    assert_eq!(stored["code"], "unsupported");
+}
+
+/// Cancellation ends a wait for an answer that never comes.
+fn assert_cancellation_ends_an_exchange(plugin: &LoadedPlugin) {
+    let (host, asked, answer) = TestHost::waiting();
+    let cancellation = ServiceCancellation::default();
+    let outcome = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            call_hosted::<client::AskHostEndpoint>(plugin, &(), Arc::new(host), &cancellation)
+        });
+        asked.recv_timeout(PROMPT).expect("the host was asked");
+        cancellation.cancel();
+        waiting.join().expect("the call returns")
+    });
+    assert_eq!(outcome, serde_json::json!({"status": "cancelled"}));
+    assert!(answer.is_closed(), "the host's work ends with the call");
+}
+
+/// Two live invocations of one plugin each reach their own host only.
+fn assert_live_invocations_do_not_share_a_host(plugin: &LoadedPlugin) {
+    let (first, asked, answer) = TestHost::waiting();
+    let first = Arc::new(first);
+    let live = ServiceCancellation::default();
+    let outcome = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let host = Arc::clone(&first) as Arc<dyn InvocationHost>;
+            call_hosted::<client::AskHostEndpoint>(plugin, &(), host, &live)
+        });
+        asked.recv_timeout(PROMPT).expect("the first host is asked");
+        let second = Arc::new(TestHost::answering(serde_json::json!("second")));
+        let host = Arc::clone(&second) as Arc<dyn InvocationHost>;
+        let outcome = call_hosted::<client::AskHostEndpoint>(plugin, &(), Arc::clone(&host), &live);
+        assert_eq!(outcome["payload"], "second");
+        let request = client::StoreArtifactRequest { byte_len: 3 };
+        call_hosted::<client::StoreArtifactEndpoint>(plugin, &request, host, &live);
+        assert_eq!(second.artifacts().len(), 1);
+        assert_eq!(second.exchanges().len(), 1);
+        answer
+            .send(serde_json::json!("first"))
+            .expect("the first exchange is still open");
+        waiting.join().expect("the call returns")
+    });
+    assert_eq!(outcome["payload"], "first");
+    assert_eq!(first.artifacts(), []);
+    assert_eq!(first.exchanges().len(), 1);
+}
+
 fn assert_invocation_services(plugin: &LoadedPlugin) {
+    assert_artifacts_are_joined_and_bounded(plugin);
+    assert_an_invocation_without_a_host_is_told_so(plugin);
+    assert_cancellation_ends_an_exchange(plugin);
+    assert_live_invocations_do_not_share_a_host(plugin);
     assert_reads_are_admitted_and_bounded(plugin);
     assert_cancellation_before_dispatch_reaches_no_host(plugin);
     assert_cancellation_after_dispatch_ends_the_call(plugin);

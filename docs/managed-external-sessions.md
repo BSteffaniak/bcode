@@ -601,13 +601,11 @@ it is not remote verification. API launch does not execute native-account `auth 
 The key is injected only into the explicitly selected API process's cleared environment. Native
 account status/login continues to use the native configuration namespace unchanged.
 
-The plugin's manifest declares `credential_delivery = "invocation"`. Its invocation-only callback
-carries bounded non-secret selection metadata and returns raw secret bytes outside ordinary config,
-bridge-response serialization, events and diagnostics. The host withholds the configuration secret
-map from such a plugin and refuses the callback to any plugin without the declaration. Unknown/older
-loaders reject the callback; API execution is unavailable on those hosts, never downgraded to
-native-account billing. This capability does not change the native callback ABI or the
-managed-session IPC schema.
+The plugin's manifest declares `credential_delivery = "invocation"`. It reads the selected
+credential through the invocation's `invocation-credential/v1` service, whose request carries bounded
+non-secret selection metadata and whose answer is `@secret`: it stays outside configuration, events
+and diagnostics. The host refuses that read to every plugin without the declaration. Without the
+service API execution is unavailable, never downgraded to native-account billing.
 
 ## Compatibility and verification
 

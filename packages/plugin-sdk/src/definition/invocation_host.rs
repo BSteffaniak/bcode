@@ -33,8 +33,14 @@ use contract::client::{
 /// Interface identity, operations and endpoints of `invocation-settings/v1`.
 pub use bpdl::invocation_settings as settings_contract;
 
+/// Interface identity, operations and endpoints of `invocation-artifacts/v1`.
+pub use bpdl::invocation_artifacts as artifact_contract;
 /// Interface identity, operations and endpoints of `invocation-credential/v1`.
 pub use bpdl::invocation_credential as credential_contract;
+/// Interface identity, operations and endpoints of `invocation-exchange/v1`.
+pub use bpdl::invocation_exchange as exchange_contract;
+/// Interface identity, operations and endpoints of `invocation-input/v1`.
+pub use bpdl::invocation_input as input_contract;
 
 /// Capability a host call to this contract names.
 pub const CAPABILITY: &str = "bcode.product";

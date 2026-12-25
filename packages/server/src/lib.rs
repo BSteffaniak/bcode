@@ -61,6 +61,7 @@ mod import_search_application;
 mod interaction_application;
 mod interaction_operations;
 mod invariant_guidance;
+mod invocation_host;
 mod judgement;
 mod judgement_history;
 mod judgement_session_model;
@@ -266,7 +267,7 @@ use bcode_tool::{
     ToolInvocationServiceResolution, ToolPreparationRequest, ToolPreparationResponse,
     ToolResultContent,
 };
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt};
 use runtime_work::{CancellationHandle, RuntimeWorkManager, RuntimeWorkSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -4710,7 +4711,6 @@ async fn run_constructed_server_inner(
         return shutdown_constructed_server(state, Ok(())).await;
     }
     if let Some(ready) = application_ready {
-        use futures::FutureExt as _;
         let callback_client_id = ClientId::new();
         // Admit the callback's requests with the startup configuration until
         // `close_client` below; it is not a connected client.
@@ -33023,6 +33023,20 @@ async fn invoke_plugin_tool_transport(
         active_plugin_scope_for_tool_call(state, session_id, &call.id).await
     };
     let (bridge, bridge_requests) = server_plugin_bridge();
+    let (host, host_calls) = invocation_host::tool_host();
+    let mut host_answers = Box::pin(
+        invocation_host::serve(
+            invocation_host::ToolInvocation {
+                state,
+                session_id,
+                call,
+                inputs: &input_receiver,
+                cancel_state,
+            },
+            host_calls,
+        )
+        .fuse(),
+    );
     let mut bridge_requests = Some(bridge_requests);
     let mut bridge_resolutions = futures::stream::FuturesUnordered::new();
     let mut invocation = state
@@ -33033,7 +33047,7 @@ async fn invoke_plugin_tool_transport(
             request.operation,
             request.payload,
             scope,
-            Some(bridge),
+            Some(bridge.with_host(host)),
         )
         .await
         .map_err(|error| ToolTransportFailure::runtime(&error))?;
@@ -33061,6 +33075,7 @@ async fn invoke_plugin_tool_transport(
             () = cancel_state.cancelled() => {
                 invocation.cancel.cancel();
                 drop(bridge_resolutions);
+                drop(host_answers);
                 input_receiver.lock().await.close();
                 let response = settle_cancelled_plugin_tool(&mut invocation, invocation_scope).await;
                 settle_cancelled_durable_wait(state, session_id, &call.id).await;
@@ -33078,6 +33093,7 @@ async fn invoke_plugin_tool_transport(
             } => {
                 invocation.cancel.cancel();
                 drop(bridge_resolutions);
+                drop(host_answers);
                 input_receiver.lock().await.close();
                 let response = settle_cancelled_plugin_tool(&mut invocation, invocation_scope).await;
                 settle_cancelled_durable_wait(state, session_id, &call.id).await;
@@ -33113,6 +33129,7 @@ async fn invoke_plugin_tool_transport(
                 }
             }
             _ = bridge_resolutions.next(), if !bridge_resolutions.is_empty() => {}
+            () = &mut host_answers => {}
             event = invocation.next_event() => {
                 match event.map_err(|error| ToolTransportFailure::runtime(&error))? {
                     StreamingServiceInvocationEvent::Event(payload) => {
@@ -33138,6 +33155,7 @@ async fn invoke_plugin_tool_transport(
         }
     };
     drop(bridge_resolutions);
+    drop(host_answers);
     input_receiver.lock().await.close();
     while !cancel_state.is_cancelled()
         && let Some(payload) = invocation.try_recv_event()

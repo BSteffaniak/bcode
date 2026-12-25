@@ -433,25 +433,31 @@ fn collect_snapshots(
 pub fn execute(
     arguments: &Value,
     descriptor: &PreparedBatch,
-    cancelled: &impl Fn() -> bool,
+    cancelled: &(impl Fn() -> bool + Sync),
 ) -> Result<Value, String> {
-    execute_with_changes(
+    crate::tests::settled(execute_with_changes(
         arguments,
         descriptor,
         SnapshotLimits::default(),
         cancelled,
-        &mut |_, _, _| Value::Null,
-    )
+        &tests::Retain(|_, _: &str, _: &str| Value::Null),
+    ))
+}
+
+/// Keeps the texts of a committed change the outcome leaves out.
+pub trait RetainChange: Sync {
+    /// Keep both texts of file `index`, and answer where they are.
+    fn retain(&self, index: usize, old: &str, new: &str) -> impl Future<Output = Value> + Send;
 }
 
 /// Retain omitted committed changes through the caller's bounded artifact boundary.
 /// Retention failure must not change publication outcomes or trigger a retry.
-pub fn execute_with_changes(
+pub async fn execute_with_changes(
     arguments: &Value,
     descriptor: &PreparedBatch,
     limits: SnapshotLimits,
-    cancelled: &impl Fn() -> bool,
-    retain: &mut impl FnMut(usize, &str, &str) -> Value,
+    cancelled: &(impl Fn() -> bool + Sync),
+    retained: &impl RetainChange,
 ) -> Result<Value, String> {
     let mut snapshots = collect_snapshots(arguments, descriptor, limits, cancelled)?;
     let mut stopped = false;
@@ -490,7 +496,9 @@ pub fn execute_with_changes(
             Value::Null
         };
         if change["omitted"] == true {
-            change["retained"] = retain(index, &snapshot.source, &snapshot.output);
+            change["retained"] = retained
+                .retain(index, &snapshot.source, &snapshot.output)
+                .await;
         }
         let edits = matches!(status, "committed" | "unchanged")
             .then(|| verified_edit_previews(&snapshot.source, &arguments["files"][index]["edits"]));
@@ -1015,7 +1023,18 @@ mod tests {
     }
 
     use super::*;
+    use crate::tests::settled;
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Change texts kept by a function.
+    pub struct Retain<F>(pub F);
+
+    impl<F: Fn(usize, &str, &str) -> Value + Sync> RetainChange for Retain<F> {
+        fn retain(&self, index: usize, old: &str, new: &str) -> impl Future<Output = Value> + Send {
+            std::future::ready(self.0(index, old, new))
+        }
+    }
 
     #[test]
     fn compact_changes_preserve_insertions_deletions_and_final_newlines() {
@@ -1069,22 +1088,22 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let request = json!({"files":[{"path":path,"edits":[{"old_text":"needle","new_text":"replacement"}]}]});
         let descriptor = prepare(&request, None).unwrap();
-        let mut calls = 0;
-        let outcome = execute_with_changes(
+        let calls = AtomicUsize::new(0);
+        let outcome = settled(execute_with_changes(
             &request,
             &descriptor,
             SnapshotLimits::default(),
             &|| false,
-            &mut |index, before, after| {
-                calls += 1;
+            &Retain(|index, before: &str, after: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(index, 0);
                 assert_eq!(before, old);
                 assert_eq!(after, std::fs::read_to_string(&path).unwrap());
                 json!({"old":{"unavailable":true},"new":{"unavailable":true}})
-            },
-        )
+            }),
+        ))
         .unwrap();
-        assert_eq!(calls, 1);
+        assert_eq!(calls.into_inner(), 1);
         assert_eq!(outcome["files"][0]["status"], "committed");
         assert_eq!(outcome["is_error"], false);
         assert_eq!(
@@ -1150,16 +1169,18 @@ mod tests {
             "path": path, "edits": [{"old_text":"original", "new_text":"replacement"}]
         })).collect::<Vec<_>>()});
         let descriptor = prepare(&request, None).unwrap();
-        let changed = std::cell::Cell::new(false);
+        let changed = AtomicBool::new(false);
         let outcome = execute(&request, &descriptor, &|| {
-            if !changed.get() && std::fs::read(&paths[0]).unwrap() == b"replacement" {
+            if !changed.load(Ordering::SeqCst)
+                && std::fs::read(&paths[0]).unwrap() == b"replacement"
+            {
                 std::fs::write(&paths[1], b"external").unwrap();
-                changed.set(true);
+                changed.store(true, Ordering::SeqCst);
             }
             false
         })
         .unwrap();
-        assert!(changed.get());
+        assert!(changed.load(Ordering::SeqCst));
         assert_eq!(outcome["is_error"], true);
         assert_eq!(outcome["files"][0]["status"], "committed");
         assert_eq!(outcome["files"][1]["status"], "failed");
@@ -1702,12 +1723,16 @@ mod tests {
             {"path":first,"edits":[{"old_text":&"a".repeat(600),"new_text":"A"}]},
             {"path":second,"edits":[{"old_text":&"b".repeat(600),"new_text":"B"}]}
         ]});
+        let nothing = Retain(|_, _: &str, _: &str| Value::Null);
         let descriptor = prepare(&unique, None).unwrap();
-        let error =
-            execute_with_changes(&unique, &descriptor, limits, &|| false, &mut |_, _, _| {
-                Value::Null
-            })
-            .unwrap_err();
+        let error = settled(execute_with_changes(
+            &unique,
+            &descriptor,
+            limits,
+            &|| false,
+            &nothing,
+        ))
+        .unwrap_err();
         assert!(
             error.contains("file 2: file is 600 bytes, but only 499 of the 1100-byte multi-edit batch limit remain"),
             "{error}"
@@ -1716,11 +1741,14 @@ mod tests {
             {"path":first,"edits":[{"old_text":&"a".repeat(600),"new_text":"x".repeat(1100)}]}
         ]});
         let descriptor = prepare(&growing, None).unwrap();
-        let error =
-            execute_with_changes(&growing, &descriptor, limits, &|| false, &mut |_, _, _| {
-                Value::Null
-            })
-            .unwrap_err();
+        let error = settled(execute_with_changes(
+            &growing,
+            &descriptor,
+            limits,
+            &|| false,
+            &nothing,
+        ))
+        .unwrap_err();
         assert!(
             error
                 .contains("file 1: edited result exceeds 500 bytes, but only 500 of the 1100-byte"),

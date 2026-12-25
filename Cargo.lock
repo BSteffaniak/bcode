@@ -3552,6 +3552,7 @@ dependencies = [
  "bcode_session_view_models",
  "bcode_tool",
  "bcode_usage_models",
+ "bmux_codec",
  "bmux_ipc",
  "bmux_keyboard",
  "bmux_plugin",
