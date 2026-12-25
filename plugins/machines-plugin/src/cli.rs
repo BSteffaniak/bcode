@@ -23,6 +23,8 @@ const DEFAULT_HOURS: f64 = 2.0;
 const POLL: Duration = Duration::from_secs(3);
 /// Copying a large disk takes minutes.
 const START_LIMIT: Duration = Duration::from_mins(20);
+/// How long one request to a provider may take.
+const PROVIDER_LIMIT: Duration = Duration::from_mins(5);
 /// Listing starts a machine's daemon when it is not running yet.
 const SESSIONS_LIMIT: Duration = Duration::from_mins(1);
 
@@ -249,6 +251,9 @@ async fn run(command: Operation) -> Result<(), String> {
     let settings = Settings::load()?;
     // Nothing here submits model work, so the caller's account selection is irrelevant.
     let client = BcodeClient::default_endpoint_without_runtime_context();
+    // A provider may take its time to start a machine, and would go on after we gave up.
+    let patience = client.request_timeout().max(PROVIDER_LIMIT);
+    let client = client.with_request_timeout(patience);
     let providers = providers::all(&client).await?;
     match command {
         Operation::Create(arguments) => create(&providers, &settings, arguments).await,
@@ -608,12 +613,16 @@ async fn prepare(
     }
     // Also after a failure: the machine stops by itself later, and could then be copied.
     let signed_out = setup::sign_out(owner, &machine, &wares.config).await;
-    result.map_err(|error| {
-        format!(
-            "{name} is not ready to copy: {error}\n\
-             It stays on. Continue with the same command."
-        )
-    })?;
+    if let Err(error) = result {
+        // It may be the reason that the machine is gone.
+        let state = owner.get(&machine.id).await.map_or_else(
+            |_| String::new(),
+            |machine| format!("It is {}. ", status(&machine)),
+        );
+        return Err(format!(
+            "{name} is not ready to copy: {error}\n{state}Continue with the same command."
+        ));
+    }
     signed_out
         .map_err(|error| format!("{name} may still be signed in, so do not copy it: {error}"))?;
     owner.stop(&machine.id).await?;
