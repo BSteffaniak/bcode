@@ -73,7 +73,7 @@ jobs:
         id: built
         with:
           path: bin
-          key: agents-bcode-${{ runner.arch }}-${{ github.sha }}
+          key: agents-bcode-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'packages/**', 'plugins/**') }}
       - name: Build
         if: inputs.bcode == 'source' && steps.built.outputs.cache-hit != 'true'
         env:

@@ -37,7 +37,7 @@ jobs:
       all: ${{ inputs.all }}
       guidance: ${{ inputs.guidance }}
       model: ${{ inputs.model }}
-      runners: ${{ inputs.runners }}
+      runners: ${{ fromJSON(inputs.runners) }}
     secrets:
       claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

@@ -37,7 +37,7 @@ jobs:
       all: ${{ inputs.all }}
       guidance: ${{ inputs.guidance }}
       model: ${{ inputs.model }}
-      runners: ${{ inputs.runners }}
+      runners: ${{ fromJSON(inputs.runners) }}
       setup: sudo apt-get update -q && sudo apt-get install -y -q build-essential libssl-dev pkg-config
     secrets:
       claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
