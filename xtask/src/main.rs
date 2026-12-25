@@ -3505,6 +3505,9 @@ fn smoke_test_windows_dpapi(binary: &Path, extraction: &Path) -> Result<()> {
             vault.display().to_string()
         ),
     )?;
+    let key = WindowsDeviceKey::in_home(
+        &env::home_dir().ok_or_else(|| format_error("the user's profile folder is unknown"))?,
+    );
     let mut login = Command::new(binary);
     login.args([
         "login",
@@ -3558,61 +3561,83 @@ fn smoke_test_windows_dpapi(binary: &Path, extraction: &Path) -> Result<()> {
         ));
     }
 
-    let dpapi_secret = smoke_root.join(".sshenv").join("device-seal-dpapi");
-    ensure_file(&dpapi_secret)?;
-    fs::write(&dpapi_secret, "not-valid-dpapi-ciphertext\n")?;
-    let mut failed_inspect = Command::new(binary);
-    failed_inspect.args([
-        "auth",
-        "security",
-        "--provider",
-        "xai",
-        "--profile",
-        "windows-smoke",
-        "--vault",
-        &vault.display().to_string(),
-        "--require-backend",
-        "windows-dpapi-current-user",
-    ]);
-    windows_auth_smoke_environment(&mut failed_inspect, extraction, &smoke_root, &config);
-    let failure = failed_inspect.output()?;
-    if failure.status.success() {
-        return Err(format_error(
-            "packaged DPAPI failure smoke unexpectedly accepted corrupt sealed state",
-        ));
+    if key.existed {
+        println!(
+            "kept the device key that was already at {}; not testing an unusable one",
+            key.path.display()
+        );
+    } else {
+        ensure_file(&key.path)?;
+        fs::write(&key.path, "not-valid-dpapi-ciphertext\n")?;
+        let mut inspect = Command::new(binary);
+        inspect.args([
+            "auth",
+            "security",
+            "--provider",
+            "xai",
+            "--profile",
+            "windows-smoke",
+            "--vault",
+            &vault.display().to_string(),
+        ]);
+        windows_auth_smoke_environment(&mut inspect, extraction, &smoke_root, &config);
+        verify_unusable_device_key_status(&command_output(&mut inspect)?)?;
     }
-    let failure_stdout = String::from_utf8_lossy(&failure.stdout);
-    let failure_stderr = String::from_utf8_lossy(&failure.stderr);
-    verify_dpapi_failure_diagnostic(&failure_stdout, &failure_stderr, &smoke_root)?;
 
     fs::remove_dir_all(&smoke_root)?;
     Ok(())
 }
 
-fn verify_dpapi_failure_diagnostic(stdout: &str, stderr: &str, smoke_root: &Path) -> Result<()> {
-    let combined = format!("{stdout}\n{stderr}").to_lowercase();
-    if !combined.contains("auth vault security")
-        || !(combined.contains("device seal") || combined.contains("dpapi"))
-    {
-        return Err(format_error(format!(
-            "packaged DPAPI failure did not emit a normalized auth-security diagnostic: {combined}"
-        )));
+/// The device key that Windows sign-ins are sealed with.
+///
+/// Windows gives the user's own profile folder whatever the environment says, so this file cannot
+/// be moved into the smoke directory. One that a check made is removed when this is dropped.
+struct WindowsDeviceKey {
+    path: PathBuf,
+    existed: bool,
+}
+
+impl WindowsDeviceKey {
+    fn in_home(home: &Path) -> Self {
+        let path = home.join(".sshenv").join("device-seal-dpapi");
+        let existed = path.exists();
+        Self { path, existed }
     }
-    for forbidden in [
-        "bcode-windows-dpapi-smoke-secret".to_owned(),
-        smoke_root.display().to_string().to_lowercase(),
-        "not-valid-dpapi-ciphertext".to_owned(),
+}
+
+impl Drop for WindowsDeviceKey {
+    fn drop(&mut self) {
+        if !self.existed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Check the security status of a sign-in whose device key cannot be used.
+fn verify_unusable_device_key_status(output: &str) -> Result<()> {
+    for secret in [
+        "bcode-windows-dpapi-smoke-secret",
+        "not-valid-dpapi-ciphertext",
     ] {
-        if combined.contains(&forbidden) {
+        if output.contains(secret) {
             return Err(format_error(
-                "packaged DPAPI failure diagnostic exposed secret or private path data",
+                "packaged DPAPI security status exposed secret data",
             ));
         }
     }
-    if combined.len() > 16 * 1024 {
-        return Err(format_error(
-            "packaged DPAPI failure diagnostic exceeded the bounded output limit",
-        ));
+    let status: bcode_provider_auth::security::AuthSecurityStatus =
+        serde_json::from_str(response_json(output)?).map_err(|error| {
+            format_error(format!("invalid packaged DPAPI security status: {error}"))
+        })?;
+    if status.policy_satisfied
+        || !status
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "auth_vault_profile_unlock_failed")
+    {
+        return Err(format_error(format!(
+            "packaged DPAPI security status accepted an unusable device key: {status:?}"
+        )));
     }
     Ok(())
 }
@@ -3695,10 +3720,14 @@ fn windows_smoke_state(
     records: Vec<bcode_daemon_lifecycle::DaemonRecord>,
 ) -> Result<WindowsSmokeState> {
     let state_dir = smoke_root.join("state");
-    let record = records
-        .into_iter()
-        .find(bcode_daemon_lifecycle::DaemonRecord::is_current_namespace)
-        .ok_or_else(|| format_error("Windows smoke daemon registry record was not created"))?;
+    // The directory is the smoke daemon's own. Its namespace is that of the packaged program,
+    // not of this one.
+    let [record] = <[_; 1]>::try_from(records).map_err(|records| {
+        format_error(format!(
+            "Windows smoke daemon should have one registry record, not {}",
+            records.len()
+        ))
+    })?;
     let executable_path = record.executable_path.as_deref().ok_or_else(|| {
         format_error("Windows smoke daemon registry record has no executable path")
     })?;
@@ -4593,52 +4622,45 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_failure_diagnostics_are_normalized_bounded_and_secret_safe() {
-        let root = Path::new(r"C:\\private\\windows DPAPI smoke 状态");
-        assert!(
-            verify_dpapi_failure_diagnostic(
-                "ERROR: Auth vault security requirement is not satisfied: device seal unavailable",
-                "",
-                root,
-            )
-            .is_ok()
-        );
-        assert!(
-            verify_dpapi_failure_diagnostic(
-                "Auth vault security DPAPI error: bcode-windows-dpapi-smoke-secret",
-                "",
-                root,
-            )
-            .is_err()
-        );
-        assert!(
-            verify_dpapi_failure_diagnostic(
-                &format!("Auth vault security DPAPI error at {}", root.display()),
-                "",
-                root,
-            )
-            .is_err()
-        );
-        assert!(
-            verify_dpapi_failure_diagnostic(
-                "Auth vault security DPAPI error: not-valid-dpapi-ciphertext",
-                "",
-                root,
-            )
-            .is_err()
-        );
-        assert!(
-            verify_dpapi_failure_diagnostic(
-                &format!(
-                    "Auth vault security device seal error: {}",
-                    "x".repeat(20_000)
-                ),
-                "",
-                root,
-            )
-            .is_err()
-        );
-        assert!(verify_dpapi_failure_diagnostic("unclassified failure", "", root).is_err());
+    fn an_unusable_device_key_must_be_reported_without_secrets() {
+        let status = |satisfied: bool, code: &str, message: &str| {
+            serde_json::json!({
+                "vault_path": "vault", "profile": "windows-smoke", "policy": "Required",
+                "vault_exists": true, "vault_version": 2, "profile_keys_enabled": true,
+                "profile_exists": true, "profile_device_sealed": true,
+                "device_seal_backend": "windows-dpapi", "device_seal_mode": null,
+                "device_seal_strict": true, "device_seal_keychain_service": null,
+                "policy_satisfied": satisfied,
+                "diagnostics": [{
+                    "severity": "warning", "code": code, "message": message, "remediation": null
+                }],
+            })
+            .to_string()
+        };
+        let code = "auth_vault_profile_unlock_failed";
+        verify_unusable_device_key_status(&status(false, code, "not valid hex")).unwrap();
+        for refused in [
+            status(true, code, "not valid hex"),
+            status(false, "auth_vault_missing", "missing"),
+            status(false, code, "bcode-windows-dpapi-smoke-secret"),
+            status(false, code, "not-valid-dpapi-ciphertext"),
+        ] {
+            assert!(verify_unusable_device_key_status(&refused).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_device_key_the_check_made_is_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".sshenv").join("device-seal-dpapi");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let made = WindowsDeviceKey::in_home(home.path());
+        fs::write(&path, "made").unwrap();
+        drop(made);
+        assert!(!path.exists());
+        fs::write(&path, "kept").unwrap();
+        drop(WindowsDeviceKey::in_home(home.path()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "kept");
     }
 
     #[test]
