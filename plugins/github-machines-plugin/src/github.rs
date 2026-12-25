@@ -126,20 +126,40 @@ impl Github {
         }
     }
 
+    /// The machines of every chosen repository.
     pub fn list(&self) -> Result<Vec<Machine>, Failure> {
+        let repositories = self.repositories()?;
+        std::thread::scope(|scope| {
+            // All are asked before the first answer is awaited.
+            let mut asked = Vec::new();
+            for repository in &repositories {
+                asked.push(scope.spawn(|| self.list_in(repository)));
+            }
+            let mut machines = Vec::new();
+            for asked in asked {
+                let answer = asked.join();
+                machines.extend(
+                    answer.unwrap_or_else(|_| Err(Failure::failed("could not ask GitHub")))?,
+                );
+            }
+            Ok(machines)
+        })
+    }
+
+    fn list_in(&self, repository: &str) -> Result<Vec<Machine>, Failure> {
         #[derive(Deserialize)]
         struct Runs {
             workflow_runs: Vec<Run>,
         }
-        let repository = self.repository()?;
         let runs: Runs = self
-            .get_json(&format!(
-                "repos/{repository}/actions/workflows/{WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=100"
-            ))
+            .get_json(
+                repository,
+                &format!("/actions/workflows/{WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=100"),
+            )
             .map_err(|failure| {
                 if failure.code == NOT_FOUND {
                     Failure::failed(format!(
-                        "{repository} has no machine workflow; add it with `bcode github-machines init {repository}`"
+                        "{repository} has no machine workflow; add it with `bcode github-machines init {repository}`, or stop using it with `bcode github-machines forget {repository}`"
                     ))
                 } else {
                     failure
@@ -153,13 +173,12 @@ impl Github {
                     .folder(run.id)
                     .is_ok_and(|folder| folder.join("ending").exists())
             })
-            .map(|run| self.machine(&repository, &run))
+            .map(|run| self.machine(repository, &run))
             .collect()
     }
 
     pub fn get(&self, id: &str) -> Result<Machine, Failure> {
-        let repository = self.repository()?;
-        let run = self.run(&repository, id)?;
+        let (repository, run) = self.find(id)?;
         self.machine(&repository, &run)
     }
 
@@ -185,10 +204,10 @@ impl Github {
                 "a GitHub runner lasts at most 6 hours; use --hours 6 or less",
             ));
         }
-        let repository = self.repository()?;
+        let repository = self.repository(request.project.as_deref(), request.origin.as_deref())?;
         let key = self.key()?;
         pipe::ensure(&self.home()?)?;
-        let branch: Repository = self.get_json(&format!("repos/{repository}"))?;
+        let branch: Repository = self.get_json(&repository, "")?;
         let mut inputs = serde_json::json!({
             "name": request.name,
             "key": key,
@@ -198,7 +217,8 @@ impl Github {
             inputs["runner"] = runner.as_str().into();
         }
         let started = self.call(
-            &format!("repos/{repository}/actions/workflows/{WORKFLOW_FILE}/dispatches"),
+            &repository,
+            &format!("/actions/workflows/{WORKFLOW_FILE}/dispatches"),
             "POST",
             Some(&serde_json::json!({
                 "ref": branch.default_branch,
@@ -207,6 +227,7 @@ impl Github {
             })),
         )?;
         let started: Started = parsed(&started)?;
+        self.note(started.workflow_run_id, &repository)?;
         Ok(Machine {
             id: format!("{ID_PREFIX}{}", started.workflow_run_id),
             name: request.name.clone(),
@@ -219,10 +240,9 @@ impl Github {
 
     /// End the run, and with it the machine.
     pub fn delete(&self, id: &str) -> Result<(), Failure> {
-        let repository = self.repository()?;
-        let run = match self.run(&repository, id) {
+        let (repository, run) = match self.find(id) {
             Err(failure) if failure.code == NOT_FOUND => return Ok(()),
-            run => run?,
+            found => found?,
         };
         let folder = self.folder(run.id)?;
         if run.status == "completed" {
@@ -230,7 +250,8 @@ impl Github {
             return Ok(());
         }
         self.call(
-            &format!("repos/{repository}/actions/runs/{}/cancel", run.id),
+            &repository,
+            &format!("/actions/runs/{}/cancel", run.id),
             "POST",
             None,
         )?;
@@ -241,8 +262,11 @@ impl Github {
     }
 
     pub fn reach(&self, id: &str, terminal: bool) -> Result<MachineCommand, Failure> {
-        let repository = self.repository()?;
         let run = run_id(id)?;
+        let repository = match self.noted(run) {
+            Some(repository) => repository,
+            None => self.find(id)?.0,
+        };
         let folder = self.folder(run)?;
         let way = self
             .way(&repository, run)?
@@ -278,20 +302,24 @@ impl Github {
         })
     }
 
-    /// Use a repository for machines, adding the workflow unless it has one. Returns whether it
-    /// was added.
-    pub fn init(&self, repository: &str) -> Result<bool, Failure> {
+    /// Use a repository for machines, and for those that name none, adding the workflow unless it
+    /// has one. Returns whether it was added.
+    pub fn init(&self, repository: &str, account: Option<&str>) -> Result<bool, Failure> {
         checked_repository(repository)?;
-        let home = self.home()?;
-        let path = format!("repos/{repository}/contents/{WORKFLOW_PATH}");
-        let added = match self.call(&path, "GET", None) {
+        if let Some(account) = account {
+            self.use_account(repository, account)?;
+        }
+        let path = format!("/contents/{WORKFLOW_PATH}");
+        let added = match self.call(repository, &path, "GET", None) {
             Ok(_) => false,
             Err(failure) if failure.code == NOT_FOUND => {
                 self.call(
+                    repository,
                     &path,
                     "PUT",
                     Some(&serde_json::json!({
-                        "message": "Add the machine workflow",
+                        // It changes nothing that is worth testing.
+                        "message": "Add the machine workflow [skip ci]",
                         "content": encoded(WORKFLOW.as_bytes()),
                     })),
                 )?;
@@ -299,10 +327,74 @@ impl Github {
             }
             Err(failure) => return Err(failure),
         };
-        std::fs::create_dir_all(&home)
-            .and_then(|()| std::fs::write(home.join("repository"), repository))
-            .map_err(|error| Failure::file(&home, &error))?;
+        let mut chosen = self.repositories().unwrap_or_default();
+        chosen.retain(|other| other != repository);
+        chosen.insert(0, repository.to_owned());
+        self.choose(&chosen)?;
         Ok(added)
+    }
+
+    /// Stop using a repository. Its workflow stays. Returns the one that machines now use unless
+    /// they name another.
+    pub fn forget(&self, repository: &str) -> Result<Option<String>, Failure> {
+        let mut chosen = self.repositories()?;
+        let before = chosen.len();
+        chosen.retain(|other| other != repository);
+        if chosen.len() == before {
+            return Err(Failure::failed(format!("{repository} is not in use")));
+        }
+        self.choose(&chosen)?;
+        Ok(chosen.into_iter().next())
+    }
+
+    /// The account of `gh` that is used for a repository, unless it is the active one.
+    fn account(&self, repository: &str) -> Option<String> {
+        let text = std::fs::read_to_string(self.home().ok()?.join("accounts")).ok()?;
+        text.lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(name, _)| *name == repository)
+            .map(|(_, account)| account.to_owned())
+    }
+
+    fn use_account(&self, repository: &str, account: &str) -> Result<(), Failure> {
+        let valid = !account.is_empty()
+            && !account.starts_with('-')
+            && account
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+        if !valid {
+            return Err(Failure::failed("that is not the name of a GitHub account"));
+        }
+        let home = self.home()?;
+        let path = home.join("accounts");
+        let mut text: String = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(name, _)| name != repository)
+            })
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        text.extend([repository, " ", account, "\n"]);
+        std::fs::create_dir_all(&home)
+            .and_then(|()| std::fs::write(&path, text))
+            .map_err(|error| Failure::file(&path, &error))
+    }
+
+    /// Save the chosen repositories, the usual one first.
+    fn choose(&self, repositories: &[String]) -> Result<(), Failure> {
+        let home = self.home()?;
+        let usual = home.join("repository");
+        std::fs::create_dir_all(&home)
+            .and_then(|()| std::fs::write(home.join("repositories"), repositories.join("\n")))
+            .and_then(|()| {
+                repositories.first().map_or_else(
+                    || std::fs::remove_file(&usual),
+                    |repository| std::fs::write(&usual, repository),
+                )
+            })
+            .map_err(|error| Failure::file(&home, &error))
     }
 
     fn machine(&self, repository: &str, run: &Run) -> Result<Machine, Failure> {
@@ -344,9 +436,39 @@ impl Github {
         })
     }
 
+    /// A machine's run and the repository it is in.
+    fn find(&self, id: &str) -> Result<(String, Run), Failure> {
+        let number = run_id(id)?;
+        let repositories = match self.noted(number) {
+            Some(repository) => vec![repository],
+            None => self.repositories()?,
+        };
+        for repository in repositories {
+            match self.run(&repository, id) {
+                Ok(run) => return Ok((repository, run)),
+                Err(failure) if failure.code == NOT_FOUND => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        Err(Failure::gone())
+    }
+
+    /// Remember which repository a run is in, which its number does not tell.
+    fn note(&self, run: u64, repository: &str) -> Result<(), Failure> {
+        let folder = self.folder(run)?;
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(folder.join("repository"), repository))
+            .map_err(|error| Failure::file(&folder, &error))
+    }
+
+    fn noted(&self, run: u64) -> Option<String> {
+        let text = std::fs::read_to_string(self.folder(run).ok()?.join("repository")).ok()?;
+        checked_repository(text.trim()).ok().map(str::to_owned)
+    }
+
     fn run(&self, repository: &str, id: &str) -> Result<Run, Failure> {
         let id = run_id(id)?;
-        let run: Run = self.get_json(&format!("repos/{repository}/actions/runs/{id}"))?;
+        let run: Run = self.get_json(repository, &format!("/actions/runs/{id}"))?;
         if run.is_machine() {
             Ok(run)
         } else {
@@ -368,7 +490,7 @@ impl Github {
         let share = folder.join("share");
         if !share.exists() {
             let found: Artifacts =
-                self.get_json(&format!("repos/{repository}/actions/runs/{run}/artifacts"))?;
+                self.get_json(repository, &format!("/actions/runs/{run}/artifacts"))?;
             if !found
                 .artifacts
                 .iter()
@@ -381,6 +503,7 @@ impl Github {
             let _ = std::fs::remove_dir_all(&new);
             std::fs::create_dir_all(&new).map_err(|error| Failure::file(&new, &error))?;
             self.gh(
+                repository,
                 &[
                     "run",
                     "download",
@@ -439,14 +562,48 @@ impl Github {
         Ok(self.home()?.join("runs").join(run.to_string()))
     }
 
-    fn repository(&self) -> Result<String, Failure> {
-        let text = std::fs::read_to_string(self.home()?.join("repository")).map_err(|_| {
+    /// The chosen repositories, the usual one first.
+    pub fn repositories(&self) -> Result<Vec<String>, Failure> {
+        let home = self.home()?;
+        // `bmux machine` knows only the usual one, which may be all there is.
+        let usual = std::fs::read_to_string(home.join("repository")).map_err(|_| {
             Failure::new(
                 NOT_CHOSEN,
                 "choose the repository that runs machines with `bcode github-machines init OWNER/REPOSITORY`",
             )
         })?;
-        checked_repository(text.trim()).map(str::to_owned)
+        let others = std::fs::read_to_string(home.join("repositories")).unwrap_or_default();
+        let mut chosen: Vec<String> = Vec::new();
+        for repository in std::iter::once(usual.trim()).chain(others.split_whitespace()) {
+            let repository = checked_repository(repository)?;
+            if !chosen.iter().any(|other| other == repository) {
+                chosen.push(repository.to_owned());
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// The repository for a new machine: the named one, the one that is worked on, or the usual one.
+    fn repository(&self, named: Option<&str>, origin: Option<&str>) -> Result<String, Failure> {
+        let chosen = self.repositories()?;
+        let Some(named) = named else {
+            let worked_on = origin.and_then(on_github);
+            if let Some(found) = chosen.iter().find(|repository| {
+                worked_on.is_some_and(|origin| repository.eq_ignore_ascii_case(origin))
+            }) {
+                return Ok(found.clone());
+            }
+            return chosen.into_iter().next().ok_or_else(Failure::gone);
+        };
+        chosen
+            .into_iter()
+            // GitHub's names do not differ in case alone.
+            .find(|repository| repository.eq_ignore_ascii_case(named))
+            .ok_or_else(|| {
+                Failure::failed(format!(
+                    "allow {named} to run machines first, with `bcode github-machines init {named}`"
+                ))
+            })
     }
 
     /// The public half of the key that opens this computer's machines, made when first needed.
@@ -470,32 +627,58 @@ impl Github {
             .map_err(|error| Failure::file(&public, &error))
     }
 
-    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, Failure> {
-        parsed(&self.call(path, "GET", None)?)
+    fn get_json<T: DeserializeOwned>(&self, repository: &str, path: &str) -> Result<T, Failure> {
+        parsed(&self.call(repository, path, "GET", None)?)
     }
 
-    /// Call GitHub's API.
+    /// Call GitHub's API about a repository. `path` is what follows its name.
     fn call(
         &self,
+        repository: &str,
         path: &str,
         method: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<String, Failure> {
-        let mut args = vec!["api", path, "--method", method];
+        let path = format!("repos/{repository}{path}");
+        let mut args = vec!["api", &path, "--method", method];
         if body.is_some() {
             args.extend(["--input", "-"]);
         }
-        self.gh(&args, body.map(ToString::to_string).as_deref())
+        self.gh(repository, &args, body.map(ToString::to_string).as_deref())
     }
 
-    fn gh(&self, args: &[&str], input: Option<&str>) -> Result<String, Failure> {
+    /// Run `gh` as the account that is used for a repository.
+    fn gh(&self, repository: &str, args: &[&str], input: Option<&str>) -> Result<String, Failure> {
+        let Some(account) = self.account(repository) else {
+            return self.gh_as(None, args, input);
+        };
+        let token = self
+            .gh_as(None, &["auth", "token", "--user", &account], None)
+            .map_err(|_| {
+                Failure::failed(format!(
+                    "gh is not signed in as {account}, which is used for {repository}; use `gh auth login`"
+                ))
+            })?;
+        self.gh_as(Some(token.trim()), args, input)
+    }
+
+    fn gh_as(
+        &self,
+        token: Option<&str>,
+        args: &[&str],
+        input: Option<&str>,
+    ) -> Result<String, Failure> {
         let missing = |_| {
             Failure::new(
                 "gh_missing",
                 "install the gh command and sign in with `gh auth login`",
             )
         };
-        let mut child = Command::new(&self.gh)
+        let mut command = Command::new(&self.gh);
+        if let Some(token) = token {
+            command.env("GH_TOKEN", token);
+        }
+        let mut child = command
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
@@ -546,6 +729,13 @@ fn checked_repository(repository: &str) -> Result<&str, Failure> {
         .is_some_and(|(owner, name)| part(owner) && part(name))
         .then_some(repository)
         .ok_or_else(|| Failure::failed("a repository is written as OWNER/REPOSITORY"))
+}
+
+/// The repository in the address of a Git remote on GitHub.
+fn on_github(origin: &str) -> Option<&str> {
+    let (_, rest) = origin.split_once("github.com")?;
+    let name = rest.strip_prefix([':', '/'])?.trim_end_matches('/');
+    checked_repository(name.strip_suffix(".git").unwrap_or(name)).ok()
 }
 
 /// A path as one word of an `ssh` option, which expands `%` itself.

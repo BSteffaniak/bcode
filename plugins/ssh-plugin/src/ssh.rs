@@ -318,6 +318,8 @@ esac
             name: name.into(),
             copy_of: None,
             size: None,
+            project: None,
+            origin: None,
             address: address.map(str::to_owned),
             lifetime_seconds: 60,
         }

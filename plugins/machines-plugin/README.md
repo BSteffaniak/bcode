@@ -243,6 +243,7 @@ otherwise run things where you are signed in.
 provider = "boat"     # for `create`; needed only when several are ready
 copy_of = "base"      # default for `create`; skipped with `--plain`, once it is gone, or for another provider
 size = "default"      # the provider's name
+project = "me/work"   # the provider's name for what it is part of, such as a GitHub repository
 hours = 2             # until a machine stops by itself
 store = "s3"          # for prepared machines; needed only when several are ready. "none" uses none
 bcode = "/home/me/bcode-linux"   # for machines without Bcode, instead of the release

@@ -33,6 +33,8 @@ pub struct MachinesConfig {
     pub copy_of: Option<String>,
     /// Provider's name for the size of new machines.
     pub size: Option<String>,
+    /// Provider's name for what new machines are part of, such as a repository.
+    pub project: Option<String>,
     /// Hours until a machine stops by itself.
     pub hours: Option<f64>,
     /// Bcode program or release archive for machines that come without one, in place of the
@@ -295,7 +297,7 @@ impl Settings {
         let profile = profile.and_then(|name| self.profiles.get(name));
         let chosen = profile.and_then(|profile| profile.settings.get("provider"));
         let general = settings.get("provider").cloned();
-        // A size is named by its provider, so the general one is not for another.
+        // These are named by their provider, so the general ones are not for another.
         let elsewhere = chosen.is_some_and(|chosen| Some(chosen) != general.as_ref())
             || provider.is_some_and(|provider| {
                 general
@@ -305,6 +307,7 @@ impl Settings {
             });
         if elsewhere {
             settings.remove("size");
+            settings.remove("project");
         }
         let levels = [
             provider.and_then(|name| self.providers.get(name)),
@@ -413,6 +416,7 @@ mod tests {
             r#"
             provider = "one"
             size = "big"
+            project = "me/work"
             copy_of = "base"
             hours = 2.0
             profile = "web"
@@ -483,7 +487,9 @@ mod tests {
             levels.placed(None, "two", false, false).expect("two").size,
             None
         );
-        assert!(levels.unplaced(None).expect("general").size.is_some());
+        assert_eq!(other.project, None);
+        let general = levels.unplaced(None).expect("general");
+        assert!(general.size.is_some() && general.project.is_some());
     }
 
     #[test]

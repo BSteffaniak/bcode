@@ -9,7 +9,7 @@ use crate::{
     record::{self, Record},
     setup,
     share::Share,
-    stores,
+    stores, unsaved,
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{Machine, MachineCreateRequest, MachineState};
@@ -133,8 +133,14 @@ enum Operation {
     },
     /// End a machine's access and delete it with its disk.
     ///
-    /// A computer added with `add` is only taken off the list.
-    Delete { name: String },
+    /// A computer added with `add` is only taken off the list. A running machine whose checkouts
+    /// hold work that was not pushed is kept, unless told otherwise.
+    Delete {
+        name: String,
+        /// Delete it with whatever was not pushed.
+        #[arg(long)]
+        discard: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -192,6 +198,9 @@ struct Create {
     /// The provider's name for a size.
     #[arg(long)]
     size: Option<String>,
+    /// The provider's name for what it is part of, such as the repository whose runners to use.
+    #[arg(long)]
+    project: Option<String>,
     /// Hours until it stops by itself [default: 2].
     #[arg(long)]
     hours: Option<f64>,
@@ -276,7 +285,10 @@ async fn run(command: Operation) -> Result<(), String> {
                 None => directory,
             };
             let command = setup::login(&open_command(directory.as_deref(), session));
-            attach(&providers, &name, true, Some(&command)).await
+            let (provider, machine) = find(&providers, &name).await?;
+            let closed = connect(provider, &machine, true, Some(&command)).await;
+            remind(provider, &machine).await;
+            closed
         }
         Operation::Shell { name } => attach(&providers, &name, true, None).await,
         Operation::Run { name, command } => {
@@ -319,8 +331,11 @@ async fn run(command: Operation) -> Result<(), String> {
         Operation::Sync { name, all: _ } => sync(&providers, &settings, name.as_deref()).await,
         // Handled above: they need neither providers nor a daemon.
         Operation::ClaudeToken { .. } | Operation::GithubLogin { .. } => Ok(()),
-        Operation::Delete { name } => {
+        Operation::Delete { name, discard } => {
             let (provider, machine) = find(&providers, &name).await?;
+            if !discard && !provider.info.existing && machine.state == MachineState::Running {
+                nothing_unsaved(provider, &machine).await?;
+            }
             // Access ends first, so that a failed deletion cannot leave a machine signed in.
             let (_, config) = settings_of(&settings, provider, &machine)?;
             setup::disconnect(&machine, &config).await?;
@@ -596,6 +611,8 @@ async fn prepare(
                 copy_of: None,
                 address: None,
                 size: wares.config.size.clone(),
+                project: wares.config.project.clone(),
+                origin: origin().await,
                 lifetime_seconds,
             };
             owner.create(request).await?
@@ -767,6 +784,7 @@ async fn create(
         plain,
         provider: chosen,
         size,
+        project,
         hours,
         claude,
         no_setup,
@@ -830,6 +848,8 @@ async fn create(
         copy_of,
         address: None,
         size: size.or(placed.size),
+        project: project.or(placed.project),
+        origin: origin().await,
         lifetime_seconds,
     };
     let machine = provider.create(request).await?;
@@ -838,30 +858,42 @@ async fn create(
         unpack(&packs, provider, &machine).await;
     }
     if let Some(wares) = wares {
-        wares.set_up(provider, &machine).await.map_err(|error| {
-            format!(
-                "{name} was created but not set up: {error}\n\
-                 Try again with `bcode machine setup {name}`{}.",
-                if layers.is_empty() {
-                    String::new()
-                } else {
-                    format!(", then `{}`", apply_command(&name, &wanted))
-                }
-            )
-        })?;
-        // After signing in, so that they can reach what the user can.
-        layers::apply(provider, &machine, &layers, layers::Run::New)
-            .await
-            .map_err(|error| {
-                format!(
-                    "{name} was created, but {error}\n\
-                     Continue with `{}`.",
-                    apply_command(&name, &wanted)
-                )
-            })?;
+        equip(provider, &machine, wares, &layers, &wanted).await?;
     }
     println!("{name}");
     Ok(())
+}
+
+/// Set a new machine up and add its layers.
+async fn equip(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    wares: Wares,
+    layers: &[Layer],
+    wanted: &[String],
+) -> Result<(), String> {
+    let name = &machine.name;
+    wares.set_up(provider, machine).await.map_err(|error| {
+        format!(
+            "{name} was created but not set up: {error}\n\
+             Try again with `bcode machine setup {name}`{}.",
+            if layers.is_empty() {
+                String::new()
+            } else {
+                format!(", then `{}`", apply_command(name, wanted))
+            }
+        )
+    })?;
+    // After signing in, so that they can reach what the user can.
+    layers::apply(provider, machine, layers, layers::Run::New)
+        .await
+        .map_err(|error| {
+            format!(
+                "{name} was created, but {error}\n\
+                 Continue with `{}`.",
+                apply_command(name, wanted)
+            )
+        })
 }
 
 async fn add(
@@ -891,6 +923,8 @@ async fn add(
             copy_of: None,
             address: Some(address),
             size: None,
+            project: None,
+            origin: None,
             lifetime_seconds: 0,
         })
         .await?;
@@ -902,6 +936,28 @@ async fn add(
     })?;
     println!("{name}");
     Ok(())
+}
+
+/// The address of the Git remote of the checkout this runs in, without any sign-in it holds.
+async fn origin() -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let address = String::from_utf8(output.stdout).ok()?;
+    let address = address.trim();
+    (output.status.success() && !address.is_empty()).then(|| without_sign_in(address))
+}
+
+fn without_sign_in(address: &str) -> String {
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return address.to_owned();
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    format!("{scheme}://{host}/{path}")
 }
 
 /// The host in an address such as `user@host` or `ssh://user@host:22`.
@@ -1077,8 +1133,18 @@ async fn attach(
     command: Option<&str>,
 ) -> Result<(), String> {
     let (provider, machine) = find(providers, name).await?;
+    connect(provider, &machine, terminal, command).await
+}
+
+async fn connect(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    terminal: bool,
+    command: Option<&str>,
+) -> Result<(), String> {
+    let name = &machine.name;
     if machine.state != MachineState::Running {
-        return Err(format!("{name} is {}", status(&machine)));
+        return Err(format!("{name} is {}", status(machine)));
     }
     let reach = provider.reach(&machine.id, terminal).await?;
     let status = tokio::process::Command::new(&reach.program)
@@ -1092,6 +1158,36 @@ async fn attach(
     } else {
         Err(format!("the command failed on {name}"))
     }
+}
+
+/// Tell what is still only on a machine that keeps nothing. It is no failure when that cannot be
+/// found out.
+async fn remind(provider: &Provider<'_>, machine: &Machine) {
+    if !provider.info.disposable {
+        return;
+    }
+    if let Ok(unsaved) = unsaved::on(provider, machine).await
+        && !unsaved.is_empty()
+    {
+        eprintln!(
+            "{}: {}, and keeps nothing after that. Not pushed yet:{unsaved}",
+            machine.name,
+            status(machine)
+        );
+    }
+}
+
+/// Refuse to delete work that is nowhere else.
+async fn nothing_unsaved(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
+    let name = &machine.name;
+    let problem = match unsaved::on(provider, machine).await {
+        Ok(unsaved) if unsaved.is_empty() => return Ok(()),
+        Ok(unsaved) => format!("{name} has work that was not pushed:{unsaved}"),
+        Err(error) => format!("could not look for work that was not pushed: {error}"),
+    };
+    Err(format!(
+        "{problem}\nDelete it anyway with `bcode machine delete {name} --discard`."
+    ))
 }
 
 fn open_command(directory: Option<&str>, session: Option<SessionId>) -> String {
@@ -1254,6 +1350,20 @@ fn status(machine: &Machine) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_is_passed_on_without_its_sign_in() {
+        for (address, passed) in [
+            (
+                "https://me:secret@github.com/me/x",
+                "https://github.com/me/x",
+            ),
+            ("https://github.com/me/x@y", "https://github.com/me/x@y"),
+            ("git@github.com:me/x", "git@github.com:me/x"),
+        ] {
+            assert_eq!(without_sign_in(address), passed);
+        }
+    }
 
     fn parse(arguments: &[&str]) -> Result<Operation, clap::Error> {
         let arguments = std::iter::once("machine").chain(arguments.iter().copied());

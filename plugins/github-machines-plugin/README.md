@@ -8,7 +8,16 @@ bcode github-machines init OWNER/REPOSITORY   # once: adds .github/workflows/mac
 bcode machine create work --provider github --hours 3
 bcode machine open work REPOSITORY            # the checkout is in the home directory
 bcode machine delete work
+bcode github-machines list                    # the repositories in use
+bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
 ```
+
+* **Several repositories.** Run `init` for each one you work on. A new machine uses the runners of the
+  one that `--project OWNER/REPOSITORY` or a profile's `project` setting names, else of the one whose
+  checkout you are in, else of the one chosen last. `bcode machine list` shows the
+  machines of all of them.
+* **Several accounts.** `init OWNER/REPOSITORY --account LOGIN` uses that sign-in of `gh` for the
+  repository, whichever one is active.
 
 * **The workflow is yours.** `init` commits it to the default branch unless there is one already, and
   never changes yours. Edit it to install tools or to change `permissions`, which decide what Git may do
@@ -27,5 +36,5 @@ bcode machine delete work
 * GitHub's terms allow Actions only for work on the software of the repository it runs in. Choose a
   repository that you work on with these machines.
 
-The key, the chosen repository and dumbpipe are in `~/.local/share/github-machines`, which
+The key, the chosen repositories and dumbpipe are in `~/.local/share/github-machines`, which
 `bmux machine` shares.

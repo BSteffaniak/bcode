@@ -70,6 +70,12 @@ interface machine-provider {
         @default copy_of: string?,
         /// The provider's name for a size. Its ordinary size otherwise.
         @default size: string?,
+        /// The provider's name for what the machine is part of, such as the repository whose
+        /// runners to use. Its usual one otherwise.
+        @default project: string?,
+        /// Address of the Git remote of the checkout it is asked for in, by which a provider may
+        /// choose the project when none is named.
+        @default origin: string?,
         /// Where the computer is, for a provider of existing ones.
         @default address: string?,
         /// Seconds until it stops by itself.

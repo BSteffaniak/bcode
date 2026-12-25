@@ -19,6 +19,7 @@ mod record;
 mod setup;
 mod share;
 mod stores;
+mod unsaved;
 
 use bmux_plugin_sdk::author::{Declarations, Plugin};
 

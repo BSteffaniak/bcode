@@ -16,7 +16,9 @@ three() { run 3 completed '"failure"' "machine c (60 min)" "$ours"; }
 four() { run 4 in_progress null "machine d (60 min)" ".github/workflows/ci.yml"; }
 five() { run 5 in_progress null "machine e (60 min)" "$ours"; }
 missing() { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+[ -z "$GH_TOKEN" ] || echo "as $GH_TOKEN" >>"$0.log"
 case "$1 $2" in
+"auth token") [ "$4" = worker ] || exit 1; echo secret ;;
 "run download")
     while [ "$1" != --dir ]; do shift; done
     printf 'endpointabc123\n' >"$2/ticket"
@@ -33,6 +35,13 @@ case "$1 $2" in
 "api repos/me/work/actions/runs/2/artifacts") echo '{"artifacts":[{"name":"machine"}]}' ;;
 "api repos/me/work/actions/runs/5/artifacts") echo '{"artifacts":[]}' ;;
 "api repos/me/work/actions/runs/"*/cancel) echo '{}' ;;
+"api repos/me/other/actions/workflows/machine.yml/runs"*)
+    printf '{"workflow_runs":[%s]}' "$(run 7 queued null "machine z (60 min)" "$ours")" ;;
+"api repos/me/other/actions/workflows/machine.yml/dispatches") echo '{"workflow_run_id":7}' ;;
+"api repos/me/other/actions/runs/7") run 7 queued null "machine z (60 min)" "$ours" ;;
+"api repos/me/other/actions/runs/7/cancel") echo '{}' ;;
+"api repos/me/other/contents/"*) echo '{}' ;;
+"api repos/me/other") echo '{"default_branch":"main"}' ;;
 "api repos/me/work/contents/"*) echo '{}' ;;
 "api repos/me/new/contents/"*) [ "$4" = PUT ] || missing; echo '{}' ;;
 "api repos/me/work") echo '{"default_branch":"trunk"}' ;;
@@ -80,6 +89,8 @@ fn request(hours: u64) -> MachineCreateRequest {
         name: "work".into(),
         copy_of: None,
         size: None,
+        project: None,
+        origin: None,
         address: None,
         lifetime_seconds: hours * 3600,
     }
@@ -214,19 +225,91 @@ fn a_machine_is_reached_with_its_own_key_and_the_host_key_it_named() {
 #[test]
 fn a_repository_gets_the_workflow_only_when_it_has_none() {
     let (github, directory) = fake();
-    assert!(!github.init("me/work").expect("has one"));
-    assert!(github.init("me/new").expect("added"));
-    assert_eq!(github.repository().expect("chosen"), "me/new");
+    assert!(!github.init("me/work", None).expect("has one"));
+    assert!(github.init("me/new", None).expect("added"));
+    assert_eq!(github.repository(None, None).expect("chosen"), "me/new");
     let puts = calls(&directory);
     let puts: Vec<_> = puts.iter().filter(|call| call.contains("PUT")).collect();
     assert_eq!(puts.len(), 1);
     assert!(puts[0].contains(&encoded(WORKFLOW.as_bytes())));
     for repository in ["me", "me/", "../x", "me/a b", "me/a/b", "-x/y"] {
-        assert!(github.init(repository).is_err(), "{repository}");
+        assert!(github.init(repository, None).is_err(), "{repository}");
     }
     // The chosen repository lost its workflow.
     let problem = github.describe().problem.expect("problem");
     assert!(problem.contains("bcode github-machines init me/new"));
+}
+
+#[test]
+fn each_machine_belongs_to_one_of_several_repositories() {
+    let (github, directory) = fake();
+    let mut wanted = request(1);
+    wanted.project = Some("me/other".into());
+    let refused = github.create(&wanted).expect_err("not chosen").message;
+    assert!(refused.contains("github-machines init me/other"));
+    github.init("me/other", None).expect("chosen");
+    github.init("me/work", None).expect("chosen again");
+    assert_eq!(
+        github.repositories().expect("both"),
+        ["me/work", "me/other"]
+    );
+    assert_eq!(github.list().expect("machines").len(), 4);
+    // Found by asking, as when another computer made it.
+    assert_eq!(github.get("gh-7").expect("found").name, "z");
+    wanted.project = Some("Me/Other".into());
+    let machine = github.create(&wanted).expect("created");
+    assert_eq!(machine.id, "gh-7");
+    let before = calls(&directory).len();
+    github.get("gh-7").expect("remembered");
+    assert_eq!(calls(&directory).len(), before + 1, "only its own is asked");
+    github.delete("gh-7").expect("deleted");
+    assert!(
+        calls(&directory)
+            .iter()
+            .any(|call| call.contains("me/other/actions/runs/7/cancel"))
+    );
+    let usual = github.forget("me/work").expect("forgotten");
+    assert_eq!(usual.as_deref(), Some("me/other"));
+    assert!(github.forget("me/work").is_err());
+    assert_eq!(github.forget("me/other").expect("last"), None);
+    assert!(github.describe().not_set_up);
+}
+
+#[test]
+fn a_new_machine_uses_the_runners_of_the_repository_that_is_worked_on() {
+    let (github, _directory) = fake();
+    github.init("me/other", None).expect("chosen");
+    github.init("me/work", None).expect("usual");
+    for (origin, expected) in [
+        ("https://github.com/me/other.git", "me/other"),
+        ("git@github.com:Me/Other", "me/other"),
+        ("ssh://git@github.com/me/other/", "me/other"),
+        ("https://github.com/me/third", "me/work"),
+        ("https://example.com/me/other", "me/work"),
+    ] {
+        let chosen = github.repository(None, Some(origin)).expect("chosen");
+        assert_eq!(chosen, expected, "{origin}");
+    }
+    let named = github.repository(Some("me/work"), Some("https://github.com/me/other"));
+    assert_eq!(named.expect("named"), "me/work");
+}
+
+#[test]
+fn a_repository_can_have_its_own_account() {
+    let (github, directory) = fake();
+    github.init("me/other", Some("worker")).expect("chosen");
+    assert!(calls(&directory).contains(&"as secret".to_owned()));
+    let before = calls(&directory).len();
+    github
+        .run("me/work", "gh-1")
+        .expect("of the active account");
+    assert!(!calls(&directory)[before..].contains(&"as secret".to_owned()));
+    github.init("me/other", None).expect("keeps its account");
+    assert_eq!(github.account("me/other").as_deref(), Some("worker"));
+    github
+        .init("me/other", Some("gone"))
+        .expect_err("not signed in");
+    assert!(github.init("me/other", Some("-x")).is_err());
 }
 
 #[test]

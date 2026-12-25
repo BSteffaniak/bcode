@@ -354,6 +354,8 @@ esac"#;
             name: "work".into(),
             copy_of: copy_of.map(str::to_owned),
             size: None,
+            project: None,
+            origin: None,
             address: None,
             lifetime_seconds: 60,
         }

@@ -17,8 +17,19 @@ struct Cli {
 enum Operation {
     /// Use a repository's runners as machines.
     ///
-    /// Commits the machine workflow to its default branch, unless it has one.
+    /// Commits the machine workflow to its default branch, unless it has one. Repositories chosen
+    /// before stay in use; this one becomes the usual one, for machines that name none.
     Init {
+        /// The repository, as OWNER/REPOSITORY.
+        repository: String,
+        /// Account to use for it, of those that `gh` is signed in to [default: the active one].
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Show the repositories in use, the usual one first.
+    List,
+    /// Stop using a repository. Its workflow and machines stay as they are.
+    Forget {
         /// The repository, as OWNER/REPOSITORY.
         repository: String,
     },
@@ -42,16 +53,38 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
         match cli.command {
             Operation::Workflow => print!("{WORKFLOW}"),
-            Operation::Init { repository } => {
+            Operation::List => {
+                for repository in Github::default()
+                    .repositories()
+                    .map_err(|failure| failure.message)?
+                {
+                    println!("{repository}");
+                }
+            }
+            Operation::Forget { repository } => {
+                let usual = Github::default()
+                    .forget(&repository)
+                    .map_err(|failure| failure.message)?;
+                if let Some(usual) = usual {
+                    println!("New machines use {usual}, unless they name another.");
+                }
+            }
+            Operation::Init {
+                repository,
+                account,
+            } => {
                 let added = Github::default()
-                    .init(&repository)
+                    .init(&repository, account.as_deref())
                     .map_err(|failure| failure.message)?;
                 if added {
                     println!("Added .github/workflows/machine.yml to {repository}.");
                 } else {
                     println!("{repository} already has a machine workflow, which stays as it is.");
                 }
-                println!("Create a machine with `bcode machine create NAME --provider github`.");
+                println!(
+                    "Create a machine with `bcode machine create NAME --provider github --project {repository}`.\n\
+                     Without --project, new machines use this repository too."
+                );
             }
         }
         Ok(StaticCliOutcome::default())

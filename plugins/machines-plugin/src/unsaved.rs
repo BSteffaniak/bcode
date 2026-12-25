@@ -1,0 +1,112 @@
+//! Work in a machine's checkouts that is nowhere else yet.
+use crate::{providers::Provider, setup};
+use bcode_machine_models::Machine;
+use std::{fmt::Write as _, time::Duration};
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// Prints changed files, commits that no remote has, stashes and the directory of each checkout.
+/// Other tools' own checkouts are in hidden directories.
+const LOOK: &str = r#"cd && find . -maxdepth 4 \( -name '.?*' ! -name .git -o -name target -o -name node_modules \) -prune -o -name .git -print 2>/dev/null |
+while read -r git; do
+    at=${git%/.git}
+    changed=$(git -C "$at" status --porcelain 2>/dev/null </dev/null | wc -l)
+    commits=$(git -C "$at" rev-list HEAD --branches --not --remotes 2>/dev/null </dev/null | wc -l)
+    stashes=$(git -C "$at" stash list 2>/dev/null </dev/null | wc -l)
+    echo $changed $commits $stashes "${at#./}"
+done"#;
+
+/// What would be lost with the machine, one line for each checkout. Empty when nothing would.
+pub async fn on(provider: &Provider<'_>, machine: &Machine) -> Result<String, String> {
+    let command = setup::login(LOOK);
+    let answer = setup::remote(provider, machine, &command, &[]);
+    let output = tokio::time::timeout(LIMIT, answer)
+        .await
+        .unwrap_or_else(|_| Err(format!("{} did not answer", machine.name)))?;
+    Ok(described(&output))
+}
+
+fn described(output: &str) -> String {
+    let mut text = String::new();
+    for line in output.lines() {
+        let mut parts = line.splitn(4, ' ');
+        let mut count = || parts.next().and_then(|part| part.parse::<u64>().ok());
+        let (Some(changed), Some(commits), Some(stashes)) = (count(), count(), count()) else {
+            // A login shell may print something of its own.
+            continue;
+        };
+        let Some(directory) = parts.next() else {
+            continue;
+        };
+        let found: Vec<_> = [
+            (commits, "commit"),
+            (changed, "changed file"),
+            (stashes, "stash"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| match (count, what) {
+            (1, _) => format!("1 {what}"),
+            (_, "stash") => format!("{count} stashes"),
+            _ => format!("{count} {what}s"),
+        })
+        .collect();
+        if !found.is_empty() {
+            // Text from a machine must not control this terminal.
+            let directory = directory.replace(char::is_control, " ");
+            let _ = write!(text, "\n  ~/{directory}: {}", found.join(", "));
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, process::Command};
+
+    fn sh(home: &Path, script: &str) -> String {
+        let output = Command::new("sh")
+            .args(["-ec", script])
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(home)
+            .output()
+            .expect("shell");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    #[test]
+    fn only_work_that_no_remote_has_is_named() {
+        let home = tempfile::tempdir().expect("home");
+        let home = home.path();
+        sh(
+            home,
+            r#"
+            commit() { git -C "$1" -c user.name=a -c user.email=a@b commit -q --allow-empty -m "$2"; }
+            git init -q --bare .origin
+            git clone -q .origin pushed 2>/dev/null
+            commit pushed one
+            git -C pushed push -q origin HEAD 2>/dev/null
+            git clone -q .origin "work/two words" 2>/dev/null
+            commit "work/two words" two
+            commit "work/two words" three
+            echo >"work/two words/file"
+            git init -q .cache/tool
+            echo >.cache/tool/file
+            "#,
+        );
+        let found = described(&sh(home, LOOK));
+        assert_eq!(found, "\n  ~/work/two words: 2 commits, 1 changed file");
+    }
+
+    #[test]
+    fn a_machine_cannot_write_to_the_terminal() {
+        assert_eq!(
+            described("Welcome!\n1 0 2 a\u{1b}[2J\n0 0 0 b"),
+            "\n  ~/a [2J: 1 changed file, 2 stashes"
+        );
+    }
+}
