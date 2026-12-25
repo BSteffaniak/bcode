@@ -205,12 +205,15 @@ without being told:
 [plugins.config."bcode.machines".layers.node]
 run = "curl -fsSL https://example.com/install-node.sh | sh"
 keeps = [".node", "${NPM_CONFIG_CACHE:-$HOME/.npm}"]   # in the home directory, or absolute
+later = [".npm/_cacache"]               # arrives when the machine is already in use
 exclude = [".npm/_logs"]                # not worth keeping; may hold `*`
 always = "command -v make >/dev/null || sudo apt-get install -y make"
 ```
 
 * `always` is a short script for every machine, also one that has the layer already. Use it for what
   is outside the kept paths, such as system packages.
+* `later` names directories within the kept ones that a machine can do without at first, such as
+  caches. Each of their entries appears as a whole, and never replaces one made there meanwhile.
 * A layer that neither keeps anything nor has a `repository` is not packed and runs on each machine.
 * What is packed replaces what a new machine has at these paths. Nothing is unpacked on a computer you
   `add`ed.

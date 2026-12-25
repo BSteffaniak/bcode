@@ -151,7 +151,10 @@ pub struct LayerConfig {
     /// Files and directories the script leaves, besides the checkout: relative to the home
     /// directory, or absolute. They may use the machine's environment variables.
     pub keeps: Vec<String>,
-    /// Parts of the kept directories to leave out, such as `target/debug/incremental`. May hold `*`.
+    /// Directories within the kept ones that a new machine can do without at first, given in the
+    /// same way. Their entries arrive one by one when it is ready.
+    pub later: Vec<String>,
+    /// Parts of the kept directories to leave out, such as `target/tmp`. May hold `*`.
     pub exclude: Vec<String>,
 }
 

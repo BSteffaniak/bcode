@@ -47,12 +47,31 @@ struct Pack {
     bytes: u64,
     /// Files and directories in it.
     paths: Vec<String>,
+    #[serde(default)]
+    later: Option<Later>,
+}
+
+impl Pack {
+    /// Number of the parts that a machine needs before it is ready.
+    fn first(&self) -> usize {
+        self.parts.count - self.later.as_ref().map_or(0, |later| later.count)
+    }
+}
+
+/// The last parts of a pack, which arrive while the machine is used.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Later {
+    /// The last one completes the others.
+    count: usize,
+    bytes: u64,
+    /// Directories whose entries arrive one by one.
+    paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Parts {
     id: String,
-    /// The last one completes the others.
+    /// The last one completes the others, but for those that come later.
     count: usize,
 }
 
@@ -104,9 +123,16 @@ impl<'a> Packs<'a> {
             return Ok(false);
         };
         eprintln!("{}: unpacking {} MB", machine.name, pack.bytes / 1_000_000);
+        if let Some(later) = &pack.later {
+            let megabytes = later.bytes / 1_000_000;
+            eprintln!(
+                "{}: {megabytes} MB more arrive when it is ready",
+                machine.name
+            );
+        }
         let names = pack.parts.names(&self.set);
         let links = self.store.links(names, false, LINKS_LAST).await?;
-        let command = login(&bash(&unpack_script(&pack.paths)));
+        let command = login(&bash(&unpack_script(pack)));
         remote(provider, machine, &command, lines(&links).as_bytes())
             .await
             .map(|_| true)
@@ -123,16 +149,10 @@ impl<'a> Packs<'a> {
         let plan = remote(provider, machine, &command, &[]).await?;
         let mut plan = answer(&plan)?.trim().lines();
         let system = plan.next().unwrap_or_default().to_owned();
-        let count = plan.next().and_then(|count| count.parse().ok());
-        let paths: Vec<_> = plan.map(str::to_owned).collect();
-        let Some(count) = count.filter(|count| (1..=MOST_PARTS).contains(count)) else {
-            return Err("the machine's layers cannot be packed".to_owned());
-        };
-        let parts = Parts {
-            id: new_id()?,
-            count,
-        };
-        eprintln!("{}: packing {}", machine.name, paths.join(", "));
+        let mut pack = planned(plan, new_id()?, &provider.info.provider_id)
+            .ok_or("the machine's layers cannot be packed")?;
+        let parts = &pack.parts;
+        eprintln!("{}: packing {}", machine.name, pack.paths.join(", "));
         // Another machine may have been packed while the layers ran here.
         self.index = read_index(&self.store, &self.set).await?;
         // Noted first, so that a later attempt can clean up after one that ends early.
@@ -146,20 +166,21 @@ impl<'a> Packs<'a> {
         let output = remote(
             provider,
             machine,
-            &login(&bash(&upload_script())),
+            &login(&bash(&upload_script(pack.first()))),
             lines(&links).as_bytes(),
         )
         .await?;
-        let bytes = answer(&output)?
-            .trim()
-            .parse()
-            .map_err(|_| "unexpected output from the machine")?;
-        let pack = Pack {
-            parts,
-            provider: provider.info.provider_id.clone(),
-            bytes,
-            paths,
+        let sizes: Vec<u64> = answer(&output)?
+            .split_whitespace()
+            .filter_map(|bytes| bytes.parse().ok())
+            .collect();
+        let &[bytes, later] = &sizes[..] else {
+            return Err("unexpected output from the machine".to_owned());
         };
+        pack.bytes = bytes;
+        if let Some(part) = &mut pack.later {
+            part.bytes = later;
+        }
         let mut old = self.index.unfinished.split_off(1);
         self.index.unfinished.clear();
         old.extend(
@@ -171,7 +192,11 @@ impl<'a> Packs<'a> {
         // Kept until they are gone. Machines that are unpacking them now have to start again.
         self.index.unfinished.clone_from(&old);
         self.save().await?;
-        eprintln!("{}: packed {} MB", machine.name, bytes / 1_000_000);
+        eprintln!(
+            "{}: packed {} MB",
+            machine.name,
+            (bytes + later) / 1_000_000
+        );
         let names: Vec<_> = old
             .iter()
             .flat_map(|parts| parts.names(&self.set))
@@ -201,6 +226,39 @@ async fn read_index(store: &Store<'_>, set: &str) -> Result<Index, String> {
         .ok()
         .filter(|index| index.version == VERSION)
         .ok_or_else(|| "the store has prepared machines of another version of Bcode".to_owned())
+}
+
+/// Read the plan after its first line: the numbers of parts to begin with and in all, the paths, and
+/// marked as such those for later.
+fn planned<'a>(
+    mut plan: impl Iterator<Item = &'a str>,
+    id: String,
+    provider: &str,
+) -> Option<Pack> {
+    let first: usize = plan.next()?.parse().ok()?;
+    let count = plan.next()?.parse().ok()?;
+    if !(1..=MOST_PARTS).contains(&count) || !(1..=count).contains(&first) {
+        return None;
+    }
+    let mut paths = Vec::new();
+    let mut later = Vec::new();
+    for path in plan {
+        match path.strip_prefix("later ") {
+            Some(path) => later.push(path.to_owned()),
+            None => paths.push(path.to_owned()),
+        }
+    }
+    Some(Pack {
+        parts: Parts { id, count },
+        provider: provider.to_owned(),
+        bytes: 0,
+        paths,
+        later: (count > first).then_some(Later {
+            count: count - first,
+            bytes: 0,
+            paths: later,
+        }),
+    })
 }
 
 fn index_name(set: &str) -> String {
@@ -252,13 +310,16 @@ fn system_script() -> String {
     format!("{SYSTEM}\necho '{MARK}'; system")
 }
 
-/// List what to pack, in parts, and answer with the system, the number of parts and the paths.
+/// List what to pack, in parts, and answer with what `planned` reads.
 fn plan_script(layers: &[Layer]) -> Result<String, String> {
     let mut keep = String::new();
     let mut skip = String::new();
     for layer in layers {
         for path in layer.keeps()? {
             let _ = writeln!(keep, "keep \"{path}\"");
+        }
+        for path in layer.later()? {
+            let _ = writeln!(keep, "keep \"{path}\" later");
         }
         for pattern in &layer.exclude {
             let _ = write!(skip, " -o -path {}", quote(&format!("*/{pattern}")));
@@ -288,18 +349,24 @@ keep() {{
     case "$path/" in *//* | */../* | */./*) echo "cannot pack $1" >&2; exit 1 ;; esac
     case "$HOME/" in "$path"/*) echo "cannot pack $path as a whole" >&2; exit 1 ;; esac
     case "$path" in /*/*) ;; *) echo "cannot pack $path as a whole" >&2; exit 1 ;; esac
-    if [ -e "$path" ]; then echo "$path" >>paths; else echo "$path does not exist" >&2; fi
+    if [ -e "$path" ]; then echo "$path" >>"${{2:-paths}}"; else echo "$path does not exist" >&2; fi
 }}
+touch paths later
 {keep}
-sort -u paths -o paths
+sort -u paths -o paths; sort -u later -o later
+skip=(-false{skip})
+number=0
+# Add lists for these paths. Their directories come last: unpacking files into them changes their
+# times.
+list() {{
+rm -rf files.new directories.new order unordered; mkdir unordered; touch order
 while read -r path; do
     odd=$(find "$path" -name $'*\n*' -print -quit)
     [ -z "$odd" ] || {{ echo "cannot pack $odd" >&2; exit 1; }}
-    find "$path" \( -false{skip} \) -prune -o -type s -o \
+    find "$path" \( "${{skip[@]}}" \) -prune -o -type s -o \
         -type d -fprintf directories '%p\n' -o -printf '%n %i %s %p\n' >>files.new
     cat directories >>directories.new
-done <paths
-sort -u directories.new | cut -c2- >directories
+done
 # Names of one file stay together, so that it is packed once. Others keep their order.
 sort -u -k4 files.new | awk '{{ print ($1 > 1 ? $2 : 0), $0 }}' | sort -s -k1,1n | awk '
     BEGIN {{ number = 0 }}
@@ -307,22 +374,25 @@ sort -u -k4 files.new | awk '{{ print ($1 > 1 ? $2 : 0), $0 }}' | sort -s -k1,1n
         same = $1 != 0 && $1 == last; last = $1
         if (number == 0 || (!same && (size > 512e6 || count > 20000))) {{
             if (number) {{ close(list); print size, list >"order" }}
-            list = sprintf("lists/%04d", ++number); size = 0; count = 0
+            number++; list = "unordered/" number; size = 0; count = 0
         }}
         if (!same) size += $4
         count++
         sub(/^[^ ]+ [^ ]+ [^ ]+ [^ ]+ \//, "")
         print >list
     }}
-    END {{ if (number) print size, list >"order"; print number + 1 >"count" }}'
+    END {{ if (number) print size, list >"order" }}'
 # The largest first, so that none is still under way when the others are done.
-mv lists unordered; mkdir lists; number=0
-[ ! -e order ] || sort -s -rn order | while read -r _ list; do
-    number=$((number + 1)); mv "unordered/${{list#lists/}}" "lists/$(printf %04d "$number")"
-done
-# The directories come last: unpacking files into them changes their times.
-mv directories "lists/$(printf %04d "$(cat count)")"
-echo '{MARK}'; echo "$system"; cat count paths
+while read -r _ list; do
+    number=$((number + 1)); mv "$list" "lists/$(printf %04d "$number")"
+done < <(sort -s -rn order)
+number=$((number + 1)); sort -u directories.new | cut -c2- >"lists/$(printf %04d "$number")"
+}}
+while read -r path; do skip+=(-o -path "$(sed 's/[][*?\\]/\\&/g' <<<"$path")"); done <later
+list <paths; first=$number
+skip=(-false{skip})
+if [ -s later ]; then list <later; fi
+echo '{MARK}'; echo "$system"; echo "$first"; echo "$number"; cat paths; sed 's/^/later /' later
 "#
     ))
 }
@@ -332,10 +402,10 @@ part() {
     set -euo pipefail
     file=$1.tar.zst
     tar --format=posix --pax-option=delete=atime,delete=ctime --no-recursion -C / -cf - \
-        --verbatim-files-from --no-unquote -T "lists/$1" | zstd -q -3 -f -o "$file"
+        --verbatim-files-from --no-unquote -T "lists/$1" | zstd -q -3 --long=27 -f -o "$file"
     for wait in 1 5 20 0; do
         if sed -n "$((10#$1))s/.*/url = \"&\"/p" links | curl -q -fsS -K - -T "$file" -o /dev/null; then
-            stat -c %s "$file" >>sizes; rm "$file"; return
+            stat -c "$1 %s" "$file" >>sizes; rm "$file"; return
         fi
         sleep "$wait"
     done
@@ -344,15 +414,15 @@ part() {
 "#;
 
 /// Pack and send each part to its link, which are the lines of standard input. Answer with their
-/// size in all.
-fn upload_script() -> String {
+/// size, without and with those after the first ones.
+fn upload_script(first: usize) -> String {
     format!(
         r#"set -euo pipefail
 cd "$HOME/.cache/bcode-pack"; cat >links; rm -f sizes
 {PACK_PART}
 export -f part
 ls lists | xargs -P "$(nproc)" -I{{}} bash -c 'part "$1"' _ {{}}
-echo '{MARK}'; awk '{{ all += $1 }} END {{ printf "%.0f\n", all }}' sizes
+echo '{MARK}'; awk '{{ all[$1 > {first}] += $2 }} END {{ printf "%.0f %.0f\n", all[0], all[1] }}' sizes
 cd; rm -rf "$HOME/.cache/bcode-pack"
 "#
     )
@@ -363,7 +433,7 @@ part() {
     set -euo pipefail
     for wait in 1 5 20 0; do
         if sed -n "$((10#$1))s/.*/url = \"&\"/p" links | curl -q -fsS -K - |
-            zstd -q -dc | tar --no-same-owner -xpf - -C /; then return; fi
+            zstd -q -dc | tar --no-same-owner -xpf - -C "$root"; then return; fi
         sleep "$wait"
     done
     exit 255
@@ -371,11 +441,16 @@ part() {
 "#;
 
 /// Put the pack in place of what the machine has at its paths. The links are standard input.
-fn unpack_script(paths: &[String]) -> String {
+fn unpack_script(pack: &Pack) -> String {
     let mut clear = String::new();
-    for path in paths {
+    for path in &pack.paths {
         let _ = writeln!(clear, "clear {}", quote(path));
     }
+    let mut arrive = String::new();
+    for path in pack.later.iter().flat_map(|later| &later.paths) {
+        let _ = writeln!(arrive, "    arrive {}", quote(path));
+    }
+    let first = pack.first();
     format!(
         r#"set -euo pipefail
 work="$HOME/.cache/bcode-pack"
@@ -391,12 +466,39 @@ clear() {{
 }}
 {clear}{UNPACK_PART}
 export -f part
-count=$(wc -l <links)
-seq -f %04g 1 $((count - 1)) | xargs -P $((2 * $(nproc))) -I{{}} bash -c 'part "$1"' _ {{}}
-part "$(printf %04d "$count")"
-cd; rm -rf "$work"
+export root=/
+# The last of these parts completes the others.
+parts() {{
+    seq -f %04g "$1" $(($2 - 1)) | xargs -P $((2 * $(nproc))) -I{{}} bash -c 'part "$1"' _ {{}}
+    part "$(printf %04d "$2")"
+}}
+export -f parts
+parts 1 {first}
+# An entry appears as a whole, and never in place of one that was made here in the meantime.
+arrive() {{
+    [ -d "${{1%/*}}" ] && [ -d "$root$1" ] || return 0
+    mkdir -p "$1"
+    find "$root$1" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' entry; do
+        mv -nT -- "$entry" "$1/${{entry##*/}}" || true
+    done
+}}
+later() {{
+    set -euo pipefail
+    trap 'cd; rm -rf "$work"' EXIT
+    export root=$work/later
+    mkdir "$root"
+    parts {next} "$(wc -l <links)"
+{arrive}}}
+export work
+export -f arrive later
+if [ "$(wc -l <links)" -gt {first} ]; then
+    nohup nice bash -c later </dev/null >/dev/null 2>&1 &
+else
+    cd; rm -rf "$work"
+fi
 echo '{MARK}'
-"#
+"#,
+        next = first + 1,
     )
 }
 
@@ -430,10 +532,13 @@ mod tests {
         assert!(script.contains("machine-layers/b\""));
         assert!(!script.contains("machine-layers/a\""));
         for path in ["", "$(id)", "a`b", "a\"b", "a\\b", "a\nb"] {
-            assert!(
-                plan_script(&layers(&[("a", keeps(&[path]))])).is_err(),
-                "{path}"
-            );
+            let later = LayerConfig {
+                later: vec![path.to_owned()],
+                ..keeps(&["x"])
+            };
+            for layer in [keeps(&[path]), later] {
+                assert!(plan_script(&layers(&[("a", layer)])).is_err(), "{path}");
+            }
         }
     }
 
@@ -482,34 +587,34 @@ mod tests {
             )
         };
         run(
-            "mkdir -p web/target/tmp web/empty tools .local/state/bcode/machine-layers
+            "mkdir -p web/target/tmp web/empty tools 'web/state [1]'/{one,two,three} .local/state/bcode/machine-layers
             echo text >'web/a b'; ln 'web/a b' web/hard; ln -s 'a b' web/link; echo x >web/-n
             chmod 640 'web/a b'; chmod 700 web/empty; echo big >web/target/tmp/left
             head -c 3000000 /dev/urandom >web/target/big; echo tool >tools/run; chmod +x tools/run
+            for state in one two three; do echo $state >\"web/state [1]/$state/file\"; done
             touch -d '2020-01-02 03:04:05.123456789' web/hard web/empty web/target web; echo key >.local/state/bcode/machine-layers/web",
             "",
         );
         let web = LayerConfig {
             exclude: vec!["target/tmp".into()],
+            later: vec!["web/state [1]".into(), "web/nothing".into()],
             ..keeps(&["web", "$HOME/tools", "missing"])
         };
         let plan = run(&plan_script(&layers(&[("web", web)])).expect("plan"), "");
-        let mut plan = answer(&plan).expect("answer").trim().lines().skip(1);
-        let count: usize = plan.next().expect("count").parse().expect("number");
-        let paths: Vec<_> = plan.map(str::to_owned).collect();
-        assert_eq!((count, paths.len()), (2, 3));
-        let links: Vec<_> = (0..count)
+        let plan = answer(&plan).expect("answer").trim().lines().skip(1);
+        let pack = planned(plan, String::new(), "").expect("pack");
+        assert_eq!(
+            (pack.first(), pack.parts.count, pack.paths.len()),
+            (2, 4, 3)
+        );
+        let links: Vec<_> = (0..pack.parts.count)
             .map(|part| format!("file://{}/{part}", directory.path().display()))
             .collect();
-        let bytes = run(&upload_script(), &lines(&links));
-        assert!(
-            answer(&bytes)
-                .expect("bytes")
-                .trim()
-                .parse::<u64>()
-                .expect("number")
-                > 3_000_000
-        );
+        let bytes = run(&upload_script(pack.first()), &lines(&links));
+        let bytes = answer(&bytes).expect("bytes").trim();
+        let (bytes, later) = bytes.split_once(' ').expect("both");
+        assert!(bytes.parse::<u64>().expect("number") > 3_000_000);
+        assert!((1..100_000).contains(&later.parse::<u64>().expect("number")));
 
         run(
             "rm -r web/target/tmp; touch -d '2020-01-02 03:04:05.123456789' web/target web",
@@ -520,12 +625,22 @@ mod tests {
             "echo changed >'web/a b'; echo new >web/new; rm -r tools web/empty .local",
             "",
         );
-        run(&unpack_script(&paths), &lines(&links));
+        // As if the machine was used before the rest arrived.
+        let unpack = unpack_script(&pack).replace(
+            "    mkdir \"$root\"\n",
+            "    mkdir \"$root\"; mkdir -p \"$HOME/web/state [1]/two\"; echo made >\"$HOME/web/state [1]/two/new\"\n",
+        );
+        run(&unpack, &lines(&links));
         run(
-            "while [ -e web/.bcode-replaced ]; do sleep 0.1; done; touch -d '2020-01-02 03:04:05.123456789' web",
+            "while [ -e web/.bcode-replaced ] || [ -e .cache/bcode-pack ]; do sleep 0.1; done; touch -d '2020-01-02 03:04:05.123456789' web",
             "",
         );
-        assert_eq!(show(), before);
+        let rest = |all: &str| -> Vec<String> {
+            let lines = all.lines().filter(|line| !line.contains("/state [1]"));
+            lines.map(str::to_owned).collect()
+        };
+        assert_eq!(rest(&show()), rest(&before));
+        assert_eq!(run("cat web/state*/*/*", ""), "one\nthree\nmade\n");
         assert_eq!(
             run("cat .local/state/bcode/machine-layers/web", ""),
             "key\n"

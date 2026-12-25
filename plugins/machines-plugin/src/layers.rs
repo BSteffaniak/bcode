@@ -30,6 +30,7 @@ pub struct Layer {
     /// What to run on every machine, also where the layer already is.
     always: Option<String>,
     keeps: Vec<String>,
+    later: Vec<String>,
     /// Paths, as endings, of what is not worth keeping.
     pub exclude: Vec<String>,
 }
@@ -42,17 +43,29 @@ impl Layer {
 
     /// What the layer leaves, for the machine's shell to expand between double quotes.
     pub fn keeps(&self) -> Result<Vec<String>, String> {
+        let checkout = self.repository.iter().map(|(_, directory)| directory);
+        Ok(checkout
+            .chain(self.checked(&self.keeps)?)
+            .cloned()
+            .collect())
+    }
+
+    /// The directories among these whose entries a new machine can wait for.
+    pub fn later(&self) -> Result<&[String], String> {
+        self.checked(&self.later)
+    }
+
+    fn checked<'a>(&self, paths: &'a [String]) -> Result<&'a [String], String> {
         let odd = |path: &&String| {
             path.is_empty() || path.contains(['"', '`', '\\', '\n']) || path.contains("$(")
         };
-        if let Some(path) = self.keeps.iter().find(odd) {
+        if let Some(path) = paths.iter().find(odd) {
             return Err(format!(
                 "the machine layer {} cannot keep {path:?}",
                 self.name
             ));
         }
-        let checkout = self.repository.iter().map(|(_, directory)| directory);
-        Ok(checkout.chain(&self.keeps).cloned().collect())
+        Ok(paths)
     }
 }
 
@@ -125,6 +138,7 @@ fn visit<'a>(
         repository,
         always: layer.always.clone(),
         keeps: layer.keeps.clone(),
+        later: layer.later.clone(),
         exclude: layer.exclude.clone(),
     });
     Ok(())

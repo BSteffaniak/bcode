@@ -24,6 +24,7 @@ needs = ["rust"]
 repository = "https://github.com/BSteffaniak/bcode"
 script = "~/bcode/scripts/machine-layers/bcode.sh"
 keeps = [".local/bin/bcode"]
+later = ["bcode/target/debug/incremental"]
 
 [plugins.config."bcode.machines".layers.bmux]
 needs = ["rust"]
