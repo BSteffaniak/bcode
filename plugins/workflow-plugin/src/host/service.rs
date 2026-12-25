@@ -20,7 +20,7 @@ use bcode_workflow_plugin_models::{
     RunListCursor, RunListResponse, SaveDefinitionRequest, SaveDefinitionResponse, SignalRequest,
     SignalResponse, StartRunRequest, StartRunResponse, TriggerStatusResponse, ValidateRequest,
     ValidateResponse, WatchCatalogRequest, WatchCatalogResponse, WatchRunRequest, WatchRunResponse,
-    WatchRunsRequest, WatchRunsResponse, contract, error,
+    WatchRunsRequest, WatchRunsResponse, error,
 };
 use bcode_workflow_ui_models::{
     AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, TaskTarget,
@@ -62,6 +62,12 @@ impl std::fmt::Display for ServiceFailure {
 }
 
 impl std::error::Error for ServiceFailure {}
+
+impl From<ServiceFailure> for bmux_plugin_sdk::author::Error {
+    fn from(failure: ServiceFailure) -> Self {
+        Self::service(failure.code, failure.message)
+    }
+}
 
 type Result<T> = std::result::Result<T, ServiceFailure>;
 
@@ -143,107 +149,84 @@ fn absolute(path: Option<String>, what: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Run `operation` of `workflow/v1` on `hosted`: `payload` is the operation's checked request
-/// frame, and the answer its checked response frame.
-pub(super) async fn dispatch(
-    hosted: Arc<Hosted>,
-    operation: String,
-    payload: Vec<u8>,
-) -> Result<Vec<u8>> {
-    let hosted = &*hosted;
-    let payload = payload.as_slice();
-    match operation.as_str() {
-        op if op == contract::OP_CATALOG.as_str() => {
-            let call = decode::<endpoint::CatalogEndpoint>(payload)?;
-            encode::<endpoint::CatalogEndpoint>(&catalog(hosted, call.request).await?)
+/// An operation of `workflow/v1` the hosted engine answers.
+pub trait Operation: TypedServiceEndpoint {
+    /// Answer `call`, on the host's runtime.
+    fn run(
+        hosted: &Hosted,
+        call: Self::Request,
+    ) -> impl Future<Output = Result<Self::Response>> + Send;
+}
+
+/// The engine's operations, and their dispatch by name for a caller holding checked frames.
+macro_rules! operations {
+    ($($endpoint:ident => |$hosted:pat_param, $call:pat_param| $work:expr;)+) => {
+        $(
+            impl Operation for endpoint::$endpoint {
+                async fn run($hosted: &Hosted, $call: Self::Request) -> Result<Self::Response> {
+                    $work
+                }
+            }
+        )+
+
+        /// Run `operation` on `hosted`: `payload` is the operation's checked request frame,
+        /// and the answer its checked response frame.
+        pub(super) async fn dispatch(
+            hosted: Arc<Hosted>,
+            operation: String,
+            payload: Vec<u8>,
+        ) -> Result<Vec<u8>> {
+            match operation.as_str() {
+                $(
+                    op if op == endpoint::$endpoint::OPERATION.as_str() => {
+                        let call = decode::<endpoint::$endpoint>(&payload)?;
+                        encode::<endpoint::$endpoint>(
+                            &endpoint::$endpoint::run(&hosted, call).await?,
+                        )
+                    }
+                )+
+                other => Err(ServiceFailure::new(
+                    error::UNSUPPORTED_OPERATION,
+                    format!("unknown workflow operation {other}"),
+                )),
+            }
         }
-        op if op == contract::OP_WATCH_CATALOG.as_str() => {
-            let call = decode::<endpoint::WatchCatalogEndpoint>(payload)?;
-            encode::<endpoint::WatchCatalogEndpoint>(&watch_catalog(hosted, call.request).await?)
-        }
-        op if op == contract::OP_VALIDATE.as_str() => {
-            let call = decode::<endpoint::ValidateEndpoint>(payload)?;
-            encode::<endpoint::ValidateEndpoint>(&validate(hosted, call.request).await?)
-        }
-        op if op == contract::OP_SAVE_DEFINITION.as_str() => {
-            let call = decode::<endpoint::SaveDefinitionEndpoint>(payload)?;
-            encode::<endpoint::SaveDefinitionEndpoint>(&save_definition(call.request)?)
-        }
-        op if op == contract::OP_START_RUN.as_str() => {
-            let call = decode::<endpoint::StartRunEndpoint>(payload)?;
-            encode::<endpoint::StartRunEndpoint>(&start(hosted, call.request).await?)
-        }
-        op if op == contract::OP_INSPECT_RUN.as_str() => {
-            let call = decode::<endpoint::InspectRunEndpoint>(payload)?;
-            encode::<endpoint::InspectRunEndpoint>(&inspect(hosted, &call.request.run).await?)
-        }
-        op if op == contract::OP_WATCH_RUN.as_str() => {
-            let call = decode::<endpoint::WatchRunEndpoint>(payload)?;
-            encode::<endpoint::WatchRunEndpoint>(&watch_run(hosted, call.request).await?)
-        }
-        op if op == contract::OP_LIST_RUNS.as_str() => {
-            let call = decode::<endpoint::ListRunsEndpoint>(payload)?;
-            encode::<endpoint::ListRunsEndpoint>(&list_runs(hosted, &call.request).await?)
-        }
-        op if op == contract::OP_WATCH_RUNS.as_str() => {
-            let call = decode::<endpoint::WatchRunsEndpoint>(payload)?;
-            encode::<endpoint::WatchRunsEndpoint>(&watch_runs(hosted, call.request).await?)
-        }
-        op if op == contract::OP_ABORT.as_str() => {
-            let call = decode::<endpoint::AbortEndpoint>(payload)?;
-            abort(hosted, call.request).await?;
-            encode::<endpoint::AbortEndpoint>(&())
-        }
-        op if op == contract::OP_SIGNAL.as_str() => {
-            let call = decode::<endpoint::SignalEndpoint>(payload)?;
-            encode::<endpoint::SignalEndpoint>(&signal(hosted, call.request).await?)
-        }
-        op if op == contract::OP_RETRY.as_str() => {
-            let call = decode::<endpoint::RetryEndpoint>(payload)?;
-            encode::<endpoint::RetryEndpoint>(&retry(hosted, call.request).await?)
-        }
-        op if op == contract::OP_DETACH.as_str() => {
-            let call = decode::<endpoint::DetachEndpoint>(payload)?;
-            hosted
-                .engine
-                .detach_session(&call.request.run)
-                .await
-                .map_err(engine_failure)?;
-            encode::<endpoint::DetachEndpoint>(&())
-        }
-        op if op == contract::OP_EDIT_PLAN.as_str() => {
-            let call = decode::<endpoint::EditPlanEndpoint>(payload)?;
-            hosted
-                .engine
-                .edit_plan(&call.request.run, call.request.edit)
-                .await
-                .map_err(engine_failure)?;
-            encode::<endpoint::EditPlanEndpoint>(&())
-        }
-        op if op == contract::OP_TRIGGER_STATUS.as_str() => {
-            decode::<endpoint::TriggerStatusEndpoint>(payload)?;
-            let bindings = hosted
-                .engine
-                .trigger_status()
-                .await
-                .map_err(engine_failure)?;
-            encode::<endpoint::TriggerStatusEndpoint>(&TriggerStatusResponse { bindings })
-        }
-        op if op == contract::OP_EMIT_TRIGGER_EVENT.as_str() => {
-            let call = decode::<endpoint::EmitTriggerEventEndpoint>(payload)?;
-            encode::<endpoint::EmitTriggerEventEndpoint>(&emit(hosted, call.request).await?)
-        }
-        op if op == contract::OP_PREVIEW_APPROVALS.as_str() => {
-            let call = decode::<endpoint::PreviewApprovalsEndpoint>(payload)?;
-            encode::<endpoint::PreviewApprovalsEndpoint>(
-                &preview_approvals(hosted, call.request).await?,
-            )
-        }
-        other => Err(ServiceFailure::new(
-            error::UNSUPPORTED_OPERATION,
-            format!("unknown workflow operation {other}"),
-        )),
-    }
+    };
+}
+
+operations! {
+    CatalogEndpoint => |hosted, call| catalog(hosted, call.request).await;
+    WatchCatalogEndpoint => |hosted, call| watch_catalog(hosted, call.request).await;
+    ValidateEndpoint => |hosted, call| validate(hosted, call.request).await;
+    SaveDefinitionEndpoint => |_, call| std::future::ready(save_definition(call.request)).await;
+    StartRunEndpoint => |hosted, call| start(hosted, call.request).await;
+    PreviewApprovalsEndpoint => |hosted, call| preview_approvals(hosted, call.request).await;
+    InspectRunEndpoint => |hosted, call| inspect(hosted, &call.request.run).await;
+    WatchRunEndpoint => |hosted, call| watch_run(hosted, call.request).await;
+    ListRunsEndpoint => |hosted, call| list_runs(hosted, &call.request).await;
+    WatchRunsEndpoint => |hosted, call| watch_runs(hosted, call.request).await;
+    AbortEndpoint => |hosted, call| abort(hosted, call.request).await.map(drop);
+    SignalEndpoint => |hosted, call| signal(hosted, call.request).await;
+    RetryEndpoint => |hosted, call| retry(hosted, call.request).await;
+    DetachEndpoint => |hosted, call| hosted
+        .engine
+        .detach_session(&call.request.run)
+        .await
+        .map(drop)
+        .map_err(engine_failure);
+    EditPlanEndpoint => |hosted, call| hosted
+        .engine
+        .edit_plan(&call.request.run, call.request.edit)
+        .await
+        .map(drop)
+        .map_err(engine_failure);
+    TriggerStatusEndpoint => |hosted, ()| hosted
+        .engine
+        .trigger_status()
+        .await
+        .map(|bindings| TriggerStatusResponse { bindings })
+        .map_err(engine_failure);
+    EmitTriggerEventEndpoint => |hosted, call| emit(hosted, call.request).await;
 }
 
 fn catalog_revision(snapshot: &CatalogSnapshot) -> String {

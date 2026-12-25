@@ -35,7 +35,10 @@ use std::path::PathBuf;
 
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation};
-use bcode_tool::{ToolDefinition, ToolDiscoveryPolicy, ToolInvocationResponse, ToolList};
+use bcode_tool::{
+    ToolDefinition, ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
+};
+use bmux_plugin_sdk::author;
 use serde::{Deserialize, Serialize};
 
 use crate::host::WorkflowHost;
@@ -161,41 +164,41 @@ pub fn failure(message: impl Into<String>) -> ToolInvocationResponse {
     }
 }
 
-/// Serve a `tool/v2` request with `host`'s engine.
+/// The tools offered to every session.
 #[must_use]
-pub fn invoke_service(
+pub fn list() -> ToolList {
+    ToolList::with_runtime_stable_discovery(definitions(), |tool| {
+        ToolDiscoveryPolicy::new(is_read_only(&tool.name))
+    })
+}
+
+/// The policy of one call; its descriptor carries who calls.
+///
+/// # Errors
+///
+/// * `invalid_request` when no tool has the name or the workspace context is malformed.
+pub fn prepare_call(
+    request: &bcode_tool::ToolPreparationRequest,
+) -> author::Result<bcode_tool::ToolPreparationResponse> {
+    prepare_tool(request, definitions(), prepare).map_err(author::Error::from)
+}
+
+/// Run one call with `host`'s engine until `cancellation` is requested.
+pub async fn invoke(
     host: Option<&WorkflowHost>,
-    context: &NativeServiceContext,
-) -> ServiceResponse {
-    tool_service::serve(
-        &context.request,
-        || {
-            Ok(ToolList::with_runtime_stable_discovery(
-                definitions(),
-                |tool| ToolDiscoveryPolicy::new(is_read_only(&tool.name)),
-            ))
-        },
-        |preparation| prepare_tool(&preparation, definitions(), prepare),
-        |invocation| {
-            let descriptor =
-                serde_json::from_value::<Descriptor>(invocation.preparation_descriptor.clone())
-                    .unwrap_or_default();
-            Ok(match host {
-                Some(host) => host.call_tool(
-                    ToolCall {
-                        tool_call_id: invocation.tool_call_id,
-                        name: invocation.name,
-                        arguments: invocation.arguments,
-                        descriptor,
-                    },
-                    context.cancellation.clone(),
-                ),
-                None => {
-                    failure("workflows are not available: the workflow engine is not hosted here")
-                }
-            })
-        },
-    )
+    request: ToolInvocationRequest,
+    cancellation: &bmux_plugin_sdk::ServiceCancellation,
+) -> ToolInvocationResponse {
+    let Some(host) = host else {
+        return failure("workflows are not available: the workflow engine is not hosted here");
+    };
+    let call = ToolCall {
+        descriptor: serde_json::from_value(request.preparation_descriptor).unwrap_or_default(),
+        tool_call_id: request.tool_call_id,
+        name: request.name,
+        arguments: request.arguments,
+    };
+    host.call_tool(call, cancellation).await
 }
 
 #[cfg(test)]

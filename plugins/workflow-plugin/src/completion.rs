@@ -113,8 +113,7 @@ pub fn workspace(context: &NativeServiceContext) -> Option<PathBuf> {
 /// Answer a search for `request` from `host`'s catalog seen from `workspace` and its run
 /// list. An unavailable host answers with an error state, which leaves ordinary input
 /// untouched.
-#[must_use]
-pub fn search(
+pub async fn search(
     host: Option<&WorkflowHost>,
     workspace: Option<PathBuf>,
     request: &ComposerSearchRequest,
@@ -135,7 +134,7 @@ pub fn search(
         };
         return snapshot;
     };
-    let offers = offers(host, workspace);
+    let offers = offers(host, workspace).await;
     let query = request.activation.query.to_lowercase();
     let range = request.activation.range;
     let expected = request
@@ -189,14 +188,15 @@ pub fn search(
 }
 
 /// Everything the argument can name, catalog entries first.
-fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
+async fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
     let mut offers: Vec<Offer> = Vec::new();
     let catalog = host
-        .call_endpoint::<endpoint::CatalogEndpoint>(&endpoint::CatalogRequest {
+        .call::<endpoint::CatalogEndpoint>(endpoint::CatalogRequest {
             request: CatalogRequest {
                 workspace: workspace.map(|path| path.to_string_lossy().into_owned()),
             },
         })
+        .await
         .ok();
     if let Some(catalog) = catalog {
         for entry in catalog.snapshot.entries() {
@@ -210,13 +210,14 @@ fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
         }
     }
     let runs = host
-        .call_endpoint::<endpoint::ListRunsEndpoint>(&endpoint::ListRunsRequest {
+        .call::<endpoint::ListRunsEndpoint>(endpoint::ListRunsRequest {
             request: ListRunsRequest {
                 status: None,
                 limit: Some(RECENT_RUNS),
                 before: None,
             },
         })
+        .await
         .ok();
     if let Some(runs) = runs {
         for run in &runs.list.runs {

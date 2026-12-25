@@ -8,7 +8,7 @@
 //!   run driving, lease heartbeats, trigger supervision and catalog discovery from the
 //!   standard roots;
 //! * the `workflow/v1` service, whose BPDL contract is generated into
-//!   `bcode_workflow_plugin_models::contract`, answered with its checked frames;
+//!   `bcode_workflow_plugin_models::contract`, and the plugin's other services ([`provider`]);
 //! * [`registration`]: the step kinds, script runtimes and trigger kinds the engine is built
 //!   with, collected from the enabled plugins through [`plugin_services`];
 //! * [`agent`]: the `agent` step, a child bcode session;
@@ -29,19 +29,20 @@ pub mod config;
 pub mod glance;
 pub mod host;
 pub mod plugin_services;
+mod provider;
 pub mod registration;
 pub mod tools;
 #[cfg(feature = "tui")]
 pub mod tui;
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
-use bcode_plugin_sdk::prelude::*;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_workflow::PluginServices;
 use bcode_workflow::models::Diagnostic;
 use bcode_workflow::plugin::ContributionOptions;
-use bcode_workflow_plugin_models::{contract, error};
+use bcode_workflow_plugin_models::contract;
 
 use crate::agent::sessions::{AgentSessions, ApplicationSessions, CandidateSessions, Release};
 use crate::config::WorkflowConfig;
@@ -54,6 +55,8 @@ pub use bcode_workflow_plugin_models as models;
 /// The workflow plugin.
 #[derive(Default)]
 pub struct WorkflowPlugin {
+    /// Calls wait here for the engine and the host, not on the host's executor.
+    runtime: RetainedRuntime,
     host: Mutex<Option<Arc<WorkflowHost>>>,
 }
 
@@ -171,104 +174,6 @@ fn start_host() -> Result<Option<WorkflowHost>, String> {
     .map(Some)
 }
 
-impl WorkflowPlugin {
-    fn host(&self) -> Option<Arc<WorkflowHost>> {
-        self.host
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-}
-
-impl RustPlugin for WorkflowPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
-    }
-
-    fn activate(&mut self) -> Result<(), PluginError> {
-        self.activate_concurrent()
-    }
-
-    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        self.register_commands_concurrent(registrar)
-    }
-
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        self.deactivate_concurrent()
-    }
-
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        self.invoke_service_concurrent(context)
-    }
-}
-
-impl ConcurrentRustPlugin for WorkflowPlugin {
-    /// Start the engine host. Activation runs only for the backend component; the engine
-    /// begins driving runs (and the webhook listener, when configured) after the configured
-    /// start delay or at the first service call.
-    fn activate_concurrent(&self) -> Result<(), PluginError> {
-        let mut host = self.host.lock().unwrap_or_else(PoisonError::into_inner);
-        if host.is_none() {
-            match start_host() {
-                Ok(started) => *host = started.map(Arc::new),
-                // Workflows are unavailable; the rest of bcode keeps working.
-                Err(error) => tracing::warn!(%error, "workflow: engine host not started"),
-            }
-        }
-        Ok(())
-    }
-
-    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
-        registrar
-            .register(&open_command())
-            .map_err(|error| PluginError::failed(error.to_string()))
-    }
-
-    /// Stop the engine host, its triggers and its webhook listener.
-    fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        let host = self
-            .host
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(host) = host {
-            host.stop();
-        }
-        Ok(())
-    }
-
-    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
-            return tools::invoke_service(self.host().as_deref(), &context);
-        }
-        if command_service::is_command_request(&context.request) {
-            return invoke_command(&context.request);
-        }
-        if context.request.interface_id == bcode_plugin_sdk::composer::contract::INTERFACE_ID_STR {
-            return complete(self.host().as_deref(), &context);
-        }
-        if context.request.interface_id != contract::INTERFACE_ID.as_str() {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported workflow plugin service interface",
-            );
-        }
-        let Some(host) = self.host() else {
-            return ServiceResponse::error(
-                error::UNAVAILABLE,
-                "the workflow engine is not hosted in this process",
-            );
-        };
-        if context.request.operation == contract::OP_SESSION_GLANCE.as_str() {
-            return session_glance(&host, &context.request);
-        }
-        match host.call(&context.request.operation, &context.request.payload) {
-            Ok(payload) => ServiceResponse::ok(payload),
-            Err(failure) => ServiceResponse::error(failure.code, failure.message),
-        }
-    }
-}
-
 /// The command `/workflows` (and the palette's "Workflows: Open") runs.
 pub const OPEN_COMMAND: &str = "workflows.open";
 
@@ -319,93 +224,14 @@ pub fn open_command() -> bcode_command::CommandContribution {
     }
 }
 
-/// Answer `/workflows`: open the workflow surface, at the catalog entry or run its argument
-/// names.
-fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
-        return ServiceResponse::error("unsupported_operation", "unsupported workflow command");
-    }
-    let Ok(request) = command_service::decode_invoke(request) else {
-        return ServiceResponse::error("invalid_request", "invalid workflow command");
-    };
-    if request.command_id != OPEN_COMMAND {
-        return ServiceResponse::error("unknown_command", "unknown workflow command");
-    }
-    let target = ["arguments", "target"]
-        .iter()
-        .find_map(|name| request.args.get(*name))
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty());
-    let options = target.map_or_else(
-        || serde_json::json!({}),
-        |target| serde_json::json!({ TARGET_OPTION: target }),
-    );
-    bcode_plugin_sdk::command_service::respond(&bcode_command::InvokeCommandResponse {
-        success: true,
-        message: None,
-        updated_model: None,
-        updated_provider: None,
-        updated_thinking: None,
-        effects: vec![bcode_command::CommandEffect::OpenPluginSurface {
-            surface_kind: SURFACE_KIND.into(),
-            instance_id: SURFACE_KIND.into(),
-            options,
-        }],
-    })
-}
-
-/// Answer a glance at an agent step's session, read through this process's daemon clients.
-fn session_glance(host: &WorkflowHost, request: &ServiceRequest) -> ServiceResponse {
-    type Glance = bcode_workflow_plugin_models::contract::client::SessionGlanceEndpoint;
-    let request = match bcode_plugin_sdk::decode_endpoint_request::<Glance>(request) {
-        Ok(call) => call.request,
-        Err(refused) => return refused,
-    };
-    let clients = match daemon_clients() {
-        Ok(clients) => clients,
-        Err(message) => return ServiceResponse::error(error::UNAVAILABLE, message),
-    };
-    let mut failures = Vec::new();
-    for client in clients {
-        let session = request.session.clone();
-        match host.run_blocking(async move { glance::read(&client, &session).await }) {
-            Ok(Ok(glance)) => return bcode_plugin_sdk::endpoint_response::<Glance>(&glance),
-            Ok(Err(message)) => failures.push(message),
-            Err(failure) => return ServiceResponse::error(failure.code, failure.message),
-        }
-    }
-    ServiceResponse::error(error::NOT_FOUND, failures.join("; "))
-}
-
-/// Answer a composer search for `/workflows <target>`.
-fn complete(host: Option<&WorkflowHost>, context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_plugin_sdk::composer::{composer_search_response, contract, decode_composer_search};
-    let request = &context.request;
-    if request.operation != contract::OP_SEARCH.as_str() {
-        return ServiceResponse::error("unsupported_operation", "unsupported composer operation");
-    }
-    let Some(request) = decode_composer_search(&request.payload) else {
-        return ServiceResponse::error("invalid_request", "invalid composer request");
-    };
-    if (!request.contribution_id.is_empty()
-        && request.contribution_id != completion::CONTRIBUTION_ID)
-        || request.validate().is_err()
-    {
-        return ServiceResponse::error("invalid_request", "invalid composer request");
-    }
-    let workspace = completion::workspace(context);
-    composer_search_response(completion::search(host, workspace, &request))
-}
-
 /// The plugin-owned `bcode workflows` command.
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     cli::registration()
 }
 
-/// Component capabilities retained by the shared plugin instance.
-#[must_use]
-pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+/// The plugin's command line, terminal surfaces and composer grammar.
+fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli_registration()),
         #[cfg(feature = "tui")]
@@ -413,16 +239,31 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
     .with_composer(completion::composer_registry)
-    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-        contract::INTERFACE_ID,
-        contract::SERVICE_CONTRACT,
-        bcode_workflow_plugin_models::bpdl::SERVICE_PACKAGES,
-    ))
 }
 
-bcode_plugin_sdk::define_plugin!(
-    concurrent WorkflowPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+// Identity and service declarations come from the embedded manifest only.
+bcode_plugin_sdk::declared_plugin!(
+    WorkflowPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            contract::SERVICE_DESCRIPTOR,
+            bcode_workflow_plugin_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_tool::contract::SERVICE_DESCRIPTOR,
+            bcode_tool::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_command::contract::SERVICE_DESCRIPTOR,
+            bcode_command::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_plugin_sdk::composer::contract::SERVICE_DESCRIPTOR,
+            bcode_plugin_sdk::composer::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );
 
 #[cfg(test)]

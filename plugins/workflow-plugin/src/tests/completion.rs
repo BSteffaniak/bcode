@@ -36,15 +36,9 @@ async fn labels(
     workspace: Option<std::path::PathBuf>,
     text: &str,
 ) -> Vec<String> {
-    let host = Arc::clone(host);
     let request = request(text);
-    let snapshot = tokio::task::spawn_blocking(move || {
-        let snapshot = search(Some(&host), workspace, &request);
-        snapshot.validate_for(&request).expect("a valid answer");
-        snapshot
-    })
-    .await
-    .expect("search");
+    let snapshot = search(Some(host), workspace, &request).await;
+    snapshot.validate_for(&request).expect("a valid answer");
     assert_eq!(snapshot.state, ComposerSnapshotState::Ready);
     for candidate in &snapshot.candidates {
         assert_eq!(candidate.edit.replacement, candidate.label);

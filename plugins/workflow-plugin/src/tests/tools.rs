@@ -4,9 +4,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bcode_plugin_sdk::ServiceCancellation;
 use bcode_tool::ToolInvocationResponse;
 use bcode_workflow::models::RunId;
+use bcode_workflow_plugin_models::ListRunsRequest;
+use bmux_plugin_sdk::ServiceCancellation;
 use serde_json::{Value, json};
 
 use super::{Fixture, REVIEW, agent_session, client, watch_until};
@@ -14,7 +15,7 @@ use crate::config::WorkflowConfig;
 use crate::host::WorkflowHost;
 use crate::tools::{Descriptor, ToolCall};
 
-/// Call `tool` as `session` would, off the async workers (the call blocks).
+/// Call `tool` as `session` would.
 async fn call(
     host: &Arc<WorkflowHost>,
     session: Option<&str>,
@@ -22,7 +23,6 @@ async fn call(
     tool: &str,
     arguments: Value,
 ) -> ToolInvocationResponse {
-    let host = Arc::clone(host);
     let call = ToolCall {
         tool_call_id: "call-1".into(),
         name: tool.into(),
@@ -32,9 +32,7 @@ async fn call(
             working_directory: Some(workspace.to_path_buf()),
         },
     };
-    tokio::task::spawn_blocking(move || host.call_tool(call, ServiceCancellation::default()))
-        .await
-        .expect("tool call")
+    host.call_tool(call, &ServiceCancellation::default()).await
 }
 
 fn ok(response: &ToolInvocationResponse) -> Value {
@@ -321,4 +319,65 @@ schema = { type = "object", properties = { approved = { type = "boolean" } } }
     .await;
     assert_eq!(done.output, Some(json!({ "approved": true })));
     assert_eq!(done.summary.session.as_deref(), Some("chat-1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_call_ends_its_wait_for_a_run() {
+    let fixture = Fixture::new();
+    fixture.definition(
+        "ask",
+        r#"
+name = "ask"
+
+[[steps]]
+key = "ask"
+kind = "wait"
+signal = "answer"
+schema = { type = "string" }
+"#,
+    );
+    let host = fixture.host("daemon-a");
+    let cancellation = ServiceCancellation::default();
+    let call = host.call_tool(
+        ToolCall {
+            tool_call_id: "call-1".into(),
+            name: "workflow.run".into(),
+            // The run waits for a signal nothing sends, longer than any test runs.
+            arguments: json!({ "workflow": "ask", "wait": true }),
+            descriptor: Descriptor {
+                session_id: Some("someone".into()),
+                working_directory: Some(fixture.workspace.clone()),
+            },
+        },
+        &cancellation,
+    );
+    // Cancel once the run waits for its signal; a call that ends before that shows why.
+    let client = client(&host);
+    let started = async {
+        let request = ListRunsRequest {
+            status: None,
+            limit: None,
+            before: None,
+        };
+        while client
+            .list_runs(&request)
+            .await
+            .expect("runs")
+            .list
+            .runs
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let mut call = std::pin::pin!(call);
+    let response = tokio::select! {
+        response = &mut call => response,
+        () = started => {
+            cancellation.cancel();
+            call.await
+        }
+    };
+    assert!(response.is_error);
+    assert_eq!(response.output, "cancelled", "the call ended on its own");
 }

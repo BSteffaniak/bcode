@@ -17,16 +17,16 @@
 //! Stopping releases every run and binding lease, so another daemon takes the runs over at
 //! once instead of waiting for the leases to expire.
 //!
-//! Service calls reach the engine through [`WorkflowHost::call`] (blocking, for the plugin's
-//! service threads) or [`WorkflowHost::call_async`]. Both run the operation on the host's
-//! runtime.
+//! Service calls reach the engine through `WorkflowHost::call`, agent tools through
+//! [`WorkflowHost::call_tool`], and an embedding client through [`InProcessService`]. Each runs
+//! on the host's runtime and is awaited on a Tokio runtime with timers.
 
 pub mod approvals;
 pub(crate) mod service;
 pub mod snapshot;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bcode_workflow::catalog::{self, DiscoveryRequest};
@@ -303,7 +303,6 @@ enum State {
 
 struct Shared {
     state: Mutex<State>,
-    changed: Condvar,
     start_now: Notify,
     stop: watch::Sender<bool>,
     webhook_addr: Mutex<Option<std::net::SocketAddr>>,
@@ -312,7 +311,6 @@ struct Shared {
 impl Shared {
     fn set(&self, state: State) {
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
-        self.changed.notify_all();
     }
 
     fn current(&self) -> Result<Option<Arc<Hosted>>, ServiceFailure> {
@@ -356,7 +354,6 @@ impl WorkflowHost {
         let (stop, _) = watch::channel(false);
         let shared = Arc::new(Shared {
             state: Mutex::new(State::Starting),
-            changed: Condvar::new(),
             start_now: Notify::new(),
             stop,
             webhook_addr: Mutex::new(None),
@@ -372,39 +369,6 @@ impl WorkflowHost {
             shared,
             thread: Mutex::new(Some(thread)),
         })
-    }
-
-    /// The running engine, starting it now if it is still waiting. Blocks the calling thread
-    /// until the engine is up.
-    fn hosted_blocking(&self) -> Result<Arc<Hosted>, ServiceFailure> {
-        self.shared.start_now.notify_one();
-        let deadline = Instant::now() + READY_TIMEOUT;
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if !matches!(*state, State::Starting) {
-                drop(state);
-                return self.shared.current()?.ok_or_else(|| {
-                    ServiceFailure::new(error::UNAVAILABLE, "the workflow engine is starting")
-                });
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(ServiceFailure::new(
-                    error::UNAVAILABLE,
-                    "the workflow engine is still starting",
-                ));
-            }
-            state = self
-                .shared
-                .changed
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
     }
 
     /// The running engine, starting it now if it is still waiting.
@@ -425,108 +389,86 @@ impl WorkflowHost {
         }
     }
 
-    /// Run service `operation` with its checked request frame `payload`, blocking the calling
-    /// thread, and answer its checked response frame. Call it from a thread that is not driving
-    /// an async runtime.
+    /// Run `work` on the engine's runtime, starting the engine now if it is still waiting.
     ///
-    /// # Errors
-    ///
-    /// * [`ServiceFailure`] with a code from [`bcode_workflow_plugin_models::error`].
-    pub fn call(&self, operation: &str, payload: &[u8]) -> Result<Vec<u8>, ServiceFailure> {
-        let hosted = self.hosted_blocking()?;
-        let task = hosted.runtime.spawn(service::dispatch(
-            Arc::clone(&hosted),
-            operation.to_owned(),
-            payload.to_vec(),
-        ));
-        futures::executor::block_on(task)
-            .map_err(|join| ServiceFailure::new(error::FAILED, join.to_string()))?
-    }
-
-    /// Call `E` with `request`, blocking the calling thread, through its checked frames. Call
-    /// it from a thread that is not driving an async runtime.
-    ///
-    /// # Errors
-    ///
-    /// * As [`Self::call`], and `invalid_request` or `invalid_response` for a frame `E` does not
-    ///   describe.
-    pub fn call_endpoint<E: bcode_workflow::models::contract::TypedServiceEndpoint>(
-        &self,
-        request: &E::Request,
-    ) -> Result<E::Response, ServiceFailure> {
-        let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
-            .map_err(|failure| ServiceFailure::new(error::INVALID_REQUEST, failure.to_string()))?;
-        let response = self.call(E::OPERATION.as_str(), &payload)?;
-        bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response)
-            .map_err(|failure| ServiceFailure::new("invalid_response", failure.to_string()))
-    }
-
-    /// Run `future` on the engine's runtime, blocking the calling thread until it finishes.
-    /// Call it from a thread that is not driving an async runtime.
+    /// The work goes on when the caller stops waiting for it.
     ///
     /// # Errors
     ///
     /// * [`ServiceFailure`] when the engine is unavailable or the task fails.
-    pub fn run_blocking<T: Send + 'static>(
+    pub(crate) async fn run<F>(
         &self,
-        future: impl std::future::Future<Output = T> + Send + 'static,
-    ) -> Result<T, ServiceFailure> {
-        let hosted = self.hosted_blocking()?;
-        futures::executor::block_on(hosted.runtime.spawn(future))
+        work: impl FnOnce(Arc<Hosted>) -> F,
+    ) -> Result<F::Output, ServiceFailure>
+    where
+        F: Future<Output: Send + 'static> + Send + 'static,
+    {
+        let hosted = self.hosted().await?;
+        let runtime = hosted.runtime.clone();
+        runtime
+            .spawn(work(hosted))
+            .await
             .map_err(|join| ServiceFailure::new(error::FAILED, join.to_string()))
     }
 
-    /// Run service `operation` with its checked request frame `payload`.
+    /// Answer `E`'s `request`.
     ///
     /// # Errors
     ///
-    /// * As [`Self::call`].
-    pub async fn call_async(
-        &self,
-        operation: &str,
-        payload: &[u8],
-    ) -> Result<Vec<u8>, ServiceFailure> {
-        let hosted = self.hosted().await?;
-        let task = hosted.runtime.spawn(service::dispatch(
-            Arc::clone(&hosted),
-            operation.to_owned(),
-            payload.to_vec(),
-        ));
-        task.await
-            .map_err(|join| ServiceFailure::new(error::FAILED, join.to_string()))?
+    /// * [`ServiceFailure`] with a code from [`bcode_workflow_plugin_models::error`].
+    pub(crate) async fn call<E>(&self, request: E::Request) -> Result<E::Response, ServiceFailure>
+    where
+        E: service::Operation<Request: Send + 'static, Response: Send + 'static>,
+    {
+        self.run(|hosted| async move { E::run(&hosted, request).await })
+            .await?
     }
 
-    /// Run agent tool `call`, blocking the calling thread until it answers or `cancellation`
-    /// is requested. Call it from a thread that is not driving an async runtime.
-    #[must_use]
-    pub fn call_tool(
+    /// Run service `operation` with its checked request frame `payload`, and answer its checked
+    /// response frame.
+    ///
+    /// # Errors
+    ///
+    /// * [`ServiceFailure`] with a code from [`bcode_workflow_plugin_models::error`].
+    async fn call_frame(
+        &self,
+        operation: &str,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, ServiceFailure> {
+        let operation = operation.to_owned();
+        self.run(|hosted| service::dispatch(hosted, operation, payload))
+            .await?
+    }
+
+    /// Run agent tool `call` until it answers, `cancellation` is requested or the caller stops
+    /// waiting for it.
+    pub async fn call_tool(
         &self,
         call: crate::tools::ToolCall,
-        cancellation: bcode_plugin_sdk::ServiceCancellation,
+        cancellation: &bmux_plugin_sdk::ServiceCancellation,
     ) -> bcode_tool::ToolInvocationResponse {
-        let hosted = match self.hosted_blocking() {
+        let hosted = match self.hosted().await {
             Ok(hosted) => hosted,
             Err(failure) => return crate::tools::failure(failure.message),
         };
         let runtime = hosted.runtime.clone();
-        let task = runtime.spawn(async move { crate::tools::run(&hosted, call).await });
-        let abort = task.abort_handle();
-        let cancelled = async move {
-            while !cancellation.is_cancelled() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        // Dropping the set aborts the call.
+        let mut running = tokio::task::JoinSet::new();
+        running.spawn_on(
+            async move { crate::tools::run(&hosted, call).await },
+            &runtime,
+        );
+        let cancelled = cancellation.waiter();
+        tokio::select! {
+            answer = running.join_next() => match answer {
+                Some(Ok(answer)) => answer,
+                Some(Err(join)) => crate::tools::failure(join.to_string()),
+                None => crate::tools::failure("the tool did not run"),
+            },
+            () = std::future::poll_fn(|cx| cancelled.poll_cancelled(cx)) => {
+                crate::tools::failure("cancelled")
             }
-        };
-        let answer = runtime.spawn(async move {
-            tokio::select! {
-                result = task => result.unwrap_or_else(|join| crate::tools::failure(join.to_string())),
-                () = cancelled => {
-                    abort.abort();
-                    crate::tools::failure("cancelled")
-                }
-            }
-        });
-        futures::executor::block_on(answer)
-            .unwrap_or_else(|join| crate::tools::failure(join.to_string()))
+        }
     }
 
     /// The running engine's ingress for external events; `None` until it is up.
@@ -772,7 +714,7 @@ impl bcode_workflow_ui_client::WorkflowService for InProcessService {
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, bcode_workflow_ui::HostError> {
         self.host
-            .call_async(operation, &payload)
+            .call_frame(operation, payload)
             .await
             .map_err(|failure| {
                 bcode_workflow_ui_client::service_error(&failure.code, failure.message)

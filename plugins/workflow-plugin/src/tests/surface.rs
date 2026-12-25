@@ -140,22 +140,12 @@ fn the_slash_command_opens_the_surface_at_the_named_run() {
         Some("workflows")
     );
     let invoke = |args: Value| {
-        let request = bcode_plugin_sdk::ServiceRequest {
-            interface_id: bcode_command::contract::INTERFACE_ID_STR.into(),
-            operation: bcode_command::contract::OP_INVOKE.as_str().into(),
-            payload: bcode_plugin_sdk::command_service::invoke_payload(
-                serde_json::from_value(json!({
-                    "command_id": crate::OPEN_COMMAND,
-                    "args": args,
-                }))
-                .expect("command request"),
-            )
-            .expect("encode"),
-        };
-        let response = crate::invoke_command(&request);
-        assert!(response.error.is_none(), "{:?}", response.error);
-        let response =
-            bcode_plugin_sdk::command_service::decode_response(&response.payload).expect("decode");
+        let request = serde_json::from_value(json!({
+            "command_id": crate::OPEN_COMMAND,
+            "args": args,
+        }))
+        .expect("command request");
+        let response = crate::provider::invoke_command(&request).expect("answer");
         response.effects
     };
     assert_eq!(
