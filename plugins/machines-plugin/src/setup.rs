@@ -1,5 +1,6 @@
 //! Preparing a machine: Bcode, the user's files, its own broker identity, then the user's script.
 use crate::{
+    channel::{Channel, MOST_INPUT},
     claude::{self, SignIn},
     config::{self, MachinesConfig},
     github,
@@ -45,6 +46,31 @@ pub fn login(command: &str) -> String {
 
 /// Run a shell command line on the machine and return what it prints.
 pub async fn remote(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    command: &str,
+    input: &[u8],
+) -> Result<String, String> {
+    if input.len() > MOST_INPUT {
+        return remote_alone(provider, machine, command, input).await;
+    }
+    let mut channel = match provider.channels.take(&machine.id) {
+        Some(channel) => channel,
+        None => Channel::open(&provider.reach(&machine.id, false).await?)?,
+    };
+    let (succeeded, output) = channel
+        .run(command, input)
+        .await
+        .ok_or_else(|| format!("the connection to {} ended", machine.name))?;
+    provider.channels.put(&machine.id, channel);
+    if !succeeded {
+        return Err(format!("a command failed on {}", machine.name));
+    }
+    String::from_utf8(output).map_err(|_| "unexpected output from the machine".to_owned())
+}
+
+/// As `remote`, over a connection of its own.
+async fn remote_alone(
     provider: &Provider<'_>,
     machine: &Machine,
     command: &str,

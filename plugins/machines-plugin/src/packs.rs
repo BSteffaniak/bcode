@@ -306,7 +306,7 @@ sort -u -k4 files.new | awk '{{ print ($1 > 1 ? $2 : 0), $0 }}' | sort -s -k1,1n
     {{
         same = $1 != 0 && $1 == last; last = $1
         if (number == 0 || (!same && (size > 512e6 || count > 20000))) {{
-            if (number) close(list)
+            if (number) {{ close(list); print size, list >"order" }}
             list = sprintf("lists/%04d", ++number); size = 0; count = 0
         }}
         if (!same) size += $4
@@ -314,7 +314,12 @@ sort -u -k4 files.new | awk '{{ print ($1 > 1 ? $2 : 0), $0 }}' | sort -s -k1,1n
         sub(/^[^ ]+ [^ ]+ [^ ]+ [^ ]+ \//, "")
         print >list
     }}
-    END {{ print number + 1 >"count" }}'
+    END {{ if (number) print size, list >"order"; print number + 1 >"count" }}'
+# The largest first, so that none is still under way when the others are done.
+mv lists unordered; mkdir lists; number=0
+[ ! -e order ] || sort -s -rn order | while read -r _ list; do
+    number=$((number + 1)); mv "unordered/${{list#lists/}}" "lists/$(printf %04d "$number")"
+done
 # The directories come last: unpacking files into them changes their times.
 mv directories "lists/$(printf %04d "$(cat count)")"
 echo '{MARK}'; echo "$system"; cat count paths

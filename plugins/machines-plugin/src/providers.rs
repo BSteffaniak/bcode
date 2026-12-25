@@ -1,4 +1,5 @@
 //! The enabled providers and their machines.
+use crate::channel::Channels;
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
     Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
@@ -12,6 +13,7 @@ pub struct Provider<'a> {
     client: &'a BcodeClient,
     plugin_id: String,
     pub info: MachineProviderInfo,
+    pub channels: Channels,
 }
 
 impl Provider<'_> {
@@ -51,12 +53,14 @@ impl Provider<'_> {
     }
 
     pub async fn stop(&self, id: &str) -> Result<Machine, String> {
+        drop(self.channels.take(id));
         let request = MachineRequest { id: id.to_owned() };
         self.call::<api::StopEndpoint>(&api::StopRequest { request })
             .await
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), String> {
+        drop(self.channels.take(id));
         let request = MachineRequest { id: id.to_owned() };
         self.call::<api::DeleteEndpoint>(&api::DeleteRequest { request })
             .await
@@ -132,6 +136,7 @@ pub async fn all(client: &BcodeClient) -> Result<Vec<Provider<'_>>, String> {
             client,
             plugin_id: service.plugin_id,
             info,
+            channels: Channels::default(),
         });
     }
     Ok(providers)

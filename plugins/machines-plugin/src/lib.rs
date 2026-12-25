@@ -6,6 +6,7 @@
 //! This plugin knows no service. Every enabled plugin that serves `machine-provider/v1` offers its
 //! machines here.
 
+mod channel;
 mod claude;
 pub mod cli;
 mod config;
