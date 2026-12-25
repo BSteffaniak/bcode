@@ -24,6 +24,9 @@ cat >"$HOME/.local/bin/rustc-slots" <<EOF
 #!/usr/bin/env bash
 # Run a compiler in one of the machine's slots, so that builds cannot exhaust its memory together.
 case " \$* " in *" --crate-name "*) ;; *) exec "\$@" ;; esac
+# Clippy starts compilers itself. One of these would wait for the slot of the one that waits for it.
+[ -z "\${RUSTC_SLOT:-}" ] || exec "\$@"
+export RUSTC_SLOT=1
 if [ -n "\${MACHINE_BASE_BUILD:-}" ]; then
     # Incremental state doubles a build's size, so leave it out where nothing is likely to use it.
     arguments=()
