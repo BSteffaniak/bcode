@@ -11,11 +11,13 @@ use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
 use bcode_tool::{
     ToolDefinition, ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
+    ToolPreparationRequest, ToolPreparationResponse,
 };
+use bmux_plugin_sdk::author;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{FeedbackPlugin, now_ms, reporting};
+use crate::{Feedback, now_ms, reporting};
 
 const SEARCH: &str = "feedback.search";
 const GET: &str = "feedback.get";
@@ -42,60 +44,60 @@ pub fn agent_resolution_disabled(context: &NativeServiceContext) -> bool {
         == Some("disabled")
 }
 
-pub fn invoke(plugin: &mut FeedbackPlugin, context: &NativeServiceContext) -> ServiceResponse {
-    tool_service::serve(
-        &context.request,
-        || {
-            Ok(ToolList::with_runtime_stable_discovery(
-                definitions_for(context),
-                |definition| ToolDiscoveryPolicy {
-                    version: 1,
-                    read_only: READ_ONLY.contains(&definition.name.as_str()),
-                    capabilities: Vec::new(),
-                },
-            ))
-        },
-        |preparation| {
-            prepare_tool(
-                &preparation,
-                definitions_for(context),
-                |request, definition| {
-                    if READ_ONLY.contains(&definition.name.as_str()) {
-                        return Ok(ToolPolicyPreparation::new(
-                            false,
-                            ToolPolicyOperation::ReadOnly,
-                        ));
-                    }
-                    let preparation =
-                        ToolPolicyPreparation::new(true, ToolPolicyOperation::Mutating);
-                    if definition.name == reporting::REPORT {
-                        let descriptor =
-                            serde_json::to_value(reporting::reporter_descriptor(request))
-                                .map_err(|error| error.to_string())?;
-                        return Ok(preparation.with_descriptor(descriptor));
-                    }
-                    Ok(preparation)
-                },
-            )
-        },
-        |request| {
-            let agent_resolution_disabled = agent_resolution_disabled(context);
-            let result = run_reporting(plugin, &request, context)
-                .unwrap_or_else(|| run(plugin, &request, agent_resolution_disabled));
-            Ok(ToolInvocationResponse {
-                is_error: result.is_err(),
-                output: result.unwrap_or_else(|error| error),
-                content: Vec::new(),
-                full_output: None,
-                result: None,
-            })
-        },
-    )
+/// The tools offered under `context`'s configuration.
+pub fn list(context: &NativeServiceContext) -> ToolList {
+    ToolList::with_runtime_stable_discovery(definitions_for(context), |definition| {
+        ToolDiscoveryPolicy {
+            version: 1,
+            read_only: READ_ONLY.contains(&definition.name.as_str()),
+            capabilities: Vec::new(),
+        }
+    })
+}
+
+/// The policy of one call; `feedback.report`'s descriptor carries who reports.
+pub fn prepare(
+    context: &NativeServiceContext,
+    request: &ToolPreparationRequest,
+) -> author::Result<ToolPreparationResponse> {
+    prepare_tool(request, definitions_for(context), |request, definition| {
+        if READ_ONLY.contains(&definition.name.as_str()) {
+            return Ok(ToolPolicyPreparation::new(
+                false,
+                ToolPolicyOperation::ReadOnly,
+            ));
+        }
+        let preparation = ToolPolicyPreparation::new(true, ToolPolicyOperation::Mutating);
+        if definition.name == reporting::REPORT {
+            let descriptor = serde_json::to_value(reporting::reporter_descriptor(request))
+                .map_err(|error| error.to_string())?;
+            return Ok(preparation.with_descriptor(descriptor));
+        }
+        Ok(preparation)
+    })
+    .map_err(author::Error::from)
+}
+
+/// Run one tool; a refusal is an error result for the model.
+pub fn invoke(
+    feedback: &Feedback,
+    context: &NativeServiceContext,
+    request: &ToolInvocationRequest,
+) -> ToolInvocationResponse {
+    let result = run_reporting(feedback, request, context)
+        .unwrap_or_else(|| run(feedback, request, agent_resolution_disabled(context)));
+    ToolInvocationResponse {
+        is_error: result.is_err(),
+        output: result.unwrap_or_else(|error| error),
+        content: Vec::new(),
+        full_output: None,
+        result: None,
+    }
 }
 
 /// Run a reporting or settling tool; `None` for the other feedback tools.
 fn run_reporting(
-    plugin: &mut FeedbackPlugin,
+    feedback: &Feedback,
     request: &ToolInvocationRequest,
     context: &NativeServiceContext,
 ) -> Option<Result<String, String>> {
@@ -103,25 +105,22 @@ fn run_reporting(
         return None;
     }
     if request.name == reporting::REPORT
-        && let Err(response) = crate::policy::check_reports_enabled(
+        && let Err(message) = crate::policy::check_reports_enabled(
             context,
             bcode_feedback_models::ReporterKind::Agent,
         )
     {
-        return Some(Err(response.error.map_or_else(
-            || "feedback reports are turned off".into(),
-            |error| error.message,
-        )));
+        return Some(Err(message));
     }
     let policy = match crate::policy::report_policy(context) {
         Ok(policy) => policy,
         Err(message) => return Some(Err(message)),
     };
-    let store = match plugin.store() {
+    let store = match feedback.store() {
         Ok(store) => store,
         Err(error) => return Some(Err(error.to_string())),
     };
-    reporting::run(store, request, &policy, now_ms())
+    reporting::run(&store, request, &policy, now_ms())
 }
 
 /// The tools offered under `context`'s configuration: `feedback.report` only while agent
@@ -136,12 +135,12 @@ fn definitions_for(context: &NativeServiceContext) -> Vec<ToolDefinition> {
 }
 
 fn run(
-    plugin: &mut FeedbackPlugin,
+    feedback: &Feedback,
     request: &ToolInvocationRequest,
     agent_resolution_disabled: bool,
 ) -> Result<String, String> {
     let now = now_ms();
-    let store = plugin.store().map_err(|error| error.to_string())?;
+    let store = feedback.store().map_err(|error| error.to_string())?;
     let arguments = request.arguments.clone();
     let item = match request.name.as_str() {
         SEARCH => {
@@ -217,7 +216,7 @@ fn run(
                 now,
             )
         }
-        NOTE | ATTACH => curate(store, request.name.as_str(), arguments, now)?,
+        NOTE | ATTACH => curate(&store, request.name.as_str(), arguments, now)?,
         other => return Err(format!("unknown feedback tool {other}")),
     }
     .map_err(|error| error.to_string())?;

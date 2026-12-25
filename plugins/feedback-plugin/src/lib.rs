@@ -5,11 +5,11 @@
 //! Feedback plugin: owns the feedback store inside the daemon.
 //!
 //! * `bcode.feedback/v1` serves typed store operations to clients such as `bcode feedback`
-//!   and `bcode-feedback`, acting as [`Actor::User`].
-//! * `tool/v2` gives every session `feedback.*` tools acting as [`Actor::Agent`]. Tool
+//!   and `bcode-feedback`, acting as [`bcode_feedback_models::Actor::User`].
+//! * `tool/v2` gives every session `feedback.*` tools acting as [`bcode_feedback_models::Actor::Agent`]. Tool
 //!   output redacts sensitive facet values.
 //!
-//! * While active in the daemon, a dispatcher thread delivers queued triage requests to the
+//! * While active in the daemon, a dispatcher delivers queued triage requests to the
 //!   intake session ([`bcode_feedback_client::worker`]), so items whose submitting
 //!   application closed, or that were queued during an outage, are triaged once the daemon
 //!   (or a restarted one) can deliver them.
@@ -21,535 +21,237 @@ mod detectors;
 mod policy;
 mod reporting;
 mod search;
+mod service;
 mod tools;
 mod worker;
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bcode_feedback::{FeedbackStore, FeedbackStoreError};
-use bcode_feedback_models::contract::{self, client};
-use bcode_feedback_models::wire::{Operation, Wire as _};
-use bcode_feedback_models::{
-    Actor, AppRepository, DetachFeedbackRequest, INCOMPATIBLE_INTAKE_CONFIG_KEY,
-    IncompatibleIntake, IntakePolicy, NoteFeedbackRequest, REPOS_CONFIG_KEY,
-    SetFeedbackStatusRequest,
-};
+use bcode_feedback_models::contract;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::prompt_contribution::contract::{self as guidance, v1::PromptContribution};
+use bcode_plugin_sdk::prompt_contribution::{
+    PromptContributionRequest, PromptContributionResponse,
+};
+use bcode_plugin_sdk::{host_failure, prompt_contribution};
+use bcode_tool::{
+    ToolEvent, ToolInvocationRequest, ToolInvocationResponse, ToolList, ToolPreparationRequest,
+    ToolPreparationResponse,
+};
+use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
+use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use clap::{CommandFactory as _, FromArgMatches as _};
+use host_failure::contract::{self as failures, v1::HostFailureObserver};
 
 pub use bcode_feedback_models::FEEDBACK_PLUGIN_ID as PLUGIN_ID;
 
 /// Daemon-side owner of the feedback store.
 #[derive(Default)]
 pub struct FeedbackPlugin {
+    /// Store work runs here, off the host's executor, next to the triage dispatcher.
+    runtime: RetainedRuntime,
+    feedback: Arc<Feedback>,
+}
+
+/// The feedback store, opened on first use.
+#[derive(Default)]
+struct Feedback {
+    /// An explicit state location instead of the process default.
     state_dir: Option<PathBuf>,
-    store: Option<FeedbackStore>,
-    dispatcher: Option<worker::Dispatcher>,
+    store: Mutex<Option<FeedbackStore>>,
 }
 
-impl FeedbackPlugin {
-    /// Use an explicit state location instead of the process default.
-    #[must_use]
-    pub const fn with_state_dir(state_dir: PathBuf) -> Self {
-        Self {
-            state_dir: Some(state_dir),
-            store: None,
-            dispatcher: None,
-        }
-    }
+/// The open store, held for one operation: operations take turns.
+struct OpenStore<'a>(MutexGuard<'a, Option<FeedbackStore>>);
 
-    fn state_dir(&self) -> PathBuf {
-        self.state_dir
-            .clone()
-            .unwrap_or_else(bcode_config::default_state_dir)
-    }
+impl std::ops::Deref for OpenStore<'_> {
+    type Target = FeedbackStore;
 
-    fn store(&mut self) -> Result<&FeedbackStore, FeedbackStoreError> {
-        if self.store.is_none() {
-            self.store = Some(FeedbackStore::open_in_state_dir(&self.state_dir())?);
-        }
-        Ok(self.store.as_ref().expect("store opened above"))
-    }
-
-    // One arm per store operation of the contract; splitting the dispatch would only scatter it.
-    #[allow(clippy::too_many_lines)]
-    fn invoke_store(&mut self, request: &ServiceRequest) -> ServiceResponse {
-        let now = now_ms();
-        let store = match self.store() {
-            Ok(store) => store,
-            Err(error) => return store_error(&error),
-        };
-        let operation = request.operation.as_str();
-        let result = match operation {
-            _ if operation == contract::OP_RECORD_FEEDBACK.as_str() => {
-                decode::<client::RecordFeedbackEndpoint>(request).and_then(|payload| {
-                    encode::<client::RecordFeedbackEndpoint>(store.record(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_GET.as_str() => decode::<client::GetEndpoint>(request)
-                .and_then(|payload| encode::<client::GetEndpoint>(store.get(payload.id))),
-            _ if operation == contract::OP_LIST_FEEDBACK.as_str() => decode::<
-                client::ListFeedbackEndpoint,
-            >(request)
-            .and_then(|payload| encode::<client::ListFeedbackEndpoint>(store.list(&payload))),
-            _ if operation == contract::OP_TRIAGE.as_str() => {
-                decode::<client::TriageEndpoint>(request).and_then(|payload| {
-                    encode::<client::TriageEndpoint>(store.triage(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_SET_STATUS.as_str() => {
-                decode::<client::SetStatusEndpoint>(request).and_then(|payload| {
-                    // Clients of this interface act for the person; agents use feedback tools.
-                    let payload = SetFeedbackStatusRequest {
-                        actor: Actor::User,
-                        ..payload
-                    };
-                    encode::<client::SetStatusEndpoint>(store.set_status(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_LINK.as_str() => decode::<client::LinkEndpoint>(request)
-                .and_then(|payload| encode::<client::LinkEndpoint>(store.link(&payload, now))),
-            _ if operation == contract::OP_ATTACH.as_str() => {
-                decode::<client::AttachEndpoint>(request).and_then(|payload| {
-                    encode::<client::AttachEndpoint>(store.attach(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_EDIT.as_str() => decode::<client::EditEndpoint>(request)
-                .and_then(|payload| encode::<client::EditEndpoint>(store.edit(&payload, now))),
-            _ if operation == contract::OP_NOTE.as_str() => decode::<client::NoteEndpoint>(request)
-                .and_then(|payload| {
-                    let payload = NoteFeedbackRequest {
-                        actor: Actor::User,
-                        ..payload
-                    };
-                    encode::<client::NoteEndpoint>(store.note(&payload, now))
-                }),
-            _ if operation == contract::OP_AGENT_NOTE.as_str() => {
-                decode::<client::AgentNoteEndpoint>(request).and_then(|payload| {
-                    let payload = NoteFeedbackRequest {
-                        actor: Actor::Agent,
-                        ..payload
-                    };
-                    encode::<client::AgentNoteEndpoint>(store.note(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_ANSWER.as_str() => {
-                decode::<client::AnswerEndpoint>(request).and_then(|payload| {
-                    encode::<client::AnswerEndpoint>(store.answer(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_UPDATE.as_str() => {
-                decode::<client::UpdateEndpoint>(request).and_then(|payload| {
-                    encode::<client::UpdateEndpoint>(store.update(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_DETACH.as_str() => {
-                decode::<client::DetachEndpoint>(request).and_then(|payload| {
-                    let payload = DetachFeedbackRequest {
-                        actor: Actor::User,
-                        ..payload
-                    };
-                    encode::<client::DetachEndpoint>(store.detach(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_INTAKE_SESSION.as_str() => {
-                decode::<client::IntakeSessionEndpoint>(request)
-                    .and_then(|()| encode::<client::IntakeSessionEndpoint>(store.intake_session()))
-            }
-            _ if operation == contract::OP_CLAIM_INTAKE_SESSION.as_str() => decode::<
-                client::ClaimIntakeSessionEndpoint,
-            >(request)
-            .and_then(|payload| {
-                encode::<client::ClaimIntakeSessionEndpoint>(store.claim_intake_session(&payload))
-            }),
-            _ if operation == contract::OP_RECORD_FOR_TRIAGE.as_str() => decode::<
-                client::RecordForTriageEndpoint,
-            >(request)
-            .and_then(|payload| {
-                encode::<client::RecordForTriageEndpoint>(store.record_for_triage(&payload, now))
-            }),
-            _ if operation == contract::OP_REQUEST_TRIAGE.as_str() => {
-                decode::<client::RequestTriageEndpoint>(request).and_then(|payload| {
-                    encode::<client::RequestTriageEndpoint>(store.request_triage(payload.id, now))
-                })
-            }
-            _ if operation == contract::OP_LEASE_TRIAGE.as_str() => {
-                decode::<client::LeaseTriageEndpoint>(request).and_then(|payload| {
-                    encode::<client::LeaseTriageEndpoint>(store.lease_triage(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_LEASE_DUE_TRIAGE.as_str() => {
-                decode::<client::LeaseDueTriageEndpoint>(request).and_then(|payload| {
-                    encode::<client::LeaseDueTriageEndpoint>(store.lease_due_triage(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_TRIAGE_STARTED.as_str() => {
-                decode::<client::TriageStartedEndpoint>(request).and_then(|payload| {
-                    encode::<client::TriageStartedEndpoint>(store.triage_started(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_TRIAGE_FAILED.as_str() => {
-                decode::<client::TriageFailedEndpoint>(request).and_then(|payload| {
-                    encode::<client::TriageFailedEndpoint>(store.triage_failed(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_STARTED_TRIAGES.as_str() => {
-                decode::<client::StartedTriagesEndpoint>(request).and_then(|payload| {
-                    encode::<client::StartedTriagesEndpoint>(store.started_triages(payload))
-                })
-            }
-            _ if operation == contract::OP_TRIAGE_TURN_ENDED.as_str() => decode::<
-                client::TriageTurnEndedEndpoint,
-            >(request)
-            .and_then(|payload| {
-                encode::<client::TriageTurnEndedEndpoint>(store.triage_turn_ended(&payload, now))
-            }),
-            _ => Err(ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported feedback operation",
-            )),
-        };
-        result.unwrap_or_else(|response| response)
+    fn deref(&self) -> &FeedbackStore {
+        self.0
+            .as_ref()
+            .expect("the store is opened before it is held")
     }
 }
 
-impl FeedbackPlugin {
-    /// Report, occurrence, merge and adjudication-queue operations, which read the report
-    /// policy from configuration. `None` for other operations.
-    // One arm per report operation of the contract; splitting the dispatch would only scatter it.
-    #[allow(clippy::too_many_lines)]
-    fn invoke_reports(&mut self, context: &NativeServiceContext) -> Option<ServiceResponse> {
-        let request = &context.request;
-        let policy = match policy::report_policy(context) {
-            Ok(policy) => policy,
-            Err(message) => return Some(ServiceResponse::error("invalid_config", message)),
-        };
-        let now = now_ms();
-        let operation = request.operation.as_str();
-        if operation == contract::OP_REPORT.as_str() {
-            return Some(
-                decode::<client::ReportEndpoint>(request)
-                    .and_then(|payload| {
-                        policy::check_reports_enabled(context, payload.reporter.kind)?;
-                        let store = self.store().map_err(|error| store_error(&error))?;
-                        encode::<client::ReportEndpoint>(store.report(&payload, &policy, now))
-                    })
-                    .unwrap_or_else(|response| response),
-            );
+impl Feedback {
+    fn store(&self) -> Result<OpenStore<'_>, FeedbackStoreError> {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        if store.is_none() {
+            let state_dir = self
+                .state_dir
+                .clone()
+                .unwrap_or_else(bcode_config::default_state_dir);
+            *store = Some(FeedbackStore::open_in_state_dir(&state_dir)?);
         }
-        let known = [
-            contract::OP_REPORTS,
-            contract::OP_MERGE,
-            contract::OP_UNMERGE,
-            contract::OP_DETACH_OCCURRENCE,
-            contract::OP_CLEAR_REGRESSION,
-            contract::OP_LEASE_ADJUDICATION,
-            contract::OP_ADJUDICATION_STARTED,
-            contract::OP_ADJUDICATION_FAILED,
-            contract::OP_STARTED_ADJUDICATIONS,
-            contract::OP_ADJUDICATION_TURN_ENDED,
-            contract::OP_PENDING_NOTICES,
-            contract::OP_NOTICES_SHOWN,
-            contract::OP_STATS,
-            contract::OP_SETTLE_REPORTS,
-        ];
-        if !known.iter().any(|known| known.as_str() == operation) {
-            return None;
-        }
-        let store = match self.store() {
-            Ok(store) => store,
-            Err(error) => return Some(store_error(&error)),
-        };
-        let result = match operation {
-            _ if operation == contract::OP_REPORTS.as_str() => {
-                decode::<client::ReportsEndpoint>(request)
-                    .and_then(|query| encode::<client::ReportsEndpoint>(store.reports(&query)))
-            }
-            // Clients of this interface act for the person.
-            _ if operation == contract::OP_MERGE.as_str() => {
-                decode::<client::MergeEndpoint>(request).and_then(|payload| {
-                    encode::<client::MergeEndpoint>(store.merge(&payload, Actor::User, now))
-                })
-            }
-            _ if operation == contract::OP_UNMERGE.as_str() => {
-                decode::<client::UnmergeEndpoint>(request).and_then(|payload| {
-                    encode::<client::UnmergeEndpoint>(store.unmerge(&payload, Actor::User, now))
-                })
-            }
-            _ if operation == contract::OP_DETACH_OCCURRENCE.as_str() => {
-                decode::<client::DetachOccurrenceEndpoint>(request).and_then(|payload| {
-                    encode::<client::DetachOccurrenceEndpoint>(store.detach_occurrence(
-                        &payload,
-                        Actor::User,
-                        &policy,
-                        now,
-                    ))
-                })
-            }
-            _ if operation == contract::OP_CLEAR_REGRESSION.as_str() => {
-                decode::<client::ClearRegressionEndpoint>(request).and_then(|payload| {
-                    encode::<client::ClearRegressionEndpoint>(store.clear_regression(&payload, now))
-                })
-            }
-            _ if operation == contract::OP_LEASE_ADJUDICATION.as_str() => decode::<
-                client::LeaseAdjudicationEndpoint,
-            >(request)
-            .and_then(|payload| {
-                encode::<client::LeaseAdjudicationEndpoint>(store.lease_adjudication(&payload, now))
-            }),
-            _ if operation == contract::OP_ADJUDICATION_STARTED.as_str() => decode::<
-                client::AdjudicationStartedEndpoint,
-            >(request)
-            .and_then(|payload| {
-                encode::<client::AdjudicationStartedEndpoint>(store.adjudication_started(&payload))
-            }),
-            _ if operation == contract::OP_ADJUDICATION_FAILED.as_str() => {
-                decode::<client::AdjudicationFailedEndpoint>(request).and_then(|payload| {
-                    encode::<client::AdjudicationFailedEndpoint>(
-                        store.adjudication_failed(&payload, &policy, now),
-                    )
-                })
-            }
-            _ if operation == contract::OP_STARTED_ADJUDICATIONS.as_str() => {
-                decode::<client::StartedAdjudicationsEndpoint>(request).and_then(|payload| {
-                    encode::<client::StartedAdjudicationsEndpoint>(
-                        store.started_adjudications(payload.limit),
-                    )
-                })
-            }
-            _ if operation == contract::OP_ADJUDICATION_TURN_ENDED.as_str() => {
-                decode::<client::AdjudicationTurnEndedEndpoint>(request).and_then(|payload| {
-                    encode::<client::AdjudicationTurnEndedEndpoint>(
-                        store.adjudication_turn_ended(&payload, &policy, now),
-                    )
-                })
-            }
-            _ if operation == contract::OP_PENDING_NOTICES.as_str() => {
-                decode::<client::PendingNoticesEndpoint>(request).and_then(|payload| {
-                    encode::<client::PendingNoticesEndpoint>(store.pending_notices(payload.limit))
-                })
-            }
-            _ if operation == contract::OP_NOTICES_SHOWN.as_str() => {
-                decode::<client::NoticesShownEndpoint>(request).and_then(|payload| {
-                    encode::<client::NoticesShownEndpoint>(store.notices_shown(&payload.reports))
-                })
-            }
-            _ if operation == contract::OP_STATS.as_str() => {
-                decode::<client::StatsEndpoint>(request)
-                    .and_then(|()| encode::<client::StatsEndpoint>(store.stats()))
-            }
-            _ => decode::<client::SettleReportsEndpoint>(request).and_then(|()| {
-                encode::<client::SettleReportsEndpoint>(store.settle_received(&policy, now))
-            }),
-        };
-        Some(result.unwrap_or_else(|response| response))
+        Ok(OpenStore(store))
     }
 
     /// File a host-observed failure as a detector report, unless detectors are off. Never an
     /// error for the host: failures are logged.
-    fn observe_failure(&mut self, context: &NativeServiceContext) -> ServiceResponse {
-        type Endpoint = bcode_plugin_sdk::host_failure::contract::client::ObserveEndpoint;
-        let ok = || bcode_plugin_sdk::endpoint_response::<Endpoint>(&());
-        let failure = match bcode_plugin_sdk::decode_endpoint_request::<Endpoint>(&context.request)
-        {
-            Ok(request) => request.failure,
-            Err(response) => return response,
-        };
+    fn observe_failure(&self, context: &NativeServiceContext, failure: &host_failure::HostFailure) {
         if policy::switched_off(context, bcode_feedback_models::DETECTORS_CONFIG_KEY) {
-            return ok();
+            return;
         }
         let policy = match policy::report_policy(context) {
             Ok(policy) => policy,
             Err(error) => {
                 tracing::warn!(%error, "feedback: detector report skipped");
-                return ok();
+                return;
             }
         };
         let now = now_ms();
         match self.store() {
             Ok(store) => {
-                if let Err(error) = detectors::observe(store, &failure, &policy, now) {
+                if let Err(error) = detectors::observe(&store, failure, &policy, now) {
                     tracing::warn!(%error, "feedback: detector report not filed");
                 }
             }
             Err(error) => tracing::warn!(%error, "feedback: detector report not filed"),
         }
-        ok()
-    }
-
-    /// Resolve an item as an agent, unless configuration withholds agent resolution.
-    fn resolve(&mut self, context: &NativeServiceContext) -> ServiceResponse {
-        if tools::agent_resolution_disabled(context) {
-            return ServiceResponse::error(
-                "forbidden",
-                "agent resolution is disabled by configuration; record a note instead",
-            );
-        }
-        let request = match decode::<client::ResolveEndpoint>(&context.request) {
-            Ok(request) => request,
-            Err(response) => return response,
-        };
-        let now = now_ms();
-        let store = match self.store() {
-            Ok(store) => store,
-            Err(error) => return store_error(&error),
-        };
-        encode::<client::ResolveEndpoint>(store.set_status(&request.status_request(), now))
-            .unwrap_or_else(|response| response)
     }
 }
 
-impl RustPlugin for FeedbackPlugin {
-    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-        product_registrations()
+impl FeedbackPlugin {
+    /// Run `work`, which reads and writes the store, with the call's product context.
+    async fn run<T: Send + 'static>(
+        &self,
+        cx: &Call,
+        interface: &str,
+        operation: bmux_plugin_sdk::OperationId,
+        work: impl FnOnce(&Feedback, &NativeServiceContext) -> T + Send + 'static,
+    ) -> author::Result<T> {
+        let context = bcode_plugin_sdk::definition::product_service_context(
+            cx,
+            PLUGIN_ID,
+            interface,
+            operation.as_str(),
+            ServiceEventEmitter::default(),
+        )?;
+        let feedback = Arc::clone(&self.feedback);
+        self.runtime
+            .run_blocking(move || work(&feedback, &context))
+            .await
+            .map_err(|_| author::Error::service("unavailable", "feedback runtime unavailable"))
+    }
+}
+
+impl Plugin for FeedbackPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::Feedback>()
+            .provide::<dyn bcode_tool::contract::v2::Tool>()
+            .provide::<dyn HostFailureObserver>()
+            .provide::<dyn PromptContribution>();
     }
 
     /// Start the triage dispatcher. Activation runs only for the daemon-side component.
-    fn activate(&mut self) -> Result<(), PluginError> {
-        if self.dispatcher.is_none() {
-            match worker::Dispatcher::start(self.state_dir.as_deref()) {
-                Ok(dispatcher) => {
-                    tracing::debug!("feedback: triage and report dispatcher started");
-                    self.dispatcher = Some(dispatcher);
-                }
-                // Feedback still records; queued items wait for a dispatcher.
-                Err(error) => tracing::warn!(%error, "feedback: triage dispatcher not started"),
-            }
+    ///
+    /// Without a dispatcher feedback still records; queued items wait for one.
+    fn activate(
+        &self,
+        _cx: &mut author::Activation,
+    ) -> impl Future<Output = author::Result<()>> + Send {
+        match worker::start(&self.runtime) {
+            Ok(()) => tracing::debug!("feedback: triage and report dispatcher started"),
+            Err(error) => tracing::warn!(%error, "feedback: triage dispatcher not started"),
         }
-        Ok(())
+        std::future::ready(Ok(()))
     }
 
-    fn deactivate(&mut self) -> Result<(), PluginError> {
-        if let Some(dispatcher) = self.dispatcher.take() {
-            dispatcher.stop();
-        }
-        Ok(())
+    /// End the dispatcher and wait for store work that is under way.
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
+    }
+}
+
+/// The `feedback.*` model tools, offered and run under the plugin configuration.
+impl bcode_tool::contract::v2::Tool for FeedbackPlugin {
+    fn list_tools(&self, cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
+        std::future::ready(
+            tool_service::invocation_context(cx, PLUGIN_ID, ServiceEventEmitter::default())
+                .map(|context| tools::list(&context)),
+        )
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            contract::INTERFACE_ID_STR
-                if context.request.operation == contract::OP_APP_REPOSITORY.as_str() =>
-            {
-                app_repository(&context)
-            }
-            contract::INTERFACE_ID_STR
-                if context.request.operation == contract::OP_INTAKE_POLICY.as_str() =>
-            {
-                intake_policy(&context)
-            }
-            contract::INTERFACE_ID_STR
-                if context.request.operation == contract::OP_RESOLVE.as_str() =>
-            {
-                self.resolve(&context)
-            }
-            contract::INTERFACE_ID_STR => match self.invoke_reports(&context) {
-                Some(response) => response,
-                None => self.invoke_store(&context.request),
-            },
-            _ if tool_service::is_tool_request(&context.request) => tools::invoke(self, &context),
-            _ if context.request.interface_id
-                == bcode_plugin_sdk::host_failure::contract::INTERFACE_ID_STR =>
-            {
-                self.observe_failure(&context)
-            }
-            bcode_plugin_sdk::prompt_contribution::contract::INTERFACE_ID_STR => {
-                prompt_contribution(&context)
-            }
-            _ => ServiceResponse::error("unsupported_interface", "unsupported feedback interface"),
-        }
+    fn prepare_tool(
+        &self,
+        cx: &Call,
+        request: ToolPreparationRequest,
+    ) -> impl Future<Output = author::Result<ToolPreparationResponse>> + Send {
+        std::future::ready(
+            tool_service::invocation_context(cx, PLUGIN_ID, ServiceEventEmitter::default())
+                .and_then(|context| tools::prepare(&context, &request)),
+        )
+    }
+
+    async fn invoke_tool(
+        &self,
+        cx: &Call,
+        request: ToolInvocationRequest,
+        _events: TypedServiceEventSink<ToolEvent>,
+        _cancellation: bmux_plugin_sdk::ServiceCancellation,
+    ) -> author::Result<ToolInvocationResponse> {
+        self.run(
+            cx,
+            bcode_tool::contract::INTERFACE_ID_STR,
+            bcode_tool::contract::OP_INVOKE_TOOL,
+            move |feedback, context| tools::invoke(feedback, context, &request),
+        )
+        .await
+    }
+}
+
+/// Files host-observed failures as detector reports.
+impl HostFailureObserver for FeedbackPlugin {
+    async fn observe(&self, cx: &Call, failure: host_failure::HostFailure) -> author::Result<()> {
+        self.run(
+            cx,
+            failures::INTERFACE_ID_STR,
+            failures::OP_OBSERVE,
+            move |feedback, context| feedback.observe_failure(context, &failure),
+        )
+        .await
     }
 }
 
 /// Guidance for `feedback.report` in the system prompt of turns that offer it, unless
 /// configuration turns agent reports off.
-fn prompt_contribution(context: &NativeServiceContext) -> ServiceResponse {
-    bcode_plugin_sdk::prompt_contribution::respond(&context.request, |request| {
-        reporting::prompt_sections(
-            request,
-            !policy::switched_off(context, bcode_feedback_models::AGENT_REPORTS_CONFIG_KEY),
+impl PromptContribution for FeedbackPlugin {
+    fn contribute(
+        &self,
+        cx: &Call,
+        request: PromptContributionRequest,
+    ) -> impl Future<Output = author::Result<PromptContributionResponse>> + Send {
+        std::future::ready(
+            bcode_plugin_sdk::definition::product_service_context(
+                cx,
+                PLUGIN_ID,
+                guidance::INTERFACE_ID_STR,
+                guidance::OP_CONTRIBUTE.as_str(),
+                ServiceEventEmitter::default(),
+            )
+            .map(|context| PromptContributionResponse {
+                sections: guidance_sections(&context, &request),
+            }),
         )
-    })
-}
-
-/// What to do when a Bcode cannot write the intake session, from the plugin configuration.
-/// An absent or unrecognized value keeps the default.
-fn intake_policy(context: &NativeServiceContext) -> ServiceResponse {
-    let incompatible_intake = context
-        .config
-        .config
-        .get(INCOMPATIBLE_INTAKE_CONFIG_KEY)
-        .and_then(serde_json::Value::as_str)
-        .and_then(IncompatibleIntake::parse)
-        .unwrap_or_default();
-    match decode::<client::IntakePolicyEndpoint>(&context.request) {
-        Ok(()) => respond::<client::IntakePolicyEndpoint>(IntakePolicy {
-            incompatible_intake,
-        }),
-        Err(response) => response,
     }
 }
 
-/// The repository configured for an application in the plugin's `repos` table.
-fn app_repository(context: &NativeServiceContext) -> ServiceResponse {
-    let request = match decode::<client::AppRepositoryEndpoint>(&context.request) {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
-    let path = context
-        .config
-        .config
-        .get(REPOS_CONFIG_KEY)
-        .and_then(|repos| repos.get(&request.app))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned);
-    respond::<client::AppRepositoryEndpoint>(AppRepository { path })
-}
-
-/// The domain request `E`'s checked request frame carries.
-fn decode<E: Operation>(request: &ServiceRequest) -> Result<E::Asked, ServiceResponse>
-where
-    E::Request: serde::de::DeserializeOwned,
-{
-    let request = bcode_plugin_sdk::decode_endpoint_request::<E>(request)?;
-    E::asked(request).map_err(|error| ServiceResponse::error("invalid_request", error.to_string()))
-}
-
-/// Answer `E` with the wire form of `answer`.
-fn respond<E: Operation>(answer: E::Answer) -> ServiceResponse
-where
-    E::Response: serde::Serialize,
-{
-    bcode_plugin_sdk::endpoint_response::<E>(&answer.to_wire())
-}
-
-/// Answer `E` with a store result.
-fn encode<E: Operation>(
-    result: Result<E::Answer, FeedbackStoreError>,
-) -> Result<ServiceResponse, ServiceResponse>
-where
-    E::Response: serde::Serialize,
-{
-    let answer = result.map_err(|error| store_error(&error))?;
-    Ok(respond::<E>(answer))
-}
-
-/// Map a store failure to a stable service error code.
-fn store_error(error: &FeedbackStoreError) -> ServiceResponse {
-    let code = match error {
-        FeedbackStoreError::Invalid(_) => "invalid_request",
-        FeedbackStoreError::NotFound(_) | FeedbackStoreError::ReportNotFound(_) => "not_found",
-        FeedbackStoreError::Forbidden(_) => "forbidden",
-        FeedbackStoreError::Conflict(_) => "conflict",
-        FeedbackStoreError::AttachmentRejected(_) => "attachment_rejected",
-        FeedbackStoreError::UnsupportedSchema(_) => "maintenance_required",
-        FeedbackStoreError::Path(..)
-        | FeedbackStoreError::Corrupt(_)
-        | FeedbackStoreError::Database(_) => "store_unavailable",
-    };
-    ServiceResponse::error(code, error.to_string())
+fn guidance_sections(
+    context: &NativeServiceContext,
+    request: &PromptContributionRequest,
+) -> Vec<prompt_contribution::PromptSection> {
+    reporting::prompt_sections(
+        request,
+        !policy::switched_off(context, bcode_feedback_models::AGENT_REPORTS_CONFIG_KEY),
+    )
 }
 
 fn now_ms() -> u64 {
@@ -626,23 +328,37 @@ fn command_client(
     }
 }
 
-/// Capabilities registered with the shared plugin definition.
-#[must_use]
-pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+/// The plugin's command line.
+fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli_registration()),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
-    .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
-        contract::INTERFACE_ID,
-        contract::SERVICE_CONTRACT,
-        bcode_feedback_models::bpdl::SERVICE_PACKAGES,
-    ))
 }
 
-bcode_plugin_sdk::define_plugin!(
-    serial FeedbackPlugin, include_str!("../bcode-plugin.toml"),
-    registrations = product_registrations(),
+// Identity and service declarations come from the embedded manifest only.
+bcode_plugin_sdk::declared_plugin!(
+    FeedbackPlugin,
+    manifest = include_str!("../bcode-plugin.toml"),
+    provides = [
+        (
+            contract::SERVICE_DESCRIPTOR,
+            bcode_feedback_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            bcode_tool::contract::SERVICE_DESCRIPTOR,
+            bcode_tool::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            failures::SERVICE_DESCRIPTOR,
+            host_failure::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            guidance::SERVICE_DESCRIPTOR,
+            prompt_contribution::bpdl::SERVICE_PACKAGES
+        ),
+    ],
+    frontend = product_registrations(),
 );
 
 #[cfg(test)]

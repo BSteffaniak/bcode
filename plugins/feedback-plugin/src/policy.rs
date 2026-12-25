@@ -16,7 +16,7 @@ use bcode_feedback_models::{
     DETECTORS_CONFIG_KEY, MAX_NEW_PER_DAY_CONFIG_KEY, MAX_NEW_PER_SESSION_CONFIG_KEY,
     REVIEW_THRESHOLD_CONFIG_KEY, ReportPolicy, ReporterKind,
 };
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::NativeServiceContext;
 use serde_json::Value;
 
 /// The configured policy; absent keys keep their defaults.
@@ -50,19 +50,18 @@ pub fn report_policy(context: &NativeServiceContext) -> Result<ReportPolicy, Str
 /// Whether reports from `kind` are turned on.
 ///
 /// # Errors
-/// A `forbidden` response when configuration turns them off.
+/// A message naming the key when configuration turns them off.
 pub fn check_reports_enabled(
     context: &NativeServiceContext,
     kind: ReporterKind,
-) -> Result<(), ServiceResponse> {
+) -> Result<(), String> {
     let key = match kind {
         ReporterKind::Detector => DETECTORS_CONFIG_KEY,
         ReporterKind::Agent | ReporterKind::Person => AGENT_REPORTS_CONFIG_KEY,
     };
     if switched_off(context, key) {
-        Err(ServiceResponse::error(
-            "forbidden",
-            format!("feedback reports are turned off by [plugins.config.\"bcode.feedback\"] {key}"),
+        Err(format!(
+            "feedback reports are turned off by [plugins.config.\"bcode.feedback\"] {key}"
         ))
     } else {
         Ok(())
