@@ -132,24 +132,26 @@ fn failing_exits_fail_with_their_output_and_retryable_codes_are_transient() {
 fn a_long_command_answers_pending_and_is_found_again_by_its_key() {
     let directory = tempfile::tempdir().expect("tempdir");
     let jobs = Jobs::default();
+    // Until told to finish; or its directory is gone, for a test that failed.
+    let command = "echo started >> starts; \
+                   while [ -e starts ] && [ ! -e finish ]; do sleep 0.05; done; printf done";
     let long = request(
         "long",
-        json!({ "command": "sleep 2; printf done" }),
+        json!({ "command": command }),
         Value::Null,
         Some(directory.path()),
     );
     // A repeated first call, as after a timed-out call, attaches to the running command.
     assert!(matches!(jobs.run(&long), StepRunResponse::Pending { .. }));
     assert!(matches!(jobs.run(&long), StepRunResponse::Pending { .. }));
+    std::fs::write(directory.path().join("finish"), "").expect("finish");
     let (response, _) = settle(&jobs, long);
     let StepRunResponse::Completed { output } = response else {
         panic!("completes: {response:?}");
     };
     assert_eq!(output["stdout"], "done");
-    assert!(
-        output["duration_ms"].as_u64().expect("duration") < 4_000,
-        "one command ran, not three in turn: {output}"
-    );
+    let starts = std::fs::read_to_string(directory.path().join("starts")).expect("starts");
+    assert_eq!(starts, "started\n", "one command ran, not three in turn");
 }
 
 #[test]
