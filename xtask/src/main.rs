@@ -2345,27 +2345,19 @@ fn validate_archive_destination(archive: &Path, staging_dir: &Path) -> Result<()
 
 fn create_archive(archive: &Path, staging_dir: &Path) -> Result<()> {
     validate_archive_destination(archive, staging_dir)?;
-    let parent = archive
-        .parent()
-        .ok_or_else(|| format_error("archive path has no parent directory"))?;
-
     if archive
         .extension()
         .is_some_and(|extension| extension == "zip")
     {
         create_zip_archive(archive, staging_dir)
     } else {
-        let file_name = archive
-            .file_name()
-            .ok_or_else(|| format_error("archive path has no file name"))?;
         run_command(
             Command::new("tar")
                 .arg("-czf")
-                .arg(file_name)
+                .arg(archive)
                 .arg("-C")
                 .arg(staging_dir)
-                .arg(".")
-                .current_dir(parent),
+                .arg("."),
         )
     }
 }
@@ -4820,5 +4812,21 @@ mod tests {
         write_checksum(&archive).expect("restore checksum");
         fs::write(&archive, b"changed").expect("change archive");
         assert!(verify_checksum(&archive).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archives_are_made_from_relative_paths() {
+        // As in a release, where everything is below `target/dist`.
+        let directory = tempfile::tempdir_in(".").expect("directory");
+        let directory = Path::new(directory.path().file_name().expect("name"));
+        let staging = directory.join("staging");
+        fs::create_dir(&staging).expect("staging");
+        fs::write(staging.join("bcode"), "program").expect("program");
+        let archive = directory.join("bcode.tar.gz");
+        create_archive(&archive, &staging).expect("archive");
+        let listed = Command::new("tar").arg("-tzf").arg(&archive).output();
+        let listed = String::from_utf8(listed.expect("tar").stdout).expect("names");
+        assert!(listed.lines().any(|name| name == "./bcode"), "{listed}");
     }
 }
