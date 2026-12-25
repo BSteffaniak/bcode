@@ -25,6 +25,8 @@ pub struct Layer {
     script: Vec<u8>,
     /// Changes with the script and with every layer below it.
     key: String,
+    /// What to clone or update first, and the directory for it. The script runs there.
+    repository: Option<(String, String)>,
 }
 
 /// The named layers and everything they need, each once and after what it needs.
@@ -67,6 +69,14 @@ fn visit<'a>(
         }
     }
     digest.update(&script);
+    let repository = match &layer.repository {
+        Some(address) => {
+            digest.update([0]);
+            digest.update(address);
+            Some((address.clone(), checkout(name, address)?))
+        }
+        None => None,
+    };
     let mut key = String::new();
     for byte in digest.finalize() {
         let _ = write!(key, "{byte:02x}");
@@ -75,6 +85,7 @@ fn visit<'a>(
         name: name.to_owned(),
         script,
         key,
+        repository,
     });
     Ok(())
 }
@@ -87,9 +98,30 @@ fn script(name: &str, layer: &LayerConfig) -> Result<Vec<u8>, String> {
             std::fs::read(&path)
                 .map_err(|error| format!("could not read {}: {error}", path.display()))
         }
+        // The checkout may be all there is to it.
+        (None, None) if layer.repository.is_some() => Ok(Vec::new()),
         _ => Err(format!(
             "the machine layer {name} takes either `run` or `script`"
         )),
+    }
+}
+
+/// The directory Git would choose for a repository.
+fn checkout(name: &str, address: &str) -> Result<String, String> {
+    let directory = address.trim_end_matches('/');
+    let directory = directory.rsplit(['/', ':']).next().unwrap_or_default();
+    let directory = directory.strip_suffix(".git").unwrap_or(directory);
+    let plain = !directory.starts_with(['.', '-'])
+        && !directory.is_empty()
+        && directory
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || "-_.".contains(letter));
+    if plain && !address.starts_with('-') {
+        Ok(directory.to_owned())
+    } else {
+        Err(format!(
+            "the machine layer {name} has no usable `repository` address"
+        ))
     }
 }
 
@@ -101,16 +133,13 @@ pub async fn apply(
     layers: &[Layer],
     again: bool,
 ) -> Result<(), String> {
-    for Layer { name, script, key } in layers {
+    for layer in layers {
+        let name = &layer.name;
         eprintln!("{}: layer {name}", machine.name);
-        let output = remote(
-            provider,
-            machine,
-            &login(&command(name, key, again)),
-            script,
-        )
-        .await
-        .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
+        let command = login(&command(layer, again));
+        let output = remote(provider, machine, &command, &layer.script)
+            .await
+            .map_err(|error| format!("the layer {name} did not finish: {error}"))?;
         if output.trim_end().ends_with(PRESENT) {
             eprintln!("{}: layer {name} is already there", machine.name);
         }
@@ -119,7 +148,21 @@ pub async fn apply(
 }
 
 /// Run the script on standard input unless its key is noted, and note it once it succeeded.
-fn command(name: &str, key: &str, again: bool) -> String {
+fn command(layer: &Layer, again: bool) -> String {
+    let checkout = layer
+        .repository
+        .as_ref()
+        .map_or_else(String::new, |(address, directory)| {
+            format!(
+                r"export GIT_TERMINAL_PROMPT=0
+if [ -e {directory}/.git ]; then git -C {directory} pull -q --ff-only </dev/null >&2 || exit 1
+else git clone -q -- {address} {directory} </dev/null >&2 || exit 1; fi
+cd {directory} || exit 1
+",
+                address = quote(address),
+                directory = quote(directory),
+            )
+        });
     format!(
         r#"notes="${{XDG_STATE_HOME:-$HOME/.local/state}}/bcode/machine-layers"
 note="$notes"/{name}
@@ -127,13 +170,14 @@ if {again}[ "$(cat "$note" 2>/dev/null)" = {key} ]; then echo '{PRESENT}'; exit 
 mkdir -p "$notes" && rm -f "$note" && script=$(mktemp "$notes/.run.XXXXXX") || exit 1
 trap 'rm -f "$script"' EXIT
 cat >"$script" && chmod 700 "$script" && cd || exit 1
-case "$(head -n 1 "$script")" in
+{checkout}case "$(head -n 1 "$script")" in
 '#!'*) "$script" </dev/null >&2 ;;
 *) sh -e "$script" </dev/null >&2 ;;
 esac || exit 1
 echo {key} >"$note"
 "#,
-        name = quote(name),
+        name = quote(&layer.name),
+        key = layer.key,
         again = if again { "false && " } else { "" },
     )
 }
@@ -154,7 +198,7 @@ mod tests {
                 let layer = LayerConfig {
                     needs: needs.iter().map(|&need| need.to_owned()).collect(),
                     run: Some((*run).to_owned()),
-                    script: None,
+                    ..LayerConfig::default()
                 };
                 ((*name).to_owned(), layer)
             })
@@ -209,7 +253,7 @@ mod tests {
 
     fn run(home: &Path, layer: &Layer) -> Output {
         let mut child = Command::new("sh")
-            .args(["-c", &login(&command(&layer.name, &layer.key, false))])
+            .args(["-c", &login(&command(layer, false))])
             .env("HOME", home)
             .env("SHELL", "/bin/sh")
             .env_remove("XDG_STATE_HOME")
@@ -256,5 +300,71 @@ mod tests {
         assert_eq!(runs(), "one\ntwo\nbroken\nbroken\ntwo\n");
         let notes = home.path().join(".local/state/bcode/machine-layers");
         assert_eq!(std::fs::read_dir(notes).expect("notes").count(), 1);
+    }
+
+    #[test]
+    fn a_repository_is_cloned_then_updated_and_built_in_place() {
+        let home = tempfile::tempdir().expect("home");
+        let git = |script: &str| {
+            let status = Command::new("sh")
+                .args(["-ec", script])
+                .env("HOME", home.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(home.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "{script}");
+        };
+        git(
+            "git config --global user.name me; git config --global user.email me@example.com
+            git init -q origin/web.git 2>/dev/null; cd origin/web.git; echo 1 >version
+            git add version; git commit -qm one",
+        );
+        let address = home
+            .path()
+            .join("origin/web.git")
+            .to_string_lossy()
+            .into_owned();
+        let layer = |run: Option<&str>| {
+            let layer = LayerConfig {
+                repository: Some(address.clone()),
+                run: run.map(str::to_owned),
+                ..LayerConfig::default()
+            };
+            resolved(&[("web".to_owned(), layer)].into(), &["web"])
+                .expect("layers")
+                .remove(0)
+        };
+        let built = || std::fs::read_to_string(home.path().join("web/built")).unwrap_or_default();
+        assert!(run(home.path(), &layer(None)).status.success());
+        assert!(home.path().join("web/version").exists() && built().is_empty());
+        assert!(
+            run(home.path(), &layer(Some("cp version built")))
+                .status
+                .success()
+        );
+        assert_eq!(built(), "1\n");
+        git("cd origin/web.git; echo 2 >version; git commit -qam two");
+        assert!(
+            run(home.path(), &layer(Some("cp version built ")))
+                .status
+                .success()
+        );
+        assert_eq!(built(), "2\n");
+    }
+
+    #[test]
+    fn a_checkout_is_named_after_its_repository() {
+        for address in [
+            "https://github.com/me/web",
+            "https://github.com/me/web.git/",
+            "git@github.com:me/web.git",
+            "host:web",
+        ] {
+            assert_eq!(checkout("a", address).as_deref(), Ok("web"), "{address}");
+        }
+        for address in ["", "https://host/..", "--upload-pack=x/web", "me/a b"] {
+            assert!(checkout("a", address).is_err(), "{address}");
+        }
     }
 }

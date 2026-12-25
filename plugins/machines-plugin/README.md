@@ -146,12 +146,8 @@ run = "curl -fsSL https://example.com/install-node.sh | sh"
 
 [plugins.config."bcode.machines".layers.web]
 needs = ["node"]              # these come first
-run = """
-[ -d web ] || git clone https://github.com/me/web
-cd web
-npm ci
-npm run build
-"""
+repository = "https://github.com/me/web"
+run = "npm ci && npm run build"   # in the checkout, ~/web
 
 [plugins.config."bcode.machines".layers.api]
 needs = ["node"]
@@ -168,7 +164,10 @@ size = "large"                # also provider, copy_of and hours
   one for this machine.
 * `apply` adds layers to any running machine, including a computer you `add`ed, which gets none
   otherwise.
-* A layer runs in the home directory with `sh -e`, or with the interpreter its `#!` line names.
+* A layer with a `repository` clones it into the home directory, or updates the checkout there, and
+  runs in it. Without `run` or `script` the checkout is all it adds. What it builds stays on the
+  machine; private repositories need a GitHub sign-in or another credential.
+* Any other layer runs in the home directory with `sh -e`, or with the interpreter its `#!` line names.
 * A machine notes the layers it has finished and skips them, until the layer or one it needs
   changes. One that failed runs again from its beginning, so let it cope with what is already there.
 

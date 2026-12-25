@@ -133,12 +133,14 @@ pub struct CredentialTarget {
     pub username: Option<String>,
 }
 
-/// A script that leaves something useful on a machine: either `run` or `script`.
+/// A script that leaves something useful on a machine: either `run` or `script`, or a checkout.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LayerConfig {
     /// Layers that have to be there first.
     pub needs: Vec<String>,
+    /// Git repository to clone into the home directory, or to update there. The script runs in it.
+    pub repository: Option<String>,
     /// The script itself.
     pub run: Option<String>,
     /// Local file that holds the script.
