@@ -76,16 +76,7 @@ impl<'a> Packs<'a> {
     /// of what is there.
     pub async fn load(store: Store<'a>, layers: &[Layer]) -> Result<Self, String> {
         let set = set_name(layers);
-        let index = match store.read(&index_name(&set)).await? {
-            Some(text) => serde_json::from_str::<Index>(&text)
-                .ok()
-                .filter(|index| index.version == VERSION)
-                .ok_or("the store has prepared machines of another version of Bcode")?,
-            None => Index {
-                version: VERSION,
-                ..Index::default()
-            },
-        };
+        let index = read_index(&store, &set).await?;
         Ok(Self { store, set, index })
     }
 
@@ -142,6 +133,8 @@ impl<'a> Packs<'a> {
             count,
         };
         eprintln!("{}: packing {}", machine.name, paths.join(", "));
+        // Another machine may have been packed while the layers ran here.
+        self.index = read_index(&self.store, &self.set).await?;
         // Noted first, so that a later attempt can clean up after one that ends early.
         let left = std::mem::replace(&mut self.index.unfinished, vec![parts.clone()]);
         self.index.unfinished.extend(left);
@@ -195,6 +188,19 @@ impl<'a> Packs<'a> {
         let text = serde_json::to_string(&self.index).map_err(|error| error.to_string())?;
         self.store.write(&index_name(&self.set), text).await
     }
+}
+
+async fn read_index(store: &Store<'_>, set: &str) -> Result<Index, String> {
+    let Some(text) = store.read(&index_name(set)).await? else {
+        return Ok(Index {
+            version: VERSION,
+            ..Index::default()
+        });
+    };
+    serde_json::from_str::<Index>(&text)
+        .ok()
+        .filter(|index| index.version == VERSION)
+        .ok_or_else(|| "the store has prepared machines of another version of Bcode".to_owned())
 }
 
 fn index_name(set: &str) -> String {
