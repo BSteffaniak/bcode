@@ -85,6 +85,8 @@ if [ "$(cat target/.compiler 2>/dev/null)" != "$compiler" ] || [ "$free" -lt 8 ]
     mkdir target
     echo "$compiler" >target/.compiler
 fi
+# Large programs of earlier versions are never replaced. The current ones only have to be linked again.
+find target -type f -perm -u+x -size +100M -delete
 EOF
 chmod +x "$HOME/.local/bin/trim-target"
 
