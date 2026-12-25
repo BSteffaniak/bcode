@@ -91,7 +91,7 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
           # The oldest images there are: programs need at least the glibc they were built with.
           - os: ubuntu-22.04
@@ -295,6 +295,8 @@ jobs:
       - name: Build release artifact
         env:
           BCODE_TUI_WEB_BUNDLE: ${{ github.workspace }}/bcode-browser-bundle
+          # Otherwise C libraries are built for the runner's own version of macOS.
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
           APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
