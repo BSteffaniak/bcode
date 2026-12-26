@@ -157,7 +157,8 @@ pub fn decode_tool_event(payload: &[u8]) -> Result<TypedToolEvent, String> {
 ///
 /// # Errors
 ///
-/// Returns an error when `payload` is not an event frame or carries another event.
+/// Returns an error when `payload` is not an event frame, its value is not its case's model, or it
+/// carries another event.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_presentation_update(payload: &[u8]) -> Result<ToolPresentationUpdate, String> {
     match decode_tool_event(payload)? {
@@ -170,7 +171,8 @@ pub fn decode_presentation_update(payload: &[u8]) -> Result<ToolPresentationUpda
 ///
 /// # Errors
 ///
-/// Returns an error when `payload` is not an event frame or carries another event.
+/// Returns an error when `payload` is not an event frame, its value is not its case's model, or it
+/// carries another event.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_lifecycle_event(payload: &[u8]) -> Result<ToolInvocationLifecycleEvent, String> {
     match decode_tool_event(payload)? {
@@ -183,7 +185,8 @@ pub fn decode_lifecycle_event(payload: &[u8]) -> Result<ToolInvocationLifecycleE
 ///
 /// # Errors
 ///
-/// Returns an error when `payload` is not an event frame or carries another event.
+/// Returns an error when `payload` is not an event frame, its value is not its case's model, or it
+/// carries another event.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_contribution_envelope(payload: &[u8]) -> Result<ToolContributionEnvelope, String> {
     match decode_tool_event(payload)? {

@@ -15,7 +15,8 @@ pub struct ToolExecutionOptions {
     pub parallel: bool,
     /// Optional maximum number of invocations that may execute concurrently.
     ///
-    /// `None` allows every approved call in the provider batch to overlap.
+    /// When `parallel` is enabled, `None` allows every approved call in the provider batch to
+    /// overlap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<NonZeroUsize>,
     /// Maximum duration of one side-effect-free preparation operation, in milliseconds.
