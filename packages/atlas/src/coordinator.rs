@@ -194,9 +194,9 @@ pub struct CoordinatorConfig {
     pub catalog_page: usize,
     /// Child page size (clamped to 1..=source maximum).
     pub child_page: usize,
-    /// Cap on the child pages read for an expanded parent, counted from the coordinator's own
-    /// read of the first page. A listing already loaded when the parent is expanded is not
-    /// capped.
+    /// Cap on the child pages read while a parent stays expanded, whether or not its listing was
+    /// already loaded when it was expanded. Reading the first page again (a child whose summary
+    /// is not resident was spawned) starts the count over.
     pub child_pages_per_expansion: usize,
     /// Milestones requested per outline read (clamped to 1..=source maximum).
     pub outline_milestones: usize,
@@ -619,13 +619,14 @@ impl Coordinator {
             let Some(node) = graph.session(parent) else {
                 continue;
             };
+            // Counted from the expansion on, also for a listing something else loaded.
+            let pages = *self.child_pages.entry(parent).or_insert(0);
             if self.children_in_flight.contains(&parent)
                 || !self.ready(Retry::Children, Some(parent))
             {
                 continue;
             }
             let listing = &node.children;
-            let pages = self.child_pages.get(&parent).copied().unwrap_or(0);
             let after = if !listing.loaded {
                 self.child_pages.insert(parent, 0);
                 None
@@ -1118,6 +1119,67 @@ mod tests {
                 .count(),
             8
         );
+    }
+
+    /// A page with one child, `n`, and more after it.
+    fn endless_page(n: u128) -> SessionChildPage {
+        SessionChildPage {
+            children: vec![crate::graph::tests::summary(id(n), Some(id(1)), 1)],
+            next_after: Some(id(n)),
+            complete: true,
+            issues: Vec::new(),
+        }
+    }
+
+    /// Child pages read for parent 1 until the coordinator asks for no more.
+    fn read_children(coordinator: &mut Coordinator, graph: &mut WorldGraph) -> usize {
+        let plan = plan_with(&[], &[1]);
+        for (read, child) in (100..120).enumerate() {
+            let query = coordinator
+                .reconcile(&plan, graph, false, 0)
+                .into_iter()
+                .find_map(|command| match command {
+                    Command::QueryChildren(query) => Some(query),
+                    _ => None,
+                });
+            let Some(query) = query else {
+                return read;
+            };
+            let step = coordinator.complete(
+                Completion::Children {
+                    query,
+                    result: Ok(endless_page(child)),
+                },
+                0,
+            );
+            for update in step.updates {
+                graph.apply(update);
+            }
+        }
+        panic!("the child pages are not capped");
+    }
+
+    #[test]
+    fn the_child_page_cap_holds_for_listings_already_loaded() {
+        let mut graph = WorldGraph::default();
+        graph.apply(WorldUpdate::Known(Box::new(crate::graph::tests::summary(
+            id(1),
+            None,
+            1,
+        ))));
+        // An activity watch delivered the first page before the coordinator read any.
+        graph.apply(WorldUpdate::ChildPage {
+            parent: id(1),
+            first: true,
+            page: endless_page(50),
+        });
+        let mut coordinator = coordinator();
+        let cap = coordinator.config().child_pages_per_expansion;
+        assert_eq!(read_children(&mut coordinator, &mut graph), cap);
+        assert_eq!(read_children(&mut coordinator, &mut graph), 0);
+        // Collapsed and expanded again: another bounded read, not all pages.
+        let _ = coordinator.reconcile(&TierPlan::default(), &graph, false, 0);
+        assert_eq!(read_children(&mut coordinator, &mut graph), cap);
     }
 
     #[test]
