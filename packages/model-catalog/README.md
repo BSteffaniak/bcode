@@ -32,8 +32,9 @@ policy after this union.
 
 Shared publication is an explicit local operation, with no automatic upload or
 external central service. The catalog maintainer authenticates/reviews evidence
-origins and supplies a JSON `SupportTrustPolicy` containing `trusted_scopes` and
-`removal_account_quorum` (at least two distinct accounts). Merely copying a local
+origins and supplies a JSON `SupportTrustPolicy` containing `trusted_scopes` (an array of
+`scope` objects as they appear in the evidence file; an observation from any other scope is
+an error) and `removal_account_quorum` (at least two distinct accounts). Merely copying a local
 evidence file does not establish trust. Allowlist only reviewed public serving
 endpoints; private/custom endpoint behavior must never be promoted as another
 public deployment's support. Account-denied observations never remove support.
@@ -41,10 +42,10 @@ public deployment's support. Account-denied observations never remove support.
 ```sh
 bcode-model-catalog support-patch-prepare \
   --catalog catalog.json --evidence evidence-v1.json --policy trusted-scopes.json \
-  --now-ms 1791468000000 --output support-patch.json
+  --now-ms "$(date +%s)000" --output support-patch.json
 bcode-model-catalog support-patch-apply \
   --catalog catalog.json --patch support-patch.json --policy trusted-scopes.json \
-  --now-ms 1791468000000 --revision reviewed-support-1 --output catalog-reviewed.json
+  --now-ms "$(date +%s)000" --revision reviewed-support-1 --output catalog-reviewed.json
 ```
 
 Inputs and outputs are portable JSON documents (catalog input may come from
@@ -55,9 +56,9 @@ Additions create minimal missing entries without inferred capability/pricing dat
 Removals record exact `unsupported_by` deployment targets; other deployments,
 capabilities, global model status and operational metadata remain independent.
 Later reviewed success restores only its target. The generated catalog artifact
-is a catalog document, but the remote overlay keeps local support targets: for models already
-in a client's embedded baseline, support additions and removals in a downloaded catalog are not
-applied.
+is a catalog document, but the remote overlay does not apply support additions and removals in a
+downloaded catalog: models already in a client's embedded baseline keep their local support
+targets, and other models are added without any.
 
 
 Loads hand-authored TOML model catalog definitions and builds static catalog artifacts for Bcode and
@@ -77,8 +78,9 @@ Run from the repository root with `cargo run -p bcode_model_catalog -- <command>
 * `verify [--provider openai|bedrock]` sends a small completion request, which may be billed, to
   each candidate model (default provider `openai`). Narrow the run with `--id-pattern`,
   `--max-models`, `--catalog-only` or `--discovered-only`; `--dry-run` sends no completion requests
-  but still needs credentials. The JSON report goes to stdout or `--output`. See `verify --help`
-  for the other options.
+  but still needs credentials. The JSON report goes to stdout, after one line per model, or to
+  `--output`. Models that fail do not change the exit status; check the report. See
+  `verify --help` for the other options.
 
 For `openai`, `--auth-mode auto` (the default) uses `BCODE_OPENAI_CODEX_ACCESS_TOKEN` or
 `OPENAI_CODEX_ACCESS_TOKEN` if set, otherwise `BCODE_OPENAI_API_KEY` or `OPENAI_API_KEY`.
