@@ -24,7 +24,8 @@ use crate::feed::FeedCommand;
 use crate::interaction::{self, Answer, Prompt};
 use crate::keymap::{Action, AtlasKeymap, DOCK_SCOPE, PANEL_SCOPE};
 
-/// Resident transcript items kept while following the tail; older ones are evicted.
+/// Transcript items a trim keeps while following the tail. A trim is asked for only once more
+/// than half as many again are resident.
 pub const RESIDENT_ITEMS: usize = 400;
 
 /// Stable identity of a session panel on the plane.
@@ -152,7 +153,7 @@ pub struct SessionPanel {
     pub last_submitted: Option<String>,
     /// The feed could not attach.
     pub failed: Option<String>,
-    /// The daemon stopped while idle; the feed reattaches when real work starts one again.
+    /// The feed lost its daemon connection (usually an idle stop) and waits to reattach.
     pub dormant: bool,
     /// Presses on the dock and the composer during the last event routing, drained by
     /// [`Self::drain_dock`].

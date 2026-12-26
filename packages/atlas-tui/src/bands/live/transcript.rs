@@ -44,12 +44,13 @@ pub struct TranscriptUi {
     pub list: RefCell<VirtualListState<String>>,
     /// Rendered Markdown bodies of resident items.
     pub markdown: RefCell<MarkdownCache>,
-    /// Items the user expanded (tools) or collapsed against their default (reasoning).
+    /// Items flipped from their default: tools expanded; reasoning collapsed while it streams,
+    /// or expanded once finished.
     pub toggled: BTreeSet<String>,
     /// Item toggles pressed during the last event routing, drained by the panel.
     pub pressed: RefCell<Vec<String>>,
-    /// The text of each selectable content painted (`{item}#{row}`), for copying a selection;
-    /// bounded by the resident items ([`Self::retain`]).
+    /// The text of each selectable content painted (`{item}#t` or `{item}#{row}`), for copying
+    /// a selection; bounded by the resident items ([`Self::retain`]).
     pub selectable: RefCell<BTreeMap<String, String>>,
     /// Rows reserved after an item for the inline child cards it spawned, per child, in screen
     /// rows at the size the transcript is drawn.

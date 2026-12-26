@@ -45,8 +45,8 @@ const GENERIC_DETAIL_LINES: usize = 6;
 
 /// A session panel's transcript and composer.
 ///
-/// At `Live` both are drawn; at `Condensed` only the transcript (`composer` off); the floating
-/// composer strip draws the status, dock and composer only ([`Self::strip`]).
+/// At `Live` both are drawn; the floating composer strip draws the status, dock and composer
+/// only ([`Self::strip`]).
 pub struct LiveBand<'a> {
     /// The panel.
     pub panel: &'a SessionPanel,
@@ -440,12 +440,12 @@ impl LiveBand<'_> {
     }
 }
 
-/// Hit-region prefix of the dock's and the composer's press regions.
+/// Hit-region prefix of the dock's press regions.
 pub const DOCK_HIT_PREFIX: &str = "atlas.dock";
 /// Hit-region prefix of the composer's press region.
 pub const COMPOSER_HIT_PREFIX: &str = "atlas.composer.press";
 /// What a press in the dock or on the composer asks of the panel
-/// ([`SessionPanel::drain_dock`]).
+/// ([`SessionPanel::drain_dock`]). This one gives the dock the keyboard.
 pub const DOCK_PRESS: &str = "dock";
 /// A press on the composer: it takes the keyboard.
 pub const COMPOSER_PRESS: &str = "composer";

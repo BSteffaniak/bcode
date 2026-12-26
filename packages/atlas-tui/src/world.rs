@@ -101,7 +101,8 @@ pub struct DrawnZone {
     pub label: String,
     /// Its rectangle in anchor coordinates.
     pub rect: WorldRect,
-    /// Panels directly in it.
+    /// Top-level nodes (panels and plugin nodes) centred within it, those of nested zones
+    /// included.
     pub count: usize,
     /// Index of its outermost zone among the outermost zones (its hue).
     pub outer: usize,

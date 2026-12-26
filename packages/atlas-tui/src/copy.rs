@@ -44,7 +44,8 @@ pub fn is_local(var: impl Fn(&str) -> Option<String>) -> bool {
 /// How a copy ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Copied {
-    /// On a clipboard: the terminal's, and the desktop's when `system`.
+    /// On a clipboard: the terminal's (when the text fit OSC 52), the desktop's (when
+    /// `system`), or both.
     Clipboard {
         /// Characters copied.
         characters: usize,
@@ -96,8 +97,8 @@ pub fn finish(text: &str, channels: Channels, system: bool, dir: &Path) -> Copie
     }
 }
 
-/// Save `text` to this process's copy file under `dir`, readable by the user only; each copy
-/// replaces the previous one.
+/// Save `text` to this process's copy file under `dir`; each copy replaces the previous one.
+/// On Unix a newly created file is readable by the user only.
 ///
 /// # Errors
 /// * The file cannot be created or written.
@@ -117,7 +118,8 @@ pub fn save(text: &str, dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// The whole text of a transcript item, as "copy item" copies it: a message's text, a tool's
-/// output (its arguments while it has none). `None` for items without text.
+/// output (its arguments while it has none). `None` for other kinds of item (compaction and
+/// skill notes included) and when that text is empty.
 #[must_use]
 pub fn item_text(item: &TranscriptViewItem) -> Option<String> {
     let text = match &item.kind {

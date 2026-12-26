@@ -4,8 +4,9 @@
 //! A node kind that declares a visual adapter ([`NodeVisualDeclaration::adapter`]) is rendered
 //! by the producing plugin's adapter service once per payload revision. The paint reads the
 //! cached rows ([`Visuals::visual`]); a stale answer stays drawn while its replacement is on
-//! its way, and a failed call falls back to the generic presentation until the payload
-//! changes. Requests in flight and cached entries are bounded.
+//! its way, and a failed call falls back to the generic presentation until another revision
+//! (payload, adapter, width or theme) is rendered. Requests in flight and cached entries are
+//! bounded.
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -93,8 +94,8 @@ impl Visuals {
     }
 
     /// The render `node` needs, if any: it is drawn `width` cells wide and its kind declares
-    /// `declaration`. Nothing is asked while the current revision is shown, rendering or
-    /// failed, or while [`MAX_IN_FLIGHT`] renders run.
+    /// `declaration`. Nothing is asked while the current revision is shown or failed, while
+    /// any render of this node is in flight, or while [`MAX_IN_FLIGHT`] renders run.
     pub fn want(
         &mut self,
         data: &PluginData<'_>,
@@ -136,7 +137,8 @@ impl Visuals {
         })
     }
 
-    /// Record the answer for `node`'s `revision`; returns whether what it draws changed.
+    /// Record the answer for `node`'s `revision`; returns whether the node is still cached (and
+    /// so may draw differently).
     pub fn complete(
         &mut self,
         node: &PluginNodeKey,

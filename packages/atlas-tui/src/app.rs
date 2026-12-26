@@ -227,7 +227,8 @@ struct Entry {
 ///
 /// Band content is laid out at the size it is drawn, so its cost grows with that size: zoomed
 /// far into a panel (or passing through one during a flight) it would be millions of cells.
-/// Larger panels draw their frame alone, and keep the child slots measured before.
+/// Larger panels draw their frame alone; at `Condensed` they keep the child slots measured
+/// before.
 pub const MAX_CONTENT_CELLS: f64 = 2_048.0;
 
 /// Cells kept around the viewport when an oversized rectangle is cut down to what is visible.
@@ -2012,7 +2013,8 @@ impl<H: Host> Atlas<H> {
         }
     }
 
-    /// Whether anything still animates.
+    /// Whether the camera is animating, a controller frame is scheduled or a crossfade runs
+    /// (panel morphs and selection auto-scroll are not counted).
     #[must_use]
     pub fn animating(&self) -> bool {
         self.plane.is_animating() || self.controller.frame_scheduled() || self.fading()

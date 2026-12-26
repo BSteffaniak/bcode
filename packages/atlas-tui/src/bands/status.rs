@@ -102,18 +102,21 @@ impl StatusKind {
 pub struct Status<'a> {
     /// The state shown.
     pub kind: StatusKind,
-    /// Pending permission requests, when counted.
+    /// Pending permission requests as activity evidence counts them; without evidence, 1 when
+    /// that is the state shown, else 0.
     pub permissions: u32,
-    /// Pending input requests, when counted.
+    /// Pending input requests, counted as [`Self::permissions`] are.
     pub inputs: u32,
-    /// Pending interactions of either kind when only their total is known.
+    /// All pending requests; without evidence a glance may count more than
+    /// [`Self::permissions`] and [`Self::inputs`] together.
     pub pending: u32,
     /// The current operation, when observed.
     pub operation: Option<&'a str>,
 }
 
 impl<'a> Status<'a> {
-    /// The status of `session` from its freshest loaded tier.
+    /// The status of `session`: its state from the glance, else the activity observation; its
+    /// counts and operation from activity evidence first.
     #[must_use]
     pub fn of(session: &SessionData<'a>) -> Self {
         let states = session.states();

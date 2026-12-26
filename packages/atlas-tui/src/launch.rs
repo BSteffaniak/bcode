@@ -23,11 +23,11 @@ pub struct AtlasArgs {
 /// Why Atlas could not start.
 #[derive(Debug)]
 pub enum LaunchError {
-    /// Arguments are invalid.
+    /// Arguments or configured keybindings are invalid.
     Usage(String),
     /// The daemon could not be reached or started.
     Daemon(String),
-    /// The session could not be opened or created.
+    /// A new session could not be created.
     Session(String),
     /// Terminal or runtime I/O failed.
     Io(std::io::Error),
@@ -67,6 +67,7 @@ pub async fn connect(client: &BcodeClient) -> Result<(), LaunchError> {
 ///
 /// # Errors
 /// * `requested` is not a session id, or creating a session fails.
+/// * No session is requested and the current directory cannot be read.
 pub async fn session(
     client: &BcodeClient,
     requested: Option<&str>,

@@ -6,8 +6,8 @@
 //! terminal side only receives snapshots and sends [`FeedCommand`]s.
 //!
 //! Paging and trimming keep the resident window bounded: [`FeedCommand::LoadOlder`] prepends one
-//! page of complete older turns (falling back to a larger latest window when the resident start
-//! is not a turn boundary), and [`FeedCommand::Trim`] evicts whole turns before the newest items
+//! page of complete older turns (falling back to a larger latest window when the page cannot be
+//! spliced on in isolation), and [`FeedCommand::Trim`] evicts whole turns before the newest items
 //! while the reader follows the tail. The tail always stays attached to live delivery, so no
 //! newer page is ever missing.
 
@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 pub const INITIAL_ITEMS: usize = 48;
 /// Projection items one older page asks for.
 pub const PAGE_ITEMS: usize = 32;
-/// Most projection items one request may return.
+/// The item limit of a latest-window request, unless it asks for more items than this.
 pub const MAX_WINDOW_ITEMS: usize = 256;
 /// How long one event wait lasts before commands are checked.
 const EVENT_POLL: Duration = Duration::from_millis(100);
@@ -75,7 +75,8 @@ pub enum FeedUpdate {
     /// Children the session spawned, each with the canonical sequence of its link event in
     /// this session (where it sits inline in the transcript).
     Children(Vec<(SessionId, u64)>),
-    /// The daemon stopped while idle (`true`), or the feed is attached again (`false`).
+    /// The feed lost its daemon connection, usually because the daemon stopped while idle
+    /// (`true`), or the feed is attached again (`false`).
     /// Dormancy is not a failure: the next real work starts a daemon and the feed resumes.
     Dormant(bool),
 }
@@ -156,7 +157,9 @@ pub const fn older_page(sequence: u64) -> ProjectionWindowRequest {
     }
 }
 
-/// Follow `session_id` until `sink` reports it is gone or `commands` closes.
+/// Follow `session_id` until `sink` reports it is gone, `commands` closes or the first
+/// attachment fails. A closed `commands` is not noticed while a resynchronization is still
+/// reattaching.
 pub async fn run_feed(
     client: BcodeClient,
     session_id: SessionId,

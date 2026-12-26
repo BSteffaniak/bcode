@@ -1,4 +1,5 @@
-//! The single entry point the plane adapter calls: [`band_content`].
+//! From a band and its data to plane content: [`band_content`] and, during a crossfade,
+//! [`faded_band_content`].
 
 use bcode_atlas_models::DetailBand;
 use bcode_session_models::SessionId;

@@ -242,7 +242,7 @@ impl<'a> SessionData<'a> {
         self
     }
 
-    /// Activity facts from the freshest loaded source: glance, observation, else none.
+    /// Activity facts from the glance when loaded, else the activity observation, else none.
     #[must_use]
     pub fn states(&self) -> &'a [SessionActivityState] {
         match (self.glance.get(), self.activity.get()) {
@@ -276,7 +276,8 @@ impl<'a> SessionData<'a> {
 /// How the rich adapter of a plugin node's kind answered, when the kind declares one.
 #[derive(Debug, Clone, Copy)]
 pub enum AdapterVisual<'a> {
-    /// The kind declares no visual, or no adapter is installed: the generic presentation.
+    /// The kind declares no visual, no adapter is installed, or no render has been requested:
+    /// the generic presentation.
     Unavailable,
     /// The adapter's answer is on its way: the generic presentation meanwhile.
     Pending,
@@ -355,9 +356,11 @@ impl<'a> BandData<'a> {
         self
     }
 
-    /// The revision of what `band` draws from this data: equal revisions paint the same at
-    /// the same size, so the plane records each band's picture once per revision and replays
-    /// it while panning.
+    /// The revision of what `band` draws from this data: the plane records each band's picture
+    /// once per revision and size, and replays it while panning.
+    ///
+    /// It does not cover [`SessionData::issue`], nor, below `Outline`, the window (whose title
+    /// a band may fall back to): a change to those alone keeps the revision.
     #[must_use]
     pub fn revision(&self, band: DetailBand) -> ComponentRevision {
         let mut hasher = DefaultHasher::new();

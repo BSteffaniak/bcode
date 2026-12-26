@@ -9,8 +9,8 @@
 //! * [`band_content`]: every other band of a session panel or plugin node, as the plane's
 //!   `ItemContent`, drawn from a [`BandData`] borrowed from the world graph's cached tiers.
 //!   Each tier is explicitly loaded, pending or absent ([`Cached`]); a band draws the best
-//!   tier it has and keeps placeholder rows for pending ones, so arriving data fills rows in
-//!   without moving the rows below.
+//!   tier it has and keeps placeholder rows for some pending ones, so that data fills its row
+//!   in without moving the rows below.
 //! * [`point_tone`]: the colour of an item's point and frame dot.
 //! * [`condensed_child_slots`]: where nested children sit in a `Condensed` transcript.
 

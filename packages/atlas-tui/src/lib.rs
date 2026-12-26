@@ -24,6 +24,9 @@
 //! * [`interaction`]: answering permissions' sibling, interactive questions.
 //! * [`keymap`]: actions and keys through the shared keymap registry.
 //! * [`runtime`]: the BMUX terminal program and the client runtime bridge.
+//! * [`copy`]: copying text to the terminal's or desktop's clipboard, or to a file.
+//! * [`theme`]: the semantic styles.
+//! * [`visuals`]: plugin nodes' rich visuals, requested and cached.
 
 pub mod app;
 pub mod bands;
@@ -66,9 +69,13 @@ pub use launch::{AtlasArgs, LaunchError};
 /// It builds its own runtimes, so call it from a thread that is not inside an async runtime.
 ///
 /// # Errors
-/// * Invalid arguments.
-/// * The Bcode daemon cannot be reached or started, or the session cannot be opened.
-/// * Terminal failures.
+/// * Invalid arguments (including a session that is not a session id) or configured Atlas
+///   keybindings.
+/// * The Bcode daemon cannot be reached or started, or a new session cannot be created.
+/// * Runtime or terminal failures.
+///
+/// # Panics
+/// When called from within an async runtime.
 pub fn run(args: &AtlasArgs, client: bcode_client::BcodeClient) -> Result<(), LaunchError> {
     if let Some(path) = &args.path {
         std::env::set_current_dir(path)

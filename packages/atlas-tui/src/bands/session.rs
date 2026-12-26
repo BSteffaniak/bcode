@@ -1,9 +1,9 @@
 //! Session panel renderers for the `Label`, `Card`, `Outline` and `Condensed` bands.
 //!
 //! Each band is a stack of rows, most important first ([`Rows`]): when a panel is smaller
-//! than a band's threshold assumes, the least important rows are the ones left out. Rows whose
-//! tier is pending keep their place with a muted placeholder, so data arriving later fills a
-//! row in rather than moving the rows below it.
+//! than a band's threshold assumes, the least important rows are the ones left out. Some rows
+//! whose tier is pending (details, milestones, the transcript) hold their place with a muted
+//! placeholder; others, such as the last result, appear only once their data arrives.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -36,9 +36,9 @@ pub const CONDENSED_USER_LINES: usize = 3;
 pub const CONDENSED_ASSISTANT_LINES: usize = 4;
 /// Most transcript items a `Condensed` band considers, newest last (a work bound).
 pub const CONDENSED_MAX_ITEMS: usize = 64;
-/// Consecutive finished tool calls folded into one row at `Condensed`.
+/// Fewest consecutive successful tool calls folded into one row at `Condensed`.
 pub const CONDENSED_TOOL_RUN: usize = 3;
-/// Rows of a child's slot inside a `Condensed` transcript.
+/// Fewest rows of a child's slot inside a `Condensed` transcript, when that many are left.
 pub const CHILD_SLOT_ROWS: u64 = 3;
 /// Message previews at `Outline`.
 pub const OUTLINE_PREVIEWS: usize = 3;
@@ -623,7 +623,7 @@ fn item_row<'a>(item: &'a TranscriptViewItem, theme: &AtlasTheme) -> Element<'a>
 /// A child's slot in a `Condensed` transcript: the child drawn as a small card (or a label
 /// when narrow) behind a rail, so the slot is never blank before the nested panel covers it.
 ///
-/// The slot is at least [`CHILD_SLOT_ROWS`] tall and no wider than
+/// Where the rows allow, the slot is at least [`CHILD_SLOT_ROWS`] tall. It is no wider than
 /// [`INLINE_SLOT_ASPECT`] columns per row, the shape the layout gives the nested panel drawn
 /// over it, so that panel fills the slot exactly.
 fn child_slot<'a>(child: &ChildRef<'a>, data: &BandData<'a>) -> impl Component + 'a {

@@ -229,7 +229,7 @@ struct PreviewSink {
     sink: FeedSink,
     /// Set (under the lock) once the live feed delivered a snapshot.
     attached: Arc<Mutex<bool>>,
-    /// The live feed's command channel; closed once the panel is no longer followed.
+    /// The live feed's command channel; closed once the live feed has ended.
     feed: Option<mpsc::UnboundedSender<FeedCommand>>,
 }
 

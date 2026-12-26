@@ -155,6 +155,10 @@ impl Answer {
     }
 
     /// Select choice `index` of the current question (toggling it for multiple choice).
+    ///
+    /// # Panics
+    /// When the choice exists but this answer has no entry for the current question (it was
+    /// made for fewer questions).
     pub fn choose(&mut self, questions: &[Question], index: usize) {
         let Some(question) = questions.get(self.question) else {
             return;
@@ -184,6 +188,9 @@ impl Answer {
     }
 
     /// The question plugin's response payload for this answer.
+    ///
+    /// # Panics
+    /// When this answer has fewer entries than there are `questions`.
     #[must_use]
     pub fn payload(&self, questions: &[Question]) -> Value {
         let answers: Vec<Value> = questions
@@ -207,6 +214,9 @@ impl Answer {
 }
 
 /// The resolution sending a question prompt's answer.
+///
+/// # Panics
+/// When `answer` has fewer entries than there are `questions`.
 #[must_use]
 pub fn answered(questions: &[Question], answer: &Answer) -> ToolExchangeResolution {
     ToolExchangeResolution::Responded {
