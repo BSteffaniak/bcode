@@ -1,0 +1,23 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+
+ ╭ Keys and symbols ────────────────────────────╮
+ │  Answer an agent                           ┃ │
+ │    a          Allow what the agent asks for┃ │
+ │    A          Allow it, now and from now on│ │
+ │    d          Deny it                      │ │
+ │    1…9        Choose an option of a        │ │
+ │  question                                  │ │
+ │                                            │ │
+ │  Machines and agents                       │ │
+ │    m          Write to the agent           │ │
+ │    o          Open the whole session       │ │
+ │    i          Interrupt the agent          │ │
+ │    t          Give a new task…             │ │
+ │    s          Open a shell                 │ │
+ │    c          Create a machine…            │ │
+ │                                              │
+ │   Close                                      │
+ ╰──────────────────────────────────────────────╯

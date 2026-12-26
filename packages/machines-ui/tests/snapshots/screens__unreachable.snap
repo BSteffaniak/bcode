@@ -1,0 +1,24 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut Panel::with(fleet, (120, 20)))"
+---
+ Machines  ! 1 no contact                                                                                        ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers ready
+┌ 1 machine by state ────────────────────────────────────────────┐┌ far ───────────────────────────────────────────────┐
+│needs somebody 1                                                ││ ! no contact  Old work                             │
+│  ! far                                           no contact 4m ││ It does not answer: connection timed out           │
+│    connection timed out · 3h left · fix/old                    ││ claude-code · opus · fix/old · ~/shop              │
+│                                                                ││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
+│                                                                ││ load 41%  memory 37%  disk 35%                     │
+│                                                                ││  Conversation  Work  Load  Machine                 │
+│                                                                ││ It cannot be read now.                             │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││                                                    │
+└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘
+: all actions · ? help · c create · e extend · ␣ mark · / filter · q quit

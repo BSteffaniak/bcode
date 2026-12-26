@@ -1,0 +1,18 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+
+
+
+
+
+ ╭ Delete 1 machine? ───────────────────────────╮
+ │  Disks are deleted too. This cannot be       │
+ │  undone.                                     │
+ │                                              │
+ │  cart                                        │
+ │    ! shop: 2 commits not pushed              │
+ │                                              │
+ │   Leave it   Delete 1 machine                │
+ ╰──────────────────────────────────────────────╯

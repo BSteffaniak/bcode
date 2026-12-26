@@ -1,0 +1,559 @@
+//! A host whose machines and answers are what a test says.
+#![allow(dead_code)]
+
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use bcode_machines_ui::{
+    ComponentTheme, Feed, FeedEvent, FeedState, HostError, HostFuture, HostTask, MachinesHost,
+    MachinesUi, Progress, Response,
+    models::{
+        Abilities, Ability, AgentStatus, Allowance, Ask, AskKind, Checkout, Choice, Choices,
+        Command, Conversation, Doing, Entry, Fleet, Life, MachineKey, MachineStatus, ProviderState,
+        ProviderStatus, Question, Reach, Sample, SessionKey, Speaker, Usage,
+    },
+};
+use bmux_keyboard::parse_key_stroke;
+use bmux_tui::{
+    event::{Event, MouseButton, MouseEvent, MouseEventKind, MouseModifiers},
+    geometry::Point,
+};
+use tokio::sync::{mpsc::Sender, oneshot};
+
+/// The time of every test.
+pub const NOW: u64 = 1_800_000_000;
+
+type Results<T> = Mutex<Vec<Sender<FeedEvent<T>>>>;
+
+/// A command that was given and is not done yet.
+pub struct Given {
+    pub command: Command,
+    pub progress: Progress,
+    pub done: oneshot::Sender<Result<Option<String>, HostError>>,
+}
+
+pub struct FakeHost {
+    pub fleet: Results<Fleet>,
+    pub conversation: Results<Conversation>,
+    pub followed: Mutex<Vec<SessionKey>>,
+    pub given: Mutex<Vec<Given>>,
+    pub opened: Mutex<Vec<String>>,
+    pub choices: Mutex<Choices>,
+    pub losses: Mutex<Result<Vec<String>, HostError>>,
+    pub offline: bool,
+    pub theme: Mutex<(ComponentTheme, u64)>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl FakeHost {
+    pub fn new() -> Self {
+        Self {
+            fleet: Mutex::default(),
+            conversation: Mutex::default(),
+            followed: Mutex::default(),
+            given: Mutex::default(),
+            opened: Mutex::default(),
+            choices: Mutex::new(choices()),
+            losses: Mutex::new(Ok(vec!["shop: 2 commits not pushed".to_owned()])),
+            offline: false,
+            theme: Mutex::new((ComponentTheme::default(), 0)),
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .expect("runtime"),
+        }
+    }
+}
+
+impl MachinesHost for FakeHost {
+    fn theme(&self) -> ComponentTheme {
+        self.theme.lock().unwrap().0
+    }
+
+    fn theme_generation(&self) -> u64 {
+        self.theme.lock().unwrap().1
+    }
+
+    fn now(&self) -> u64 {
+        NOW
+    }
+
+    fn subscribe_fleet(&self) -> Result<Feed<Fleet>, HostError> {
+        if self.offline {
+            return Err(HostError::failed("no daemon answers"));
+        }
+        let (sender, feed) = Feed::channel();
+        self.fleet.lock().unwrap().push(sender);
+        Ok(feed)
+    }
+
+    fn subscribe_conversation(&self, session: SessionKey) -> Result<Feed<Conversation>, HostError> {
+        let (sender, feed) = Feed::channel();
+        self.conversation.lock().unwrap().push(sender);
+        self.followed.lock().unwrap().push(session);
+        Ok(feed)
+    }
+
+    fn refresh(&self) {}
+
+    fn choices(&self) -> HostFuture<Choices> {
+        let choices = self.choices.lock().unwrap().clone();
+        Box::pin(async move { Ok(choices) })
+    }
+
+    fn losses(&self, _machine: MachineKey) -> HostFuture<Vec<String>> {
+        let losses = self.losses.lock().unwrap().clone();
+        Box::pin(async move { losses })
+    }
+
+    fn carry_out(&self, command: Command, progress: Progress) -> HostFuture<Option<String>> {
+        let (done, result) = oneshot::channel();
+        self.given.lock().unwrap().push(Given {
+            command,
+            progress,
+            done,
+        });
+        Box::pin(async move {
+            result
+                .await
+                .unwrap_or_else(|_| Err(HostError::failed("the test ended")))
+        })
+    }
+
+    fn open_session(&self, session: SessionKey) -> HostFuture<Option<String>> {
+        self.opened.lock().unwrap().push(session.session);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn open_shell(&self, machine: MachineKey) -> HostFuture<Option<String>> {
+        self.opened.lock().unwrap().push(machine.id);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn spawn(&self, task: HostTask) {
+        self.runtime.spawn(task);
+    }
+
+    fn request_redraw(&self) {}
+}
+
+/// The panel with what a user does to it.
+pub struct Panel {
+    pub host: Arc<FakeHost>,
+    pub ui: MachinesUi,
+    pub size: (u16, u16),
+    pub start: Instant,
+}
+
+impl Panel {
+    pub fn new(host: FakeHost, size: (u16, u16)) -> Self {
+        let host = Arc::new(host);
+        let ui = MachinesUi::new(host.clone());
+        Self {
+            host,
+            ui,
+            size,
+            start: Instant::now(),
+        }
+    }
+
+    /// The panel with these machines.
+    pub fn with(fleet: Fleet, size: (u16, u16)) -> Self {
+        let mut panel = Self::new(FakeHost::new(), size);
+        panel.show(fleet);
+        panel
+    }
+
+    /// Let tasks of the host finish and take in what they brought.
+    pub fn settle(&mut self) {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(2));
+            self.ui.poll(self.start);
+        }
+    }
+
+    pub fn show(&mut self, fleet: Fleet) {
+        self.publish(FeedEvent::Snapshot(fleet));
+    }
+
+    pub fn publish(&mut self, event: FeedEvent<Fleet>) {
+        for sender in &*self.host.fleet.lock().unwrap() {
+            sender.try_send(event.clone()).expect("the feed has room");
+        }
+        self.settle();
+    }
+
+    pub fn go_offline(&mut self) {
+        self.publish(FeedEvent::State(FeedState::Stale {
+            reason: "the daemon is gone".to_owned(),
+        }));
+    }
+
+    /// Show this in the conversation that is followed now.
+    pub fn say(&mut self, conversation: Conversation) {
+        let sender = self
+            .host
+            .conversation
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a conversation is followed");
+        sender
+            .try_send(FeedEvent::Snapshot(conversation))
+            .expect("the feed has room");
+        self.settle();
+    }
+
+    pub fn lines(&mut self) -> Vec<String> {
+        bcode_machines_ui::run::render_text(&mut self.ui, self.size.0, self.size.1, self.start)
+    }
+
+    pub fn text(&mut self) -> String {
+        self.lines().join("\n")
+    }
+
+    /// Press these keys, separated by spaces.
+    pub fn keys(&mut self, keys: &str) -> Response {
+        let mut response = Response::default();
+        for key in keys.split_whitespace() {
+            let stroke = parse_key_stroke(key).expect("a key");
+            response = self.ui.handle_event(&Event::Key(stroke), self.start);
+        }
+        self.settle();
+        response
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.ui
+            .handle_event(&Event::Paste(text.to_owned()), self.start);
+        self.settle();
+    }
+
+    /// Where a text is on the screen now.
+    pub fn find(&mut self, text: &str) -> Option<Point> {
+        self.lines().iter().enumerate().find_map(|(row, line)| {
+            let at = line.find(text)?;
+            Some(Point::new(
+                u16::try_from(bmux_tui::text_width::display_width(&line[..at])).ok()?,
+                u16::try_from(row).ok()?,
+            ))
+        })
+    }
+
+    pub fn mouse(&mut self, kind: MouseEventKind, position: Point) -> Response {
+        let response = self.ui.handle_event(
+            &Event::Mouse(MouseEvent {
+                kind,
+                position,
+                modifiers: MouseModifiers::default(),
+            }),
+            self.start,
+        );
+        self.settle();
+        response
+    }
+
+    /// Click on the first place with this text.
+    pub fn click(&mut self, text: &str) {
+        let screen = self.text();
+        let at = self
+            .find(text)
+            .unwrap_or_else(|| panic!("no {text:?} in\n{screen}"));
+        self.click_at(at);
+    }
+
+    /// Click on the last place with this text.
+    pub fn click_last(&mut self, text: &str) {
+        let lines = self.lines();
+        let at = lines.iter().enumerate().rev().find_map(|(row, line)| {
+            let at = line.rfind(text)?;
+            Some(Point::new(
+                u16::try_from(bmux_tui::text_width::display_width(&line[..at])).ok()?,
+                u16::try_from(row).ok()?,
+            ))
+        });
+        self.click_at(at.unwrap_or_else(|| panic!("no {text:?} in\n{}", lines.join("\n"))));
+    }
+
+    pub fn click_at(&mut self, at: Point) {
+        self.lines();
+        self.mouse(MouseEventKind::Down(MouseButton::Left), at);
+        self.lines();
+        self.mouse(MouseEventKind::Up(MouseButton::Left), at);
+    }
+
+    /// Everything that was given since the last call.
+    pub fn given(&self) -> Vec<Given> {
+        std::mem::take(&mut *self.host.given.lock().unwrap())
+    }
+
+    pub fn commands(&self) -> Vec<Command> {
+        self.given()
+            .into_iter()
+            .map(|given| given.command)
+            .collect()
+    }
+}
+
+pub fn choices() -> Choices {
+    Choices {
+        providers: vec![Choice::plain("boat"), Choice::plain("github")],
+        profiles: vec![Choice::plain("rust"), Choice::plain("web")],
+        usual_profile: Some("rust".to_owned()),
+        layers: ["docker", "rust", "node"]
+            .map(|layer| Choice::plain(layer).about(format!("installs {layer}")))
+            .to_vec(),
+        harnesses: vec![Choice::plain("claude-code"), Choice::plain("codex")],
+    }
+}
+
+pub fn key(provider: &str, id: &str) -> MachineKey {
+    MachineKey {
+        provider: provider.to_owned(),
+        id: id.to_owned(),
+    }
+}
+
+/// A running machine without an agent.
+pub fn machine(name: &str) -> MachineStatus {
+    MachineStatus {
+        key: key("boat", name),
+        name: name.to_owned(),
+        size: Some("4 cpu".to_owned()),
+        profile: Some("rust".to_owned()),
+        layers: vec!["rust".to_owned(), "docker".to_owned()],
+        repository: Some("example/shop".to_owned()),
+        stops_at: Some(NOW + 3 * 3_600 + 1_200),
+        reach: Reach::Reached,
+        usage: Some(usage(35)),
+        history: (0..20)
+            .map(|step| Sample {
+                at: NOW - 1_200 + step * 60,
+                load: u32::try_from(20 + (step * 13) % 60).unwrap(),
+                memory: u8::try_from(30 + step).unwrap(),
+                disk: 35,
+            })
+            .collect(),
+        ..MachineStatus::default()
+    }
+}
+
+pub const fn usage(disk: u64) -> Usage {
+    Usage {
+        disk_used: disk << 30,
+        disk_total: 100 << 30,
+        memory_used: 3 << 30,
+        memory_total: 8 << 30,
+        load: 41,
+    }
+}
+
+pub fn agent(id: &str, title: &str, doing: Doing) -> AgentStatus {
+    AgentStatus {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        harness: Some("claude-code".to_owned()),
+        model: Some("opus".to_owned()),
+        directory: Some("~/shop".to_owned()),
+        branch: Some(format!("fix/{id}")),
+        doing,
+        activity: None,
+        since: Some(NOW - 240),
+        asks: Vec::new(),
+    }
+}
+
+pub fn permission(id: &str) -> Ask {
+    Ask {
+        id: id.to_owned(),
+        kind: AskKind::Permission {
+            tool: "shell".to_owned(),
+            detail: "cargo publish --dry-run --package shop-cart".to_owned(),
+            can_remember: true,
+        },
+    }
+}
+
+pub fn question(id: &str) -> Ask {
+    Ask {
+        id: id.to_owned(),
+        kind: AskKind::Questions {
+            questions: vec![
+                Question {
+                    text: "Which database should the tests use?".to_owned(),
+                    options: vec![
+                        Choice::plain("SQLite").about("fast and in memory"),
+                        Choice::plain("Postgres").about("as in production"),
+                    ],
+                    several: false,
+                    free: true,
+                },
+                Question {
+                    text: "Which checks should run?".to_owned(),
+                    options: ["fmt", "clippy", "tests"].map(Choice::plain).to_vec(),
+                    several: true,
+                    free: false,
+                },
+            ],
+        },
+    }
+}
+
+/// What can be done with computers that are only listed.
+pub fn computers() -> Abilities {
+    let why = "it is a computer of your own";
+    Abilities {
+        missing: [
+            Ability::Create,
+            Ability::Start,
+            Ability::Stop,
+            Ability::Extend,
+        ]
+        .map(|ability| (ability, why.to_owned()))
+        .into(),
+        ..Abilities::default()
+    }
+}
+
+pub fn providers() -> Vec<ProviderStatus> {
+    vec![
+        ProviderStatus {
+            id: "boat".to_owned(),
+            name: "boat.dev".to_owned(),
+            state: ProviderState::Ready,
+            abilities: Abilities::default(),
+            existing: false,
+            allowance: Some(Allowance {
+                left: 38.5,
+                unit: "hours".to_owned(),
+                per_hour: Some(5.0),
+                lasts: Some(7.7),
+                renews_at: None,
+            }),
+        },
+        ProviderStatus {
+            id: "github".to_owned(),
+            name: "GitHub Actions".to_owned(),
+            state: ProviderState::NotSetUp("run `gh auth login`".to_owned()),
+            abilities: Abilities::default(),
+            existing: false,
+            allowance: None,
+        },
+        ProviderStatus {
+            id: "ssh".to_owned(),
+            name: "Your computers".to_owned(),
+            state: ProviderState::Ready,
+            abilities: computers(),
+            existing: true,
+            allowance: None,
+        },
+    ]
+}
+
+pub fn fleet(machines: Vec<MachineStatus>) -> Fleet {
+    Fleet {
+        machines,
+        providers: providers(),
+        observed_at: NOW,
+    }
+}
+
+/// Machines in every state.
+pub fn many() -> Fleet {
+    let with = |name: &str, agents: Vec<AgentStatus>| MachineStatus {
+        agents,
+        ..machine(name)
+    };
+    let mut asking = agent("cart", "Fix the cart total", Doing::NeedsAnswer);
+    asking.asks = vec![permission("p1")];
+    let mut deciding = agent("tests", "Speed up the tests", Doing::NeedsAnswer);
+    deciding.asks = vec![question("q1")];
+    let mut failed = agent("login", "Repair the login page", Doing::Failed);
+    failed.activity = Some("the model is overloaded".to_owned());
+    let mut works = agent("search", "Add a search field", Doing::Working);
+    works.activity = Some("Edit src/search.rs".to_owned());
+    let mut silent = agent("docs", "Write the guide", Doing::Silent);
+    silent.since = Some(NOW - 1_500);
+    silent.activity = Some("cargo doc".to_owned());
+    let mut full = with("search", vec![works.clone()]);
+    full.usage = Some(usage(93));
+    full.checkouts = vec![
+        Checkout {
+            path: "shop".to_owned(),
+            branch: Some("fix/search".to_owned()),
+            changed: 3,
+            unpushed: 1,
+            stashes: 0,
+            pull_request: Some(12),
+        },
+        Checkout {
+            path: "notes".to_owned(),
+            branch: Some("main".to_owned()),
+            ..Checkout::default()
+        },
+    ];
+    let mut far = with("far", vec![agent("old", "Old work", Doing::Working)]);
+    far.reach = Reach::Unreachable("connection timed out".to_owned());
+    let mut own = with("tower", Vec::new());
+    own.key = key("ssh", "tower");
+    own.existing = true;
+    own.stops_at = None;
+    let mut off = machine("archive");
+    off.life = Life::Stopped;
+    off.reach = Reach::Unasked;
+    off.usage = None;
+    off.history = Vec::new();
+    let mut starting = machine("fresh");
+    starting.life = Life::Starting;
+    starting.detail = Some("its disk arrives".to_owned());
+    fleet(vec![
+        off,
+        full,
+        with("cart", vec![asking]),
+        with("login", vec![failed]),
+        own,
+        with(
+            "duo",
+            vec![agent("done", "Review the API", Doing::Finished), works],
+        ),
+        starting,
+        with("tests", vec![deciding]),
+        with("docs", vec![silent]),
+        far,
+    ])
+}
+
+pub fn talk() -> Conversation {
+    let entry = |at, speaker, text: &str| Entry {
+        at: Some(at),
+        speaker,
+        text: text.to_owned(),
+    };
+    Conversation {
+        entries: vec![
+            entry(
+                NOW - 900,
+                Speaker::Person,
+                "Please fix the total of the cart.",
+            ),
+            entry(
+                NOW - 890,
+                Speaker::Agent,
+                "The total rounds each line. I will sum first and round once at the end, as the \
+                 invoice does.",
+            ),
+            entry(NOW - 880, Speaker::Tool, "Read src/cart.rs"),
+            entry(NOW - 870, Speaker::Tool, "Edit src/cart.rs"),
+            entry(NOW - 860, Speaker::Problem, "cargo test: 1 failed"),
+            entry(
+                NOW - 850,
+                Speaker::Agent,
+                "One test expected the old rounding.\n\nI corrected it.",
+            ),
+        ],
+        earlier: true,
+    }
+}

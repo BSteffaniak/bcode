@@ -1,0 +1,20 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut Panel::new(host, (100, 16)))"
+---
+ Machines                                                                                 ✗ offline
+
+
+
+
+                                      Bcode cannot be reached
+
+                                         no daemon answers
+
+                                            r  try again
+
+
+
+
+
+: all actions · ? help · / filter · q quit

@@ -1,0 +1,23 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+
+ ╭ Create a machine ────────────────────────────╮
+ │  Name *                                    ┃ │
+ │  ┌────────────────────────────────────────┐┃ │
+ │  │ What you call it                       │┃ │
+ │  └────────────────────────────────────────┘┃ │
+ │    Profile                                 ┃ │
+ │     rust   web                             ┃ │
+ │    Provider                                ┃ │
+ │     as configured   boat   github          │ │
+ │  Hours                                     │ │
+ │  ┌────────────────────────────────────────┐│ │
+ │  │ Until it stops by itself. Empty: as co ││ │
+ │  └────────────────────────────────────────┘│ │
+ │  Task                                      │ │
+ │  ┌────────────────────────────────────────┐│ │
+ │                                              │
+ │   Create   Leave                             │
+ ╰──────────────────────────────────────────────╯

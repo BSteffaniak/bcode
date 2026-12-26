@@ -1,0 +1,44 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut cart((width, height)))"
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1                                  ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ 10 machines by state ─────────────────────────────────────────────────────┐┌ cart ───────────────────────────────────────────────────────┐
+│  Machine           State       Now                        For  Left  Disk ││ ? needs you  Fix the cart total                             │
+│needs somebody 6                                                           ││ claude-code · opus · fix/cart · ~/shop                      │
+│  ? cart            needs you   shell: cargo publish --d…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                   │
+│  ? tests           needs you   Which database should th…   4m    3h       ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%   │
+│  ✗ login           failed      the model is overloaded     4m    3h       ││ ╭──────────────────────────────────────────────────────────╮│
+│  ! far             no contact  connection timed out        4m    3h       ││ │ ? May it use shell?                                      ││
+│  ◌ docs            silent      cargo doc                  25m    3h       ││ │ cargo publish --dry-run --package shop-cart              ││
+│  ✓ duo             finished    2 agents                          3h       ││ │  Allow a   Always A   Deny d                             ││
+│    ✓ Review the …  finished                                4m             ││ ╰──────────────────────────────────────────────────────────╯│
+│    ● Add a searc…  working     Edit src/search.rs          4m             ││  Conversation  Work  Load  Machine                          │
+│                                                                           ││ Earlier: o opens the whole session                          │
+│working 1                                                                  ││ › Please fix the total of the cart.                         │
+│  ● search          working     Edit src/search.rs          4m    3h   93% ││                                                             │
+│                                                                           ││ ● The total rounds each line. I will sum first and round    │
+│at rest 3                                                                  ││   once at the end, as the invoice does.                     │
+│  ◐ fresh           changing    its disk arrives                  3h       ││                                                             │
+│  ○ tower           idle        ready for a task                           ││ ▸ Read src/cart.rs                                          │
+│  ■ archive         stopped     off, its disk is kept                      ││ ▸ Edit src/cart.rs                                          │
+│                                                                           ││                                                             │
+│                                                                           ││ ✗ cargo test: 1 failed                                      │
+│                                                                           ││                                                             │
+│                                                                           ││ ● One test expected the old rounding.                       │
+│                                                                           ││                                                             │
+│                                                                           ││   I corrected it.                                           │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││ ┌──────────────────────────────────────────────────────────┐│
+│                                                                           ││ │ Write to the agent (m)                                   ││
+│                                                                           ││ └──────────────────────────────────────────────────────────┘│
+└───────────────────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘
+: all actions · ? help · a allow · d deny · m write · o open · t task · c create · i interrupt · e extend · ␣ mark · / filter · q quit

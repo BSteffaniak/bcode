@@ -1,0 +1,28 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut Panel::with(nowhere, (100, 24)))"
+---
+ Machines                                                                                    ● live
+ Your computers ready
+
+
+
+
+
+                                        No provider is ready
+
+                                   Set up one of these to begin:
+
+                                     boat.dev  run `boat login`
+                                  GitHub Actions  run `boat login`
+
+                                Or use a computer you already have:
+                                    bcode machine add user@host
+
+                                           r  look again
+
+
+
+
+
+: all actions · ? help · / filter · q quit

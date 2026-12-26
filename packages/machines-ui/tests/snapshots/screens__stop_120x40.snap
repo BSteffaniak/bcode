@@ -1,0 +1,28 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                      ╭ Stop 1 machine? ─────────────────────────────────────────────────────────╮
+                      │  Disks are kept, but agents are interrupted:                             │
+                      │                                                                          │
+                      │  cart                                                                    │
+                      │    ! “Fix the cart total” is not done                                    │
+                      │                                                                          │
+                      │   Leave it   Stop                                                        │
+                      ╰──────────────────────────────────────────────────────────────────────────╯

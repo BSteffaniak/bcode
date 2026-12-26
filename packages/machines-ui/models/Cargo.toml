@@ -1,0 +1,18 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "State of remote machines and their agents, as the machines control panel shows it"
+edition     = { workspace = true }
+keywords    = ["bcode", "machine"]
+license     = { workspace = true }
+name        = "bcode_machines_ui_models"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+serde = { workspace = true, features = ["derive", "std"] }
+
+[features]
+default          = []
+fail-on-warnings = []

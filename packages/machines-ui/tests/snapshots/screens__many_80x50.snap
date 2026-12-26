@@ -1,0 +1,54 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut cart((width, height)))"
+---
+ Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                            ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ 10 machines by state ────────────────────────────────────────────────────────┐
+│  Machine            State       Now                          For  Left  Disk │
+│needs somebody 6                                                              │
+│  ? cart             needs you   shell: cargo publish --dry…   4m    3h       │
+│  ? tests            needs you   Which database should the …   4m    3h       │
+│  ✗ login            failed      the model is overloaded       4m    3h       │
+│  ! far              no contact  connection timed out          4m    3h       │
+│  ◌ docs             silent      cargo doc                    25m    3h       │
+│  ✓ duo              finished    2 agents                            3h       │
+│    ✓ Review the A…  finished                                  4m             │
+│    ● Add a search…  working     Edit src/search.rs            4m             │
+│                                                                              │
+│working 1                                                                     │
+│  ● search           working     Edit src/search.rs            4m    3h   93% │
+│                                                                              │
+│at rest 3                                                                     │
+│  ◐ fresh            changing    its disk arrives                    3h       │
+│  ○ tower            idle        ready for a task                             │
+│  ■ archive          stopped     off, its disk is kept                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ cart ────────────────────────────────────────────────────────────────────────┐
+│ ? needs you  Fix the cart total                                              │
+│ claude-code · opus · fix/cart · ~/shop                                       │
+│ boat.dev · rust · 4 cpu · stops in 3h 20m                                    │
+│ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%                    │
+│ ╭───────────────────────────────────────────────────────────────────────────╮│
+│ │ ? May it use shell?                                                       ││
+│ │ cargo publish --dry-run --package shop-cart                               ││
+│ │  Allow a   Always A   Deny d                                              ││
+│ ╰───────────────────────────────────────────────────────────────────────────╯│
+│  Conversation  Work  Load  Machine                                           │
+│                                                                             ││
+│ ▸ Read src/cart.rs                                                          ││
+│ ▸ Edit src/cart.rs                                                          ││
+│                                                                             ││
+│ ✗ cargo test: 1 failed                                                      ┃│
+│                                                                             ┃│
+│ ● One test expected the old rounding.                                       ┃│
+│                                                                             ┃│
+│   I corrected it.                                                           ┃│
+│ ┌───────────────────────────────────────────────────────────────────────────┐│
+│ │ Write to the agent (m)                                                    ││
+│ └───────────────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────┘
+: all actions · ? help · a allow · d deny · m write · o open · t task · c creat…

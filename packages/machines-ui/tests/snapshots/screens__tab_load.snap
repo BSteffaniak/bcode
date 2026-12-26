@@ -1,0 +1,40 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1                                  ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ 10 machines by state ─────────────────────────────────────────────────────┐┌ search ─────────────────────────────────────────────────────┐
+│  Machine           State       Now                        For  Left  Disk ││ ● working  Add a search field                               │
+│needs somebody 6                                                           ││ claude-code · opus · fix/search · ~/shop                    │
+│  ? cart            needs you   shell: cargo publish --d…   4m    3h       ││ boat.dev · rust · 4 cpu · stops in 3h 20m                   │
+│  ? tests           needs you   Which database should th…   4m    3h       ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 93%   │
+│  ✗ login           failed      the model is overloaded     4m    3h       ││  Conversation  Work 1  Load  Machine                        │
+│  ! far             no contact  connection timed out        4m    3h       ││ Load  41% of its processors                                 │
+│  ◌ docs            silent      cargo doc                  25m    3h       ││ 100% ┤                         ⡀                            │
+│  ✓ duo             finished    2 agents                          3h       ││      │      ⢀⣀⠤⠔⠚⠱⣀      ⢀⣀⠤⠒⠚⠉⠑⣄     ⣀⡠⠴⠒⠢⡀       ⣀⡤⠤⠒⠉⠲⡀  │
+│    ✓ Review the …  finished                                4m             ││      │ ⣀⡠⠔⠒⠉⠉     ⠈⠦⣀⠤⠔⠒⠉⠁      ⠈⢢⠤⠖⠒⠉     ⠑⢆⣀⣠⠤⠒⠊⠉      ⠘⢆ │
+│    ● Add a searc…  working     Edit src/search.rs          4m             ││   0% ┤⠉                                     ⠈               │
+│                                                                           ││      └┬───────────────────────────────────────────────────┬ │
+│working 1                                                                  ││    19m ago                                              now │
+│  ● search          working     Edit src/search.rs          4m    3h   93% ││ Memory  37%, 3G of 8G                                       │
+│                                                                           ││ 100% ┤                                                      │
+│at rest 3                                                                  ││      │                                                      │
+│  ◐ fresh           changing    its disk arrives                  3h       ││      │⡠⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠔⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉ │
+│  ○ tower           idle        ready for a task                           ││   0% ┤                                                      │
+│  ■ archive         stopped     off, its disk is kept                      ││      └┬───────────────────────────────────────────────────┬ │
+│                                                                           ││    19m ago                                              now │
+│                                                                           ││ Disk  93%, 93G of 100G                                      │
+│                                                                           ││ 100% ┤                                                      │
+│                                                                           ││      │                                                      │
+│                                                                           ││      │⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤ │
+│                                                                           ││   0% ┤                                                      │
+│                                                                           ││      └┬───────────────────────────────────────────────────┬ │
+│                                                                           ││    19m ago                                              now │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+│                                                                           ││                                                             │
+└───────────────────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘
+: all actions · ? help · m write · o open · t task · c create · i interrupt · e extend · ␣ mark · / filter · q quit

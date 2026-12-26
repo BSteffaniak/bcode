@@ -1,0 +1,28 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                            ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+ ? needs you  Fix the cart total
+ claude-code · opus · fix/cart · ~/shop
+ boat.dev · rust · 4 cpu · stops in 3h 20m
+ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%
+ ╭─────────────────────────────────────────────────────────────────────────────╮
+ │ ? May it use shell?                                                         │
+ │ cargo publish --dry-run --package shop-cart                                 │
+ │  Allow a   Always A   Deny d                                                │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+  Conversation  Work  Load  Machine
+ ▸ Read src/cart.rs                                                            │
+ ▸ Edit src/cart.rs                                                            │
+                                                                               │
+ ✗ cargo test: 1 failed                                                        │
+                                                                               ┃
+ ● One test expected the old rounding.                                         ┃
+                                                                               ┃
+   I corrected it.                                                             ┃
+ ┌─────────────────────────────────────────────────────────────────────────────┐
+ │ Write to the agent (m)                                                      │
+ └─────────────────────────────────────────────────────────────────────────────┘
+: all actions · ? help · a allow · d deny · esc back · m write · o open · t tas…

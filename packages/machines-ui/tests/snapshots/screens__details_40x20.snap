@@ -1,0 +1,24 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1
+ boat.dev 38h left, lasts 7.7h  │  Your…
+ ? needs you  Fix the cart total
+ claude-code · opus · fix/cart · ~/shop
+ boat.dev · rust · 4 cpu · stops in 3h …
+ load 41%  memory 37%  disk 35%
+ ╭─────────────────────────────────────╮
+ │ ? May it use shell?                 │
+ │ cargo publish --dry-run --package   │
+ │ shop-cart                           │
+ │  Allow a   Always A   Deny d        │
+ ╰─────────────────────────────────────╯
+  Conversation  Work  Load  Machine
+ ● One test expected the old rounding. │
+                                       │
+   I corrected it.                     ┃
+ ┌─────────────────────────────────────┐
+ │ Write to the agent (m)              │
+ └─────────────────────────────────────┘
+: all actions · ? help · a allow · d de…

@@ -1,0 +1,313 @@
+//! What is drawn, composed from BMUX's components.
+//!
+//! [`Frame`] owns the content of one frame, which the components of [`tree`] borrow. The tree is
+//! laid out once, and that layout is kept: what is drawn, where clicks go and what the pointer
+//! does to a component all come from it.
+mod detail;
+mod dialog;
+mod frame;
+mod list;
+mod scroll;
+
+use std::cell::Cell;
+
+use bcode_machines_ui_models::Standing;
+use bmux_tui::{
+    component::{
+        Component, ComponentRevision, Constraints, Element, EventCx, LayoutCx, LayoutNode,
+    },
+    composition::{Column, Flex, HitArea, Overlay, Row, SizeBox, Surface, TextBlock},
+    event::{Event, EventOutcome},
+    focus::FocusScopeId,
+    paint::PaintCx,
+    text::{Line, Span, Text, TextWrap},
+};
+use bmux_tui_components::{
+    button::{ButtonComponent, ButtonState},
+    key_hint_bar::{KeyHintBarComponent, KeyHintBarPolicy},
+    panel_layout::{PanelChrome, PanelFeatures, PanelKeymap, PanelLayoutComponent},
+};
+
+pub use frame::Frame;
+pub use scroll::Place;
+
+use crate::{
+    app::{MachinesUi, Pane},
+    keymap::Action,
+    styles::Styles,
+};
+
+/// The list as a table.
+pub const TABLE: &str = "machines.table";
+/// The list with two lines for each machine, where a table has no room.
+pub const LIST: &str = "machines.list";
+/// Cells before the state of a machine, where it is marked.
+pub const MARK_WIDTH: u16 = 2;
+
+/// How the list and the details share the screen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Arrangement {
+    /// Beside each other.
+    Beside,
+    /// The details below the list.
+    Below,
+    /// One at a time.
+    Single,
+}
+
+impl Arrangement {
+    /// Fewest columns for both beside each other.
+    pub const SIDE_BY_SIDE: u16 = 100;
+    /// Fewest rows for both beside each other.
+    const BESIDE_ROWS: u16 = 14;
+    /// Fewest columns and rows for one below the other.
+    const BELOW: (u16, u16) = (56, 34);
+
+    pub const fn of(width: u16, height: u16) -> Self {
+        if width >= Self::SIDE_BY_SIDE && height >= Self::BESIDE_ROWS {
+            Self::Beside
+        } else if width >= Self::BELOW.0 && width < Self::SIDE_BY_SIDE && height >= Self::BELOW.1 {
+            Self::Below
+        } else {
+            Self::Single
+        }
+    }
+}
+
+/// What a press on a part of the screen does.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Click {
+    /// Show only machines in this state, or all again.
+    Only(Standing),
+    Filter,
+    Composer,
+    Act(Action),
+    /// Choose this option of the question.
+    Option(usize),
+    SendMarked,
+    /// Cancel or forget this operation.
+    End(u64),
+    /// Go to this field of the form.
+    Field(usize),
+    /// Choose this option of a field, or do not any more.
+    Toggle(usize, usize),
+    Submit,
+    Agree,
+    Close,
+}
+
+/// A component that depends on the width it gets.
+///
+/// It takes exactly the width that is offered, so that the same component is made again from the
+/// width in the layout.
+pub struct ByWidth<F>(pub F);
+
+impl<'a, F: Fn(u64) -> Element<'a>> Component for ByWidth<F> {
+    fn revision(&self) -> ComponentRevision {
+        ComponentRevision::default()
+    }
+
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        let width = constraints.max_width();
+        (self.0)(width).layout(
+            Constraints::new(
+                width,
+                width,
+                constraints.min_height(),
+                constraints.max_height(),
+            ),
+            cx,
+        )
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        (self.0)(layout.size.width).paint(layout, cx);
+    }
+
+    fn event(&self, event: &Event, layout: &LayoutNode, cx: &mut EventCx<'_>) -> EventOutcome {
+        (self.0)(layout.size.width).event(event, layout, cx)
+    }
+}
+
+/// One line that ends with an ellipsis where it does not fit.
+pub fn one_line<'a>(line: Line) -> Element<'a> {
+    Element::new(ByWidth(move |width| {
+        let line = line.truncate(usize::try_from(width).unwrap_or(usize::MAX));
+        Element::new(
+            SizeBox::new(TextBlock::new(Text::from_lines(vec![line])).wrap(TextWrap::None))
+                .height(1),
+        )
+    }))
+}
+
+/// Lines that wrap between words.
+pub fn wrapped<'a>(lines: Vec<Line>) -> Element<'a> {
+    Element::new(TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::Word))
+}
+
+/// Text that wraps between words, in one style.
+pub fn paragraph<'a>(text: &str, style: bmux_tui::style::Style) -> Element<'a> {
+    wrapped(
+        text.lines()
+            .map(|line| Line::from_spans(vec![Span::styled(line, style)]))
+            .collect(),
+    )
+}
+
+/// A button that something is done with.
+#[derive(Debug)]
+pub struct ButtonView {
+    pub id: String,
+    pub label: String,
+    /// Which of the states of buttons is its.
+    pub state: usize,
+    /// Whether it has the keyboard.
+    pub focused: bool,
+}
+
+pub fn button<'a>(ui: &'a MachinesUi, view: &'a ButtonView) -> Element<'a> {
+    let state: &'a Cell<ButtonState> = &ui.buttons[view.state];
+    let mut current = state.get();
+    current.set_focused(view.focused);
+    state.set(current);
+    Element::new(HitArea::new(
+        view.id.clone(),
+        ButtonComponent::new(format!("{}.button", view.id), &view.label, state)
+            .filled()
+            .padding(1, 1)
+            .styles(ui.styles.button),
+    ))
+}
+
+/// Buttons beside each other, or below each other where they do not fit.
+pub fn buttons<'a>(ui: &'a MachinesUi, views: &'a [ButtonView]) -> Element<'a> {
+    Element::new(ByWidth(move |width| {
+        let parts: Vec<_> = views.iter().map(|view| button(ui, view)).collect();
+        let needed: u64 = parts
+            .iter()
+            .map(|part| {
+                part.layout(
+                    Constraints::new(0, width, 0, Some(1)),
+                    &mut LayoutCx::default(),
+                )
+                .size
+                .width
+                    + 1
+            })
+            .sum();
+        if needed <= width + 1 {
+            let row = parts
+                .into_iter()
+                .fold(Row::new().gap(1), Row::child_element);
+            Element::new(SizeBox::new(row).height(1))
+        } else {
+            Element::new(parts.into_iter().fold(Column::new(), Column::child_element))
+        }
+    }))
+}
+
+/// The number of machines in each state, and what the providers still have.
+fn header<'a>(frame: &'a Frame<'a>) -> Element<'a> {
+    let chips = ByWidth(move |width| {
+        let width = usize::try_from(width).unwrap_or(usize::MAX);
+        // Which states are told in words too.
+        let row = |words: &dyn Fn(&frame::Chip) -> bool, title: bool| {
+            let mut parts: Vec<(Option<&str>, Line)> = Vec::new();
+            if title {
+                parts.push((None, frame.title.clone()));
+            }
+            for chip in &frame.chips {
+                let line = if words(chip) {
+                    &chip.full
+                } else {
+                    &chip.compact
+                };
+                parts.push((Some(&chip.id), line.clone()));
+            }
+            parts
+        };
+        let status = frame.status.width() + 1;
+        let needed = |parts: &[(Option<&str>, Line)]| -> usize {
+            parts.iter().map(|(_, line)| line.width() + 1).sum()
+        };
+        // The words go first, then the title, and then what the feed says when all is well.
+        let parts = [row(&|_| true, true), row(&|chip| chip.urgent, true)]
+            .into_iter()
+            .chain([row(&|_| false, true), row(&|_| false, false)])
+            .find(|parts| needed(parts) + status <= width)
+            .unwrap_or_else(|| row(&|_| false, false));
+        let shows_status = needed(&parts) + status <= width;
+        let mut line = Row::new().gap(1);
+        for (id, text) in parts {
+            let text = TextBlock::new(Text::from_lines(vec![text])).wrap(TextWrap::None);
+            line = match id {
+                Some(id) => line.child(HitArea::new(id.to_owned(), text)),
+                None => line.child(text),
+            };
+        }
+        line = line.flex(Flex::new(1, TextBlock::new(Text::raw(""))));
+        if shows_status {
+            line = line.child(
+                TextBlock::new(Text::from_lines(vec![frame.status.clone()])).wrap(TextWrap::None),
+            );
+        }
+        Element::new(SizeBox::new(line).height(1))
+    });
+    let mut column = Column::new().child(chips);
+    if let Some(providers) = &frame.providers {
+        column = column.child_element(one_line(providers.clone()));
+    }
+    Element::new(column)
+}
+
+fn body<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> Element<'a> {
+    let panels = PanelLayoutComponent::new("machines.panels", &ui.panels)
+        .features(
+            PanelFeatures::layout_only()
+                .resize(true)
+                .maximize(true)
+                .double_click_maximize(true)
+                .click_to_focus(true),
+        )
+        .chrome(PanelChrome::from(ui.styles.theme))
+        .keymap(PanelKeymap::empty())
+        .panel(Pane::List, list::pane(ui, frame))
+        .panel(Pane::Detail, detail::pane(ui, frame));
+    Element::new(panels)
+}
+
+/// Everything on the screen.
+pub fn tree<'a>(ui: &'a MachinesUi, frame: &'a Frame<'a>) -> Element<'a> {
+    let Styles { theme, hints, .. } = &ui.styles;
+    let surface = |child: Element<'a>| {
+        Element::new(
+            Surface::from_element(child)
+                .background(theme.canvas)
+                .content_style(theme.text),
+        )
+    };
+    if frame.too_small {
+        return surface(paragraph("Make the terminal larger", ui.styles.muted()));
+    }
+    let mut screen = Column::new()
+        .child_element(header(frame))
+        .flex(Flex::from_element(1, body(ui, frame)));
+    if let Some(toast) = &frame.toast {
+        screen = screen.child_element(one_line(toast.clone()));
+    }
+    screen = screen.child(
+        SizeBox::new(
+            KeyHintBarComponent::new("machines.hints", &frame.hints)
+                .policy(KeyHintBarPolicy::compact())
+                .styles(*hints),
+        )
+        .height(1),
+    );
+    let screen = surface(Element::new(screen));
+    match dialog::dialog(ui, frame, frame.size) {
+        Some(dialog) => Element::new(
+            Overlay::from_element(screen, dialog).modal(FocusScopeId::new("machines.dialog")),
+        ),
+        None => screen,
+    }
+}

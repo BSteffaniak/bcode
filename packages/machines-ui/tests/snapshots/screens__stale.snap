@@ -1,0 +1,34 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut stale)
+---
+ Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                              ! offline, as of <1m ago
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ 10 machines by state ───────────────────────────────┐┌ cart ─────────────────────────────────────┐
+│needs somebody 6                                    ┃││ ? needs you  Fix the cart total           │
+│  ? cart                               needs you 4m ┃││ claude-code · opus · fix/cart · ~/shop    │
+│    shell: cargo publish --dry-run --package shop-c…┃││ boat.dev · rust · 4 cpu · stops in 3h 20m │
+│  ? tests                              needs you 4m ┃││ load 41%  memory 37%  disk 35%            │
+│    Which database should the tests use? · 3h left …┃││ ╭────────────────────────────────────────╮│
+│  ✗ login                                 failed 4m ┃││ │ ? May it use shell?                    ││
+│    the model is overloaded · 3h left · fix/login   ┃││ │ cargo publish --dry-run --package      ││
+│  ! far                               no contact 4m ┃││ │ shop-cart                              ││
+│    connection timed out · 3h left · fix/old        ┃││ │  Allow a   Always A   Deny d           ││
+│  ◌ docs                                 silent 25m ┃││ ╰────────────────────────────────────────╯│
+│    cargo doc · 3h left · fix/docs                  ┃││  Conversation  Work  Load  Machine        │
+│  ✓ duo                                    finished ┃││   first and round once at the end, as the││
+│    2 agents · 3h left                              ┃││   invoice does.                          ││
+│    ✓ Review the API                    finished 4m ┃││                                          ││
+│    fix/done                                        ┃││ ▸ Read src/cart.rs                       ┃│
+│    ● Add a search field                 working 4m ┃││ ▸ Edit src/cart.rs                       ┃│
+│    Edit src/search.rs · fix/search                 ┃││                                          ┃│
+│working 1                                           ┃││ ✗ cargo test: 1 failed                   ┃│
+│  ● search                               working 4m ┃││                                          ┃│
+│    Edit src/search.rs · 3h left · 93% · fix/search ┃││ ● One test expected the old rounding.    ┃│
+│at rest 3                                           ┃││                                          ┃│
+│  ◐ fresh                                  changing ┃││   I corrected it.                        ┃│
+│    its disk arrives · 3h left                      ┃││ ┌────────────────────────────────────────┐│
+│  ○ tower                                      idle │││ │ Write to the agent (m)                 ││
+│    ready for a task                                │││ └────────────────────────────────────────┘│
+└─────────────────────────────────────────────────────┘└───────────────────────────────────────────┘
+: all actions · ? help · a allow · d deny · m write · o open · t task · c create · i interrupt · e …

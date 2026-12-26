@@ -1,0 +1,23 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+
+ ╭ What to do ──────────────────────────────────╮
+ │  ┌─────────────────────────────────────────┐ │
+ │  │ type to find an action                  │ │
+ │  └─────────────────────────────────────────┘ │
+ │   Allow what the agent asks for          a ┃ │
+ │   Allow it, now and from now on          A ┃ │
+ │   Deny it                                d ┃ │
+ │   Write to the agent                     m ┃ │
+ │   Open the whole session                 o ┃ │
+ │   Interrupt the agent                    i ┃ │
+ │   Give a new task…                       t │ │
+ │   Open a shell                           s │ │
+ │   Create a machine…                      c │ │
+ │   Extend the time left…                  e │ │
+ │   Stop                                   x │ │
+ │   Send settings and sign-ins again       u │ │
+ │   Add layers…                            l │ │
+ ╰──────────────────────────────────────────────╯

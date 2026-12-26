@@ -1,0 +1,28 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut cart((width, height)))"
+---
+ Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1        ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+needs somebody 6                                           ┃
+  ? cart                                      needs you 4m ┃
+    shell: cargo publish --dry-run --package shop-cart · 3…┃
+  ? tests                                     needs you 4m ┃
+    Which database should the tests use? · 3h left · fix/t…┃
+  ✗ login                                        failed 4m ┃
+    the model is overloaded · 3h left · fix/login          ┃
+  ! far                                      no contact 4m ┃
+    connection timed out · 3h left · fix/old               ┃
+  ◌ docs                                        silent 25m ┃
+    cargo doc · 3h left · fix/docs                         ┃
+  ✓ duo                                           finished ┃
+    2 agents · 3h left                                     ┃
+    ✓ Review the API                           finished 4m ┃
+    fix/done                                               ┃
+    ● Add a search field                        working 4m ┃
+    Edit src/search.rs · fix/search                        │
+working 1                                                  │
+  ● search                                      working 4m │
+    Edit src/search.rs · 3h left · 93% · fix/search        │
+at rest 3                                                  │
+: all actions · ? help · a allow · d deny · ⏎ details · m w…

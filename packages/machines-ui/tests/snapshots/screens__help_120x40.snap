@@ -1,0 +1,43 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+
+                      ╭ Keys and symbols ────────────────────────────────────────────────────────╮
+                      │  Answer an agent                                                       ┃ │
+                      │    a          Allow what the agent asks for                            ┃ │
+                      │    A          Allow it, now and from now on                            ┃ │
+                      │    d          Deny it                                                  ┃ │
+                      │    1…9        Choose an option of a question                           ┃ │
+                      │                                                                        ┃ │
+                      │  Machines and agents                                                   ┃ │
+                      │    m          Write to the agent                                       ┃ │
+                      │    o          Open the whole session                                   ┃ │
+                      │    i          Interrupt the agent                                      ┃ │
+                      │    t          Give a new task…                                         ┃ │
+                      │    s          Open a shell                                             ┃ │
+                      │    c          Create a machine…                                        ┃ │
+                      │    e          Extend the time left…                                    ┃ │
+                      │    x          Stop                                                     ┃ │
+                      │    S          Start…                                                   │ │
+                      │    u          Send settings and sign-ins again                         │ │
+                      │    l          Add layers…                                              │ │
+                      │    D          Delete…                                                  │ │
+                      │    K          Cancel what is being done, or dismiss its failure        │ │
+                      │                                                                        │ │
+                      │  The list                                                              │ │
+                      │    k          Previous                                                 │ │
+                      │    j          Next                                                     │ │
+                      │    pageup     Ten up                                                   │ │
+                      │    pagedown   Ten down                                                 │ │
+                      │    home       First                                                    │ │
+                      │    end        Last                                                     │ │
+                      │    ⏎          Go to the details                                        │ │
+                      │    ␣          Mark for an action on several machines                   │ │
+                      │    *          Mark all shown, or none                                  │ │
+                      │                                                                        │ │
+                      │  The details                                                           │ │
+                      │    k          Scroll up                                                │ │
+                      │                                                                          │
+                      │   Close                                                                  │
+                      ╰──────────────────────────────────────────────────────────────────────────╯

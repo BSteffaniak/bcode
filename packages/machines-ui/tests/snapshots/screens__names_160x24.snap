@@ -1,0 +1,28 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut Panel::with(fleet.clone(), (width, height)))"
+---
+ Machines  ? 3 needs you                                                                                                                                 ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers ready
+┌ 3 machines by state ─────────────────────────────────────────────────────────────────┐┌ a-machine-with-a-name-that-nobody-can-remember-or-type ──────────────┐
+│  Machine                  State       Now                                  For  Left ││ ? needs you  An agent with a title that goes on and on and then a li…│
+│needs somebody 3                                                                      ││ claude-code · opus · feature/a-branch-that-was-named-after-its-whole…│
+│  ? a-machine-with-a-nam…  needs you   shell: cargo publish --dry-run --p…   4m    3h ││ boat.dev · rust · 4 cpu · stops in 3h 20m                            │
+│  ? 買い物かごの機械       needs you   shell: cargo publish --dry-run --p…   4m    3h ││ load ▄▅▂▃▄▅▆▂ 41%  memory ▃▄▄▄▄▄▄▄ 37%  disk ▃▃▃▃▃▃▃▃ 35%            │
+│  ? 👩‍🚀-éclair              needs you   shell: cargo publish --dry-run --p…   4m    3h ││ ╭───────────────────────────────────────────────────────────────────╮│
+│                                                                                      ││ │ ? May it use shell?                                               ││
+│                                                                                      ││ │ cargo publish --dry-run --package shop-cart                       ││
+│                                                                                      ││ │  Allow a   Always A   Deny d                                      ││
+│                                                                                      ││ ╰───────────────────────────────────────────────────────────────────╯│
+│                                                                                      ││  Conversation  Work  Load  Machine                                   │
+│                                                                                      ││ ⠋ reading                                                            │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││ ┌───────────────────────────────────────────────────────────────────┐│
+│                                                                                      ││ │ Write to the agent (m)                                            ││
+│                                                                                      ││ └───────────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────┘
+: all actions · ? help · a allow · d deny · m write · o open · t task · c create · i interrupt · e extend · ␣ mark · / filter · q quit

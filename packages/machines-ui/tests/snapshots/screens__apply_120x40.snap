@@ -1,0 +1,27 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                      ╭ Add layers to cart ──────────────────────────────────────────────────────╮
+                      │  › Layers                                                                │
+                      │    › ☐ node  installs node                                               │
+                      │                                                                          │
+                      │   Add   Leave                                                            │
+                      ╰──────────────────────────────────────────────────────────────────────────╯

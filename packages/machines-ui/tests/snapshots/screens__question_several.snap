@@ -1,0 +1,40 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: screen(&mut panel)
+---
+ Machines  ? 2 needs you   ✗ 1 failed   ! 1 no contact   ◌ 1 silent   ✓ 1 finished  ● 1 ◐ 1 ○ 1 ■ 1              ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+┌ 10 machines by state ──────────────────────────────────────────┐┌ tests ─────────────────────────────────────────────┐
+│needs somebody 6                                                ││ ? needs you  Speed up the tests                    │
+│  ? cart                                           needs you 4m ││ claude-code · opus · fix/tests · ~/shop            │
+│    shell: cargo publish --dry-run --package shop-cart · 3h lef…││ boat.dev · rust · 4 cpu · stops in 3h 20m          │
+│  ? tests                                          needs you 4m ││ load 41%  memory 37%  disk 35%                     │
+│    Which database should the tests use? · 3h left · fix/tests  ││ ╭─────────────────────────────────────────────────╮│
+│  ✗ login                                             failed 4m ││ │ ? Question 2 of 2                               ││
+│    the model is overloaded · 3h left · fix/login               ││ │ Which checks should run?                        ││
+│  ! far                                           no contact 4m ││ │ 1 ☑ fmt                                         ││
+│    connection timed out · 3h left · fix/old                    ││ │ 2 ☐ clippy                                      ││
+│  ◌ docs                                             silent 25m ││ │ 3 ☑ tests                                       ││
+│    cargo doc · 3h left · fix/docs                              ││ │  Send ⏎                                         ││
+│  ✓ duo                                                finished ││ ╰─────────────────────────────────────────────────╯│
+│    2 agents · 3h left                                          ││  Conversation  Work  Load  Machine                 │
+│    ✓ Review the API                                finished 4m ││ ⠋ reading                                          │
+│    fix/done                                                    ││                                                    │
+│    ● Add a search field                             working 4m ││                                                    │
+│    Edit src/search.rs · fix/search                             ││                                                    │
+│working 1                                                       ││                                                    │
+│  ● search                                           working 4m ││                                                    │
+│    Edit src/search.rs · 3h left · 93% · fix/search             ││                                                    │
+│at rest 3                                                       ││                                                    │
+│  ◐ fresh                                              changing ││                                                    │
+│    its disk arrives · 3h left                                  ││                                                    │
+│  ○ tower                                                  idle ││                                                    │
+│    ready for a task                                            ││                                                    │
+│  ■ archive                                             stopped ││                                                    │
+│    off, its disk is kept                                       ││                                                    │
+│                                                                ││                                                    │
+│                                                                ││ ┌─────────────────────────────────────────────────┐│
+│                                                                ││ │ Write to the agent (m)                          ││
+│                                                                ││ └─────────────────────────────────────────────────┘│
+└────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────────┘
+: all actions · ? help · m write · o open · t task · c create · i interrupt · e extend · ␣ mark · / filter · q quit

@@ -1,0 +1,20 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut Panel::new(FakeHost::new(), (100, 16)))"
+---
+ Machines                                                                                 ⠋ looking
+
+
+
+
+
+
+                                    ⠋ Looking for your machines
+
+
+
+
+
+
+
+: all actions · ? help · / filter · q quit

@@ -1,0 +1,24 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut Panel::with(fleet.clone(), (width, height)))"
+---
+ Machines  ? 3 needs you             ● live
+ boat.dev 38h left, lasts 7.7h  │  Your com…
+needs somebody 3
+  ? a-machine-with-a-name-tha… needs you 4m
+    shell: cargo publish --dry-run --packag…
+  ? 買い物かごの機械           needs you 4m
+    shell: cargo publish --dry-run --packag…
+  ? 👩‍🚀-éclair                  needs you 4m
+    shell: cargo publish --dry-run --packag…
+
+
+
+
+
+
+
+
+
+
+: all actions · ? help · a allow · d deny ·…

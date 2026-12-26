@@ -1,0 +1,28 @@
+---
+source: packages/machines-ui/tests/screens.rs
+expression: "screen(&mut cart((width, height)))"
+---
+ Machines ? 2 ✗ 1 ! 1 ◌ 1 ✓ 1 ● 1 ◐ 1 ○ 1 ■ 1                            ● live
+ boat.dev 38h left, lasts 7.7h  │  Your computers 1 machine
+  Machine             State       Now                           For  Left  Disk
+needs somebody 6
+  ? cart              needs you   shell: cargo publish --dry-…   4m    3h
+  ? tests             needs you   Which database should the t…   4m    3h
+  ✗ login             failed      the model is overloaded        4m    3h
+  ! far               no contact  connection timed out           4m    3h
+  ◌ docs              silent      cargo doc                     25m    3h
+  ✓ duo               finished    2 agents                             3h
+    ✓ Review the API  finished                                   4m
+    ● Add a search …  working     Edit src/search.rs             4m
+
+working 1
+  ● search            working     Edit src/search.rs             4m    3h   93%
+
+at rest 3
+  ◐ fresh             changing    its disk arrives                     3h
+  ○ tower             idle        ready for a task
+  ■ archive           stopped     off, its disk is kept
+
+
+
+: all actions · ? help · a allow · d deny · ⏎ details · m write · o open · t ta…
