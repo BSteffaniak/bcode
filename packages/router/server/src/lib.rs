@@ -5,6 +5,10 @@
 //! HTTP server for brouter.
 
 mod budget;
+mod decision;
+mod judge;
+#[cfg(test)]
+mod route_tests;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -24,9 +28,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
 use brouter_api_models::{
     ChatCompletionRequest, EmbeddingsRequest, ErrorResponse, ModelListResponse, ModelObject,
-    ReasoningEffort,
 };
-use brouter_catalog_models::ResolvedModelMetadata;
 use brouter_catalog_models::{MetadataProvenance, MetadataSource};
 use brouter_config::{
     ConfigError, context_policy, expand_user_path, llm_judge_config_or_default,
@@ -34,21 +36,18 @@ use brouter_config::{
     telemetry_database_path,
 };
 use brouter_config_models::{BrouterConfig, ContextReportingMode};
-use brouter_introspection::{DynamicPolicyConfig, IntrospectionCache, dynamic_policy_effects};
+use brouter_introspection::IntrospectionCache;
 use brouter_introspection_models::{
-    AccountSnapshot, AccountStatus, DynamicPolicyEffect, IntrospectionRequest,
-    IntrospectionSnapshot, ResourceKind, ResourcePool, ResourceScope, ResourceSelector,
-    ResourceUnit, SnapshotSource, SnapshotSourceKind,
+    AccountSnapshot, AccountStatus, IntrospectionRequest, IntrospectionSnapshot, ResourceKind,
+    ResourcePool, ResourceScope, ResourceSelector, ResourceUnit, SnapshotSource,
+    SnapshotSourceKind,
 };
 use brouter_provider::{ProviderClient, ProviderError, ProviderRegistry};
 use brouter_provider_models::{ModelCapability, ModelId, ProviderId, RouteableModel};
-use brouter_router::{
-    DEFAULT_JUDGE_SYSTEM_PROMPT, Router, RouterError, build_judge_prompt, judge_request,
-    parse_judge_response, should_fire_trigger, top_2_score_gap,
-};
+use brouter_router::{Router, RouterError};
 use brouter_router_models::{
-    JudgeConfig, JudgeSessionContext, RoutingDecision, RoutingObjective, RoutingOptions,
-    RoutingPreference, SelectedRequestControls,
+    JudgeConfig, RoutingDecision, RoutingObjective, RoutingOptions, RoutingPreference,
+    SelectedRequestControls,
 };
 use brouter_telemetry::{TelemetryError, TelemetryStore, now_millis};
 use brouter_telemetry_models::{RoutingEvent, RoutingEventKind, SessionSummary, UsageEvent};
@@ -57,9 +56,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::budget::{release_budget_reservation, reserve_budget};
+use crate::decision::{Route, RouteInput, decide};
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -92,7 +92,6 @@ pub enum ServerError {
 struct RuntimeRoutingState {
     router: Router,
     introspection_snapshots: Vec<IntrospectionSnapshot>,
-    dynamic_policy_effects: Vec<DynamicPolicyEffect>,
     llm_judge: Option<JudgeConfig>,
     last_refresh_ms: u64,
     last_refresh_error: Option<String>,
@@ -101,7 +100,8 @@ struct RuntimeRoutingState {
 #[derive(Debug, Clone)]
 struct AppState {
     config: Arc<BrouterConfig>,
-    runtime: Arc<RwLock<RuntimeRoutingState>>,
+    /// Replaced as a whole by a refresh, so a request keeps what it started with.
+    runtime: Arc<RwLock<Arc<RuntimeRoutingState>>>,
     providers: ProviderRegistry,
     provider_client: ProviderClient,
     telemetry: TelemetryStore,
@@ -110,6 +110,9 @@ struct AppState {
     provider_failure_threshold: u32,
     provider_cooldown_ms: u64,
     max_session_estimated_cost: Option<f64>,
+    /// Providers that are not asked to judge until then, as a judge there failed. This is
+    /// apart from their health, as an unsuitable judge does not make a provider unusable.
+    judge_cooldowns: Arc<Mutex<BTreeMap<ProviderId, Instant>>>,
     groups: BTreeMap<String, Vec<ModelId>>,
     default_profile: Option<String>,
     session_state: Arc<Mutex<BTreeMap<String, SessionState>>>,
@@ -140,6 +143,7 @@ struct SessionRoutingState {
 
 #[derive(Debug, Clone)]
 struct AttemptTelemetry {
+    controls: SelectedRequestControls,
     model_id: ModelId,
     estimated_cost: f64,
     latency_ms: Option<u64>,
@@ -210,36 +214,7 @@ fn build_app_with_api_key_and_introspection(
     api_key: Option<String>,
     introspection_snapshots: Vec<IntrospectionSnapshot>,
 ) -> AxumRouter {
-    let runtime = build_runtime_routing_state(config, introspection_snapshots, None);
-    let state = AppState {
-        config: Arc::new(config.clone()),
-        runtime: Arc::new(RwLock::new(runtime)),
-        providers: ProviderRegistry::from_config(config),
-        provider_client: ProviderClient::new(),
-        telemetry,
-        api_key,
-        provider_health: Arc::new(Mutex::new(BTreeMap::new())),
-        provider_failure_threshold: config.router.provider_failure_threshold,
-        provider_cooldown_ms: config.router.provider_cooldown_ms,
-        max_session_estimated_cost: config.router.max_session_estimated_cost,
-        groups: config
-            .router
-            .groups
-            .iter()
-            .map(|(group, models)| {
-                (
-                    group.clone(),
-                    models.iter().cloned().map(ModelId::new).collect(),
-                )
-            })
-            .collect(),
-        default_profile: config.router.default_profile.clone(),
-        session_state: Arc::new(Mutex::new(BTreeMap::new())),
-        session_reservations: Arc::default(),
-        telemetry_database_path: telemetry_database_path(config),
-        introspection_cache_path: config.router.metadata.cache_path.clone(),
-        runtime_refresh_lock: Arc::new(AsyncMutex::new(())),
-    };
+    let state = app_state(config, telemetry, api_key, introspection_snapshots);
     spawn_periodic_refresh(&state);
 
     let app = AxumRouter::new()
@@ -268,23 +243,103 @@ fn build_app_with_api_key_and_introspection(
     apply_cors(app, &config.server.cors_allowed_origins)
 }
 
+fn app_state(
+    config: &BrouterConfig,
+    telemetry: TelemetryStore,
+    api_key: Option<String>,
+    introspection_snapshots: Vec<IntrospectionSnapshot>,
+) -> AppState {
+    let runtime = build_runtime_routing_state(config, introspection_snapshots, None);
+    AppState {
+        config: Arc::new(config.clone()),
+        runtime: Arc::new(RwLock::new(Arc::new(runtime))),
+        providers: ProviderRegistry::from_config(config),
+        provider_client: ProviderClient::new(),
+        telemetry,
+        api_key,
+        provider_health: Arc::new(Mutex::new(BTreeMap::new())),
+        provider_failure_threshold: config.router.provider_failure_threshold,
+        provider_cooldown_ms: config.router.provider_cooldown_ms,
+        max_session_estimated_cost: config.router.max_session_estimated_cost,
+        judge_cooldowns: Arc::default(),
+        groups: config
+            .router
+            .groups
+            .iter()
+            .map(|(group, models)| {
+                (
+                    group.clone(),
+                    models.iter().cloned().map(ModelId::new).collect(),
+                )
+            })
+            .collect(),
+        default_profile: config.router.default_profile.clone(),
+        session_state: Arc::new(Mutex::new(BTreeMap::new())),
+        session_reservations: Arc::default(),
+        telemetry_database_path: telemetry_database_path(config),
+        introspection_cache_path: config.router.metadata.cache_path.clone(),
+        runtime_refresh_lock: Arc::new(AsyncMutex::new(())),
+    }
+}
+
+/// How to explain a route, besides the request.
+#[derive(Debug, Clone, Copy)]
+pub struct ExplainOptions {
+    /// Whether the request is the first one of its session.
+    pub first_message: bool,
+    /// Asks the judge, if there is a choice, even if its trigger does not fire.
+    pub force_judge: bool,
+}
+
+/// Decides the route of a request as a server just started with this configuration
+/// would, without sending the request.
+///
+/// As at the start of a server, providers are introspected if the configuration says
+/// so. The request may be sent to a judge. Nothing is recorded or cached. The session
+/// of the request is ignored.
+///
+/// # Errors
+///
+/// Returns an error when no configured model can serve the request, or all that can
+/// are over their cost limit.
+///
+/// # Panics
+///
+/// Panics if the HTTP client used to reach providers cannot be initialized, or
+/// if run outside a Tokio runtime with I/O and time enabled.
+pub async fn explain(
+    config: &BrouterConfig,
+    request: &ChatCompletionRequest,
+    options: ExplainOptions,
+) -> Result<RoutingDecision, RouterError> {
+    let cache = metadata_cache_path(config)
+        .as_deref()
+        .and_then(load_introspection_cache);
+    let snapshots = refresh_introspection_snapshots(config, cache.as_ref(), false).await;
+    let snapshots = merge_configured_resource_pools(config, snapshots);
+    let state = app_state(config, TelemetryStore::memory(), None, snapshots);
+    let session = SessionRoutingState {
+        is_first_message: options.first_message,
+        context_tokens: None,
+    };
+    plan_route(
+        &state,
+        &HeaderMap::new(),
+        request,
+        session,
+        options.force_judge,
+        None,
+    )
+    .await
+    .map(|route| route.decision)
+}
+
 fn build_runtime_routing_state(
     config: &BrouterConfig,
     introspection_snapshots: Vec<IntrospectionSnapshot>,
     last_refresh_error: Option<String>,
 ) -> RuntimeRoutingState {
     let objective = RoutingObjective::from_name(&config.router.default_objective);
-    let dynamic_policy_effects = dynamic_policy_effects(
-        &introspection_snapshots,
-        DynamicPolicyConfig {
-            low_remaining_ratio: config.router.dynamic_policy.low_remaining_ratio,
-            critical_remaining_ratio: config.router.dynamic_policy.critical_remaining_ratio,
-            low_remaining_penalty: config.router.dynamic_policy.low_remaining_penalty,
-            exclude_when_exhausted: config.router.dynamic_policy.exclude_when_exhausted,
-        },
-        &config.router.dynamic_policy.disable_attributes_when_low,
-        now_millis(),
-    );
     let routeable_models = routeable_models_with_introspection(config, &introspection_snapshots);
     let llm_judge = llm_judge_config_or_default(config, &routeable_models);
     let router = Router::new_with_policy(
@@ -298,19 +353,18 @@ fn build_runtime_routing_state(
     RuntimeRoutingState {
         router,
         introspection_snapshots,
-        dynamic_policy_effects,
         llm_judge,
         last_refresh_ms: now_millis(),
         last_refresh_error,
     }
 }
 
-fn runtime_snapshot(state: &AppState) -> RuntimeRoutingState {
-    state
+fn runtime_snapshot(state: &AppState) -> Arc<RuntimeRoutingState> {
+    let runtime = state
         .runtime
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(&runtime)
 }
 
 fn spawn_periodic_refresh(state: &AppState) {
@@ -386,20 +440,20 @@ async fn introspection_snapshots_with_mode(
 async fn refresh_runtime_state(
     state: &AppState,
     force_live: bool,
-) -> Result<RuntimeRoutingState, String> {
+) -> Result<Arc<RuntimeRoutingState>, String> {
     let snapshots = introspection_snapshots_with_mode(&state.config, force_live).await;
-    let runtime = build_runtime_routing_state(&state.config, snapshots, None);
+    let runtime = Arc::new(build_runtime_routing_state(&state.config, snapshots, None));
     *state
         .runtime
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime.clone();
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&runtime);
     Ok(runtime)
 }
 
 async fn refresh_runtime_state_singleflight(
     state: &AppState,
     force_live: bool,
-) -> Result<RuntimeRoutingState, String> {
+) -> Result<Arc<RuntimeRoutingState>, String> {
     let _guard = state.runtime_refresh_lock.lock().await;
     refresh_runtime_state(state, force_live).await
 }
@@ -408,7 +462,7 @@ async fn refresh_runtime_state_if_stale(
     state: &AppState,
     force_live: bool,
     max_age_ms: u64,
-) -> Result<Option<RuntimeRoutingState>, String> {
+) -> Result<Option<Arc<RuntimeRoutingState>>, String> {
     let _guard = state.runtime_refresh_lock.lock().await;
     let age = now_millis().saturating_sub(runtime_snapshot(state).last_refresh_ms);
     if age <= max_age_ms {
@@ -738,9 +792,15 @@ async fn route_explain(
     request: LimitedJson<ChatCompletionRequest>,
 ) -> Result<Json<RoutingDecision>, (StatusCode, Json<ErrorResponse>)> {
     authorize(&state, &headers)?;
-    let request_id = next_request_id();
-    let decision = route_request(&state, &headers, &request.0, &request_id).await?;
-    Ok(Json(decision))
+    let session_id = session_id(&headers, &request.0);
+    let session = session_routing_state(&state, session_id.as_deref(), false)
+        .await
+        .map_err(|error| telemetry_error_response(&error))?;
+    maybe_refresh_stale_runtime(&state).await;
+    plan_route(&state, &headers, &request.0, session, false, None)
+        .await
+        .map(|route| Json(route.decision))
+        .map_err(|error| router_error_response(&error))
 }
 
 async fn usage(
@@ -825,7 +885,9 @@ async fn introspection(
     headers: HeaderMap,
 ) -> Result<Json<Vec<IntrospectionSnapshot>>, (StatusCode, Json<ErrorResponse>)> {
     authorize(&state, &headers)?;
-    Ok(Json(runtime_snapshot(&state).introspection_snapshots))
+    Ok(Json(
+        runtime_snapshot(&state).introspection_snapshots.clone(),
+    ))
 }
 
 async fn refresh_introspection(
@@ -922,57 +984,15 @@ async fn chat_completions(
 
     let request = request.0;
     let request_id = next_request_id();
-    let decision = match route_request(&state, &headers, &request, &request_id).await {
-        Ok(decision) => decision,
+    let route = match route_request(&state, &headers, &request, &request_id).await {
+        Ok(route) => route,
         Err(error) => return error.into_response(),
     };
 
-    let effective_request = apply_request_controls(request, &decision);
-    if effective_request.is_streaming() {
-        forward_streaming_with_fallbacks(
-            &state,
-            &headers,
-            &effective_request,
-            &decision,
-            &request_id,
-        )
-        .await
+    if request.is_streaming() {
+        forward_streaming_with_fallbacks(&state, &headers, &request, &route, &request_id).await
     } else {
-        forward_with_fallbacks(&state, &headers, &effective_request, &decision, &request_id).await
-    }
-}
-
-fn apply_request_controls(
-    mut request: ChatCompletionRequest,
-    decision: &RoutingDecision,
-) -> ChatCompletionRequest {
-    if let Some(reasoning_effort) = decision
-        .request_controls
-        .reasoning_effort
-        .as_deref()
-        .and_then(reasoning_effort_from_name)
-        && request.reasoning_effort.is_none()
-    {
-        request.reasoning_effort = Some(reasoning_effort);
-    }
-    if let Some(service_tier) = &decision.request_controls.service_tier {
-        request.extra.insert(
-            "service_tier".to_string(),
-            serde_json::Value::String(service_tier.clone()),
-        );
-    }
-    request
-}
-
-fn reasoning_effort_from_name(value: &str) -> Option<ReasoningEffort> {
-    match value {
-        "none" | "off" => Some(ReasoningEffort::None),
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "max" | "xhigh" => Some(ReasoningEffort::Max),
-        _ => None,
+        forward_with_fallbacks(&state, &headers, &request, &route, &request_id).await
     }
 }
 
@@ -1061,16 +1081,16 @@ async fn forward_streaming_with_fallbacks(
     state: &AppState,
     headers: &HeaderMap,
     request: &ChatCompletionRequest,
-    decision: &RoutingDecision,
+    route: &Route,
     request_id: &str,
 ) -> Response {
+    let decision = &route.decision;
     let session_id = session_id(headers, request);
     let mut last_error = None;
 
     for candidate in &decision.candidates {
-        let model = match model_by_id(state, &candidate.model_id) {
-            Ok(model) => model,
-            Err(error) => return error.into_response(),
+        let Some(model) = route.model(&candidate.model_id) else {
+            continue;
         };
 
         if provider_in_cooldown(state, &model.provider) {
@@ -1083,7 +1103,8 @@ async fn forward_streaming_with_fallbacks(
         }
 
         let reservation =
-            match reserve_budget(state, session_id.as_deref(), candidate.estimated_cost).await {
+            match reserve_budget(state, session_id.as_deref(), candidate.estimated_cost, 0.0).await
+            {
                 Ok(Some(reservation)) => reservation,
                 Ok(None) => {
                     last_error = Some(error_response(
@@ -1099,10 +1120,11 @@ async fn forward_streaming_with_fallbacks(
                 Err(error) => return telemetry_error_response(&error).into_response(),
             };
 
+        let attempt = route.attempt(state, request, model);
         let started_at = Instant::now();
         match state
             .provider_client
-            .chat_completions_response(&state.providers, &model, request)
+            .chat_completions_response(&state.providers, model, &attempt.request)
             .await
         {
             Ok(response) => {
@@ -1111,9 +1133,10 @@ async fn forward_streaming_with_fallbacks(
                     state,
                     headers,
                     request,
-                    decision,
+                    route,
                     request_id,
                     AttemptTelemetry {
+                        controls: attempt.controls.clone(),
                         model_id: candidate.model_id.clone(),
                         estimated_cost: candidate.estimated_cost,
                         latency_ms: Some(elapsed_millis(started_at)),
@@ -1147,8 +1170,8 @@ async fn forward_streaming_with_fallbacks(
 
                 if status.is_success() || !should_try_fallback(status) {
                     let mut response_headers = route_headers(
-                        &model,
-                        &candidate.model_id,
+                        model,
+                        &attempt.controls,
                         decision,
                         request_id,
                         &attempt_event_id,
@@ -1177,6 +1200,8 @@ async fn forward_streaming_with_fallbacks(
                                 headers: headers.clone(),
                                 request: request.clone(),
                                 decision: decision.clone(),
+                                request_id: request_id.to_string(),
+                                model_id: model.id.clone(),
                                 context_window: model.context_window,
                                 upstream_model: model.upstream_model.clone(),
                                 buffer_limit_bytes: state
@@ -1209,9 +1234,10 @@ async fn forward_streaming_with_fallbacks(
                     state,
                     headers,
                     request,
-                    decision,
+                    route,
                     request_id,
                     AttemptTelemetry {
+                        controls: attempt.controls.clone(),
                         model_id: candidate.model_id.clone(),
                         estimated_cost: candidate.estimated_cost,
                         latency_ms: Some(elapsed_millis(started_at)),
@@ -1257,17 +1283,17 @@ async fn forward_with_fallbacks(
     state: &AppState,
     headers: &HeaderMap,
     request: &ChatCompletionRequest,
-    decision: &RoutingDecision,
+    route: &Route,
     request_id: &str,
 ) -> Response {
+    let decision = &route.decision;
     let session_id = session_id(headers, request);
     let mut last_error = None;
     let mut last_response = None;
 
     for candidate in &decision.candidates {
-        let model = match model_by_id(state, &candidate.model_id) {
-            Ok(model) => model,
-            Err(error) => return error.into_response(),
+        let Some(model) = route.model(&candidate.model_id) else {
+            continue;
         };
 
         if provider_in_cooldown(state, &model.provider) {
@@ -1280,7 +1306,8 @@ async fn forward_with_fallbacks(
         }
 
         let reservation =
-            match reserve_budget(state, session_id.as_deref(), candidate.estimated_cost).await {
+            match reserve_budget(state, session_id.as_deref(), candidate.estimated_cost, 0.0).await
+            {
                 Ok(Some(reservation)) => reservation,
                 Ok(None) => {
                     last_error = Some(error_response(
@@ -1296,10 +1323,11 @@ async fn forward_with_fallbacks(
                 Err(error) => return telemetry_error_response(&error).into_response(),
             };
 
+        let attempt = route.attempt(state, request, model);
         let started_at = Instant::now();
         match state
             .provider_client
-            .chat_completions(&state.providers, &model, request)
+            .chat_completions(&state.providers, model, &attempt.request)
             .await
         {
             Ok(provider_response) => {
@@ -1316,9 +1344,10 @@ async fn forward_with_fallbacks(
                     state,
                     headers,
                     request,
-                    decision,
+                    route,
                     request_id,
                     AttemptTelemetry {
+                        controls: attempt.controls.clone(),
                         model_id: candidate.model_id.clone(),
                         estimated_cost: candidate.estimated_cost,
                         latency_ms: Some(elapsed_millis(started_at)),
@@ -1352,8 +1381,8 @@ async fn forward_with_fallbacks(
 
                 if status.is_success() || !should_try_fallback(status) {
                     let response_headers = route_headers(
-                        &model,
-                        &candidate.model_id,
+                        model,
+                        &attempt.controls,
                         decision,
                         request_id,
                         &attempt_event_id,
@@ -1380,9 +1409,10 @@ async fn forward_with_fallbacks(
                     state,
                     headers,
                     request,
-                    decision,
+                    route,
                     request_id,
                     AttemptTelemetry {
+                        controls: attempt.controls.clone(),
                         model_id: candidate.model_id.clone(),
                         estimated_cost: candidate.estimated_cost,
                         latency_ms: Some(elapsed_millis(started_at)),
@@ -1424,19 +1454,6 @@ async fn forward_with_fallbacks(
             )
         })
         .into_response()
-}
-
-fn model_by_id(
-    state: &AppState,
-    model_id: &ModelId,
-) -> Result<RouteableModel, (StatusCode, Json<ErrorResponse>)> {
-    route_model(state, model_id).ok_or_else(|| {
-        error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "selected model is no longer configured",
-            "internal_error",
-        )
-    })
 }
 
 fn provider_error_response(error: &ProviderError) -> (StatusCode, Json<ErrorResponse>) {
@@ -1509,7 +1526,7 @@ struct HeaderContext<'a> {
 
 fn route_headers(
     model: &RouteableModel,
-    attempted_model_id: &ModelId,
+    sent_controls: &SelectedRequestControls,
     decision: &RoutingDecision,
     request_id: &str,
     event_id: &str,
@@ -1546,14 +1563,14 @@ fn route_headers(
     insert_header(
         &mut headers,
         "x-brouter-fallback-used",
-        fallback_used(attempted_model_id, decision),
+        fallback_used(&model.id, decision),
     );
     insert_route_attribute_headers(&mut headers, model);
-    insert_request_control_headers(&mut headers, &decision.request_controls);
+    insert_request_control_headers(&mut headers, sent_controls);
     insert_header(
         &mut headers,
         "x-brouter-routing-summary",
-        &routing_summary_header(model, decision),
+        &routing_summary_header(model, sent_controls),
     );
     if let Some(reasoning) = &decision.reasoning {
         insert_header(
@@ -1629,17 +1646,9 @@ fn insert_context_headers(
     insert_header(headers, "x-brouter-context-source", &source);
 }
 
-fn routing_summary_header(model: &RouteableModel, decision: &RoutingDecision) -> String {
-    let tier = decision
-        .request_controls
-        .service_tier
-        .as_deref()
-        .unwrap_or("default");
-    let reasoning = decision
-        .request_controls
-        .reasoning_effort
-        .as_deref()
-        .unwrap_or("default");
+fn routing_summary_header(model: &RouteableModel, controls: &SelectedRequestControls) -> String {
+    let tier = controls.service_tier.as_deref().unwrap_or("default");
+    let reasoning = controls.reasoning_effort.as_deref().unwrap_or("default");
     format!(
         "{} via {} tier={} reasoning={}",
         model.upstream_model, model.provider, tier, reasoning
@@ -1716,75 +1725,74 @@ fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
     }
 }
 
+/// Decides the route of a request that will be sent, and records the decision.
 async fn route_request(
     state: &AppState,
     headers: &HeaderMap,
     request: &ChatCompletionRequest,
     request_id: &str,
-) -> Result<RoutingDecision, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Route, (StatusCode, Json<ErrorResponse>)> {
     let session_id = session_id(headers, request);
     let session_source = session_source(headers, request);
-    let session_routing_state = prepare_session_routing_state(state, session_id.as_deref())
+    let session = session_routing_state(state, session_id.as_deref(), true)
         .await
         .map_err(|error| telemetry_error_response(&error))?;
     maybe_refresh_stale_runtime(state).await;
-    let runtime = runtime_snapshot(state);
-    let allowed_models = group_models(state, &request.model);
-    let profile = requested_profile(state, headers, request);
-    let preference = requested_preference(request);
-    let decision = runtime
-        .router
-        .route_chat_with_options(
-            request,
-            session_routing_state.is_first_message,
-            RoutingOptions {
-                allowed_models,
-                profile,
-                preference,
-                session_context_tokens: session_routing_state.context_tokens,
-                dynamic_policy_effects: runtime.dynamic_policy_effects.clone(),
-            },
-        )
-        .map_err(|error| router_error_response(&error))?;
-    if let Some(session_id) = session_id.as_deref() {
-        let updated_context_tokens = update_session_context_tokens(
-            state,
-            session_id,
-            decision.features.required_context_tokens,
-        );
-        tracing::info!(
-            component = "context",
-            event = "route_decision",
-            request_id = %request_id,
-            session_id = %session_id,
-            session_source = ?session_source,
-            streaming = request.is_streaming(),
-            selected_model = %decision.selected_model,
-            pre_route_session_context_tokens = ?session_routing_state.context_tokens,
-            required_context_tokens = decision.features.required_context_tokens,
-            updated_session_context_tokens = updated_context_tokens,
-            "context route decision"
-        );
-    } else {
-        tracing::info!(
-            component = "context",
-            event = "route_decision",
-            request_id = %request_id,
-            streaming = request.is_streaming(),
-            selected_model = %decision.selected_model,
-            required_context_tokens = decision.features.required_context_tokens,
-            "context route decision without session"
-        );
-    }
-    let mut decision = invoke_llm_judge(state, &decision)
+    let route = plan_route(state, headers, request, session, false, Some(request_id))
         .await
-        .map_err(|e| router_error_response(&e))?
-        .unwrap_or(decision);
-    apply_selected_request_controls(state, request, &mut decision);
-    record_route_decision_event(state, headers, request, &decision, request_id, preference)
+        .map_err(|error| router_error_response(&error))?;
+    let decision = &route.decision;
+    let updated_context_tokens = session_id.as_deref().map(|session_id| {
+        update_session_context_tokens(state, session_id, decision.features.required_context_tokens)
+    });
+    tracing::info!(
+        component = "context",
+        event = "route_decision",
+        request_id = %request_id,
+        session_id = ?session_id,
+        session_source = ?session_source,
+        streaming = request.is_streaming(),
+        selected_model = %decision.selected_model,
+        pre_route_session_context_tokens = ?session.context_tokens,
+        required_context_tokens = decision.features.required_context_tokens,
+        updated_session_context_tokens = ?updated_context_tokens,
+        "context route decision"
+    );
+    record_route_decision_event(state, headers, request, &route, request_id)
         .await
         .map_err(|error| telemetry_error_response(&error))?;
-    Ok(decision)
+    Ok(route)
+}
+
+/// Decides the route of a request with what its headers, body and session say. Without
+/// a `request_id` this only explains the route and records nothing.
+async fn plan_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: &ChatCompletionRequest,
+    session: SessionRoutingState,
+    force_judge: bool,
+    request_id: Option<&str>,
+) -> Result<Route, RouterError> {
+    decide(
+        state,
+        runtime_snapshot(state),
+        request,
+        RouteInput {
+            is_first_message: session.is_first_message,
+            options: RoutingOptions {
+                allowed_models: group_models(state, &request.model),
+                profile: requested_profile(state, headers, request),
+                preference: requested_preference(request),
+                session_context_tokens: session.context_tokens,
+                dynamic_policy_effects: Vec::new(),
+            },
+            force_judge,
+            session_id: session_id(headers, request),
+            request_id: request_id.map(ToOwned::to_owned),
+        },
+    )
+    .await
 }
 
 async fn maybe_refresh_stale_runtime(state: &AppState) {
@@ -1799,498 +1807,6 @@ async fn maybe_refresh_stale_runtime(state: &AppState) {
     if let Err(error) = refresh_runtime_state_if_stale(state, true, max_age).await {
         tracing::warn!(%error, "on-demand introspection refresh failed");
     }
-}
-
-fn apply_selected_request_controls(
-    state: &AppState,
-    request: &ChatCompletionRequest,
-    decision: &mut RoutingDecision,
-) {
-    let mut controls = SelectedRequestControls::default();
-    if let Some(reasoning) = &decision.reasoning {
-        controls.service_tier.clone_from(&reasoning.service_tier);
-        controls
-            .reasoning_effort
-            .clone_from(&reasoning.reasoning_effort);
-    }
-
-    let selected_model = route_model(state, &decision.selected_model);
-    if controls.reasoning_effort.is_none() {
-        controls.reasoning_effort = request
-            .reasoning_effort
-            .map(reasoning_effort_name)
-            .or_else(|| {
-                selected_model
-                    .as_ref()
-                    .and_then(|model| model.attributes.get("reasoning_effort").cloned())
-            })
-            .or_else(|| {
-                Some(match decision.features.reasoning {
-                    brouter_router_models::ReasoningLevel::Low => "low".to_string(),
-                    brouter_router_models::ReasoningLevel::Medium => "medium".to_string(),
-                    brouter_router_models::ReasoningLevel::High => "high".to_string(),
-                })
-            });
-    }
-
-    if controls.service_tier.is_none() {
-        controls.service_tier = selected_model.as_ref().and_then(|model| {
-            model
-                .attributes
-                .get("service_tier")
-                .or_else(|| model.attributes.get("latency_class"))
-                .cloned()
-        });
-    }
-
-    clamp_controls_to_dynamic_policy(state, decision, &mut controls);
-    align_selected_model_to_controls(state, decision, &controls);
-    promote_selected_candidate(decision);
-    controls.resource_pools = matching_resource_pool_ids(state, decision, &controls);
-    decision.request_controls = controls;
-}
-
-fn reasoning_effort_name(effort: ReasoningEffort) -> String {
-    match effort {
-        ReasoningEffort::None => "none",
-        ReasoningEffort::Minimal => "minimal",
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Max => "max",
-    }
-    .to_string()
-}
-
-fn promote_selected_candidate(decision: &mut RoutingDecision) {
-    if let Some(index) = decision
-        .candidates
-        .iter()
-        .position(|candidate| candidate.model_id == decision.selected_model)
-    {
-        let candidate = decision.candidates.remove(index);
-        decision.candidates.insert(0, candidate);
-    }
-}
-
-fn align_selected_model_to_controls(
-    state: &AppState,
-    decision: &mut RoutingDecision,
-    controls: &SelectedRequestControls,
-) {
-    let Some(current) = route_model(state, &decision.selected_model) else {
-        return;
-    };
-    if model_matches_controls(&current, controls) {
-        return;
-    }
-    let runtime = runtime_snapshot(state);
-    if let Some(replacement) = runtime.router.models().iter().find(|model| {
-        model.provider == current.provider
-            && model.upstream_model == current.upstream_model
-            && model_matches_controls(model, controls)
-    }) {
-        decision.selected_model = replacement.id.clone();
-        decision
-            .reasons
-            .push("matched selected request controls".to_string());
-    }
-}
-
-fn model_matches_controls(model: &RouteableModel, controls: &SelectedRequestControls) -> bool {
-    controls.service_tier.as_ref().is_none_or(|service_tier| {
-        model.attributes.get("service_tier") == Some(service_tier)
-            || model.attributes.get("latency_class") == Some(service_tier)
-    }) && controls
-        .reasoning_effort
-        .as_ref()
-        .is_none_or(|reasoning_effort| {
-            model.attributes.get("reasoning_effort") == Some(reasoning_effort)
-        })
-}
-
-fn clamp_controls_to_dynamic_policy(
-    state: &AppState,
-    decision: &mut RoutingDecision,
-    controls: &mut SelectedRequestControls,
-) {
-    let Some(model) = route_model(state, &decision.selected_model) else {
-        return;
-    };
-    let runtime = runtime_snapshot(state);
-    for effect in &runtime.dynamic_policy_effects {
-        match effect {
-            DynamicPolicyEffect::Exclude { selector, .. }
-                if selector_matches_controls(selector, &model, controls) =>
-            {
-                let before = controls.clone();
-                downgrade_expensive_controls(controls);
-                if &before != controls {
-                    decision
-                        .reasons
-                        .push("dynamic policy downgraded expensive request controls".to_string());
-                }
-            }
-            DynamicPolicyEffect::DisableAttribute {
-                selector,
-                key,
-                value,
-                ..
-            } if selector_matches_controls(selector, &model, controls) => {
-                if key == "latency_class" && controls.service_tier.as_ref() == Some(value) {
-                    controls.service_tier = Some("standard".to_string());
-                    decision.reasons.push(format!(
-                        "dynamic policy disabled latency_class={value}; using standard"
-                    ));
-                }
-                if key == "reasoning_effort" && controls.reasoning_effort.as_ref() == Some(value) {
-                    controls.reasoning_effort = Some("medium".to_string());
-                    decision.reasons.push(format!(
-                        "dynamic policy disabled reasoning_effort={value}; using medium"
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn downgrade_expensive_controls(controls: &mut SelectedRequestControls) {
-    if controls.service_tier.as_deref() == Some("priority") {
-        controls.service_tier = Some("standard".to_string());
-    }
-    if controls.reasoning_effort.as_deref() == Some("high") {
-        controls.reasoning_effort = Some("medium".to_string());
-    }
-}
-
-fn matching_resource_pool_ids(
-    state: &AppState,
-    decision: &RoutingDecision,
-    controls: &SelectedRequestControls,
-) -> Vec<String> {
-    let Some(model) = route_model(state, &decision.selected_model) else {
-        return Vec::new();
-    };
-    let runtime = runtime_snapshot(state);
-    runtime
-        .introspection_snapshots
-        .iter()
-        .filter_map(|snapshot| snapshot.account.as_ref())
-        .flat_map(|account| &account.pools)
-        .filter(|pool| resource_selector_matches(pool, &model, controls))
-        .map(|pool| pool.id.clone())
-        .collect()
-}
-
-fn route_model(state: &AppState, model_id: &ModelId) -> Option<RouteableModel> {
-    runtime_snapshot(state)
-        .router
-        .models()
-        .iter()
-        .find(|model| &model.id == model_id)
-        .cloned()
-}
-
-fn resource_selector_matches(
-    pool: &ResourcePool,
-    model: &RouteableModel,
-    controls: &SelectedRequestControls,
-) -> bool {
-    selector_matches_controls(&pool.applies_to, model, controls)
-}
-
-fn selector_matches_controls(
-    selector: &ResourceSelector,
-    model: &RouteableModel,
-    controls: &SelectedRequestControls,
-) -> bool {
-    if !selector.providers.is_empty() && !selector.providers.contains(&model.provider) {
-        return false;
-    }
-    if !selector.upstream_models.is_empty()
-        && !selector.upstream_models.contains(&model.upstream_model)
-    {
-        return false;
-    }
-    if !selector.configured_models.is_empty() && !selector.configured_models.contains(&model.id) {
-        return false;
-    }
-    if selector
-        .capabilities
-        .iter()
-        .any(|capability| !model.has_capability(*capability))
-    {
-        return false;
-    }
-    selector.attributes.iter().all(|(key, value)| {
-        if key == "reasoning_effort" {
-            controls.reasoning_effort.as_ref() == Some(value)
-        } else if key == "latency_class" || key == "service_tier" {
-            model.attributes.get("latency_class") == Some(value)
-                || controls.service_tier.as_ref() == Some(value)
-        } else {
-            model.attributes.get(key) == Some(value)
-        }
-    })
-}
-
-#[allow(clippy::too_many_lines)]
-async fn invoke_llm_judge(
-    state: &AppState,
-    decision: &RoutingDecision,
-) -> Result<Option<RoutingDecision>, RouterError> {
-    let runtime = runtime_snapshot(state);
-    let Some(judge_config) = runtime.llm_judge.as_ref() else {
-        return Ok(None);
-    };
-    let rule_matched = decision.features.matched_rules.iter().any(|name| {
-        runtime
-            .router
-            .rules()
-            .iter()
-            .any(|r| &r.name == name && r.llm_judge)
-    });
-    let gap = top_2_score_gap(&decision.candidates);
-    let suspicious_cost = has_suspicious_cost_metadata(decision);
-    let should_fire =
-        should_fire_trigger(&judge_config.trigger, gap, rule_matched) || suspicious_cost;
-    if !should_fire {
-        return Ok(None);
-    }
-    if decision.candidates.len() < 2 {
-        debug!("skipping judge because fewer than two candidates are available");
-        return Ok(None);
-    }
-    let judge_model_id = judge_config.model.clone();
-    let system_prompt = judge_config
-        .system_prompt
-        .as_deref()
-        .unwrap_or(DEFAULT_JUDGE_SYSTEM_PROMPT);
-    let session_context = build_judge_session_context(state);
-    let prompt_text = extract_prompt_text(&decision.features);
-    let user_prompt = build_judge_prompt(
-        &prompt_text,
-        &format!("{:?}", decision.features.intent),
-        decision.objective,
-        &decision.candidates[..decision.candidates.len().min(judge_config.shortlist.size)],
-        &session_context,
-    );
-    let judge_request = judge_request(judge_config, system_prompt, &user_prompt);
-
-    // Build the list of candidate judge models from ALL configured models, grouped by
-    // provider (judge model first, then others from same provider, then other providers).
-    // Within each provider group, sort by quality ascending so cheaper/faster models are tried first.
-    let primary_provider = judge_config.provider.clone();
-    let mut judge_model_ids: Vec<ModelId> = vec![judge_model_id.clone()];
-    let mut by_provider: std::collections::BTreeMap<String, Vec<ModelId>> =
-        std::collections::BTreeMap::new();
-    for m in runtime
-        .router
-        .models()
-        .iter()
-        .filter(|m| m.id != judge_model_id)
-    {
-        by_provider
-            .entry(m.provider.to_string())
-            .or_default()
-            .push(m.id.clone());
-    }
-    // Sort each provider group by quality ascending (lower quality = cheaper/faster).
-    for ids in by_provider.values_mut() {
-        let model_refs: Vec<_> = runtime.router.models().iter().collect();
-        ids.sort_by_key(|id| {
-            model_refs
-                .iter()
-                .find(|m| &m.id == id)
-                .map_or(0, |m| m.quality)
-        });
-    }
-    // Append same-provider models first, then other providers.
-    if let Some(pp) = &primary_provider
-        && let Some(same) = by_provider.remove(&pp.to_string())
-    {
-        judge_model_ids.extend(same);
-    }
-    for (_, ids) in by_provider {
-        judge_model_ids.extend(ids);
-    }
-
-    // Try each judge model in fallback order until one succeeds.
-    let mut raw_text = String::new();
-    let mut used_judge_id = &judge_model_id;
-
-    debug!(
-        judge_model_id = %judge_model_id,
-        num_candidates = judge_model_ids.len(),
-        "starting judge fallback chain"
-    );
-
-    for candidate_id in &judge_model_ids {
-        debug!(model_id = %candidate_id, "trying judge model");
-
-        // Look up the actual model config to get the correct provider.
-        let judge_model = runtime
-            .router
-            .models()
-            .iter()
-            .find(|m| &m.id == candidate_id)
-            .cloned()
-            .unwrap_or_else(|| RouteableModel {
-                id: candidate_id.clone(),
-                provider: judge_config
-                    .provider
-                    .clone()
-                    .unwrap_or_else(|| ProviderId::new("local")),
-                upstream_model: candidate_id.to_string(),
-                context_window: 128_000,
-                input_cost_per_million: 0.0,
-                output_cost_per_million: 0.0,
-                quality: 50,
-                capabilities: vec![],
-                attributes: BTreeMap::new(),
-                display_badges: vec![],
-                max_estimated_cost: None,
-                metadata: ResolvedModelMetadata::default(),
-            });
-
-        match state
-            .provider_client
-            .chat_completions_best_effort(&state.providers, &judge_model, &judge_request)
-            .await
-        {
-            Ok(response) => {
-                raw_text = response.body.to_string();
-                used_judge_id = candidate_id;
-                break;
-            }
-            Err(e) => {
-                warn!(model_id = %candidate_id, error = %e, "judge unavailable");
-            }
-        }
-    }
-
-    let reasoning = if let Some(error_msg) = extract_api_error(&raw_text) {
-        warn!(error = %error_msg, "judge API error");
-        return Ok(None);
-    } else if raw_text.is_empty() {
-        warn!("all judge models failed");
-        return Ok(None);
-    } else {
-        parse_judge_response(&raw_text, &decision.candidates, used_judge_id)
-    };
-    let mut updated = decision.clone();
-    updated.reasoning = Some(reasoning);
-    if updated.reasoning.as_ref().is_some_and(|r| r.overridden) {
-        updated.selected_model = updated.reasoning.as_ref().unwrap().chosen_model.clone();
-    }
-    Ok(Some(updated))
-}
-
-fn has_suspicious_cost_metadata(decision: &RoutingDecision) -> bool {
-    decision.candidates.iter().take(3).any(|candidate| {
-        candidate
-            .reasons
-            .iter()
-            .any(|reason| reason.contains("negative cost metadata"))
-    })
-}
-
-fn build_judge_session_context(state: &AppState) -> JudgeSessionContext {
-    JudgeSessionContext {
-        resource_summary: resource_summary_lines(state),
-        ..JudgeSessionContext::default()
-    }
-}
-
-fn resource_summary_lines(state: &AppState) -> Vec<String> {
-    let runtime = runtime_snapshot(state);
-    runtime
-        .introspection_snapshots
-        .iter()
-        .flat_map(|snapshot| {
-            let provider = snapshot.provider.to_string();
-            snapshot
-                .account
-                .as_ref()
-                .into_iter()
-                .flat_map(move |account| {
-                    let provider = provider.clone();
-                    account.pools.iter().map(move |pool| {
-                        format!(
-                            "provider={provider} pool={} kind={:?} unit={:?} remaining={} total={} reset_at_ms={} applies_to={}",
-                            pool.id,
-                            pool.kind,
-                            pool.unit,
-                            optional_f64(pool.remaining),
-                            optional_f64(pool.total),
-                            optional_u64(pool.reset_at_ms.or(pool.refill_at_ms).or(pool.expires_at_ms)),
-                            selector_summary(&pool.applies_to),
-                        )
-                    })
-                })
-        })
-        .collect()
-}
-
-fn optional_f64(value: Option<f64>) -> String {
-    value.map_or_else(|| "unknown".to_string(), |value| format!("{value:.3}"))
-}
-
-fn optional_u64(value: Option<u64>) -> String {
-    value.map_or_else(|| "unknown".to_string(), |value| value.to_string())
-}
-
-fn selector_summary(selector: &ResourceSelector) -> String {
-    let mut parts = Vec::new();
-    if !selector.providers.is_empty() {
-        parts.push(format!(
-            "providers=[{}]",
-            selector
-                .providers
-                .iter()
-                .map(ProviderId::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
-    }
-    if !selector.attributes.is_empty() {
-        parts.push(format!("attributes={:?}", selector.attributes));
-    }
-    if parts.is_empty() {
-        "all".to_string()
-    } else {
-        parts.join(" ")
-    }
-}
-
-fn extract_prompt_text(features: &brouter_router_models::PromptFeatures) -> String {
-    format!(
-        "intent={:?}, reasoning={:?}",
-        features.intent, features.reasoning
-    )
-}
-
-/// Returns the API error message from a judge response if it looks like an API error.
-fn extract_api_error(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if let Ok(parsed) = serde_json::from_str::<ApiErrorResponse>(trimmed)
-        && !parsed.error.message.is_empty()
-    {
-        return Some(parsed.error.message);
-    }
-    None
-}
-
-/// API error response shape for detecting provider failures in judge calls.
-#[derive(Deserialize)]
-struct ApiErrorResponse {
-    error: ApiErrorDetail,
-}
-
-#[derive(Deserialize)]
-struct ApiErrorDetail {
-    message: String,
 }
 
 fn group_models(state: &AppState, model: &str) -> Option<Vec<ModelId>> {
@@ -2335,9 +1851,12 @@ fn metadata_string(request: &ChatCompletionRequest, key: &str) -> Option<String>
         .map(ToOwned::to_owned)
 }
 
-async fn prepare_session_routing_state(
+/// Returns what the session of a request says about its route. `mark_seen` notes the
+/// request, so that only one of a session counts as its first message.
+async fn session_routing_state(
     state: &AppState,
     session_id: Option<&str>,
+    mark_seen: bool,
 ) -> Result<SessionRoutingState, TelemetryError> {
     let Some(session_id) = session_id else {
         return Ok(SessionRoutingState {
@@ -2349,7 +1868,7 @@ async fn prepare_session_routing_state(
         && let Some(session) = sessions.get_mut(session_id)
     {
         let is_first_message = !session.seen;
-        session.seen = true;
+        session.seen |= mark_seen;
         return Ok(SessionRoutingState {
             is_first_message,
             context_tokens: nonzero_context_tokens(session.context_tokens),
@@ -2359,7 +1878,7 @@ async fn prepare_session_routing_state(
     let has_session = state.telemetry.has_session(session_id).await?;
     let persisted_context_tokens = persisted_session_context_tokens(state, session_id).await?;
     let mut context_tokens = persisted_context_tokens;
-    if let Ok(mut sessions) = state.session_state.lock() {
+    if mark_seen && let Ok(mut sessions) = state.session_state.lock() {
         let session = sessions.entry(session_id.to_string()).or_default();
         if let Some(persisted_context_tokens) = persisted_context_tokens {
             session.context_tokens = session.context_tokens.max(persisted_context_tokens);
@@ -2685,6 +2204,8 @@ struct StreamObservationContext {
     headers: HeaderMap,
     request: ChatCompletionRequest,
     decision: RoutingDecision,
+    request_id: String,
+    model_id: ModelId,
     context_window: u32,
     upstream_model: String,
     buffer_limit_bytes: usize,
@@ -2731,19 +2252,10 @@ async fn record_stream_usage(context: &StreamObservationContext, usage: &Context
         &context.headers,
         &context.request,
         usage,
-        "stream-context-usage",
+        &context.request_id,
         true,
     );
-    if let Err(error) = record_stream_context_usage(
-        &context.state,
-        &context.headers,
-        &context.request,
-        &context.decision,
-        context.context_window,
-        usage,
-    )
-    .await
-    {
+    if let Err(error) = record_stream_context_usage(context, usage).await {
         tracing::warn!(%error, "failed to record streaming context usage");
     }
 }
@@ -2865,31 +2377,29 @@ fn synthetic_usage_sse_chunk(upstream_model: &str, decision: &RoutingDecision) -
 }
 
 async fn record_stream_context_usage(
-    state: &AppState,
-    headers: &HeaderMap,
-    request: &ChatCompletionRequest,
-    decision: &RoutingDecision,
-    context_window: u32,
+    context: &StreamObservationContext,
     usage: &ContextUsage,
 ) -> Result<(), TelemetryError> {
     let event_id = next_event_id();
+    let request = &context.request;
     record_routing_event(
-        state,
+        &context.state,
         request,
         RoutingEvent {
             timestamp_ms: now_millis(),
             event_id,
-            session_id: session_id(headers, request),
-            request_id: "stream-context-usage".to_string(),
+            session_id: session_id(&context.headers, request),
+            request_id: context.request_id.clone(),
             kind: RoutingEventKind::ProviderAttempt,
             client: client_name(request),
             payload: serde_json::json!({
-                "selected_model": decision.selected_model.to_string(),
+                "model_id": context.model_id.to_string(),
+                "selected_model": context.decision.selected_model.to_string(),
                 "prompt_tokens": usage.prompt_tokens,
                 "completion_tokens": usage.completion_tokens,
                 "total_tokens": usage.total_tokens,
                 "context_tokens": usage.context_tokens,
-                "context_window": context_window,
+                "context_window": context.context_window,
                 "context_source": usage.source.to_string(),
                 "streaming": true,
             }),
@@ -2902,12 +2412,13 @@ async fn record_route_decision_event(
     state: &AppState,
     headers: &HeaderMap,
     request: &ChatCompletionRequest,
-    decision: &RoutingDecision,
+    route: &Route,
     request_id: &str,
-    preference: Option<RoutingPreference>,
 ) -> Result<String, TelemetryError> {
     let event_id = next_event_id();
-    let selected_model = route_model(state, &decision.selected_model);
+    let decision = &route.decision;
+    let preference = requested_preference(request);
+    let selected_model = route.model(&decision.selected_model);
     let reasoning = decision.reasoning.as_ref();
     let payload = serde_json::json!({
         "selected_model": decision.selected_model.to_string(),
@@ -2931,11 +2442,11 @@ async fn record_route_decision_event(
             "prompt_chars": decision.features.original_prompt.chars().count(),
         },
         "request_controls": decision.request_controls,
-        "control_sources": control_sources(state, request, decision),
+        "control_sources": route.control_sources,
         "reasons": decision.reasons,
         "candidates": decision.candidates.iter().take(state.config.telemetry.events.candidate_limit).collect::<Vec<_>>(),
         "excluded_candidates": if state.config.telemetry.events.include_excluded_candidates { serde_json::json!(decision.excluded_candidates) } else { serde_json::Value::Null },
-        "judge_trigger": judge_trigger_payload(state, decision),
+        "judge_trigger": route.judge_trigger,
         "judge": reasoning.map(|reasoning| serde_json::json!({
             "model": reasoning.model_id.to_string(),
             "chosen_model": reasoning.chosen_model.to_string(),
@@ -3022,107 +2533,17 @@ fn scrub_prompt_fields(payload: &mut serde_json::Value) {
     }
 }
 
-fn judge_trigger_payload(state: &AppState, decision: &RoutingDecision) -> serde_json::Value {
-    let runtime = runtime_snapshot(state);
-    let Some(judge_config) = runtime.llm_judge.as_ref() else {
-        return serde_json::json!({
-            "configured": false,
-            "fired": false,
-            "reason": "judge not configured",
-        });
-    };
-    let rule_matched = decision.features.matched_rules.iter().any(|name| {
-        runtime
-            .router
-            .rules()
-            .iter()
-            .any(|rule| &rule.name == name && rule.llm_judge)
-    });
-    let score_gap = top_2_score_gap(&decision.candidates);
-    let enough_candidates = decision.candidates.len() >= 2;
-    let suspicious_cost = has_suspicious_cost_metadata(decision);
-    let triggered =
-        should_fire_trigger(&judge_config.trigger, score_gap, rule_matched) || suspicious_cost;
-    let fired = enough_candidates && triggered;
-    let reason = if !enough_candidates {
-        "fewer than two candidates available"
-    } else if suspicious_cost {
-        "suspicious cost metadata forced judge review"
-    } else if fired {
-        "score gap or judge-enabled rule triggered"
-    } else {
-        "judge skipped: score gap above threshold and no judge-enabled rule matched"
-    };
-    serde_json::json!({
-        "configured": true,
-        "fired": fired,
-        "reason": reason,
-        "score_gap": score_gap,
-        "score_gap_threshold": judge_config.trigger.score_gap_threshold,
-        "rule_matched": rule_matched,
-        "rule_triggered_enabled": judge_config.trigger.rule_triggered,
-        "suspicious_cost_metadata": suspicious_cost,
-        "shortlist_size": judge_config.shortlist.size,
-    })
-}
-
-fn control_sources(
-    state: &AppState,
-    request: &ChatCompletionRequest,
-    decision: &RoutingDecision,
-) -> serde_json::Value {
-    let selected_model = route_model(state, &decision.selected_model);
-    let reasoning_source = if request.reasoning_effort.is_some() {
-        "request"
-    } else if decision
-        .reasoning
-        .as_ref()
-        .and_then(|reasoning| reasoning.reasoning_effort.as_ref())
-        .is_some()
-    {
-        "judge"
-    } else if selected_model
-        .as_ref()
-        .and_then(|model| model.attributes.get("reasoning_effort"))
-        .is_some()
-    {
-        "model_attribute"
-    } else {
-        "detected_reasoning"
-    };
-    let service_tier_source = if request.extra.contains_key("service_tier") {
-        "request"
-    } else if decision
-        .reasoning
-        .as_ref()
-        .and_then(|reasoning| reasoning.service_tier.as_ref())
-        .is_some()
-    {
-        "judge"
-    } else if selected_model.as_ref().is_some_and(|model| {
-        model.attributes.contains_key("service_tier")
-            || model.attributes.contains_key("latency_class")
-    }) {
-        "model_attribute"
-    } else {
-        "default"
-    };
-    serde_json::json!({
-        "reasoning_effort": reasoning_source,
-        "service_tier": service_tier_source,
-    })
-}
-
 async fn record_model_attempt(
     state: &AppState,
     headers: &HeaderMap,
     request: &ChatCompletionRequest,
-    decision: &RoutingDecision,
+    route: &Route,
     request_id: &str,
     attempt: AttemptTelemetry,
 ) -> Result<String, TelemetryError> {
     let event_id = next_event_id();
-    let model = route_model(state, &attempt.model_id);
+    let decision = &route.decision;
+    let model = route.model(&attempt.model_id);
     let reasoning = decision.reasoning.as_ref();
     state
         .telemetry
@@ -3132,9 +2553,9 @@ async fn record_model_attempt(
             selected_model: ModelId::new(attempt.model_id.as_str()),
             provider: model.as_ref().map(|model| model.provider.to_string()),
             upstream_model: model.as_ref().map(|model| model.upstream_model.clone()),
-            service_tier: decision.request_controls.service_tier.clone(),
-            reasoning_effort: decision.request_controls.reasoning_effort.clone(),
-            resource_pools: decision.request_controls.resource_pools.clone(),
+            service_tier: attempt.controls.service_tier.clone(),
+            reasoning_effort: attempt.controls.reasoning_effort.clone(),
+            resource_pools: attempt.controls.resource_pools.clone(),
             judge_model: reasoning.map(|reasoning| reasoning.model_id.clone()),
             judge_overridden: reasoning.map(|reasoning| reasoning.overridden),
             judge_error: reasoning.and_then(|reasoning| reasoning.error.clone()),
@@ -3181,7 +2602,7 @@ async fn record_model_attempt(
                 "context_window": attempt.context_window,
                 "context_source": attempt.context_source,
                 "success": attempt.success,
-                "request_controls": decision.request_controls,
+                "request_controls": attempt.controls,
                 "routing_reasons": decision.reasons,
             }),
         },

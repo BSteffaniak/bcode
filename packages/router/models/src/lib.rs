@@ -397,12 +397,14 @@ pub struct RoutingDecision {
     #[serde(default, skip_serializing_if = "SelectedRequestControls::is_empty")]
     pub request_controls: SelectedRequestControls,
     /// Result of the LLM judge, including a failure to parse its response;
-    /// `None` when no judge result was obtained.
+    /// `None` when no judge was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ModelReasoning>,
 }
 
-/// Concrete request controls selected by the router/judge.
+/// Concrete request controls of a routing decision or an attempt.
+///
+/// The server fills in what the provider is really sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedRequestControls {
     /// Service tier or latency class, such as `standard` or `priority`.
@@ -455,19 +457,24 @@ pub use brouter_provider_models::ProviderId;
 /// Settings for the LLM judge that can re-evaluate a routing decision.
 #[derive(Debug, Clone)]
 pub struct JudgeConfig {
-    /// Judge model tried first; other configured models serve as fallbacks.
+    /// Judge model tried first; other models serve as fallbacks.
     pub model: ModelId,
     /// Provider whose models are tried first as fallbacks. It also serves
-    /// [`Self::model`] if that is not a configured model; `None` then means
-    /// `local`.
+    /// [`Self::model`] if that is not a routeable model. Without it, such a
+    /// model is passed over.
     pub provider: Option<ProviderId>,
     /// Replaces the built-in judge system prompt.
     pub system_prompt: Option<String>,
+    /// Longest time that [`Self::model`] may take.
+    pub timeout: std::time::Duration,
+    /// Longest time that a fallback may take.
+    pub fallback_timeout: std::time::Duration,
     pub trigger: JudgeTrigger,
     pub shortlist: JudgeShortlistConfig,
     pub output: JudgeOutput,
-    /// Intended cost limit for a judge call; not currently enforced.
-    pub max_estimated_cost: f64,
+    /// Highest estimated cost of one judgement in US dollars; `None` means no
+    /// limit.
+    pub max_estimated_cost: Option<f64>,
 }
 
 /// Conditions under which the LLM judge fires.
@@ -489,25 +496,12 @@ pub fn should_fire_trigger(trigger: &JudgeTrigger, top_2_gap: f64, rule_triggere
 /// Settings for which candidates the LLM judge is shown.
 #[derive(Debug, Clone)]
 pub struct JudgeShortlistConfig {
-    /// Maximum number of candidates the server shows the judge. The CLI does
-    /// not apply this limit.
+    /// Maximum number of candidates the judge is shown.
     pub size: usize,
-    /// Intended minimum score for shortlisted candidates; not currently
-    /// enforced.
-    pub min_score: f64,
-    /// Intended exclusions from the shortlist; not currently enforced.
-    pub deny: Vec<JudgeShortlistDeny>,
-}
-
-/// Selector for candidates to keep off the judge shortlist; not currently
-/// enforced.
-#[derive(Debug, Clone)]
-pub struct JudgeShortlistDeny {
-    pub models: Vec<ModelId>,
-    pub upstream_models: Vec<String>,
-    pub providers: Vec<ProviderId>,
-    pub capabilities: Vec<ModelCapability>,
-    pub attributes: BTreeMap<String, String>,
+    /// Lowest score of a shortlisted candidate; `None` means no limit.
+    pub min_score: Option<f64>,
+    /// Candidates to keep off the shortlist.
+    pub deny: Vec<CandidateSelector>,
 }
 
 /// Parameters of the judge's completion request.
@@ -518,24 +512,4 @@ pub struct JudgeOutput {
     pub max_tokens: u32,
     /// Sent only when greater than zero.
     pub temperature: f64,
-}
-
-/// Session context summary passed to the judge.
-#[derive(Debug, Default)]
-pub struct JudgeSessionContext {
-    /// Number of previous requests in the session.
-    pub request_count: u32,
-    /// Accumulated estimated cost so far.
-    pub accumulated_cost: f64,
-    /// Recent routing decisions (model IDs and intents).
-    pub recent_decisions: Vec<RecentDecision>,
-    /// Human-readable live quota/resource state for judge context.
-    pub resource_summary: Vec<String>,
-}
-
-/// A lightweight recent routing decision for judge context.
-#[derive(Debug)]
-pub struct RecentDecision {
-    pub model_id: String,
-    pub intent: String,
 }

@@ -4,7 +4,7 @@
 
 //! Command-line interface for brouter.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::net::TcpListener;
@@ -17,31 +17,19 @@ use anyhow::{Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use brouter_api_models::{ChatCompletionRequest, ChatMessage, MessageContent};
-use brouter_catalog_models::ResolvedModelMetadata;
 use brouter_config::{
     ConfigError, ConfigProblem, apply_default_config, expand_user_path,
-    llm_judge_config_or_default, load_config, resolve_config_path, routeable_models, routing_rules,
-    scoring_weights, telemetry_database_path, validate_config_warnings,
+    llm_judge_config_or_default, load_config, resolve_config_path, routeable_models,
+    routing_profiles, telemetry_database_path, validate_config_warnings,
 };
 use brouter_config_models::{BrouterConfig, ProviderConfig, ProviderKind};
-use brouter_provider::{ProviderClient, ProviderRegistry};
-use brouter_provider_models::{ModelId, ProviderId, RouteableModel};
-use brouter_router::Router;
-use brouter_router::{
-    DEFAULT_JUDGE_SYSTEM_PROMPT, build_judge_prompt, judge_request, parse_judge_response,
-    should_fire_trigger, top_2_score_gap,
-};
-use brouter_router_models::{
-    JudgeConfig, ReasoningLevel, RoutingDecision, RoutingObjective, ScoredCandidate,
-    SelectedRequestControls,
-};
+use brouter_server::ExplainOptions;
 use brouter_telemetry::TelemetryStore;
 use brouter_telemetry_models::{RoutingEvent, RoutingEventKind, SessionSummary};
 use clap::{Parser, Subcommand};
 use rand::TryRngCore as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tracing::{debug, info, warn as tracing_warn};
 use zeroize::Zeroizing;
 
 /// Runs the brouter command-line interface.
@@ -100,16 +88,18 @@ pub async fn run_cli() -> Result<()> {
             prompt,
             first_message,
             objective,
+            profile,
             judge,
         } => {
-            explain_route(
-                &resolve_and_load(config.as_deref())?,
-                &prompt,
+            let mut config = resolve_and_load(config.as_deref())?;
+            if let Some(objective) = objective {
+                config.router.default_objective = objective;
+            }
+            let options = ExplainOptions {
                 first_message,
-                objective.as_deref(),
-                judge,
-            )
-            .await
+                force_judge: judge,
+            };
+            explain_route(&config, &prompt, profile, options).await
         }
     }
 }
@@ -497,6 +487,7 @@ fn print_routing_event(event: &RoutingEvent) {
     match event.kind {
         RoutingEventKind::RouteDecision => print_route_decision_event(event),
         RoutingEventKind::ProviderAttempt => print_provider_attempt_event(event),
+        RoutingEventKind::JudgeInvocation => print_judge_attempt_event(event),
         _ => println!(
             "{}  {}  {}  {}",
             event.timestamp_ms,
@@ -623,6 +614,9 @@ fn print_judge_summary(payload: &serde_json::Value) {
         if !rationale.is_empty() {
             println!("          judge why: {rationale}");
         }
+        if let Some(error) = judge.get("error").and_then(serde_json::Value::as_str) {
+            println!("          judge error: {error}");
+        }
     }
 }
 
@@ -671,12 +665,58 @@ fn print_candidate_summary(payload: &serde_json::Value, selected: &str) {
     }
 }
 
+fn print_judge_attempt_event(event: &RoutingEvent) {
+    let payload = &event.payload;
+    let status = payload
+        .get("status_code")
+        .and_then(serde_json::Value::as_u64)
+        .map_or_else(|| "error".to_string(), |status| status.to_string());
+    println!(
+        "{}  judge  {} status={} cost=${:.6} request={} event={}",
+        event.timestamp_ms,
+        payload
+            .get("model_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<unknown>"),
+        status,
+        payload
+            .get("estimated_cost")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or_default(),
+        event.request_id,
+        event.event_id
+    );
+}
+
 fn print_provider_attempt_event(event: &RoutingEvent) {
     let payload = &event.payload;
     let model = payload
         .get("model_id")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("<unknown>");
+    if payload
+        .get("streaming")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        // The usage that a stream reported at its end; the attempt has its own event.
+        let tokens = payload
+            .get("total_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .map_or_else(|| "unknown".to_string(), |tokens| tokens.to_string());
+        println!(
+            "{}  usage  {} total_tokens={} request={} event={}",
+            event.timestamp_ms, model, tokens, event.request_id, event.event_id
+        );
+        return;
+    }
+    let control = |name: &str| {
+        payload
+            .get("request_controls")
+            .and_then(|controls| controls.get(name))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("default")
+    };
     let status = payload
         .get("status_code")
         .and_then(serde_json::Value::as_u64)
@@ -686,8 +726,15 @@ fn print_provider_attempt_event(event: &RoutingEvent) {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     println!(
-        "{}  attempt  {} status={} fallback={} request={} event={}",
-        event.timestamp_ms, model, status, fallback, event.request_id, event.event_id
+        "{}  attempt  {} tier={} reasoning={} status={} fallback={} request={} event={}",
+        event.timestamp_ms,
+        model,
+        control("service_tier"),
+        control("reasoning_effort"),
+        status,
+        fallback,
+        event.request_id,
+        event.event_id
     );
     if let Some(error) = payload
         .get("provider_error")
@@ -1418,373 +1465,26 @@ struct OpenAiDeviceTokenResponse {
     code_verifier: String,
 }
 
+/// Prints the decision that a server with this configuration would take.
 async fn explain_route(
     config: &BrouterConfig,
     prompt: &str,
-    first_message: bool,
-    objective: Option<&str>,
-    force_judge: bool,
+    profile: Option<String>,
+    options: ExplainOptions,
 ) -> Result<()> {
-    let models = routeable_models(config);
-    let judge_config = llm_judge_config_or_default(config, &models);
-    let objective = objective.map_or_else(
-        || RoutingObjective::from_name(&config.router.default_objective),
-        RoutingObjective::from_name,
-    );
-    let router = Router::new_with_rules(
-        models,
-        objective,
-        scoring_weights(config),
-        routing_rules(config),
-    );
-    let decision = router.route_chat(&prompt_request(prompt), first_message)?;
-    let mut decision =
-        maybe_invoke_judge(config, judge_config.as_ref(), &decision, force_judge).await?;
-    apply_explain_controls(&mut decision);
+    let mut request = prompt_request(prompt);
+    if let Some(profile) = profile {
+        if !routing_profiles(config).contains_key(&profile) {
+            bail!("unknown profile {profile:?}");
+        }
+        request.metadata = Some(BTreeMap::from([(
+            "brouter_profile".to_string(),
+            serde_json::Value::String(profile),
+        )]));
+    }
+    let decision = brouter_server::explain(config, &request, options).await?;
     println!("{}", serde_json::to_string_pretty(&decision)?);
     Ok(())
-}
-
-fn apply_explain_controls(decision: &mut RoutingDecision) {
-    let selected = decision
-        .candidates
-        .iter()
-        .find(|candidate| candidate.model_id == decision.selected_model);
-    let mut controls = SelectedRequestControls {
-        service_tier: selected
-            .and_then(|candidate| candidate.attributes.get("latency_class"))
-            .cloned(),
-        reasoning_effort: Some(match decision.features.reasoning {
-            ReasoningLevel::Low => "low".to_string(),
-            ReasoningLevel::Medium => "medium".to_string(),
-            ReasoningLevel::High => "high".to_string(),
-        }),
-        resource_pools: Vec::new(),
-    };
-    if let Some(reasoning) = &decision.reasoning {
-        if reasoning.service_tier.is_some() {
-            controls.service_tier.clone_from(&reasoning.service_tier);
-        }
-        if reasoning.reasoning_effort.is_some() {
-            controls
-                .reasoning_effort
-                .clone_from(&reasoning.reasoning_effort);
-        }
-    }
-    decision.request_controls = controls;
-}
-
-/// Optionally invokes the LLM judge and returns the updated decision.
-#[allow(clippy::too_many_lines)]
-async fn maybe_invoke_judge(
-    config: &BrouterConfig,
-    judge_config: Option<&JudgeConfig>,
-    decision: &RoutingDecision,
-    force_judge: bool,
-) -> Result<RoutingDecision> {
-    let Some(judge_config) = judge_config else {
-        return Ok(decision.clone());
-    };
-
-    // Determine if the judge should fire.
-    let rule_matched = decision.features.matched_rules.iter().any(|name| {
-        routing_rules(config)
-            .iter()
-            .any(|r| &r.name == name && r.llm_judge)
-    });
-    let gap = top_2_score_gap(&decision.candidates);
-    let should_fire = force_judge || should_fire_trigger(&judge_config.trigger, gap, rule_matched);
-    if !should_fire {
-        return Ok(decision.clone());
-    }
-
-    // Build judge request components.
-    let judge_model_id = &judge_config.model;
-    let system_prompt = judge_config
-        .system_prompt
-        .as_deref()
-        .unwrap_or(DEFAULT_JUDGE_SYSTEM_PROMPT);
-    // Build the list of candidate judge models from ALL configured models, grouped by
-    // provider (judge model first, then others from same provider, then other providers).
-    // Within each provider group, sort by quality ascending so cheaper/faster models are tried first.
-    let models = routeable_models(config);
-    let primary_provider = judge_config.provider.clone();
-    let mut judge_model_ids: Vec<ModelId> = vec![judge_model_id.clone()];
-    // Collect remaining models grouped by provider, sorted by quality ascending (cheapest first).
-    let mut by_provider: std::collections::BTreeMap<String, Vec<ModelId>> =
-        std::collections::BTreeMap::new();
-    for m in models.iter().filter(|m| &m.id != judge_model_id) {
-        by_provider
-            .entry(m.provider.to_string())
-            .or_default()
-            .push(m.id.clone());
-    }
-    // Sort each provider group by quality ascending (lower quality = cheaper/faster).
-    for ids in by_provider.values_mut() {
-        ids.sort_by(|a_id, b_id| {
-            let a_quality = models
-                .iter()
-                .find(|m| &m.id == a_id)
-                .map_or(0.0, |m| f64::from(m.quality));
-            let b_quality = models
-                .iter()
-                .find(|m| &m.id == b_id)
-                .map_or(0.0, |m| f64::from(m.quality));
-            a_quality
-                .partial_cmp(&b_quality)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-    }
-    // Append same-provider models first (to avoid propagating provider failures), then other providers.
-    if let Some(pp) = &primary_provider
-        && let Some(same) = by_provider.remove(&pp.to_string())
-    {
-        judge_model_ids.extend(same);
-    }
-    for (_, ids) in by_provider {
-        judge_model_ids.extend(ids);
-    }
-
-    // Try each judge model in fallback order until one succeeds.
-    // Track failed judge providers so we can filter them from candidate shortlist.
-    let registry = ProviderRegistry::from_config(config);
-    let client = ProviderClient::new();
-    let mut raw_text = String::new();
-    let mut used_judge_id = judge_model_id;
-    let mut failed_judge_providers: BTreeSet<ProviderId> = BTreeSet::new();
-
-    // Start with all candidates - will be filtered as judge providers fail.
-    let mut active_candidates: Vec<_> = decision.candidates.clone();
-
-    for candidate_id in &judge_model_ids {
-        debug!(
-            model_id = %candidate_id,
-            "trying judge model"
-        );
-
-        // Look up the actual model config to get the correct provider.
-        let configured_judge_model = models.iter().find(|m| &m.id == candidate_id).cloned();
-        let provider_id = configured_judge_model.as_ref().map_or_else(
-            || {
-                judge_config
-                    .provider
-                    .clone()
-                    .unwrap_or_else(|| ProviderId::new("local"))
-            },
-            |model| model.provider.clone(),
-        );
-
-        // Skip judge providers that have already failed (don't retry).
-        if failed_judge_providers.contains(&provider_id) {
-            debug!(
-                model_id = %candidate_id,
-                provider = %provider_id,
-                "skipping judge model (provider already failed)"
-            );
-            continue;
-        }
-
-        // Build fresh judge request with current filtered candidates.
-        let session_context = brouter_router_models::JudgeSessionContext::default();
-        let judge_user_prompt = build_judge_prompt(
-            &decision.features.original_prompt,
-            &format!("{:?}", decision.features.intent),
-            decision.objective,
-            &active_candidates,
-            &session_context,
-        );
-
-        // Structured logging: judge invocation
-        tracing::info!(
-            component = "judge",
-            judge_model = %candidate_id,
-            provider = %provider_id,
-            candidate_count = active_candidates.len(),
-            candidate_ids = ?active_candidates.iter().map(|c| c.model_id.as_str()).collect::<Vec<_>>(),
-            prompt_length = judge_user_prompt.len(),
-            "judge invocation started"
-        );
-
-        // Trace level: full judge prompt for debugging
-        tracing::trace!(
-            component = "judge",
-            judge_model = %candidate_id,
-            judge_prompt = %judge_user_prompt,
-            "full judge prompt"
-        );
-
-        let judge_req = judge_request(judge_config, system_prompt, &judge_user_prompt);
-
-        let judge_model = configured_judge_model.unwrap_or_else(|| RouteableModel {
-            id: candidate_id.clone(),
-            provider: provider_id.clone(),
-            upstream_model: candidate_id.to_string(),
-            context_window: 128_000,
-            input_cost_per_million: 0.0,
-            output_cost_per_million: 0.0,
-            quality: 50,
-            capabilities: vec![],
-            attributes: BTreeMap::new(),
-            display_badges: vec![],
-            max_estimated_cost: None,
-            metadata: ResolvedModelMetadata::default(),
-        });
-
-        match client
-            .chat_completions_best_effort(&registry, &judge_model, &judge_req)
-            .await
-        {
-            Ok(response) => {
-                let body = response.body.to_string();
-                // Skip non-JSON responses (e.g. HTML error pages)
-                if !body.trim_start().starts_with('{') {
-                    tracing_warn!(
-                        model_id = %candidate_id,
-                        provider = %provider_id,
-                        bytes = body.len(),
-                        sample = %body.trim().chars().take(300).collect::<String>(),
-                        "judge returned non-JSON"
-                    );
-                    failed_judge_providers.insert(provider_id.clone());
-                    filter_candidates_by_failed_providers(
-                        &mut active_candidates,
-                        &failed_judge_providers,
-                    );
-                    continue;
-                }
-                // Skip JSON error responses (e.g. usage limit reached)
-                if let Some(err_msg) = extract_api_error(&body) {
-                    tracing_warn!(
-                        model_id = %candidate_id,
-                        provider = %provider_id,
-                        error = %err_msg,
-                        response = %body.trim().chars().take(500).collect::<String>(),
-                        "judge API error"
-                    );
-                    failed_judge_providers.insert(provider_id.clone());
-                    filter_candidates_by_failed_providers(
-                        &mut active_candidates,
-                        &failed_judge_providers,
-                    );
-                    continue;
-                }
-                // Validate response is actually parseable as judge JSON.
-                // Use active candidates (filtered by healthy providers).
-                let parsed_result = parse_judge_response(&body, &active_candidates, candidate_id);
-                if let Some(err) = &parsed_result.error {
-                    tracing_warn!(
-                        model_id = %candidate_id,
-                        provider = %provider_id,
-                        parse_error = %err,
-                        sample = %body.trim().chars().take(500).collect::<String>(),
-                        "judge parse failure"
-                    );
-                    failed_judge_providers.insert(provider_id.clone());
-                    filter_candidates_by_failed_providers(
-                        &mut active_candidates,
-                        &failed_judge_providers,
-                    );
-                    continue;
-                }
-                // Accept this valid response
-                info!(
-                    model_id = %candidate_id,
-                    provider = %provider_id,
-                    response_length = body.len(),
-                    "judge succeeded"
-                );
-
-                // Trace level: full judge response for debugging
-                tracing::trace!(
-                    component = "judge",
-                    judge_model = %candidate_id,
-                    judge_response = %body,
-                    "full judge response"
-                );
-
-                raw_text = body;
-                used_judge_id = candidate_id;
-                break;
-            }
-            Err(e) => {
-                tracing_warn!(
-                    model_id = %candidate_id,
-                    provider = %provider_id,
-                    error = %e,
-                    "judge unavailable"
-                );
-                failed_judge_providers.insert(provider_id.clone());
-                filter_candidates_by_failed_providers(
-                    &mut active_candidates,
-                    &failed_judge_providers,
-                );
-            }
-        }
-    }
-
-    // Final validation using filtered candidates (judge was prompted with active models).
-    let reasoning = if raw_text.is_empty() {
-        tracing_warn!(
-            component = "judge",
-            failed_providers = ?failed_judge_providers.iter().map(ProviderId::as_str).collect::<Vec<_>>(),
-            "all judge models failed, using original decision"
-        );
-        return Ok(decision.clone());
-    } else {
-        parse_judge_response(&raw_text, &active_candidates, used_judge_id)
-    };
-
-    let mut updated = decision.clone();
-    updated.reasoning = Some(reasoning);
-    if updated.reasoning.as_ref().is_some_and(|r| r.overridden) {
-        updated.selected_model = updated.reasoning.as_ref().unwrap().chosen_model.clone();
-    }
-
-    // Structured logging: final routing decision
-    tracing::info!(
-        component = "router",
-        objective = ?decision.objective,
-        intent = ?decision.features.intent,
-        candidates_count = decision.candidates.len(),
-        selected_model = %updated.selected_model,
-        judge_overridden = %updated.reasoning.as_ref().is_some_and(|r| r.overridden),
-        "routing decision made"
-    );
-
-    Ok(updated)
-}
-
-/// Filters candidates by removing any whose provider is in the failed set.
-fn filter_candidates_by_failed_providers(
-    candidates: &mut Vec<ScoredCandidate>,
-    failed_providers: &BTreeSet<ProviderId>,
-) {
-    candidates.retain(|c| {
-        let provider_id = ProviderId::new(&c.provider);
-        !failed_providers.contains(&provider_id)
-    });
-}
-
-/// Returns the API error message from a judge response if it looks like an API error.
-fn extract_api_error(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if let Ok(parsed) = serde_json::from_str::<ApiErrorResponse>(trimmed)
-        && !parsed.error.message.is_empty()
-    {
-        return Some(parsed.error.message);
-    }
-    None
-}
-
-/// API error response shape for detecting provider failures.
-#[derive(serde::Deserialize)]
-struct ApiErrorResponse {
-    error: ApiErrorDetail,
-}
-
-#[derive(serde::Deserialize)]
-struct ApiErrorDetail {
-    message: String,
 }
 
 fn prompt_request(prompt: &str) -> ChatCompletionRequest {
@@ -2020,7 +1720,8 @@ enum Command {
     },
     /// Explains how a prompt would be routed.
     ///
-    /// This can send the prompt to a judge model, even without `--judge`.
+    /// The decision is that of a server just started with this config, live provider data
+    /// included. This can send the prompt to a judge model, even without `--judge`.
     Route {
         /// Path to the brouter TOML config.
         ///
@@ -2031,22 +1732,69 @@ enum Command {
         prompt: String,
         /// Treat the prompt as the first message in a session.
         ///
-        /// This is always on, with or without the flag.
-        #[arg(long, default_value_t = true)]
+        /// On by default; `--first-message=false` treats it as a later one.
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            require_equals = true,
+            default_value_t = true,
+            default_missing_value = "true"
+        )]
         first_message: bool,
         /// Override the configured default routing objective.
         ///
-        /// The objective of a matching routing rule still takes precedence.
-        ///
-        /// Accepts `cheapest`, `fastest`, `strongest`, `local-only`, or `balanced`; an
-        /// unrecognized name means `balanced`.
-        #[arg(long)]
+        /// The objective of a matching routing rule or of the profile still takes precedence.
+        #[arg(long, value_parser = OBJECTIVES)]
         objective: Option<String>,
+        /// Route with this profile instead of the configured default one.
+        #[arg(long)]
+        profile: Option<String>,
         /// Force LLM judge re-evaluation regardless of trigger settings.
         ///
-        /// Ignored if no judge is available. If every judge fails, the original decision is
-        /// printed.
+        /// Ignored if no judge is available or there is only one candidate to choose. If every
+        /// judge fails, the decision without it is printed.
         #[arg(long)]
         judge: bool,
     },
+}
+
+const OBJECTIVES: [&str; 7] = [
+    "balanced",
+    "cheapest",
+    "fastest",
+    "strongest",
+    "local-only",
+    "local_only",
+    "local",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_message(arguments: &[&str]) -> Option<bool> {
+        let arguments = ["brouter", "route"].iter().chain(arguments);
+        match Cli::try_parse_from(arguments).ok()?.command {
+            Command::Route { first_message, .. } => Some(first_message),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn first_message_can_be_turned_off() {
+        assert_eq!(first_message(&["hi"]), Some(true));
+        assert_eq!(first_message(&["--first-message", "hi"]), Some(true));
+        assert_eq!(first_message(&["--first-message=true", "hi"]), Some(true));
+        assert_eq!(first_message(&["--first-message=false", "hi"]), Some(false));
+        assert_eq!(first_message(&["--first-message=no", "hi"]), None);
+    }
+
+    #[test]
+    fn unknown_objectives_are_refused() {
+        for objective in OBJECTIVES {
+            assert!(first_message(&["--objective", objective, "hi"]).is_some());
+        }
+        assert_eq!(first_message(&["--objective", "best", "hi"]), None);
+    }
 }

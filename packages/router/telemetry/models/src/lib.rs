@@ -8,9 +8,10 @@ use brouter_provider_models::ModelId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Telemetry for one provider attempt made after a routing decision.
+/// Telemetry for one provider attempt: the request itself, or the question to a judge
+/// about its route.
 ///
-/// A request that falls back to other models can produce several of these.
+/// A request that is judged or falls back to other models can produce several of these.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageEvent {
     pub timestamp_ms: u64,
@@ -23,15 +24,13 @@ pub struct UsageEvent {
     /// Model name sent to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_model: Option<String>,
-    /// Service tier from the routing decision's request controls. A tier set
-    /// only by the request itself is sent but not recorded here.
+    /// Service tier sent to the provider; `None` if none was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-    /// Reasoning effort from the routing decision's request controls. A request
-    /// that sets its own effort is sent with that one, even if this differs.
+    /// Reasoning effort sent to the provider; `None` if none was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// Resource pools listed in the routing decision's request controls.
+    /// Resource pools that the attempt used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_pools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,12 +106,13 @@ pub struct RoutingEvent {
 
 /// Routing event kind.
 ///
-/// The brouter server currently emits only `RouteDecision`, `ProviderAttempt`
-/// and `UserPreferenceApplied`.
+/// The brouter server currently emits only `RouteDecision`, `JudgeInvocation`,
+/// `ProviderAttempt` and `UserPreferenceApplied`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingEventKind {
     RouteDecision,
+    /// One attempt to ask an LLM judge about a route, with its estimated cost.
     JudgeInvocation,
     ControlsApplied,
     /// A provider call, including a fallback, or the token usage observed at

@@ -110,6 +110,26 @@ fn validate_reports_unknown_keys_and_unused_settings() {
     assert!(!unused.run(&["validate", "--strict"]).status.success());
 }
 
+#[test]
+fn route_follows_its_options() {
+    let home = Home::new(CONFIG);
+    let route = |arguments: &[&str]| -> Value {
+        let output = home.run(&[&["route", "hello"], arguments].concat());
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        serde_json::from_slice(&output.stdout).expect("output should be JSON")
+    };
+
+    let default = route(&[]);
+    assert_eq!(default["selected_model"], "good");
+    assert_eq!(default["features"]["is_first_message"], true);
+    let later = route(&["--first-message=false"]);
+    assert_eq!(later["features"]["is_first_message"], false);
+    let profile = route(&["--profile", "fair_only"]);
+    assert_eq!(profile["selected_model"], "fair");
+    let unknown = home.run(&["route", "hello", "--profile", "fair_onyl"]);
+    assert!(!unknown.status.success());
+}
+
 #[cfg(unix)]
 mod unix {
     use std::io::{Read as _, Write as _};

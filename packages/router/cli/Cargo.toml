@@ -23,13 +23,8 @@ anyhow = { workspace = true, features = ["std"] }
 base64 = { workspace = true }
 bcode_config = { workspace = true }
 brouter_api_models = { workspace = true }
-brouter_catalog_models = { workspace = true }
 brouter_config = { workspace = true }
 brouter_config_models = { workspace = true }
-brouter_provider = { workspace = true }
-brouter_provider_models = { workspace = true }
-brouter_router = { workspace = true }
-brouter_router_models = { workspace = true }
 brouter_server = { workspace = true }
 brouter_telemetry = { workspace = true }
 brouter_telemetry_models = { workspace = true }
@@ -64,8 +59,6 @@ fail-on-warnings = [
     "brouter_api_models/fail-on-warnings",
     "brouter_config/fail-on-warnings",
     "brouter_config_models/fail-on-warnings",
-    "brouter_router/fail-on-warnings",
-    "brouter_router_models/fail-on-warnings",
     "brouter_server/fail-on-warnings",
     "brouter_telemetry/fail-on-warnings",
     "brouter_telemetry_models/fail-on-warnings",

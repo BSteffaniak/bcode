@@ -16,12 +16,13 @@ pub struct BudgetReservation {
     estimated_cost: f64,
 }
 
-/// Reserves an estimated cost in the budget of a session, or returns `None` if it
-/// exceeds what is left.
+/// Reserves an estimated cost in the budget of a session, or returns `None` if the
+/// session could then not pay `keep_free` any more.
 pub async fn reserve_budget(
     state: &AppState,
     session_id: Option<&str>,
     estimated_cost: f64,
+    keep_free: f64,
 ) -> Result<Option<BudgetReservation>, TelemetryError> {
     let (Some(limit), Some(session_id)) = (state.max_session_estimated_cost, session_id) else {
         return Ok(Some(BudgetReservation::default()));
@@ -38,7 +39,7 @@ pub async fn reserve_budget(
         return Ok(Some(BudgetReservation::default()));
     };
     let reserved_cost = reservations.entry(session_id.to_string()).or_default();
-    if recorded_cost + *reserved_cost + estimated_cost > limit {
+    if recorded_cost + *reserved_cost + estimated_cost + keep_free > limit {
         return Ok(None);
     }
     *reserved_cost += estimated_cost;

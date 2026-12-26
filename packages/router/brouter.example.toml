@@ -11,14 +11,14 @@ default_objective = "balanced"
 # Optional named profile for brouter/auto. Requests can also use model = "profile:<name>",
 # x-brouter-profile, or metadata.brouter_profile.
 # default_profile = "conserve_openai"
-# When router.llm_judge is omitted, brouter picks a safe low-cost judge from
-# configured chat models and uses it when deterministic scores are close.
-default_judge = true
+# Set this to true to let the cheapest chat model with known prices decide when the
+# best scores are close. It gets the prompt. See router.llm_judge for a judge of your choice.
+default_judge = false
 provider_failure_threshold = 3
 provider_cooldown_ms = 30000
 # Optional budget guards based on router cost estimates.
 # max_estimated_cost = 0.05
-# max_session_estimated_cost = 1.00
+# max_session_estimated_cost = 1.00 # includes the judge
 
 [router.aliases]
 fast = "fast_local"
@@ -76,19 +76,20 @@ code_bonus = 15.0
 reasoning_bonus = 20.0
 policy_penalty = 30.0
 
-# LLM judge re-evaluates routing decisions when configured.
-# The judge model is selected from the shortlist just like any other candidate,
-# and if it fails (e.g., provider usage limit), brouter falls back to other
-# available models across all enabled providers.
-# [[router.llm_judge]]
-# The model used to generate routing rationales. Must be in the models list.
-# model = "fast_model"
+# An LLM judge decides between the best candidates when their scores are close or
+# when a matched rule has llm_judge = true. It reads the prompt and chooses only from
+# the shortlist that it is shown. If the judge model fails, is over budget, or may not
+# get the request under its profile, another chat model judges; if none can, the best
+# scored candidate stays.
+# [router.llm_judge]
+# model = "cheap_cloud"
 # provider = "openai"
 # system_prompt = "You are a routing advisor..."
+# timeout_ms = 120000 # time for a local model to load; other judges get 10 seconds at most
 # trigger = { score_gap_threshold = 5.0, rule_triggered = true }
-# shortlist = { size = 5, min_score = 0.0 }
-# output = { structured = true, max_tokens = 256, temperature = 0.0 }
-# budget = { max_estimated_cost = 0.0 }
+# shortlist = { size = 5 } # min_score = 40.0, deny = [{ providers = ["openai"] }]
+# output = { structured = true, max_tokens = 4096, temperature = 0.3 }
+# budget = { max_estimated_cost = 0.01 } # per judgement; unset means no limit
 
 [[router.rules]]
 name = "private-local"

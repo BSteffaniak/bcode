@@ -7,15 +7,15 @@ use std::collections::BTreeSet;
 
 use brouter_catalog::FallbackCatalog;
 use brouter_config_models::{
-    BrouterConfig, CandidateSelectorConfig, ContextConfig, ContextReportingMode, ModelConfig,
-    ProviderConfig, ProviderKind, ResourcePoolConfig,
+    BrouterConfig, CandidateSelectorConfig, ContextConfig, ContextReportingMode, LlmJudgeConfig,
+    ModelConfig, ProviderConfig, ProviderKind, ResourcePoolConfig,
 };
 use brouter_provider_models::{ModelCapability, RouteableModel};
 use brouter_router_models::PromptIntent;
 
 use crate::{
-    ConfigError, deny_selector, is_openrouter_like, preset_kind, provider_family, routeable_models,
-    routing_profiles,
+    ConfigError, deny_selector, is_openrouter_like, llm_judge_config_or_default, preset_kind,
+    provider_family, routeable_models, routing_profiles,
 };
 
 /// Something wrong with one setting of a configuration.
@@ -93,8 +93,8 @@ impl Problems {
 /// * A name that brouter does not know: an objective, intent, preset, override mode,
 ///   secret store, default profile, or a capability in a rule or selector.
 /// * A model of an unknown provider, or a context window of 0.
-/// * A selector of a profile without any condition, or an empty text in `when_contains`;
-///   it would match everything.
+/// * A selector of a profile or of the judge's shortlist without any condition, or an
+///   empty text in `when_contains`; it would match everything.
 /// * A number that makes no sense, such as a negative budget.
 /// * A server address that is not an IP address.
 pub fn validate_config(config: &BrouterConfig) -> Result<(), ConfigError> {
@@ -114,6 +114,9 @@ pub fn validate_config(config: &BrouterConfig) -> Result<(), ConfigError> {
         );
     }
     router_mistakes(config, &mut mistakes);
+    if let Some(judge) = &config.router.llm_judge {
+        judge_mistakes(judge, &mut mistakes);
+    }
     for (id, provider) in &config.providers {
         provider_mistakes(&format!("providers.{id}"), provider, &mut mistakes);
     }
@@ -239,6 +242,43 @@ fn selector_mistakes(path: &str, selector: &CandidateSelectorConfig, mistakes: &
     mistakes.capabilities(&format!("{path}.capabilities"), &selector.capabilities);
 }
 
+fn judge_mistakes(judge: &LlmJudgeConfig, mistakes: &mut Problems) {
+    let path = "router.llm_judge";
+    mistakes.add_if(
+        judge.timeout_ms == Some(0),
+        format!("{path}.timeout_ms"),
+        "must be at least 1, or the judge cannot answer",
+    );
+    mistakes.finite(
+        format!("{path}.trigger.score_gap_threshold"),
+        Some(judge.trigger.score_gap_threshold),
+    );
+    mistakes.finite(
+        format!("{path}.shortlist.min_score"),
+        judge.shortlist.min_score,
+    );
+    for (index, selector) in judge.shortlist.deny.iter().enumerate() {
+        selector_mistakes(
+            &format!("{path}.shortlist.deny[{index}]"),
+            selector,
+            mistakes,
+        );
+    }
+    mistakes.add_if(
+        judge.output.max_tokens == 0,
+        format!("{path}.output.max_tokens"),
+        "must be at least 1, or the judge cannot answer",
+    );
+    mistakes.finite(
+        format!("{path}.output.temperature"),
+        Some(judge.output.temperature),
+    );
+    mistakes.not_negative(
+        format!("{path}.budget.max_estimated_cost"),
+        judge.budget.max_estimated_cost,
+    );
+}
+
 fn provider_mistakes(path: &str, provider: &ProviderConfig, mistakes: &mut Problems) {
     if let Some(preset) = &provider.preset
         && preset_kind(&preset.to_lowercase()).is_none()
@@ -355,6 +395,7 @@ pub fn validate_config_warnings(config: &BrouterConfig) -> Vec<ConfigProblem> {
     alias_warnings(config, &known, &mut warnings);
     profile_warnings(config, &known, &mut warnings);
     rule_warnings(config, &known, &mut warnings);
+    judge_warnings(config, &known, &mut warnings);
     warnings.0
 }
 
@@ -827,6 +868,80 @@ fn rule_warnings(config: &BrouterConfig, known: &Known<'_>, warnings: &mut Probl
     }
 }
 
+fn judge_warnings(config: &BrouterConfig, known: &Known<'_>, warnings: &mut Problems) {
+    let Some(judge) = &config.router.llm_judge else {
+        warnings.add_if(
+            config.router.default_judge
+                && llm_judge_config_or_default(config, &known.models).is_none(),
+            "router.default_judge",
+            "needs two chat models, one of them with known prices, so it has an effect only if a \
+             provider lists them",
+        );
+        return;
+    };
+    let path = "router.llm_judge";
+    if let Some(provider) = &judge.provider
+        && !config.providers.contains_key(provider)
+    {
+        warnings.add(
+            format!("{path}.provider"),
+            format!("names the unknown provider {provider:?}"),
+        );
+    }
+    if let Some(model) = known.model(&judge.model) {
+        warnings.add_if(
+            !model.has_capability(ModelCapability::Chat),
+            format!("{path}.model"),
+            "has no chat capability, so other models judge instead",
+        );
+        let answer_cost =
+            f64::from(judge.output.max_tokens) * model.output_cost_per_million / 1_000_000.0;
+        warnings.add_if(
+            judge
+                .budget
+                .max_estimated_cost
+                .is_some_and(|budget| answer_cost > budget),
+            format!("{path}.budget.max_estimated_cost"),
+            "is less than an answer of output.max_tokens costs, so router.llm_judge.model \
+             never judges",
+        );
+    } else {
+        warnings.add(
+            format!("{path}.model"),
+            format!(
+                "names the model {:?}, which is not configured, so its price and size are unknown",
+                judge.model
+            ),
+        );
+    }
+    let provider_timeout = known
+        .model(&judge.model)
+        .map(|model| model.provider.as_str())
+        .or(judge.provider.as_deref())
+        .and_then(|provider| config.providers.get(provider)?.timeout_ms);
+    warnings.add_if(
+        judge
+            .timeout_ms
+            .zip(provider_timeout)
+            .is_some_and(|(judge, provider)| judge > provider),
+        format!("{path}.timeout_ms"),
+        "is longer than timeout_ms of the provider, which ends the attempt before",
+    );
+    warnings.add_if(
+        judge.shortlist.size < 2,
+        format!("{path}.shortlist.size"),
+        "is below 2, so the judge has no choice and is never asked",
+    );
+    for (index, selector) in judge.shortlist.deny.iter().enumerate() {
+        check_selector(
+            &format!("{path}.shortlist.deny[{index}]"),
+            selector,
+            known,
+            warnings,
+        );
+    }
+}
+
 fn unknown_capabilities(capabilities: &[String]) -> BTreeSet<&String> {
     capabilities
         .iter()
@@ -950,6 +1065,22 @@ mod tests {
                 "router.rules.r.require_capabilities",
             ),
             (
+                "[router.llm_judge]\nmodel = \"small\"\noutput = { max_tokens = 0 }",
+                "router.llm_judge.output.max_tokens",
+            ),
+            (
+                "[router.llm_judge]\nmodel = \"small\"\ntimeout_ms = 0",
+                "router.llm_judge.timeout_ms",
+            ),
+            (
+                "[router.llm_judge]\nmodel = \"small\"\nbudget = { max_estimated_cost = -1.0 }",
+                "router.llm_judge.budget.max_estimated_cost",
+            ),
+            (
+                "[router.llm_judge]\nmodel = \"small\"\nshortlist = { deny = [{}] }",
+                "router.llm_judge.shortlist.deny[0]",
+            ),
+            (
                 "[router.dynamic_policy]\nlow_remaining_ratio = 25.0",
                 "router.dynamic_policy.low_remaining_ratio",
             ),
@@ -1054,6 +1185,25 @@ mod tests {
             ("[router.aliases]\na = \"smal\"", "router.aliases.a"),
             ("[router.groups]\ng = [\"smal\"]", "router.groups.g"),
             (
+                "[router.llm_judge]\nmodel = \"smal\"",
+                "router.llm_judge.model",
+            ),
+            (
+                "[router.llm_judge]\nmodel = \"slow\"\ntimeout_ms = 5001\n\
+                 [providers.two]\nbase_url = \"http://localhost:2/v1\"\ntimeout_ms = 5000\n\
+                 [models.slow]\nprovider = \"two\"\nmodel = \"slow-1\"\n\
+                 context_window = 8192\ncapabilities = [\"chat\"]",
+                "router.llm_judge.timeout_ms",
+            ),
+            (
+                "[router.llm_judge]\nmodel = \"small\"\nshortlist = { size = 1 }",
+                "router.llm_judge.shortlist.size",
+            ),
+            (
+                "[router.llm_judge]\nmodel = \"big\"\nbudget = { max_estimated_cost = 0.001 }",
+                "router.llm_judge.budget.max_estimated_cost",
+            ),
+            (
                 "[providers.box.introspection]\nlimits = true",
                 "providers.box.introspection.limits",
             ),
@@ -1127,7 +1277,20 @@ mod tests {
         assert_eq!(warnings(&config), Vec::<String>::new());
 
         config.models.remove("small");
+        config.router.default_judge = false;
         assert_eq!(warnings(&config), ["router.rules.r.objective"]);
+    }
+
+    #[test]
+    fn the_default_judge_needs_a_known_price() {
+        let mut config = base_with("");
+        let big = config.models.get_mut("big").expect("the model exists");
+        big.input_cost_per_million = None;
+        big.output_cost_per_million = None;
+
+        assert_eq!(warnings(&config), ["router.default_judge"]);
+        config.router.default_judge = false;
+        assert_eq!(warnings(&config), Vec::<String>::new());
     }
 
     #[test]

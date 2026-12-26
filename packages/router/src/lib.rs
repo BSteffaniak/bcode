@@ -19,18 +19,13 @@ use brouter_router_models::{
 };
 use thiserror::Error;
 
-// Re-export judge types so config package can access them via the router crate.
-#[allow(unused_imports)]
-pub use brouter_router_models::{
-    JudgeConfig, JudgeOutput, JudgeSessionContext, JudgeShortlistConfig, JudgeTrigger,
-    RecentDecision, should_fire_trigger,
+// Judge helpers for use by the server package.
+pub use llm_judge::{
+    DEFAULT_JUDGE_SYSTEM_PROMPT, JudgeAnswer, JudgeQuestion, build_judge_prompt,
+    estimated_judge_cost, judge_request, judge_shortlist, parse_judge_response, top_2_score_gap,
 };
 
-// Re-export llm_judge helpers for use by the server package.
-pub use llm_judge::{
-    DEFAULT_JUDGE_SYSTEM_PROMPT, build_judge_prompt, judge_request, parse_judge_response,
-    top_2_score_gap,
-};
+/// Reason why a request has no route.
 #[derive(Debug, Error)]
 pub enum RouterError {
     #[error("no configured model can satisfy the request")]
@@ -195,16 +190,10 @@ impl Router {
     ) -> Result<RoutingDecision, RouterError> {
         let prompt_text = request_prompt_text(request);
         let latest_user_text = request_latest_user_text(request);
-        let classification_text = latest_user_text
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .unwrap_or(prompt_text.as_str());
+        let classification_text = latest_user_text.as_deref().unwrap_or(prompt_text.as_str());
         let mut features =
             analyze_prompt_texts(classification_text, &prompt_text, request, is_first_message);
-        let profile = options
-            .profile
-            .as_deref()
-            .and_then(|profile| self.profiles.get(profile));
+        let profile = self.profile(&options);
         let rule_objective = self.apply_rules(&classification_text.to_lowercase(), &mut features);
         let objective = options.preference.map_or_else(
             || {
@@ -235,6 +224,55 @@ impl Router {
             objective,
             allowed_models.as_deref(),
             profile,
+            &options.dynamic_policy_effects,
+        )
+    }
+
+    fn profile(&self, options: &RoutingOptions) -> Option<&RoutingProfile> {
+        self.profiles.get(options.profile.as_deref()?)
+    }
+
+    /// Returns why a model may not get a request at all, whatever it can do.
+    ///
+    /// This covers what restricts where the request goes: the allowed models, the
+    /// profile, the account state, a local-only route and required attributes. It
+    /// does not cover the context window, capabilities other than local, or cost.
+    /// `decision` and `options` are those of the request.
+    #[must_use]
+    pub fn policy_exclusion(
+        &self,
+        model: &RouteableModel,
+        decision: &RoutingDecision,
+        options: &RoutingOptions,
+    ) -> Option<String> {
+        policy_exclusion_reason(
+            model,
+            &decision.features,
+            decision.objective,
+            options.allowed_models.as_deref(),
+            self.profile(options),
+            &options.dynamic_policy_effects,
+        )
+    }
+
+    /// Returns why the prompt of a request may not go to a model that the user has
+    /// chosen for another purpose, such as judging.
+    ///
+    /// This covers the profile, the account state and a local-only route. The model
+    /// group and the attributes that a request asks for only say which model shall
+    /// answer it, so they do not count.
+    #[must_use]
+    pub fn prompt_exclusion(
+        &self,
+        model: &RouteableModel,
+        decision: &RoutingDecision,
+        options: &RoutingOptions,
+    ) -> Option<String> {
+        prompt_exclusion_reason(
+            model,
+            &decision.features,
+            decision.objective,
+            self.profile(options),
             &options.dynamic_policy_effects,
         )
     }
@@ -383,11 +421,15 @@ pub fn analyze_chat_request(
 ) -> PromptFeatures {
     let prompt_text = request_prompt_text(request);
     let latest_user_text = request_latest_user_text(request);
-    let classification_text = latest_user_text
-        .as_deref()
-        .filter(|text| !text.is_empty())
-        .unwrap_or(prompt_text.as_str());
+    let classification_text = latest_user_text.as_deref().unwrap_or(prompt_text.as_str());
     analyze_prompt_texts(classification_text, &prompt_text, request, is_first_message)
+}
+
+/// Returns the text that decides the route of a request: the latest user
+/// message or, if that has no text, all messages.
+#[must_use]
+pub fn deciding_prompt_text(request: &ChatCompletionRequest) -> String {
+    request_latest_user_text(request).unwrap_or_else(|| request_prompt_text(request))
 }
 
 const fn preference_objective(preference: RoutingPreference) -> RoutingObjective {
@@ -450,6 +492,7 @@ fn request_prompt_text(request: &ChatCompletionRequest) -> String {
         .join("\n")
 }
 
+/// Returns the text of the latest user message, unless it is empty.
 fn request_latest_user_text(request: &ChatCompletionRequest) -> Option<String> {
     request
         .messages
@@ -457,6 +500,7 @@ fn request_latest_user_text(request: &ChatCompletionRequest) -> Option<String> {
         .rev()
         .find(|message| message.role.eq_ignore_ascii_case("user"))
         .map(|message| message.content.as_text())
+        .filter(|text| !text.is_empty())
 }
 
 fn analyze_prompt_texts(
@@ -664,7 +708,8 @@ fn add_safety_margin(tokens: u32, margin_ratio: f64) -> u32 {
     }
 }
 
-fn candidate_exclusion_reason(
+/// Returns why a model may not get the request, whatever it can do.
+fn policy_exclusion_reason(
     model: &RouteableModel,
     features: &PromptFeatures,
     objective: RoutingObjective,
@@ -675,6 +720,25 @@ fn candidate_exclusion_reason(
     if allowed_models.is_some_and(|allowed| !allowed.contains(&model.id)) {
         return Some("not in requested model group or allowlist".to_string());
     }
+    let prompt =
+        prompt_exclusion_reason(model, features, objective, profile, dynamic_policy_effects);
+    if prompt.is_some() {
+        return prompt;
+    }
+    if !attributes_match(&model.attributes, &features.required_attributes) {
+        return Some("missing required routing attributes".to_string());
+    }
+    None
+}
+
+/// Returns why the prompt may not go to a model, whichever model shall answer it.
+fn prompt_exclusion_reason(
+    model: &RouteableModel,
+    features: &PromptFeatures,
+    objective: RoutingObjective,
+    profile: Option<&RoutingProfile>,
+    dynamic_policy_effects: &[DynamicPolicyEffect],
+) -> Option<String> {
     if let Some(profile) = profile
         && !profile.allow.is_empty()
         && !profile
@@ -693,6 +757,35 @@ fn candidate_exclusion_reason(
     if objective == RoutingObjective::LocalOnly && !model.has_capability(ModelCapability::Local) {
         return Some("local-only objective requires local capability".to_string());
     }
+    if features
+        .required_capabilities
+        .contains(&ModelCapability::Local)
+        && !model.has_capability(ModelCapability::Local)
+    {
+        return Some("missing required capability Local".to_string());
+    }
+    None
+}
+
+fn candidate_exclusion_reason(
+    model: &RouteableModel,
+    features: &PromptFeatures,
+    objective: RoutingObjective,
+    allowed_models: Option<&[ModelId]>,
+    profile: Option<&RoutingProfile>,
+    dynamic_policy_effects: &[DynamicPolicyEffect],
+) -> Option<String> {
+    let policy = policy_exclusion_reason(
+        model,
+        features,
+        objective,
+        allowed_models,
+        profile,
+        dynamic_policy_effects,
+    );
+    if policy.is_some() {
+        return policy;
+    }
     if model.context_window < features.required_context_tokens {
         return Some(format!(
             "context_window {} below required context {}",
@@ -705,9 +798,6 @@ fn candidate_exclusion_reason(
         .find(|capability| !model.has_capability(**capability))
     {
         return Some(format!("missing required capability {capability:?}"));
-    }
-    if !attributes_match(&model.attributes, &features.required_attributes) {
-        return Some("missing required routing attributes".to_string());
     }
     None
 }
@@ -962,12 +1052,18 @@ fn apply_session_bias(
 }
 
 fn estimate_cost(model: &RouteableModel, features: &PromptFeatures) -> f64 {
+    cost_of_tokens(
+        model,
+        features.estimated_input_tokens,
+        features.estimated_output_tokens,
+    )
+}
+
+fn cost_of_tokens(model: &RouteableModel, input_tokens: u32, output_tokens: u32) -> f64 {
     let input_cost_per_million = model.input_cost_per_million.max(0.0);
     let output_cost_per_million = model.output_cost_per_million.max(0.0);
-    let input_cost =
-        f64::from(features.estimated_input_tokens) / 1_000_000.0 * input_cost_per_million;
-    let output_cost =
-        f64::from(features.estimated_output_tokens) / 1_000_000.0 * output_cost_per_million;
+    let input_cost = f64::from(input_tokens) / 1_000_000.0 * input_cost_per_million;
+    let output_cost = f64::from(output_tokens) / 1_000_000.0 * output_cost_per_million;
     (input_cost + output_cost).max(0.0)
 }
 
@@ -1253,6 +1349,24 @@ mod tests {
         assert_eq!(decision.candidates.len(), 1);
         assert_eq!(decision.selected_model, ModelId::new("general"));
         assert!(decision.excluded_candidates[0].reason.contains("cost"));
+    }
+
+    #[test]
+    fn policy_exclusion_covers_where_a_request_may_go_but_not_ability() {
+        let router = Router::new(test_models(), RoutingObjective::LocalOnly);
+        let options = RoutingOptions::default();
+        let decision = router
+            .route_chat(&chat_request("hello"), true)
+            .expect("router should choose the local model");
+        let mut small = test_models().remove(0);
+        small.context_window = 1;
+        assert_eq!(router.policy_exclusion(&small, &decision, &options), None);
+        small.capabilities.clear();
+        assert!(
+            router
+                .policy_exclusion(&small, &decision, &options)
+                .is_some()
+        );
     }
 
     fn priority_trigger_router() -> Router {

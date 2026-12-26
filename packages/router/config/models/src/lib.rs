@@ -140,15 +140,16 @@ pub struct RouterConfig {
     pub classifier: Option<ClassifierConfig>,
     #[serde(default)]
     pub llm_judge: Option<LlmJudgeConfig>,
-    /// Whether, without `llm_judge`, the cheapest chat model is used as judge when at least two
-    /// chat models exist. That judge's trigger matches no score gap or rule, so the server does
-    /// not call it.
-    #[serde(default = "default_default_judge")]
+    /// Whether, without `llm_judge`, the cheapest chat model with known prices is used as judge
+    /// when at least two chat models exist. It has the defaults of [`LlmJudgeConfig`], so it
+    /// decides close cases. Off by default, as the judge gets the prompt.
+    #[serde(default)]
     pub default_judge: bool,
     /// Consecutive failures after which a provider is skipped for a cooldown period.
     #[serde(default = "default_provider_failure_threshold")]
     pub provider_failure_threshold: u32,
-    /// Length of that cooldown period.
+    /// Length of that cooldown period, and of the one in which a provider is not asked to judge
+    /// after a judge there failed.
     #[serde(default = "default_provider_cooldown_ms")]
     pub provider_cooldown_ms: u64,
     /// Highest estimated cost allowed for one chat completion attempt.
@@ -177,7 +178,7 @@ impl Default for RouterConfig {
             profiles: BTreeMap::new(),
             classifier: None,
             llm_judge: None,
-            default_judge: default_default_judge(),
+            default_judge: false,
             provider_failure_threshold: default_provider_failure_threshold(),
             provider_cooldown_ms: default_provider_cooldown_ms(),
             max_estimated_cost: None,
@@ -188,10 +189,6 @@ impl Default for RouterConfig {
 
 fn default_objective() -> String {
     "balanced".to_string()
-}
-
-const fn default_default_judge() -> bool {
-    true
 }
 
 const fn default_provider_failure_threshold() -> u32 {
@@ -601,7 +598,9 @@ pub struct RouterRuleConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LlmJudgeConfig {
-    /// The model to use for LLM judge calls.
+    /// The model to use for LLM judge calls. The judge reads the prompt, so it is passed over if
+    /// the profile, the account state or a local-only route keep the prompt from it. It need not
+    /// be in the model group of the request.
     pub model: String,
     /// Provider whose other models are tried first if the judge model fails. Also used to call
     /// `model` when it is not a routeable model id.
@@ -610,6 +609,12 @@ pub struct LlmJudgeConfig {
     /// Replaces the built-in judge system prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// Longest time that `model` may take for one judgement, by default
+    /// [`Self::DEFAULT_TIMEOUT_MS`], as a local model may have to load first. A shorter
+    /// `timeout_ms` of the provider applies as well. Models that brouter picks as judges get at
+    /// most [`Self::PICKED_TIMEOUT_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub trigger: LlmJudgeTriggerConfig,
     #[serde(default)]
@@ -620,11 +625,15 @@ pub struct LlmJudgeConfig {
     pub budget: LlmJudgeBudgetConfig,
 }
 
+impl LlmJudgeConfig {
+    /// Default time limit of a judge that the user has configured.
+    pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+    /// Time limit of a judge that brouter picks: the default judge and fallbacks.
+    pub const PICKED_TIMEOUT_MS: u64 = 10_000;
+}
+
 /// Trigger configuration for when the LLM judge fires.
-///
-/// The per-field defaults apply when the table is present. The `Default` implementation, used
-/// when [`LlmJudgeConfig`] has no `trigger` table, gives `0.0` and `false`.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LlmJudgeTriggerConfig {
     /// Fire LLM judge when top-2 candidate score gap is below this threshold.
@@ -633,6 +642,15 @@ pub struct LlmJudgeTriggerConfig {
     /// Fire LLM judge when a matched rule has `llm_judge` = true (regardless of score gap).
     #[serde(default = "default_llm_judge_rule_triggered")]
     pub rule_triggered: bool,
+}
+
+impl Default for LlmJudgeTriggerConfig {
+    fn default() -> Self {
+        Self {
+            score_gap_threshold: default_llm_judge_score_gap_threshold(),
+            rule_triggered: default_llm_judge_rule_triggered(),
+        }
+    }
 }
 
 const fn default_llm_judge_score_gap_threshold() -> f64 {
@@ -644,16 +662,19 @@ const fn default_llm_judge_rule_triggered() -> bool {
 }
 
 /// Shortlist configuration for LLM judge candidate presentation.
+///
+/// The judge sees and chooses from the shortlist only. It is not asked if the best scored
+/// candidate is not on it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LlmJudgeShortlistConfig {
     /// Maximum number of candidates to include in the shortlist.
     #[serde(default = "default_llm_judge_shortlist_size")]
     pub size: usize,
-    /// Minimum deterministic score floor. Not currently enforced: no candidate is excluded by it.
-    #[serde(default)]
-    pub min_score: f64,
-    /// Additional exclusions from the shortlist. Not currently enforced.
+    /// Lowest deterministic score of a candidate on the shortlist. Unset means no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f64>,
+    /// Candidates to keep off the shortlist. They stay available as fallbacks.
     #[serde(default)]
     pub deny: Vec<CandidateSelectorConfig>,
 }
@@ -666,17 +687,14 @@ impl Default for LlmJudgeShortlistConfig {
     fn default() -> Self {
         Self {
             size: default_llm_judge_shortlist_size(),
-            min_score: 0.0,
+            min_score: None,
             deny: Vec::new(),
         }
     }
 }
 
 /// Output configuration for LLM judge responses.
-///
-/// The per-field defaults apply when the table is present. The `Default` implementation, used
-/// when there is no `output` table and by the default judge, gives `false`, `0` and `0.0`.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LlmJudgeOutputConfig {
     /// Request structured JSON output by setting `response_format` to a JSON object.
@@ -688,6 +706,16 @@ pub struct LlmJudgeOutputConfig {
     /// Temperature for reasoning calls. Values of `0.0` or less are not sent.
     #[serde(default = "default_llm_judge_temperature")]
     pub temperature: f64,
+}
+
+impl Default for LlmJudgeOutputConfig {
+    fn default() -> Self {
+        Self {
+            structured: default_llm_judge_structured(),
+            max_tokens: default_llm_judge_max_tokens(),
+            temperature: default_llm_judge_temperature(),
+        }
+    }
 }
 
 const fn default_llm_judge_structured() -> bool {
@@ -706,9 +734,11 @@ const fn default_llm_judge_temperature() -> f64 {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LlmJudgeBudgetConfig {
-    /// Maximum estimated cost for the reasoning call. Not currently enforced.
-    #[serde(default)]
-    pub max_estimated_cost: f64,
+    /// Highest estimated cost of one judgement, including answers that could not be used. `0`
+    /// allows only judges without a price. Unset means no limit of its own; the limits of the
+    /// router, the provider and the model apply in any case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_estimated_cost: Option<f64>,
 }
 
 /// Optional prompt classifier configuration.

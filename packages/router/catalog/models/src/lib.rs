@@ -105,6 +105,10 @@ pub struct ResolvedModelMetadata {
     pub max_output_tokens_source: MetadataProvenance,
     /// Provenance shared by the input and output costs.
     pub cost: MetadataProvenance,
+    /// Whether both prices are known and valid. A price that is not counts as 0 in
+    /// cost estimates, so the model only seems to be free.
+    #[serde(default)]
+    pub has_known_price: bool,
     /// Provenance of the model's capability list, not the list itself.
     pub capabilities: MetadataProvenance,
 }

@@ -7,21 +7,22 @@
 mod validation;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use brouter_catalog::FallbackCatalog;
 use brouter_catalog_models::{
     MetadataOverrideMode, MetadataProvenance, MetadataSource, ResolvedModelMetadata,
 };
 use brouter_config_models::{
-    BrouterConfig, CandidateSelectorConfig, DenyRuleConfig, ProviderConfig,
+    BrouterConfig, CandidateSelectorConfig, DenyRuleConfig, LlmJudgeConfig, ProviderConfig,
     ProviderIntrospectionConfig, ProviderKind,
 };
 use brouter_introspection_models::{CatalogModel, IntrospectionSnapshot, MetadataField};
 use brouter_provider_models::{ModelCapability, ModelId, ProviderId, RouteableModel};
 use brouter_router_models::{
     CandidateDenyRule, CandidateSelector, ContextPolicy, JudgeConfig, JudgeOutput,
-    JudgeShortlistConfig, JudgeShortlistDeny, JudgeTrigger, PromptIntent, RoutingObjective,
-    RoutingProfile, RoutingRule, ScoringWeights,
+    JudgeShortlistConfig, JudgeTrigger, PromptIntent, RoutingObjective, RoutingProfile,
+    RoutingRule, ScoringWeights,
 };
 use thiserror::Error;
 
@@ -540,16 +541,20 @@ pub fn scoring_weights(config: &BrouterConfig) -> ScoringWeights {
 
 /// Converts the configured LLM judge into a runtime judge config.
 ///
-/// Returns `None` when no LLM judge is configured. Unrecognized capability names in
-/// the shortlist deny list are dropped.
-#[allow(clippy::map_unwrap_or)]
+/// Returns `None` when no LLM judge is configured.
 #[must_use]
 pub fn llm_judge_config(config: &BrouterConfig) -> Option<JudgeConfig> {
-    let cfg = config.router.llm_judge.as_ref()?;
-    Some(JudgeConfig {
+    config.router.llm_judge.as_ref().map(judge_config)
+}
+
+fn judge_config(cfg: &LlmJudgeConfig) -> JudgeConfig {
+    let timeout_ms = cfg.timeout_ms.unwrap_or(LlmJudgeConfig::DEFAULT_TIMEOUT_MS);
+    JudgeConfig {
         model: ModelId::new(cfg.model.clone()),
         provider: cfg.provider.as_ref().map(|p| ProviderId::new(p.clone())),
         system_prompt: cfg.system_prompt.clone(),
+        timeout: Duration::from_millis(timeout_ms),
+        fallback_timeout: Duration::from_millis(timeout_ms.min(LlmJudgeConfig::PICKED_TIMEOUT_MS)),
         trigger: JudgeTrigger {
             score_gap_threshold: cfg.trigger.score_gap_threshold,
             rule_triggered: cfg.trigger.rule_triggered,
@@ -557,22 +562,7 @@ pub fn llm_judge_config(config: &BrouterConfig) -> Option<JudgeConfig> {
         shortlist: JudgeShortlistConfig {
             size: cfg.shortlist.size,
             min_score: cfg.shortlist.min_score,
-            deny: cfg
-                .shortlist
-                .deny
-                .iter()
-                .map(|sel| JudgeShortlistDeny {
-                    models: sel.models.iter().cloned().map(ModelId::new).collect(),
-                    upstream_models: sel.upstream_models.clone(),
-                    providers: sel.providers.iter().cloned().map(ProviderId::new).collect(),
-                    capabilities: sel
-                        .capabilities
-                        .iter()
-                        .filter_map(|c| c.parse().ok())
-                        .collect(),
-                    attributes: sel.attributes.clone(),
-                })
-                .collect(),
+            deny: cfg.shortlist.deny.iter().map(selector_config).collect(),
         },
         output: JudgeOutput {
             structured: cfg.output.structured,
@@ -580,15 +570,15 @@ pub fn llm_judge_config(config: &BrouterConfig) -> Option<JudgeConfig> {
             temperature: cfg.output.temperature,
         },
         max_estimated_cost: cfg.budget.max_estimated_cost,
-    })
+    }
 }
 
-/// Returns the explicit LLM judge config or a batteries-included default judge.
+/// Returns the explicit LLM judge config or, if `default_judge` is on, a default judge.
 ///
-/// The default judge uses the cheapest chat-capable entry in `models`, comparing
-/// input cost, then output cost, quality, and id. Without an explicit config,
-/// returns `None` when `default_judge` is disabled or fewer than two entries are
-/// chat-capable.
+/// The default judge has the default settings and uses the cheapest chat-capable
+/// entry in `models` whose prices are both known, comparing input cost, then output
+/// cost, quality, and id. Returns `None` if there is no such entry or fewer than two
+/// entries are chat-capable.
 #[must_use]
 pub fn llm_judge_config_or_default(
     config: &BrouterConfig,
@@ -607,6 +597,7 @@ pub fn llm_judge_config_or_default(
     if chat_models.len() < 2 {
         return None;
     }
+    chat_models.retain(|model| model.metadata.has_known_price);
     chat_models.sort_by(|left, right| {
         left.input_cost_per_million
             .total_cmp(&right.input_cost_per_million)
@@ -618,29 +609,12 @@ pub fn llm_judge_config_or_default(
             .then_with(|| left.id.as_str().cmp(right.id.as_str()))
     });
     let model = chat_models.first()?;
-    let trigger = brouter_config_models::LlmJudgeTriggerConfig::default();
-    let shortlist = brouter_config_models::LlmJudgeShortlistConfig::default();
-    let output = brouter_config_models::LlmJudgeOutputConfig::default();
-    Some(JudgeConfig {
-        model: model.id.clone(),
-        provider: Some(model.provider.clone()),
-        system_prompt: None,
-        trigger: JudgeTrigger {
-            score_gap_threshold: trigger.score_gap_threshold,
-            rule_triggered: trigger.rule_triggered,
-        },
-        shortlist: JudgeShortlistConfig {
-            size: shortlist.size,
-            min_score: shortlist.min_score,
-            deny: Vec::new(),
-        },
-        output: JudgeOutput {
-            structured: output.structured,
-            max_tokens: output.max_tokens,
-            temperature: output.temperature,
-        },
-        max_estimated_cost: 0.0,
-    })
+    Some(judge_config(&LlmJudgeConfig {
+        model: model.id.to_string(),
+        provider: Some(model.provider.to_string()),
+        timeout_ms: Some(LlmJudgeConfig::PICKED_TIMEOUT_MS),
+        ..LlmJudgeConfig::default()
+    }))
 }
 
 /// Converts context configuration into a runtime context policy.
@@ -1033,6 +1007,10 @@ fn fallback_catalog_model_to_routeable(
             max_output_tokens: catalog_model.max_output_tokens,
             max_output_tokens_source: catalog_provenance(catalog_model),
             cost: catalog_provenance(catalog_model),
+            has_known_price: are_prices(
+                catalog_model.input_cost_per_million,
+                catalog_model.output_cost_per_million,
+            ),
             capabilities: catalog_provenance(catalog_model),
         },
     })
@@ -1110,6 +1088,10 @@ fn catalog_model_to_routeable(
                 .input_cost_per_million
                 .provenance
                 .clone(),
+            has_known_price: are_prices(
+                catalog_model.fields.input_cost_per_million.value,
+                catalog_model.fields.output_cost_per_million.value,
+            ),
             capabilities: catalog_model.fields.capabilities.provenance.clone(),
         },
     })
@@ -1201,6 +1183,7 @@ fn resolve_model_metadata(
             max_output_tokens: max_output_resolution.0,
             max_output_tokens_source: max_output_resolution.1,
             cost: cost_resolution.2,
+            has_known_price: cost_resolution.3,
             capabilities: capabilities_resolution.1,
         },
     }
@@ -1252,7 +1235,8 @@ fn resolve_context_window(
     (0, MetadataProvenance::new(MetadataSource::Unknown))
 }
 
-/// Resolves the input and the output price, each from its best source.
+/// Resolves the input and the output price, each from its best source, and whether
+/// both are known.
 ///
 /// The provenance is that of the input price, or of the output price if the
 /// input price is unknown.
@@ -1262,7 +1246,7 @@ fn resolve_cost(
     catalog_model: Option<&brouter_catalog_models::CatalogModelMetadata>,
     override_config: Option<&brouter_config_models::ModelMetadataOverridesConfig>,
     override_mode: MetadataOverrideMode,
-) -> (f64, f64, MetadataProvenance) {
+) -> (f64, f64, MetadataProvenance, bool) {
     let live = live_model.map(|model| &model.fields);
     let input = resolve_price(
         override_config.and_then(|overrides| overrides.input_cost_per_million),
@@ -1280,12 +1264,14 @@ fn resolve_cost(
     );
     let price =
         |resolved: &Option<(f64, MetadataProvenance)>| resolved.as_ref().map(|(price, _)| *price);
+    let has_known_price = are_prices(price(&input), price(&output));
     (
         sanitized_cost(price(&input).unwrap_or_default()),
         sanitized_cost(price(&output).unwrap_or_default()),
         input
             .or(output)
             .map_or_else(MetadataProvenance::default, |(_, provenance)| provenance),
+        has_known_price,
     )
 }
 
@@ -1321,6 +1307,14 @@ fn resolve_price(
         )
     })
     .or_else(|| cataloged.zip(catalog_model.map(catalog_provenance)))
+}
+
+/// Returns whether both prices are known. Some providers report a negative price for
+/// one that varies.
+fn are_prices(input: Option<f64>, output: Option<f64>) -> bool {
+    [input, output]
+        .iter()
+        .all(|price| price.is_some_and(|price| price.is_finite() && price >= 0.0))
 }
 
 const fn sanitized_cost(cost: f64) -> f64 {
@@ -1911,12 +1905,131 @@ mod tests {
             [[router.rules]]
             name = "typo"
             intent = "codeing"
+            [router.llm_judge]
+            model = "a"
+            shortlist = { deny = [{ capabilities = ["visoin"] }] }
             "#,
         );
         let deny = &routing_profiles(&config)["p"].deny[0].selector;
+        let judge = llm_judge_config(&config).expect("judge is configured");
 
         assert_eq!(deny.unknown_capabilities, ["visoin"]);
+        assert_eq!(judge.shortlist.deny[0].unknown_capabilities, ["visoin"]);
         assert_eq!(routing_rules(&config), Vec::new());
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_judge_works_with_its_defaults() {
+        let config = parsed(
+            r#"
+            [providers.box]
+            base_url = "http://localhost:1/v1"
+            [router]
+            default_judge = true
+            [models.a]
+            provider = "box"
+            model = "a"
+            capabilities = ["chat"]
+            [models.b]
+            provider = "box"
+            model = "b"
+            input_cost_per_million = 1.0
+            output_cost_per_million = 1.0
+            capabilities = ["chat"]
+            "#,
+        );
+        let mut explicit = config.clone();
+        explicit.router.llm_judge =
+            Some(toml::from_str("model = \"a\"").expect("a model is enough"));
+        let models = routeable_models(&config);
+
+        for config in [&config, &explicit] {
+            let judge = llm_judge_config_or_default(config, &models).expect("there is a judge");
+            assert_eq!(judge.trigger.score_gap_threshold, 5.0);
+            assert!(judge.trigger.rule_triggered && judge.output.structured);
+            assert_eq!(judge.output.max_tokens, 4096);
+            assert_eq!(judge.shortlist.size, 5);
+            assert_eq!(judge.max_estimated_cost, None);
+        }
+    }
+
+    #[test]
+    fn a_configured_judge_is_given_more_time_than_a_picked_one() {
+        let timeouts = |settings: &str| {
+            let config = parsed(&format!(
+                r#"
+                [providers.box]
+                base_url = "http://localhost:1/v1"
+                [models.a]
+                provider = "box"
+                model = "a"
+                input_cost_per_million = 0.0
+                output_cost_per_million = 0.0
+                capabilities = ["chat"]
+                [models.b]
+                provider = "box"
+                model = "b"
+                capabilities = ["chat"]
+                [router]
+                {settings}
+                "#
+            ));
+            let judge = llm_judge_config_or_default(&config, &routeable_models(&config))
+                .expect("there is a judge");
+            (
+                judge.timeout.as_millis(),
+                judge.fallback_timeout.as_millis(),
+            )
+        };
+
+        assert_eq!(timeouts("default_judge = true"), (10_000, 10_000));
+        for (settings, expected) in [
+            ("", (120_000, 10_000)),
+            ("timeout_ms = 300000", (300_000, 10_000)),
+            ("timeout_ms = 2000", (2_000, 2_000)),
+        ] {
+            let settings = format!("[router.llm_judge]\nmodel = \"a\"\n{settings}");
+            assert_eq!(timeouts(&settings), expected, "{settings}");
+        }
+    }
+
+    #[test]
+    fn the_default_judge_is_opt_in_and_has_a_known_price() {
+        let judge = |settings: &str, price: &str| {
+            let config = parsed(&format!(
+                r#"
+                [router]
+                {settings}
+                [models.priced]
+                provider = "box"
+                model = "priced-1"
+                input_cost_per_million = 3.0
+                output_cost_per_million = 3.0
+                capabilities = ["chat"]
+                [models.other]
+                provider = "box"
+                model = "other-1"
+                {price}
+                capabilities = ["chat"]
+                "#
+            ));
+            llm_judge_config_or_default(&config, &routeable_models(&config))
+                .map(|judge| judge.model.to_string())
+        };
+        let on = "default_judge = true";
+        let free = "input_cost_per_million = 0.0\noutput_cost_per_million = 0.0";
+
+        assert_eq!(judge("", free), None);
+        assert_eq!(judge(on, free).as_deref(), Some("other"));
+        for price in [
+            "",
+            "input_cost_per_million = 0.0",
+            "output_cost_per_million = 0.0",
+            "input_cost_per_million = -1.0\noutput_cost_per_million = -1.0",
+        ] {
+            assert_eq!(judge(on, price).as_deref(), Some("priced"), "{price}");
+        }
     }
 
     #[test]
