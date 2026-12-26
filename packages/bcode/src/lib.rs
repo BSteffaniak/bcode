@@ -2456,7 +2456,7 @@ pub enum BcodeError {
         /// Limiter/storage failure detail.
         message: String,
     },
-    /// Structured output was invalid or could not be decoded.
+    /// The selected provider/model cannot guarantee the requested structured output.
     #[error("structured output error: {0}")]
     StructuredOutput(String),
     /// Model output was not valid JSON for structured decoding.
@@ -2619,7 +2619,7 @@ pub struct ToolCallContext {
     pub call: ToolCall,
 }
 
-/// Context supplied after a successful tool call.
+/// Context supplied after a tool call returns a response, including an error result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallOutcome {
     /// Tool execution output including model result and normalized events.
@@ -2941,9 +2941,11 @@ impl InMemoryModelResponseCache {
         }
     }
 
-    /// Configure how long followers wait before replacing an abandoned miss leader.
+    /// Configure how long a miss leader holds its reservation, 30 seconds by default.
     ///
-    /// Zero is accepted and disables coalescing rather than permitting an unbounded wait.
+    /// After this, a follower can replace the leader, and storing the leader's response fails with
+    /// [`BcodeError::Cache`], which fails its generation. Set it longer than generation takes;
+    /// zero makes every cache miss fail this way.
     /// A duration exceeding the selected clock's range returns [`BcodeError::Cache`] when
     /// acquiring a miss reservation.
     #[must_use]
@@ -3726,7 +3728,7 @@ impl AgentHooks {
         self
     }
 
-    /// Add a hook that runs after successful tool calls.
+    /// Add a hook that runs after tool calls that return a response, including error results.
     #[must_use]
     pub fn on_after_tool<F>(mut self, hook: F) -> Self
     where
@@ -4350,7 +4352,8 @@ fn text_from_message(message: &ModelMessage) -> Option<String> {
 
 /// Policy for inline tool handler failures.
 ///
-/// It does not apply to plugin-backed tools or to a custom [`AgentBuilder::tool_invoker`].
+/// It does not apply to plugin-backed tools or to a custom [`AgentBuilder::tool_invoker`]. A
+/// [`ToolApplicationError`] is always returned to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolFailurePolicy {
     /// Fail the complete turn immediately.
@@ -7596,6 +7599,9 @@ impl FrontendSessionSnapshot {
 
     /// Idempotently apply one event, rejecting gaps, conflicting duplicates, and mixed turns.
     ///
+    /// Sequences continue across turns, so start a later turn's [`FrontendEventCursor`] at
+    /// [`Self::next_sequence`].
+    ///
     /// # Errors
     ///
     /// Returns a typed contract error for unsupported versions or incoherent delivery.
@@ -8062,7 +8068,7 @@ pub enum MemoryFailurePolicy {
     /// Fail the model request before provider invocation.
     #[default]
     FailTurn,
-    /// Record the failure and continue without that memory provider.
+    /// Record the failure and continue without the failed provider or invalid item.
     ContinueWithoutMemory,
 }
 
@@ -10536,7 +10542,8 @@ impl AgentBuilder {
     /// Configure pricing metadata for the selected model.
     ///
     /// Cost observations derived from this metadata are always labeled as estimates and retain
-    /// currency and pricing-source provenance.
+    /// currency and pricing-source provenance. Later calls to [`Self::model`],
+    /// [`Self::model_selector`], or [`Self::provider_plugin`] discard it.
     #[must_use]
     pub fn model_pricing(mut self, pricing: ModelPricingInfo) -> Self {
         self.model_pricing = Some(pricing);
@@ -10664,21 +10671,21 @@ impl AgentBuilder {
         self
     }
 
-    /// Configure turn timeout.
+    /// Configure turn timeout. The default is two minutes.
     #[must_use]
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Configure maximum tool rounds.
+    /// Configure maximum tool rounds. The default is 8.
     #[must_use]
     pub const fn max_tool_rounds(mut self, max_tool_rounds: u32) -> Self {
         self.max_tool_rounds = max_tool_rounds;
         self
     }
 
-    /// Configure maximum consecutive semantically identical tool-call batches.
+    /// Configure maximum consecutive semantically identical tool-call batches. The default is 2.
     #[must_use]
     pub const fn max_repeated_tool_batches(mut self, max_repeated_tool_batches: u32) -> Self {
         self.max_repeated_tool_batches = max_repeated_tool_batches;
@@ -11073,7 +11080,7 @@ impl AgentBuilder {
         self
     }
 
-    /// Add a hook that runs after successful tool calls.
+    /// Add a hook that runs after tool calls that return a response, including error results.
     #[must_use]
     pub fn on_after_tool<F>(mut self, hook: F) -> Self
     where
