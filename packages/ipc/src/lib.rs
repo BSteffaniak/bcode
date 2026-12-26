@@ -705,7 +705,7 @@ pub enum Request {
     },
     Ping,
     ServerStatus {
-        /// Client working directory used to scope repository-local status.
+        /// Working directory whose sessions the status lists; without it, it lists none.
         #[serde(default)]
         working_directory: Option<PathBuf>,
     },
@@ -1012,6 +1012,9 @@ pub enum Request {
         #[serde(default)]
         remember: bool,
         /// Approve and remember the policy's proposed remember choice of this scope.
+        ///
+        /// When given, nothing is resolved unless `approved` is `true`, `remember` is `false`
+        /// and the request offers the scope.
         #[serde(default)]
         remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
@@ -1099,6 +1102,8 @@ pub enum Request {
         source_id: String,
         external_session_id: String,
         /// Client working directory used when the imported source has no cwd metadata.
+        ///
+        /// The daemon rejects the request without it.
         #[serde(default)]
         working_directory: Option<PathBuf>,
     },
@@ -1131,6 +1136,7 @@ pub enum Request {
         operation_id: bcode_session_models::SessionDerivationOperationId,
     },
     RefreshSessionCatalog {
+        /// Absolute client working directory; the daemon rejects the request without it.
         #[serde(default)]
         working_directory: Option<PathBuf>,
         #[serde(default)]
@@ -1369,11 +1375,13 @@ pub enum Request {
     /// Explicitly purge one provider's derived session-search state.
     SessionSearchPurge {
         provider_id: String,
+        /// Exact text the provider requires; `purge-<provider_id>` for the bundled ones.
         confirmation: String,
     },
     /// Explicitly recreate one provider's empty derived session-search state.
     SessionSearchRebuild {
         provider_id: String,
+        /// Exact text the provider requires; `rebuild-<provider_id>` for the bundled ones.
         confirmation: String,
     },
     /// Start an addressable complete historical backfill operation.
@@ -1613,7 +1621,7 @@ pub enum Request {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerStopMode {
-    /// Stop regardless of connected clients or active work.
+    /// Stop regardless of active work, except while a session migration runs.
     #[default]
     Force,
     /// Stop only when the daemon is idle.
@@ -1830,7 +1838,7 @@ pub struct ServerStatus {
     /// Why the daemon currently refuses idle-only shutdown, if anything blocks it.
     #[serde(default)]
     pub idle_shutdown_blocker: Option<String>,
-    /// Each connected client, so a daemon that will not stop can be traced to its clients.
+    /// Each connected client; being connected does not block idle shutdown.
     #[serde(default)]
     pub connected_clients: Vec<ConnectedClient>,
 }
@@ -2564,7 +2572,8 @@ pub enum ResponsePayload {
     ClientToolSessionReleased {
         session_id: SessionId,
     },
-    /// The result was recorded, or was identical to one already recorded.
+    /// The result was recorded, was identical to one already recorded, or was dropped because
+    /// the invocation had already ended.
     ClientToolResultAccepted {
         invocation_id: String,
     },
@@ -2903,7 +2912,9 @@ pub enum Event {
     Session(SessionEvent),
     SessionLive(SessionLiveEvent),
     RuntimeWork(SessionEvent),
-    /// Local/client signal that a reattached session view needs one bounded snapshot refresh.
+    /// The session view may have missed events and needs one bounded snapshot refresh.
+    ///
+    /// The daemon sends this when delivery lagged, and the client adds it after reattaching.
     SessionViewResyncRequired {
         session_id: SessionId,
     },
