@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bcode_workflow_ui::models::{
     Catalog, CatalogEntry, DefinitionRef, Diagnostic, DiscoveryRoot, GraphNode, NodeStatus,
@@ -8,7 +9,7 @@ use bcode_workflow_ui::models::{
     Workflow, outline,
 };
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogSnapshot, PersonRequest, PersonRequestKind, PersonWait,
+    AbortTarget, CatalogSnapshot, FeedState, PersonRequest, PersonRequestKind, PersonWait,
     RetryTarget, RunList, RunSnapshot, RunSummary, SignalTarget, StartRun, TaskDetail, TaskTarget,
 };
 use bcode_workflow_ui::{
@@ -79,6 +80,8 @@ struct Calls {
 struct FakeHost {
     /// Snapshots each run's feed sends, in order.
     runs: Vec<(String, Vec<RunSnapshot>)>,
+    /// The next feed of any run, instead of `runs`.
+    feed: Mutex<Option<Feed<RunSnapshot>>>,
     /// The bindings `triggers` lists.
     triggers: Mutex<Option<Vec<TriggerStatus>>>,
     calls: Mutex<Calls>,
@@ -88,6 +91,7 @@ impl FakeHost {
     fn new(runs: Vec<(String, Vec<RunSnapshot>)>) -> Arc<Self> {
         Arc::new(Self {
             runs,
+            feed: Mutex::new(None),
             triggers: Mutex::new(None),
             calls: Mutex::new(Calls::default()),
         })
@@ -140,6 +144,10 @@ impl WorkflowUiHost for FakeHost {
     }
 
     fn subscribe_run(&self, run: RunId) -> Result<Feed<RunSnapshot>, HostError> {
+        let scripted = self.feed.lock().unwrap().take();
+        if let Some(feed) = scripted {
+            return Ok(feed);
+        }
         let snapshots = self
             .runs
             .iter()
@@ -422,6 +430,86 @@ async fn a_signal_name_alone_emits_a_named_event() {
             ("deploy".to_owned(), Some("e1".to_owned()), Value::Null),
         ]
     );
+}
+
+fn disconnected(reason: &str) -> FeedEvent<RunSnapshot> {
+    FeedEvent::State(FeedState::Disconnected {
+        reason: reason.into(),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn following_a_run_survives_a_passing_disconnect() {
+    for args in [&["watch", "r1"][..], &["run", "ship", "--wait"][..]] {
+        let host = FakeHost::new(Vec::new());
+        let (sender, feed) = Feed::channel(8);
+        *host.feed.lock().unwrap() = Some(feed);
+        let running = snapshot("r1", RunStatus::Active, NodeStatus::Running);
+        let done = snapshot("r1", RunStatus::Completed, NodeStatus::Completed);
+        let sending = tokio::spawn(async move {
+            for (pause, event) in [
+                (0, FeedEvent::Snapshot(running.clone())),
+                (1, disconnected("the daemon went away")),
+                (50, disconnected("connection refused")),
+                (5, FeedEvent::State(FeedState::Resynchronizing)),
+                (0, FeedEvent::Snapshot(running)),
+                // The patience starts over once a snapshot arrived.
+                (1, disconnected("the daemon went away")),
+                (50, FeedEvent::Snapshot(done)),
+            ] {
+                tokio::time::sleep(Duration::from_secs(pause)).await;
+                sender.send(event).await.unwrap();
+            }
+        });
+        let (outcome, _, err) = exec(&host, args).await;
+        assert_eq!(outcome, Outcome::Completed, "{args:?}: {err}");
+        assert_eq!(
+            err.matches("run r1: disconnected (connection refused); reconnecting")
+                .count(),
+            1,
+            "{err}"
+        );
+        sending.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn following_a_run_gives_up_on_a_connection_that_stays_away() {
+    let host = FakeHost::new(Vec::new());
+    let (sender, feed) = Feed::channel(1);
+    *host.feed.lock().unwrap() = Some(feed);
+    let sending = tokio::spawn(async move {
+        while sender
+            .send(disconnected("connection refused"))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    let started = tokio::time::Instant::now();
+    let (outcome, _, err) = exec(&host, &["watch", "r1"]).await;
+    assert_eq!(outcome, Outcome::Infrastructure);
+    assert!(
+        err.ends_with("run r1: disconnected (connection refused)\n"),
+        "{err}"
+    );
+    assert_eq!(started.elapsed().as_secs(), 60);
+    sending.await.unwrap();
+
+    // A feed that ends for good is not waited for.
+    let (sender, feed) = Feed::channel(1);
+    *host.feed.lock().unwrap() = Some(feed);
+    sender.try_send(disconnected("no run r1")).unwrap();
+    drop(sender);
+    let started = tokio::time::Instant::now();
+    let (outcome, _, err) = exec(&host, &["watch", "r1"]).await;
+    assert_eq!(outcome, Outcome::Infrastructure);
+    assert!(
+        err.contains("no run r1") && !err.contains("reconnecting"),
+        "{err}"
+    );
+    assert_eq!(started.elapsed().as_secs(), 0);
 }
 
 #[tokio::test]

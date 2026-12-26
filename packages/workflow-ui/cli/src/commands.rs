@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bcode_workflow_ui::models::{
     NodeStatus, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId, TriggerEventOutcome,
@@ -15,6 +16,7 @@ use bcode_workflow_ui::ui_models::{
 };
 use bcode_workflow_ui::{Feed, FeedEvent, HostError, RunOptions, UiOptions, WorkflowUiHost};
 use serde_json::Value;
+use tokio::time::Instant;
 
 use crate::{Outcome, Output, WorkflowCliHost, WorkflowsCommand};
 
@@ -117,6 +119,70 @@ async fn next_snapshot<T>(feed: &mut Feed<T>, what: &str) -> Result<T> {
                     Outcome::Infrastructure,
                     format!("{what}: the feed closed"),
                 ));
+            }
+        }
+    }
+}
+
+/// How long a followed run may stay disconnected before the command gives up.
+const RECONNECT_WAIT: Duration = Duration::from_secs(60);
+
+/// A connection that was lost and may come back.
+struct Lost {
+    /// The latest reason.
+    reason: String,
+    /// When to give up.
+    until: Instant,
+}
+
+/// A feed that is followed through passing disconnects: the feed's host reconnects on its own
+/// and then sends a full snapshot.
+struct Followed<T> {
+    feed: Feed<T>,
+    what: String,
+    lost: Option<Lost>,
+}
+
+impl<T> Followed<T> {
+    /// The next snapshot. Fails once the feed closed, or was disconnected for
+    /// [`RECONNECT_WAIT`]. Unless `quiet`, says so when a first attempt to reconnect failed.
+    async fn next(&mut self, quiet: bool, err: &mut (dyn Write + Send)) -> Result<T> {
+        loop {
+            let event = match &self.lost {
+                Some(lost) => tokio::time::timeout_at(lost.until, self.feed.events.recv())
+                    .await
+                    .unwrap_or(None),
+                None => self.feed.events.recv().await,
+            };
+            match event {
+                Some(FeedEvent::Snapshot(snapshot)) => {
+                    self.lost = None;
+                    return Ok(snapshot);
+                }
+                Some(FeedEvent::State(FeedState::Disconnected { reason })) => {
+                    let until = self.lost.as_ref().map(|lost| lost.until);
+                    if until.is_some() && !quiet {
+                        line(
+                            err,
+                            &format!("{}: disconnected ({reason}); reconnecting", self.what),
+                        )?;
+                    }
+                    self.lost = Some(Lost {
+                        reason,
+                        until: until.unwrap_or_else(|| Instant::now() + RECONNECT_WAIT),
+                    });
+                }
+                Some(FeedEvent::State(_)) => {}
+                None => {
+                    let why = self.lost.take().map_or_else(
+                        || "the feed closed".to_owned(),
+                        |lost| format!("disconnected ({})", lost.reason),
+                    );
+                    return Err(Failure(
+                        Outcome::Infrastructure,
+                        format!("{}: {why}", self.what),
+                    ));
+                }
             }
         }
     }
@@ -272,13 +338,17 @@ async fn follow(
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> Result<Outcome> {
-    let mut feed = host
-        .subscribe_run(run.clone())
-        .map_err(|error| host_failure("watch", &error))?;
+    let mut followed = Followed {
+        feed: host
+            .subscribe_run(run.clone())
+            .map_err(|error| host_failure("watch", &error))?,
+        what: format!("run {run}"),
+        lost: None,
+    };
     let mut seen: BTreeMap<StepKey, NodeStatus> = BTreeMap::new();
     let mut blocked = BlockedSteps::default();
     loop {
-        let snapshot = next_snapshot(&mut feed, &format!("run {run}")).await?;
+        let snapshot = followed.next(quiet, err).await?;
         if stream_json {
             write_json(out, &snapshot, false)?;
         } else if !quiet {

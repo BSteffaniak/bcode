@@ -766,7 +766,8 @@ bcode workflows                             # the interactive UI
   event.
 * `run` without `--wait` prints the run id and exits `0`; `--headless` only changes the
   output of `run --wait`. `run --wait` and `watch` exit with `0` (completed), `1` (failed), `2`
-  (aborted), `3` (usage or validation error) or `4` (infrastructure error).
+  (aborted), `3` (usage or validation error) or `4` (infrastructure error). Both follow the run
+  through a lost connection and give up when it stays away for a minute.
 
 ### In the terminal UI: `/workflows`
 
