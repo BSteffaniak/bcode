@@ -39,6 +39,8 @@ struct UsageCli {
     #[command(flatten)]
     reporting: SummaryOptions,
     /// Export CSV rather than JSON to stdout.
+    ///
+    /// CSV omits `next_after` and `revision`; use `--all-pages` to get every page.
     #[arg(long)]
     csv: bool,
     /// Continue a report page using its `next_after` ordinal.
