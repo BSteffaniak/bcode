@@ -98,7 +98,7 @@ pub struct ContextRepresentationObservation {
     pub provider_request_id: String,
     /// Canonical `ModelRequestBuilt` producer event sequence.
     pub model_request_sequence: u64,
-    /// Exact representation ordinal shared by lineage and receipt.
+    /// Exact representation ordinal shared by lineage and receipt; zero is rejected.
     pub request_ordinal: u64,
     /// Host-owned content-free normalized lineage.
     pub lineage: RequestContextLineage,

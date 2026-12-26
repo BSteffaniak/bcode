@@ -121,6 +121,7 @@ pub use bpdl::model_provider::{
 pub const CATALOG_PROVIDER_ID_SETTING: &str = "catalog_provider_id";
 
 /// Host opt-in for private original billing events on otherwise compatible provider interfaces.
+/// Set this request metadata key to `"true"`.
 pub const CAPTURE_ORIGINAL_USAGE_METADATA_KEY: &str = "bcode_capture_original_usage";
 
 /// The checked request frame of one `run_turn` call.
@@ -1202,6 +1203,7 @@ pub const APPLICATION_TURN_ID_METADATA_KEY: &str = "application_turn_id";
 
 /// Versioned capability advertisement and explicit host acceptance of timing events.
 /// Hosts must check provider capability metadata before setting this request metadata key.
+/// Both metadata values are `"true"`.
 pub const PROVIDER_ATTEMPT_TIMING_V1: &str = "bcode_provider_attempt_timing_v1";
 
 impl ConversationReuseMode {
@@ -1325,6 +1327,9 @@ impl RequestedModelFeature {
 
 impl ModelTurnRequest {
     /// Return every granular feature explicitly exercised by this request.
+    ///
+    /// [`PromptCacheHints::ttl_seconds`] adds no feature; only a cache point's TTL requests
+    /// [`PromptCacheFeature::Ttl`].
     #[must_use]
     pub fn requested_features(&self) -> BTreeSet<RequestedModelFeature> {
         let mut features = BTreeSet::new();

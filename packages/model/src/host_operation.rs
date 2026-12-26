@@ -132,8 +132,11 @@ impl StructuredStartRequest {
     /// Validate portable content without admitting provider extensions or tool execution.
     ///
     /// # Errors
-    /// Rejects empty or oversized requests and messages, invalid output names, tool-role
-    /// messages, unsupported content, image metadata paths and unsafe schemas.
+    /// Rejects no or more than 128 messages, empty messages or ones with more than 256 blocks,
+    /// more than 900,000 encoded bytes, tool-role messages, content other than text and
+    /// non-empty PNG, JPEG or WebP user images, image metadata paths, output names that are not
+    /// 1–128 ASCII letters, digits, `_` or `-`, and schemas that are not objects or break the
+    /// schema rules of [`StartRequest::validate_public`].
     pub fn validate_public(&self) -> Result<(), &'static str> {
         if self.messages.is_empty()
             || self.messages.len() > 128
@@ -381,8 +384,15 @@ impl StartRequest {
     ///
     /// # Errors
     /// Rejects empty requests or messages, private extensions, images, invalid tool definitions,
-    /// calls, choices or relationships (including calls without results), oversized payloads,
-    /// duplicate tool names, and schemas with external references or excessive complexity.
+    /// calls, choices or relationships (including calls without results), duplicate tool names,
+    /// more than 128 messages or tools, more than 256 blocks in a message, and more than 196,608
+    /// encoded bytes.
+    ///
+    /// Tool names are 1–128 ASCII letters, digits, `_` or `-`; descriptions are at most 8,192
+    /// bytes; input schemas declare type `object` and encode to at most 32,768 bytes. Call ids
+    /// are 1–256 bytes without control characters. Schema rules: `$ref` only into `#/$defs/` or
+    /// `#/definitions/`; no `$id`, `$dynamicRef` or `$recursiveRef`; only a draft-07, 2019-09 or
+    /// 2020-12 `$schema`; at most 4,096 values, nested at most 32 deep.
     pub fn validate_public(&self) -> Result<(), &'static str> {
         use crate::{ContentBlock, MessageRole, ToolChoice, ToolResultContent};
         use std::collections::{BTreeMap, BTreeSet};

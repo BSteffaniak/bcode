@@ -155,7 +155,8 @@ pub enum RecommendationDomain {
 pub struct RecommendationSelectionObservation {
     /// Catalog domain; tool and skill rounds must not be conflated.
     pub domain: RecommendationDomain,
-    /// Original IDs only, not descriptions, arguments, paths, or provider data.
+    /// Original IDs only, not descriptions, arguments, paths, or provider data: at most 32
+    /// unique IDs of 1–256 bytes without control characters.
     pub candidate_ids: Vec<String>,
     /// Actual final ordering and admission.
     pub selection: SelectionObservation,
@@ -171,7 +172,7 @@ pub struct ConsumerOperationObservation {
     pub feature: Feature,
     /// Independent trigger fact.
     pub trigger: TriggerDisposition,
-    /// Central inference facts; missing facts never mean zero calls.
+    /// Central inference facts, at most 8; missing facts never mean zero calls.
     pub inference: Vec<OptionalOperationObservation>,
     /// False if any attempted central operation lacked a response or was omitted.
     pub inference_complete: bool,
@@ -631,7 +632,8 @@ pub const MAX_OBSERVATION_FAILURE_BYTES: usize = 512;
 
 impl OptionalOperationObservation {
     /// Record why this operation produced no advice, truncated on a character boundary to
-    /// [`MAX_OBSERVATION_FAILURE_BYTES`]. Callers pass an already secret-safe diagnostic.
+    /// [`MAX_OBSERVATION_FAILURE_BYTES`]. Callers pass an already secret-safe diagnostic; a blank
+    /// one clears the field.
     pub fn set_failure(&mut self, failure: impl Into<String>) {
         let mut failure = failure.into();
         if failure.len() > MAX_OBSERVATION_FAILURE_BYTES {
@@ -844,8 +846,9 @@ pub const MAX_OPTIONS: usize = 128;
 /// Validate a request before provider work. All providers and callers should apply this limit.
 ///
 /// # Errors
-/// Returns an error for empty identifiers/questions, unsupported state, invalid rubrics or
-/// options, or requests exceeding the portable size and cardinality limits.
+/// Returns an error for empty identifiers, questions, instructions, option descriptions or
+/// levels, state that is not text, an array or an object, fewer than two options or levels, or
+/// requests exceeding the portable size and cardinality limits.
 pub fn validate_request(request: &Request) -> Result<(), &'static str> {
     if request.model_id.is_empty()
         || request.questions.is_empty()
