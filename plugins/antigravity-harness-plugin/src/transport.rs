@@ -142,7 +142,8 @@ pub struct Launch {
     /// [`run_bounded_cli`] does not pass it.
     pub gemini_dir: PathBuf,
     pub working_directory: PathBuf,
-    /// Time allowed for each synchronous RPC reply, or for a whole short-lived CLI run.
+    /// Time allowed for each synchronous RPC reply, or for a whole short-lived CLI run. A value
+    /// too large to add to the current instant panics the request or run.
     pub timeout: Duration,
     /// The clock [`Self::timeout`] and the transport's other deadlines are judged by.
     pub clock: Clock,
@@ -192,6 +193,9 @@ impl Launch {
 ///   or `Protocol` if stdout is empty or malformed.
 /// * Returns `Configuration` for an invalid launch specification, or `Bounds` if stdout is
 ///   oversized.
+///
+/// # Panics
+/// * As [`run_bounded_cli`].
 pub fn probe_version(launch: &Launch) -> Result<String, AcpError> {
     let output = run_bounded_cli(launch, &["--version"])?;
     let version = output
@@ -735,6 +739,9 @@ impl AcpServer {
     /// # Errors
     /// * Returns `Disconnected` if the transport is closed or writing fails, or `Bounds` if the
     ///   request exceeds [`MAX_FRAME_BYTES`].
+    ///
+    /// # Panics
+    /// * Panics if [`Launch::timeout`] is too large to add to the current instant.
     pub fn begin_call(&mut self, method: &str, params: &Value) -> Result<PendingCall, AcpError> {
         let id = self.next_rpc_id()?;
         {

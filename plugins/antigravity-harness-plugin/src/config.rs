@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
 /// Plugin configuration under `plugins.config."bcode.antigravity-harness"`.
+///
+/// Unknown top-level keys are ignored.
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
     /// Absolute working directory for account inspection and model discovery. Defaults to the
@@ -24,7 +26,8 @@ pub struct InstanceConfig {
     pub executable: String,
     /// Absolute native Gemini directory (`--gemini-dir`, configuration and credential namespace).
     pub gemini_dir: String,
-    /// Version reported by `agy --version` when the instance was prepared.
+    /// Version reported by `agy --version` when the instance was prepared. Opening a session does
+    /// not check it.
     pub exact_version: String,
 }
 

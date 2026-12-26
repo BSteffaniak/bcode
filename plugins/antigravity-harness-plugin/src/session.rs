@@ -497,8 +497,8 @@ impl AcpSession {
     /// # Errors
     /// * `Stale` for another session or generation, unknown/withdrawn requests, or a response id
     ///   reused with different content.
-    /// * `Protocol` for a response that does not fit the interaction, and `Unsupported` for
-    ///   unsupported response kinds or an approval the native request offers no option for.
+    /// * `Protocol` for a response that does not fit the interaction, such as an answer or
+    ///   assistance, and `Unsupported` for allowing a request that offers no one-time allow option.
     /// * `Disconnected` if the transport is closed or the reply cannot be written.
     /// * `Uncertain` if a subagent answer cannot be queued.
     pub fn respond(&mut self, response: &HarnessResponse) -> Result<(), AcpError> {
@@ -620,7 +620,8 @@ impl AcpSession {
     /// An interrupt only ever targets a running turn: with no active turn, or when
     /// `expected_submission_id` names a submission other than the active one (the turn the user
     /// meant to stop already ended and a later one started), nothing is sent and `Ok(false)` is
-    /// returned. `Ok(true)` means the cancel was written.
+    /// returned. `Ok(true)` means the cancel was written. If the prompt then stays unanswered for
+    /// two seconds, the native process is killed.
     ///
     /// # Errors
     /// * Rejects stale generation or disconnected transport.
@@ -660,7 +661,7 @@ impl AcpSession {
     /// # Errors
     /// * Returns `Rejected` if the native agent refuses the setting, `Unsupported` for a mode
     ///   the session does not offer, `Disconnected` if closed, or `Uncertain` if no
-    ///   acknowledgement arrives in time.
+    ///   acknowledgement arrives in time, which also closes the transport.
     pub fn configure(&mut self, setting: &HarnessSessionSetting) -> Result<(), AcpError> {
         let pending = self.begin_configure(setting)?;
         let model = pending.wait()?;
@@ -732,6 +733,8 @@ impl AcpSession {
     }
 
     /// Drain inbound ACP events and return up to `limit` normalized observations.
+    ///
+    /// A `limit` of 0 counts as 1.
     ///
     /// # Errors
     /// * Fails if retention backpressure forbids advancing.
