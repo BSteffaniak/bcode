@@ -41,6 +41,101 @@ assert = function(value, message, ...)
   raw_error(own(message), 0)
 end
 
+-- `pairs` and `next` go through a table in the order of its keys: numbers, then strings, then
+-- booleans. Lua's own order depends on addresses and on a seed that differs in every state, so a
+-- rerun could make its `wf` calls in another order. Keys of other types have no order that lasts;
+-- one of them comes last, and more than one is an error.
+local raw_pairs, raw_next, rawget, rawequal = pairs, next, rawget, rawequal
+local type, sort = type, table.sort
+local RANK = { number = 1, string = 2, boolean = 3 }
+
+local function before(a, b)
+  local kind, other = type(a), type(b)
+  if kind ~= other then
+    return (RANK[kind] or 4) < (RANK[other] or 4)
+  end
+  if kind == "boolean" then
+    return not a and b
+  end
+  return a < b
+end
+
+local function check_table(name, value)
+  if type(value) ~= "table" then
+    raw_error("bad argument #1 to '" .. name .. "' (table expected, got " .. type(value) .. ")", 3)
+  end
+end
+
+local function unordered(name, key)
+  raw_error(
+    name .. " needs keys with a lasting order (numbers, strings or booleans); this table has " ..
+      "several others, such as a " .. type(key) .. ", whose order would change on a rerun",
+    3
+  )
+end
+
+pairs = function(t)
+  local iterate, state, control, closing = raw_pairs(t)
+  if not rawequal(iterate, raw_next) then
+    -- The table's own `__pairs`.
+    return iterate, state, control, closing
+  end
+  check_table("pairs", t)
+  local keys, count, other = {}, 0, nil
+  for key in raw_next, t do
+    if RANK[type(key)] then
+      count = count + 1
+      keys[count] = key
+    elseif other == nil then
+      other = key
+    else
+      unordered("pairs", key)
+    end
+  end
+  sort(keys, before)
+  if other ~= nil then
+    count = count + 1
+    keys[count] = other
+  end
+  local index = 0
+  return function()
+    while index < count do
+      index = index + 1
+      local value = rawget(t, keys[index])
+      -- A key the loop removed is passed over, as Lua's own `next` does.
+      if value ~= nil then
+        return keys[index], value
+      end
+    end
+    return nil
+  end, t, nil
+end
+
+next = function(t, key)
+  check_table("next", t)
+  local following, other = nil, nil
+  for candidate in raw_next, t do
+    if not RANK[type(candidate)] then
+      if other ~= nil then
+        unordered("next", candidate)
+      end
+      other = candidate
+    elseif
+      (key == nil or before(key, candidate))
+      and (following == nil or before(candidate, following))
+    then
+      following = candidate
+    end
+  end
+  if following == nil and not rawequal(key, other) then
+    following = other
+  end
+  if following == nil then
+    return nil
+  end
+  return following, rawget(t, following)
+end
+
 local Error = {}
 Error.__index = Error
 Error.__tostring = function(err)
@@ -127,7 +222,7 @@ local function spawn(request)
 end
 
 local function merge(into, from)
-  for key, value in pairs(from or {}) do
+  for key, value in raw_next, from or {} do
     into[key] = value
   end
   return into
