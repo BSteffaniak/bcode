@@ -65,8 +65,8 @@ pub struct WorktreeListResponse {
 #[allow(clippy::struct_excessive_bools)]
 pub struct WorktreeCreateRequest {
     /// Human/task name used for default path and branch derivation, and as the title of a session
-    /// created by `new_session`. It must not be blank. Derivation keeps only ASCII letters, digits,
-    /// `-`, `_`, and `.`, replacing other characters with `-`.
+    /// created by `new_session`. It must not be blank. Derivation lowercases it and keeps only ASCII
+    /// letters, digits, `-`, `_`, and `.`, replacing other characters with `-`.
     pub name: String,
     /// Directory to discover the source repository from. The daemon client defaults it to the
     /// caller cwd; direct Git creation takes the directory as an argument and ignores this.
