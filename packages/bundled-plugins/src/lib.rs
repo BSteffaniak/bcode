@@ -223,6 +223,10 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(machines_plugin());
     #[cfg(feature = "static-bundled-openai-compatible-provider-plugin")]
     plugins.push(openai_compatible_provider_plugin());
+    #[cfg(feature = "static-bundled-claude-code-session-import-plugin")]
+    plugins.push(claude_code_session_import_plugin());
+    #[cfg(feature = "static-bundled-codex-session-import-plugin")]
+    plugins.push(codex_session_import_plugin());
     #[cfg(feature = "static-bundled-opencode-session-import-plugin")]
     plugins.push(opencode_session_import_plugin());
     #[cfg(feature = "static-bundled-pi-session-import-plugin")]
@@ -564,6 +568,22 @@ fn openai_compatible_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
         bcode_openai_compatible_provider_plugin::PLUGIN_MANIFEST,
         bcode_openai_compatible_provider_plugin::plugin_definition,
+    )
+}
+
+#[cfg(feature = "static-bundled-claude-code-session-import-plugin")]
+fn claude_code_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_claude_code_session_import_plugin::PLUGIN_MANIFEST,
+        bcode_claude_code_session_import_plugin::plugin_definition,
+    )
+}
+
+#[cfg(feature = "static-bundled-codex-session-import-plugin")]
+fn codex_session_import_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        bcode_codex_session_import_plugin::PLUGIN_MANIFEST,
+        bcode_codex_session_import_plugin::plugin_definition,
     )
 }
 

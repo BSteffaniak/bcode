@@ -1151,6 +1151,8 @@ fn configured_import_source_enabled(
         && match source {
             "pi" => policy.pi.enabled,
             "opencode" => policy.opencode.enabled,
+            "claude-code" => policy.claude_code.enabled,
+            "codex" => policy.codex.enabled,
             _ => true,
         }
 }
@@ -2281,6 +2283,22 @@ mod tests {
         assert!(discover(Some("pi")).await.is_ok());
         let failure = discover(Some("opencode")).await.unwrap_err();
         assert_eq!(failure.code, "session_import_unavailable");
+    }
+
+    #[test]
+    fn each_configured_source_can_be_disabled() {
+        let mut policy = bcode_config::SessionImportConfig::default();
+        for source in ["pi", "opencode", "claude-code", "codex"] {
+            assert!(super::configured_import_source_enabled(&policy, source));
+        }
+        policy.claude_code.enabled = false;
+        policy.codex.enabled = false;
+        assert!(!super::configured_import_source_enabled(
+            &policy,
+            "claude-code"
+        ));
+        assert!(!super::configured_import_source_enabled(&policy, "codex"));
+        assert!(super::configured_import_source_enabled(&policy, "pi"));
     }
 
     #[cfg(unix)]

@@ -110,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      BCODE_SUITE_FEATURES: app,config,daemon-client,embedded-plugins,static-bundled-claude-code-plugin,static-bundled-codex-harness-plugin,static-bundled-default-agents-plugin,static-bundled-eval-plugin,static-bundled-fake-provider-plugin,static-bundled-harness-plugin,static-bundled-openai-compatible-provider-plugin,static-bundled-question-plugin,static-bundled-shell-plugin,static-bundled-workflow-plugin
+      BCODE_SUITE_FEATURES: app,config,daemon-client,embedded-plugins,static-bundled-claude-code-plugin,static-bundled-claude-code-session-import-plugin,static-bundled-codex-harness-plugin,static-bundled-codex-session-import-plugin,static-bundled-default-agents-plugin,static-bundled-eval-plugin,static-bundled-fake-provider-plugin,static-bundled-harness-plugin,static-bundled-openai-compatible-provider-plugin,static-bundled-question-plugin,static-bundled-shell-plugin,static-bundled-workflow-plugin
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -136,6 +136,7 @@ jobs:
           --test installed_bcode_consumer
           --test provider_plugin_conformance
           --test provider_setup_report
+          --test session_import_daemon
           --test workflow_daemon
 
   workspace:

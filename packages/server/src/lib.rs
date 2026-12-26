@@ -31969,9 +31969,14 @@ async fn persist_model_tool_batch_results(
     batch: bcode_agent_runtime::ToolBatchExecutionOutput,
     cancel_state: &TurnCancelState,
 ) -> tool_host_retry::ToolBatchOutcome {
-    persist_model_tool_batch_results_with(state, session_id, calls, batch, cancel_state, |input| {
-        append_tool_finished_event_inner(state, session_id, input)
-    })
+    Box::pin(persist_model_tool_batch_results_with(
+        state,
+        session_id,
+        calls,
+        batch,
+        cancel_state,
+        |input| append_tool_finished_event_inner(state, session_id, input),
+    ))
     .await
 }
 
