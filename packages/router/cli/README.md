@@ -15,12 +15,15 @@ The binary is named `brouter`. Run it from the workspace with
 - `doctor [--config <path>] [--json]`: validate the config and check that each
   provider's `/models` endpoint is reachable. `--json` skips the reachability
   checks. The checks read API keys from environment variables only, not from the
-  auth vault, and `openai-codex` providers are not contacted.
+  auth vault, and `openai-codex` providers are not contacted. Currently, every
+  `open-ai-compatible` provider is reported as `failed (missing base_url)`, even
+  when `base_url` is set, so `doctor` without `--json` fails for such configs.
 - `print-example-config`: print an example config.
 - `route <prompt> [--config <path>] [--objective <name>] [--judge]`: print the
   routing decision for a prompt as JSON. This can send the prompt to a judge
   model when scores are close; `--judge` asks the judge regardless of its
-  trigger.
+  trigger. It does not apply routing profiles (including `default_profile`) or
+  live provider metadata, so the server can decide differently.
 - `sessions [--config <path>] list|show <session-id>|timeline <session-id> [--last <n>]|event <event-id>`:
   inspect recorded routing events. Each subcommand accepts `--json`.
 - `auth <provider> login`: store credentials (see below).
@@ -57,6 +60,9 @@ otherwise prompt for it.
 For a provider to use a stored API key, set its `auth_profile`, set
 `api_key_env` to the stored key name, and set `auth_vault_path` if you used
 `--vault`. The environment variable takes precedence over the vault.
+
+To use an `openai-codex` login, set the provider's `kind` to `openai-codex` and
+its `auth_profile` (and `auth_vault_path` if you used `--vault`).
 
 ## Logs and state
 
