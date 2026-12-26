@@ -105,7 +105,7 @@ pub struct PlannedBundle {
 enum Route<'a> {
     /// The source's own pull request.
     Pull(ReviewPullRequestTarget, String),
-    /// A whole stack: per-layer mapping.
+    /// A whole stack with at least one layer: per-layer mapping.
     Stack {
         provider: String,
         repository: String,
@@ -148,11 +148,16 @@ fn route<'a>(source: &PlanSource<'a>, provider: Option<&str>) -> Route<'a> {
             repository,
             ..
         } if kind_provider == provider => {
-            source.stack.map_or(Route::Default, |stack| Route::Stack {
-                provider: provider.to_string(),
-                repository: repository.clone(),
-                stack,
-            })
+            // A stack without layers names no pull request, so its threads stay with the default
+            // target, as those of a stack that did not resolve do.
+            source
+                .stack
+                .filter(|stack| !stack.layers.is_empty())
+                .map_or(Route::Default, |stack| Route::Stack {
+                    provider: provider.to_string(),
+                    repository: repository.clone(),
+                    stack,
+                })
         }
         _ => Route::Default,
     }

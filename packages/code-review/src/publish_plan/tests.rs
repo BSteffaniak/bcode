@@ -493,3 +493,66 @@ fn threads_are_planned_where_their_code_is_now() {
     );
     assert_eq!(outdated.comments[0].anchor, made);
 }
+
+/// A whole-stack source over `stack`, with no pull request of its own to publish to.
+fn whole_stack() -> ReviewSource {
+    source(
+        "whole",
+        ReviewSourceKind::Stack {
+            provider: PROVIDER.into(),
+            repository: "o/r".into(),
+            top: 103,
+        },
+    )
+}
+
+#[test]
+fn threads_of_a_stack_without_layers_are_kept() {
+    let (whole, resolved) = (whole_stack(), resolved("whole"));
+    let empty = ResolvedReviewStack {
+        layers: Vec::new(),
+        ..stack("whole")
+    };
+    let sources = [PlanSource {
+        source: &whole,
+        resolved: Some(&resolved),
+        stack: Some(&empty),
+    }];
+    let threads = [
+        thread(
+            "line",
+            anchor(
+                Some("whole"),
+                ReviewAnchorKind::Range,
+                (None, Some((3, 3))),
+                ReviewLineKind::Added,
+            ),
+        ),
+        thread(
+            "file",
+            anchor(
+                Some("whole"),
+                ReviewAnchorKind::File,
+                (None, None),
+                ReviewLineKind::Context,
+            ),
+        ),
+        thread(
+            "review",
+            anchor(
+                None,
+                ReviewAnchorKind::Review,
+                (None, None),
+                ReviewLineKind::Context,
+            ),
+        ),
+    ];
+    let mut planned: Vec<String> =
+        plan(threads.to_vec(), &sources, Some(PROVIDER), &BTreeMap::new())
+            .iter()
+            .flat_map(|bundle| &bundle.threads)
+            .map(|thread| thread.thread.thread_id.clone())
+            .collect();
+    planned.sort();
+    assert_eq!(planned, ["file", "line", "review"]);
+}
