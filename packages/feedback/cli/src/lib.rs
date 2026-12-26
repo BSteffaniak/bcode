@@ -519,7 +519,8 @@ pub struct RunOutcome {
 /// missing attachment path or no repository to work in), or when the daemon, the feedback
 /// service, the intake session, a worktree or a started agent session cannot complete the
 /// command. After `submit` has recorded an item, a failed attachment is only reported on
-/// stderr, and a failed delivery only on stderr or in the printed item's triage status.
+/// stderr. A failed delivery by `submit` or `triage` is only reported on stderr or in the
+/// printed item's triage status, and it is no error when `--wait` gets no reply.
 pub async fn run(cli: FeedbackCli, client: &BcodeClient) -> Result<RunOutcome, String> {
     run_with_execution(cli, client, Execution::default()).await
 }
