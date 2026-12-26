@@ -407,7 +407,8 @@ fn identity(metadata: &fs::Metadata) -> FileIdentity {
 }
 
 impl FeedFollower {
-    /// Follow `session_id`'s feed, delivering events after `after` (all of them for `None`).
+    /// Follow `session_id`'s feed, delivering its events after `after` (all it holds for `None`).
+    /// Events from before the feed began are not in it, and no [`FeedUpdate::Gap`] says so.
     /// Without notifications (the directory cannot be watched), only what is there now is read.
     ///
     /// # Errors
