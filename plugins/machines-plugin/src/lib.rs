@@ -13,6 +13,7 @@ mod choose;
 mod claude;
 pub mod cli;
 mod config;
+mod copy;
 mod ending;
 mod find;
 #[cfg(test)]

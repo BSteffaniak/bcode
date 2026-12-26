@@ -8,24 +8,35 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 const MOST_KEPT: usize = 1 << 20;
 
 /// The beginning of what a program printed.
-#[derive(Debug, Default)]
-struct Printed {
+#[derive(Debug)]
+pub struct Printed {
+    most: usize,
     kept: Vec<u8>,
     left_out: u64,
 }
 
 impl Printed {
+    /// Keeps so many bytes.
+    #[must_use]
+    pub const fn new(most: usize) -> Self {
+        Self {
+            most,
+            kept: Vec::new(),
+            left_out: 0,
+        }
+    }
+
     /// Read to the end, so that the program is not held up, and keep the beginning.
-    async fn read(&mut self, mut from: impl AsyncRead + Unpin) {
+    pub async fn read(&mut self, mut from: impl AsyncRead + Unpin) {
         let mut part = vec![0; 16 * 1024];
         while let Ok(size @ 1..) = from.read(&mut part).await {
-            let kept = size.min(MOST_KEPT - self.kept.len());
+            let kept = size.min(self.most - self.kept.len());
             self.kept.extend_from_slice(&part[..kept]);
             self.left_out += (size - kept) as u64;
         }
     }
 
-    fn add_to(&self, text: &mut String) {
+    pub fn add_to(&self, text: &mut String) {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
@@ -62,7 +73,7 @@ pub async fn run(
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(format!("could not run {}", reach.program));
     };
-    let (mut output, mut errors) = (Printed::default(), Printed::default());
+    let (mut output, mut errors) = (Printed::new(MOST_KEPT), Printed::new(MOST_KEPT));
     let ended = async {
         futures_util::future::join(output.read(stdout), errors.read(stderr)).await;
         child.wait().await

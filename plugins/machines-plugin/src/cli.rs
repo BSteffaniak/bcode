@@ -5,6 +5,7 @@ use crate::{
     choose::{AT_ONCE, Chosen, One, Which, at_once, choose, is_pattern},
     claude::{self, ClaudeSignIn, SignIn},
     config::{self, AgentConfig, MachinesConfig, Settings},
+    copy,
     ending::{self, Lost},
     find::{Looked, Purpose, all_machines, find, look_up, missing},
     github, install,
@@ -187,6 +188,8 @@ enum Operation {
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=5000))]
         lines: u32,
     },
+    /// Copy files and directories to, from or between machines.
+    Copy(copy::Copy),
     /// Show the providers of machines: whether each is ready, what it can do and what not, its sizes
     /// and places.
     Providers(service::Shown),
@@ -559,6 +562,7 @@ async fn run_with(
         Operation::Snapshot(command) => care::snapshots(providers, command).await,
         Operation::Usage { which } => care::usage(providers, &which).await,
         Operation::Logs { name, lines } => care::logs(providers, &name, lines).await,
+        Operation::Copy(options) => copy::copy(providers, &options).await,
         Operation::Providers(options) => service::show(providers, options).await,
         Operation::Login { provider, yes } => service::sign_in(providers, &provider, yes).await,
         Operation::Logout { provider, yes } => service::sign_out(providers, &provider, yes).await,
