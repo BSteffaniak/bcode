@@ -1,7 +1,8 @@
 # SSH machines
 
 Makes a computer you already reach with `ssh` one of your [`bcode machine`](../machines-plugin/README.md)
-machines. It uses the installed `ssh` command with your own `~/.ssh/config`, keys and agent.
+machines. It uses the installed `ssh` command with your own `~/.ssh/config`, keys and agent. This
+computer also needs `sh` and `base64`, which Windows does not come with.
 
 ```text
 bcode machine add me@studio.local       # called "studio.local"
