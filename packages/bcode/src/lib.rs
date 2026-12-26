@@ -4846,6 +4846,7 @@ fn provider_invocation_bridge(
             Ok(ServiceBridgeResponse::Service(resolution))
         },
     )
+    .with_refresh_settlement()
 }
 
 /// Provider invoker backed by a loaded Bcode plugin runtime.

@@ -12,6 +12,7 @@ mod json_service;
 mod notification_stream;
 mod preload;
 pub mod presentation;
+mod refresh_settlement;
 mod shared_activation;
 mod shared_instance;
 pub use shared_activation::{
@@ -2758,6 +2759,7 @@ pub struct PluginInvocationBridge {
     credentials: Option<SensitiveCredentialResolver>,
     host: Option<Arc<dyn bcode_plugin_sdk::InvocationHost>>,
     handler: Arc<InvocationBridgeHandler>,
+    settles_refreshes: bool,
 }
 
 impl PluginInvocationBridge {
@@ -2779,6 +2781,17 @@ impl PluginInvocationBridge {
         self
     }
 
+    /// Let a credential refresh that the invocation dispatched finish after a cancellation.
+    ///
+    /// Until the attempt is committed or abandoned, for a bounded time, the invocation does not
+    /// observe the cancellation, and every other request is answered as cancelled. The caller
+    /// observes it at once. For bridges that serve `provider-auth/v1`.
+    #[must_use]
+    pub const fn with_refresh_settlement(mut self) -> Self {
+        self.settles_refreshes = true;
+        self
+    }
+
     /// Create a bridge from a thread-safe request handler.
     #[must_use]
     pub fn new(
@@ -2794,6 +2807,7 @@ impl PluginInvocationBridge {
             credentials: None,
             host: None,
             handler: Arc::new(handler),
+            settles_refreshes: false,
         }
     }
 
@@ -5632,6 +5646,20 @@ fn execute_plugin_service_invocation(
                 configured: None,
                 host: bridge.host.clone(),
             });
+    let requested = invocation.cancellation.cancellation.clone();
+    // Its watch needs the runtime that every executor runs on.
+    let settlement = bridge
+        .as_ref()
+        .filter(|bridge| bridge.settles_refreshes)
+        .and_then(|_| tokio::runtime::Handle::try_current().ok())
+        .map(|runtime| {
+            let settlement = refresh_settlement::RefreshSettlement::new(requested.clone());
+            let watch = settlement.watch(&runtime);
+            (settlement, watch)
+        });
+    let cancellation = settlement
+        .as_ref()
+        .map_or(&requested, |(settlement, _)| settlement.delivered());
     let mut delivered_events = 0_u64;
     let capture = invocation.diagnostics.0.clone();
     let invoke = || {
@@ -5664,13 +5692,12 @@ fn execute_plugin_service_invocation(
                     }
                 }
             },
-            move |request, cancellation| {
-                bridge.as_ref().map_or_else(
-                    || Err("invocation bridge is unavailable".to_string()),
-                    |bridge| bridge.request(request, cancellation),
-                )
+            |request, cancellation| match (&bridge, &settlement) {
+                (None, _) => Err("invocation bridge is unavailable".to_string()),
+                (Some(bridge), None) => bridge.request(request, cancellation),
+                (Some(bridge), Some((settlement, _))) => settlement.request(bridge, request),
             },
-            &invocation.cancellation.cancellation,
+            cancellation,
         )
     };
     let response = match capture {

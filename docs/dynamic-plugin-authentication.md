@@ -156,6 +156,8 @@ A refresh that rotates its credential uses four steps, because a rotated credent
 3. `commit-refresh` saves the complete rotation and ends the fence. Use the new credentials only after it succeeds.
 4. `abandon-refresh` replaces step 3 when the credential may be used again: nothing was sent, or the provider clearly refused, as with status 429. The next request can then refresh again. A provider may also abandon after a completed server error and try again later, if a used-up credential is then refused and leads to a new sign-in.
 
+A cancelled turn does not lose a rotation. From a successful step 2 until step 3 or 4, for at most 45 seconds, the host holds the cancellation back from the plugin and serves nothing but these two steps of that attempt. Let a dispatched exchange run to its own time limit. A host that embeds plugins opts in with `PluginInvocationBridge::with_refresh_settlement`.
+
 After any other failure, such as a lost answer or a crash after step 2, leave the fence in place. It blocks the credentials of that profile until the user signs in to it again. A complete sign-in, which gives at least every required field, replaces these credentials and ends the fence, and the old attempt can no longer commit.
 
 Native plugins are trusted in-process code and are not sandboxed. These contracts prevent accidental custody and cross-plugin access through supported APIs; they do not provide adversarial isolation from arbitrary native code.

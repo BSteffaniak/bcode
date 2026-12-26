@@ -31936,6 +31936,7 @@ fn server_model_provider_bridge_with_custody(
             },
         )),
     })
+    .with_refresh_settlement()
 }
 
 async fn optional_judgement_payload_resolution(
