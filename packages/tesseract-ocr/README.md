@@ -28,6 +28,10 @@ linkage, and the build fails otherwise.
 `BCODE_TESSERACT_LINK_MODE` overrides the feature-derived mode with `none`, `system`, `vendored`,
 `bundled` (feature-derived linkage), `bundled-static`, or `bundled-dynamic`.
 
+`vendored` statically links your own copy: set `BCODE_LEPTONICA_SOURCE_DIR` and
+`BCODE_TESSERACT_SOURCE_DIR` to build from sources, or `BCODE_LEPTONICA_LIB_DIR` and
+`BCODE_TESSERACT_LIB_DIR` to link prebuilt static libraries.
+
 ## High-level API
 
 ```rust
@@ -47,6 +51,9 @@ let text = engine.recognize(ImageView {
     bytes_per_line,
 })?;
 ```
+
+The builder defaults to `RuntimeSelection::BundledDefault`. With system or vendored Tesseract, select
+`RuntimeSelection::Linked`.
 
 ## Runtime lookup
 
@@ -68,7 +75,8 @@ Environment variables:
 - `BCODE_TESSERACT_ARTIFACT_CACHE`: override archive/tessdata cache directory.
 - `BCODE_TESSERACT_SOURCE_CACHE`: override extracted source cache directory.
 - `BCODE_TESSERACT_OFFLINE=1`: require all artifacts to already be cached.
-- `BCODE_TESSDATA_PREFIX`: use external tessdata instead of bundled tessdata.
+- `BCODE_TESSDATA_PREFIX`: use external tessdata instead of bundled tessdata. Set at build time, for
+  linked builds only; dynamic runtimes built with it have no tessdata and fail to load.
 
 Default cache root is `$XDG_CACHE_HOME/bcode` or `$HOME/.cache/bcode`.
 
@@ -94,7 +102,17 @@ Linked builds (static bundled, system, vendored) also expose words and lines wit
 and confidences, and can restrict recognition to a rectangle:
 
 ```rust
-use bcode_tesseract_ocr::{BoundingBox, DetailedOptions, PageSegMode};
+use bcode_tesseract_ocr::{
+    BoundingBox, DetailedOptions, InitOptions, PageSegMode, TesseractEngine,
+};
+
+// The builder's engine has no `recognize_detailed`; initialize a `TesseractEngine`.
+let engine = TesseractEngine::new()?;
+engine.init(&InitOptions {
+    datapath: None,
+    language: "eng".to_string(),
+    engine_mode: None,
+})?;
 
 let page = engine.recognize_detailed(image, &DetailedOptions {
     page_seg_mode: Some(PageSegMode::Auto),
@@ -111,7 +129,8 @@ for line in &page.lines {
 
 `bcode_tesseract_ocr::leptonica` wraps the Leptonica image operations that matter before OCR of
 photographed pages, on owned 8-bit grayscale buffers (`GrayImage`): `background_normalize`,
-`contrast_normalize`, `sauvola_binarize`, `deskew`, and `dewarp` (text-line page-curl model).
+`contrast_normalize`, `sauvola_binarize`, `deskew`, and `dewarp` (text-line page-curl model). These
+also require a linked build.
 
 ## Android
 
