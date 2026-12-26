@@ -263,3 +263,10 @@ fn background_runs_use_the_session_workspace_artifacts_and_host_registration() {
     assert!(is_error);
     assert_eq!(unknown["state"], "unknown");
 }
+
+/// A person's view goes through the same declared services as the host's calls.
+#[test]
+fn the_plugin_declares_every_service_it_provides() {
+    // Building the definition checks the manifest against the provided contracts.
+    let _definition = bcode_shell_plugin::plugin_definition();
+}

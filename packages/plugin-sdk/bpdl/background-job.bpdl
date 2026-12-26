@@ -3,12 +3,15 @@
 /// with the host during that invocation (`background-job-host`); the host binds
 /// it to the invoking plugin and the invocation's session, then asks the plugin
 /// about the job (`background-job`) until it exits or is unknown, and delivers
-/// the plugin's notification to that session at most once per job. Bounds are
-/// checked by the hand-written helpers in `bcode_plugin_sdk::background_job`.
+/// the plugin's notification to that session at most once per job. A plugin may
+/// also serve `background-job-view`, through which the host lets a person list a
+/// session's jobs, read their output and stop them. Bounds are checked by the
+/// hand-written helpers in `bcode_plugin_sdk::background_job`.
 plugin bcode.background_job version 1;
 
 capability BACKGROUND_JOB_HOST = bcode.background_job.host;
 capability BACKGROUND_JOB = bcode.background_job.follow;
+capability BACKGROUND_JOB_VIEW = bcode.background_job.view;
 
 /// The nested host service an invocation calls to register a job it started. The
 /// host serves it over the tool-invocation bridge, where it crosses as JSON.
@@ -92,4 +95,128 @@ interface background-job {
 
     /// Terminate one job.
     command terminate(request: job-request) -> terminate-response;
+}
+
+/// The interface a plugin serves so a person can see and stop the jobs of a session.
+/// Nothing here counts as the session having seen a job: an exit read through this
+/// interface is still reported to the session.
+@capability(BACKGROUND_JOB_VIEW)
+@interface-version(1)
+interface background-job-view {
+    /// Whether a job runs.
+    enum job-state {
+        running,
+        /// It ended and its end was recorded.
+        exited,
+        /// It ended without a record, for example because the computer restarted.
+        lost,
+    }
+
+    /// One job, as a person sees it.
+    @strict
+    record job-view {
+        /// The plugin's job identifier.
+        job_id: string,
+        /// What the job runs, on one line, at most 1024 bytes.
+        command: string,
+        state: job-state,
+        /// Start, in milliseconds since the Unix epoch.
+        started_at_ms: u64,
+        /// How long it has run, or ran; absent when the end is unknown.
+        runtime_ms: u64?,
+        exit_code: i32?,
+        /// Signal that ended the job.
+        signal: i32?,
+        /// The job's own time limit ended it.
+        timed_out: bool,
+        /// A person asked to stop it: while it runs it is stopping, afterwards that ended it.
+        stopped_by_user: bool,
+        /// Processes of a job that a person stopped which run although the job ended: they are
+        /// being ended, or could not be. Stopping the job again tries once more.
+        remaining_processes: u32,
+        /// Why the job could not start, at most 1024 bytes.
+        error: string?,
+        /// Bytes of output kept.
+        output_bytes: u64,
+        /// Later output was discarded.
+        output_truncated: bool,
+    }
+
+    /// The jobs of one session.
+    @strict
+    record list-request {
+        /// Session whose jobs are listed.
+        session_id: string,
+        /// Artifact directory (absolute) of the session, when it has one.
+        artifact_root: string?,
+        /// Most jobs to answer.
+        limit: u32,
+    }
+
+    /// Running jobs first, then the most recently ended; newest first in each group.
+    @strict
+    record list-response {
+        jobs: list<job-view>,
+        /// Whether jobs were left out.
+        more: bool,
+    }
+
+    /// Part of one job's output.
+    @strict
+    record read-request {
+        session_id: string,
+        artifact_root: string?,
+        job_id: string,
+        /// Where to start; absent reads the end of the output.
+        offset: u64?,
+        /// Most bytes of output to read.
+        max_bytes: u32,
+    }
+
+    /// Output as readable text: no escape sequences and no control characters but tabs and
+    /// line breaks.
+    @strict
+    record output {
+        job: job-view,
+        /// Where the text starts in the output.
+        offset: u64,
+        /// Where to read on. A character or escape sequence that is still incomplete is left
+        /// for the next read.
+        next_offset: u64,
+        text: string,
+    }
+
+    @strict
+    record read-response {
+        /// Absent when the session has no such job.
+        output: output?,
+    }
+
+    @strict
+    record stop-request {
+        session_id: string,
+        artifact_root: string?,
+        job_id: string,
+    }
+
+    @strict
+    record stop-response {
+        /// The job after the request; absent when the session has no such job.
+        job: job-view?,
+        /// Whether this request, or an earlier one of a person, ended the job and all of its
+        /// processes that the plugin can find.
+        stopped: bool,
+        /// Why nothing was tried, at most 1024 bytes; the job is as it was.
+        refused: string?,
+    }
+
+    /// List a session's jobs.
+    command list(request: list-request) -> list-response;
+
+    /// Read part of a job's output.
+    command read(request: read-request) -> read-response;
+
+    /// Stop a job because a person asked for it. The job's exit notification says so, and also
+    /// which processes could not be ended.
+    command stop(request: stop-request) -> stop-response;
 }

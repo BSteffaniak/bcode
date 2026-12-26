@@ -126,21 +126,27 @@ pub fn stop_process(pid: u32, stop: Stop) {
     }
 }
 
-/// The processes whose parent is `pid`.
-#[cfg(target_os = "macos")]
-pub fn children(pid: u32) -> Vec<u32> {
-    let Ok(parent) = i32::try_from(pid) else {
-        return Vec::new();
+/// Whether `pid` belongs to the session `leader` leads.
+pub fn in_session(pid: u32, leader: u32) -> bool {
+    let (Ok(pid), Ok(leader)) = (i32::try_from(pid), i32::try_from(leader)) else {
+        return false;
     };
+    // SAFETY: plain call taking an integer.
+    unsafe { libc::getsid(pid) == leader }
+}
+
+/// The process ids `list` writes into a buffer of a given size in bytes, answering their number.
+#[cfg(target_os = "macos")]
+fn listed(list: impl Fn(*mut libc::c_void, libc::c_int) -> libc::c_int) -> Vec<u32> {
+    /// More than macOS lets run at once.
+    const MAX_LISTED: usize = 1 << 17;
     let mut found = vec![0_i32; 256];
     loop {
         let Ok(bytes) = i32::try_from(std::mem::size_of_val(found.as_slice())) else {
             return Vec::new();
         };
-        // SAFETY: `found` is a writable buffer of exactly `bytes` bytes.
-        let count = unsafe { libc::proc_listchildpids(parent, found.as_mut_ptr().cast(), bytes) };
-        let count = usize::try_from(count).unwrap_or(0);
-        if count < found.len() || found.len() >= super::MAX_DESCENDANTS {
+        let count = usize::try_from(list(found.as_mut_ptr().cast(), bytes)).unwrap_or(0);
+        if count < found.len() || found.len() >= MAX_LISTED {
             found.truncate(count);
             break;
         }
@@ -149,35 +155,75 @@ pub fn children(pid: u32) -> Vec<u32> {
     }
     found
         .into_iter()
-        .filter_map(|child| u32::try_from(child).ok())
-        .filter(|child| *child != 0)
+        .filter_map(|process| u32::try_from(process).ok())
+        .filter(|process| *process != 0)
+        .collect()
+}
+
+/// The processes whose parent is `pid`.
+#[cfg(target_os = "macos")]
+pub fn children(pid: u32) -> Vec<u32> {
+    let Ok(parent) = i32::try_from(pid) else {
+        return Vec::new();
+    };
+    // SAFETY: `listed` passes a writable buffer of exactly `bytes` bytes.
+    listed(|buffer, bytes| unsafe { libc::proc_listchildpids(parent, buffer, bytes) })
+}
+
+/// The processes of the session `leader` leads.
+#[cfg(target_os = "macos")]
+pub fn session_members(leader: u32) -> Vec<u32> {
+    // SAFETY: `listed` passes a writable buffer of exactly `bytes` bytes.
+    let mut members = listed(|buffer, bytes| unsafe { libc::proc_listallpids(buffer, bytes) });
+    members.retain(|process| in_session(*process, leader));
+    members
+}
+
+/// The fields of `/proc/<pid>/stat` after the process name: state, parent, group, session, ….
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn stat_fields(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name may contain spaces and parentheses; it ends at the last `)`.
+    Some(stat.get(stat.rfind(')')? + 2..)?.to_owned())
+}
+
+/// The processes whose [`stat_fields`] have `value` at `index`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn processes_with(index: usize, value: u32) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|process| {
+            stat_fields(*process)
+                .and_then(|fields| fields.split_whitespace().nth(index)?.parse::<u32>().ok())
+                == Some(value)
+        })
         .collect()
 }
 
 /// The processes whose parent is `pid`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn children(pid: u32) -> Vec<u32> {
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|child| {
-            std::fs::read_to_string(format!("/proc/{child}/stat"))
-                .ok()
-                .and_then(|stat| {
-                    // The parent is the second field after the name, which ends at the last `)`.
-                    let fields = stat.get(stat.rfind(')')? + 2..)?;
-                    fields.split_whitespace().nth(1)?.parse::<u32>().ok()
-                })
-                == Some(pid)
-        })
-        .collect()
+    processes_with(1, pid)
+}
+
+/// The processes of the session `leader` leads.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn session_members(leader: u32) -> Vec<u32> {
+    processes_with(3, leader)
 }
 
 /// Other Unix platforms list no children; only the process group is stopped there.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 pub const fn children(_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+/// See [`children`].
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+pub const fn session_members(_leader: u32) -> Vec<u32> {
     Vec::new()
 }
 
@@ -211,9 +257,7 @@ pub fn start_time(pid: u32) -> Option<u64> {
 /// Start time of `pid` in clock ticks since boot, or `None` when it is gone or a zombie.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name may contain spaces and parentheses; fields resume after the last `)`.
-    let fields = stat.get(stat.rfind(')')? + 2..)?;
+    let fields = stat_fields(pid)?;
     let mut fields = fields.split_whitespace();
     if fields.next()? == "Z" {
         return None;

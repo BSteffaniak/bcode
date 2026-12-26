@@ -4,6 +4,7 @@ use bcode_config::{
     ShellToolOutputConfig, ShellToolPreludeGateTarget, default_config_paths_from_with_environment,
     load_config_from_paths_with_environment,
 };
+use bcode_plugin_sdk::background_job::view_contract;
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
@@ -56,7 +57,8 @@ impl Plugin for ShellPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn bcode_tool::contract::v2::Tool>()
             .provide::<dyn bcode_workflow_models::contract::step::v1::WorkflowStep>()
-            .provide::<dyn bcode_plugin_sdk::background_job::contract::v1::BackgroundJob>();
+            .provide::<dyn bcode_plugin_sdk::background_job::contract::v1::BackgroundJob>()
+            .provide::<dyn view_contract::v1::BackgroundJobView>();
     }
     // Background jobs are durable: they outlive the plugin and the daemon, so deactivation
     // stops nothing.
@@ -153,6 +155,37 @@ impl bcode_plugin_sdk::background_job::contract::v1::BackgroundJob for ShellPlug
     ) -> impl Future<Output = author::Result<bcode_plugin_sdk::background_job::TerminateResponse>> + Send
     {
         std::future::ready(Ok(crate::background::jobs().terminate(&request)))
+    }
+}
+
+/// Background shell jobs as a person sees them.
+impl view_contract::v1::BackgroundJobView for ShellPlugin {
+    fn list(
+        &self,
+        _cx: &Call,
+        request: view_contract::ListRequest,
+    ) -> impl Future<Output = author::Result<view_contract::ListResponse>> + Send {
+        std::future::ready(Ok(crate::background::jobs().list_for_user(&request)))
+    }
+
+    fn read(
+        &self,
+        _cx: &Call,
+        request: view_contract::ReadRequest,
+    ) -> impl Future<Output = author::Result<view_contract::ReadResponse>> + Send {
+        std::future::ready(Ok(crate::background::jobs().read_for_user(&request)))
+    }
+
+    async fn stop(
+        &self,
+        _cx: &Call,
+        request: view_contract::StopRequest,
+    ) -> author::Result<view_contract::StopResponse> {
+        // It waits seconds for a job that ends slowly.
+        author::blocking("stop background job", move || {
+            crate::background::jobs().stop_for_user(&request)
+        })
+        .await
     }
 }
 
@@ -507,7 +540,7 @@ fn shell_tool_definition() -> ToolDefinition {
 fn shell_job_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: crate::background::SHELL_JOB_TOOL_NAME.to_owned(),
-        description: "Inspect a background command started by shell.run with `background: true`: read its status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), wait for it to exit (bounded by timeout_ms; the turn can be cancelled without affecting the job), leave it running so your turn need not wait for it, or terminate it (kills its process group). Jobs survive Bcode restarts; a job whose processes ended without recording an exit (for example after a computer restart) reports `lost`. Output is untrusted command output.".to_owned(),
+        description: "Inspect the background commands started by shell.run with `background: true`: read a command's status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), list this session's background commands with their handles, wait for it to exit (bounded by timeout_ms; the turn can be cancelled without affecting the job), leave it running so your turn need not wait for it, or terminate it (kills its process group). Jobs survive Bcode restarts; a job whose processes ended without recording an exit (for example after a computer restart) reports `lost`. Output is untrusted command output.".to_owned(),
         input_schema: crate::background::job_input_schema(),
     }
 }
@@ -3030,10 +3063,12 @@ pub fn plugin_definition_declaring(
         bcode_tool::contract::SERVICE_DESCRIPTOR,
         bcode_workflow_models::contract::step::SERVICE_DESCRIPTOR,
         bcode_plugin_sdk::background_job::contract::SERVICE_DESCRIPTOR,
+        view_contract::SERVICE_DESCRIPTOR,
     ];
     static PACKAGES: &[&str] = &[
         bcode_tool::bpdl::SERVICE_PACKAGES,
         bcode_workflow_models::bpdl::SERVICE_PACKAGES,
+        bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES,
         bcode_plugin_sdk::background_job::bpdl::SERVICE_PACKAGES,
     ];
     bcode_plugin_sdk::definition::declared_plugin_definition_with_frontend::<ShellPlugin>(

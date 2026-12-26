@@ -21,6 +21,11 @@
 //! cancellation and daemon restarts do not touch jobs; `shell.job` terminate and the session's
 //! deletion (through [`BackgroundJobs::terminate`]) kill the process group.
 //!
+//! A person sees and stops the same jobs through `background-job-view/v1`: [`BackgroundJobs::list_for_user`],
+//! [`BackgroundJobs::read_for_user`] and [`BackgroundJobs::stop_for_user`]. None of them marks an exit as seen by the
+//! session. A stop is recorded before the job is killed, so the exit notification and `shell.job`
+//! say that the user did it.
+//!
 //! The process table is a bounded cache: finished jobs beyond [`MAX_FINISHED_JOBS`] are dropped
 //! from memory and read again from their files when named.
 
@@ -32,8 +37,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::background_job::{
-    JobRequest, MAX_NOTIFICATION_TEXT_BYTES, Notification, RegisterRequest, StatusResponse,
-    TerminateResponse, host_contract,
+    JobRequest, MAX_NOTIFICATION_TEXT_BYTES, MAX_VIEW_TEXT_BYTES, Notification, RegisterRequest,
+    StatusResponse, TerminateResponse, host_contract, view_contract,
 };
 use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse};
 use bcode_tool::{ToolInvocationResponse, ToolInvocationServiceRequest};
@@ -41,8 +46,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::job_supervisor::{
-    self as supervisor, ExitRecord, FORMAT_VERSION, JobFiles, JobRecord, ProcessRecord, Stop,
-    TERMINATE_GRACE, now_ms, read_range, read_versioned, write_atomic,
+    self as supervisor, ExitRecord, FORMAT_VERSION, JobFiles, JobRecord, ProcessIdentity,
+    ProcessRecord, Stop, TERMINATE_GRACE, UserStop, now_ms, read_range, read_versioned,
+    write_atomic,
 };
 use crate::wait_clock::WaitClock;
 
@@ -78,6 +84,19 @@ const COMMAND_PREVIEW_CHARS: usize = 200;
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 /// How often a wait asks whether the user sent a message.
 const INPUT_CHECK: Duration = Duration::from_secs(1);
+/// Most jobs `shell.job` lists.
+const TOOL_LIST_LIMIT: usize = 20;
+/// Most jobs a person's list answers.
+const MAX_LIST_LIMIT: usize = 256;
+/// Jobs without a recorded exit examined for one list, newest first.
+const MAX_OPEN_EXAMINED: usize = 256;
+/// Longest escape sequence held back at the end of a read until the rest of it is there.
+const MAX_HELD_ESCAPE_BYTES: usize = 4096;
+/// How long after a person asked to stop a job its end is not reported while processes of it still
+/// run: they are being ended.
+const STOPPING_MS: u64 = 10_000;
+/// Most process ids named in a text.
+const MAX_NAMED_PROCESSES: usize = 10;
 /// Display label of exit notifications.
 const NOTIFICATION_LABEL: &str = "Background command";
 
@@ -145,6 +164,7 @@ impl Job {
     }
 
     fn view(&self) -> View {
+        let stop = self.user_stop();
         View {
             job_id: self.record.job_id.clone(),
             command: self.record.command.clone(),
@@ -152,7 +172,30 @@ impl Job {
             started_at_ms: self.record.started_at_ms,
             timeout_ms: self.record.timeout_ms,
             max_log_bytes: self.record.max_log_bytes,
+            remaining: stop
+                .as_ref()
+                .filter(|_| self.outcome.is_some())
+                .map_or_default(UserStop::remaining),
+            stop_asked_at_ms: stop.map(|stop| stop.asked_at_ms),
             outcome: self.outcome.clone(),
+        }
+    }
+
+    /// A person's request to stop the job, made before it ended.
+    fn user_stop(&self) -> Option<UserStop> {
+        let stop = read_versioned::<UserStop>(&self.files.user_stop())?;
+        match &self.outcome {
+            Some(Outcome::Exited(exit)) => !exit.timed_out && stop.asked_at_ms <= exit.ended_at_ms,
+            Some(Outcome::Lost) | None => true,
+        }
+        .then_some(stop)
+    }
+
+    /// When the job last changed, as far as recorded: its end, else its start.
+    const fn changed_at_ms(&self) -> u64 {
+        match &self.outcome {
+            Some(Outcome::Exited(exit)) => exit.ended_at_ms,
+            Some(Outcome::Lost) | None => self.record.started_at_ms,
         }
     }
 }
@@ -295,6 +338,59 @@ fn command_preview(command: &str) -> String {
         Some((end, _)) => format!("{}…", &line[..end]),
         None => line,
     }
+}
+
+/// `text` on one line without control characters, within [`MAX_VIEW_TEXT_BYTES`].
+fn view_text(text: &str) -> String {
+    let mut line = readable(text.as_bytes())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.len() > MAX_VIEW_TEXT_BYTES {
+        line.truncate(line.floor_char_boundary(MAX_VIEW_TEXT_BYTES - '…'.len_utf8()));
+        line.push('…');
+    }
+    line
+}
+
+/// How much of `bytes` can be read without the bytes after them: up to a character, line break
+/// or escape sequence that is still incomplete at the end.
+fn complete_prefix(bytes: &[u8]) -> usize {
+    let mut end = bytes.len();
+    let recent = end.saturating_sub(MAX_HELD_ESCAPE_BYTES);
+    if let Some(escape) = bytes[recent..].iter().rposition(|byte| *byte == 0x1b) {
+        let escape = recent + escape;
+        let incomplete = match bytes.get(escape + 1) {
+            None => true,
+            Some(b'[') => !bytes[escape + 2..]
+                .iter()
+                .any(|byte| (b'@'..=b'~').contains(byte)),
+            Some(b']') => !bytes[escape + 2..].contains(&0x07),
+            Some(_) => false,
+        };
+        if incomplete {
+            end = escape;
+        }
+    }
+    // A carriage return may belong to a line break.
+    if bytes[..end].last() == Some(&b'\r') {
+        end -= 1;
+    }
+    for back in 1..=end.min(3) {
+        let byte = bytes[end - back];
+        let length = match byte {
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            0x80..=0xbf => continue,
+            _ => 1,
+        };
+        if length > back {
+            end -= back;
+        }
+        break;
+    }
+    end
 }
 
 /// Model-readable text of raw log bytes: CSI and OSC escape sequences and control characters
@@ -467,7 +563,8 @@ fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<(), String> {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobArguments {
-    /// Handle `shell.run` returned.
+    /// Handle `shell.run` returned; every action but `list` needs it.
+    #[serde(default)]
     pub job_id: String,
     /// What to do; `status` when absent.
     #[serde(default)]
@@ -493,6 +590,8 @@ pub enum JobAction {
     /// State, exit status and log size.
     #[default]
     Status,
+    /// The session's jobs, with their handles.
+    List,
     /// Bounded output from the log.
     Output,
     /// Wait for the exit, bounded.
@@ -517,14 +616,13 @@ impl JobAction {
 pub fn job_input_schema() -> serde_json::Value {
     json!({
         "type": "object",
-        "required": ["job_id"],
         "additionalProperties": false,
         "properties": {
-            "job_id": { "type": "string", "description": "Handle returned by shell.run with background: true." },
+            "job_id": { "type": "string", "description": "Handle returned by shell.run with background: true. Required for every action except list." },
             "action": {
                 "type": "string",
-                "enum": ["status", "output", "wait", "leave_running", "terminate"],
-                "description": "status (default): state, exit status, log size. output: bounded log output (tail by default, or offset/length). wait: wait for the exit up to timeout_ms, then report status and the output tail (it returns early when any message arrives for you, so a long wait is safe). leave_running: let your turn end while the job runs, for a server or other command meant to keep running. terminate: kill the job's process group."
+                "enum": ["status", "list", "output", "wait", "leave_running", "terminate"],
+                "description": "status (default): state, exit status, log size. list: this session's jobs with their job_id, running ones first (use it when you no longer know a job_id). output: bounded log output (tail by default, or offset/length). wait: wait for the exit up to timeout_ms, then report status and the output tail (it returns early when any message arrives for you, so a long wait is safe). leave_running: let your turn end while the job runs, for a server or other command meant to keep running. terminate: kill the job's process group."
             },
             "tail_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_READ_BYTES, "description": "output: bytes from the end of the log (default 4096)." },
             "offset": { "type": "integer", "minimum": 0, "description": "output: read a byte range starting here instead of the tail." },
@@ -542,6 +640,10 @@ struct View {
     started_at_ms: u64,
     timeout_ms: Option<u64>,
     max_log_bytes: u64,
+    /// When a person asked to stop the job, if that came before its end.
+    stop_asked_at_ms: Option<u64>,
+    /// Processes that run although the job ended because a person stopped it.
+    remaining: Vec<ProcessIdentity>,
     outcome: Option<Outcome>,
 }
 
@@ -573,21 +675,54 @@ impl View {
         }
     }
 
-    fn status_json(&self) -> serde_json::Value {
-        let exit = self.exit();
-        let runtime_ms = match &self.outcome {
+    /// Whether a person's request ended the job, or is ending it.
+    const fn stopped_by_user(&self) -> bool {
+        self.stop_asked_at_ms.is_some()
+    }
+
+    /// How long the job has run, or ran; `None` when its end is unknown.
+    fn runtime_ms(&self) -> Option<u64> {
+        match &self.outcome {
             None => Some(now_ms().saturating_sub(self.started_at_ms)),
             Some(Outcome::Exited(exit)) => {
                 Some(exit.ended_at_ms.saturating_sub(self.started_at_ms))
             }
             Some(Outcome::Lost) => None,
-        };
+        }
+    }
+
+    /// The job as a person sees it.
+    fn job_view(&self) -> view_contract::JobView {
+        let exit = self.exit();
+        view_contract::JobView {
+            job_id: self.job_id.clone(),
+            command: view_text(&self.command),
+            state: match self.outcome {
+                None => view_contract::JobState::Running,
+                Some(Outcome::Exited(_)) => view_contract::JobState::Exited,
+                Some(Outcome::Lost) => view_contract::JobState::Lost,
+            },
+            started_at_ms: self.started_at_ms,
+            runtime_ms: self.runtime_ms(),
+            exit_code: exit.and_then(|exit| exit.code),
+            signal: exit.and_then(|exit| exit.signal),
+            timed_out: exit.is_some_and(|exit| exit.timed_out),
+            stopped_by_user: self.stopped_by_user(),
+            remaining_processes: u32::try_from(self.remaining.len()).unwrap_or(u32::MAX),
+            error: exit.and_then(|exit| exit.error.as_deref()).map(view_text),
+            output_bytes: self.log_bytes(),
+            output_truncated: self.log_truncated(),
+        }
+    }
+
+    fn status_json(&self) -> serde_json::Value {
+        let exit = self.exit();
         let mut status = json!({
             "job_id": self.job_id,
             "state": self.state(),
             "exit_code": exit.and_then(|exit| exit.code),
             "signal": exit.and_then(|exit| exit.signal),
-            "runtime_ms": runtime_ms,
+            "runtime_ms": self.runtime_ms(),
             "command": command_preview(&self.command),
             "log_path": self.log_path,
             "log_bytes": self.log_bytes(),
@@ -599,6 +734,12 @@ impl View {
         }
         if let Some(error) = exit.and_then(|exit| exit.error.as_deref()) {
             status["error"] = json!(error);
+        }
+        if self.stopped_by_user() {
+            status["stopped_by"] = json!("user");
+        }
+        if !self.remaining.is_empty() {
+            status["still_running_pids"] = pids_json(&self.remaining);
         }
         status
     }
@@ -616,6 +757,12 @@ impl View {
     fn outcome_words(&self) -> String {
         match &self.outcome {
             None => "is running".to_owned(),
+            Some(Outcome::Lost) if self.stopped_by_user() => {
+                format!(
+                    "was stopped by the user and ended without recording an exit status{}",
+                    still_running(&self.remaining)
+                )
+            }
             Some(Outcome::Lost) => "was lost: it stopped without recording an exit status (for example the computer restarted or its supervisor was killed), so its log may be incomplete".to_owned(),
             Some(Outcome::Exited(exit)) => {
                 let runtime = exit.ended_at_ms.saturating_sub(self.started_at_ms) / 1000;
@@ -632,12 +779,47 @@ impl View {
                         "timed out (timeout_ms {}) and was terminated after {runtime} s; it {ended}",
                         self.timeout_ms.unwrap_or_default()
                     )
+                } else if self.stopped_by_user() {
+                    format!(
+                        "was stopped by the user after {runtime} s; it {ended}{}",
+                        still_running(&self.remaining)
+                    )
                 } else {
                     format!("{ended} after {runtime} s")
                 }
             }
         }
     }
+}
+
+fn pids_json(processes: &[ProcessIdentity]) -> serde_json::Value {
+    processes
+        .iter()
+        .take(MAX_NAMED_PROCESSES)
+        .map(|process| process.pid)
+        .collect()
+}
+
+/// What to add about processes of a stopped job that still run.
+fn still_running(processes: &[ProcessIdentity]) -> String {
+    if processes.is_empty() {
+        return String::new();
+    }
+    let pids = processes
+        .iter()
+        .take(MAX_NAMED_PROCESSES)
+        .map(|process| process.pid.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        ", but {} of its processes still run (pid {pids}{})",
+        processes.len(),
+        if processes.len() > MAX_NAMED_PROCESSES {
+            ", …"
+        } else {
+            ""
+        }
+    )
 }
 
 /// The exit notification for a job the session has not seen end.
@@ -679,6 +861,73 @@ fn notification(view: &View) -> Notification {
         text,
         display_label: NOTIFICATION_LABEL.to_owned(),
     }
+}
+
+/// What killing a job came to.
+struct Killed {
+    /// The job afterwards.
+    view: View,
+    /// Whether the command was still there to be signalled.
+    signalled: bool,
+    /// Its processes that still run.
+    remaining: Vec<ProcessIdentity>,
+}
+
+/// Record in the request of a person which processes of the job are still to be ended.
+fn record_remaining(files: &JobFiles, processes: Vec<ProcessIdentity>) {
+    if let Some(stop) = read_versioned::<UserStop>(&files.user_stop()) {
+        let _ = write_atomic(&files.user_stop(), &UserStop { processes, ..stop });
+    }
+}
+
+/// The first `limit` of `jobs` (whether each ended, when it last changed, and its view): running
+/// jobs before ended ones, newest first in each group.
+fn newest_first(jobs: &mut Vec<(bool, u64, View)>, limit: usize, more: bool) -> (Vec<View>, bool) {
+    jobs.sort_by_key(|(ended, changed, _)| (*ended, std::cmp::Reverse(*changed)));
+    let more = more || jobs.len() > limit;
+    jobs.truncate(limit);
+    (jobs.drain(..).map(|(_, _, view)| view).collect(), more)
+}
+
+/// The job files in `dir` worth reading for a list of `limit` jobs: those without a recorded
+/// exit and those that ended most recently, and whether others were left out. Only names and file
+/// times are looked at.
+fn job_files(dir: &Path, limit: usize) -> (Vec<JobFiles>, Vec<JobFiles>, bool) {
+    let mut open = BTreeMap::new();
+    let mut ended = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let modified = || {
+            entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        if let Some(id) = name.strip_suffix(".exit.json") {
+            ended.insert(id.to_owned(), modified());
+        } else if let Some(id) = name
+            .strip_suffix(".json")
+            .filter(|id| supervisor::is_valid_job_id(id))
+        {
+            open.insert(id.to_owned(), modified());
+        }
+    }
+    open.retain(|id, _| !ended.contains_key(id));
+    let mut more = false;
+    let mut newest = |jobs: BTreeMap<String, Option<std::time::SystemTime>>, most: usize| {
+        let mut jobs = jobs.into_iter().collect::<Vec<_>>();
+        jobs.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+        more |= jobs.len() > most;
+        jobs.truncate(most);
+        jobs.iter()
+            .filter_map(|(id, _)| JobFiles::new(dir, id))
+            .collect::<Vec<_>>()
+    };
+    let open = newest(open, MAX_OPEN_EXAMINED);
+    let ended = newest(ended, limit);
+    (open, ended, more)
 }
 
 impl BackgroundJobs {
@@ -984,19 +1233,29 @@ impl BackgroundJobs {
         arguments: &JobArguments,
         cancelled: &dyn Fn() -> bool,
     ) -> ToolInvocationResponse {
+        if arguments.action == JobAction::List {
+            let (jobs, more) = self.list(session_id, artifact_dir, TOOL_LIST_LIMIT);
+            let jobs = jobs.iter().map(View::status_json).collect::<Vec<_>>();
+            return json_output(&json!({ "jobs": jobs, "more": more }), false);
+        }
         let job_id = arguments.job_id.as_str();
+        if job_id.is_empty() {
+            return error_response(
+                "shell.job needs a job_id for this action; action list names this session's jobs",
+            );
+        }
         let Some(view) = self.view(session_id, job_id, artifact_dir) else {
             return json_output(
                 &json!({
                     "job_id": job_id,
                     "state": "unknown",
-                    "note": "No background job with this handle in this session.",
+                    "note": "No background job with this handle in this session; action list names its jobs.",
                 }),
                 true,
             );
         };
         let (view, mut result) = match arguments.action {
-            JobAction::Status => {
+            JobAction::Status | JobAction::List => {
                 let status = view.status_json();
                 (view, status)
             }
@@ -1044,16 +1303,24 @@ impl BackgroundJobs {
                 (view, result)
             }
             JobAction::Terminate => {
-                let view = self.kill(job_id, cancelled).unwrap_or(view);
+                let (view, remaining) = self
+                    .kill(job_id, cancelled, &|_| {})
+                    .map_or((view, Vec::new()), |killed| (killed.view, killed.remaining));
                 let mut result = view.status_json();
-                result["terminated"] = json!(true);
+                result["terminated"] = json!(view.outcome.is_some() && remaining.is_empty());
+                if !remaining.is_empty() {
+                    result["still_running_pids"] = pids_json(&remaining);
+                }
                 (view, result)
             }
         };
         if view.outcome.is_some() {
             self.saw_exit(job_id);
-            result["note"] =
-                json!("The job is finished; its log stays readable until the session is deleted.");
+            result["note"] = json!(if view.stopped_by_user() {
+                "The user stopped this job. Its log stays readable until the session is deleted."
+            } else {
+                "The job is finished; its log stays readable until the session is deleted."
+            });
         }
         json_output(&result, false)
     }
@@ -1068,24 +1335,224 @@ impl BackgroundJobs {
         process
     }
 
-    /// Terminate a job's process group and what it started outside it: `SIGTERM`, then `SIGKILL` after a grace period
-    /// (`TerminateJobObject` on Windows). Returns the job's view afterwards.
-    fn kill(&self, job_id: &str, cancelled: &dyn Fn() -> bool) -> Option<View> {
-        if let Some(process) = self.running_process(job_id) {
+    /// Terminate a job's process group and all else it started: `SIGTERM`, then `SIGKILL` after a
+    /// grace period for what still runs, also when the command itself is gone
+    /// (`TerminateJobObject` on Windows). `noted` is told the job's processes once they were asked
+    /// to end.
+    fn kill(
+        &self,
+        job_id: &str,
+        cancelled: &dyn Fn() -> bool,
+        noted: &dyn Fn(Vec<ProcessIdentity>),
+    ) -> Option<Killed> {
+        let mut signalled = false;
+        let remaining = self.running_process(job_id).map_or_default(|process| {
             let mut strays = supervisor::Strays::default();
             let deadline = Instant::now() + TERMINATE_GRACE;
-            let _ = supervisor::stop_recorded(&process, Stop::Terminate, &mut strays);
+            signalled = supervisor::stop_recorded(&process, Stop::Terminate, &mut strays);
+            noted(strays.remaining());
             let ended = self
                 .wait(job_id, TERMINATE_GRACE, cancelled)
                 .is_some_and(|view| view.outcome.is_some());
             if !ended {
-                let _ = supervisor::stop_recorded(&process, Stop::Kill, &mut strays);
+                signalled |= supervisor::stop_recorded(&process, Stop::Kill, &mut strays);
                 self.wait(job_id, TERMINATE_GRACE, &|| false);
             }
-            strays.finish(deadline);
-        }
+            strays.finish(deadline)
+        });
         let mut state = self.lock();
-        Self::find(&mut state, job_id, None).map(|job| job.view())
+        let view = Self::find(&mut state, job_id, None).map(|job| job.view())?;
+        drop(state);
+        Some(Killed {
+            view,
+            signalled,
+            remaining,
+        })
+    }
+
+    /// The jobs of `session_id`, running ones first and then the most recently ended, at most
+    /// `limit`, and whether some were left out.
+    ///
+    /// Read from their files, so jobs of earlier daemons are listed too, and without taking them
+    /// into the table. Without `artifact_dir`, only jobs still in memory are found.
+    fn list(
+        &self,
+        session_id: &str,
+        artifact_dir: Option<&Path>,
+        limit: usize,
+    ) -> (Vec<View>, bool) {
+        let limit = limit.clamp(1, MAX_LIST_LIMIT);
+        let Some(artifact_dir) = artifact_dir else {
+            let mut state = self.lock();
+            let mut jobs = state
+                .jobs
+                .values_mut()
+                .filter(|job| job.record.session_id == session_id)
+                .map(|job| {
+                    job.observe();
+                    (job.outcome.is_some(), job.changed_at_ms(), job.view())
+                })
+                .collect::<Vec<_>>();
+            drop(state);
+            return newest_first(&mut jobs, limit, false);
+        };
+        let (open, ended, mut more) = job_files(&jobs_dir(artifact_dir), limit);
+        let mut jobs = Vec::new();
+        for files in open.into_iter().chain(ended) {
+            let Some(mut job) = Job::load(files).filter(|job| job.record.session_id == session_id)
+            else {
+                continue;
+            };
+            job.observe();
+            jobs.push((job.outcome.is_some(), job.changed_at_ms(), job.view()));
+        }
+        more |= jobs.len() > limit;
+        newest_first(&mut jobs, limit, more)
+    }
+
+    /// Answer the host's `background-job-view/v1` list request.
+    #[must_use]
+    pub fn list_for_user(
+        &self,
+        request: &view_contract::ListRequest,
+    ) -> view_contract::ListResponse {
+        let (jobs, more) = self.list(
+            &request.session_id,
+            request.artifact_root.as_deref().map(Path::new),
+            usize::try_from(request.limit).unwrap_or(usize::MAX),
+        );
+        view_contract::ListResponse {
+            jobs: jobs.iter().map(View::job_view).collect(),
+            more,
+        }
+    }
+
+    /// Answer the host's `background-job-view/v1` read request.
+    #[must_use]
+    pub fn read_for_user(
+        &self,
+        request: &view_contract::ReadRequest,
+    ) -> view_contract::ReadResponse {
+        // Observed before the log is measured: the log of a job that ended is complete.
+        let Some(view) = self.view(
+            &request.session_id,
+            &request.job_id,
+            request.artifact_root.as_deref().map(Path::new),
+        ) else {
+            return view_contract::ReadResponse { output: None };
+        };
+        let job = view.job_view();
+        let size = job.output_bytes;
+        let length = u64::from(request.max_bytes).clamp(1, MAX_READ_BYTES);
+        let mut start = request
+            .offset
+            .unwrap_or_else(|| size.saturating_sub(length))
+            .min(size);
+        let mut bytes =
+            read_range(&view.log_path, start, length.min(size - start)).unwrap_or_default();
+        if request.offset.is_none() && start > 0 {
+            // The end of the output begins with a whole line, or at least a whole character.
+            let skipped = bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|line| line + 1)
+                .filter(|next| !bytes[*next..].trim_ascii().is_empty())
+                .unwrap_or_else(|| {
+                    bytes
+                        .iter()
+                        .take_while(|byte| (0x80..=0xbf).contains(*byte))
+                        .count()
+                });
+            bytes.drain(..skipped);
+            start += skipped as u64;
+        }
+        let read = bytes.len() as u64;
+        if view.outcome.is_none() || start + read < size {
+            let complete = complete_prefix(&bytes);
+            // Never hold back a whole full-length read: it would not get further next time.
+            if complete > 0 || read < length {
+                bytes.truncate(complete);
+            }
+        }
+        view_contract::ReadResponse {
+            output: Some(view_contract::Output {
+                job,
+                offset: start,
+                next_offset: start + bytes.len() as u64,
+                text: readable(&bytes),
+            }),
+        }
+    }
+
+    /// Answer the host's `background-job-view/v1` stop request: record that a person asked, then
+    /// kill the job. A job that a person already stopped is asked for what still runs of it.
+    #[must_use]
+    pub fn stop_for_user(
+        &self,
+        request: &view_contract::StopRequest,
+    ) -> view_contract::StopResponse {
+        let job_id = request.job_id.as_str();
+        let artifact_dir = request.artifact_root.as_deref().map(Path::new);
+        let look = || self.view(&request.session_id, job_id, artifact_dir);
+        let answer = |view: &View| view_contract::StopResponse {
+            job: Some(view.job_view()),
+            stopped: view.outcome.is_some() && view.stopped_by_user() && view.remaining.is_empty(),
+            refused: None,
+        };
+        let Some(view) = look() else {
+            return view_contract::StopResponse {
+                job: None,
+                stopped: false,
+                refused: None,
+            };
+        };
+        let files = self.lock().jobs.get(job_id).map(|job| job.files.clone());
+        let Some(files) = files else {
+            return answer(&view);
+        };
+        if view.outcome.is_some() {
+            if !view.remaining.is_empty() {
+                let mut strays = supervisor::Strays::left_by_earlier_stop(&view.remaining);
+                record_remaining(&files, strays.finish(Instant::now()));
+            }
+            return answer(&look().unwrap_or(view));
+        }
+        // The earliest request counts when two people stop a job at once.
+        let first = !view.stopped_by_user();
+        if first {
+            let stop = UserStop {
+                version: FORMAT_VERSION,
+                asked_at_ms: now_ms(),
+                processes: Vec::new(),
+            };
+            if let Err(error) = write_atomic(&files.user_stop(), &stop) {
+                return view_contract::StopResponse {
+                    job: Some(view.job_view()),
+                    stopped: false,
+                    refused: Some(view_text(&format!(
+                        "the job was not stopped, because the request could not be recorded: {error}"
+                    ))),
+                };
+            }
+        }
+        // A job that is just starting cannot be signalled until its processes are recorded.
+        let deadline = Instant::now() + TERMINATE_GRACE;
+        while !files.process().exists() && !files.exit().exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Until this ends, whoever looks at the job sees which of its processes still run.
+        let killed = self.kill(job_id, &|| false, &|processes| {
+            record_remaining(&files, processes);
+        });
+        if let Some(killed) = killed {
+            if first && !killed.signalled {
+                // Its end is, or will be, its own.
+                let _ = std::fs::remove_file(files.user_stop());
+            } else {
+                record_remaining(&files, killed.remaining);
+            }
+        }
+        answer(&look().unwrap_or(view))
     }
 
     /// Answer the host's `background-job/v1` status request.
@@ -1102,9 +1569,15 @@ impl BackgroundJobs {
         if job.observe().is_none() {
             return StatusResponse::Running;
         }
+        let view = job.view();
+        let stopping = view
+            .stop_asked_at_ms
+            .is_some_and(|asked| now_ms().saturating_sub(asked) < STOPPING_MS);
+        if stopping && !view.remaining.is_empty() {
+            return StatusResponse::Running;
+        }
         job.exit_collected = true;
         let send = !job.exit_seen;
-        let view = job.view();
         drop(state);
         // Worded every time the host asks: the host delivers it at most once (keyed by job) and
         // stops asking once it has.
@@ -1129,7 +1602,7 @@ impl BackgroundJobs {
         let Some(files) = files else {
             return TerminateResponse { known: false };
         };
-        self.kill(&request.job_id, &|| false);
+        self.kill(&request.job_id, &|| false, &|_| {});
         {
             let mut state = self.lock();
             state.finished.retain(|id| id != &request.job_id);

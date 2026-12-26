@@ -10,7 +10,7 @@
 //!   closed and output copied to the job's log, kept up to the record's `max_log_bytes`;
 //! * records the supervisor's and the command's process identity (process id and start time,
 //!   which defeats process-id reuse) in the process file;
-//! * terminates the group, and what the command started outside it ([`Strays`]), when the
+//! * terminates the group, and all else the command started ([`Strays`]), when the
 //!   record's deadline passes (`SIGTERM`, then `SIGKILL` after
 //!   [`TERMINATE_GRACE`]; `TerminateJobObject` on Windows), or when the record disappears
 //!   because the session was deleted;
@@ -28,6 +28,8 @@
 //! * `<id>.pid.json`: the [`ProcessRecord`], written by the supervisor once the command runs;
 //! * `<id>.exit.json`: the [`ExitRecord`], written by the supervisor when the command ended;
 //! * `<id>.seen`: written by the plugin when the session saw the exit in a tool result;
+//! * `<id>.stop.json`: the [`UserStop`], written by the plugin when a person stops the job, and
+//!   again with the processes it found and those it could not end;
 //! * `<id>.log`: the command's output.
 //!
 //! The JSON files are versioned; a reader treats an unreadable or unknown one as absent.
@@ -59,6 +61,8 @@ pub const RECORD_ENV: &str = "BCODE_SHELL_JOB_RECORD";
 pub const FORMAT_VERSION: u32 = 1;
 /// How long a terminated group has before it is killed.
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+/// How long killed processes may take to be gone.
+const KILL_WAIT: Duration = Duration::from_secs(1);
 /// Most processes examined for what a stopped command started.
 const MAX_DESCENDANTS: usize = 4096;
 /// How often the supervisor checks the deadline while the command runs.
@@ -154,6 +158,12 @@ impl JobFiles {
         self.file(".seen")
     }
 
+    /// The [`UserStop`].
+    #[must_use]
+    pub fn user_stop(&self) -> PathBuf {
+        self.file(".stop.json")
+    }
+
     /// The command's output.
     #[must_use]
     pub fn log(&self) -> PathBuf {
@@ -168,6 +178,7 @@ impl JobFiles {
             self.process(),
             self.exit(),
             self.seen(),
+            self.user_stop(),
             self.log(),
         ] {
             let _ = std::fs::remove_file(path);
@@ -298,6 +309,35 @@ impl ExitRecord {
     }
 }
 
+/// A person asked to stop the job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserStop {
+    /// [`FORMAT_VERSION`].
+    pub version: u32,
+    /// When it was asked for, in milliseconds since the Unix epoch.
+    pub asked_at_ms: u64,
+    /// The job's processes that were running when it was stopped; after the stop, those that
+    /// could not be ended.
+    pub processes: Vec<ProcessIdentity>,
+}
+
+impl UserStop {
+    /// Those of its processes that still run.
+    #[must_use]
+    pub fn remaining(&self) -> Vec<ProcessIdentity> {
+        let mut processes = self.processes.clone();
+        processes.retain(ProcessIdentity::alive);
+        processes
+    }
+}
+
+impl Versioned for UserStop {
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
 /// Write `value` as JSON to `path` atomically: readers see the old file or the whole new one.
 ///
 /// # Errors
@@ -362,26 +402,65 @@ pub enum Stop {
     Kill,
 }
 
-/// What a command that is being stopped started outside its own process group, such as a build
-/// tool's workers in groups of their own, which signalling the group does not reach.
+/// What a signal to the process group of a command that is being stopped may leave behind.
+///
+/// Those are a build tool's workers in groups of their own, and members of the group that ignore
+/// the request to end and outlive the command, after which the group can no longer be signalled.
 ///
 /// A process counts while its chain of parents leads to the command, so it must be noted before
-/// the command ends. One that detached fully (its parent already exited) is not found. Windows
-/// needs none of this: a Job Object holds everything the command started. Among Unix platforms,
-/// only Linux, Android and macOS find any.
+/// the command ends. The command of a job also counts itself, with every process of its session,
+/// whose parents may be gone ([`Strays::note_job`]). A process that started a session of its own
+/// and whose parent already exited is not found. Windows needs none of this: a Job Object holds
+/// everything the command started. Among Unix platforms, only Linux, Android and macOS find any.
 #[derive(Debug, Default)]
-pub struct Strays(Vec<ProcessIdentity>);
+pub struct Strays {
+    noted: Vec<Stray>,
+    /// Leader of the session that holds only the job: its supervisor.
+    session: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Stray {
+    process: ProcessIdentity,
+    /// Signalled with the command's group when that is asked to end.
+    in_group: bool,
+}
 
 impl Strays {
+    /// Processes that an earlier stop left behind.
+    #[must_use]
+    pub fn left_by_earlier_stop(processes: &[ProcessIdentity]) -> Self {
+        Self {
+            noted: processes
+                .iter()
+                .map(|process| Stray {
+                    process: *process,
+                    in_group: false,
+                })
+                .collect(),
+            session: None,
+        }
+    }
+
+    fn add(&mut self, pid: u32, in_group: bool) {
+        let process = ProcessIdentity::of(pid);
+        // Without a start time it already ended, and its number may name another one soon.
+        if process.started.is_some()
+            && self.noted.len() < MAX_DESCENDANTS
+            && !self.noted.iter().any(|known| known.process == process)
+        {
+            self.noted.push(Stray { process, in_group });
+        }
+    }
+
     /// Note what the process `command`, which leads its own group, started outside it so far.
     pub fn note(&mut self, command: u32) {
-        let mut pending = vec![command];
-        pending.extend(
-            self.0
-                .iter()
-                .filter(|known| known.alive())
-                .map(|known| known.pid),
-        );
+        self.note_descendants(Some(command));
+    }
+
+    fn note_descendants(&mut self, command: Option<u32>) {
+        let mut pending = command.into_iter().collect::<Vec<_>>();
+        pending.extend(self.running().map(|process| process.pid));
         let mut visited = std::collections::BTreeSet::new();
         while let Some(parent) = pending.pop() {
             if !visited.insert(parent) || visited.len() > MAX_DESCENDANTS {
@@ -389,35 +468,91 @@ impl Strays {
             }
             for child in platform::children(parent) {
                 pending.push(child);
-                let identity = ProcessIdentity::of(child);
-                if !platform::in_group(child, command) && !self.0.contains(&identity) {
-                    self.0.push(identity);
+                if command.is_none_or(|command| !platform::in_group(child, command)) {
+                    self.add(child, false);
                 }
             }
         }
     }
 
-    /// Stop the noted processes that still run.
-    pub fn stop(&self, stop: Stop) {
-        for process in self.0.iter().filter(|process| process.alive()) {
-            platform::stop_process(process.pid, stop);
+    /// Note a job's `command` and all it started so far. `supervisor` leads the job's session, in
+    /// which nothing else runs.
+    pub fn note_job(&mut self, command: u32, supervisor: u32) {
+        self.add(command, true);
+        self.note(command);
+        if platform::in_session(command, supervisor) {
+            self.session = Some(supervisor);
+            for process in platform::session_members(supervisor) {
+                if process != supervisor {
+                    self.add(process, platform::in_group(process, command));
+                }
+            }
         }
     }
 
-    /// Give the noted processes, already asked to end, until `deadline`, then kill the rest.
-    pub fn finish(&self, deadline: Instant) {
-        while self.0.iter().any(ProcessIdentity::alive) {
-            if Instant::now() >= deadline {
+    /// Note what the noted processes started meanwhile.
+    fn refresh(&mut self) {
+        self.note_descendants(None);
+        // The session's number is not given to another while a member of it runs.
+        let session = self.session.filter(|session| {
+            self.running()
+                .any(|process| platform::in_session(process.pid, *session))
+        });
+        if let Some(session) = session {
+            for process in platform::session_members(session) {
+                if process != session {
+                    self.add(process, false);
+                }
+            }
+        }
+    }
+
+    fn running(&self) -> impl Iterator<Item = ProcessIdentity> {
+        self.noted
+            .iter()
+            .map(|known| known.process)
+            .filter(ProcessIdentity::alive)
+    }
+
+    /// The noted processes that still run.
+    #[must_use]
+    pub fn remaining(&self) -> Vec<ProcessIdentity> {
+        self.running().collect()
+    }
+
+    /// Stop the noted processes that still run. Asking to end leaves out the members of the
+    /// command's group, which is asked as a whole.
+    pub fn stop(&self, stop: Stop) {
+        for known in &self.noted {
+            if (stop == Stop::Kill || !known.in_group) && known.process.alive() {
+                platform::stop_process(known.process.pid, stop);
+            }
+        }
+    }
+
+    /// Give the noted processes, already asked to end, until `deadline`, then kill the rest and
+    /// what they start meanwhile. Returns those that even so still run.
+    #[must_use = "the processes that still run"]
+    pub fn finish(&mut self, deadline: Instant) -> Vec<ProcessIdentity> {
+        let mut killed_until = None;
+        loop {
+            self.refresh();
+            let remaining = self.remaining();
+            let now = Instant::now();
+            if remaining.is_empty() || killed_until.is_some_and(|until| now >= until) {
+                return remaining;
+            }
+            if now >= deadline {
                 self.stop(Stop::Kill);
-                return;
+                killed_until.get_or_insert(now + KILL_WAIT);
             }
             std::thread::sleep(WATCH_INTERVAL);
         }
     }
 }
 
-/// Stop the group of the job `process` describes, and what it started outside the group, from a
-/// process other than its supervisor. `strays` keeps the latter between calls.
+/// Stop the group of the job `process` describes, and what else it started, from a process other
+/// than its supervisor. `strays` keeps the job's processes between calls.
 ///
 /// On Unix the group is signalled only while its leader, the command, is the process recorded
 /// (same id and start time), so a reused process id is never signalled. On Windows the job's
@@ -426,7 +561,7 @@ impl Strays {
 #[must_use = "whether anything was signalled"]
 pub fn stop_recorded(process: &ProcessRecord, stop: Stop, strays: &mut Strays) -> bool {
     if process.command.alive() {
-        strays.note(process.command.pid);
+        strays.note_job(process.command.pid, process.supervisor.pid);
     }
     let signalled = platform::stop_recorded(process, stop);
     strays.stop(stop);
@@ -542,14 +677,14 @@ fn watch(
                     orphaned = matches!(files.record().try_exists(), Ok(false));
                 }
                 if timed_out || orphaned {
-                    strays.note(command);
+                    strays.note_job(command, std::process::id());
                     group.stop(Stop::Terminate);
                     strays.stop(Stop::Terminate);
                     kill_at = Some(now + TERMINATE_GRACE);
                 }
             }
             Some(at) if !killed && now >= at => {
-                strays.note(command);
+                strays.note_job(command, std::process::id());
                 group.stop(Stop::Kill);
                 strays.stop(Stop::Kill);
                 killed = true;
@@ -558,7 +693,8 @@ fn watch(
         }
     };
     if let Some(deadline) = kill_at {
-        strays.finish(deadline);
+        // Nobody could do more about what even this leaves running.
+        let _ = strays.finish(deadline);
     }
     Watched {
         status,

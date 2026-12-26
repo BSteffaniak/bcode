@@ -15,7 +15,11 @@
 //! plugin that no longer knows a job answers [`StatusResponse::Unknown`] and nothing is
 //! delivered.
 //!
-//! Both contracts are declared in `bpdl/background-job.bpdl`; calls cross as their generated
+//! A plugin that also serves `background-job-view/v1` ([`view_contract`]) lets a person list a
+//! session's jobs, read their output and stop them. The host only routes these calls. They do not
+//! count as the session having seen a job, so its exit is still reported.
+//!
+//! The contracts are declared in `bpdl/background-job.bpdl`; calls cross as their generated
 //! clients' checked frames (the host-served registration as its request frame's JSON over the
 //! invocation bridge).
 
@@ -38,6 +42,8 @@ pub use bpdl::background_job::{JobRequest, Notification, StatusResponse, Termina
 /// The nested host service an invocation calls to register a job it started.
 pub use bpdl::background_job_host as host_contract;
 pub use bpdl::background_job_host::RegisterRequest;
+/// The interface a plugin serves so a person can see and stop a session's jobs.
+pub use bpdl::background_job_view as view_contract;
 
 /// Largest job identifier, in bytes.
 pub const MAX_JOB_ID_BYTES: usize = 128;
@@ -45,6 +51,8 @@ pub const MAX_JOB_ID_BYTES: usize = 128;
 pub const MAX_NOTIFICATION_TEXT_BYTES: usize = 4096;
 /// Largest notification display label, in bytes.
 pub const MAX_NOTIFICATION_LABEL_BYTES: usize = 64;
+/// Largest command or start error of a job view, in bytes.
+pub const MAX_VIEW_TEXT_BYTES: usize = 1024;
 
 /// Whether `job_id` is a nonempty, bounded identifier of visible ASCII characters.
 #[must_use]

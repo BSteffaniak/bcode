@@ -1052,3 +1052,369 @@ fn job_ids_are_unique_file_names() {
     assert_eq!(ids.len(), 1000);
     assert!(ids.iter().all(|id| supervisor::is_valid_job_id(id)));
 }
+
+/// What a person sees and does through `background-job-view/v1`.
+impl Fixture {
+    fn listed(&self, session: &str, limit: u32) -> view_contract::ListResponse {
+        self.jobs.list_for_user(&view_contract::ListRequest {
+            session_id: session.to_owned(),
+            artifact_root: Some(self.artifacts().display().to_string()),
+            limit,
+        })
+    }
+
+    fn read(&self, job_id: &str, offset: Option<u64>, max_bytes: u32) -> view_contract::Output {
+        self.jobs
+            .read_for_user(&view_contract::ReadRequest {
+                session_id: "session-a".to_owned(),
+                artifact_root: Some(self.artifacts().display().to_string()),
+                job_id: job_id.to_owned(),
+                offset,
+                max_bytes,
+            })
+            .output
+            .expect("the session's job")
+    }
+
+    fn stop_in(&self, session: &str, job_id: &str) -> view_contract::StopResponse {
+        self.jobs.stop_for_user(&view_contract::StopRequest {
+            session_id: session.to_owned(),
+            artifact_root: Some(self.artifacts().display().to_string()),
+            job_id: job_id.to_owned(),
+        })
+    }
+
+    /// A finished job whose log is `log`, as an earlier daemon left it.
+    fn finished_job(&self, job_id: &str, log: &[u8]) {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = supervisor::ProcessIdentity::of(child.id());
+        child.wait().unwrap();
+        orphan_job(
+            self,
+            job_id,
+            &ProcessRecord {
+                version: FORMAT_VERSION,
+                supervisor: gone,
+                command: gone,
+                job_object: None,
+            },
+        );
+        let files = self.files(job_id);
+        std::fs::write(files.log(), log).unwrap();
+        write_atomic(
+            &files.exit(),
+            &ExitRecord {
+                version: FORMAT_VERSION,
+                code: Some(0),
+                signal: None,
+                error: None,
+                timed_out: false,
+                log_bytes: log.len() as u64,
+                log_truncated: false,
+                ended_at_ms: now_ms(),
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_list_shows_running_and_ended_jobs_of_the_session_also_after_a_restart() {
+    let mut fixture = Fixture::new();
+    // It ends after `shell.run` answered, so the session has not seen its exit.
+    let ended = job_id(&fixture.start(&format!("{}; echo done; exit 3", fixture.gate("end"))));
+    fixture.release("end");
+    fixture.until_finished(&ended);
+    let running = job_id(&fixture.start("echo up; sleep 30"));
+    let (foreign, _) = fixture.start_in("session-b", "sleep 30", LIMITS, &never);
+    fixture.restart();
+
+    let list = fixture.listed("session-a", 10);
+    let ids = list
+        .jobs
+        .iter()
+        .map(|job| job.job_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [&running, &ended], "running jobs come first");
+    assert!(!list.more);
+    assert_eq!(list.jobs[0].state, view_contract::JobState::Running);
+    assert_eq!(list.jobs[1].exit_code, Some(3));
+    assert!(list.jobs[0].runtime_ms.is_some());
+    let bounded = fixture.listed("session-a", 1);
+    assert_eq!(bounded.jobs.len(), 1);
+    assert!(bounded.more);
+    assert_eq!(
+        fixture.listed("session-b", 10).jobs[0].job_id,
+        job_id(&foreign)
+    );
+
+    // The agent's list names the same jobs and does not count as having seen the exit.
+    let listed = fixture.job("session-a", json!({"action": "list"}));
+    assert_eq!(listed["jobs"][0]["job_id"], json!(running));
+    assert_eq!(listed["jobs"][1]["exit_code"], json!(3));
+    assert!(matches!(
+        fixture.until_finished(&ended),
+        StatusResponse::Exited {
+            notification: Some(_)
+        }
+    ));
+}
+
+#[test]
+fn a_person_reading_a_log_does_not_consume_it_for_the_session() {
+    let fixture = Fixture::new();
+    let job = job_id(&fixture.start(&format!("{}; echo one; echo two", fixture.gate("end"))));
+    fixture.release("end");
+    fixture.until_finished(&job);
+    let first = fixture.read(&job, Some(0), 4);
+    assert_eq!((first.text.as_str(), first.next_offset), ("one\n", 4));
+    let rest = fixture.read(&job, Some(first.next_offset), 1024);
+    assert_eq!(rest.text, "two\n");
+    assert_eq!(rest.next_offset, rest.job.output_bytes);
+    assert_eq!(fixture.read(&job, Some(999), 10).text, "", "past the end");
+
+    let status = fixture.until_finished(&job);
+    assert!(notification_text(&status).contains("two"), "{status:?}");
+    let output = fixture.job("session-a", json!({"job_id": job, "action": "output"}));
+    assert!(output["output"].as_str().unwrap().contains("one\ntwo"));
+}
+
+#[test]
+fn reads_continue_without_splitting_characters_or_escape_sequences() {
+    let fixture = Fixture::new();
+    let log = "建物\r\n\u{1b}[31mrot\u{1b}[0m 👩‍💻 e\u{301}\nlast\n";
+    fixture.finished_job("job-split", log.as_bytes());
+    let whole = fixture.read("job-split", Some(0), 4096).text;
+    assert_eq!(whole, "建物\nrot 👩‍💻 e\u{301}\nlast\n");
+    for size in 6..20 {
+        let mut text = String::new();
+        let mut offset = 0;
+        while offset < log.len() as u64 {
+            let part = fixture.read("job-split", Some(offset), size);
+            assert!(part.next_offset > offset, "{size} makes progress");
+            offset = part.next_offset;
+            text.push_str(&part.text);
+        }
+        assert_eq!(text, whole, "in parts of {size} bytes");
+    }
+    // The end of the log starts with a whole line.
+    let tail = fixture.read("job-split", None, 10);
+    assert_eq!(tail.text, "last\n");
+    assert_eq!(tail.offset, log.len() as u64 - 5);
+}
+
+#[test]
+fn a_stop_by_the_user_is_told_to_the_agent() {
+    let mut fixture = Fixture::new();
+    let job = job_id(&fixture.start("sleep 60 & echo $! > child; wait"));
+    let child = fixture.pid_from("child");
+    fixture.restart();
+    let foreign = fixture.stop_in("session-b", &job);
+    assert!(foreign.job.is_none() && !foreign.stopped);
+    assert!(alive(child), "another session cannot stop it");
+
+    let stop = fixture.stop_in("session-a", &job);
+    assert!(stop.stopped);
+    let view = stop.job.unwrap();
+    assert_eq!(view.state, view_contract::JobState::Exited);
+    assert!(view.stopped_by_user);
+    until("the workers end", || !alive(child));
+
+    // Also a later daemon says who did it.
+    fixture.restart();
+    let status = fixture.until_finished(&job);
+    let text = notification_text(&status);
+    assert!(text.contains("was stopped by the user"), "{text}");
+    let status = fixture.job("session-a", json!({"job_id": job}));
+    assert_eq!(status["stopped_by"], json!("user"));
+}
+
+#[test]
+fn ends_that_the_user_did_not_cause_are_not_the_users() {
+    let fixture = Fixture::new();
+    let ended = job_id(&fixture.start("exit 0"));
+    fixture.until_finished(&ended);
+    let stop = fixture.stop_in("session-a", &ended);
+    assert!(!stop.stopped, "it had ended by itself");
+    assert!(!stop.job.unwrap().stopped_by_user);
+
+    let terminated = job_id(&fixture.start("sleep 60"));
+    let result = fixture.job(
+        "session-a",
+        json!({"job_id": terminated, "action": "terminate"}),
+    );
+    assert_eq!(result["stopped_by"], json!(null), "{result}");
+}
+
+#[test]
+fn a_stop_ends_group_members_that_ignore_requests_to_end() {
+    let mut fixture = Fixture::new();
+    // The shell ends at once. Its child stays, whatever it is asked, and starts others.
+    let job = job_id(&fixture.start(
+        "(trap '' TERM HUP; echo $BASHPID > stubborn.pid; while :; do sleep 0.05; done) & wait",
+    ));
+    let stubborn = fixture.pid_from("stubborn.pid");
+    let stop = fixture.stop_in("session-a", &job);
+    assert!(
+        !alive(stubborn),
+        "stopped is said only when nothing is left"
+    );
+    assert!(stop.stopped, "{stop:?}");
+    assert_eq!(stop.job.unwrap().remaining_processes, 0);
+    fixture.restart();
+    let status = fixture.until_finished(&job);
+    let text = notification_text(&status);
+    assert!(text.contains("was stopped by the user"), "{text}");
+    assert!(!text.contains("still run"), "{text}");
+
+    // The agent's terminate goes as far.
+    let job = job_id(&fixture.start(
+        "(trap '' TERM HUP; echo $BASHPID > second.pid; while :; do sleep 0.05; done) & wait",
+    ));
+    let stubborn = fixture.pid_from("second.pid");
+    let result = fixture.job("session-a", json!({"job_id": job, "action": "terminate"}));
+    assert_eq!(result["terminated"], json!(true), "{result}");
+    assert!(!alive(stubborn));
+}
+
+#[test]
+fn a_stop_ends_workers_whose_parent_is_gone() {
+    let fixture = Fixture::new();
+    // The worker leads its own group, and the subshell that started it ends.
+    let job = job_id(&fixture.start(
+        "(set -m; (trap '' TERM HUP; echo $BASHPID > orphan.pid; while :; do sleep 0.05; done) & ); sleep 60",
+    ));
+    let orphan = fixture.pid_from("orphan.pid");
+    // SAFETY: plain call taking an integer.
+    assert_eq!(unsafe { libc::getpgid(orphan) }, orphan);
+    let stop = fixture.stop_in("session-a", &job);
+    assert!(!alive(orphan));
+    assert!(stop.stopped, "{stop:?}");
+}
+
+#[test]
+fn processes_that_outlive_a_stop_are_told_and_can_be_stopped_again() {
+    let fixture = Fixture::new();
+    fixture.finished_job("job-left", b"");
+    let files = fixture.files("job-left");
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let left = supervisor::ProcessIdentity::of(child.id());
+    let asked = |ago| UserStop {
+        version: FORMAT_VERSION,
+        asked_at_ms: now_ms() - ago,
+        processes: vec![left],
+    };
+    let mut exit = read_versioned::<ExitRecord>(&files.exit()).unwrap();
+    exit.ended_at_ms = now_ms();
+    write_atomic(&files.exit(), &exit).unwrap();
+
+    // While the stop goes on, the end is not reported yet.
+    write_atomic(&files.user_stop(), &asked(1_000)).unwrap();
+    assert_eq!(
+        fixture.jobs.status(&fixture.request("job-left")),
+        StatusResponse::Running
+    );
+    write_atomic(&files.user_stop(), &asked(STOPPING_MS + 1_000)).unwrap();
+    let listed = fixture.listed("session-a", 10);
+    assert_eq!(listed.jobs[0].remaining_processes, 1);
+    let status = fixture.jobs.status(&fixture.request("job-left"));
+    let text = notification_text(&status);
+    let told = format!("1 of its processes still run (pid {})", child.id());
+    assert!(text.contains(&told), "{text}");
+    let status = fixture.job("session-a", json!({"action": "list"}));
+    assert_eq!(status["jobs"][0]["still_running_pids"], json!([child.id()]));
+
+    let reaped = std::thread::spawn(move || child.wait());
+    let stop = fixture.stop_in("session-a", "job-left");
+    assert!(stop.stopped, "{stop:?}");
+    assert_eq!(stop.job.unwrap().remaining_processes, 0);
+    reaped.join().unwrap().unwrap();
+}
+
+/// A job of this test's own process as its supervisor, which records no exit by itself.
+fn job_without_exit_record(fixture: &Fixture, job_id: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt as _;
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    orphan_job(
+        fixture,
+        job_id,
+        &ProcessRecord {
+            version: FORMAT_VERSION,
+            supervisor: supervisor::ProcessIdentity::of(std::process::id()),
+            command: supervisor::ProcessIdentity::of(child.id()),
+            job_object: None,
+        },
+    );
+    child
+}
+
+#[test]
+fn an_exit_recorded_after_the_kill_window_is_still_the_users() {
+    let fixture = Fixture::new();
+    let mut child = job_without_exit_record(&fixture, "job-slow");
+    let reaped = std::thread::spawn(move || child.wait());
+    let stop = fixture.stop_in("session-a", "job-slow");
+    reaped.join().unwrap().unwrap();
+    assert!(!stop.stopped, "its end is not recorded yet");
+    let view = stop.job.unwrap();
+    assert_eq!(view.state, view_contract::JobState::Running);
+    assert!(view.stopped_by_user, "it is stopping");
+
+    let files = fixture.files("job-slow");
+    let exit = ExitRecord {
+        version: FORMAT_VERSION,
+        code: None,
+        signal: Some(9),
+        error: None,
+        timed_out: false,
+        log_bytes: 0,
+        log_truncated: false,
+        ended_at_ms: now_ms(),
+    };
+    write_atomic(&files.exit(), &exit).unwrap();
+    let status = fixture.jobs.status(&fixture.request("job-slow"));
+    let text = notification_text(&status);
+    assert!(text.contains("was stopped by the user"), "{text}");
+}
+
+#[test]
+fn a_stop_that_cannot_be_recorded_leaves_the_job_alone() {
+    let fixture = Fixture::new();
+    let job = job_id(&fixture.start("sleep 60"));
+    // Nothing can be renamed onto a directory that is not empty.
+    let blocked = fixture.files(&job).user_stop();
+    std::fs::create_dir_all(blocked.join("in-the-way")).unwrap();
+    let stop = fixture.stop_in("session-a", &job);
+    assert!(!stop.stopped);
+    let refused = stop.refused.expect("a reason");
+    assert!(refused.contains("could not be recorded"), "{refused}");
+    assert_eq!(stop.job.unwrap().state, view_contract::JobState::Running);
+
+    std::fs::remove_dir_all(&blocked).unwrap();
+    assert!(fixture.stop_in("session-a", &job).stopped);
+}
+
+#[test]
+fn the_end_of_a_log_shows_a_long_last_line() {
+    let fixture = Fixture::new();
+    let line = "建".repeat(100);
+    for (log, shown) in [
+        (format!("first\n{line}\n"), "建\n"),
+        (format!("first\n{line}\r\n\r\n"), "建\n\n"),
+        (format!("first\n{line}"), "建"),
+    ] {
+        fixture.finished_job("job-line", log.as_bytes());
+        let tail = fixture.read("job-line", None, 50);
+        assert!(tail.text.starts_with('建'), "{tail:?}");
+        assert!(tail.text.ends_with(shown), "{tail:?}");
+        assert_eq!(tail.next_offset, log.len() as u64);
+        fixture.jobs.lock().jobs.clear();
+    }
+}

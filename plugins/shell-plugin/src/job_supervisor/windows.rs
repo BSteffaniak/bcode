@@ -238,3 +238,13 @@ pub const fn in_group(_pid: u32, _leader: u32) -> bool {
 
 /// See [`children`].
 pub const fn stop_process(_pid: u32, _stop: Stop) {}
+
+/// See [`children`].
+pub const fn in_session(_pid: u32, _leader: u32) -> bool {
+    false
+}
+
+/// See [`children`].
+pub const fn session_members(_leader: u32) -> Vec<u32> {
+    Vec::new()
+}

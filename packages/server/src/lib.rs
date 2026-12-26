@@ -56481,6 +56481,10 @@ interface_id = "workflow-step/v1"
 name = "Shell Background Jobs"
 interface_id = "background-job/v1"
 
+[[services]]
+name = "Shell Background Job View"
+interface_id = "background-job-view/v1"
+
 [[event_subscriptions]]
 topic = "example.subscribed"
 delivery = "barrier"
