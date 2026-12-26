@@ -47,7 +47,9 @@ pub struct EvalSuite {
     ///
     /// * `paired_schedule_seed`: unsigned integer that selects seeded, interleaved execution.
     /// * `require_paired_quality`: boolean that makes the paired quality report gate the run.
-    /// * `pricing` or `report.pricing`: per-model token prices used in reports.
+    /// * `pricing` or `report.pricing`: table from model to `input_per_million`,
+    ///   `output_per_million`, and optional `cached_input_per_million` prices for reports. Entries
+    ///   with a missing or invalid rate are ignored.
     ///
     /// The runner sets `suite_dir` to the suite's directory, replacing any declared value.
     #[serde(default)]
@@ -130,20 +132,23 @@ pub struct EvalComparisonResult {
 }
 
 /// Run defaults for a suite or invocation.
+///
+/// A declared table must set every field except `timeout_mode` and `max_duration_ms`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalRunConfig {
     /// Repetitions per case/variant pair.
     pub repetitions: u32,
     /// Per-repetition wall-clock limit, or idle interval under explicit idle mode.
     ///
-    /// Direct tool and replay variants do not enforce it.
+    /// An agent follow-up turn gets its own limit. Direct tool and replay variants do not
+    /// enforce it.
     pub timeout_ms: u64,
     /// Interpretation of `timeout_ms`; omitted modes retain legacy wall-clock behavior.
     #[serde(default)]
     pub timeout_mode: EvalTimeoutMode,
     /// Optional independent total execution limit in milliseconds.
     ///
-    /// Only command and agent variants enforce it.
+    /// Only command and agent variants enforce it; agent variants apply it to each turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_ms: Option<u64>,
     /// Workspace isolation strategy.
@@ -228,7 +233,7 @@ impl EvalRunConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalIsolation {
-    /// Copy fixture files into the repetition workspace.
+    /// Copy fixture files into the repetition workspace; symlinks are skipped.
     #[default]
     TempCopy,
     /// Run in an empty workspace under the repetition's artifact directory.
@@ -262,6 +267,8 @@ impl Default for EvalEnvironmentConfig {
 }
 
 /// Weighted score configuration.
+///
+/// A declared table must set every field except `metrics`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalScoreConfig {
     /// Correctness weight.
@@ -304,7 +311,10 @@ pub struct EvalMetricScoreConfig {
     pub direction: EvalMetricDirection,
     /// Weight for this metric in efficiency scoring.
     pub weight: u32,
-    /// Optional target used to normalize the metric.
+    /// Value that scores zero when lower is better, or one when higher is better.
+    ///
+    /// Without it, a value of at least one scores zero when lower is better and one when higher
+    /// is better.
     #[serde(default)]
     pub target: Option<u64>,
 }
@@ -320,9 +330,14 @@ pub enum EvalMetricDirection {
 }
 
 /// Regression thresholds for baseline comparisons.
+///
+/// Omitting the whole table limits token increase to 15% and latency increase to 25%. A declared
+/// table has no such limits unless it sets them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalRegressionConfig {
-    /// Minimum acceptable candidate pass rate.
+    /// Minimum acceptable candidate pass rate, from zero to one.
+    ///
+    /// Checked only for variants that the baseline also has.
     #[serde(default)]
     pub min_pass_rate: Option<f64>,
     /// Maximum allowed token increase in percent.
@@ -389,7 +404,10 @@ pub struct EvalVariant {
     /// Setup fails if the daemon cannot be made to enable exactly these tools.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
-    /// Command template for command execution.
+    /// Command template for command execution, required even if every case overrides it.
+    ///
+    /// `{{suite_id}}`, `{{case_id}}`, `{{variant_id}}`, `{{workspace}}`, `{{artifact_dir}}`, and
+    /// `{{prompt}}` are replaced by shell-quoted values, and `{{repetition}}` by the number.
     #[serde(default)]
     pub command: Option<String>,
     /// Additional environment variables for command variants.
@@ -498,12 +516,14 @@ pub struct EvalCase {
     #[serde(default)]
     pub judges: Vec<EvalJudgeConfig>,
     /// Arbitrary case metadata.
+    ///
+    /// For workflow variants, the fields of a `workflow` object replace those of the variant's.
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
-    /// Direct tool invocation settings for this case.
+    /// Direct tool invocation settings for this case, replacing the variant's.
     #[serde(default)]
     pub direct_tool: Option<EvalDirectToolConfig>,
-    /// Replay settings for this case.
+    /// Replay settings for this case, replacing the variant's.
     #[serde(default)]
     pub replay: Option<EvalReplayConfig>,
 }
@@ -513,6 +533,8 @@ pub struct EvalCase {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EvalJudgeConfig {
     /// Compare git diff against an expected patch.
+    ///
+    /// New untracked files are absent from `git diff`.
     ExactDiff {
         /// Expected patch path relative to suite directory.
         expected_patch: PathBuf,
@@ -535,6 +557,8 @@ pub enum EvalJudgeConfig {
         required: bool,
     },
     /// Compare a workspace file against an expected file.
+    ///
+    /// A missing or non-UTF-8 file aborts the run instead of failing the judge.
     FileSnapshot {
         /// Workspace-relative file path.
         path: PathBuf,
@@ -560,6 +584,9 @@ pub enum EvalJudgeConfig {
     /// Enforce a numeric metric threshold.
     MetricThreshold {
         /// Metric key.
+        ///
+        /// A missing metric fails the judge. `wall_time_ms` and measurements from judges are
+        /// recorded after judging, so they are always missing here.
         metric: String,
         /// Inclusive minimum value.
         #[serde(default)]
@@ -580,16 +607,18 @@ pub enum EvalJudgeConfig {
 }
 
 /// Regex judge target.
+///
+/// Judging a target that the repetition did not write aborts the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalRegexTarget {
-    /// Captured stdout.
+    /// Captured stdout of a command variant, or the run output of a workflow variant.
     Stdout,
-    /// Captured stderr.
+    /// Captured stderr; only command variants write it.
     Stderr,
-    /// Captured git diff.
+    /// Captured git diff, without new untracked files.
     Diff,
-    /// Final combined output.
+    /// Stdout followed by stderr; only command variants write both.
     Output,
 }
 
@@ -694,6 +723,8 @@ pub struct EvalRepetitionResult {
     /// One-based repetition index.
     pub repetition: u32,
     /// Whether execution and required judges passed.
+    ///
+    /// A timed-out command does not fail execution; check the `command.timed_out` measurement.
     pub passed: bool,
     /// Execution exit code.
     ///
@@ -701,9 +732,9 @@ pub struct EvalRepetitionResult {
     /// executions that end in an error, report a synthesized code.
     #[serde(default)]
     pub exit_code: Option<i32>,
-    /// Wall time in milliseconds.
+    /// Wall time in milliseconds, including judging.
     pub wall_time_ms: u128,
-    /// Effective execution timeout policy for newly labeled results.
+    /// Resolved timeout settings for newly labeled results; not every executor enforces them.
     ///
     /// Absence means historical or unrecorded policy, not an inferred idle or
     /// wall-clock failure classification. Labels do not rewrite prior outcomes.
@@ -745,7 +776,7 @@ pub struct EvalVariantRunResult {
     pub cases: Vec<EvalCaseRunResult>,
     /// Pass rate from zero to one.
     pub pass_rate: f64,
-    /// Aggregate measurements.
+    /// Mean of each measurement over the repetitions that report it.
     pub measurements: EvalMeasurementSet,
     /// Aggregate score.
     pub score: EvalScore,
@@ -789,12 +820,12 @@ pub struct EvalRunResult {
 pub struct EvalComparisonReport {
     /// Compared run ids.
     pub run_ids: Vec<String>,
-    /// Winning variant id, when available.
+    /// Variant with the highest overall score; `None` without variants.
     #[serde(default)]
     pub winner: Option<String>,
     /// One summary per variant id; when runs share an id, the last run's values are kept.
     pub variants: Vec<EvalComparisonVariant>,
-    /// Diagnostics/regression notes.
+    /// Diagnostics/regression notes; `compare_runs` leaves this empty.
     #[serde(default)]
     pub diagnostics: Vec<EvalDiagnostic>,
 }
@@ -819,7 +850,7 @@ pub struct EvalBaseline {
     pub suite_id: String,
     /// Baseline run id.
     pub run_id: String,
-    /// Path to baseline run.
+    /// Path to the baseline run; a relative path resolves against the current directory.
     pub run_path: PathBuf,
 }
 
@@ -858,7 +889,9 @@ pub struct EvalImprovementCampaign {
     /// Most recently recorded generation id, on any branch.
     #[serde(default)]
     pub latest_generation_id: Option<String>,
-    /// Best known generation id.
+    /// Generation last promoted or recorded as improved on its parent; initially the baseline.
+    ///
+    /// It is not necessarily the best one.
     #[serde(default)]
     pub best_generation_id: Option<String>,
     /// Campaign objective used as the default viewer lens.
@@ -901,10 +934,10 @@ pub struct EvalImprovementGeneration {
     /// Eval run directory for this generation, when available.
     #[serde(default)]
     pub run_dir: Option<PathBuf>,
-    /// Comparison against parent, when available.
+    /// Comparison against parent; `None` when this generation has no run.
     #[serde(default)]
     pub vs_parent: Option<EvalImprovementMetricDeltaSet>,
-    /// Comparison against baseline, when available.
+    /// Comparison against baseline; `None` when this generation has no run.
     #[serde(default)]
     pub vs_baseline: Option<EvalImprovementMetricDeltaSet>,
     /// Verdict for this generation.
@@ -996,6 +1029,8 @@ pub struct EvalImprovementVerdict {
     #[serde(default)]
     pub rationale: Option<String>,
     /// Whether this generation is eligible for promotion.
+    ///
+    /// Advisory: `decide_improvement_generation` does not check it.
     pub promotable: bool,
     /// Actor responsible for a terminal human decision.
     #[serde(default)]
@@ -1031,7 +1066,7 @@ pub type EvalImprovementMetricDeltaSet = BTreeMap<String, EvalImprovementMetricD
 /// One metric delta value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalImprovementMetricDelta {
-    /// Previous value.
+    /// Previous value; zero when there is no previous run or it lacks the metric.
     #[serde(default)]
     pub before: Option<f64>,
     /// Current value.
@@ -1040,7 +1075,7 @@ pub struct EvalImprovementMetricDelta {
     /// Absolute delta, `after - before`.
     #[serde(default)]
     pub absolute: Option<f64>,
-    /// Percent delta.
+    /// Percent delta; `None` when `before` is zero or `after` is absent.
     #[serde(default)]
     pub percent: Option<f64>,
 }

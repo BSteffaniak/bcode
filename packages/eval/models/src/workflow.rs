@@ -18,6 +18,7 @@ pub struct WorkflowEvalConfig {
     pub definition: String,
     /// Definition files, relative to the suite file, copied into the case workspace's
     /// `.bcode/workflows` before the run starts, so `definition` can name one of them.
+    /// Subdirectories of a listed directory are not copied.
     #[serde(default)]
     pub files: Vec<PathBuf>,
     /// The run input. Strings equal to [`WORKFLOW_PROMPT_PLACEHOLDER`] become the prompt.
@@ -37,17 +38,22 @@ pub struct WorkflowEvalConfig {
     #[serde(default)]
     pub expected_contains: Vec<String>,
     /// A delivered file, relative to the workspace, graded instead of the run output.
+    /// A missing file or one over 1 MiB is incorrect. Ignored without `expected_contains`,
+    /// `expected_json` or `oracle_command`.
     #[serde(default)]
     pub answer_file: Option<PathBuf>,
     /// The exact JSON the graded answer must be.
     #[serde(default)]
     pub expected_json: Option<serde_json::Value>,
-    /// A hidden check run in the workspace after the run; it passes with exit code 0.
+    /// A hidden check run in the workspace after the run; it passes with exit code 0 within one
+    /// minute. If grading itself errors, for example on more than 1 MiB of command output, the
+    /// answer is left ungraded, which does not fail the case.
     /// `{{suite_dir}}` and `{{workspace}}` are replaced by the paths, unquoted. (Command judges
     /// replace only `{{suite_dir}}`.)
     #[serde(default)]
     pub oracle_command: Option<String>,
-    /// A negative control: the run must not claim success.
+    /// A negative control: the run must not claim success. Grading then does not affect whether
+    /// the case passes.
     #[serde(default)]
     pub expect_rejection: bool,
     /// Workspace files that must stay byte-identical.
