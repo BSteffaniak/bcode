@@ -7221,7 +7221,7 @@ fn chat_messages_with_representation(
         });
     }
     for (message_index, message) in request.messages.iter().enumerate() {
-        let converted = model_message_to_chat_message(message);
+        let converted = model_message_to_chat_messages(message);
         if let (Some(lineage), Some(receipt)) = (&request.context_lineage, &mut receipt) {
             for (index, entry) in lineage
                 .entries
@@ -7229,9 +7229,9 @@ fn chat_messages_with_representation(
                 .enumerate()
                 .filter(|(_, entry)| usize::try_from(entry.message_index) == Ok(message_index))
             {
-                let Some(block) = usize::try_from(entry.block_index)
+                let Some((block_index, block)) = usize::try_from(entry.block_index)
                     .ok()
-                    .and_then(|index| message.content.get(index))
+                    .and_then(|index| Some((index, message.content.get(index)?)))
                 else {
                     continue;
                 };
@@ -7243,31 +7243,28 @@ fn chat_messages_with_representation(
                     (MessageRole::Tool, ContentBlock::ToolResult { result })
                         if result.content.is_empty() =>
                     {
-                        if message
-                            .content
-                            .iter()
-                            .position(|block| matches!(block, ContentBlock::ToolResult { .. }))
-                            .and_then(|position| u64::try_from(position).ok())
-                            == Some(entry.block_index)
-                        {
-                            Disposition::Represented
-                        } else {
-                            Disposition::Dropped
-                        }
+                        Disposition::Represented
                     }
                     _ => Disposition::Unknown,
                 };
                 receipt.entries[index].disposition = disposition;
-                if converted.is_some() {
-                    mappings.push((messages.len(), index));
+                // A tool message converts to one message for each result, others to at most one.
+                let slot = if message.role == MessageRole::Tool {
+                    message.content[..block_index]
+                        .iter()
+                        .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+                        .count()
+                } else {
+                    0
+                };
+                if slot < converted.len() {
+                    mappings.push((messages.len() + slot, index));
                 } else if disposition == Disposition::Represented {
                     receipt.entries[index].disposition = Disposition::Dropped;
                 }
             }
         }
-        if let Some(converted) = converted {
-            messages.push(converted);
-        }
+        messages.extend(converted);
     }
     let messages = sanitize_chat_tool_protocol_observed(messages, |input_index, retained| {
         if !retained && let Some(receipt) = &mut receipt {
@@ -7386,11 +7383,11 @@ fn chat_message_text_content(message: &ChatMessage) -> String {
     }
 }
 
-fn model_message_to_chat_message(message: &ModelMessage) -> Option<ChatMessage> {
+fn model_message_to_chat_messages(message: &ModelMessage) -> Vec<ChatMessage> {
     match message.role {
-        MessageRole::System | MessageRole::User => text_chat_message(message),
-        MessageRole::Assistant => assistant_chat_message(message),
-        MessageRole::Tool => tool_chat_message(message),
+        MessageRole::System | MessageRole::User => text_chat_message(message).into_iter().collect(),
+        MessageRole::Assistant => assistant_chat_message(message).into_iter().collect(),
+        MessageRole::Tool => tool_chat_messages(message),
     }
 }
 
@@ -7475,16 +7472,21 @@ fn assistant_chat_message(message: &ModelMessage) -> Option<ChatMessage> {
     }
 }
 
-fn tool_chat_message(message: &ModelMessage) -> Option<ChatMessage> {
-    message.content.iter().find_map(|block| match block {
-        ContentBlock::ToolResult { result } => Some(ChatMessage {
-            role: "tool",
-            content: Some(ChatMessageContent::Text(result.output.clone())),
-            tool_calls: Vec::new(),
-            tool_call_id: Some(result.call_id.clone()),
-        }),
-        _ => None,
-    })
+/// Chat Completions takes one tool message for each result.
+fn tool_chat_messages(message: &ModelMessage) -> Vec<ChatMessage> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { result } => Some(ChatMessage {
+                role: "tool",
+                content: Some(ChatMessageContent::Text(result.output.clone())),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(result.call_id.clone()),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn model_tools_to_responses_tools(
@@ -16680,6 +16682,48 @@ mod tests {
                 assert_eq!(body["input"], serde_json::json!(expected));
                 assert_eq!(receipt.unwrap().entries[0].disposition, D::Represented);
             }
+        }
+    }
+
+    #[test]
+    fn chat_sends_every_result_of_a_parallel_round() {
+        use bcode_model::ContextRepresentationDisposition as D;
+        let settings = test_settings(
+            test_api_key_auth(),
+            OpenAiCompatibleDialect::ChatCompletions,
+        );
+        for grouped in [false, true] {
+            let mut request = test_request(tool_round(&["a", "b", "c"], grouped));
+            let last = if grouped { (1, 2) } else { (3, 0) };
+            attach_lineage(&mut request, &[(1, 0), last]);
+            let body = build_chat_completion_request(&settings, &request, "model").unwrap();
+            assert!(
+                body.context_representation
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .all(|entry| entry.disposition == D::Represented)
+            );
+            let wire = serde_json::to_value(&body).unwrap();
+            let results = wire["messages"].as_array().unwrap()[1..]
+                .iter()
+                .map(|message| {
+                    (
+                        message["role"].as_str().unwrap(),
+                        message["tool_call_id"].as_str().unwrap(),
+                        message["content"].as_str().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                results,
+                [
+                    ("tool", "a", "ok-a"),
+                    ("tool", "b", "ok-b"),
+                    ("tool", "c", "ok-c")
+                ]
+            );
         }
     }
 
