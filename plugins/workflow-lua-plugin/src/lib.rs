@@ -22,6 +22,9 @@
 //! `collectgarbage`, and the `table`, `string`, `utf8` and `math` libraries without
 //! `string.dump` and randomness. There is no `io`, `os`, `package`, `debug` or `coroutine`, and
 //! `wf.now()` is the only clock.
+//!
+//! `pairs` order can differ between reruns, so it must not order unkeyed `wf` calls or lists
+//! passed to them. [`ScriptLimits::max_stack_bytes`] is not enforced.
 
 mod lua;
 mod plugin;
