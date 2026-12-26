@@ -211,6 +211,16 @@ fn worktree_result_rows(
             style,
         );
     }
+    let warnings = payload
+        .get("warnings")
+        .and_then(serde_json::Value::as_array);
+    for warning in warnings
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        push_visual_kv(&mut rows, "warning", Some(warning), style);
+    }
     rows
 }
 

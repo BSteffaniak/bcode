@@ -196,6 +196,9 @@ pub struct WorktreeCreateResponse {
     /// Updated or created session when requested.
     #[serde(default)]
     pub session: Option<SessionSummary>,
+    /// What creation left undone although it succeeded, for the user to read. Names no paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Observed creation boundary, not an integration receipt or filesystem snapshot.
