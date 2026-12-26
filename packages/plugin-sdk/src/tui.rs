@@ -1925,7 +1925,7 @@ pub trait PluginTuiSurface: Send {
     }
 
     /// Require opt-in ownership before a new-mode consumer accepts effects or commits.
-    /// Ordinary frontend-v2 consumers need not call this method.
+    /// Ordinary `tui-frontend` consumers need not call this method.
     ///
     /// # Errors
     /// Absence fails closed; serialized correlation cannot replace the actual handle.
@@ -3660,7 +3660,7 @@ impl StaticPluginTuiExtension {
 }
 
 /// Final literal text plus move-only optional ownership from the original response.
-/// Ordinary frontend-v2 commands carry no responsibility.
+/// Ordinary `tui-frontend` commands carry no responsibility.
 #[derive(Debug)]
 pub struct PluginFrontendTextCompletion {
     /// Literal editor insertion, not a command to execute.

@@ -147,7 +147,8 @@ impl ProductExtensions {
     /// recovery after admission closes; individual cleanup calls do not reopen it.
     ///
     /// # Errors
-    /// Returns unsupported until B4/M1 bind an explicitly negotiated retained port.
+    /// Returns unsupported when the owner binds no retained port, or an uncertain outcome when
+    /// the owner's port is unavailable.
     pub fn product_host_session(
         &self,
     ) -> Result<

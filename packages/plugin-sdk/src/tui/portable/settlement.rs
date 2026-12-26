@@ -1,4 +1,4 @@
-//! Optional correlated response settlement, independent of frontend-v2 payload semantics.
+//! Optional correlated response settlement, independent of `tui-frontend` payload semantics.
 //!
 //! This codec does not grant callback or recovery authority. Admission additionally requires
 //! an actual negotiated generic lookup-V2 port. Delivery is never consumer commitment.

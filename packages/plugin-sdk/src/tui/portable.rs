@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 
 mod codec;
 
-/// Optional correlated response settlement; does not alter frontend-v2 encoding.
+/// Optional correlated response settlement; does not alter `tui-frontend` encoding.
 pub mod settlement;
 mod settlement_dispatch;
 
@@ -659,7 +659,7 @@ impl Drop for StateLease<'_> {
 
 impl AuthorFrontend {
     /// Capture the actual independent recovery-V2 capability while this origin is live.
-    /// This is separate from ordinary frontend-v2's retained-V1 session; neither substitutes
+    /// This is separate from ordinary `tui-frontend`'s retained-V1 session; neither substitutes
     /// for the other. Publish the recovery owner before any negotiation await.
     ///
     /// # Errors
@@ -693,7 +693,7 @@ impl AuthorFrontend {
     /// Advance a correlated response's callback retirement after product consumer commitment.
     ///
     /// This author-side entry point is not advertised as a frontend extension. It requires
-    /// the actual response-local task owner; ordinary frontend-v2 tasks cannot use it.
+    /// the actual response-local task owner; ordinary `tui-frontend` tasks cannot use it.
     /// Product dispatch must additionally negotiate generic lookup-V2 before admitting this mode.
     ///
     /// # Errors

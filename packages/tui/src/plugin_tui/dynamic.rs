@@ -38,7 +38,7 @@ pub struct DynamicFrontendAdapter {
     views: Arc<Mutex<Vec<Arc<RetainedFrontend>>>>,
     bindings: Arc<Mutex<std::collections::BTreeMap<String, HostBinding>>>,
     // One lazily allocated budget shared by every selected frontend in this adapter.
-    // Legacy ordinary frontend-v2 paths never initialize it.
+    // Ordinary `tui-frontend` paths never initialize it.
     completion_budget: Arc<std::sync::OnceLock<Arc<tokio::sync::Semaphore>>>,
     completion_records: Arc<std::sync::OnceLock<Arc<tokio::sync::Semaphore>>>,
 }

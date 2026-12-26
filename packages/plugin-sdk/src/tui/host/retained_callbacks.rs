@@ -31,7 +31,7 @@ pub struct CallbackRecord {
     pub operation: Option<Uuid>,
     /// Exact observed terminal receipt, not evidence of consumer commitment.
     pub terminal: Option<(Uuid, SessionOutcome)>,
-    /// Explicit originating response; absent on legacy ordinary frontend-v2 calls.
+    /// Explicit originating response; absent on ordinary `tui-frontend` calls.
     pub response: Option<crate::tui::portable::settlement::ResponseId>,
     /// Last confirmed settlement transition. Uncertain replies freeze further mutations.
     pub settlement: CallbackSettlement,

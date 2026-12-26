@@ -32,7 +32,7 @@ impl Drop for Busy<'_> {
     }
 }
 impl AuthorFrontend {
-    /// Dispatch the optional settlement contract, never ordinary frontend-v2 payloads.
+    /// Dispatch the optional settlement contract, never ordinary `tui-frontend` payloads.
     /// Actual V2 capture occurs while the original call is live, with no V1 fallback.
     ///
     /// # Errors
