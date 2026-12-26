@@ -11,6 +11,9 @@
 //! An agent asked for structured output answers it the hard way: text before a tool call, then an
 //! answer that is not JSON, then the right one in a correction round.
 //!
+//! A `shared` agent step whose turn still waits behind the calling session's own turn is aborted:
+//! its turn never starts, and the running one ends by itself.
+//!
 //! The step comes from the shell plugin, which must be bundled and enabled for it to exist.
 //!
 //! No real model provider, account or network is used.
@@ -68,6 +71,16 @@ type = "schema"
 schema = { type = "object", properties = { risky = { type = "boolean" } }, required = ["risky"] }
 "#;
 
+const SHARED: &str = r#"
+name = "shared-review"
+
+[[steps]]
+key = "review"
+kind = "agent"
+prompt = "Review in this session."
+context = "shared"
+"#;
+
 /// Held shared by the tests that kill a daemon, and alone by the others: recovering from a kill
 /// depends on time, so no further daemon may slow it down.
 static MACHINE: RwLock<()> = RwLock::new(());
@@ -109,6 +122,7 @@ impl Fixture {
         std::fs::create_dir_all(&workflows).unwrap();
         std::fs::write(workflows.join("build-and-review.workflow.toml"), WORKFLOW).unwrap();
         std::fs::write(workflows.join("summarize.workflow.toml"), STRUCTURED).unwrap();
+        std::fs::write(workflows.join("shared-review.workflow.toml"), SHARED).unwrap();
         // By default the fake model answers each turn after a delay, long enough to kill the daemon
         // while the agent's turn runs. Short leases let the next daemon take the run over
         // quickly.
@@ -543,4 +557,106 @@ fn a_structured_answer_is_read_past_earlier_text_and_a_correction() {
         done["output"]
     );
     assert_eq!(finished_turns(&fixture, &session).len(), 1, "one turn");
+}
+
+/// The run a `workflow.run` call in `history` started.
+fn started_run(history: &Value) -> Option<String> {
+    // The tool's result is JSON inside a JSON string.
+    let text = history.to_string().replace('\\', "");
+    let (_, rest) = text.split_once("\"run\":\"")?;
+    rest.split_once('"').map(|(run, _)| run.to_owned())
+}
+
+#[test]
+fn aborting_a_shared_step_takes_its_waiting_turn_out_of_the_calling_session() {
+    let _machine = MACHINE.write().unwrap_or_else(PoisonError::into_inner);
+    // The calling session's turn starts the workflow and goes on, so the step's turn waits.
+    let call = serde_json::json!({
+        "id": "call-1",
+        "name": "workflow.run",
+        "arguments": { "workflow": "shared-review" },
+    });
+    let script = serde_json::json!({ "Start the review.": [
+        { "steps": [
+            { "event": { "type": "tool_call_started", "call_id": "call-1", "name": "workflow.run" } },
+            { "event": { "type": "tool_call_finished", "call": call } },
+            { "event": { "type": "turn_finished", "stop_reason": "tool_call" } },
+        ] },
+        { "steps": [
+            { "delay_ms": 15000, "event": { "type": "text_delta", "text": "Started." } },
+            { "event": { "type": "turn_finished", "stop_reason": "end_turn" } },
+        ] },
+    ] });
+    let fixture = Fixture::with_settings(&format!(
+        "fake_event_script_turns_by_prompt_marker = '{script}'"
+    ));
+    let _daemon = fixture.daemon("daemon");
+    let session = fixture.json(&["session", "create", "caller", "--json"])["id"]
+        .as_str()
+        .expect("a session id")
+        .to_owned();
+    let sent = fixture.run(&[
+        "--dangerously-bypass-all-permissions",
+        "send",
+        &session,
+        "Start the review.",
+        "--json",
+    ]);
+    assert!(sent.ok, "{}{}{}", sent.stdout, sent.stderr, fixture.logs());
+    let read_history =
+        || fixture.json(&["session", "history", &session, "--limit", "200", "--json"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let run = loop {
+        let history = read_history();
+        if let Some(run) = started_run(&history) {
+            break run;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the run never started: {history:#}{}",
+            fixture.logs()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let waiting = fixture.inspect_until(&run, "its turn", |snapshot| {
+        snapshot["tasks"].as_array().is_some_and(|tasks| {
+            tasks
+                .iter()
+                .any(|task| task["record"]["state"]["checkpoint"]["turn_id"].is_string())
+        }) || status(snapshot) != "active"
+    });
+    assert_eq!(status(&waiting), "active", "{waiting:#}{}", fixture.logs());
+    let aborted = fixture.run(&["workflows", "abort", &run]);
+    assert!(aborted.ok, "{}{}", aborted.stdout, aborted.stderr);
+    let done = fixture.inspect_until(&run, "its end", |snapshot| status(snapshot) != "active");
+    assert_eq!(status(&done), "aborted", "{done:#}{}", fixture.logs());
+
+    // What the step's lookup reads: the admission with its producer and key.
+    let history = read_history().to_string();
+    assert!(
+        history.contains(&format!("\"idempotency_key\":\"workflow/{run}/")),
+        "{history}"
+    );
+    assert!(history.contains("\"submission_cancelled\""), "{history}");
+    assert_eq!(
+        finished_turns(&fixture, &session),
+        [],
+        "the calling turn still runs"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let finished = loop {
+        let finished = finished_turns(&fixture, &session);
+        if !finished.is_empty() {
+            break finished;
+        }
+        assert!(Instant::now() < deadline, "the calling turn never ended");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(finished[0].0, "completed", "{finished:?}");
+    // Long enough for a turn that was still queued to start.
+    std::thread::sleep(Duration::from_secs(2));
+    let mut prompts = Vec::new();
+    activated_prompts(&read_history(), &mut prompts);
+    assert_eq!(prompts, ["Start the review."], "the step's turn never ran");
 }
