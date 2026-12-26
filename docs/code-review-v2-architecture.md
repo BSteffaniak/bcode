@@ -440,6 +440,8 @@ Every diff source resolves to concrete object IDs when a review is opened or ref
 | `repo-state` | current branch, `HEAD`, the base `CurrentBranch` detects, its merge base, commits ahead (capped at 10,000), unstaged and staged file and line counts | two `diff --shortstat`, base detection, one `merge-base`, one capped `rev-list --count` |
 | `revisions-compare` | whether a previously reviewed commit still exists, whether it is an ancestor of the current one (fast-forward), and the commits added (capped at 10,000) | one `cat-file -e` per commit, one `merge-base --is-ancestor`, one capped `rev-list --count` |
 | `patch-ids-get` | patch ids (the `file-hunks-get` identity) of up to 500 paths of one revision pair; paths without a textual difference and binary files are absent | one `git diff -U0` limited to the paths |
+| `comments-follow` | where the lines of up to 2,000 comments are in the versions under review, with their old text (5.3); derived, nothing is stored | one comparison per pair of file contents, bounded steps each; at most 32 rename scans; one `git diff -U0` per pair of versions and 250 files with comments on removed lines (one per file when that fails); 20 old lines of 400 characters per comment |
+| `content-pin` | keeps a working-tree file's content as a Git object, when it still has the lines a comment is made on | one `git hash-object -w` |
 | `publish-bundle-preview` / `publish-bundle-submit` | a built-in publisher's preview or submit of a bundle the client built (`PublishBundleRequest`); no publish record is saved by the operation | the bundle's size |
 | `suggestion-delete` | deletes one suggestion from one review scope (`DeleteReviewSuggestionRequest`); used to move suggestions when a transient review is saved (7.5) | one row |
 
@@ -642,8 +644,10 @@ construction but not item identity for threads and anchors.
 
 ### 5.3 Anchors
 
-Anchors keep the existing source-identity model and add the resolved head OID. An anchor whose
-line no longer exists after refresh is shown as outdated in its thread rather than silently moved.
+Anchors keep the existing source-identity model and add the resolved head OID. A stored anchor
+names lines of the content it was made on and never changes; where those lines are now is derived
+(see "comments follow their code" below). An anchor whose lines changed is shown as outdated
+rather than silently moved to other lines.
 
 **Implementation (phase 2).** Drafts sharing a thread id form one `Thread` item; AI exchanges
 are `AgentThread` items; suggestions attach to the exchange from the same session, else to an
@@ -667,24 +671,111 @@ so its exchanges follow it. Saving an exchange whose only change is `thread_id` 
 records the commit the file's source head resolved to when the anchor was made, when the head is
 a commit (working-tree and index heads record none). Every V2 anchor carries it
 (`ReviewDocument::head_oid`). A line anchor made at a head other than the source's current head
-is outdated with `OutdatedReason::RevisionChanged` and shown at the file level, since its line
-numbers may name other content; anchors without a recorded head keep the line checks above.
+is followed; anchors without a recorded head keep the line checks above.
 Thread identity ignores the head: `thread_id` hashes the anchor with `head_oid` cleared, so V1
 (which records none) and V2 address the same thread, and anchors without a head hash exactly as
 before. The service stores it in `draft_threads.head_oid` (migration `019_thread_head_oid_column`);
 AI exchanges and suggestions keep it in their anchor JSON.
 
-**Implementation (exact outdated anchors).** `DraftAnchor::blob_oid` (serde-defaulted, omitted
-when absent) records the blob of the anchored file side when a line anchor is made: the new
-side, or the old side for anchors ending on a removed line, when that side is a blob object
-(working-tree content records none). A line anchor with a recorded blob is placed by its lines
-while the file's current blob on that side is the same, whatever the head commit, and is
-outdated with `OutdatedReason::ContentChanged` (labeled "file changed") once it differs or is not
-a pinned object. Anchors without a blob (V1, and V2 anchors made before the field) keep the
-head check above. Thread identity also ignores the blob. The service stores it in
-`draft_threads.blob_oid` (migration `020_thread_blob_oid_column`). For a range spanning both
-sides only the end side's blob is recorded; the other side's lines are checked by existence and
-kind.
+**Implementation (recorded content).** `DraftAnchor::blob_oid` (serde-defaulted, omitted when
+absent) records the blob of the anchored file side when a line anchor is made: the new side, or
+the old side for anchors ending on a removed line. `DraftAnchor::other_blob_oid` records the blob
+of the other side for a range over both. A comment made on uncommitted content first keeps that
+content as a Git object (`content-pin`), when the file still has the lines on screen, and records
+its id. When Git cannot write the object, the comment is saved without it. No reference names the
+object, so Git may prune it (after two weeks by default). A file that still has the content is then
+recognized by its hash (`git hash-object --no-filters`); once it changes, the comment is outdated
+and its old text unknown. The service stores
+the ids in `draft_threads.blob_oid` and `draft_threads.other_blob_oid` (migrations
+`020_thread_blob_oid_column` and `040_thread_other_blob_oid_column`).
+
+Thread identity ignores the recorded versions, with one exception: a comment on a line of other
+content than the thread at the same line numbers was made on starts a thread of its own, since
+the same number in two versions is not the same place. So does a comment that records no content
+where the thread there does, and one that records its content where the thread there does not: it
+would be kept at that thread's line numbers.
+
+Saving a reply, resolving, classifying and linking a session name the thread by its id
+(`thread_id` of `SaveDraftRequest`, `ResolveThreadRequest`, `ClassifyThreadRequest` and
+`LinkThreadSessionRequest`). A request for a thread that is gone fails (a link does nothing); a
+reply starts its thread again when the anchor gives that id. *Compatibility:* the field is optional.
+Without it, as from an older client, the service finds the thread by the anchor and its recorded
+content. A build from before threads were told apart by content reads all threads, but derives the
+id from the line numbers alone: a reply, resolve or classification made with it on the second thread
+at the same lines goes to the first one. Stored threads are not changed by that, and there is no way
+to correct it from the newer side; use one build where that matters.
+
+**Implementation (comments follow their code).** While the file under review still has the
+content an anchor records, the anchor is exact, whatever the head commit. Otherwise the document
+asks where the lines are (`ReviewDocument::take_follow`, answered by `comments-follow`) and shows
+the annotation there. The engine is `crate::follow`:
+
+* **Direct comparison.** The recorded blob is compared with the same side of the version under
+  review, not step by step through the versions between them. Rebases and lost history need
+  nothing special, and undoing a change brings the comment back to its place.
+* **Never a guess.** A range has a place when every best alignment of the two versions keeps it
+  there; or it occurs once together with the line before and after it in both versions; or it is
+  in a moved block of at least three lines with letters or digits that has no rival. Fewer than
+  three such lines are not enough by themselves, since `return 1;` in a function that was replaced
+  is other code: one within three lines before or after them must be the same too, or the three
+  lines on both sides must be, or the range has a line that occurs once in each version and is
+  still at the start or the end of the file. Otherwise it is outdated: *lines changed* when the lines are not there, *place not clear* when they may be at
+  more than one. A range is followed as a whole. A range over both sides needs both.
+* **Files.** The file is the one with the anchor's path, or the one renamed from it in the
+  review's diff, or the one Git finds it renamed to since the commit the comment was made on.
+  *File not in review* when there is none.
+* **Removed lines** are followed in the base. One that is in the base but no longer removed is
+  outdated (*lines changed*). `comments-follow` checks that against the diff (one `git diff -U0`
+  per pair of versions and 250 files), so a comment on a removed line is always asked for.
+* **Unknown content** (a range over both sides that records only one, or a pruned object) cannot
+  be followed: *file changed* or *older revision*. An anchor that records neither a blob nor a
+  head keeps its line numbers and the line checks above.
+* **Unreadable content** is no answer: when Git or the disk fails, only the comments on that content
+  are `unreadable`. The document asks three times, then says *place unknown*, not outdated.
+  Publishing is held back while an unresolved comment's place is unknown, and asks again; the
+  store's bundles fail with `StoreError::PlacesUnknown`, and the tools mark such threads
+  `place_unknown`. A bundle also fails (`StoreError::SourceUnresolved`), in the store and in the
+  tools, when a source that Git alone can resolve does not and has unresolved comments.
+
+What an answer means for a comment is decided in one place, `crate::placement`: whether the file
+still has the anchor's own content, whether to ask, and what the answer says, and which group of a
+source an anchor belongs to. The card, the threads panel, the tools and publishing all use it.
+
+`ReviewDocument::place_of` gives the current place of an annotation: replies, questions and
+suggestions on a thread use it, and publishing. `crate::places` gives the same without an open
+document, for the store's bundles and the agent tools. While an answer is outstanding the
+annotation is on its file, *finding its place…*, and publishing waits.
+
+An annotation that moved says *moved from L12* (with the path after a rename); an outdated one
+shows its old lines (at most 20) at the top of its card.
+
+**Cost.** Both ends of the two versions that are the same are settled without comparing them; the
+rest is compared 64 lines at a time with at most 200,000,000 steps per pair of contents. Past the
+bound only the moved-block rule applies. Measured with a release build (`follow_benchmark` and
+`follow_comments_benchmark`, ignored tests of `bcode_code_review`):
+
+| Content | Comments | Time |
+| --- | --- | --- |
+| one file of 2,000 lines, an edit every 10 lines | 100 | 3 ms |
+| one file of 20,000 lines, an edit every 1,000 lines | 500 | 0.21 s |
+| one file of 20,000 lines, an edit every 10 lines | 500 | 0.16 s |
+| one file of 100,000 lines, an edit every 10 lines (past the bound) | 2,000 | 41 ms |
+| `comments-follow`, one file of 50,000 lines with 1,000 edits | 1,000 | 0.41 s |
+| `comments-follow`, 200 files of 1,000 lines | 1,000 | 0.2 s |
+
+The first four are the comparison alone; the last two include reading the blobs from Git.
+
+**Publishing.** A thread is planned where its code is now, in the diff of the version it is
+published for. An outdated one has no line there: it goes into the review's summary with its file
+and old lines (`ReviewBundleThread::outdated`; `selected_diff_lines` holds the old text). GitHub
+takes a range only within one hunk, so a longer one is narrowed to its last contiguous lines; an
+unchanged line counts on the side the range ends on. GitHub takes at most 65,536 characters in a
+review's body: old lines of outdated comments are left out first, the last ones first, and the body
+and the preview say so. Comment text is never cut: when it alone is too long, the preview says that
+submitting will fail and nothing is sent.
+Publish records keep the stored anchors. A bundle built without the review app (`bcode review
+publish`, the store) is placed the same way for the sources Git alone can resolve; comments of a
+pull request source are left as they were made there.
 
 ### 5.4 Viewed state
 
@@ -918,7 +1009,8 @@ them in when the same target opens again; saving the review moves them.
 * **Threads panel.** Rows come from the annotations (sorted by path and line): status,
   severity, location, and the first line. `←`/`→` cycle the filter (all, open, needs attention
   (unresolved warnings, blockers, questions, and to-dos, plus failed questions), general
-  (review-level)). Selecting a row jumps to the thread; one in a file whose content is not
+  (review-level), outdated). Locations are current; an outdated row says so and shows the first
+  line it was on. Selecting a row jumps to the thread; one in a file whose content is not
   resident lands on the file header and finishes once the file loads.
 * **Viewed** (`v`). Marks the cursor's file with its identity (`viewed::mark_viewed`, which keeps
   `viewed_files` in step) and moves to the next unviewed file; on a viewed file it removes the
