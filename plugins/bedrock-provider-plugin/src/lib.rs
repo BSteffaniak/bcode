@@ -1542,9 +1542,8 @@ fn process_mantle_openai_line<'a>(
         "response.incomplete" => {
             let reason = responses::responses_incomplete_reason(&event);
             if reason == "max_output_tokens" {
-                if state.saw_tool_call {
-                    finish_mantle_openai_tool_calls(sink, &state.tool_calls, name_map)?;
-                }
+                // The output limit can cut a call off mid-arguments, and the host runs no call
+                // from a truncated round. Calls stay unfinished so the host has them reissued.
                 return Ok(Some(StreamOutcome::MaxTokens));
             }
             return Err(provider_error(
@@ -2335,6 +2334,14 @@ struct AnthropicMessagesAccumulator {
     synthetic_output_emitted: bool,
     synthetic_call_indexes: BTreeSet<u32>,
     synthetic: Option<SyntheticStructuredOutput>,
+    /// Closed host tool calls, held until the stop reason is known.
+    ///
+    /// `content_block_stop` precedes the stop reason. After the output limit the host runs none of
+    /// these calls, and the last one may be cut off even when its arguments are empty.
+    closed_tool_calls: Vec<ToolCall>,
+    /// Decode failure of a closed tool call, held for the same reason: the output limit may have
+    /// cut the arguments off.
+    undecodable_tool_call: Option<ProviderError>,
     /// Normalized stop reason reported by the provider on `message_delta`.
     ///
     /// Anthropic reports `max_tokens` here when the output budget is exhausted. Without it a
@@ -2385,6 +2392,8 @@ impl AnthropicMessagesAccumulator {
             synthetic_output_emitted: false,
             synthetic_call_indexes: BTreeSet::new(),
             synthetic,
+            closed_tool_calls: Vec::new(),
+            undecodable_tool_call: None,
             stop_reason: None,
             usage_sink: None,
             usage: bcode_model_provider_runtime::UsageRecorder::new(
@@ -2442,8 +2451,12 @@ impl AnthropicMessagesAccumulator {
             Some("content_block_stop") => self.finish_content_block(event, turn)?,
             Some("message_delta") => {
                 self.record_message_delta_stop_reason(event);
+                if self.stop_reason.is_some() {
+                    self.settle_tool_calls(turn)?;
+                }
             }
             Some("message_stop") => {
+                self.settle_tool_calls(turn)?;
                 self.emit_usage(turn);
                 return Ok(Some(self.finish()));
             }
@@ -2588,6 +2601,15 @@ impl AnthropicMessagesAccumulator {
         turn: &TurnState,
     ) -> Result<(), ProviderError> {
         let index = event_index(event)?;
+        self.finish_tool_call(index, turn)?;
+        self.finish_reasoning_block(index, turn);
+        Ok(())
+    }
+
+    /// Decode the tool call of a closed content block, if the block holds one.
+    ///
+    /// Host calls are held for [`Self::settle_tool_calls`].
+    fn finish_tool_call(&mut self, index: u32, turn: &TurnState) -> Result<(), ProviderError> {
         if let Some(tool) = self.tool_calls.get(&index) {
             let id = tool.id.clone().ok_or_else(|| {
                 provider_error(
@@ -2606,13 +2628,21 @@ impl AnthropicMessagesAccumulator {
             let arguments = if tool.arguments.trim().is_empty() {
                 serde_json::json!({})
             } else {
-                serde_json::from_str(&tool.arguments).map_err(|error| {
-                    provider_error(
-                        "tool_arguments_decode_failed",
-                        ProviderErrorCategory::ProviderInternal,
-                        format!("failed to decode arguments for tool call {id} ({name}): {error}"),
-                    )
-                })?
+                match serde_json::from_str(&tool.arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        self.undecodable_tool_call.get_or_insert_with(|| {
+                            provider_error(
+                                "tool_arguments_decode_failed",
+                                ProviderErrorCategory::ProviderInternal,
+                                format!(
+                                    "failed to decode arguments for tool call {id} ({name}): {error}"
+                                ),
+                            )
+                        });
+                        return Ok(());
+                    }
+                }
             };
             let call = ToolCall {
                 id,
@@ -2631,9 +2661,33 @@ impl AnthropicMessagesAccumulator {
                 turn.push(ProviderTurnEvent::TextDelta { text });
                 self.synthetic_output_emitted = true;
             } else {
-                turn.push(ProviderTurnEvent::ToolCallFinished { call });
+                self.closed_tool_calls.push(call);
             }
         }
+        Ok(())
+    }
+
+    /// Report the held tool calls, or fail the turn for a held decode failure.
+    ///
+    /// After the output limit both are dropped: the calls stay unfinished so the host has them
+    /// reissued.
+    fn settle_tool_calls(&mut self, turn: &TurnState) -> Result<(), ProviderError> {
+        let calls = std::mem::take(&mut self.closed_tool_calls);
+        let undecodable = self.undecodable_tool_call.take();
+        if matches!(self.stop_reason, Some(StopReason::MaxTokens)) {
+            return Ok(());
+        }
+        if let Some(error) = undecodable {
+            return Err(error);
+        }
+        for call in calls {
+            turn.push(ProviderTurnEvent::ToolCallFinished { call });
+        }
+        Ok(())
+    }
+
+    /// Complete the reasoning activity of a closed content block, if the block holds one.
+    fn finish_reasoning_block(&mut self, index: u32, turn: &TurnState) {
         if let Some(text) = self.reasoning_blocks.remove(&index) {
             let activity_id = format!("bedrock-messages-reasoning-{index}");
             let redacted = self.redacted_reasoning_blocks.remove(&index);
@@ -2661,7 +2715,6 @@ impl AnthropicMessagesAccumulator {
                 },
             });
         }
-        Ok(())
     }
 
     /// Record the normalized stop reason carried by an Anthropic `message_delta` event.
@@ -2911,7 +2964,9 @@ impl StreamAccumulator {
             ConverseStreamOutput::MessageStop(event) => {
                 self.stop_reason = Some(map_stop_reason(event.stop_reason()));
                 self.finish_reasoning(turn);
-                if self.saw_tool_call {
+                // The output limit can cut a call off mid-arguments, and the host runs no call
+                // from a truncated round. Calls stay unfinished so the host has them reissued.
+                if self.saw_tool_call && !matches!(self.stop_reason, Some(StopReason::MaxTokens)) {
                     self.finish_tool_calls(turn)?;
                 }
                 // `messageStop` is not the last Converse event: the trailing `metadata` event
@@ -6275,7 +6330,8 @@ fn map_anthropic_stop_reason(reason: &str) -> Option<StopReason> {
     match reason {
         "end_turn" => Some(StopReason::EndTurn),
         "tool_use" => Some(StopReason::ToolCall),
-        "max_tokens" => Some(StopReason::MaxTokens),
+        // A full context window also cuts the output off.
+        "max_tokens" | "model_context_window_exceeded" => Some(StopReason::MaxTokens),
         "stop_sequence" => Some(StopReason::StopSequence),
         "refusal" => Some(StopReason::Refusal),
         _ => None,
@@ -6285,7 +6341,10 @@ fn map_anthropic_stop_reason(reason: &str) -> Option<StopReason> {
 const fn map_stop_reason(reason: &BedrockStopReason) -> StopReason {
     match reason {
         BedrockStopReason::ToolUse => StopReason::ToolCall,
-        BedrockStopReason::MaxTokens => StopReason::MaxTokens,
+        // A full context window also cuts the output off.
+        BedrockStopReason::MaxTokens | BedrockStopReason::ModelContextWindowExceeded => {
+            StopReason::MaxTokens
+        }
         BedrockStopReason::StopSequence => StopReason::StopSequence,
         _ => StopReason::EndTurn,
     }
@@ -9010,6 +9069,35 @@ mod tests {
     }
 
     #[test]
+    fn mantle_openai_truncated_tool_call_reports_max_tokens() {
+        let turn = TurnState::default();
+        let sink = MantleTurnEventSink(&turn);
+        let name_map = BTreeMap::new();
+        let mut state = MantleOpenAiStreamState::default();
+        for line in [
+            r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"write"}}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"contents\":\"fn ma"}"#,
+        ] {
+            assert!(
+                process_mantle_openai_line(line, &sink, &mut state, &name_map, None, None)
+                    .expect("line decodes")
+                    .is_none()
+            );
+        }
+        let outcome = process_mantle_openai_line(
+            r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+            &sink,
+            &mut state,
+            &name_map,
+            None,
+            None,
+        )
+        .expect("the output limit must not fail the turn");
+        assert_eq!(outcome, Some(StreamOutcome::MaxTokens));
+        assert!(!has_finished_tool_call(&turn));
+    }
+
+    #[test]
     fn mantle_openai_endpoint_uses_the_documented_responses_path() {
         let mut settings = test_settings();
         // AWS documents this as `openai/v1/responses`, deliberately different from the
@@ -10074,12 +10162,188 @@ mod tests {
         assert_eq!(body["max_tokens"], 128_000);
     }
 
+    /// Feed one Converse tool call with `arguments` and the closing events of the stream.
+    fn converse_tool_call_outcome(
+        arguments: &str,
+        stop_reason: BedrockStopReason,
+        turn: &TurnState,
+    ) -> Result<StreamOutcome, ProviderError> {
+        use aws_sdk_bedrockruntime::types::{
+            ContentBlockDeltaEvent, ContentBlockStartEvent, ToolUseBlockDelta, ToolUseBlockStart,
+        };
+
+        let mut accumulator = StreamAccumulator::new(BTreeMap::new());
+        for event in [
+            ConverseStreamOutput::ContentBlockStart(
+                ContentBlockStartEvent::builder()
+                    .content_block_index(0)
+                    .start(ContentBlockStart::ToolUse(
+                        ToolUseBlockStart::builder()
+                            .tool_use_id("call-1")
+                            .name("filesystem_write")
+                            .build()
+                            .expect("tool use start should build"),
+                    ))
+                    .build()
+                    .expect("block start should build"),
+            ),
+            ConverseStreamOutput::ContentBlockDelta(
+                ContentBlockDeltaEvent::builder()
+                    .content_block_index(0)
+                    .delta(ContentBlockDelta::ToolUse(
+                        ToolUseBlockDelta::builder()
+                            .input(arguments)
+                            .build()
+                            .expect("tool use delta should build"),
+                    ))
+                    .build()
+                    .expect("block delta should build"),
+            ),
+            converse_message_stop_event(stop_reason),
+        ] {
+            assert!(accumulator.process_event(event, turn)?.is_none());
+        }
+        Ok(accumulator
+            .process_event(converse_metadata_event(31, None, None), turn)?
+            .expect("metadata after messageStop should terminate the stream"))
+    }
+
+    fn has_finished_tool_call(turn: &TurnState) -> bool {
+        turn.drain()
+            .iter()
+            .any(|event| matches!(event, ProviderTurnEvent::ToolCallFinished { .. }))
+    }
+
     #[test]
     fn converse_truncated_tool_call_reports_max_tokens() {
-        let mut accumulator = StreamAccumulator::new(BTreeMap::new());
-        accumulator.saw_tool_call = true;
-        accumulator.stop_reason = Some(StopReason::MaxTokens);
-        assert_eq!(accumulator.finish_outcome(), StreamOutcome::MaxTokens);
+        // Empty arguments would otherwise pass as a complete call without arguments.
+        for arguments in ["", r#"{"path":"a.rs","contents":"fn ma"#] {
+            for stop_reason in [
+                BedrockStopReason::MaxTokens,
+                BedrockStopReason::ModelContextWindowExceeded,
+            ] {
+                let turn = TurnState::default();
+                let outcome = converse_tool_call_outcome(arguments, stop_reason, &turn)
+                    .expect("the output limit must not fail the turn");
+                assert_eq!(outcome, StreamOutcome::MaxTokens);
+                assert!(!has_finished_tool_call(&turn), "arguments: {arguments}");
+            }
+        }
+    }
+
+    #[test]
+    fn converse_malformed_tool_call_still_fails_without_the_output_limit() {
+        let turn = TurnState::default();
+        let error = converse_tool_call_outcome(r#"{"path""#, BedrockStopReason::ToolUse, &turn)
+            .expect_err("malformed arguments must fail");
+        assert_eq!(error.code, "tool_arguments_decode_failed");
+        assert!(!has_finished_tool_call(&turn));
+    }
+
+    /// Feed closed Messages tool calls with these arguments and the closing events of the stream.
+    fn messages_closed_tool_calls(
+        arguments: &[&str],
+        stop_reason: &str,
+        turn: &TurnState,
+    ) -> Result<Option<StreamOutcome>, ProviderError> {
+        let mut accumulator = AnthropicMessagesAccumulator::new(BTreeMap::new(), None);
+        for (index, arguments) in arguments.iter().enumerate() {
+            for event in [
+                serde_json::json!({
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": format!("toolu_{index}"),
+                        "name": "write",
+                    },
+                }),
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": arguments},
+                }),
+                serde_json::json!({"type": "content_block_stop", "index": index}),
+            ] {
+                assert!(accumulator.process(&event, turn)?.is_none());
+            }
+        }
+        let delta = serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": 4096},
+        });
+        assert!(accumulator.process(&delta, turn)?.is_none());
+        accumulator.process(&serde_json::json!({"type": "message_stop"}), turn)
+    }
+
+    const PARTIAL_ARGUMENTS: &str = r#"{"contents": "fn ma"#;
+    const COMPLETE_ARGUMENTS: &str = r#"{"contents": "fn main() {}"}"#;
+
+    #[test]
+    fn anthropic_messages_output_limit_drops_every_closed_tool_call() {
+        for stop_reason in ["max_tokens", "model_context_window_exceeded"] {
+            for arguments in [
+                &[PARTIAL_ARGUMENTS][..],
+                // Cut off before the first argument byte.
+                &[""],
+                // Complete, but the host does not run it either.
+                &[COMPLETE_ARGUMENTS],
+                &[COMPLETE_ARGUMENTS, PARTIAL_ARGUMENTS],
+            ] {
+                let turn = TurnState::default();
+                assert_eq!(
+                    messages_closed_tool_calls(arguments, stop_reason, &turn)
+                        .expect("the output limit must not fail the turn"),
+                    Some(StreamOutcome::MaxTokens),
+                    "{stop_reason}: {arguments:?}"
+                );
+                assert!(
+                    !has_finished_tool_call(&turn),
+                    "{stop_reason}: {arguments:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic_messages_reports_closed_tool_calls_once_in_order() {
+        let turn = TurnState::default();
+        assert_eq!(
+            messages_closed_tool_calls(&[COMPLETE_ARGUMENTS, ""], "tool_use", &turn)
+                .expect("complete calls should finish"),
+            Some(StreamOutcome::ToolCall)
+        );
+        let calls = turn
+            .drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                ProviderTurnEvent::ToolCallFinished { call } => Some((call.id, call.arguments)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls,
+            [
+                (
+                    "toolu_0".to_string(),
+                    serde_json::json!({"contents": "fn main() {}"})
+                ),
+                ("toolu_1".to_string(), serde_json::json!({})),
+            ]
+        );
+    }
+
+    #[test]
+    fn anthropic_messages_malformed_tool_call_still_fails_without_the_output_limit() {
+        // An unknown stop reason must not hide the failure either.
+        for stop_reason in ["tool_use", "some_future_reason"] {
+            let turn = TurnState::default();
+            let error = messages_closed_tool_calls(&[PARTIAL_ARGUMENTS], stop_reason, &turn)
+                .expect_err("malformed arguments must fail");
+            assert_eq!(error.code, "tool_arguments_decode_failed");
+            assert!(!has_finished_tool_call(&turn));
+        }
     }
 
     #[test]
