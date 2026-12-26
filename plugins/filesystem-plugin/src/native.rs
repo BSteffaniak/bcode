@@ -167,6 +167,9 @@ struct ReadRequest {
     path: PathBuf,
     #[serde(default)]
     offset: Option<usize>,
+    /// Bytes to skip in the first returned line, to continue inside a long line.
+    #[serde(default)]
+    line_offset_bytes: Option<usize>,
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -584,6 +587,7 @@ fn read_tool_definition() -> ToolDefinition {
             "properties": {
                 "path": { "type": "string" },
                 "offset": { "type": "integer", "minimum": 1, "description": "1-indexed line number to start reading from for text files" },
+                "line_offset_bytes": { "type": "integer", "minimum": 0, "description": "Bytes to skip in the line at offset. Use it to continue inside a line that was too long for one result" },
                 "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of text lines to return" }
             }
         }),
@@ -1197,14 +1201,28 @@ fn text_tool_response(
         .unwrap_or(1)
         .saturating_sub(1)
         .min(total_lines);
-    let max_lines = request.limit.unwrap_or(DEFAULT_READ_MAX_LINES);
+    let max_lines = request.limit.unwrap_or(DEFAULT_READ_MAX_LINES).max(1);
+    let first_line_offset = lines.get(start_line).map_or(0, |line| {
+        line.ceil_char_boundary(request.line_offset_bytes.unwrap_or(0).min(line.len()))
+    });
+    let mut next_line_offset = None;
     let mut selected = Vec::new();
     let mut retained_bytes = 0usize;
-    let mut byte_truncated = false;
     for line in lines.iter().skip(start_line).take(max_lines) {
+        if selected.is_empty() {
+            let rest = &line[first_line_offset..];
+            let shown = rest.floor_char_boundary(DEFAULT_READ_MAX_BYTES);
+            selected.push(&rest[..shown]);
+            if shown < rest.len() {
+                retained_bytes = shown;
+                next_line_offset = Some(first_line_offset.saturating_add(shown));
+                break;
+            }
+            retained_bytes = shown.saturating_add(1);
+            continue;
+        }
         let line_bytes = line.len().saturating_add(1);
         if retained_bytes.saturating_add(line_bytes) > DEFAULT_READ_MAX_BYTES {
-            byte_truncated = true;
             break;
         }
         selected.push(*line);
@@ -1213,7 +1231,15 @@ fn text_tool_response(
     let content_sha256 = hex::encode(sha2::Sha256::digest(bytes));
     let mut output = selected.join("\n");
     let next_line = start_line.saturating_add(selected.len()).saturating_add(1);
-    if next_line <= total_lines || byte_truncated {
+    let truncated = next_line <= total_lines || next_line_offset.is_some();
+    if let Some(next_line_offset) = next_line_offset {
+        let line_number = start_line.saturating_add(1);
+        let _ = write!(
+            output,
+            "\n\n[Showing bytes {first_line_offset}-{next_line_offset} of the {} bytes in line {line_number} of {total_lines}. Use offset={line_number} and line_offset_bytes={next_line_offset} to continue.]",
+            lines[start_line].len()
+        );
+    } else if truncated {
         let _ = write!(
             output,
             "\n\n[Showing lines {}-{} of {total_lines}. Use offset={next_line} to continue.]",
@@ -1241,10 +1267,12 @@ fn text_tool_response(
                 "start_line": start_line.saturating_add(1),
                 "end_line": start_line.saturating_add(selected.len()),
                 "total_lines": total_lines,
+                "line_offset_bytes": first_line_offset,
+                "next_line_offset_bytes": next_line_offset,
                 "returned_bytes": retained_bytes,
                 "total_bytes": bytes.len(),
                 "content_sha256": content_sha256,
-                "truncated": next_line <= total_lines || byte_truncated,
+                "truncated": truncated,
                 "contents": output,
             }),
         )),
@@ -3068,6 +3096,7 @@ mod tests {
         let request = super::ReadRequest {
             path: "fixture.txt".into(),
             offset: Some(1),
+            line_offset_bytes: None,
             limit: Some(1),
         };
         let mut observed = Vec::new();
@@ -4135,6 +4164,7 @@ mod tests {
             &ReadRequest {
                 path: file.clone(),
                 offset: Some(2),
+                line_offset_bytes: None,
                 limit: Some(2),
             },
             &root,
@@ -4252,6 +4282,51 @@ mod tests {
     }
 
     #[test]
+    fn reads_advance_through_a_long_line() {
+        let root = temp_dir("read-long-line");
+        let file = root.join("bundle.js");
+        // The odd first byte puts the read limit inside a character.
+        let long = format!("x{}", "é".repeat(DEFAULT_READ_MAX_BYTES));
+        std::fs::write(&file, format!("first\n{long}\nlast\n")).expect("write file");
+        let read = |offset: usize, line_offset: u64| {
+            let response = settled(read_path_for_tool(
+                &file,
+                &ReadRequest {
+                    path: file.clone(),
+                    offset: Some(offset),
+                    line_offset_bytes: usize::try_from(line_offset).ok(),
+                    limit: None,
+                },
+                &root,
+                "test-read",
+                &InvocationHostPort::default(),
+            ));
+            assert!(!response.is_error);
+            let Some(ToolInvocationResult::Artifact { artifact }) = response.result else {
+                panic!("expected artifact result");
+            };
+            (response.output, artifact.metadata)
+        };
+        let (output, _) = read(1, 0);
+        assert!(output.starts_with("first\n\n[Showing lines 1-1 of 3. Use offset=2 to"));
+
+        let mut line_offset = 0;
+        let mut text = String::new();
+        loop {
+            let (output, metadata) = read(2, line_offset);
+            text.push_str(output.split("\n\n[").next().expect("text"));
+            let Some(next) = metadata["next_line_offset_bytes"].as_u64() else {
+                break;
+            };
+            assert!(next > line_offset);
+            assert!(output.contains(&format!("Use offset=2 and line_offset_bytes={next} to")));
+            line_offset = next;
+        }
+        assert!(text == format!("{long}\nlast"), "the reads lost text");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn grep_accepts_a_pattern_that_starts_with_a_minus() {
         let root = temp_dir("grep-minus");
         std::fs::write(root.join("points.txt"), "x = -2.5\n").expect("file");
@@ -4314,6 +4389,7 @@ mod tests {
             &ReadRequest {
                 path: file.clone(),
                 offset: None,
+                line_offset_bytes: None,
                 limit: None,
             },
             &root,

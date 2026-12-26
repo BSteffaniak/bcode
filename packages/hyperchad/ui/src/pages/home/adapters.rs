@@ -1371,7 +1371,7 @@ pub(super) fn render_filesystem_request(
                     div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { (key.replace('_', " ")) ": " (value) }
                 }
             }
-            @for key in ["offset", "limit", "max_entries", "max_results", "max_matches", "timeout_ms", "offset_bytes", "max_bytes"] {
+            @for key in ["offset", "line_offset_bytes", "limit", "max_entries", "max_results", "max_matches", "timeout_ms", "offset_bytes", "max_bytes"] {
                 @if let Some(value) = payload.get(key).and_then(serde_json::Value::as_u64) {
                     div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::XS)) { (key.replace('_', " ")) ": " (value.to_string()) }
                 }

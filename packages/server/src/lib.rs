@@ -28316,8 +28316,12 @@ fn tool_result_recovery(
                 let first = first_line.saturating_add(usize_to_u64(head));
                 let last = first_line.saturating_add(usize_to_u64(tail));
                 let limit = last.saturating_sub(first).saturating_add(1);
+                let line_offset = read_result_line_offset(result, call, omitted.start, head)
+                    .map_or_else(String::new, |bytes| {
+                        format!(", \"line_offset_bytes\": {bytes}")
+                    });
                 return format!(
-                    "The omitted text spans lines {first}-{last} of {path:?}. Read exactly that range with filesystem.read {{\"path\": {path:?}, \"offset\": {first}, \"limit\": {limit}}}; {split}."
+                    "The omitted text spans lines {first}-{last} of {path:?}. Read exactly that range with filesystem.read {{\"path\": {path:?}, \"offset\": {first}, \"limit\": {limit}{line_offset}}}; {split}."
                 );
             }
             ("artifact.read", Some(path)) => {
@@ -28383,6 +28387,36 @@ fn read_result_newlines<const N: usize>(result: &str, char_positions: [usize; N]
             .filter(|character| *character == '\n')
             .count()
     })
+}
+
+/// Bytes of a file line that precede character `position` of a `filesystem.read` result.
+///
+/// `newlines` counts the line feeds before `position`. Returns `None` where re-reading from
+/// the start of the line is just as good: the line is short up to there and earlier lines were
+/// shown. Without this, re-reading a very long line would return the same beginning forever.
+fn read_result_line_offset(
+    result: &str,
+    call: &bcode_model::ToolCall,
+    position: usize,
+    newlines: usize,
+) -> Option<u64> {
+    const LONG_LINE_BYTES: u64 = 1024;
+    // Older sessions hold the text in a JSON object, from a tool without this argument.
+    if serde_json::from_str::<serde_json::Value>(result).is_ok_and(|value| value.is_object()) {
+        return None;
+    }
+    let (before, _) = head_and_tail_chars(result, position, 0);
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let shown = usize_to_u64(before.len() - line_start);
+    if newlines > 0 {
+        return (shown >= LONG_LINE_BYTES).then_some(shown);
+    }
+    let base = call
+        .arguments
+        .get("line_offset_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Some(base.saturating_add(shown)).filter(|offset| *offset > 0)
 }
 
 /// Decoded position inside one JSON string value.
@@ -52819,6 +52853,32 @@ library = "test"
             }
             assert!(projected.contains(&format!("line {:03}:", offset - first_line)));
             assert!(projected.contains(&format!("line {:03}:", offset + limit - first_line + 1)));
+        }
+    }
+
+    #[test]
+    fn truncated_read_of_a_long_line_advances_inside_the_line() {
+        let long = "é".repeat(50_000);
+        for (before, line, base) in [("", 7, 0), ("", 7, 300), ("short\n", 8, 0)] {
+            let call = tool_call(
+                "filesystem.read",
+                serde_json::json!({"path": "a.js", "offset": 7, "line_offset_bytes": base}),
+            );
+            let output = format!("{before}{long}");
+            let projected = project_tool_result_for_model_context(&output, Some(&call), 8_000);
+            let shown = projected
+                .strip_prefix(before)
+                .expect("earlier line")
+                .chars()
+                .take_while(|character| *character == 'é')
+                .count();
+            assert!(shown > 1_000);
+            assert_eq!(recovery_number(&projected, "offset"), line);
+            assert_eq!(recovery_number(&projected, "limit"), 1);
+            assert_eq!(
+                recovery_number(&projected, "line_offset_bytes"),
+                base + shown * "é".len()
+            );
         }
     }
 
