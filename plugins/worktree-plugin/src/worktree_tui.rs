@@ -4,6 +4,10 @@ use super::{
     PathBuf, WORKTREE_CREATE_SCHEMA, WORKTREE_LIST_SCHEMA, WORKTREE_REMOVE_SCHEMA,
     WORKTREE_REQUEST_SCHEMA, WorktreeCreateRequest, display,
 };
+use bcode_plugin_sdk::tui::{
+    PluginTuiAction, PluginTuiHost, PluginTuiSurfaceOutcome, PluginTuiText,
+};
+use bcode_session_models::SessionId;
 use bcode_tui_components::tool_card::{ToolCardStyle, push_tool_card_detail, tool_card_header};
 use bcode_worktree_models::WorktreeInfo;
 use bmux_text_edit::TextEditBuffer;
@@ -25,6 +29,7 @@ use bmux_tui_components::text_input_box::{
     TextInputBoxComponent, TextInputBoxPolicy, TextInputBoxStyles,
 };
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The plugin's terminal contributions: keymap actions, the attach, create and remove surfaces,
 /// and the cards for worktree tool requests and results.
@@ -63,8 +68,8 @@ pub fn worktree_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
         title: "Attach Worktree",
     }));
     registry.register_factory(Box::new(WorktreeCommandSurfaceFactory {
-        surface_kind: "command.work-tree.createSession",
-        title: "Create Worktree Session",
+        surface_kind: CREATE_SURFACE,
+        title: "Create Worktree and Open a Session",
     }));
     registry.register_factory(Box::new(WorktreeCommandSurfaceFactory {
         surface_kind: "command.work-tree.remove",
@@ -289,7 +294,12 @@ impl bcode_plugin_sdk::tui::PluginTuiSurfaceFactory for WorktreeCommandSurfaceFa
                 .options
                 .get("session_id")
                 .and_then(serde_json::Value::as_str)
-                .and_then(|value| bcode_session_models::SessionId::from_str(value).ok());
+                .and_then(|value| SessionId::from_str(value).ok());
+            let title = if surface_kind == CREATE_SURFACE && session_id.is_some() {
+                "Create Worktree for This Session"
+            } else {
+                title
+            };
             Ok(Box::new(WorktreeCommandSurface {
                 hints: Vec::new(),
                 id: surface_kind,
@@ -304,10 +314,70 @@ impl bcode_plugin_sdk::tui::PluginTuiSurfaceFactory for WorktreeCommandSurfaceFa
                 create_input: TextInputState::new(TextEditBuffer::from_text("new-session")),
                 input_area: Rect::new(0, 0, 0, 0),
                 session_id,
+                creation: Creation::Idle,
+                inbound: Arc::default(),
+                open_session: Arc::new(open_daemon_session),
             })
                 as bcode_plugin_sdk::tui::BoxedPluginTuiSurface)
         })
     }
+}
+
+/// The surface that creates a worktree and gives it a session.
+const CREATE_SURFACE: &str = "command.work-tree.createSession";
+
+/// Creates a session with a name in a directory.
+type OpenSession = Arc<dyn Fn(String, PathBuf) -> OpenSessionFuture + Send + Sync>;
+type OpenSessionFuture =
+    std::pin::Pin<Box<dyn Future<Output = Result<SessionId, String>> + Send + 'static>>;
+
+fn open_daemon_session(name: String, directory: PathBuf) -> OpenSessionFuture {
+    Box::pin(async move {
+        bcode_client::BcodeClient::default_endpoint()
+            .create_session_in_working_directory(Some(name), directory)
+            .await
+            .map(|session| session.id)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// How far a creation has come. Its steps run as host tasks and report through [`Inbound`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Creation {
+    Idle,
+    Worktree,
+    /// The worktree exists; its session is being created.
+    Session(CreatedWorktree),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CreatedWorktree {
+    path: PathBuf,
+    warnings: Vec<String>,
+}
+
+impl CreatedWorktree {
+    /// Transcript text that names the worktree, then `more`, then every warning.
+    fn note(&self, repo_path: &std::path::Path, more: Option<String>) -> PluginTuiText {
+        let mut lines = vec![format!(
+            "Created worktree: {}",
+            display(&self.path, repo_path)
+        )];
+        lines.extend(more);
+        lines.extend(
+            self.warnings
+                .iter()
+                .map(|warning| format!("Warning: {warning}")),
+        );
+        PluginTuiText::Plain(lines.join("\n"))
+    }
+}
+
+/// Results of host tasks. The host polls the surface when a task ends.
+#[derive(Default)]
+struct Inbound {
+    worktree: Option<Result<CreatedWorktree, String>>,
+    session: Option<Result<SessionId, String>>,
 }
 
 struct WorktreeCommandSurface {
@@ -323,7 +393,12 @@ struct WorktreeCommandSurface {
     create_name: String,
     create_input: TextInputState,
     input_area: Rect,
-    session_id: Option<bcode_session_models::SessionId>,
+    /// The session shown when the surface opened. It moves into a new worktree; without one, a
+    /// new session is opened there.
+    session_id: Option<SessionId>,
+    creation: Creation,
+    inbound: Arc<Mutex<Inbound>>,
+    open_session: OpenSession,
 }
 
 struct WorktreeSurfaceTheme {
@@ -421,7 +496,7 @@ impl WorktreeCommandSurface {
                 y = y.saturating_add(1);
             }
         }
-        if self.id == "command.work-tree.createSession" {
+        if self.id == CREATE_SURFACE {
             let retained = std::cell::RefCell::new(self.create_input.clone());
             let input =
                 TextInputBoxComponent::new("worktree.name", single_line_text_policy(), &retained)
@@ -571,7 +646,7 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
         host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
     ) {
         use bcode_plugin_sdk::tui::keymap::controls::ControlAction;
-        let scope = if self.id == "command.work-tree.createSession" {
+        let scope = if self.id == CREATE_SURFACE {
             "worktree.create"
         } else {
             "worktree.list"
@@ -582,7 +657,12 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
             ControlAction::Submit,
             ControlAction::Cancel,
         ]
-        .map(|action| (host.keymap_keys(scope, &action.id()).join("/"), action.id()))
+        .map(|action| {
+            (
+                host.keymap_keys(scope, &action.id()).join("/"),
+                action.definition(scope).description,
+            )
+        })
         .into();
         self.render_themed(area, frame, theme);
     }
@@ -591,9 +671,9 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
         &mut self,
         event: &Event,
         host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
-    ) -> bcode_plugin_sdk::tui::PluginTuiAction {
+    ) -> PluginTuiAction {
         use bcode_plugin_sdk::tui::keymap::controls::{ControlAction, ControlInput};
-        let creating = self.id == "command.work-tree.createSession";
+        let creating = self.id == CREATE_SURFACE;
         let scope = if creating {
             "worktree.create"
         } else {
@@ -609,7 +689,10 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
                 if host.keymap_action(scope, *stroke).as_deref()
                     == Some(ControlAction::Cancel.id().as_str())
                 {
-                    return bcode_plugin_sdk::tui::PluginTuiAction::Close { outcome: None };
+                    return self.cancel();
+                }
+                if self.creation != Creation::Idle {
+                    return PluginTuiAction::None;
                 }
                 if host.keymap_action(scope, *stroke).as_deref()
                     == Some(ControlAction::Submit.id().as_str())
@@ -619,7 +702,7 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
                 {
                     if creating {
                         self.create_name = self.create_input.buffer().text().to_owned();
-                        return self.create_worktree();
+                        return self.create_worktree(host);
                     }
                     return self.activate_selected();
                 }
@@ -627,30 +710,31 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
                     ControlInput::from_host(host, scope, *stroke, supported, creating)
                         .native_stroke()
                 else {
-                    return bcode_plugin_sdk::tui::PluginTuiAction::None;
+                    return PluginTuiAction::None;
                 };
                 Event::Key(stroke)
             }
+            _ if self.creation != Creation::Idle => return PluginTuiAction::None,
             event => event.clone(),
         };
         let event = &event;
-        if self.id == "command.work-tree.createSession" {
+        if self.id == CREATE_SURFACE {
             let policy = single_line_text_policy();
             let input = bmux_tui_components::text_input::TextInputControl::new(&policy);
             return match input.handle_event(&mut self.create_input, event) {
                 bmux_tui_components::text_input::TextInputOutcome::Submitted => {
                     self.create_name = self.create_input.buffer().text().to_owned();
-                    self.create_worktree()
+                    self.create_worktree(host)
                 }
                 bmux_tui_components::text_input::TextInputOutcome::Edited
                 | bmux_tui_components::text_input::TextInputOutcome::Redraw => {
                     self.create_name = self.create_input.buffer().text().to_owned();
-                    bcode_plugin_sdk::tui::PluginTuiAction::Redraw
+                    PluginTuiAction::Redraw
                 }
                 bmux_tui_components::text_input::TextInputOutcome::Ignored
                 | bmux_tui_components::text_input::TextInputOutcome::EdgeUp
                 | bmux_tui_components::text_input::TextInputOutcome::EdgeDown => {
-                    bcode_plugin_sdk::tui::PluginTuiAction::None
+                    PluginTuiAction::None
                 }
             };
         }
@@ -668,29 +752,42 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
             return match list.handle_event(self.list_area, &mut state, event) {
                 SelectableListOutcome::Focused(index) => {
                     self.selected = index;
-                    bcode_plugin_sdk::tui::PluginTuiAction::Redraw
+                    PluginTuiAction::Redraw
                 }
                 SelectableListOutcome::Redraw => {
                     self.selected = state.focused().unwrap_or(self.selected);
-                    bcode_plugin_sdk::tui::PluginTuiAction::Redraw
+                    PluginTuiAction::Redraw
                 }
                 SelectableListOutcome::Selected(index) => {
                     self.selected = index;
                     self.activate_selected()
                 }
-                SelectableListOutcome::Ignored => bcode_plugin_sdk::tui::PluginTuiAction::None,
+                SelectableListOutcome::Ignored => PluginTuiAction::None,
             };
         }
-        bcode_plugin_sdk::tui::PluginTuiAction::None
+        PluginTuiAction::None
+    }
+
+    fn poll(&mut self, host: &dyn PluginTuiHost) -> PluginTuiAction {
+        let (worktree, session) = {
+            let mut inbound = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
+            (inbound.worktree.take(), inbound.session.take())
+        };
+        match (worktree, session) {
+            (Some(result), _) => self.worktree_created(result, host),
+            (None, Some(result)) => self.session_created(result),
+            (None, None) => PluginTuiAction::None,
+        }
     }
 }
 
 impl WorktreeCommandSurface {
-    fn create_worktree(&mut self) -> bcode_plugin_sdk::tui::PluginTuiAction {
+    /// Start creating the worktree. [`Self::poll`] takes the result.
+    fn create_worktree(&mut self, host: &dyn PluginTuiHost) -> PluginTuiAction {
         let name = self.create_name.trim().to_string();
         if name.is_empty() {
             self.status = Some("worktree name is required".to_string());
-            return bcode_plugin_sdk::tui::PluginTuiAction::Redraw;
+            return PluginTuiAction::Redraw;
         }
         let request = WorktreeCreateRequest {
             name,
@@ -702,32 +799,106 @@ impl WorktreeCommandSurface {
             revision: None,
             detach: false,
             force: false,
-            attach_session_id: self.session_id,
-            new_session: self.session_id.is_none(),
+            // Creation through Git acts on neither. The session follows once the worktree exists.
+            attach_session_id: None,
+            new_session: false,
             no_setup: false,
             unique_name: false,
         };
-        let config_paths = bcode_config::default_config_paths_from(&self.repo_path);
-        let config = match bcode_config::load_config_from_paths(&config_paths) {
-            Ok(config) => config,
+        self.creation = Creation::Worktree;
+        self.status = Some("creating worktree…".to_string());
+        let repo_path = self.repo_path.clone();
+        let inbound = Arc::clone(&self.inbound);
+        host.spawn_blocking(Box::new(move || {
+            let result = create_configured_worktree(&request, &repo_path);
+            inbound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .worktree = Some(result);
+        }));
+        PluginTuiAction::Redraw
+    }
+
+    fn worktree_created(
+        &mut self,
+        result: Result<CreatedWorktree, String>,
+        host: &dyn PluginTuiHost,
+    ) -> PluginTuiAction {
+        let created = match result {
+            Ok(created) => created,
             Err(error) => {
-                self.status = Some(format!("worktree config unavailable: {error}"));
-                return bcode_plugin_sdk::tui::PluginTuiAction::Redraw;
+                self.creation = Creation::Idle;
+                self.status = Some(error);
+                return PluginTuiAction::Redraw;
             }
         };
-        match bcode_worktree::create_worktree(&config, &request, &self.repo_path) {
-            Ok(response) => bcode_plugin_sdk::tui::PluginTuiAction::Close {
-                outcome: Some(serde_json::json!({
-                    "status": format!("created worktree {}", display(&response.path, &self.repo_path)),
-                    "append_text": format!("Created worktree: {}", display(&response.path, &self.repo_path)),
-                    "set_session_working_directory": response.path.display().to_string(),
-                })),
-            },
-            Err(error) => {
-                self.status = Some(format!("worktree create failed: {error}"));
-                bcode_plugin_sdk::tui::PluginTuiAction::Redraw
-            }
+        if self.session_id.is_some() {
+            return close(PluginTuiSurfaceOutcome {
+                status: Some(format!(
+                    "created worktree {}",
+                    display(&created.path, &self.repo_path)
+                )),
+                append_text: Some(created.note(&self.repo_path, None)),
+                set_session_working_directory: Some(created.path.display().to_string()),
+                ..PluginTuiSurfaceOutcome::default()
+            });
         }
+        self.status = Some("opening a session in the worktree…".to_string());
+        let session = (self.open_session)(self.create_name.trim().to_owned(), created.path.clone());
+        self.creation = Creation::Session(created);
+        let inbound = Arc::clone(&self.inbound);
+        host.spawn(Box::pin(async move {
+            let result = session.await;
+            inbound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .session = Some(result);
+        }));
+        PluginTuiAction::Redraw
+    }
+
+    fn session_created(&self, result: Result<SessionId, String>) -> PluginTuiAction {
+        let Creation::Session(created) = &self.creation else {
+            return PluginTuiAction::None;
+        };
+        let shown = display(&created.path, &self.repo_path);
+        close(match result {
+            Ok(session_id) => PluginTuiSurfaceOutcome {
+                status: Some(format!("created worktree {shown}")),
+                append_text: Some(created.note(&self.repo_path, None)),
+                open_session: Some(session_id),
+                ..PluginTuiSurfaceOutcome::default()
+            },
+            // Creating the worktree again would fail, so the surface has nothing more to offer.
+            Err(error) => PluginTuiSurfaceOutcome {
+                status: Some(format!(
+                    "created worktree {shown}, but no session in it: {error}"
+                )),
+                append_text: Some(created.note(
+                    &self.repo_path,
+                    Some(format!("No session was created in it: {error}")),
+                )),
+                ..PluginTuiSurfaceOutcome::default()
+            },
+        })
+    }
+
+    /// Close the surface. A running creation is not interrupted, so say that it goes on.
+    fn cancel(&self) -> PluginTuiAction {
+        let status = match &self.creation {
+            Creation::Idle => return PluginTuiAction::Close { outcome: None },
+            Creation::Worktree => {
+                "the worktree is still being created; no session will use it".to_owned()
+            }
+            Creation::Session(created) => format!(
+                "created worktree {}; its new session is not opened",
+                display(&created.path, &self.repo_path)
+            ),
+        };
+        close(PluginTuiSurfaceOutcome {
+            status: Some(status),
+            ..PluginTuiSurfaceOutcome::default()
+        })
     }
 
     fn is_selectable(&self) -> bool {
@@ -737,19 +908,19 @@ impl WorktreeCommandSurface {
         ) && !self.worktrees.is_empty()
     }
 
-    fn activate_selected(&mut self) -> bcode_plugin_sdk::tui::PluginTuiAction {
+    fn activate_selected(&mut self) -> PluginTuiAction {
         match self.id {
             "command.work-tree.remove" => self.remove_selected(),
             "command.work-tree.attach" => self.attach_selected(),
-            _ => bcode_plugin_sdk::tui::PluginTuiAction::Close { outcome: None },
+            _ => PluginTuiAction::Close { outcome: None },
         }
     }
 
-    fn attach_selected(&self) -> bcode_plugin_sdk::tui::PluginTuiAction {
+    fn attach_selected(&self) -> PluginTuiAction {
         let Some(worktree) = self.worktrees.get(self.selected) else {
-            return bcode_plugin_sdk::tui::PluginTuiAction::None;
+            return PluginTuiAction::None;
         };
-        bcode_plugin_sdk::tui::PluginTuiAction::Close {
+        PluginTuiAction::Close {
             outcome: Some(serde_json::json!({
                 "status": format!("attaching worktree {}", display(&worktree.path, &self.repo_path)),
                 "append_text": format!("Attaching session to worktree: {}", display(&worktree.path, &self.repo_path)),
@@ -758,16 +929,16 @@ impl WorktreeCommandSurface {
         }
     }
 
-    fn remove_selected(&mut self) -> bcode_plugin_sdk::tui::PluginTuiAction {
+    fn remove_selected(&mut self) -> PluginTuiAction {
         let Some(worktree) = self.worktrees.get(self.selected) else {
-            return bcode_plugin_sdk::tui::PluginTuiAction::None;
+            return PluginTuiAction::None;
         };
         if worktree.is_main {
             self.status = Some("refusing to remove main worktree".to_string());
-            return bcode_plugin_sdk::tui::PluginTuiAction::Redraw;
+            return PluginTuiAction::Redraw;
         }
         match bcode_worktree::remove_worktree(&self.repo_path, &worktree.path, false) {
-            Ok(response) => bcode_plugin_sdk::tui::PluginTuiAction::Close {
+            Ok(response) => PluginTuiAction::Close {
                 outcome: Some(serde_json::json!({
                     "status": format!("removed worktree {}", display(&response.path, &self.repo_path)),
                     "append_text": format!("Removed worktree: {}", display(&response.path, &self.repo_path)),
@@ -775,10 +946,32 @@ impl WorktreeCommandSurface {
             },
             Err(error) => {
                 self.status = Some(format!("worktree remove failed: {error}"));
-                bcode_plugin_sdk::tui::PluginTuiAction::Redraw
+                PluginTuiAction::Redraw
             }
         }
     }
+}
+
+fn close(outcome: PluginTuiSurfaceOutcome) -> PluginTuiAction {
+    PluginTuiAction::Close {
+        outcome: serde_json::to_value(outcome).ok(),
+    }
+}
+
+/// Create the worktree with the configuration that applies at `repo_path`.
+fn create_configured_worktree(
+    request: &WorktreeCreateRequest,
+    repo_path: &std::path::Path,
+) -> Result<CreatedWorktree, String> {
+    let config_paths = bcode_config::default_config_paths_from(repo_path);
+    let config = bcode_config::load_config_from_paths(&config_paths)
+        .map_err(|error| format!("worktree config unavailable: {error}"))?;
+    bcode_worktree::create_worktree(&config, request, repo_path)
+        .map(|response| CreatedWorktree {
+            path: response.path,
+            warnings: response.warnings,
+        })
+        .map_err(|error| format!("worktree create failed: {error}"))
 }
 
 fn worktree_surface_state(
@@ -791,10 +984,8 @@ fn worktree_surface_state(
             let mut lines = match surface_kind {
                 "command.work-tree.attach" => vec!["Select a worktree to attach:".to_string()],
                 "command.work-tree.remove" => vec!["Select a worktree to remove:".to_string()],
-                "command.work-tree.createSession" => vec![
-                    "Enter worktree name, then press Enter to create.".to_string(),
-                    "Backspace edits · Esc/q cancels".to_string(),
-                ],
+                // The footer names the keys as they are bound.
+                CREATE_SURFACE => vec!["Name the new worktree.".to_string()],
                 _ => vec!["Worktree command surface".to_string()],
             };
             lines.extend(worktrees.iter().map(|worktree| {
@@ -970,6 +1161,9 @@ mod tests {
             create_input: TextInputState::new(TextEditBuffer::from_text("")),
             input_area: Rect::new(0, 0, 0, 0),
             session_id: None,
+            creation: Creation::Idle,
+            inbound: Arc::default(),
+            open_session: Arc::new(open_daemon_session),
         };
         let area = Rect::new(0, 0, 18, 8);
         let mut buffer = bmux_tui::buffer::Buffer::empty(area);
@@ -994,6 +1188,170 @@ mod tests {
         );
         assert!(surface.list_area.width <= area.width);
         assert!(surface.list_area.height <= area.height);
+    }
+
+    /// Runs tasks at once, so a poll after each step sees its result.
+    struct InlineHost(bcode_plugin_sdk::tui::keymap::KeymapRegistry);
+    impl PluginTuiHost for InlineHost {
+        fn spawn(&self, task: bcode_plugin_sdk::tui::PluginTask) {
+            futures::executor::block_on(task);
+        }
+        fn spawn_blocking(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+            task();
+        }
+        fn request_redraw(&self) {}
+        fn keymap_action(&self, scope: &str, stroke: bmux_keyboard::KeyStroke) -> Option<String> {
+            self.0.action_for_key(scope, stroke).map(str::to_owned)
+        }
+        fn keymap_is_overridden(&self, scope: &str, stroke: bmux_keyboard::KeyStroke) -> bool {
+            self.0.is_overridden_key(scope, stroke)
+        }
+    }
+
+    fn inline_host() -> InlineHost {
+        InlineHost(
+            bcode_plugin_sdk::tui::keymap::controls::resolve_registry(
+                worktree_tui_registry().keymap_actions().iter().cloned(),
+                std::collections::BTreeMap::new(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn key(name: &str) -> Event {
+        Event::Key(bmux_keyboard::parse_key_stroke(name).unwrap())
+    }
+
+    fn create_surface(
+        repo_path: &std::path::Path,
+        name: &str,
+        session_id: Option<SessionId>,
+        open_session: OpenSession,
+    ) -> WorktreeCommandSurface {
+        WorktreeCommandSurface {
+            hints: Vec::new(),
+            id: CREATE_SURFACE,
+            title: "Create",
+            repo_path: repo_path.to_path_buf(),
+            lines: Vec::new(),
+            worktrees: Vec::new(),
+            selected: 0,
+            list_area: Rect::new(0, 0, 0, 0),
+            status: None,
+            create_name: name.to_owned(),
+            create_input: TextInputState::new(TextEditBuffer::from_text(name)),
+            input_area: Rect::new(0, 0, 0, 0),
+            session_id,
+            creation: Creation::Idle,
+            inbound: Arc::default(),
+            open_session,
+        }
+    }
+
+    fn outcome(action: PluginTuiAction) -> PluginTuiSurfaceOutcome {
+        let PluginTuiAction::Close {
+            outcome: Some(outcome),
+        } = action
+        else {
+            panic!("the surface closes with an outcome: {action:?}");
+        };
+        serde_json::from_value(outcome).unwrap()
+    }
+
+    #[test]
+    fn creating_without_a_session_opens_a_new_one_in_the_worktree() {
+        let repo = crate::tests::committed_repository();
+        let host = inline_host();
+        let created = SessionId::new();
+        let requested = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&requested);
+        let mut surface = create_surface(
+            repo.path(),
+            "修正",
+            None,
+            Arc::new(move |name, directory| {
+                *seen.lock().unwrap() = Some((name, directory));
+                Box::pin(std::future::ready(Ok(created)))
+            }),
+        );
+
+        assert_eq!(
+            surface.handle_event(&key("enter"), &host),
+            PluginTuiAction::Redraw
+        );
+        surface.handle_event(&key("x"), &host);
+        surface.handle_event(&Event::Paste("late".to_owned()), &host);
+        assert_eq!(surface.poll(&host), PluginTuiAction::Redraw);
+        let outcome = outcome(surface.poll(&host));
+
+        assert_eq!(outcome.open_session, Some(created));
+        let (note, _) = outcome.append_text.unwrap().into_parts();
+        assert!(note.starts_with("Created worktree: "), "{note}");
+        assert_eq!(outcome.set_session_working_directory, None);
+        let (name, directory) = requested.lock().unwrap().take().expect("session requested");
+        assert_eq!(name, "修正");
+        assert!(directory.join("README.md").is_file());
+        assert!(directory.parent().unwrap().ends_with(".bcode/worktrees"));
+    }
+
+    #[test]
+    fn creating_with_a_session_moves_it_and_creates_no_other() {
+        let repo = crate::tests::committed_repository();
+        let host = inline_host();
+        let mut surface = create_surface(
+            repo.path(),
+            "mine",
+            Some(SessionId::new()),
+            Arc::new(|_, _| panic!("no session is created")),
+        );
+
+        surface.handle_event(&key("enter"), &host);
+        let outcome = outcome(surface.poll(&host));
+
+        assert_eq!(outcome.open_session, None);
+        let directory = PathBuf::from(outcome.set_session_working_directory.unwrap());
+        assert!(directory.join("README.md").is_file());
+    }
+
+    #[test]
+    fn failures_are_told_and_leave_a_failed_name_to_edit() {
+        let repo = crate::tests::committed_repository();
+        let host = inline_host();
+        let refuse: OpenSession =
+            Arc::new(|_, _| Box::pin(std::future::ready(Err("daemon is away".to_owned()))));
+        let mut surface = create_surface(repo.path(), "taken", None, Arc::clone(&refuse));
+        surface.handle_event(&key("enter"), &host);
+        assert_eq!(surface.poll(&host), PluginTuiAction::Redraw);
+        let status = outcome(surface.poll(&host)).status.unwrap();
+        assert!(status.contains("daemon is away"), "{status}");
+        assert!(status.contains("taken"), "{status}");
+
+        let mut again = create_surface(repo.path(), "taken", None, refuse);
+        again.handle_event(&key("enter"), &host);
+        assert_eq!(again.poll(&host), PluginTuiAction::Redraw);
+        assert_eq!(again.creation, Creation::Idle);
+        assert!(again.status.unwrap().contains("worktree create failed"));
+    }
+
+    #[test]
+    fn q_types_into_the_name_and_escape_cancels() {
+        let host = inline_host();
+        let mut surface = create_surface(
+            std::path::Path::new("/tmp/repo"),
+            "",
+            None,
+            Arc::new(open_daemon_session),
+        );
+
+        assert_eq!(
+            surface.handle_event(&key("q"), &host),
+            PluginTuiAction::Redraw
+        );
+        assert_eq!(surface.create_name, "q");
+        assert_eq!(
+            surface.handle_event(&key("escape"), &host),
+            PluginTuiAction::Close { outcome: None }
+        );
     }
 
     #[test]

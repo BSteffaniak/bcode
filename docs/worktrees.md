@@ -79,7 +79,8 @@ when a commit there is on no branch or tag, unless you pass `--force`.
 The command palette includes:
 
 * `List Worktrees`
-* `Create Session Worktree`
+* `Create Session Worktree` moves the current session into the new worktree. From a draft without a
+  session, it opens a new session there.
 * `Attach Worktree`
 * `Remove Worktree`
 
