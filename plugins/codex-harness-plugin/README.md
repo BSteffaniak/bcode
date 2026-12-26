@@ -49,6 +49,25 @@ A present instance entry must match the generic instance exactly (executable, na
 `bcode.codex` provider, native or vault custody); otherwise every operation fails closed.
 Absent entries keep the legacy behavior of using the generic instance alone.
 
+The generic instance is not declared here. Add it through Setup, or declare it under
+[`plugins.config."bcode.harness"`](../harness-plugin/README.md#external-instance-configuration),
+using the same instance ID:
+
+```toml
+[plugins.config."bcode.harness"]
+enabled = true
+
+[plugins.config."bcode.harness".instances.codex]
+enabled = true
+
+[plugins.config."bcode.harness".instances.codex.instance]
+instance_id = "codex"
+plugin_id = "bcode.codex-harness"
+executable = "/etc/profiles/per-user/me/bin/codex"
+config_namespace = "/home/me/.codex"   # CODEX_HOME
+auth = { provider_id = "bcode.codex", profile = "native", credential_namespace = "/home/me/.codex", custody = "native_managed" }
+```
+
 ### Setup discovery
 
 `discover_candidates` searches absolute `PATH` entries for `codex` (relative and duplicate
