@@ -287,7 +287,9 @@ impl WorkflowClient {
         .await
     }
 
-    /// What the agents of the run a start would launch will likely ask about. Read-only.
+    /// What the agents of the run a start would launch will likely ask about.
+    ///
+    /// Starts nothing, but stores the definition as a start does.
     ///
     /// # Errors
     ///
