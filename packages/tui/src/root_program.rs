@@ -406,6 +406,8 @@ enum RootTimer {
     TranscriptV2,
     /// Inbox summary poll for the attention indicator and notifications.
     InboxPoll,
+    /// Background jobs view reads.
+    JobsPoll,
     SelectionClear(u64),
 }
 
@@ -425,6 +427,7 @@ impl RootTimer {
             Self::ThemeReload => "bcode.theme_reload",
             Self::TranscriptV2 => "bcode.transcript_v2",
             Self::InboxPoll => "bcode.inbox_poll",
+            Self::JobsPoll => "bcode.jobs_poll",
             Self::SelectionClear(_) => unreachable!("selection timer handled above"),
         })
     }
@@ -2925,6 +2928,18 @@ impl BcodeRuntimeModel {
                 if self.loop_state.foreground() == Some(super::foreground::Foreground::Streaming) {
                     return super::invalidation::UiInvalidation::None;
                 }
+                if self.loop_state.foreground() == Some(super::foreground::Foreground::Jobs) {
+                    return if self.loop_state.handle_jobs_dialog_key(
+                        &mut self.chat,
+                        stroke,
+                        self.settings.keymap(),
+                        Instant::now(),
+                    ) {
+                        super::invalidation::UiInvalidation::Structural
+                    } else {
+                        super::invalidation::UiInvalidation::None
+                    };
+                }
                 match self.loop_state.handle_timeline_dialog_key(
                     &mut self.chat,
                     stroke,
@@ -3178,6 +3193,24 @@ impl BcodeRuntimeModel {
                     } else {
                         super::invalidation::UiInvalidation::None
                     };
+                }
+                if self.loop_state.foreground() == Some(super::foreground::Foreground::Jobs) {
+                    let hit_id = super::mouse_flow::mouse_hit_id(&self.committed_hits, mouse);
+                    return if self.loop_state.handle_jobs_dialog_mouse(
+                        &mut self.chat,
+                        hit_id.as_deref(),
+                        mouse,
+                        Instant::now(),
+                    ) {
+                        super::invalidation::UiInvalidation::Structural
+                    } else {
+                        super::invalidation::UiInvalidation::None
+                    };
+                }
+                if self.opens_jobs(mouse) {
+                    self.loop_state
+                        .open_jobs_dialog(&mut self.chat, Instant::now());
+                    return super::invalidation::UiInvalidation::Structural;
                 }
                 if let Some(damage) = self.route_transcript_input(&Event::Mouse(mouse)) {
                     return damage;
@@ -3679,6 +3712,14 @@ impl BcodeRuntimeModel {
         true
     }
 
+    /// Whether `mouse` presses the status text of a turn that waits for background jobs.
+    fn opens_jobs(&self, mouse: bmux_tui::event::MouseEvent) -> bool {
+        mouse.kind == bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left)
+            && !self.loop_state.modal_foreground()
+            && super::mouse_flow::mouse_hit_id(&self.committed_hits, mouse).as_deref()
+                == Some(super::jobs_dialog::STATUS_HIT_ID)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn apply_root_command_action(&mut self, request: super::chat_loop::CommandDispatchRequest) {
         let managed = self.chat.app.managed_execution_session().is_some();
@@ -3755,6 +3796,9 @@ impl BcodeRuntimeModel {
                         &mut self.loop_state,
                     );
                 }
+                "jobs.open" => self
+                    .loop_state
+                    .open_jobs_dialog(&mut self.chat, Instant::now()),
                 "streaming.configure" => {
                     self.loop_state.open_streaming_configurator(&mut self.chat);
                 }
@@ -4129,6 +4173,7 @@ impl BcodeRuntimeModel {
                 RootTimer::InboxPoll,
                 self.chat.app.attention().next_poll_at(),
             ),
+            (RootTimer::JobsPoll, self.loop_state.next_jobs_poll_at()),
             (
                 RootTimer::TranscriptV2,
                 match (
@@ -4347,6 +4392,7 @@ impl BcodeRuntimeModel {
                 }
                 super::invalidation::UiInvalidation::None
             }
+            "bcode.jobs_poll" => self.loop_state.poll_jobs(&mut self.chat, now),
             "bcode.transcript_v2" => {
                 let now = self.transcript_host.now();
                 self.transcript_host.advance(now);
@@ -6157,6 +6203,7 @@ fn managed_host_route(route: &str) -> bool {
             | "profile.select"
             | "model.select"
             | "streaming.configure"
+            | "jobs.open"
             | "help"
     )
 }
@@ -6343,6 +6390,8 @@ pub enum BcodeRuntimeScreen {
     Thinking,
     /// Timeline navigation overlay.
     Timeline,
+    /// Background jobs view.
+    Jobs,
     /// Theme selection overlay.
     Theme,
     /// Streaming presentation configurator.
@@ -6374,6 +6423,10 @@ mod tests {
 
     mod child_follow_up_tests {
         include!("child_follow_up_tests.rs");
+    }
+
+    mod jobs_root_tests {
+        include!("jobs_root_tests.rs");
     }
 
     fn assert_runtime_message_is_send<T: Send + 'static>() {}

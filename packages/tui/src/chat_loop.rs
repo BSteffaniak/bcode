@@ -447,6 +447,7 @@ pub struct ChatLoopState {
     streaming_configurator: Option<super::streaming_configurator::StreamingConfiguratorState>,
     timeline_dialog: Option<super::timeline_dialog::TimelineDialogState>,
     milestone_requests: super::timeline_dialog::MilestonePageRequests,
+    jobs_dialog: Option<super::jobs_dialog::JobsDialogState>,
     plugin_surface: Option<RootPluginSurface>,
     parent_plugin_surfaces: Vec<RootPluginSurface>,
     /// The origin session of the root surface that closed last, until the chat returns to it.
@@ -562,6 +563,7 @@ impl ChatLoopState {
             streaming_configurator: None,
             timeline_dialog: None,
             milestone_requests: super::timeline_dialog::MilestonePageRequests::default(),
+            jobs_dialog: None,
             plugin_surface: None,
             parent_plugin_surfaces: Vec::new(),
             closed_surface_origin: None,
@@ -638,6 +640,7 @@ impl ChatLoopState {
         self.cancel_appearance_picker(chat);
         self.timeline_dialog = None;
         self.milestone_requests.cancel();
+        self.jobs_dialog = None;
         self.model_switcher = None;
         self.auth_pool_picker = None;
         self.skill_picker = None;
@@ -2138,6 +2141,123 @@ impl ChatLoopState {
         }
     }
 
+    /// Open the background jobs view of the viewed session.
+    pub fn open_jobs_dialog(&mut self, chat: &mut ActiveChat, now: Instant) {
+        let Some(session_id) = chat.viewing_session_id() else {
+            chat.app.set_status("No active session".to_owned());
+            return;
+        };
+        self.jobs_dialog = Some(super::jobs_dialog::JobsDialogState::new(session_id, now));
+        chat.app.set_status("background jobs".to_owned());
+    }
+
+    /// When the jobs view reads next; `None` without one, or while a read is under way.
+    pub fn next_jobs_poll_at(&self) -> Option<Instant> {
+        self.jobs_dialog
+            .as_ref()
+            .and_then(super::jobs_dialog::JobsDialogState::next_poll_at)
+    }
+
+    /// Start a due read of the jobs view, or close it when another session is viewed.
+    pub fn poll_jobs(
+        &mut self,
+        chat: &mut ActiveChat,
+        now: Instant,
+    ) -> super::invalidation::UiInvalidation {
+        use super::invalidation::UiInvalidation;
+        let Some(dialog) = self.jobs_dialog.as_mut() else {
+            return UiInvalidation::None;
+        };
+        if chat.viewing_session_id() != Some(dialog.session_id()) {
+            self.jobs_dialog = None;
+            return UiInvalidation::Structural;
+        }
+        if dialog.next_poll_at().is_some_and(|due| due <= now) {
+            let request = dialog.begin_request();
+            chat.replace_effect(TuiEffect::LoadBackgroundJobs { request });
+        }
+        UiInvalidation::None
+    }
+
+    /// Handle one key of the jobs view. Returns whether the view changed.
+    pub fn handle_jobs_dialog_key(
+        &mut self,
+        chat: &mut ActiveChat,
+        stroke: KeyStroke,
+        keymap: &super::keymap::BmuxKeyMap,
+        now: Instant,
+    ) -> bool {
+        let Some(dialog) = self.jobs_dialog.as_mut() else {
+            return false;
+        };
+        let outcome = dialog.handle_key(stroke, keymap, now);
+        self.apply_jobs_outcome(chat, outcome)
+    }
+
+    /// Handle one mouse event of the jobs view, with the region it hit in the committed frame.
+    /// Returns whether the view changed.
+    pub fn handle_jobs_dialog_mouse(
+        &mut self,
+        chat: &mut ActiveChat,
+        hit_id: Option<&str>,
+        mouse: bmux_tui::event::MouseEvent,
+        now: Instant,
+    ) -> bool {
+        let Some(dialog) = self.jobs_dialog.as_mut() else {
+            return false;
+        };
+        if dialog.handle_log_mouse(&Event::Mouse(mouse), now) {
+            return true;
+        }
+        let (bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left), Some(hit)) =
+            (mouse.kind, hit_id)
+        else {
+            return false;
+        };
+        let outcome = dialog.handle_click(hit, now);
+        self.apply_jobs_outcome(chat, outcome)
+    }
+
+    fn apply_jobs_outcome(
+        &mut self,
+        chat: &mut ActiveChat,
+        outcome: super::jobs_dialog::JobsOutcome,
+    ) -> bool {
+        use super::jobs_dialog::JobsOutcome;
+        let Some(session_id) = self
+            .jobs_dialog
+            .as_ref()
+            .map(super::jobs_dialog::JobsDialogState::session_id)
+        else {
+            return false;
+        };
+        match outcome {
+            JobsOutcome::Handled => {}
+            JobsOutcome::Close => {
+                self.jobs_dialog = None;
+                chat.app.set_status("background jobs closed".to_owned());
+            }
+            JobsOutcome::Stop(job) => {
+                chat.start_effect(TuiEffect::StopBackgroundJob { session_id, job });
+            }
+            JobsOutcome::Leave(job) => {
+                chat.start_effect(TuiEffect::LeaveBackgroundJobRunning { session_id, job });
+            }
+            JobsOutcome::Ignored => return false,
+        }
+        true
+    }
+
+    /// The jobs view when it shows `session_id`.
+    fn jobs_dialog_of(
+        &mut self,
+        session_id: bcode_session_models::SessionId,
+    ) -> Option<&mut super::jobs_dialog::JobsDialogState> {
+        self.jobs_dialog
+            .as_mut()
+            .filter(|dialog| dialog.session_id() == session_id)
+    }
+
     pub fn handle_timeline_dialog_key(
         &mut self,
         chat: &mut ActiveChat,
@@ -2620,6 +2740,7 @@ impl ChatLoopState {
             ),
             (self.streaming_configurator.is_some(), Foreground::Streaming),
             (self.timeline_dialog.is_some(), Foreground::Timeline),
+            (self.jobs_dialog.is_some(), Foreground::Jobs),
             (self.thinking_dialog.is_some(), Foreground::Thinking),
             (self.appearance_picker.is_some(), Foreground::Appearance),
             (self.palette.is_some(), Foreground::Commands),
@@ -2652,6 +2773,7 @@ impl ChatLoopState {
             Foreground::Permission => "permission",
             Foreground::Streaming => "streaming_configurator",
             Foreground::Timeline => "timeline",
+            Foreground::Jobs => super::jobs_dialog::KEYMAP_SCOPE,
             Foreground::Thinking => "thinking_dialog",
             Foreground::Appearance => super::appearance_picker::APPEARANCE_PICKER_SCOPE,
             Foreground::Commands => "command_palette",
@@ -3230,6 +3352,7 @@ impl ChatLoopState {
             Some(Foreground::Permission) => BcodeRuntimeScreen::Permission,
             Some(Foreground::Streaming) => BcodeRuntimeScreen::Streaming,
             Some(Foreground::Timeline) => BcodeRuntimeScreen::Timeline,
+            Some(Foreground::Jobs) => BcodeRuntimeScreen::Jobs,
             Some(Foreground::Thinking) => BcodeRuntimeScreen::Thinking,
             Some(Foreground::Appearance) => BcodeRuntimeScreen::Theme,
             Some(Foreground::Commands) => BcodeRuntimeScreen::CommandPalette,
@@ -4416,6 +4539,34 @@ pub fn apply_effect_result_with_frontend(
             }
             Err(error) => report_nonfatal_client_error(chat, "Skill details unavailable", &error),
         },
+        TuiEffectResult::BackgroundJobsLoaded { request, result } => {
+            if let Some(dialog) = &mut loop_state.jobs_dialog {
+                let _current = dialog.accept(&request, result, Instant::now());
+            }
+        }
+        TuiEffectResult::BackgroundJobStopped {
+            session_id,
+            job,
+            result,
+        } => {
+            // The status says it too, since the view may have been closed meanwhile.
+            chat.app
+                .set_status(loop_state.jobs_dialog_of(session_id).map_or_else(
+                    || super::jobs_dialog::stop_text(&job, &result),
+                    |dialog| dialog.accept_stop(&job, &result, Instant::now()),
+                ));
+        }
+        TuiEffectResult::BackgroundJobLeftRunning {
+            session_id,
+            job,
+            result,
+        } => {
+            chat.app
+                .set_status(loop_state.jobs_dialog_of(session_id).map_or_else(
+                    || super::jobs_dialog::leave_text(&job, &result),
+                    |dialog| dialog.accept_leave(&job, &result, Instant::now()),
+                ));
+        }
         TuiEffectResult::MilestonesLoaded { request, result } => {
             if loop_state.milestone_requests.accept(
                 request,
@@ -5488,6 +5639,7 @@ fn apply_root_slash_command_outcome(
         SlashCommandOutcome::PermissionBypass(request) => {
             super::permission_bypass::request(&mut loop_state.bypass, chat, request);
         }
+        SlashCommandOutcome::OpenJobs => loop_state.open_jobs_dialog(chat, Instant::now()),
         SlashCommandOutcome::OpenTimeline => {
             loop_state.milestone_requests.cancel();
             chat.app.retry_older_input_history();
@@ -7141,6 +7293,11 @@ fn paint_foreground(
         timeline_dialog_render::render_timeline_dialog_with_keymap(
             dialog, frame, &theme, &effective,
         );
+    }
+    if let Some(dialog) = &mut loop_state.jobs_dialog
+        && foreground == Some(super::foreground::Foreground::Jobs)
+    {
+        super::jobs_dialog_render::render_jobs_dialog(dialog, frame, &theme, &effective);
     }
     if let Some(picker) = &mut loop_state.session_picker
         && foreground == Some(super::foreground::Foreground::Sessions)

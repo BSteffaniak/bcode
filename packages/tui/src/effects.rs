@@ -1512,6 +1512,25 @@ pub enum TuiEffect {
         /// Initially focused setting.
         focus: super::thinking_dialog::ThinkingDialogFocus,
     },
+    /// Read the session's background jobs and part of one job's log.
+    LoadBackgroundJobs {
+        /// What to read; its answer names it.
+        request: super::jobs_dialog::JobsRequest,
+    },
+    /// Stop a background job for the user.
+    StopBackgroundJob {
+        /// Session that owns the job.
+        session_id: SessionId,
+        /// The job.
+        job: super::jobs_dialog::NamedJob,
+    },
+    /// Let the session's turn end while a background job runs on.
+    LeaveBackgroundJobRunning {
+        /// Session that owns the job.
+        session_id: SessionId,
+        /// The job.
+        job: super::jobs_dialog::NamedJob,
+    },
     /// Load one bounded canonical milestone page for timeline navigation.
     LoadMilestones {
         request: super::timeline_dialog::MilestonePageRequest,
@@ -2018,6 +2037,31 @@ pub enum TuiEffectResult {
         /// Loaded model status.
         result: Result<bcode_model::SessionModelStatus, ClientError>,
     },
+    /// Background jobs were read.
+    BackgroundJobsLoaded {
+        /// The request this answers.
+        request: super::jobs_dialog::JobsRequest,
+        /// The jobs and part of a log.
+        result: Result<super::jobs_dialog::JobsSnapshot, ClientError>,
+    },
+    /// A request to stop a background job was answered.
+    BackgroundJobStopped {
+        /// Session that owns the job.
+        session_id: SessionId,
+        /// The job.
+        job: super::jobs_dialog::NamedJob,
+        /// The job afterwards.
+        result: Result<bcode_session_models::BackgroundJobStop, ClientError>,
+    },
+    /// A request to let the turn end beside a background job was answered.
+    BackgroundJobLeftRunning {
+        /// Session that owns the job.
+        session_id: SessionId,
+        /// The job.
+        job: super::jobs_dialog::NamedJob,
+        /// Daemon response.
+        result: Result<(), ClientError>,
+    },
     /// Canonical milestones loaded without generation.
     MilestonesLoaded {
         /// Exact terminal-only request identity.
@@ -2252,6 +2296,15 @@ impl TuiEffectResult {
             Self::SubmitMessage { result, .. } => DaemonObservation::from_client_result(result),
             Self::CompactContext { result, .. } => DaemonObservation::from_client_result(result),
             Self::CancelRuntimeWork { result, .. } => DaemonObservation::from_client_result(result),
+            Self::BackgroundJobsLoaded { result, .. } => {
+                DaemonObservation::from_client_result(result)
+            }
+            Self::BackgroundJobStopped { result, .. } => {
+                DaemonObservation::from_client_result(result)
+            }
+            Self::BackgroundJobLeftRunning { result, .. } => {
+                DaemonObservation::from_client_result(result)
+            }
             Self::AttachWorktree { result, .. } => DaemonObservation::from_client_result(result),
             Self::CreateWorktree { result, .. } => DaemonObservation::from_client_result(result),
             Self::CancelTurn { result, .. } | Self::PermissionResolved { result, .. } => {
@@ -2440,6 +2493,9 @@ enum EffectKey {
     PermissionMode(SessionId),
     AppendPresentationNote(SessionId, String),
     CancelRuntimeWork(SessionId),
+    BackgroundJobs,
+    StopBackgroundJob(SessionId, bcode_session_models::BackgroundJobRef),
+    LeaveBackgroundJobRunning(SessionId, bcode_session_models::BackgroundJobRef),
     CompactContext(SessionId),
     AttachWorktree(SessionId),
     CreateWorktree,
@@ -2835,6 +2891,22 @@ impl TuiEffect {
                 before,
                 result: Err(client_error),
             },
+            Self::LoadBackgroundJobs { request } => TuiEffectResult::BackgroundJobsLoaded {
+                request,
+                result: Err(client_error),
+            },
+            Self::StopBackgroundJob { session_id, job } => TuiEffectResult::BackgroundJobStopped {
+                session_id,
+                job,
+                result: Err(client_error),
+            },
+            Self::LeaveBackgroundJobRunning { session_id, job } => {
+                TuiEffectResult::BackgroundJobLeftRunning {
+                    session_id,
+                    job,
+                    result: Err(client_error),
+                }
+            }
             Self::InvokePluginCommand { plugin_id, .. } => TuiEffectResult::PluginCommandInvoked {
                 plugin_id,
                 result: Err(client_error.into()),
@@ -2890,6 +2962,8 @@ impl TuiEffect {
             | Self::PermissionMode { .. }
             | Self::AppendPresentationNote { .. }
             | Self::CancelRuntimeWork { .. }
+            | Self::StopBackgroundJob { .. }
+            | Self::LeaveBackgroundJobRunning { .. }
             | Self::CompactContext { .. }
             | Self::AttachWorktree { .. }
             | Self::CreateWorktree { .. }
@@ -2947,9 +3021,32 @@ impl TuiEffect {
             | Self::LoadThinkingDialog { .. }
             | Self::LoadMilestones { .. }
             | Self::LoadInputHistory { .. }
+            | Self::LoadBackgroundJobs { .. }
             | Self::LoadTranscriptV2History { .. } => EffectDaemonIntent::Background,
         }
     }
+}
+
+/// Read the list, then the requested part of a log, so that a finished log is known to be whole.
+async fn read_background_jobs(
+    client: &BcodeClient,
+    request: &super::jobs_dialog::JobsRequest,
+) -> Result<super::jobs_dialog::JobsSnapshot, ClientError> {
+    let list = client.list_background_jobs(request.session_id).await?;
+    let output = match &request.read {
+        Some((job, offset)) => Some(
+            client
+                .read_background_job(bcode_session_models::BackgroundJobReadRequest {
+                    session_id: request.session_id,
+                    job: job.clone(),
+                    offset: *offset,
+                    max_bytes: super::jobs_dialog::READ_BYTES,
+                })
+                .await,
+        ),
+        None => None,
+    };
+    Ok(super::jobs_dialog::JobsSnapshot { list, output })
 }
 
 type OrderedPresentationEffects = BTreeMap<SessionId, VecDeque<ScheduledEffect>>;
@@ -3325,6 +3422,14 @@ impl TuiEffect {
             Self::LoadThinkingDialog { .. } => EffectKey::ThinkingDialog,
             Self::LoadMilestones { .. } => EffectKey::TimelineJump,
             Self::LoadInputHistory { .. } => EffectKey::InputHistory,
+            Self::LoadBackgroundJobs { .. } => EffectKey::BackgroundJobs,
+            // One for each job: a request about one job never displaces that about another.
+            Self::StopBackgroundJob { session_id, job } => {
+                EffectKey::StopBackgroundJob(*session_id, job.job.clone())
+            }
+            Self::LeaveBackgroundJobRunning { session_id, job } => {
+                EffectKey::LeaveBackgroundJobRunning(*session_id, job.job.clone())
+            }
             Self::InvokePluginCommand {
                 plugin_id,
                 command_id,
@@ -3397,6 +3502,10 @@ impl TuiEffect {
                 | Self::WaitSearchIndexing { .. }
                 | Self::LoadMilestones { .. }
                 | Self::LoadInputHistory { .. }
+                // Bcode's tools own the jobs, also those a native agent started through them.
+                | Self::LoadBackgroundJobs { .. }
+                | Self::StopBackgroundJob { .. }
+                | Self::LeaveBackgroundJobRunning { .. }
                 | Self::OpenXray { .. }
                 | Self::LoadAgentCatalog
                 // The session's permission bypass is daemon-held; for a managed session the
@@ -4188,6 +4297,26 @@ impl TuiEffect {
                     .session_input_history_before(session_id, before)
                     .await,
             },
+            Self::LoadBackgroundJobs { request } => {
+                let result = read_background_jobs(&client, &request).await;
+                TuiEffectResult::BackgroundJobsLoaded { request, result }
+            }
+            Self::StopBackgroundJob { session_id, job } => TuiEffectResult::BackgroundJobStopped {
+                session_id,
+                result: client
+                    .stop_background_job(session_id, job.job.clone())
+                    .await,
+                job,
+            },
+            Self::LeaveBackgroundJobRunning { session_id, job } => {
+                TuiEffectResult::BackgroundJobLeftRunning {
+                    session_id,
+                    result: client
+                        .leave_background_job_running(session_id, job.job.clone())
+                        .await,
+                    job,
+                }
+            }
             Self::LoadMilestones { request } => TuiEffectResult::MilestonesLoaded {
                 request,
                 result: client

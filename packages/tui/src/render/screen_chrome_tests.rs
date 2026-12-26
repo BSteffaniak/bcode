@@ -472,3 +472,78 @@ fn focused_monitor_hides_composer_cursor_and_occludes_only_covered_hits() {
     assert!(visible.all(|hit| hit.area.intersection(layout.monitor).is_empty()));
     drop(app);
 }
+
+#[test]
+fn only_the_painted_text_about_background_jobs_opens_them() {
+    let frame = |edit: fn(&mut TuiChrome), width: u16, queue_unavailable: bool| {
+        let mut app = app_with(edit);
+        app.set_activity_for_test(ActivityState::RuntimeWork {
+            detail: "waiting for 建物, 2 background jobs…".to_owned(),
+        });
+        if queue_unavailable {
+            app.set_submission_queue_unavailable();
+        }
+        let area = Rect::new(0, 0, width, 20);
+        prepare_frame(&mut app, area).expect("layout");
+        let mut buffer = Buffer::empty(area);
+        let mut frame = Frame::new(&mut buffer);
+        render(&mut app, &mut PaintCx::new(&mut frame));
+        let hit = frame
+            .hits()
+            .regions()
+            .iter()
+            .find(|hit| hit.id.as_str() == crate::jobs_dialog::STATUS_HIT_ID)
+            .map(|hit| hit.area);
+        drop(app);
+        hit.map(|hit| {
+            assert_eq!(hit.intersection(area), hit);
+            let mut text = String::new();
+            for x in hit.x..hit.right() {
+                let cell = buffer
+                    .get(bmux_tui::geometry::Point::new(x, hit.y))
+                    .expect("cell");
+                if !cell.is_wide_continuation() {
+                    text.push_str(&cell.symbol);
+                }
+            }
+            text
+        })
+    };
+    let line: fn(&mut TuiChrome) = |chrome| {
+        chrome.activity.placement = ActivityPlacement::Line;
+        chrome.activity.verbs = ChromeList::new::<&str>(&[]).expect("no verbs");
+        chrome.activity.shimmer = true;
+    };
+    let status: fn(&mut TuiChrome) = |chrome| {
+        chrome.activity.placement = ActivityPlacement::Status;
+        chrome.status.indent = 2;
+    };
+
+    let text = frame(status, 120, false).expect("a target");
+    assert!(
+        text.contains("waiting for 建物, 2 background jobs…"),
+        "{text:?}"
+    );
+    assert!(!text.contains("  "), "nothing beside it: {text:?}");
+    let text = frame(line, 120, false).expect("a target");
+    assert!(
+        text.starts_with("waiting for 建物, 2 background jobs…"),
+        "{text:?}"
+    );
+    assert!(!text.ends_with(' '), "nothing beside it: {text:?}");
+    for edit in [status, line] {
+        for width in 1..60 {
+            if let Some(text) = frame(edit, width, false) {
+                assert!(text.contains("background job"), "width {width}: {text:?}");
+            }
+        }
+    }
+
+    // Other text in its place is no target.
+    assert_eq!(frame(status, 120, true), None);
+    let verb = |chrome: &mut TuiChrome| {
+        chrome.activity.placement = ActivityPlacement::Line;
+        chrome.activity.verbs = ChromeList::new(&["Mulling"]).expect("verbs");
+    };
+    assert_eq!(frame(verb, 120, false), None);
+}

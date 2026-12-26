@@ -72,6 +72,8 @@ mod child_follow_up;
 pub(crate) mod composer_interaction;
 pub(crate) mod composer_interaction_render;
 mod interactive_history;
+pub(crate) mod jobs_dialog;
+pub(crate) mod jobs_dialog_render;
 pub(crate) mod managed_controls;
 pub(crate) mod managed_flow;
 #[cfg(test)]

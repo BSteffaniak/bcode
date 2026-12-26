@@ -11,12 +11,13 @@ mod issues;
 /// Scopes of the host in which a key can run a plugin's command. A plugin action that is declared
 /// in another host scope is never run and is reported when it is bound, except in
 /// `composer_interaction`, whose screen acts on plugin actions itself.
-pub const PLUGIN_COMMAND_SCOPES: [&str; 21] = [
+pub const PLUGIN_COMMAND_SCOPES: [&str; 22] = [
     "appearance_picker",
     "auth_pool_picker",
     "chat",
     "child_follow_up",
     "command_palette",
+    "jobs",
     "model_switcher",
     "monitor",
     "permission",
@@ -556,10 +557,10 @@ fn control_defaults<'a>(scope: &str, id: &str, defaults: Vec<&'a str>) -> Option
         defaults = vec!["y", "shift+y"];
     }
 
-    if matches!(scope, "appearance_picker" | "timeline") && id == "tui.control.up" {
+    if matches!(scope, "appearance_picker" | "timeline" | "jobs") && id == "tui.control.up" {
         defaults.push("k");
     }
-    if matches!(scope, "appearance_picker" | "timeline") && id == "tui.control.down" {
+    if matches!(scope, "appearance_picker" | "timeline" | "jobs") && id == "tui.control.down" {
         defaults.push("j");
     }
     if scope == "appearance_picker" && id == "tui.control.left" {
@@ -640,6 +641,7 @@ fn register_control_actions(
         "worktree_picker",
         "appearance_picker",
         "timeline",
+        "jobs",
         "slash_palette",
         "command_palette",
         "thinking_dialog",
@@ -700,6 +702,21 @@ fn register_control_actions(
         registry.register(KeymapAction {
             id: id.into(),
             scope: "timeline".into(),
+            description: description.into(),
+            defaults: vec![key.into()],
+        })?;
+    }
+    for (id, description, key) in [
+        ("tui.jobs.stop", "Stop the selected background job", "s"),
+        (
+            "tui.jobs.leaveRunning",
+            "Let the turn end while the selected job runs on",
+            "l",
+        ),
+    ] {
+        registry.register(KeymapAction {
+            id: id.into(),
+            scope: "jobs".into(),
             description: description.into(),
             defaults: vec![key.into()],
         })?;

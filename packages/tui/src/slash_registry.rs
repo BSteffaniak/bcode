@@ -35,6 +35,7 @@ pub enum BuiltinCommandId {
     Skill,
     Thinking,
     Timeline,
+    Jobs,
     Stop,
     CancelRuntime,
     Runtime,
@@ -375,6 +376,11 @@ const BUILTIN_COMMANDS: &[BuiltinCommandSpec] = &[
         id: BuiltinCommandId::Timeline,
         names: &["timeline"],
         completions: &[completion!("/timeline", "Browse user messages")],
+    },
+    BuiltinCommandSpec {
+        id: BuiltinCommandId::Jobs,
+        names: &["jobs"],
+        completions: &[completion!("/jobs", "See, follow and stop background jobs")],
     },
     BuiltinCommandSpec {
         id: BuiltinCommandId::Stop,

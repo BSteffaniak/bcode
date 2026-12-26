@@ -793,8 +793,7 @@ pub fn render_prepared_damage_with(
     }
     if !layout.activity.is_empty() && intersects(layout.activity) {
         frame.fill(LocalRect::terminal(layout.activity), " ", canvas);
-        let line = activity_line(app, &theme, std::time::Instant::now());
-        frame.write_line(LocalRect::terminal(layout.activity), &line);
+        render_activity(app, layout.activity, frame, &theme);
     }
     if let Some(confirmation) = &app.queue_recovery.confirmation {
         let text = format!(
@@ -1225,6 +1224,50 @@ fn monitor_overlay(body: Rect, expanded: bool) -> Rect {
     centered(body, bmux_tui::geometry::Size::new(width, height))
 }
 
+/// Where `line`, painted into `area`, says in its spans `shown` that the turn waits for background
+/// jobs; `None` when the part that fits does not say so.
+fn jobs_text_area(
+    app: &BmuxApp,
+    area: Rect,
+    line: &Line,
+    shown: std::ops::Range<usize>,
+) -> Option<Rect> {
+    let waits = matches!(
+        app.activity(),
+        ActivityState::RuntimeWork { detail }
+            if bcode_session_models::waits_for_background_jobs(detail)
+    );
+    let before = line.spans.get(..shown.start)?.iter().map(Span::width).sum();
+    let text = Line::from_spans(line.spans.get(shown)?.to_vec())
+        .viewport(0, usize::from(area.width).saturating_sub(before));
+    if !waits || !bcode_session_models::names_background_jobs(&text.plain_text()) {
+        return None;
+    }
+    Some(Rect::new(
+        area.x.saturating_add(u16::try_from(before).ok()?),
+        area.y,
+        u16::try_from(text.width()).ok()?,
+        1,
+    ))
+}
+
+/// The text that says that the turn waits for background jobs opens them.
+fn push_jobs_hit(area: Option<Rect>, frame: &mut PaintCx<'_, '_>) {
+    if let Some(area) = area.filter(|area| !area.is_empty()) {
+        frame.push_hit(
+            HitRegion::new(crate::jobs_dialog::STATUS_HIT_ID, area).role(HitRole::Action),
+        );
+    }
+}
+
+fn render_activity(app: &BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, theme: &TuiTheme) {
+    let line = activity_line(app, theme, std::time::Instant::now());
+    frame.write_line(LocalRect::terminal(area), &line);
+    // The spinner and the space after it are not part of the text.
+    let text = 2..line.spans.len();
+    push_jobs_hit(jobs_text_area(app, area, &line, text), frame);
+}
+
 fn render_status(
     app: &BmuxApp,
     area: Rect,
@@ -1255,7 +1298,17 @@ fn render_status(
         area.height,
     );
     let spans = statusline_spans(app, usize::from(area.width), theme, position);
-    frame.write_line(LocalRect::terminal(area), &Line::from_spans(spans));
+    let line = Line::from_spans(spans);
+    frame.write_line(LocalRect::terminal(area), &line);
+    // A narrow line keeps the end of the activity's text behind an ellipsis.
+    let label = foreground_label(app);
+    let shown = line.spans.iter().position(|span| {
+        let text = span.content.strip_prefix('…').unwrap_or(&span.content);
+        bcode_session_models::names_background_jobs(text) && label.ends_with(text)
+    });
+    if let Some(shown) = shown {
+        push_jobs_hit(jobs_text_area(app, area, &line, shown..shown + 1), frame);
+    }
 }
 
 fn queue_status_height(app: &BmuxApp, width: u16) -> u16 {

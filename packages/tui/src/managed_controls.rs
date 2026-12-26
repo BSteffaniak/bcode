@@ -66,6 +66,7 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         | BuiltinCommandId::Appearance
         | BuiltinCommandId::Streaming
         | BuiltinCommandId::Timeline
+        | BuiltinCommandId::Jobs
         | BuiltinCommandId::Exit
         // The daemon holds the session's bypass and applies it by answering native approvals.
         | BuiltinCommandId::Yolo => ManagedCommandSupport::Host,

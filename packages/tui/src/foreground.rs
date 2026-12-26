@@ -36,6 +36,7 @@ pub enum Foreground {
     Permission,
     Streaming,
     Timeline,
+    Jobs,
     Thinking,
     Appearance,
     Commands,

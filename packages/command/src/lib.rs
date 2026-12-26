@@ -575,6 +575,12 @@ pub fn bundled_host_palette_commands() -> Vec<CommandContribution> {
             "Compare raw provider chunks and tune smoothed presentation",
             "streaming",
         ),
+        CommandContribution::host_palette(
+            "jobs.open",
+            "Background Jobs",
+            "See, follow and stop the session's background jobs",
+            "session",
+        ),
         CommandContribution::host_palette("help", "Help", "Show TUI help", "help"),
         CommandContribution::host_palette(
             "session.rename",

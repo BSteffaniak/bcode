@@ -42,6 +42,8 @@ pub enum SlashCommandOutcome {
     ManagedConfigure(bcode_harness_models::HarnessSessionSetting),
     /// Open timeline message browser.
     OpenTimeline,
+    /// Open the background jobs view.
+    OpenJobs,
     /// Leave the application, exactly like the exit key on an empty composer.
     Exit,
     /// Refresh pending permissions and open the existing review dialog.
@@ -1100,6 +1102,7 @@ async fn execute_builtin(
             .await
         }
         BuiltinCommandId::Timeline => Ok(SlashCommandOutcome::OpenTimeline),
+        BuiltinCommandId::Jobs => Ok(SlashCommandOutcome::OpenJobs),
         BuiltinCommandId::Stop => {
             let Some(session_id) = session_id else {
                 return Ok(SlashCommandOutcome::Handled(
