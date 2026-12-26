@@ -2,8 +2,8 @@
 //!
 //! The contract, its validation and its frames are `bcode_plugin_sdk::managed_session`. These
 //! carriers only move frames over the dedicated `Request::ManagedSession` route: they never log
-//! a frame, their `Debug` shows only the operation, and each zeroizes its frame on drop because
-//! authentication frames carry sensitive material.
+//! a frame, their `Debug` omits it (a request's shows only the operation), and each zeroizes
+//! its frame on drop because authentication frames carry sensitive material.
 use bcode_plugin_sdk::TypedServiceEndpoint;
 use bcode_plugin_sdk::managed_session::{self, CallOperation, InvalidFrame, ManagedSessionCall};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

@@ -92,7 +92,9 @@ impl LocalIpcListener {
 
 const FRAME_LEN_BYTES: usize = 4;
 
-/// Maximum accepted encoded envelope payload size.
+/// Maximum encoded envelope size accepted in one physical frame.
+///
+/// Larger logical envelopes are split into chunk frames.
 pub const MAX_FRAME_PAYLOAD_SIZE: usize = 1_048_576;
 
 const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
@@ -387,8 +389,10 @@ pub enum EnvelopeKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub version: ProtocolVersion,
+    /// Correlates a response with its request; [`event_envelope`] uses zero.
     pub request_id: u64,
     pub kind: EnvelopeKind,
+    /// The encoded [`Request`], [`Response`] or [`Event`], according to `kind`.
     pub payload: Vec<u8>,
 }
 
@@ -421,9 +425,13 @@ pub struct XrayOriginGrantRequest {
 pub struct XrayEndpointInfo {
     pub endpoint_id: String,
     pub session_id: SessionId,
+    /// HTTP base URL of the diagnostic listener.
     pub endpoint: String,
+    /// Private file holding the bearer credential; omitted from `Debug` output.
     pub credential_file: PathBuf,
+    /// Whether the capability was opened with deep capture.
     pub deep_capture: bool,
+    /// X-ray schema version the endpoint serves.
     pub schema_version: u16,
 }
 
@@ -451,7 +459,9 @@ pub const SESSION_BULK_MIGRATION_CONFIRMATION: &str = "migrate-supported-session
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionBulkMigrationMode {
+    /// Classify the selected sessions without migrating any.
     Inventory,
+    /// Also migrate those that require it; needs [`SESSION_BULK_MIGRATION_CONFIRMATION`].
     Migrate,
 }
 
@@ -459,12 +469,16 @@ pub enum SessionBulkMigrationMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionBulkMigrationStartRequest {
     pub mode: SessionBulkMigrationMode,
+    /// Sessions to consider; empty considers the whole catalog.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub session_ids: BTreeSet<SessionId>,
+    /// Inclusive lower bound on the session's last update time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_timestamp_ms: Option<u64>,
+    /// Inclusive upper bound on the session's last update time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_timestamp_ms: Option<u64>,
+    /// Must equal [`SESSION_BULK_MIGRATION_CONFIRMATION`] in `Migrate` mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
 }
@@ -475,7 +489,9 @@ pub struct SessionBulkMigrationStartRequest {
 pub enum SessionBulkMigrationState {
     Running,
     CancellationRequested,
+    /// Finished with no blocked or failed sessions.
     Completed,
+    /// Finished, but some sessions were blocked or failed.
     NeedsAttention,
     Cancelled,
 }
@@ -494,16 +510,24 @@ pub struct SessionBulkMigrationOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionBulkMigrationOperationStatus {
     pub operation_id: String,
+    /// Increases with each status change; used to wait for a newer snapshot.
     pub revision: u64,
     pub state: SessionBulkMigrationState,
     pub mode: SessionBulkMigrationMode,
+    /// Sessions found to require migration, in either mode.
     pub selected: u64,
+    /// Sessions processed, whether or not they required migration.
     pub visited: u64,
+    /// Selected sessions that ended ready.
     pub migrated: u64,
+    /// Sessions that were owner-blocked or temporarily locked.
     pub blocked: u64,
+    /// Sessions needing repair, of an incompatible format, or missing.
     pub failed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_session_id: Option<SessionId>,
+    /// Results for selected and non-ready sessions, truncated at
+    /// [`MAX_SESSION_BULK_MIGRATION_OUTCOMES`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outcomes: Vec<SessionBulkMigrationOutcome>,
 }
@@ -543,6 +567,7 @@ pub enum SessionCompatibilityAction {
 /// Exclusive cursor for compatibility inventory pagination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCompatibilityCursor {
+    /// Last update time of the last session on the previous page.
     pub updated_at_ms: u64,
     pub session_id: SessionId,
 }
@@ -550,14 +575,18 @@ pub struct SessionCompatibilityCursor {
 /// Bounded compatibility inventory request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCompatibilityInventoryRequest {
+    /// Sessions to consider; empty considers the whole catalog.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub session_ids: BTreeSet<SessionId>,
+    /// Inclusive lower bound on the session's last update time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_timestamp_ms: Option<u64>,
+    /// Inclusive upper bound on the session's last update time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_timestamp_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<SessionCompatibilityCursor>,
+    /// Page size, from 1 through [`MAX_SESSION_COMPATIBILITY_INVENTORY_ENTRIES`].
     pub limit: usize,
 }
 
@@ -569,8 +598,11 @@ pub struct SessionCompatibilityEntry {
     pub category: SessionCompatibilityCategory,
     pub action: SessionCompatibilityAction,
     pub retryable: bool,
+    /// Storage writer epoch of the session, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_writer_epoch: Option<u32>,
+    /// A non-current event schema version found in the session, when reported; for an
+    /// unsupported future event kind, that event's schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_historical_event_schema: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -654,6 +686,7 @@ pub enum Request {
         request: Box<ManagedSessionRequest>,
     },
     Hello {
+        /// Client name, optionally followed by attributes; see [`hello_client_name_parts`].
         client_name: String,
         #[serde(default)]
         runtime_context: Option<ClientRuntimeContext>,
@@ -675,9 +708,12 @@ pub enum Request {
     },
     RuntimeQuiescence {
         expected_instance: RuntimeInstanceIdentity,
+        /// Previous observation; when supplied, wait for one that differs from it.
         after: Option<RuntimeQuiescence>,
+        /// Longest time to wait for a change; the daemon caps it at 30 seconds.
         wait_ms: u32,
     },
+    /// Stop only if this blocker-free observation still holds.
     StopQuiescentRuntime {
         expected: RuntimeQuiescence,
     },
@@ -1002,6 +1038,7 @@ pub enum Request {
         operation: String,
         payload: Vec<u8>,
     },
+    /// Invoke a service by interface alone, through its unique provider or the host.
     CallPluginService {
         interface_id: String,
         operation: String,
@@ -1045,6 +1082,7 @@ pub enum Request {
         session_id: SessionId,
         operation_id: SessionOpenOperationId,
         after_revision: u64,
+        /// The daemon caps the wait at 5 seconds.
         timeout_ms: u64,
     },
     ImportExternalSession {
@@ -1116,7 +1154,6 @@ pub enum Request {
     ComposerDraft {
         scope: ComposerDraftScope,
     },
-    /// Open a connection-owned bounded semantic session observation.
     /// Open a bounded non-owning activity and child-window watch.
     OpenSessionActivityWatch {
         scope: bcode_session_models::SessionActivityWatchScope,
@@ -1129,6 +1166,7 @@ pub enum Request {
     CloseSessionActivityWatch {
         handle: bcode_session_models::SessionActivityWatchHandle,
     },
+    /// Open a connection-owned bounded semantic session observation.
     OpenSessionObservation {
         request: bcode_session_models::observation::SessionObservationRequest,
     },
@@ -1242,7 +1280,6 @@ pub enum Request {
     },
     /// Approved connections with their current local status.
     ExternalAuthStatus,
-    /// List portable auth-pool status.
     /// Registered providers and explicitly owned lifecycle accounts.
     AccountLifecycleCatalog,
     /// Review local effects before any mutation or optional remote revocation.
@@ -1255,8 +1292,8 @@ pub enum Request {
     ExecuteAccountLifecycle {
         plan_id: String,
     },
+    /// List portable auth-pool status.
     AuthPoolList,
-    /// Persist or clear an interactive preferred auth-pool profile.
     /// Read account-first next-turn routing in the session configuration.
     AccountRouting {
         session_id: SessionId,
@@ -1276,6 +1313,7 @@ pub enum Request {
         session_id: SessionId,
         request: bcode_provider_auth_models::RenameAccountRequest,
     },
+    /// Persist or clear an interactive preferred auth-pool profile.
     SetAuthPoolPreference {
         pool: String,
         #[serde(default)]
@@ -1366,6 +1404,7 @@ pub enum Request {
     SessionBulkMigrationWait {
         operation_id: String,
         after_revision: u64,
+        /// The daemon caps the wait at 30 seconds.
         timeout_ms: u64,
     },
     /// Request cooperative cancellation between per-session migration units.
@@ -1441,6 +1480,7 @@ pub enum Request {
     /// Explicit maintenance; never called from discovery or activity reads.
     ReconcileSessionChildren {
         parent_id: SessionId,
+        /// Must be `true`; the daemon rejects the request otherwise (there is no dry run).
         apply: bool,
     },
     /// Read a content-free ephemeral progress marker without acquiring session ownership.
@@ -1819,6 +1859,7 @@ fn default_metrics_report_box() -> Box<bcode_metrics::MetricsReport> {
 /// Exact runtime identity, independent of an endpoint or process identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInstanceIdentity {
+    /// The daemon's per-process [`DaemonStatus::instance_id`].
     pub instance_id: String,
     pub artifact_id: String,
     pub state_location_id: String,
@@ -1853,6 +1894,8 @@ pub struct RuntimeIdleBlocker {
 pub struct RuntimeQuiescence {
     pub version: u32,
     pub instance: RuntimeInstanceIdentity,
+    /// Daemon's work-admission generation when observed; a stop based on an outdated
+    /// one is refused.
     pub admission_generation: u64,
     pub blockers: Vec<RuntimeIdleBlocker>,
 }
@@ -2364,11 +2407,11 @@ pub enum ResponsePayload {
         session_id: SessionId,
         outcome: SessionOwnershipReleaseOutcome,
     },
-    /// Current disposable advisory labels, absent after eviction or daemon restart.
     /// Codec-safe portable snapshot; absence is unknown after restart/eviction/legacy execution.
     TurnJudgementObservation {
         observation_json: Option<String>,
     },
+    /// Current disposable advisory labels, absent after eviction or daemon restart.
     SessionCategorization {
         categorization: Option<bcode_session_models::SessionCategorization>,
     },
@@ -2902,6 +2945,7 @@ pub enum CodecError {
     Serialize(#[source] bmux_codec::Error),
     #[error("deserialization failed: {0}")]
     Deserialize(#[source] bmux_codec::Error),
+    /// Not produced by this crate's codec functions.
     #[error("event conversion failed: {0}")]
     EventConversion(String),
     #[error("unsupported protocol version {actual}; expected {expected}")]
@@ -2962,7 +3006,6 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
     encode_positional(value)
 }
 
-/// Encode a request with the Bcode wire codec.
 #[cfg(test)]
 mod scoped_permission_wire_tests {
     use super::*;
@@ -3079,7 +3122,7 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, CodecError> {
 ///
 /// # Errors
 ///
-/// Returns an error when deserialization or domain conversion fails.
+/// Returns an error when deserialization fails.
 pub fn decode_response(bytes: &[u8]) -> Result<Response, CodecError> {
     decode_typed_stable(bytes)
 }
@@ -3088,7 +3131,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response, CodecError> {
 ///
 /// # Errors
 ///
-/// Returns an error when deserialization or domain conversion fails.
+/// Returns an error when deserialization fails.
 pub fn decode_event(bytes: &[u8]) -> Result<Event, CodecError> {
     decode_typed_stable(bytes)
 }
@@ -3277,7 +3320,8 @@ fn encode_envelope_frame(envelope: &Envelope) -> Result<Vec<u8>, CodecError> {
 ///
 /// # Errors
 ///
-/// Returns an error when reading, reassembly, or deserialization fails.
+/// Returns an error when reading, reassembly, decompression, or deserialization fails,
+/// or when a frame is oversized or has an unsupported protocol version.
 pub async fn recv_envelope<R>(reader: &mut R) -> Result<Envelope, CodecError>
 where
     R: AsyncRead + Unpin,
@@ -3567,6 +3611,10 @@ pub fn endpoint_from_env_value(value: &str) -> Result<IpcEndpoint, serde_json::E
 }
 
 /// Return the daemon namespace for this produced artifact and IPC protocol version.
+///
+/// # Panics
+///
+/// Panics when [`ArtifactId::current`] does.
 #[must_use]
 pub fn daemon_namespace() -> String {
     daemon_namespace_for(&ArtifactId::current())
@@ -3603,6 +3651,14 @@ pub fn state_location_id() -> String {
 }
 
 /// Return the default local IPC endpoint.
+///
+/// A valid [`BCODE_IPC_ENDPOINT_ENV`] override takes precedence, as does `BCODE_SOCKET`
+/// for the Unix socket path. Both are ignored when [`BCODE_IPC_ENDPOINT_NAMESPACE_ENV`]
+/// names another namespace, or is unset in a daemon process (`BCODE_DAEMON_LOG` set).
+///
+/// # Panics
+///
+/// Panics when [`ArtifactId::current`] does.
 #[must_use]
 pub fn default_endpoint() -> IpcEndpoint {
     let endpoint_override_allowed = endpoint_override_allowed_for_current_process();
