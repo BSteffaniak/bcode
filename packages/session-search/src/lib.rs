@@ -810,7 +810,7 @@ pub struct SessionSearchPlanPolicy {
     /// it is `true`; provider discovery alone is never authorization.
     #[serde(default)]
     pub allow_remote: bool,
-    /// Deadline for each selected provider, bounded again by the request's overall deadline.
+    /// Deadline for each selected provider; one above the request's overall deadline is rejected.
     pub per_provider_deadline_ms: u64,
 }
 
@@ -1723,6 +1723,7 @@ pub struct RemoveSessionSearchRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeSessionSearchRequest {
     pub provider_id: String,
+    /// Exact token defined by the provider for this operation.
     pub confirmation: String,
 }
 
@@ -1733,6 +1734,7 @@ pub struct PurgeSessionSearchRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebuildSessionSearchRequest {
     pub provider_id: String,
+    /// Exact token defined by the provider for this operation.
     pub confirmation: String,
 }
 
