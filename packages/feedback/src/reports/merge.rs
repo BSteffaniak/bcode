@@ -2,11 +2,16 @@
 //!
 //! A merge moves the loser's attached occurrences and its notes to the survivor, links the
 //! loser to the survivor as a duplicate, and sets the loser [`FeedbackStatus::Merged`]. The
-//! merge row records the loser's previous status and which notes moved, so undoing it moves
-//! exactly those occurrences and notes back. Occurrences keep their own session, so an item may
+//! merge row records the loser's previous status and which notes moved.
+//!
+//! Every entry has a home, the item it was recorded on: an occurrence's is the item its report
+//! was settled on, a note's the loser of the first merge that moved it. An entry is always held
+//! by the item its home was merged into, directly or through further merges. Undoing the merge
+//! of an item therefore moves back the entries whose home is that item or an item still merged
+//! into it, wherever later merges took them. Occurrences keep their own session, so an item may
 //! hold two occurrences from one session after a merge.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_feedback_models::{
     Actor, ClearRegressionRequest, DetachOccurrenceRequest, FeedbackChange, FeedbackId,
@@ -18,8 +23,8 @@ use switchy_database::{Database, DatabaseValue, TransactionMode};
 
 use super::queue::{REVIEW, learn};
 use super::{
-    ALIASES, DISTINCT, MERGES, OCCURRENCES, REPORTS, filter, json, read_report, recount,
-    report_from_row, scored_json,
+    ALIASES, DISTINCT, MERGES, OCCURRENCES, REPORTS, filter, item_status, json, read_report,
+    recount, report_from_row, scored_json,
 };
 use crate::database::block_on;
 use crate::dedup::Outcome;
@@ -27,6 +32,9 @@ use crate::{
     EVENTS, FeedbackStore, FeedbackStoreError, actor_name, decode, int, log, optional_text,
     optional_unsigned, text, unsigned,
 };
+
+/// Most ids named in one statement.
+const IDS_PER_STATEMENT: usize = 500;
 
 impl FeedbackStore {
     /// Merge `loser` into `survivor`, as `actor`. Returns the survivor.
@@ -36,6 +44,7 @@ impl FeedbackStore {
     ///   status is not known to this build.
     /// * [`FeedbackStoreError::Forbidden`] when either item is merged already, or an agent
     ///   merges away an item a person verified or dismissed.
+    /// * [`FeedbackStoreError::Conflict`] when either item's status changed since it was read.
     /// * [`FeedbackStoreError::NotFound`], or a database error.
     pub fn merge(
         &self,
@@ -62,6 +71,7 @@ impl FeedbackStore {
                 .iter()
                 .map(|row| unsigned(row, "id"))
                 .collect::<Result<Vec<_>, _>>()?;
+            unchanged(&*tx, &[&survivor_item, &loser]).await?;
             let merge = tx
                 .insert(MERGES)
                 .value("survivor", int(request.survivor.0)?)
@@ -84,7 +94,12 @@ impl FeedbackStore {
                 .await?;
             let merge = unsigned(&merge, "id")?;
             let moved = move_to_survivor(&*tx, loser.id, request.survivor, merge, &notes).await?;
-            mark_merged(&*tx, loser.id, request.survivor, actor, now_ms).await?;
+            let linked = mark_merged(&*tx, loser.id, request.survivor, actor, now_ms).await?;
+            tx.update(MERGES)
+                .where_eq("id", int(merge)?)
+                .value("added_link", i64::from(linked))
+                .execute(&*tx)
+                .await?;
             log(
                 &*tx,
                 loser.id,
@@ -139,6 +154,10 @@ impl FeedbackStore {
     /// Undo the latest merge of `item`, as `actor`: its occurrences and notes move back and its
     /// previous status returns. Returns the restored item. The request's reason is not recorded.
     ///
+    /// Merges can be undone in any order. When the survivor was itself merged away since, the
+    /// entries come back from the item that holds them now. Entries of items still merged into
+    /// `item` come back with it.
+    ///
     /// # Errors
     /// * [`FeedbackStoreError::Forbidden`] when the item is not merged or no merge of it is
     ///   recorded.
@@ -175,25 +194,12 @@ impl FeedbackStore {
                 ))?;
             let id = unsigned(&merge, "id")?;
             let survivor = FeedbackId(unsigned(&merge, "survivor")?);
+            // The survivor may have been merged on since; the entries are where that ended.
+            let holder = super::survivor(&*tx, item.id).await?;
+            let absorbed = Absorbed::read(&*tx, item.id).await?;
+            restore_occurrences(&*tx, &absorbed, holder).await?;
             let notes: Vec<u64> = decode(&text(&merge, "moved_notes_json")?)?;
-            tx.update(OCCURRENCES)
-                .where_eq("merge_id", int(id)?)
-                .value("item_id", int(item.id.0)?)
-                .value("moved_from", DatabaseValue::Null)
-                .value("merge_id", DatabaseValue::Null)
-                .execute(&*tx)
-                .await?;
-            if !notes.is_empty() {
-                let ids = notes
-                    .iter()
-                    .map(|id| int(*id))
-                    .collect::<Result<Vec<_>, _>>()?;
-                tx.update(EVENTS)
-                    .filter(Box::new(where_in("id", ids)))
-                    .value("item_id", int(item.id.0)?)
-                    .execute(&*tx)
-                    .await?;
-            }
+            restore_notes(&*tx, &absorbed, id, &notes).await?;
             tx.update("feedback_items")
                 .where_eq("id", int(item.id.0)?)
                 .value("status", text(&merge, "previous_status")?)
@@ -206,12 +212,15 @@ impl FeedbackStore {
                 .value("updated_at_ms", int(now_ms)?)
                 .execute(&*tx)
                 .await?;
-            tx.delete("feedback_links")
-                .where_eq("from_id", int(item.id.0)?)
-                .where_eq("to_id", int(survivor.0)?)
-                .where_eq("kind", "duplicate")
-                .execute(&*tx)
-                .await?;
+            // Older merges do not say whether they added the link; they are taken to have.
+            if optional_unsigned(&merge, "added_link")? != Some(0) {
+                tx.delete("feedback_links")
+                    .where_eq("from_id", int(item.id.0)?)
+                    .where_eq("to_id", int(survivor.0)?)
+                    .where_eq("kind", "duplicate")
+                    .execute(&*tx)
+                    .await?;
+            }
             // Forget the aliases the merge taught.
             for report in tx
                 .select(REPORTS)
@@ -231,7 +240,11 @@ impl FeedbackStore {
                 .value("undone_at_ms", int(now_ms)?)
                 .execute(&*tx)
                 .await?;
-            for (on, other) in [(item.id, survivor), (survivor, item.id)] {
+            let mut told = vec![(item.id, survivor), (survivor, item.id)];
+            if holder != survivor {
+                told.push((holder, item.id));
+            }
+            for (on, other) in told {
                 log(
                     &*tx,
                     on,
@@ -242,7 +255,7 @@ impl FeedbackStore {
                 .await?;
             }
             recount(&*tx, item.id).await?;
-            recount(&*tx, survivor).await?;
+            recount(&*tx, holder).await?;
             tx.commit().await?;
             Ok::<_, FeedbackStoreError>(())
         })?;
@@ -404,28 +417,152 @@ async fn move_to_survivor(
         .execute(db)
         .await?
         .len();
-    if !notes.is_empty() {
+    move_notes(db, notes, survivor).await?;
+    Ok(moved)
+}
+
+/// An item whose merge is being undone, with the items still merged into it.
+struct Absorbed {
+    item: FeedbackId,
+    /// Each item merged into `item`, directly or through others, with the item directly below
+    /// `item` on its way there and that one's merge.
+    under: BTreeMap<FeedbackId, (FeedbackId, u64)>,
+}
+
+impl Absorbed {
+    async fn read(db: &dyn Database, item: FeedbackId) -> Result<Self, FeedbackStoreError> {
+        let mut absorbed = Self {
+            item,
+            under: BTreeMap::new(),
+        };
+        let mut open = vec![item];
+        while let Some(parent) = open.pop() {
+            for row in db
+                .select(MERGES)
+                .columns(&["id", "loser"])
+                .where_eq("survivor", int(parent.0)?)
+                .where_eq("undone_at_ms", DatabaseValue::Null)
+                .execute(db)
+                .await?
+            {
+                let loser = FeedbackId(unsigned(&row, "loser")?);
+                let through = match absorbed.under.get(&parent) {
+                    Some(through) => *through,
+                    None => (loser, unsigned(&row, "id")?),
+                };
+                if loser != item && absorbed.under.insert(loser, through).is_none() {
+                    open.push(loser);
+                }
+            }
+        }
+        Ok(absorbed)
+    }
+
+    fn holds(&self, home: FeedbackId) -> bool {
+        home == self.item || self.under.contains_key(&home)
+    }
+}
+
+/// Move the occurrences whose home `absorbed` holds from `holder` back to its item.
+async fn restore_occurrences(
+    db: &dyn Database,
+    absorbed: &Absorbed,
+    holder: FeedbackId,
+) -> Result<(), FeedbackStoreError> {
+    for home in std::iter::once(absorbed.item).chain(absorbed.under.keys().copied()) {
+        let reports = db
+            .select(REPORTS)
+            .columns(&["id"])
+            .where_eq("item_id", int(home.0)?)
+            .execute(db)
+            .await?
+            .iter()
+            .map(|row| unsigned(row, "id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (moved_from, merge) = match absorbed.under.get(&home) {
+            Some((from, merge)) => (int(from.0)?, int(*merge)?),
+            None => (DatabaseValue::Null, DatabaseValue::Null),
+        };
+        for reports in reports.chunks(IDS_PER_STATEMENT) {
+            let ids = reports
+                .iter()
+                .map(|id| int(*id))
+                .collect::<Result<Vec<_>, _>>()?;
+            db.update(OCCURRENCES)
+                .where_eq("item_id", int(holder.0)?)
+                .where_eq("detached_at_ms", DatabaseValue::Null)
+                .filter(Box::new(where_in("report_id", ids)))
+                .value("item_id", int(absorbed.item.0)?)
+                .value("moved_from", moved_from.clone())
+                .value("merge_id", merge.clone())
+                .execute(db)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Move the notes merge `merge` moved back to the item of `absorbed`, except those an undone
+/// earlier merge has already returned to their home.
+async fn restore_notes(
+    db: &dyn Database,
+    absorbed: &Absorbed,
+    merge: u64,
+    notes: &[u64],
+) -> Result<(), FeedbackStoreError> {
+    if notes.is_empty() {
+        return Ok(());
+    }
+    let mut homes: BTreeMap<u64, FeedbackId> = BTreeMap::new();
+    for row in db
+        .select(MERGES)
+        .columns(&["loser", "moved_notes_json"])
+        .where_lte("id", int(merge)?)
+        .sort("id", SortDirection::Asc)
+        .execute(db)
+        .await?
+    {
+        let loser = FeedbackId(unsigned(&row, "loser")?);
+        for note in decode::<Vec<u64>>(&text(&row, "moved_notes_json")?)? {
+            homes.entry(note).or_insert(loser);
+        }
+    }
+    let returned: Vec<u64> = notes
+        .iter()
+        .copied()
+        .filter(|note| homes.get(note).is_some_and(|home| absorbed.holds(*home)))
+        .collect();
+    move_notes(db, &returned, absorbed.item).await
+}
+
+async fn move_notes(
+    db: &dyn Database,
+    notes: &[u64],
+    to: FeedbackId,
+) -> Result<(), FeedbackStoreError> {
+    for notes in notes.chunks(IDS_PER_STATEMENT) {
         let ids = notes
             .iter()
             .map(|id| int(*id))
             .collect::<Result<Vec<_>, _>>()?;
         db.update(EVENTS)
             .filter(Box::new(where_in("id", ids)))
-            .value("item_id", int(survivor.0)?)
+            .value("item_id", int(to.0)?)
             .execute(db)
             .await?;
     }
-    Ok(moved)
+    Ok(())
 }
 
-/// Set the loser merged into the survivor and link it as a duplicate.
+/// Set the loser merged into the survivor and link it as a duplicate; returns whether the link
+/// is new.
 async fn mark_merged(
     db: &dyn Database,
     loser: FeedbackId,
     survivor: FeedbackId,
     actor: Actor,
     now_ms: u64,
-) -> Result<(), FeedbackStoreError> {
+) -> Result<bool, FeedbackStoreError> {
     let change = StatusChange {
         by: actor,
         at_ms: now_ms,
@@ -441,13 +578,24 @@ async fn mark_merged(
         .value("updated_at_ms", int(now_ms)?)
         .execute(db)
         .await?;
-    db.insert("feedback_links")
+    let added = db
+        .insert("feedback_links")
         .value("from_id", int(loser.0)?)
         .value("to_id", int(survivor.0)?)
         .value("kind", "duplicate")
         .or_ignore()
         .execute_count(db)
         .await?;
+    Ok(added > 0)
+}
+
+/// Refuse when another process changed an item's status, as by a merge, since it was read.
+async fn unchanged(db: &dyn Database, items: &[&FeedbackItem]) -> Result<(), FeedbackStoreError> {
+    for item in items {
+        if item_status(db, item.id).await? != item.status {
+            return Err(FeedbackStoreError::Conflict(item.id));
+        }
+    }
     Ok(())
 }
 

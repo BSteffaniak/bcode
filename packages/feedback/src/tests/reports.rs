@@ -14,7 +14,7 @@ use switchy_database::query::FilterableQuery as _;
 use crate::database::block_on;
 use crate::{FeedbackStore, FeedbackStoreError};
 
-const POLICY: ReportPolicy = ReportPolicy {
+pub(super) const POLICY: ReportPolicy = ReportPolicy {
     max_new_per_session: 3,
     max_new_per_day: 20,
     attach_threshold: 850,
@@ -22,13 +22,18 @@ const POLICY: ReportPolicy = ReportPolicy {
     audit_sample: 0,
 };
 
-fn store() -> (tempfile::TempDir, FeedbackStore) {
+pub(super) fn store() -> (tempfile::TempDir, FeedbackStore) {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FeedbackStore::open_in_state_dir(dir.path()).expect("open store");
     (dir, store)
 }
 
-fn request(session: &str, title: &str, what: &str, hint: Option<&str>) -> ReportFeedbackRequest {
+pub(super) fn request(
+    session: &str,
+    title: &str,
+    what: &str,
+    hint: Option<&str>,
+) -> ReportFeedbackRequest {
     ReportFeedbackRequest {
         report: AgentReport {
             app: "bcode".into(),
@@ -50,7 +55,7 @@ fn request(session: &str, title: &str, what: &str, hint: Option<&str>) -> Report
     }
 }
 
-fn page_missing(session: &str) -> ReportFeedbackRequest {
+pub(super) fn page_missing(session: &str) -> ReportFeedbackRequest {
     request(
         session,
         "page_create was not offered",
@@ -59,7 +64,7 @@ fn page_missing(session: &str) -> ReportFeedbackRequest {
     )
 }
 
-fn confusing(session: &str, what: &str) -> ReportFeedbackRequest {
+pub(super) fn confusing(session: &str, what: &str) -> ReportFeedbackRequest {
     request(
         session,
         "page_list output is confusing",
@@ -68,11 +73,15 @@ fn confusing(session: &str, what: &str) -> ReportFeedbackRequest {
     )
 }
 
-fn report(store: &FeedbackStore, request: &ReportFeedbackRequest, now: u64) -> ReportReceipt {
+pub(super) fn report(
+    store: &FeedbackStore,
+    request: &ReportFeedbackRequest,
+    now: u64,
+) -> ReportReceipt {
     store.report(request, &POLICY, now).expect("report")
 }
 
-fn filed(store: &FeedbackStore, request: &ReportFeedbackRequest) -> FeedbackId {
+pub(super) fn filed(store: &FeedbackStore, request: &ReportFeedbackRequest) -> FeedbackId {
     let receipt = report(store, request, 1_000);
     assert_eq!(receipt.state, ReportState::Filed, "{receipt:?}");
     receipt.item.expect("item")
@@ -971,7 +980,7 @@ fn upgrading_a_copy_of_an_existing_store_keeps_every_item() {
     println!("upgraded a copy of {source}: {count} items read back");
 }
 
-fn lease(holder: &str) -> LeaseAdjudicationRequest {
+pub(super) fn lease(holder: &str) -> LeaseAdjudicationRequest {
     LeaseAdjudicationRequest {
         holder: holder.into(),
         lease_ms: 60_000,

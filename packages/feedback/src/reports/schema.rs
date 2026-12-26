@@ -38,6 +38,13 @@ const ITEM_COLUMNS: [(&str, DataType); 8] = [
     ("suspected_regression", DataType::BigInt),
 ];
 
+/// Columns added to this module's tables after they were first created, all nullable.
+const LATER_COLUMNS: [(&str, &str, DataType); 1] = [
+    // Whether the merge added the duplicate link, 0 when a person had linked the items before;
+    // absent on older merges, which reads as added.
+    (MERGES, "added_link", DataType::BigInt),
+];
+
 /// Add whatever is missing, inside the caller's transaction.
 ///
 /// # Errors
@@ -92,6 +99,14 @@ pub async fn upgrade(db: &dyn Database) -> Result<(), FeedbackStoreError> {
     }
     if !table_exists(db, MERGES, "table").await? {
         create_merges(db).await?;
+    }
+    for (table, name, data_type) in LATER_COLUMNS {
+        if !db.column_exists(table, name).await? {
+            alter_table(table)
+                .add_column(name.into(), data_type, true, None)
+                .execute(db)
+                .await?;
+        }
     }
     if !table_exists(db, COUNTERS, "table").await? {
         create_table(COUNTERS)
