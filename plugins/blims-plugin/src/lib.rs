@@ -83,13 +83,16 @@ pub struct CeoInboxRequest {
 pub struct WorkspaceRequest {
     /// Workspace or repository directory.
     pub working_directory: PathBuf,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Expected latest event id, preferred over the [`wire::CommandContext`]'s. Only pausing,
+    /// resuming and shutting down the company read it.
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
-    /// Optional correlation id for event-sourced commands.
+    /// Correlation id, preferred over the [`wire::CommandContext`]'s. Only pausing, resuming
+    /// and shutting down the company read it.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Causation id, preferred over the [`wire::CommandContext`]'s. Only pausing, resuming
+    /// and shutting down the company read it.
     #[serde(default)]
     pub causation_id: Option<String>,
 }
@@ -165,13 +168,13 @@ pub struct AgentRequest {
     pub working_directory: PathBuf,
     /// Agent id.
     pub agent_id: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -196,7 +199,8 @@ pub struct AgentMoveRequest {
     pub expected_latest_event_id: Option<i64>,
 }
 
-/// Request to update a Blims agent's mapped Bcode permissions.
+/// Request to update a Blims agent's mapped Bcode permissions. Each of the five policies must
+/// be `allow`, `ask` or `deny`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPermissionUpdateRequest {
     /// Workspace or repository directory.
@@ -215,13 +219,13 @@ pub struct AgentPermissionUpdateRequest {
     pub edit: String,
     /// External directory permission policy.
     pub external_directory: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -239,13 +243,13 @@ pub struct PermissionEscalationRequest {
     pub requested_policy: String,
     /// Escalation reason.
     pub reason: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -263,13 +267,13 @@ pub struct ConversationRecordRequest {
     pub session_id: String,
     /// Conversation summary.
     pub summary: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -279,7 +283,8 @@ pub struct ConversationRecordRequest {
 pub struct AgentHireRequest {
     /// Workspace or repository directory.
     pub working_directory: PathBuf,
-    /// New agent id.
+    /// New agent id. It is stored as a slug: lowercase ASCII letters and digits, joined by `-`.
+    /// An agent already stored under it is replaced.
     pub agent_id: String,
     /// Agent display name.
     pub name: String,
@@ -288,13 +293,13 @@ pub struct AgentHireRequest {
     /// Starting room id.
     #[serde(default = "default_agent_room")]
     pub room_id: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -312,13 +317,13 @@ pub struct AgentContractUpdateRequest {
     pub restrictions: String,
     /// Escalation text.
     pub escalation: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -354,13 +359,13 @@ pub struct InitiativeCreateRequest {
     /// Optional initiative priority. Lower numbers sort first.
     #[serde(default)]
     pub priority: Option<i64>,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -377,13 +382,13 @@ pub struct InitiativeGuidanceRequest {
     /// Guidance strength label.
     #[serde(default = "default_guidance_strength")]
     pub strength: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -398,13 +403,13 @@ pub struct GuidanceSetRequest {
     /// Guidance strength label.
     #[serde(default = "default_guidance_strength")]
     pub strength: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -423,7 +428,7 @@ pub struct InitiativePlanPromptRequest {
 pub struct EventListRequest {
     /// Workspace or repository directory.
     pub working_directory: PathBuf,
-    /// Maximum number of events to return.
+    /// Maximum number of events to return, newest first. At most 500 are returned.
     #[serde(default = "default_event_limit")]
     pub limit: u64,
 }
@@ -497,7 +502,8 @@ impl std::fmt::Display for BlimsOperationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BlimsCommand {
-    /// Refresh durable CEO dashboard projection data.
+    /// Read the CEO dashboard projection and record that it was refreshed. The projection
+    /// read is not stored.
     RefreshDashboard,
     /// Move the CEO/player avatar to a room.
     MovePlayer {
@@ -549,6 +555,7 @@ pub enum BlimsCommand {
         /// Message text.
         message: String,
     },
+    /// Advance the world as [`Self::TickWorld`] does. It runs during submission, not later.
     ScheduleCompanyTick {
         /// Caller tick id for deterministic event correlation.
         #[serde(default)]
@@ -557,10 +564,14 @@ pub enum BlimsCommand {
         #[serde(default)]
         now_ms: Option<i64>,
     },
+    /// Record a planning cycle for an agent and prepare its AI prompt, during submission. No AI
+    /// work is started.
     ScheduleAgentPlanning {
         /// Agent id.
         agent_id: String,
     },
+    /// Record a task's work as scheduled and prepare its AI prompt, during submission. No AI
+    /// work is started.
     ScheduleTaskWork {
         /// Task id.
         task_id: String,
@@ -624,7 +635,9 @@ pub struct CommandSubmitRequest {
     /// Optional Bcode session id associated with the command.
     #[serde(default)]
     pub session_id: Option<String>,
-    /// Expected latest event id for optimistic concurrency.
+    /// Expected latest event id for optimistic concurrency. It is checked before every event,
+    /// and a submission records several: when set, a matching id records the submission and
+    /// then fails with a conflict, leaving the operation queued.
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
     /// Typed command payload.
@@ -684,13 +697,15 @@ pub struct BlimsOperationSummary {
     pub priority: String,
     /// Current operation status.
     pub status: String,
-    /// Optional result event id.
+    /// Meant for the result's event id, but none is ever recorded: stored operations read back
+    /// as `Some(0)`.
     pub result_event_id: Option<i64>,
     /// Optional error text.
     pub error: String,
 }
 
-/// Request to claim the next queued operation for a worker.
+/// Request to claim the next operation for a worker: a queued one, or a running one whose
+/// lease has expired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationClaimNextRequest {
     /// Workspace or repository directory.
@@ -738,7 +753,7 @@ pub struct SchedulerTickRequest {
     pub working_directory: PathBuf,
     /// Worker id.
     pub worker_id: String,
-    /// Maximum operations to claim and run.
+    /// Maximum operations to claim and run. At most 25 are run.
     #[serde(default = "default_scheduler_tick_limit")]
     pub limit: u64,
     /// Lease duration in milliseconds.
@@ -828,13 +843,13 @@ pub struct DashboardProjection {
     pub tasks: Vec<TaskSummary>,
     /// Proposals awaiting or recording CEO attention.
     pub proposals: Vec<WorkProposalSummary>,
-    /// Non-code artifacts visible in CEO dashboard.
+    /// Artifacts of every kind, including proposal patches.
     pub artifacts: Vec<ArtifactSummary>,
     /// Active and historic CEO guidance rows.
     pub guidance: Vec<GuidanceSummary>,
     /// Latest event id at projection read time.
     pub latest_event_id: i64,
-    /// Latest dashboard refresh operation id if known.
+    /// Refresh operation that read this projection. The dashboard query leaves it unset.
     #[serde(default)]
     pub refreshed_by_operation_id: Option<String>,
 }
@@ -873,13 +888,13 @@ pub struct WorldMovePlayerRequest {
     pub working_directory: PathBuf,
     /// Destination room id.
     pub room_id: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -895,13 +910,15 @@ pub struct WorldTickRequest {
     /// Optional wall-clock milliseconds supplied by the frontend.
     #[serde(default)]
     pub now_ms: Option<i64>,
-    /// Optional correlation id for event-sourced commands.
+    /// Correlation id. When unset it is `world.tick:` followed by the tick id (`frontend-tick`
+    /// if that is unset too), whatever the [`wire::CommandContext`] names.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Causation id, preferred over the [`wire::CommandContext`]'s.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Expected latest event id, preferred over the [`wire::CommandContext`]'s. Every event a
+    /// tick records is checked against it, so a tick recording several fails after the first.
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -913,13 +930,13 @@ pub struct WorldTemplateSelectRequest {
     pub working_directory: PathBuf,
     /// Starter template id.
     pub template_id: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -953,18 +970,18 @@ pub struct TaskOutcomeRequest {
     pub success: bool,
     /// Short result summary.
     pub summary: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
 
-/// Request to create a non-code Blims artifact.
+/// Request to create a Blims artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactCreateRequest {
     /// Workspace or repository directory.
@@ -977,31 +994,31 @@ pub struct ArtifactCreateRequest {
     pub title: String,
     /// Artifact payload JSON or text.
     pub payload_json: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
 
-/// Request to inspect an artifact.
+/// Request to inspect an artifact or set its status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactInspectRequest {
     /// Workspace or repository directory.
     pub working_directory: PathBuf,
     /// Artifact id.
     pub artifact_id: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -1030,13 +1047,13 @@ pub struct ProposalRegisterRequest {
     pub worktree_path: PathBuf,
     /// Branch name.
     pub branch: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -1048,13 +1065,13 @@ pub struct ProposalRequest {
     pub working_directory: PathBuf,
     /// Proposal id.
     pub proposal_id: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -1068,13 +1085,13 @@ pub struct ProposalRecordPatchRequest {
     pub proposal_id: String,
     /// Patch text.
     pub patch: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -1104,20 +1121,20 @@ pub struct WorkProposalSummary {
     pub validation_notes: String,
 }
 
-/// Request to inspect an initiative.
+/// Request to inspect an initiative, or to pause or resume it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitiativeInspectRequest {
     /// Workspace or repository directory.
     pub working_directory: PathBuf,
     /// Initiative id.
     pub initiative_id: String,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -1131,13 +1148,13 @@ pub struct InitiativeImportPlanRequest {
     pub initiative_id: String,
     /// AI-generated plan payload.
     pub plan: AiInitiativePlan,
-    /// Optional correlation id for event-sourced commands.
+    /// Ignored: the correlation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub correlation_id: Option<String>,
-    /// Optional causation id for event-sourced commands.
+    /// Ignored: the causation id comes from the call's [`wire::CommandContext`], if any.
     #[serde(default)]
     pub causation_id: Option<String>,
-    /// Optional expected latest event id for optimistic concurrency.
+    /// Ignored: optimistic concurrency uses the id in the call's [`wire::CommandContext`].
     #[serde(default)]
     pub expected_latest_event_id: Option<i64>,
 }
@@ -1273,7 +1290,7 @@ pub struct BlimsEventSummary {
     pub payload_json: String,
     /// Correlation id linking related events.
     pub correlation_id: String,
-    /// Causation id pointing at the triggering event/command.
+    /// Causation id naming what triggered the event, such as a command or a Bcode session.
     pub causation_id: String,
 }
 
@@ -1290,7 +1307,7 @@ pub struct ArtifactDetail {
     pub title: String,
     /// Artifact status.
     pub status: String,
-    /// Artifact payload JSON.
+    /// Artifact payload JSON or text.
     pub payload_json: String,
 }
 
@@ -1315,7 +1332,8 @@ pub struct CompanyStatus {
     pub state: CompanyLifecycleState,
     /// Human-readable status summary.
     pub message: String,
-    /// Whether a Blims daemon is currently connected.
+    /// Whether the daemon metadata file exists. It is written when the company is created;
+    /// no running daemon is contacted.
     pub daemon_connected: bool,
     /// Resolved Blims state root.
     pub state_root: PathBuf,
@@ -1323,11 +1341,11 @@ pub struct CompanyStatus {
     pub database_path: PathBuf,
     /// Persisted lifecycle status for daemon/frontends.
     pub lifecycle_status: String,
-    /// Local daemon namespace id for this repo/state root/build.
+    /// Local daemon namespace id for this repo, state root and protocol version.
     pub daemon_namespace: String,
     /// Local daemon metadata path.
     pub daemon_metadata_path: PathBuf,
-    /// Protocol/build compatibility string.
+    /// Protocol compatibility string.
     pub compatibility: String,
 }
 
@@ -1353,9 +1371,10 @@ pub struct WorldInteraction {
     pub id: String,
     /// Display label.
     pub label: String,
-    /// Suggested CLI command.
+    /// Command token such as `look` or `ai <agent-id>`, or a world object's interaction text.
+    /// Not necessarily a CLI subcommand.
     pub command: String,
-    /// Interaction flavor source, such as agent, room, object, or theme.
+    /// Where the interaction comes from: `room`, `agent`, a room id, or a world object's kind.
     pub source: String,
 }
 
@@ -1377,7 +1396,8 @@ pub struct RoomSnapshot {
     pub name: String,
     /// Room purpose or productivity modifier.
     pub purpose: String,
-    /// Gameplay room kind, such as library/lab/studio/review.
+    /// Gameplay room kind, such as `meeting_room`, `lab`, `library`, `design_studio` or
+    /// `review_room`.
     pub room_kind: String,
     /// Productivity modifier contributed by the room.
     pub productivity_modifier: i64,
@@ -1406,7 +1426,7 @@ pub struct WorldSnapshot {
     pub player_name: String,
     /// Starter rooms currently available in the office.
     pub rooms: Vec<RoomSnapshot>,
-    /// Starter agents currently visible in the office.
+    /// The company's agents, both starters and hires.
     pub agents: Vec<AgentSnapshot>,
 }
 
@@ -1907,7 +1927,7 @@ enum BlimsEventPayload {
     },
 }
 
-/// Errors returned by Blims state initialization.
+/// Errors returned by Blims state initialization, reads and commands.
 #[derive(Debug, Error)]
 pub enum BlimsStateError {
     /// State directory creation failed.
@@ -1926,7 +1946,8 @@ pub enum BlimsStateError {
         /// Underlying database initialization error.
         source: switchy_database_connection::InitDbError,
     },
-    /// Schema initialization failed.
+    /// A database query or write failed, during schema initialization or later. The message
+    /// names the schema either way.
     #[error("failed to initialize Blims database schema: {0}")]
     Schema(#[from] switchy_database::DatabaseError),
     /// JSON serialization failed.
@@ -1942,7 +1963,7 @@ pub enum BlimsStateError {
         /// Underlying payload decoding error.
         source: serde_json::Error,
     },
-    /// State initialization worker panicked.
+    /// A database worker thread panicked, during initialization or a later operation.
     #[error("Blims state initialization worker panicked: {0}")]
     WorkerPanicked(String),
     /// Command envelope was invalid.
@@ -1951,7 +1972,7 @@ pub enum BlimsStateError {
     /// Required state was missing.
     #[error("Blims company state has not been created at {0}")]
     StateMissing(PathBuf),
-    /// Persisted state row was missing an expected column.
+    /// A persisted row lacked an expected column, or a requested record was not found.
     #[error("Blims state row is missing column {0}")]
     MissingColumn(&'static str),
     /// A request field was invalid.
