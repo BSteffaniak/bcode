@@ -7,6 +7,7 @@
 //! Command-line interface for Bcode.
 
 mod auth_broker_setup;
+mod background_jobs;
 pub mod clierror;
 mod command_automation;
 pub mod interaction_automation;
@@ -95,6 +96,9 @@ pub enum CliError {
         #[source]
         source: ClientError,
     },
+    /// Something of a background job still runs after a request to stop it.
+    #[error("the background job was not stopped completely: {0}")]
+    BackgroundJobStillRuns(String),
     #[error("daemon lifecycle error: {0}")]
     DaemonLifecycle(#[from] bcode_daemon_lifecycle::DaemonLifecycleError),
     #[error("daemon start error: {0}")]
@@ -265,7 +269,7 @@ impl CliError {
             | Self::AuthFlowCancelled => 4,
             Self::SessionSearchBackfillIncomplete => 1,
             Self::StartupReportUnavailable | Self::CategoryRankingInput(_) => 1,
-            Self::Signal(_) => 1,
+            Self::Signal(_) | Self::BackgroundJobStillRuns(_) => 1,
             Self::DaemonLifecycle(_)
             | Self::DaemonStart(_)
             | Self::Config(_)
@@ -2369,6 +2373,7 @@ async fn handle_session_io_command(
     launch_options: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     match command {
+        Commands::Jobs { command } => background_jobs::run(command).await?,
         Commands::Cancel {
             session_id,
             clear_queue,
@@ -3275,6 +3280,11 @@ enum Commands {
     RuntimeWork {
         #[command(subcommand)]
         command: RuntimeWorkCommand,
+    },
+    /// List, follow and stop a session's background jobs, such as background shell commands.
+    Jobs {
+        #[command(subcommand)]
+        command: background_jobs::JobsCommand,
     },
     Cancel {
         session_id: SessionId,
@@ -25775,6 +25785,15 @@ mod cancellation_cli_tests {
         ] {
             let parsed = Cli::try_parse_from(arguments).expect("runtime work command parses");
             assert!(matches!(parsed.command, Some(Commands::RuntimeWork { .. })));
+        }
+        for arguments in [
+            vec!["bcode", "jobs", "list", &session, "--json"],
+            vec!["bcode", "jobs", "follow", &session, "job-1", "--from-start"],
+            vec!["bcode", "jobs", "stop", &session, "job-1", "--json"],
+            vec!["bcode", "jobs", "leave-running", &session, "job-1"],
+        ] {
+            let parsed = Cli::try_parse_from(arguments).expect("parse jobs command");
+            assert!(matches!(parsed.command, Some(Commands::Jobs { .. })));
         }
         let cancel = Cli::try_parse_from([
             "bcode",
