@@ -440,3 +440,36 @@ fn an_unrecorded_task_without_a_type_is_looked_up_as_each_kind_once() {
     );
     assert!(!processed.is_empty(), "the held record is processed");
 }
+
+/// The host reads its replies again for every attempt at a page, so an attempt repeated after
+/// something else was recorded carries the same lookup at a later revision.
+#[test]
+fn a_repeated_reply_at_a_later_revision_is_not_a_conflict() {
+    let mut normalizer = normalizer();
+    normalizer.event(system(json!({"subtype":"init"})));
+    drain(&mut normalizer, &mut std::collections::BTreeMap::new());
+    normalizer.event(system(json!({
+        "subtype":"task_started","task_id":"task","run_id":"run","task_type":"local_bash"
+    })));
+    assert!(normalizer.pump().is_empty(), "the lookup comes first");
+    let request = normalizer.hydration_requests().remove(0);
+    let mut reply = HarnessHydrationReply {
+        request_id: request.request_id,
+        reference: request.reference,
+        canonical_revision: 5,
+        resolution: HarnessHydrationResolution::Absent,
+    };
+    normalizer.apply_hydration(&[reply.clone()]).unwrap();
+    let work = normalizer.pump();
+    assert!(work.iter().any(|item| key(item).is_some()));
+
+    reply.canonical_revision = 9;
+    normalizer.apply_hydration(&[reply.clone()]).unwrap();
+    assert!(
+        normalizer.hydration_requests().is_empty(),
+        "an answered lookup stays answered"
+    );
+    // A reply to a lookup that was never made is still refused.
+    reply.request_id = "claude-hydrate-unasked".into();
+    assert!(normalizer.apply_hydration(&[reply]).is_err());
+}

@@ -159,7 +159,11 @@ impl Normalizer {
             return Err(HarnessContractError::BoundsExceeded);
         }
         for reply in replies {
-            if self.staging.last_reply.as_ref() == Some(reply) {
+            // An attempt at a page can be lost after its replies were applied here. The host
+            // then reads them again, at the revision its history has reached meanwhile.
+            if self.staging.last_reply.as_ref().is_some_and(|applied| {
+                applied.request_id == reply.request_id && applied.reference == reply.reference
+            }) {
                 continue;
             }
             let request = self

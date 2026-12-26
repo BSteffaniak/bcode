@@ -16,6 +16,9 @@ pub struct Retention {
     delivered: Option<(HarnessRetentionPage, Vec<HarnessObservation>)>,
     acknowledged: Option<HarnessCanonicalAck>,
     requests: BTreeMap<HarnessNativeReference, HarnessHydrationRequest>,
+    /// Lookups answered by the replies applied last. An attempt at a page can be lost after
+    /// that; the host then reads the same replies again, at a later revision.
+    answered: BTreeMap<String, HarnessNativeReference>,
     canonical_revision: u64,
     enabled: bool,
 }
@@ -26,6 +29,7 @@ impl Default for Retention {
             delivered: None,
             acknowledged: None,
             requests: BTreeMap::new(),
+            answered: BTreeMap::new(),
             canonical_revision: 0,
             enabled: false,
         }
@@ -80,7 +84,13 @@ impl Retention {
             .map_or(self.canonical_revision, |ack| {
                 self.canonical_revision.max(ack.canonical_revision)
             });
-        for reply in &context.hydration {
+        let replies: Vec<_> = context
+            .hydration
+            .iter()
+            .filter(|reply| self.answered.get(&reply.request_id) != Some(&reply.reference))
+            .cloned()
+            .collect();
+        for reply in &replies {
             let request = self
                 .requests
                 .get(&reply.reference)
@@ -99,10 +109,15 @@ impl Retention {
             self.acknowledged = Some(ack.clone());
         }
         self.enabled = true;
-        for reply in &context.hydration {
-            self.requests.remove(&reply.reference);
+        if !replies.is_empty() {
+            self.answered.clear();
         }
-        Ok((observations, context.hydration.clone()))
+        for reply in &replies {
+            self.requests.remove(&reply.reference);
+            self.answered
+                .insert(reply.request_id.clone(), reply.reference.clone());
+        }
+        Ok((observations, replies))
     }
     #[must_use]
     pub(super) const fn ready(&self) -> bool {
