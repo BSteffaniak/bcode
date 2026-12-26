@@ -190,7 +190,24 @@ lease_ttl_ms = 2000
         command
     }
 
+    /// Whether the daemon with this process id serves the state's endpoint: a daemon records
+    /// itself once it has the socket.
+    fn serves(&self, pid: u32) -> bool {
+        let records = self.root.path().join("state").join("daemons");
+        std::fs::read_dir(records).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                std::fs::read(entry.path())
+                    .ok()
+                    .and_then(|record| serde_json::from_slice::<Value>(&record).ok())
+                    .is_some_and(|record| record["pid"] == pid)
+            })
+        })
+    }
+
     /// Start a daemon and wait until it answers the workflow service.
+    ///
+    /// No command runs before this daemon has the socket: a command that finds no daemon starts
+    /// one of its own, which could serve in this one's place and outlive its kill.
     fn daemon(&self, name: &str) -> Daemon {
         let log = std::fs::File::create(self.root.path().join(format!("{name}.log"))).unwrap();
         let child = self
@@ -208,7 +225,10 @@ lease_ttl_ms = 2000
                 "daemon {name} exited{}",
                 self.logs()
             );
-            if self.run(&["server", "status"]).ok && self.run(&["workflows", "list"]).ok {
+            if self.serves(daemon.0.id())
+                && self.run(&["server", "status"]).ok
+                && self.run(&["workflows", "list"]).ok
+            {
                 return daemon;
             }
             assert!(
