@@ -300,8 +300,8 @@ pub struct ExplainOptions {
 ///
 /// # Errors
 ///
-/// Returns an error when no configured model can serve the request, or all that can
-/// are over their cost limit.
+/// Returns an error when the request names an unknown model group, no configured model
+/// can serve it, or all that can are over their cost limit.
 ///
 /// # Panics
 ///
@@ -1781,7 +1781,7 @@ async fn plan_route(
         RouteInput {
             is_first_message: session.is_first_message,
             options: RoutingOptions {
-                allowed_models: group_models(state, &request.model),
+                allowed_models: group_models(state, &request.model)?,
                 profile: requested_profile(state, headers, request),
                 preference: requested_preference(request),
                 session_context_tokens: session.context_tokens,
@@ -1809,9 +1809,16 @@ async fn maybe_refresh_stale_runtime(state: &AppState) {
     }
 }
 
-fn group_models(state: &AppState, model: &str) -> Option<Vec<ModelId>> {
-    let group_name = model.strip_prefix("group:").unwrap_or(model);
-    state.groups.get(group_name).cloned()
+/// Returns the models of the group that a request names, if it names one.
+fn group_models(state: &AppState, model: &str) -> Result<Option<Vec<ModelId>>, RouterError> {
+    let prefixed = model.strip_prefix("group:");
+    let models = state.groups.get(prefixed.unwrap_or(model)).cloned();
+    match prefixed {
+        Some(group) if models.is_none() => Err(RouterError::UnknownGroup {
+            group: group.to_string(),
+        }),
+        _ => Ok(models),
+    }
 }
 
 fn requested_profile(
@@ -1960,7 +1967,7 @@ fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn router_error_response(error: &RouterError) -> (StatusCode, Json<ErrorResponse>) {
     match error {
-        RouterError::NoCandidate => {
+        RouterError::NoCandidate | RouterError::UnknownGroup { .. } => {
             error_response(StatusCode::BAD_REQUEST, error.to_string(), "routing_error")
         }
         RouterError::OverBudget => error_response(

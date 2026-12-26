@@ -26,7 +26,7 @@ The file is the one named by `--config` or else by `$BROUTER_CONFIG`; if a file 
 - `metadata` live metadata/cache policy
 - `dynamic_policy` generic account/quota policy thresholds
 - `aliases` map of alias model IDs to configured model IDs
-- `groups` map of group names to model ID arrays; clients can request `group:<name>`
+- `groups` map of group names to model ID arrays; clients can request `group:<name>`. An unknown group gets status 400.
 
 Profiles can be selected with `model = "profile:<name>"`, `x-brouter-profile`, or request metadata `brouter_profile`. Profile allow rules are hard allowlists. Hard deny rules exclude candidates; soft deny rules apply a scoring penalty.
 

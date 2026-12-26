@@ -480,6 +480,31 @@ async fn nobody_judges_unless_the_user_asks_for_it() {
     assert_eq!(provider.requests(), Vec::<Value>::new());
 }
 
+#[tokio::test]
+async fn an_unknown_group_is_an_error_that_names_it() {
+    let provider = Provider::choosing("fair").await;
+    let config = parse(
+        config(&provider, &provider),
+        &json!({"router": {"groups": {"cheap": ["fair"]}, "default_judge": false}}),
+    );
+    let app = build_app(&config, TelemetryStore::memory());
+
+    let known = chat(&app, &request(&json!({"model": "group:cheap"}))).await;
+    assert_eq!(known.status(), StatusCode::OK);
+    assert_eq!(known.headers()["x-brouter-selected-model"], "fair");
+    for stream in [false, true] {
+        let request = request(&json!({"model": "group:chaep", "stream": stream}));
+        let unknown = chat(&app, &request).await;
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(unknown.into_body(), usize::MAX)
+            .await
+            .expect("the body should be readable");
+        let message = String::from_utf8_lossy(&body);
+        assert!(message.contains("chaep"), "{message}");
+    }
+    assert_eq!(provider.requests().len(), 1);
+}
+
 /// A session can pay two judged answers and one more answer. Each judge attempt costs
 /// 0.001 and each answer 0.0005, as input is free.
 fn session_config(provider: &Provider) -> BrouterConfig {
@@ -851,7 +876,9 @@ async fn explain_tells_what_the_server_does() {
     ];
     let mut routes = 0;
     for changes in varied_configs() {
-        let config = parse(config(&provider, &provider), &changes);
+        let mut config = parse(config(&provider, &provider), &changes);
+        let all = ["good", "fair"].map(ToString::to_string).to_vec();
+        config.router.groups.entry("all".to_string()).or_insert(all);
         for request_changes in &requests {
             let context = format!("{changes} {request_changes}");
             let request = request(request_changes);

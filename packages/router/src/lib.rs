@@ -34,6 +34,10 @@ pub enum RouterError {
     /// [`RouteableModel::max_estimated_cost`].
     #[error("every eligible model exceeds its configured max estimated cost")]
     OverBudget,
+    /// The request names a model group that is not configured. The router does
+    /// not know the groups itself; its caller resolves them.
+    #[error("unknown model group {group:?}")]
+    UnknownGroup { group: String },
 }
 
 /// Deterministic prompt router.

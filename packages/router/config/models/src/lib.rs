@@ -130,7 +130,7 @@ pub struct RouterConfig {
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
     /// Named sets of model ids. A request whose model is `group:<name>`, or the bare name, is
-    /// restricted to that set. An unknown `group:` name restricts nothing.
+    /// restricted to that set. An unknown `group:` name is an error for the client.
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
     /// Named profiles, added to the built-in `balanced`, `cheap`, `fast`, `strong`, `local` and
