@@ -18,6 +18,8 @@ pub enum WorktreeBaseRef {
     #[default]
     Auto,
     /// Use the repository default branch when possible.
+    ///
+    /// It is named by `origin/HEAD`, falling back to the current checkout's branch.
     DefaultBranch,
     /// Use the current checkout's `HEAD`.
     Head,
@@ -61,12 +63,14 @@ pub struct WorktreeListResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct WorktreeCreateRequest {
-    /// Human/task name used for default path and branch derivation.
+    /// Human/task name used for default path and branch derivation, and as the title of a session
+    /// created by `new_session`. It must not be blank.
     pub name: String,
     /// Directory to discover the source repository from. Defaults to caller cwd.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Explicit target path. Defaults to configured worktree root plus slug.
+    /// Explicit target path. Defaults to configured worktree root plus slug. A relative path is
+    /// resolved against the main worktree.
     #[serde(default)]
     pub path: Option<PathBuf>,
     /// Existing branch to check out.
@@ -75,7 +79,7 @@ pub struct WorktreeCreateRequest {
     /// New branch name to create. Defaults to configured prefix plus slug.
     #[serde(default)]
     pub new_branch: Option<String>,
-    /// Explicit base ref strategy.
+    /// Explicit base ref strategy. Defaults to the configured one; ignored when `branch` is set.
     #[serde(default)]
     pub base_ref: Option<WorktreeBaseRef>,
     /// Exact revision to start from, such as a commit hash, tag, or stash entry. It is resolved
@@ -88,10 +92,12 @@ pub struct WorktreeCreateRequest {
     /// Force git worktree creation.
     #[serde(default)]
     pub force: bool,
-    /// Session to move into the worktree after creation.
+    /// Session to move into the worktree after creation. Applied by daemon creation operations;
+    /// direct Git creation ignores it.
     #[serde(default)]
     pub attach_session_id: Option<SessionId>,
-    /// Create a new Bcode session rooted at the worktree.
+    /// Create a new Bcode session rooted at the worktree. Applied by daemon creation operations,
+    /// and only when `attach_session_id` is not set.
     #[serde(default)]
     pub new_session: bool,
     /// Disable automatic setup for this request.
@@ -107,11 +113,13 @@ pub struct WorktreeCreateRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeCreateOperationState {
-    /// Waiting for exclusive repository mutation access.
+    /// Waiting for the daemon's creation gate, which admits one creation at a time across all
+    /// repositories.
     Queued,
-    /// Git is creating and checking out the worktree.
+    /// The worktree is being created and checked out, including any configured setup.
     Creating,
-    /// Configured setup is running.
+    /// Configured setup is running. The daemon does not currently report this phase; setup runs
+    /// during `Creating`.
     ApplyingSetup,
     /// Requested session changes are being finalized.
     FinalizingSession,
@@ -128,7 +136,8 @@ pub struct WorktreeCreateOperationError {
     pub code: String,
     /// Secret-safe diagnostic message.
     pub message: String,
-    /// Worktree path when Git creation succeeded before a later failure.
+    /// Worktree path when session finalization failed after creation. It is absent for other
+    /// failures, including setup failures that can leave a created worktree behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_path: Option<PathBuf>,
 }
@@ -187,7 +196,8 @@ pub struct WorktreeCreateResponse {
 /// Observed creation boundary, not an integration receipt or filesystem snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeCreationProvenance {
-    /// Canonical source checkout; uncommitted contents are not copied.
+    /// Canonical source checkout. Git creation does not copy its uncommitted contents, though
+    /// configured setup may copy files from the main worktree.
     pub source_directory: PathBuf,
     /// Full created checkout commit identity observed before setup runs.
     pub base_commit: String,
@@ -204,7 +214,8 @@ pub struct WorktreeRemoveRequest {
     pub cwd: Option<PathBuf>,
     /// Worktree path to remove.
     pub path: PathBuf,
-    /// Force removal.
+    /// Force removal, skipping the checks for unfinished Git operations, uncommitted or ignored
+    /// files, and an unretained `HEAD`. The main worktree is still refused.
     #[serde(default)]
     pub force: bool,
 }
