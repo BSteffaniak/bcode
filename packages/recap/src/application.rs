@@ -688,6 +688,14 @@ async fn execute_job(
         }
     }
 }
+/// Explain why the settings of a saved generation cannot be used, unless the provider was slow.
+fn unavailable(failure: crate::bcode_adapter::ModelFailure, message: &str) -> Error {
+    if failure == crate::bcode_adapter::ModelFailure::DiscoveryTimeout {
+        Error::ModelExecution(failure)
+    } else {
+        Error::Action(message.into())
+    }
+}
 async fn resume_job(
     value: crate::cli::Resume,
     store: &DocumentStore,
@@ -711,7 +719,7 @@ async fn resume_job(
             )));
         }
         crate::bcode_adapter::BcodeExecutor::configured_resume(saved, options, value.model.model_config.is_some())
-            .await.map_err(|_| Error::Action("Saved model configuration is unavailable or changed. Restore its configuration/authentication references, or explicitly override --model-config. No model request was made.".into()))?
+            .await.map_err(|failure| unavailable(failure, "Saved model configuration is unavailable or changed. Restore its configuration/authentication references, or explicitly override --model-config. No model request was made."))?
     } else {
         let mut options = model_options(&ModelOptions::defaults_for_resume());
         value.model.apply(&mut options);
@@ -721,7 +729,7 @@ async fn resume_job(
             Error::Action("Legacy generation has no verifiable model identity".into())
         })?;
         crate::bcode_adapter::BcodeExecutor::configured_legacy(options, identity)
-            .await.map_err(|_| Error::Action("This older generation saved only a model identity hash, not its settings. Current settings do not match. Supply the original model options once to adopt verified resume settings; no checkpoints were changed or model requests made.".into()))?
+            .await.map_err(|failure| unavailable(failure, "This older generation saved only a model identity hash, not its settings. Current settings do not match. Supply the original model options once to adopt verified resume settings; no checkpoints were changed or model requests made."))?
     };
     let executor = if let Some(observer) = cancel.observer() {
         executor.with_observer(observer)
@@ -1015,7 +1023,10 @@ fn safe_error(error: &Error) -> String {
                     "Check model config, profile/context, relative config references and saved Settings selection; initialization did not complete"
                 }
                 ModelFailure::Timeout => {
-                    "Model operation exceeded its deadline; inspect before explicitly retrying"
+                    "The model did not answer before the deadline; nobody cancelled it. Finished calls are saved. Resume with approval to repeat this one (--retry-uncertain), which may be billed again; --model-timeout-seconds sets a longer deadline"
+                }
+                ModelFailure::DiscoveryTimeout => {
+                    "The provider did not answer model discovery within 10 seconds, or within a shorter --model-timeout-seconds. No model was called; saved work is unchanged. Check connectivity and the provider, then run the same command again"
                 }
                 ModelFailure::RateLimited => {
                     "Provider reported a rate limit; wait before explicitly retrying"
@@ -1842,6 +1853,16 @@ mod tests {
         assert_eq!(store.load(&document.id).unwrap().revision, 1);
     }
 
+    #[test]
+    fn only_a_timeout_of_a_model_call_advises_to_resume() {
+        use crate::bcode_adapter::ModelFailure::{DiscoveryTimeout, Timeout};
+        let advice = |failure| safe_error(&unavailable(failure, "unavailable"));
+        let discovery = advice(DiscoveryTimeout);
+        assert!(discovery.contains("No model was called"), "{discovery}");
+        assert!(!discovery.contains("--retry-uncertain"), "{discovery}");
+        let call = safe_error(&Error::ModelExecution(Timeout));
+        assert!(call.contains("--retry-uncertain"), "{call}");
+    }
     #[test]
     fn model_and_report_write_errors_preserve_safe_facts() {
         use bcode_recap::diagnostics::{Event, Observer as _, Operation, Phase};

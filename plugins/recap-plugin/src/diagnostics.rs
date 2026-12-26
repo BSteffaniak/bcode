@@ -15,6 +15,7 @@ pub fn engine(error: EngineError, host_code: Option<&str>) -> String {
         EngineError::Media(MediaError::Invalid(reason)) => format!("recap_media_invalid: {reason}; check video duration, tracks and extraction limits"),
         EngineError::Media(_) => "recap_media_unavailable: check media workspace access and metadata".into(),
         EngineError::Composition(CompositionError::Model(bcode_recap::model::ModelError::Unavailable)) => model_unavailable(host_code),
+        EngineError::Composition(CompositionError::Model(bcode_recap::model::ModelError::TimedOut)) => format!("recap_model_timeout: the model did not answer within {} seconds; nobody cancelled it. Finished calls are saved; resume the generation with retry_uncertain=true to repeat this one, which may be billed again", crate::model::REQUEST_SECONDS),
         EngineError::Composition(CompositionError::Model(error)) => format!("recap_model_failed: {error}; check admitted profile and structured/image capabilities"),
         EngineError::Composition(CompositionError::Invalid(reason)) => format!("recap_grounding_invalid: {reason}; model output must reference actual evidence/assets"),
         EngineError::Composition(CompositionError::Limit { resource, actual, limit }) => format!("recap_composition_limit: {resource}: {actual} required, {limit} configured"),

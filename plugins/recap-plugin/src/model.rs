@@ -18,6 +18,9 @@ use bcode_recap::{
 use bcode_tool::{ToolInvocationServiceRequest, ToolInvocationServiceResolution};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Time for one model request, counted by the host as well.
+pub const REQUEST_SECONDS: u64 = 120;
+
 static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 pub struct HostExecutor {
     pub bridge: ServiceBridge,
@@ -154,19 +157,10 @@ impl HostExecutor {
         if cancel.is_cancelled() || self.cancellation.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        let request_bytes = serde_json::to_vec(&input)
-            .map_err(|_| ModelError::ExecutionFailed)?
-            .len();
-        eprintln!(
-            "recap_model_request: serialized_bytes={request_bytes} image_count={}",
-            input
-                .messages
-                .iter()
-                .flat_map(|message| &message.content)
-                .filter(|block| matches!(block, ContentBlock::Image { .. }))
-                .count()
-        );
+        report_size(&input)?;
         let scope_id = input.scope_id.clone();
+        let expires_at = input.expires_at;
+        let expired = || unix_seconds().is_none_or(|now| now >= expires_at);
         input.validate_public().map_err(|reason| {
             eprintln!("recap_model_request_rejected: {reason}");
             ModelError::ExecutionFailed
@@ -185,16 +179,13 @@ impl HostExecutor {
         });
         let mut cursor = 0;
         let mut text = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let cancelled = || cancel.is_cancelled() || self.cancellation.is_cancelled();
         let result = loop {
-            if cancel.is_cancelled()
-                || self.cancellation.is_cancelled()
-                || tokio::time::Instant::now() >= deadline
-            {
-                let _ = self.call::<client::CancelTurnEndpoint>(&client::CancelTurnRequest {
-                    request: turn.clone(),
-                });
+            if cancelled() {
                 break Err(ModelError::Cancelled);
+            }
+            if expired() {
+                break Err(ModelError::TimedOut);
             }
             let page =
                 match self.call::<client::PollTurnEventsEndpoint>(&client::PollTurnEventsRequest {
@@ -236,6 +227,14 @@ impl HostExecutor {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
+        // The host stops and forgets a turn at the same deadline, which looks like a failure.
+        let result = result.map_err(|error| {
+            if error != ModelError::Cancelled && expired() {
+                ModelError::TimedOut
+            } else {
+                error
+            }
+        });
         // Finish is explicit and never triggers retry of an uncertain model operation.
         self.clean_up::<client::CancelTurnEndpoint>(&client::CancelTurnRequest {
             request: turn.clone(),
@@ -247,6 +246,30 @@ impl HostExecutor {
         });
         result
     }
+}
+
+/// Print the size of a request, for diagnosis of limits.
+fn report_size(input: &wire::StructuredStartRequest) -> Result<(), ModelError> {
+    let request_bytes = serde_json::to_vec(input)
+        .map_err(|_| ModelError::ExecutionFailed)?
+        .len();
+    eprintln!(
+        "recap_model_request: serialized_bytes={request_bytes} image_count={}",
+        input
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .count()
+    );
+    Ok(())
+}
+
+fn unix_seconds() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|time| time.as_secs())
 }
 
 fn structured_analysis_request(
@@ -298,11 +321,7 @@ fn structured_request_with_schema(
     let input = wire::StructuredStartRequest {
         scope_id: scope_id.clone(),
         request_id: scope_id,
-        expires_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ModelError::ExecutionFailed)?
-            .as_secs()
-            + 120,
+        expires_at: unix_seconds().ok_or(ModelError::ExecutionFailed)? + REQUEST_SECONDS,
         messages: vec![
             ModelMessage {
                 role: MessageRole::System,
@@ -404,8 +423,12 @@ mod tests {
     }
 
     /// Host that starts a turn, fails it, and then cannot finish it.
-    #[derive(Debug)]
-    struct FailingHost;
+    #[derive(Debug, Default)]
+    struct FailingHost {
+        /// Hold back the first failure until this UNIX second.
+        fails_at: Option<u64>,
+        polls: std::sync::atomic::AtomicUsize,
+    }
     impl bcode_plugin_sdk::ProductHostBridge for FailingHost {
         fn request(
             &self,
@@ -422,6 +445,13 @@ mod tests {
                     payload: serde_json::json!({"turn_id": "turn"}),
                 }
             } else if operation == wire::contract::OP_POLL_TURN_EVENTS.as_str() {
+                self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while self
+                    .fails_at
+                    .is_some_and(|time| unix_seconds().unwrap() < time)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 failed("start_failed_no_retry")
             } else {
                 failed("cleanup_pending")
@@ -432,24 +462,71 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_clean_up_does_not_hide_why_the_turn_failed() {
-        let executor = HostExecutor {
-            bridge: ServiceBridge::from_owned(
-                std::sync::Arc::new(FailingHost),
-                ServiceCancellation::default(),
-            ),
+        let executor = failing_executor();
+        let result = executor
+            .execute(empty_request(), &Cancellation::default())
+            .await;
+        assert_eq!(result, Err(ModelError::Unavailable));
+        assert_eq!(executor.refusal().as_deref(), Some("start_failed_no_retry"));
+    }
+
+    #[tokio::test]
+    async fn a_passed_deadline_is_a_timeout_and_not_a_cancellation() {
+        let executor = failing_executor();
+        let mut input = structured_request(empty_request()).unwrap();
+        input.expires_at = unix_seconds().unwrap();
+        let expired = |cancel: Cancellation| {
+            let (executor, input) = (&executor, input.clone());
+            async move { executor.execute_structured(input, 1024, &cancel).await }
+        };
+        assert_eq!(
+            expired(Cancellation::default()).await,
+            Err(ModelError::TimedOut)
+        );
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        assert_eq!(expired(cancel).await, Err(ModelError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_the_host_ends_at_the_deadline_is_a_timeout() {
+        // Two seconds, so that the deadline has not passed yet when the turn is polled.
+        let deadline = unix_seconds().unwrap() + 2;
+        let host = std::sync::Arc::new(FailingHost {
+            fails_at: Some(deadline),
+            ..FailingHost::default()
+        });
+        let executor = executor_of(host.clone());
+        let mut input = structured_request(empty_request()).unwrap();
+        input.expires_at = deadline;
+        let result = executor
+            .execute_structured(input, 1024, &Cancellation::default())
+            .await;
+        assert_eq!(result, Err(ModelError::TimedOut));
+        assert_eq!(host.polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(executor.refusal().as_deref(), Some("start_failed_no_retry"));
+    }
+
+    fn failing_executor() -> HostExecutor {
+        executor_of(std::sync::Arc::new(FailingHost::default()))
+    }
+
+    fn executor_of(host: std::sync::Arc<FailingHost>) -> HostExecutor {
+        HostExecutor {
+            bridge: ServiceBridge::from_owned(host, ServiceCancellation::default()),
             invocation_id: "failing-test".into(),
             cancellation: ServiceCancellation::default(),
             refusal: std::sync::Mutex::default(),
-        };
-        let request = ModelRequest {
+        }
+    }
+
+    fn empty_request() -> ModelRequest {
+        ModelRequest {
             instructions: "policy".into(),
             input_text: "{}".into(),
             images: vec![],
             max_response_bytes: 1024,
-        };
-        let result = executor.execute(request, &Cancellation::default()).await;
-        assert_eq!(result, Err(ModelError::Unavailable));
-        assert_eq!(executor.refusal().as_deref(), Some("start_failed_no_retry"));
+        }
     }
 
     #[test]

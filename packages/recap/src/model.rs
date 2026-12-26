@@ -181,6 +181,12 @@ pub enum ModelError {
     /// Explicit cancellation, not a successful empty response.
     #[error("recap model execution cancelled")]
     Cancelled,
+    /// The model did not finish before the adapter's deadline. Nobody cancelled the call, and
+    /// whether the provider did the work is uncertain.
+    #[error(
+        "recap model did not answer before the deadline; finished calls are saved, and resuming with explicit uncertain-call approval repeats this one"
+    )]
+    TimedOut,
     /// No configured compatible model or adapter.
     #[error("recap model executor unavailable")]
     Unavailable,

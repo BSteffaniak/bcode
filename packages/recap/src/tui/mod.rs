@@ -930,6 +930,7 @@ fn operation_error(error: &application::Error) -> String {
     {
         return match model {
             ModelError::ExecutionFailed=>"Model request failed · check the selected profile's access, provider availability and request timeout. Rate limits or transport failures are possible, not confirmed. No automatic retry; review the operation before retrying explicitly.".into(),
+            ModelError::TimedOut=>"The model did not answer before the deadline; nobody cancelled it · finished calls are saved. Resume with approval to repeat this one, which may be billed again.".into(),
             ModelError::Unavailable=>"Model unavailable · check the config, profile and multimodal model selection, then Generate again.".into(),
             ModelError::InvalidResponse=>"Model returned an invalid structured recap · no fabricated fallback was saved. Review model compatibility before retrying explicitly.".into(),
             ModelError::RecoveryRequired | ModelError::Checkpoint=>"Generation paused · saved work is intact. Resume with explicit approval before repeating unresolved model calls.".into(),

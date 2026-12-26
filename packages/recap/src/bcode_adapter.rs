@@ -17,6 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Longest time for model discovery, before any model call.
+const DISCOVERY_LIMIT: Duration = Duration::from_secs(10);
+
 static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Resolve through Bcode's configured selection and provider authentication.
@@ -137,6 +140,8 @@ pub struct BcodeExecutor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelFailure {
     Timeout,
+    /// Model discovery took too long; no model was called.
+    DiscoveryTimeout,
     Cancelled,
     ProviderInvocation,
     ProviderAuth,
@@ -164,6 +169,7 @@ impl ModelFailure {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Timeout => "model_timeout",
+            Self::DiscoveryTimeout => "model_discovery_timeout",
             Self::Cancelled => "model_cancelled",
             Self::ProviderInvocation => "provider_invocation",
             Self::ProviderAuth => "provider_auth",
@@ -230,6 +236,25 @@ impl ModelFailure {
         }
     }
 }
+/// Tell a timeout before the first model call from one of a call, which may have had effects.
+const fn before_any_call(failure: ModelFailure) -> ModelFailure {
+    match failure {
+        ModelFailure::Timeout => ModelFailure::DiscoveryTimeout,
+        failure => failure,
+    }
+}
+
+/// Wait for model discovery, which has its own limit below the deadline of a request.
+async fn within_discovery_limit<T>(
+    request_deadline: Duration,
+    discovery: impl Future<Output = Result<T, bcode::BcodeError>>,
+) -> Result<T, ModelFailure> {
+    tokio::time::timeout(request_deadline.min(DISCOVERY_LIMIT), discovery)
+        .await
+        .map_err(|_| ModelFailure::DiscoveryTimeout)?
+        .map_err(|error| before_any_call(ModelFailure::classify(&error)))
+}
+
 impl BcodeExecutor {
     /// Report normalized selected identities without endpoint/authentication data.
     pub fn observe_selection(&self, cancellation: &Cancellation) {
@@ -259,6 +284,7 @@ impl BcodeExecutor {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(failure);
         match failure {
             ModelFailure::Cancelled => ModelError::Cancelled,
+            ModelFailure::Timeout => ModelError::TimedOut,
             ModelFailure::Configuration => ModelError::Unavailable,
             ModelFailure::StructuredJson
             | ModelFailure::StructuredSchema
@@ -397,7 +423,7 @@ impl BcodeExecutor {
         let sdk = crate::connections::resolve(&selected)
             .await
             .map_err(|error| match error {
-                crate::connections::ConnectionError::Model(failure) => failure,
+                crate::connections::ConnectionError::Model(failure) => before_any_call(failure),
                 _ => ModelFailure::Configuration,
             })?;
         let selector = sdk
@@ -414,13 +440,11 @@ impl BcodeExecutor {
             effective_profile,
         );
         let context = sdk.provider_context().clone();
-        let sdk = tokio::time::timeout(
-            options.timeout.min(Duration::from_secs(10)),
-            sdk.discover_provider(owner, context, Some(selector.model_id().to_owned())),
+        let sdk = within_discovery_limit(
+            options.timeout,
+            Box::pin(sdk.discover_provider(owner, context, Some(selector.model_id().to_owned()))),
         )
-        .await
-        .map_err(|_| ModelFailure::Timeout)?
-        .map_err(|error| ModelFailure::classify(&error))?;
+        .await?;
         let recovery =
             recovery.map(|key| bcode_recap::generation::identity(&format!("{key}:{selection:?}")));
         let resume = recovery
@@ -1040,6 +1064,20 @@ mod tests {
             assert_eq!(category, expected);
             assert!(!category.code().contains(secret));
             assert!(!format!("{category:?}").contains(secret));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discovery_timeout_is_not_reported_as_a_timeout_of_a_model_call() {
+        let slow = std::future::pending::<Result<(), bcode::BcodeError>>();
+        let timeout = bcode::BcodeError::Runtime(bcode::RuntimeError::Timeout {
+            timeout: Duration::from_secs(1),
+        });
+        for failure in [
+            within_discovery_limit(Duration::from_millis(1), slow).await,
+            within_discovery_limit(Duration::from_secs(1), async { Err(timeout) }).await,
+        ] {
+            assert_eq!(failure, Err(ModelFailure::DiscoveryTimeout));
         }
     }
 
