@@ -20,9 +20,12 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
 * **Several accounts.** `init OWNER/REPOSITORY --account LOGIN` uses that sign-in of `gh` for the
   repository, whichever one is active.
 * **The workflow is yours.** `init` commits it to the default branch unless there is one already, and
-  never changes yours. Edit it to install tools or to change `permissions`, which decide what Git may do
-  there: `contents: write` lets the machine push to that repository. `bcode github-machines workflow`
-  prints the original.
+  never changes yours. To add it, the sign-in of `gh` needs the `workflow` scope, which
+  `gh auth refresh --scopes workflow` gives the active account. Edit it to install tools or to change
+  `permissions`, which decide what Git may do
+  there: `contents: write` lets the machine push to that repository. They do not limit the
+  [GitHub sign-in](../machines-plugin/README.md#github) that a machine may get from this computer as well.
+  `bcode github-machines workflow` prints the original.
 * **Limits.** A machine lasts at most 6 hours, set when it is created (2 unless `--hours` or an `hours`
   setting says otherwise), and keeps nothing afterwards. Work
   in progress [moves on to a new one](../machines-plugin/README.md#machines-that-run-out-of-time) when you
