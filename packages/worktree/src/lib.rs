@@ -455,6 +455,15 @@ fn validate_create_request(request: &WorktreeCreateRequest) -> Result<(), Worktr
             "choose either branch or new_branch, not both".to_string(),
         ));
     }
+    // `git worktree add` would read it as an option: `-Bname` resets the branch `name`. No branch
+    // can have such a name.
+    if let Some(branch) = &request.branch
+        && branch.starts_with('-')
+    {
+        return Err(WorktreeError::InvalidRequest(format!(
+            "{branch:?} is not a branch name"
+        )));
+    }
     Ok(())
 }
 
@@ -1492,6 +1501,26 @@ mod tests {
 
         let error = remove_worktree(&repo.root, &detached.path, true).expect_err("none left");
         assert!(error.to_string().contains("not a registered worktree"));
+    }
+
+    #[test]
+    fn a_branch_cannot_pass_options_to_git() {
+        let repo = TempRepo::init();
+        run(&repo.root, &["checkout", "-b", "feature"]);
+        run(&repo.root, &["commit", "--allow-empty", "-m", "unpushed"]);
+        let unpushed = super::run_git(&repo.root, &["rev-parse", "feature"]);
+        run(&repo.root, &["checkout", "-"]);
+        let mut request = create_request("option");
+        request.branch = Some("-Bfeature".to_owned());
+
+        let error = create_worktree(&bcode_config::BcodeConfig::default(), &request, &repo.root)
+            .expect_err("option refused");
+
+        assert!(error.to_string().contains("not a branch name"), "{error}");
+        assert_eq!(
+            super::run_git(&repo.root, &["rev-parse", "feature"]),
+            unpushed
+        );
     }
 
     #[test]
