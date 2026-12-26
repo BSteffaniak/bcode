@@ -1578,7 +1578,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum AuthCommand {
-    /// Manages ChatGPT/Codex Max subscription credentials.
+    /// Manages ChatGPT/Codex subscription credentials.
     OpenaiCodex {
         #[command(subcommand)]
         command: OpenaiCodexAuthCommand,
