@@ -14,7 +14,7 @@ use bmux_keyboard::{KeyCode, KeyStroke};
 pub enum Scope {
     /// Everywhere outside text entry.
     Global,
-    /// Lists: the catalog and the run list.
+    /// Lists: the catalog, the run list and the editor's steps.
     List,
     /// The plane: selection, folding and the camera.
     Plane,

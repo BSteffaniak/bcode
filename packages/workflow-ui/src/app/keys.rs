@@ -1,4 +1,5 @@
-//! Keyboard input: text entry first, then the focused pane's scopes, the area's and global.
+//! Keyboard input: text entry first, then panel commands, then the focused pane's scope, the
+//! area's and global.
 
 use std::time::Instant;
 
@@ -177,7 +178,7 @@ impl WorkflowUi {
         }
     }
 
-    /// React to a new plane selection: show it in the inspector and the list.
+    /// React to a new plane selection: show it in the inspector and, in the editor, the list.
     pub(crate) fn plane_selection_changed(&self) {
         self.inspector.cursor.select(Some(0), 1);
         if self.area == Area::Author

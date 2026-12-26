@@ -108,7 +108,13 @@ pub struct Feed<T> {
 }
 
 impl<T> Feed<T> {
-    /// A feed and the sender a host fills it through, buffering `capacity` events.
+    /// A feed and the sender a host fills it through, buffering `capacity` events (at least
+    /// one).
+    ///
+    /// # Panics
+    ///
+    /// When `capacity` exceeds the largest buffer a Tokio channel allows
+    /// (`tokio::sync::Semaphore::MAX_PERMITS`).
     #[must_use]
     pub fn channel(capacity: usize) -> (mpsc::Sender<FeedEvent<T>>, Self) {
         let (sender, events) = mpsc::channel(capacity.max(1));

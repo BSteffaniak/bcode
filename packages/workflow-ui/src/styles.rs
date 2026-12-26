@@ -81,7 +81,7 @@ impl Styles {
         self.theme.title
     }
 
-    /// Keys in hints and help.
+    /// Accented text, such as the inspector's actions and the unsaved-changes badge.
     #[must_use]
     pub const fn accent(&self) -> Style {
         self.theme.accent

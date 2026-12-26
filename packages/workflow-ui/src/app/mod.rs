@@ -166,7 +166,9 @@ struct Retained {
     rows: Option<Rect>,
 }
 
-/// The workflow UI. See the [module docs](self).
+/// The workflow UI. It never owns the terminal: a host loop drives it with [`Self::poll`]
+/// (feeds and finished actions), [`Self::handle_event`] (terminal input), [`Self::paint`] and
+/// [`Self::advance`] (animation and when the next frame is due). [`crate::run`] is such a loop.
 pub struct WorkflowUi {
     pub(crate) host: Arc<dyn WorkflowUiHost>,
     pub(crate) keymap: Keymap,
@@ -313,7 +315,8 @@ impl WorkflowUi {
         self.retained.plane
     }
 
-    /// Show `area`, focusing its list.
+    /// Show `area`; the focused pane stays. Changing area closes an open form, and showing
+    /// the runs with none open opens the selected one.
     pub fn set_area(&mut self, area: Area, now: Instant) {
         if self.area != area {
             self.area = area;
@@ -407,9 +410,10 @@ impl WorkflowUi {
         self.inspector.cursor.select(Some(0), 1);
     }
 
-    /// Open what `target` names: the launch form of the catalog entry with that name, else
-    /// the run with that id. A run id (`run-…`) opens at once; any other name waits for the
-    /// catalog and the run list, so a workflow whose name looks like neither still resolves.
+    /// Open what `target` names. Text starting with `run-` is taken as a run id and opens at
+    /// once. Anything else waits for the catalog and opens the launch form of the listed entry
+    /// with that name (or says why it cannot start); when none is listed, it waits for the run
+    /// list and opens the run with that id.
     pub fn open_target(&mut self, target: &str, now: Instant) {
         let target = target.trim();
         if target.is_empty() {

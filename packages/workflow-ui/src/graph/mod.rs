@@ -10,8 +10,8 @@
 //!
 //! Painting writes back what it drew: the plane index as drawn at that frame (moving items
 //! included), the overview and the widened items. Pointer hit tests, keyboard navigation and
-//! the editor's ports all read that retained geometry, so input always agrees with the last
-//! frame on screen.
+//! the editor's ports all read that retained geometry, so input agrees with the last frame on
+//! screen. A relayout replaces the index with the new arrangement until the next paint.
 
 mod input;
 mod model;
@@ -86,7 +86,8 @@ pub struct GraphView {
     activity: ActivityClock,
     running_since: BTreeMap<StepKey, Instant>,
     lineage: Lineage,
-    /// The index as last drawn (layout write-back): what input hit tests.
+    /// The index input hit tests: as last drawn (layout write-back), or as arranged by a
+    /// relayout since.
     drawn: PlaneIndex,
     /// The widened items as last drawn (layout write-back).
     pub expanded: Vec<ExpandedItem>,
@@ -148,7 +149,7 @@ impl GraphView {
         self.plane.as_ref()
     }
 
-    /// The index as last drawn.
+    /// The index as last drawn, or as arranged by a relayout since.
     #[must_use]
     pub const fn drawn(&self) -> &PlaneIndex {
         &self.drawn
@@ -172,7 +173,8 @@ impl GraphView {
         self.arranger.pins()
     }
 
-    /// The stable plane id of step `key`, assigned on first sight and never reused.
+    /// The stable plane id of step `key`, assigned on first sight and not reused until
+    /// [`Self::clear`].
     pub fn item_id(&mut self, key: &StepKey) -> ItemId {
         if let Some(id) = self.ids.get(key) {
             return *id;
@@ -185,7 +187,8 @@ impl GraphView {
 
     /// Show `graph` at `now`: rearrange when its layout input changed (keeping existing nodes
     /// in place and the selection where it is on screen) and ease nodes to their places.
-    /// Returns whether anything visible changed.
+    /// Returns whether `graph` differs from the one shown. Marks made by [`Self::set_blocked`]
+    /// are dropped.
     pub fn set_graph(&mut self, graph: RunGraph, now: Instant) -> bool {
         let changed = self.model.graph.as_ref() != Some(&graph);
         self.model = GraphModel::new(graph);
@@ -480,7 +483,8 @@ impl GraphView {
         std::mem::replace(&mut self.needs_framing, false)
     }
 
-    /// Whether anything is drawn with a pulse (a visible running node).
+    /// Whether nodes pulse: the graph has a running node (on screen or not) and motion is not
+    /// reduced.
     #[must_use]
     pub fn pulsing(&self) -> bool {
         !self.running_since.is_empty() && !self.activity.period.is_zero()

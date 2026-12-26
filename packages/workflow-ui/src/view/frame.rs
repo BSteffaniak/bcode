@@ -61,7 +61,7 @@ pub struct Frame<'a> {
     pub area_tabs: Vec<TabItem<'static>>,
     /// Page tabs (narrow layouts).
     pub page_tabs: Vec<TabItem<'static>>,
-    /// The feed badge in the header.
+    /// The header badge: the feed's state, or in the editor whether changes are unsaved.
     pub badge: Line,
     /// A message under the body.
     pub status: Option<Line>,

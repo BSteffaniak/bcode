@@ -148,7 +148,8 @@ impl GraphModel {
     }
 
     /// The arrangement input: every node at [`NODE_SIZE`] in its zones, sorted by graph
-    /// order, every edge as a link, and `folded` clusters (those the graph has) folded.
+    /// order, every edge as a link (plus one from the owning step to each body step no edge
+    /// leads to), and `folded` clusters (those the graph has) folded.
     #[must_use]
     pub fn input(&self, folded: &BTreeSet<StepKey>) -> Input<StepKey, StepKey, usize> {
         let mut input = Input {

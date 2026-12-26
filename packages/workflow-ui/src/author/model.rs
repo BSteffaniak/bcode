@@ -163,7 +163,9 @@ pub fn connect(workflow: &mut Workflow, from: &str, to: &str) -> Result<bool, Ed
 ///
 /// # Errors
 ///
-/// * [`EditError::UnknownStep`], [`EditError::InvalidKey`] and [`EditError::DuplicateKey`].
+/// * [`EditError::UnknownStep`] when no top-level step is keyed `old`.
+/// * [`EditError::InvalidKey`] when `new` is not a valid step key.
+/// * [`EditError::DuplicateKey`] when another step is keyed `new`.
 pub fn rename_step(workflow: &mut Workflow, old: &str, new: &str) -> Result<(), EditError> {
     let index = position(workflow, old)?;
     if old == new {
@@ -303,13 +305,13 @@ fn optional_millis(field: &'static str, value: &str) -> Result<Option<u64>, Edit
     })
 }
 
-/// Apply edited field values (by field id) to step `key`. Nothing changes unless every value
-/// is valid.
+/// Apply edited field values (by field id) to step `key` and return its key, which may be
+/// new. Nothing changes unless every value is valid.
 ///
 /// # Errors
 ///
 /// * [`EditError`] for an unknown step, an invalid or duplicate key, unknown `needs`, a cycle,
-///   or a malformed number.
+///   a malformed number, or an empty signal name on a wait step.
 pub fn apply_fields(
     workflow: &mut Workflow,
     key: &str,

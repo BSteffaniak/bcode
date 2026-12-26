@@ -33,7 +33,7 @@ pub enum Completion {
     },
     /// A signal was delivered (or not).
     Signalled(Result<SignalDelivery, HostError>),
-    /// An abort, detach or session opening finished.
+    /// An abort, detach, session opening or inbox opening finished.
     Done {
         /// What was done.
         what: &'static str,
@@ -626,7 +626,8 @@ impl WorkflowUi {
         );
     }
 
-    /// The gate a run key acts on: the selected step's first, else the run's first.
+    /// The gate a run key acts on: the selected step's first, or the run's first when no step
+    /// is selected.
     fn gate_target(
         &self,
     ) -> Option<(

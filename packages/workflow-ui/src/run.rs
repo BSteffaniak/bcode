@@ -76,7 +76,8 @@ pub fn handoff() -> (Handoff, HandoffRequests) {
 }
 
 impl Handoff {
-    /// Run `command` with the terminal handed over; resolves once it exits and the UI is back.
+    /// Run `command` with the terminal handed over. The request is sent at once; the future
+    /// resolves when the command has exited, as the UI takes the terminal back.
     ///
     /// # Errors
     ///
@@ -225,8 +226,12 @@ fn run_external(command: &ExternalCommand) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// * [`RunError::Terminal`] when the terminal cannot be entered or written.
+/// * [`RunError::Terminal`] when the terminal cannot be entered, sized or written.
 /// * [`RunError::Runtime`] when the loop fails.
+///
+/// # Panics
+///
+/// When awaited on a current-thread Tokio runtime.
 pub async fn run(options: RunOptions) -> Result<(), RunError> {
     let target = WakeTarget::default();
     let wake_target = Arc::clone(&target);
@@ -351,6 +356,10 @@ async fn session(
 /// # Errors
 ///
 /// * [`RunError`] as [`run`], and [`RunError::Runtime`] when the tokio runtime cannot start.
+///
+/// # Panics
+///
+/// When called from within a Tokio runtime.
 pub fn run_blocking(options: RunOptions) -> Result<(), RunError> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

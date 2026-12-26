@@ -65,13 +65,14 @@ impl<T> Live<T> {
         }
     }
 
-    /// Whether a subscription was made (successfully or not).
+    /// Whether a feed is held or subscribing failed; `false` again once [`Self::poll`] finds
+    /// that the host closed the feed.
     #[must_use]
     pub const fn is_subscribed(&self) -> bool {
         self.feed.is_some() || self.error.is_some()
     }
 
-    /// Drain pending events. A closed feed becomes disconnected.
+    /// Drain pending events, at most 256 a call. A closed feed becomes disconnected.
     pub fn poll(&mut self) -> Polled {
         let Some(feed) = self.feed.as_mut() else {
             return Polled::default();

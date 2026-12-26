@@ -1,9 +1,10 @@
 //! Forms: the schema-driven launch form, gate input and step editing.
 //!
-//! A form is a list of text fields over BMUX [`TextInputState`]s with BMUX [`Form`] focus
-//! traversal and required-field validation. Values are parsed per field kind when the form is
-//! submitted; a value that does not parse, or that the host rejects, stays in its field with
-//! the error beside it, so nothing typed is ever lost.
+//! A form is a list of text fields over BMUX [`TextInputState`]s, with focus kept in a BMUX
+//! [`FormState`] and required fields validated by BMUX [`Form`]. Values are parsed per field
+//! kind when the form is submitted; a value that does not parse stays in its field with the
+//! error beside it, and when the host rejects a submission the error shows under the fields.
+//! Either way, the typed text is kept.
 
 use std::cell::RefCell;
 
@@ -21,7 +22,7 @@ pub enum FieldKind {
     Integer,
     /// A number.
     Number,
-    /// `true` or `false`.
+    /// `true` or `false` (`yes` and `no` are taken too).
     Boolean,
     /// Any JSON value.
     Json,

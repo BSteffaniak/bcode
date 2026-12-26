@@ -26,8 +26,9 @@
 //!   host.
 //!
 //! The layout is responsive: three panes when wide, the list and inspector stacked beside the
-//! plane at medium widths, and one pane per page when narrow. Every key is remappable through
-//! `bcode_keymap` scopes named `workflows.*` ([`keymap::Scope`]).
+//! plane at medium widths, and one pane per page when narrow. The UI's actions are remappable
+//! through `bcode_keymap` scopes named `workflows.*` ([`keymap::Scope`]); the panel layout's
+//! commands (`ctrl+w` …, and `esc` restoring a maximized pane) and text editing keys are not.
 //!
 //! [`Workflow`]: bcode_workflow_models::Workflow
 
