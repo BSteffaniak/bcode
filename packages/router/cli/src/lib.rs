@@ -48,10 +48,29 @@ static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLo
 
 /// Runs the brouter command-line interface.
 ///
+/// Arguments are read from the process command line. For `--help`, `--version`,
+/// or invalid arguments, this prints a message and exits the process instead of
+/// returning.
+///
 /// # Errors
 ///
-/// Returns an error when configuration loading, route explanation, JSON output,
-/// or server startup fails.
+/// Returns an error when the selected command fails, including when:
+///
+/// * the configuration cannot be loaded (`serve` falls back to a default
+///   configuration if no config file is found),
+/// * `check-config --strict` reports warnings,
+/// * `doctor` without `--json` finds a failing provider,
+/// * an `auth` login cannot obtain or store credentials,
+/// * `sessions` has no configured telemetry database, cannot read it, or does
+///   not find the requested session or event (`timeline` succeeds for an unknown
+///   session),
+/// * `route` cannot select a model,
+/// * JSON output or server startup fails.
+///
+/// # Panics
+///
+/// Panics if printing to standard output or standard error fails, or if a
+/// command that needs a Tokio runtime is run outside one.
 pub async fn run_cli() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
@@ -1788,7 +1807,7 @@ enum AuthCommand {
 
 #[derive(Debug, Subcommand)]
 enum OpenaiCodexAuthCommand {
-    /// Runs browser login and stores tokens in brouter's sshenv vault.
+    /// Runs browser or device-code login and stores tokens in brouter's sshenv vault.
     Login {
         /// sshenv profile to write.
         #[arg(long, default_value = "openai-max")]
@@ -1934,7 +1953,7 @@ enum Command {
         /// Path to the brouter TOML config.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Emit machine-readable JSON diagnostics.
+        /// Emit machine-readable JSON diagnostics, without checking provider reachability.
         #[arg(long)]
         json: bool,
     },
