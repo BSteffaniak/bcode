@@ -138,7 +138,7 @@ impl UnitChrome {
     }
 
     /// Border glyphs drawn around tool units, when the tool border style
-    /// draws a full frame.
+    /// draws a full frame or `rules`.
     #[must_use]
     pub fn tool_border_set(self) -> Option<BorderSet> {
         self.tool_border.and_then(border_set)

@@ -283,7 +283,8 @@ pub fn d7_activity_labels_advance_on_accepted_frames<D: TranscriptScenarioDriver
 // ---------------------------------------------------------------------------------------------
 
 /// F5/D6/BMUX 11: a wheel tick is scroll damage of the transcript viewport by the wheel rows,
-/// presented with a terminal scroll region, and repaints nothing outside the transcript.
+/// presented with a terminal scroll region, and repaints nothing outside the transcript but the
+/// status row that reports the reading position.
 pub fn d6_wheel_tick_is_scroll_damage_of_the_viewport<D: TranscriptScenarioDriver>() {
     let mut scenario = attach_all::<D>(ScenarioSession::with_turns(20, 2), WIDTH, HEIGHT);
     scenario.check(damage(&scenario).is_full(), || {

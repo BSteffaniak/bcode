@@ -185,7 +185,7 @@ asking: commands, file writes and edits, and every other tool its agent offers, 
 out with `/yolo off`. Path confinement, read-only limits and tool availability still apply.\n\n\
 Run `/yolo` again to step in, or `/yolo always` to step in and not be asked again.";
 
-/// Apply a read or set of the session's mode. A step in that failed is tried again shortly
+/// Apply a read or set of the session's mode. A `--yolo` launch retries a failed step in shortly
 /// (the session may still be opening or recovering), unless the user has stepped it out since.
 pub fn apply_result(
     state: &mut BypassLaunchState,

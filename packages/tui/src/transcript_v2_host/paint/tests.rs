@@ -154,7 +154,7 @@ fn zero_sized_regions_paint_nothing_and_hit_nothing() {
     assert_eq!(host.regions().viewport, None);
 }
 
-/// Wheel up by one tick at `at` and paint the settled frame one second later.
+/// Wheel up by one tick at `at` and return the time one second later, when it has settled.
 fn wheel_up_and_settle(host: &mut TranscriptV2Host, at: Instant) -> Instant {
     let _ = host.handle_mouse(
         MouseEvent::new(MouseEventKind::ScrollUp, Point::new(1, REGION.y + 2)),

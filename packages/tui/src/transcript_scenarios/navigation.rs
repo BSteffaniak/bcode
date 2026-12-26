@@ -359,7 +359,7 @@ fn at_latest_bottom(frame: &ScenarioFrame, last: Marker) -> bool {
     frame.following_bottom && bottom(frame) == Some(last)
 }
 
-/// Long session attached by its latest window, with the transcript focused by a click.
+/// Long session attached by its latest window, with the transcript focused by `alt+u`.
 fn transcript_focused_latest_window<D: TranscriptScenarioDriver>() -> Scenario<D> {
     let session = ScenarioSession::with_turns(400, 1);
     let mut scenario = Scenario::<D>::attach_latest(session, 40, WIDTH, HEIGHT);
