@@ -71,6 +71,7 @@ use bcode_provider_auth_models::{
 use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
 use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
+use chat_reasoning::ReasoningStream;
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 use reqwest::Client;
@@ -86,6 +87,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+mod chat_reasoning;
 mod chatgpt_app;
 mod context_compaction;
 mod image_upload;
@@ -2377,6 +2379,43 @@ struct ChatChunkDelta {
     refusal: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<ChatDeltaToolCall>>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    reasoning_content: Option<String>,
+    #[serde(default, deserialize_with = "text_or_none")]
+    reasoning: Option<String>,
+    /// Structured form of `OpenRouter`, usually beside `reasoning` with the same text.
+    #[serde(default)]
+    reasoning_details: serde_json::Value,
+}
+
+impl ChatChunkDelta {
+    /// The readable reasoning of this delta. Servers that fill several fields repeat the text.
+    fn take_reasoning(&mut self) -> Option<String> {
+        [self.reasoning_content.take(), self.reasoning.take()]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.is_empty())
+            .or_else(|| {
+                let text = self
+                    .reasoning_details
+                    .as_array()?
+                    .iter()
+                    .filter_map(|detail| detail.get("text").or_else(|| detail.get("summary")))
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<String>();
+                (!text.is_empty()).then_some(text)
+            })
+    }
+}
+
+/// The text of a field that has no common definition; any other form counts as absent.
+fn text_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -5964,16 +6003,18 @@ struct ChatStream<'a> {
     /// because the usage follows the reason.
     finish_reason: Option<String>,
     saw_refusal: bool,
+    reasoning: ReasoningStream,
 }
 
 impl<'a> ChatStream<'a> {
-    const fn new(turn: &'a TurnState, name_map: &'a BTreeMap<String, String>) -> Self {
+    fn new(turn: &'a TurnState, name_map: &'a BTreeMap<String, String>) -> Self {
         Self {
             turn,
             name_map,
             tool_calls: ChatToolCalls::new(),
             finish_reason: None,
             saw_refusal: false,
+            reasoning: ReasoningStream::default(),
         }
     }
 
@@ -6025,19 +6066,24 @@ impl<'a> ChatStream<'a> {
         Ok(StreamOutcome::Cancelled)
     }
 
-    fn process_delta(&mut self, delta: ChatChunkDelta) {
-        let refusal = delta.refusal.filter(|refusal| !refusal.is_empty());
+    fn process_delta(&mut self, mut delta: ChatChunkDelta) {
+        let refusal = delta.refusal.take().filter(|refusal| !refusal.is_empty());
         self.saw_refusal |= refusal.is_some();
+        if let Some(text) = delta.take_reasoning() {
+            self.reasoning.delta(self.turn, text);
+        }
         for text in delta.content.into_iter().chain(refusal) {
             if !text.is_empty() {
+                self.reasoning.finish(self.turn);
                 self.turn.push(ProviderTurnEvent::TextDelta { text });
             }
         }
-        self.tool_calls.process_deltas(
-            self.turn,
-            &delta.tool_calls.unwrap_or_default(),
-            self.name_map,
-        );
+        let tool_calls = delta.tool_calls.unwrap_or_default();
+        if !tool_calls.is_empty() {
+            self.reasoning.finish(self.turn);
+        }
+        self.tool_calls
+            .process_deltas(self.turn, &tool_calls, self.name_map);
     }
 
     /// End the response, once, with the outcome its terminal reason and content mean.
@@ -6045,6 +6091,7 @@ impl<'a> ChatStream<'a> {
     /// Tool calls finish here whatever the reason is called, except where it says that the output
     /// was cut off: such a call can look complete and still lack a part of its arguments.
     fn finish(&mut self) -> Result<StreamOutcome, ProviderError> {
+        self.reasoning.finish(self.turn);
         match self.finish_reason.as_deref() {
             Some("length" | "max_tokens" | "model_length") => return Ok(StreamOutcome::MaxTokens),
             Some("content_filter") => {

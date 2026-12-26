@@ -30,7 +30,7 @@ fn event_stream(payloads: &[serde_json::Value]) -> String {
 }
 
 /// Decode one Chat Completions payload per item, followed by `[DONE]`.
-fn decode_chat(
+pub fn decode_chat(
     payloads: &[serde_json::Value],
 ) -> (Result<StreamOutcome, ProviderError>, Vec<ProviderTurnEvent>) {
     let body = event_stream(payloads) + "data: [DONE]\n\n";
