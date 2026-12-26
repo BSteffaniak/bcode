@@ -10,6 +10,10 @@
 //! Diff rendering intentionally reuses `bcode_tui_components::diff_viewer`, so
 //! this crate does not need a dedicated diff dependency. Neovim is controlled
 //! through the embedded msgpack-RPC transport provided by `nvim --embed`.
+//!
+//! Edited text is read back with `\n` line endings and no byte order mark, so a
+//! CRLF file counts as changed, and applying rewrites it with `\n`, even if no
+//! step edits it. An empty file likewise counts as changed and gains a newline.
 
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_tui_components::diff_viewer::{DiffLineKind, diff_from_text};
@@ -47,10 +51,13 @@ pub enum VimEditObservationGranularity {
     Step,
     /// Observe after each key token inside key steps.
     ///
-    /// This affects only live frames sent to an observer, not recorded events.
-    /// Key steps containing an operator, visual-mode, or similar token (such as
-    /// `c`, `d`, `p`, or `v`) still produce one frame for the whole step.
-    /// Interactive sessions ignore this setting.
+    /// Without an observer, and in interactive sessions, this has no effect.
+    /// Key steps containing `c`, `d`, `y`, `p`, `P`, `r`, `R`, `g`, `z`, `v`,
+    /// `V`, or `<C-v>` still run whole and produce one frame. Other key steps
+    /// are sent to Neovim one token at a time, which can change the edit:
+    /// pending commands and Insert mode do not carry over to the next token, as
+    /// `/foo<CR>` or `ifoo<Esc>` would need, and a `<` without `>` fails the
+    /// step.
     Key,
 }
 
@@ -96,10 +103,11 @@ pub enum VimEditMode {
 #[serde(rename_all = "snake_case")]
 pub enum VimEditSandbox {
     /// Safer mode that allows only the `s`, `substitute`, and `nohlsearch` Ex
-    /// commands, both in Ex steps and after `:` in key steps.
+    /// commands, both in Ex steps and after any `:` in key steps, even in typed
+    /// text.
     ///
-    /// Only the leading command name is checked, and other key input and
-    /// inserted text are not checked, so this is not a security boundary.
+    /// Only the leading command name is checked, and other key input and the
+    /// text of insert steps are not checked, so this is not a security boundary.
     Default,
     /// Explicit dangerous bypass for users who intentionally opt out of checks.
     DangerouslyDisabled,
@@ -110,8 +118,12 @@ pub enum VimEditSandbox {
 #[serde(rename_all = "snake_case")]
 pub enum VimEditStep {
     /// Send real Vim key notation such as `/foo<CR>` or `ciw`.
+    ///
+    /// As with `:normal`, Insert mode and unfinished command lines end with the
+    /// step; a later step does not continue them.
     Keys { input: String },
-    /// Insert literal text at the current Neovim cursor/mode.
+    /// Insert literal text at the current Neovim cursor/mode. In Normal mode,
+    /// such as after a `ciw` key step, it goes after the cursor character.
     Insert { text: String },
     /// Execute an Ex command through Neovim RPC.
     Ex { command: String },
@@ -314,7 +326,8 @@ pub struct VimEditSessionFinishResult {
 /// Long-lived RPC-backed Vim edit session.
 ///
 /// Dropping an open session shuts Neovim down without writing to the requested
-/// file. Dropping it from within a Tokio runtime panics.
+/// file. Dropping any session, even a closed one, from within a Tokio runtime
+/// panics.
 pub struct VimEditSession {
     runtime: tokio::runtime::Runtime,
     session: Option<NeovimSession>,
@@ -427,7 +440,7 @@ pub enum VimEditError {
     /// The requested file could not be read.
     #[error("failed to read {path:?}: {source}")]
     ReadFile { path: PathBuf, source: io::Error },
-    /// The requested file is too large for MVP Vim editing.
+    /// The requested file is larger than 4 MiB.
     #[error("file {path:?} is {bytes} bytes, which exceeds the {max_bytes} byte limit")]
     FileTooLarge {
         /// File path.
@@ -630,7 +643,8 @@ impl VimEditSession {
     /// Returns an error when sandbox policy rejects the step, Neovim reports a
     /// step failure, Neovim cannot be queried, the session times out, or the
     /// session has already ended. A [`VimEditError::Timeout`] or
-    /// [`VimEditError::UnexpectedExit`] error closes the session.
+    /// [`VimEditError::UnexpectedExit`] error closes the session. After other
+    /// errors it stays open, keeping any edits the failed step already made.
     ///
     /// # Panics
     ///
@@ -709,6 +723,9 @@ impl VimEditSession {
     }
 
     /// Finish the session and optionally apply the final buffer to the requested file.
+    ///
+    /// Applying a changed buffer overwrites any changes made to the file since
+    /// the session started.
     ///
     /// # Errors
     ///
