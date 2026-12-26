@@ -98,7 +98,8 @@ Normalization follows `docs/claude-code-native-parity-contract.md`:
   sidecar keyed by the same item id (bounded, coalesced; dropped rather than queued under
   pressure). The transport reader merges adjacent deltas and drops notifications the adapter
   does not interpret (output deltas, diffs, rate limits, warnings), so streaming cannot
-  exhaust the bounded queue. A waiting observe holds a live-only page for 40 ms.
+  exhaust the bounded queue. A waiting observe holds a live-only page for up to 10 ms, and not
+  at all after 80 ms without a live flush.
 * Pages with nothing to transfer carry no retention page and no successor cursor.
 * Approvals carry `tool_name` (`shell` / `apply_patch`) and a bounded `input_preview` (command,
   cwd and reason, or the retained diff).
@@ -125,9 +126,9 @@ never replayed.
 ## Resume and recovery
 
 `prepare_resume` validates an exact host recovery intent without spawning: same generation and
-instance, the configured exact version, a well-formed native thread id and an absolute
-workspace. The resumed open re-probes the executable (the version must match), disables and
-fences remote control, and calls `thread/resume {threadId, excludeTurns:true}`; native history
+instance, a well-formed recorded native version, a well-formed native thread id and an absolute
+workspace. The resumed open accepts a different installed CLI version (the binding keeps its
+recorded one), disables and fences remote control, and calls `thread/resume {threadId, excludeTurns:true}`; native history
 is never replayed into Bcode and prior input is never resent. `release_transport` answers only
 for the exact retained Close whose app-server the supervisor physically reaped.
 
@@ -169,7 +170,6 @@ it starts, even if the browser flow is later abandoned.
   fabricated.
 * Native multi-agent delegation (disabled and verified before opening).
 * Atomic conditional start: app-server `turn/start` has no idle precondition.
-* Resume across a native version change (the binding records the probed version).
 
 ## Tests
 
@@ -177,6 +177,9 @@ it starts, even if the browser flow is later abandoned.
   (`tests/fixtures/app_server.py`) covering admission, steering, retries, callbacks,
   lifecycle, live/segmented transcript, overflow and auth.
 * `tests/native_subscription.rs` (`#[ignore]`) — one real first turn through the session API.
+  It requires `BCODE_NATIVE_CODEX_HOME`, is pinned to one machine's Codex `0.164.0` path and
+  hash, and still expects a later `NextTurn` to be refused, contrary to
+  [turn admission](#turn-admission).
 * `packages/bcode/tests/harness_codex_acceptance.rs` (`#[ignore]`) — daemon journey: selected
   model, approval, later turn, model switch, restart, recovery and resumed context:
 
