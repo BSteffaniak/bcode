@@ -1012,8 +1012,8 @@ impl GitHub {
     /// Run any GraphQL request (a query or a mutation) on `host` with JSON `variables`, through
     /// the configured transport. The response is returned as GitHub sent it; a response that
     /// reports errors is left for the caller to interpret ([`check_response`]), except that
-    /// through `gh` one without data is an error, and that a mutation's fails when it leaves open
-    /// whether the mutation was applied.
+    /// through `gh` one without data is an error, and that a mutation's fails when it also has a
+    /// result or leaves open whether the mutation was applied.
     ///
     /// With [`Transport::Auto`] and the `http` feature, `gh` is tried when HTTPS fails as
     /// unauthenticated or unavailable (which includes timeouts, server errors and rate limiting).
@@ -1023,7 +1023,8 @@ impl GitHub {
     /// # Errors
     /// * [`ForgeError::UnsupportedHost`] for a host this client does not serve.
     /// * [`ForgeError::OutcomeUnknown`] when a mutation may have reached GitHub and no answer
-    ///   says whether it was applied. Do not send it again without looking.
+    ///   says whether it was applied, or when GitHub reports errors next to its result. Do not
+    ///   send it again without looking.
     /// * The transport's failure (unauthenticated, forbidden, unavailable, failed). A mutation
     ///   that fails this way was not applied.
     ///
