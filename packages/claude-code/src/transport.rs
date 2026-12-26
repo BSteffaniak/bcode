@@ -384,7 +384,8 @@ impl ClaudeSession {
     /// Launch with bounded in-process SDK MCP server names. `McpMessage` callbacks
     /// are routed to the caller; this library never executes tools itself.
     /// It does answer `initialize`, `ping`, `notifications/initialized` and, during control
-    /// initialization, `tools/list` (with no tools).
+    /// initialization, `tools/list` (with no tools). To offer tools, call
+    /// [`ClaudeClient::refresh_sdk_catalogs`] afterwards and answer the `tools/list` callbacks.
     /// # Errors
     /// Same as `spawn`, or more than 32 or invalid/duplicate server identities.
     pub async fn spawn_with_sdk_servers(
