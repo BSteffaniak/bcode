@@ -278,6 +278,8 @@ impl ModelCatalogResolver {
 
     /// Spawn a coalesced background refresh without delaying the caller.
     ///
+    /// Same as [`Self::refresh_if_stale`].
+    ///
     /// # Panics
     ///
     /// Panics if a refresh is admitted and there is no current Tokio runtime.
@@ -301,7 +303,7 @@ impl ModelCatalogResolver {
     /// Reserve a coalesced refresh for caller-owned scheduling.
     ///
     /// Returns `None` when remote overlays are disabled, another refresh owns the
-    /// reservation, diagnostics are busy, or the retry interval has not elapsed.
+    /// reservation, diagnostics are busy, or the one-minute retry interval has not elapsed.
     /// This method does not spawn work. Dropping the returned future, even before
     /// its first poll, releases the reservation. Polling still uses native HTTP,
     /// filesystem cache access, and time; this is not a simulated transport.
@@ -753,6 +755,9 @@ impl ModelCatalog {
     /// Remote fetch/cache failures are ignored so the bundled catalog remains the
     /// reliable source of truth and Bcode stays usable offline.
     ///
+    /// Local live snapshots from `BCODE_MODEL_CATALOG_LIVE_DIR` are applied too, even when remote
+    /// overlays are disabled.
+    ///
     /// # Errors
     ///
     /// Returns an error if bundled catalog source loading or validation fails.
@@ -764,6 +769,9 @@ impl ModelCatalog {
     ///
     /// Remote fetch/cache failures are ignored so the bundled catalog remains the
     /// reliable source of truth and Bcode stays usable offline.
+    ///
+    /// Local live snapshots from `BCODE_MODEL_CATALOG_LIVE_DIR` are applied too, even when remote
+    /// overlays are disabled.
     ///
     /// # Errors
     ///
@@ -783,6 +791,9 @@ impl ModelCatalog {
     }
 
     /// Get a model catalog entry by exact id or alias.
+    ///
+    /// Aliases may be `prefix*` or `*substring*` patterns; an exact match wins, then the longest
+    /// pattern.
     #[must_use]
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<&ModelCatalogEntry> {
         self.provider(provider_id)
@@ -790,6 +801,8 @@ impl ModelCatalog {
     }
 
     /// Enrich a provider-discovered model with catalog metadata.
+    ///
+    /// Same as [`Self::enrich_model_with_defaults`].
     #[must_use]
     pub fn enrich_model(&self, provider_id: &str, model: ModelInfo) -> ModelInfo {
         let model = if let Some(entry) = self.model(provider_id, &model.model_id) {
@@ -1826,7 +1839,7 @@ fn overlay_cached_live(document: &mut CatalogDocument, client: &RemoteCatalogCli
     }
 }
 
-/// Load a catalog from provider TOML files in a source directory.
+/// Load a catalog from the `providers/*.toml` files under a source directory.
 ///
 /// # Errors
 ///
@@ -2093,6 +2106,8 @@ pub fn build_artifacts_with_live(
 }
 
 /// Load generated live snapshots from a directory.
+///
+/// A missing directory yields no snapshots.
 ///
 /// # Errors
 ///

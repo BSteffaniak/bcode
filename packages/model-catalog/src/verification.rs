@@ -65,14 +65,15 @@ pub struct VerificationOptions {
     pub id_pattern: Option<String>,
     /// Only verify catalog models absent from provider discovery.
     pub catalog_only: bool,
-    /// Only verify provider-discovered models.
+    /// Only verify provider-discovered models. Subscription auth and `bedrock` discover none.
     pub discovered_only: bool,
     /// Print candidates without sending verification requests. Provider model discovery and
     /// remote catalog loading can still use the network.
     pub dry_run: bool,
-    /// JSON report output path.
+    /// JSON report output path. `None` prints the report to stdout, after the per-model lines.
     pub output: Option<PathBuf>,
-    /// OpenAI-compatible API base URL. Not used with subscription auth.
+    /// OpenAI-compatible API base URL. Not used with subscription auth. `None` uses the
+    /// environment or the provider's default.
     pub base_url: Option<String>,
     /// Request timeout in seconds.
     pub timeout_seconds: u64,
@@ -119,7 +120,7 @@ pub struct VerificationReport {
     pub verified_at: String,
     /// Prompt sent to models.
     pub prompt: String,
-    /// Auth/transport mode used.
+    /// Requested auth mode; `transport` names the one used.
     pub auth_mode: String,
     /// Transport implementation label.
     pub transport: String,

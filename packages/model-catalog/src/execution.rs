@@ -135,7 +135,7 @@ impl crate::ModelCatalogResolver {
     /// # Errors
     ///
     /// Returns `NotFound` for absent exact membership, `Ambiguous` for multiple matches (before
-    /// checking readiness), or `NotReady` when evidence does not establish discovery/readiness.
+    /// checking readiness), or `NotReady` as [`Self::execution_model_eligibility`] does.
     pub fn resolve_execution_selection(
         entries: &[ExecutionModel],
         selection: ExecutionModelSelection,
@@ -172,8 +172,9 @@ impl crate::ModelCatalogResolver {
     ///
     /// # Errors
     ///
-    /// Returns `NotReady` for unknown route/auth readiness, unavailable model access, missing
-    /// native account identity, or insufficient discovery/selector evidence.
+    /// Returns `NotReady` for unknown route/auth readiness of a harness model, unavailable model
+    /// access, missing native account identity, insufficient discovery/selector evidence, or a
+    /// readiness that does not fit the route.
     pub fn execution_model_eligibility(
         target: &ExecutionModel,
     ) -> Result<ExecutionAttemptEligibility, ExecutionSelectionError> {

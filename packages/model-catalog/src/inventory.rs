@@ -20,6 +20,8 @@ const TTL: u64 = 24 * 60 * 60;
 pub type Inventory = BTreeMap<String, Vec<ModelInfo>>;
 
 /// Process-local baseline, independent of remote configuration, cache and credentials.
+///
+/// Holds only OpenAI-compatible and Bedrock providers, at most 128 visible models per adapter.
 #[must_use]
 pub fn bundled() -> &'static Inventory {
     static BASELINE: LazyLock<Inventory> = LazyLock::new(|| {
@@ -89,6 +91,8 @@ fn now() -> u64 {
 
 impl InventoryCache {
     /// Treat unusable or incompatible cache files as misses.
+    ///
+    /// Listings older than 24 hours are dropped.
     #[must_use]
     pub fn load(directory: &Path) -> Self {
         Self::read(directory, now()).unwrap_or_default()
@@ -125,6 +129,10 @@ impl InventoryCache {
     }
 
     /// Replace one successful direct-provider listing. Failures must not call this.
+    ///
+    /// Only the first 128 models are considered, and hidden or unsupported ones are skipped. IDs
+    /// must be at most 192 ASCII letters, digits or `._:/-`, without `://` or a leading `sk-`;
+    /// others are ignored, as is a 17th provider.
     pub fn record<'a>(&mut self, plugin: &str, models: impl Iterator<Item = &'a ModelInfo>) {
         if !identifier(plugin) || (self.0.len() >= MAX_PROVIDERS && !self.0.contains_key(plugin)) {
             return;
@@ -158,6 +166,9 @@ impl InventoryCache {
     }
 
     /// Merge newly chosen provider listings with other unexpired previews.
+    ///
+    /// The oldest preview is evicted to stay within 16 providers. A listing that
+    /// [`Self::record`] left empty does not remove the saved one.
     ///
     /// # Errors
     /// Returns an error if the merged snapshot cannot be published.

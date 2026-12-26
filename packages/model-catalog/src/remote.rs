@@ -25,7 +25,10 @@ const MAX_CACHED_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// Runtime remote catalog overlay configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteCatalogOptions {
-    /// Base URL for the remote catalog API.
+    /// Base URL for the remote catalog API: HTTP(S) without credentials, query or fragment.
+    ///
+    /// The catalog is read from this URL itself if it ends in `/v1/catalog.json`, and from
+    /// `/api/v1/catalog` below any other non-default URL.
     pub base_url: String,
     /// Filesystem cache directory.
     pub cache_dir: PathBuf,
@@ -54,6 +57,10 @@ impl RemoteCatalogOptions {
     }
 
     /// Build options from environment variables and platform defaults.
+    ///
+    /// Reads `BCODE_MODEL_CATALOG_URL`, `BCODE_MODEL_CATALOG_CACHE_DIR` and
+    /// `BCODE_DISABLE_REMOTE_MODEL_CATALOG`. The last disables remote overlays only when it is
+    /// `1`, `true`, `TRUE`, `yes` or `YES`.
     #[must_use]
     pub fn from_env() -> Self {
         Self {
@@ -515,6 +522,9 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Overlay remote catalog data onto a bundled catalog document.
+///
+/// Support declarations in `remote` are not applied: existing entries keep their own, and new
+/// entries have none.
 pub fn overlay_remote_catalog(local: &mut CatalogDocument, remote: &CatalogDocument) {
     let mut remote = remote.clone();
     stamp_missing_pricing_revisions(&mut remote);

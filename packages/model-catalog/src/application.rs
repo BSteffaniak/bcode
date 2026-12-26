@@ -23,15 +23,16 @@ pub struct ApplicationModelList {
 /// A bounded caller-owned model check; consent is explicit and never inferred from discovery.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApplicationModelCheck {
-    /// Caller-owned identity used for cancellation.
+    /// Caller-owned identity used for cancellation: 1 to 128 ASCII letters, digits, `_` or `-`,
+    /// not shared with an active check.
     pub check_id: String,
     /// Optional session selection context, verified before provider access.
     pub session_id: Option<bcode_session_models::SessionId>,
     /// Explicit provider override, otherwise canonical caller/session selection.
     pub provider_plugin_id: Option<String>,
-    /// Bounded requested model identities.
+    /// 1 to 16 requested model identities, each at most 256 bytes.
     pub model_ids: Vec<String>,
-    /// Per-check bounded timeout.
+    /// Timeout for each model, 1 to 60 seconds.
     pub timeout_seconds: u64,
     /// Explicit consent for provider spending.
     pub allow_provider_requests: bool,
@@ -85,6 +86,7 @@ pub trait ModelApplication: Sync {
         request: ApplicationModelCheck,
     ) -> impl Future<Output = Result<bcode_model::ModelCheckReport, ModelApplicationFailure>> + Send;
     /// Request cancellation of this caller's check; acceptance is not terminal proof.
+    /// Returns `false` if this caller has no active check with that ID.
     /// # Errors
     /// Fails if the application is unavailable.
     fn cancel_model_check(

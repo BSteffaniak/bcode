@@ -61,6 +61,8 @@ impl EvidenceStore {
     }
     /// Read a bounded snapshot; missing state is empty, damaged state is never overwritten.
     ///
+    /// The time argument is ignored: expired observations are included.
+    ///
     /// # Errors
     /// Returns a normalized I/O, version, validation, or size-limit failure.
     pub fn snapshot(&self, _now_ms: u64) -> Result<EvidenceDocument, EvidenceError> {

@@ -70,6 +70,7 @@ pub fn prepare_support_patch(
 ///
 /// Creates minimal entries for previously missing working models, with unknown
 /// capability/context/pricing metadata. Does not infer tool/image/cache support.
+/// The returned changes include removals skipped because the catalog lacks the model.
 ///
 /// # Errors
 /// Rejects unknown patch or evidence versions, stale revisions, empty or unchanged new
