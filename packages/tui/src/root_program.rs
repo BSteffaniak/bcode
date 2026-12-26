@@ -3739,6 +3739,12 @@ impl BcodeRuntimeModel {
                 | "tools.resetDisclosure" => {
                     self.run_transcript_route(&route);
                 }
+                "model.select" => {
+                    super::chat_loop::request_execution_picker(
+                        &mut self.chat,
+                        &mut self.loop_state,
+                    );
+                }
                 "streaming.configure" => {
                     self.loop_state.open_streaming_configurator(&mut self.chat);
                 }
@@ -6126,6 +6132,7 @@ fn managed_host_route(route: &str) -> bool {
             | "turn.cancel"
             | "theme.select"
             | "profile.select"
+            | "model.select"
             | "streaming.configure"
             | "help"
     )
@@ -7922,6 +7929,66 @@ mod tests {
             "a new sequence started"
         );
         drop(model);
+    }
+
+    /// "Model: Select" on the palette opens the switcher that `/model` opens, so its choice is
+    /// saved the same way; while a turn runs it only asks to wait.
+    #[tokio::test]
+    async fn the_palette_model_route_opens_the_model_switcher() {
+        let select = |model: &mut super::BcodeRuntimeModel| {
+            model.apply_root_command_action(super::super::chat_loop::CommandDispatchRequest {
+                action: bcode_command::CommandAction::Host {
+                    route: "model.select".to_owned(),
+                },
+                session: bcode_command::CommandSessionRequirement::Optional,
+            });
+        };
+        for (width, height) in [(80, 24), (4, 2), (1, 1)] {
+            let mut model =
+                root_test_model_with_history(bcode_session_models::SessionId::new(), &[]);
+            select(&mut model);
+            assert!(model.loop_state.has_model_picker());
+            assert_eq!(
+                model.loop_state.foreground(),
+                Some(super::super::foreground::Foreground::Model)
+            );
+            let mut bytes = Vec::new();
+            let mut terminal = bmux_tui::terminal::Terminal::new(
+                &mut bytes,
+                bmux_tui::geometry::Rect::new(0, 0, width, height),
+            );
+            bmux_tui_runtime::Presenter::present(
+                &mut super::bcode_runtime_presenter(&mut terminal),
+                &mut model,
+            )
+            .expect("draws at every size");
+            assert!(
+                terminal
+                    .hits()
+                    .regions()
+                    .iter()
+                    .all(|region| region.area.right() <= width && region.area.bottom() <= height),
+                "{width}x{height}"
+            );
+            drop(terminal);
+            let drawn = String::from_utf8_lossy(&bytes);
+            assert!(width < 80 || drawn.contains("odel"), "{drawn}");
+            drop(model);
+        }
+
+        let mut busy = root_test_model_with_history(bcode_session_models::SessionId::new(), &[]);
+        busy.chat
+            .app
+            .set_activity_for_test(super::super::activity::ActivityState::PreparingModelRequest);
+        select(&mut busy);
+        assert!(!busy.loop_state.has_model_picker());
+        assert!(
+            busy.chat
+                .app
+                .status()
+                .starts_with("Wait for the current turn")
+        );
+        drop(busy);
     }
 
     /// FO2/FO3 through the command palette: "Focus transcript units" toggles transcript focus,

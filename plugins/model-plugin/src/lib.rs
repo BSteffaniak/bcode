@@ -65,7 +65,7 @@ impl Commands for ModelPlugin {
 
 fn invoke_command(request: &InvokeCommandRequest) -> author::Result<InvokeCommandResponse> {
     match request.command_id.as_str() {
-        "model.status" | "model.serverStatus" | "runtime.status" | "model.select" => {
+        "model.status" | "model.serverStatus" | "runtime.status" => {
             Ok(command_route_response(request))
         }
         _ => Err(author::Error::service(
@@ -110,12 +110,18 @@ fn model_palette_command_contributions() -> Vec<CommandContribution> {
             "Show active runtime work",
             "runtime",
         ),
-        model_command(
-            "model.select",
-            "Model: Select",
-            "Pick a model for this session",
-            "model",
-        ),
+        CommandContribution {
+            // The host's model switcher selects; the plugin has no surface of its own for it.
+            action: CommandAction::Host {
+                route: "model.select".to_string(),
+            },
+            ..model_command(
+                "model.select",
+                "Model: Select",
+                "Pick a model for this session",
+                "model",
+            )
+        },
     ]
 }
 
@@ -175,7 +181,6 @@ pub fn model_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
         ("model.status", "Model Status"),
         ("model.serverStatus", "Server Model Status"),
         ("runtime.status", "Runtime Status"),
-        ("model.select", "Select Model"),
     ] {
         registry.register_factory(Box::new(ModelCommandSurfaceFactory {
             surface_kind,
@@ -375,7 +380,6 @@ fn model_surface_lines(surface_kind: &str, options: &serde_json::Value) -> Vec<S
         "model.status" => model_status_lines(options, false),
         "model.serverStatus" => model_status_lines(options, true),
         "runtime.status" => runtime_status_lines(options),
-        "model.select" => model_select_lines(),
         _ => vec!["Model command surface".to_string()],
     }
 }
@@ -416,14 +420,10 @@ fn runtime_status_lines(options: &serde_json::Value) -> Vec<String> {
 }
 
 fn model_status_lines(options: &serde_json::Value, server_defaults: bool) -> Vec<String> {
-    let hydrated = options
-        .get(if server_defaults {
-            "default_model_status"
-        } else {
-            "session_model_status"
-        })
-        .or_else(|| options.get("default_model_status"));
-    if let Some(status) = hydrated {
+    let session = options
+        .get("session_model_status")
+        .filter(|_| !server_defaults);
+    if let Some(status) = session.or_else(|| options.get("default_model_status")) {
         let provider = status
             .get("provider_plugin_id")
             .and_then(serde_json::Value::as_str)
@@ -434,8 +434,12 @@ fn model_status_lines(options: &serde_json::Value, server_defaults: bool) -> Vec
             .unwrap_or("default model");
         let mut lines = vec![if server_defaults {
             "Server default model status".to_string()
-        } else {
+        } else if session.is_some() {
             "Session model status".to_string()
+        } else if options.get("session_id").is_some() {
+            "Default model status (session status unavailable)".to_string()
+        } else {
+            "Default model status (no active session)".to_string()
         }];
         lines.push(format!("Provider: {provider}"));
         lines.push(format!("Model: {model}"));
@@ -480,32 +484,6 @@ fn model_status_lines(options: &serde_json::Value, server_defaults: bool) -> Vec
     }
     lines.push(format!("Profiles: {}", config.model.profiles.len()));
     lines.push(format!("Aliases: {}", config.model.aliases.len()));
-    lines
-}
-
-fn model_select_lines() -> Vec<String> {
-    let config = match bcode_config::load_config() {
-        Ok(config) => config,
-        Err(error) => return vec![format!("model config unavailable: {error}")],
-    };
-    let mut lines = vec!["Configured model choices".to_string()];
-    lines.extend(
-        config
-            .model
-            .aliases
-            .keys()
-            .map(|alias| format!("* alias: {alias}")),
-    );
-    lines.extend(
-        config
-            .model
-            .profiles
-            .keys()
-            .map(|profile| format!("* profile: {profile}")),
-    );
-    if lines.len() == 1 {
-        lines.push("No aliases or profiles configured.".to_string());
-    }
     lines
 }
 
@@ -700,8 +678,84 @@ mod tests {
     }
 
     #[test]
-    fn every_contributed_command_opens_its_own_surface() {
-        for command in model_palette_command_contributions() {
+    fn selecting_a_model_runs_the_hosts_switcher_and_opens_no_surface() {
+        let contributions = model_palette_command_contributions();
+        let select = contributions
+            .iter()
+            .find(|command| command.id == "model.select")
+            .expect("contributed");
+        assert_eq!(
+            select.action,
+            CommandAction::Host {
+                route: "model.select".into()
+            }
+        );
+        assert!(invoke_command(&request("model.select")).is_err());
+    }
+
+    #[test]
+    fn model_status_names_whose_status_it_shows() {
+        use bmux_tui::buffer::Buffer;
+
+        let status = |model: &str| serde_json::json!({ "model_id": model });
+        let defaults = serde_json::json!({ "default_model_status": status("default") });
+        let mut unavailable = defaults.clone();
+        unavailable["session_id"] = "s".into();
+        let mut session = unavailable.clone();
+        session["session_model_status"] = status("own");
+        for (options, kind, title, model) in [
+            (&session, "model.status", "Session model status", "own"),
+            (
+                &unavailable,
+                "model.status",
+                "Default model status (session status unavailable)",
+                "default",
+            ),
+            (
+                &defaults,
+                "model.status",
+                "Default model status (no active session)",
+                "default",
+            ),
+            (
+                &session,
+                "model.serverStatus",
+                "Server default model status",
+                "default",
+            ),
+        ] {
+            let surface = ModelCommandSurface {
+                close_hint: "Close".into(),
+                id: "model.status",
+                title: "Model Status",
+                lines: model_surface_lines(kind, options),
+                text_view: std::cell::Cell::new(
+                    bmux_tui_components::scroll_view::ScrollViewState::default(),
+                ),
+            };
+            for (width, height) in [(60, 10), (3, 2), (1, 1), (0, 0)] {
+                let area = Rect::new(0, 0, width, height);
+                let mut buffer = Buffer::empty(area);
+                surface.render_themed(area, &mut PaintCx::new(&mut Frame::new(&mut buffer)), None);
+                let drawn = buffer
+                    .cells()
+                    .iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>();
+                if width == 60 {
+                    assert!(drawn.contains(title), "{drawn}");
+                    assert!(drawn.contains(&format!("Model: {model}")), "{drawn}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_plugin_command_opens_its_own_surface() {
+        for command in model_palette_command_contributions()
+            .into_iter()
+            .filter(|command| matches!(command.action, CommandAction::Plugin { .. }))
+        {
             let response = invoke_command(&request(&command.id)).expect("contributed command");
             assert!(response.success);
             assert_eq!(

@@ -24,11 +24,6 @@ description = "Plugin-owned runtime status UI"
 kind        = "runtime.status"
 title       = "Runtime Status"
 
-[[tui_surfaces]]
-description = "Plugin-owned model selection UI"
-kind        = "model.select"
-title       = "Select Model"
-
 [runtime]
 abi_version = 5
 library     = "libbcode_model_plugin.dylib"
