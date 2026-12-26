@@ -54,7 +54,8 @@ pub const REVIEW_ERROR_GIT_FAILED: &str = "git_failed";
 pub const REVIEW_DIAGNOSTIC_PROVIDER_REQUIRED: &str = "provider_required";
 /// Diagnostic code: the source kind is unknown to this version and was preserved unchanged.
 pub const REVIEW_DIAGNOSTIC_UNSUPPORTED_SOURCE: &str = "unsupported_source_kind";
-/// Diagnostic code: a source revision could not be resolved.
+/// Diagnostic code: a source could not be resolved, for example because a revision does not exist
+/// locally or the source names no commits or paths.
 pub const REVIEW_DIAGNOSTIC_UNRESOLVED_REVISION: &str = "unresolved_revision";
 
 impl RevisionRef {

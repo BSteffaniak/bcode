@@ -27,7 +27,7 @@ pub const REVIEW_SOURCE_ERROR_PULL_NOT_FOUND: &str = "pull_not_found";
 pub const REVIEW_SOURCE_ERROR_PULL_CLOSED: &str = "pull_closed";
 /// Error code: fetching the pull request's commits failed.
 pub const REVIEW_SOURCE_ERROR_FETCH_FAILED: &str = "fetch_failed";
-/// Error code: the provider could not be reached or answered with an error.
+/// Error code: the provider failed in a way that no other code names.
 pub const REVIEW_SOURCE_ERROR_FAILED: &str = "provider_failed";
 /// Error code: the caller stopped wanting the answer (the review was closed) before it was done.
 pub const REVIEW_SOURCE_ERROR_CANCELLED: &str = "cancelled";

@@ -1644,7 +1644,7 @@ pub const MAX_GUIDE_PAGE_RECORD_BYTES: usize = 3 * 1024 * 1024;
 /// A page attached to a review's pages guide: one per guide version and page.
 ///
 /// The page itself lives in its session's page store; this is the durable record that it
-/// belongs to the review, what it was written against, and the rendering it was attached with.
+/// belongs to the review, the heads of its guide version, and the rendering it was attached with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuidePage {
     /// The pages guide.
@@ -1664,7 +1664,8 @@ pub struct GuidePage {
     pub section_id: String,
     /// The rendering attached: title, policy, libraries and self-contained sanitized HTML.
     pub page: bcode_page_models::PageRef,
-    /// The heads the review's sources resolved to when it was attached.
+    /// The heads its guide version is pinned to, even when the page was carried over from an
+    /// earlier version.
     #[serde(default)]
     pub heads: BTreeMap<String, GuideHead>,
     /// When first attached to this version, in milliseconds since the Unix epoch.
