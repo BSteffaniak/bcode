@@ -61,6 +61,8 @@ pub fn program() -> Result<PathBuf, Failure> {
 
 /// Claude Code settings using `credential` through the broker.
 ///
+/// `home` is Claude Code's settings directory, such as `~/.claude`.
+///
 /// # Errors
 /// * A path cannot be written into the settings
 /// * The name is not a valid credential name
@@ -93,6 +95,8 @@ pub fn claude(
 }
 
 /// Codex settings using `credential` through the broker.
+///
+/// `home` is Codex's settings directory, such as `~/.codex`.
 ///
 /// # Errors
 /// * A path cannot be written into the settings
