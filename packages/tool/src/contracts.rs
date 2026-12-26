@@ -94,7 +94,7 @@ pub struct ToolSessionRuntimeContext {
     /// Model-provider plugin selected for the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_plugin_id: Option<String>,
-    /// Provider-neutral model identifier selected for the turn.
+    /// Model identifier selected for the turn, usually the provider's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
 }

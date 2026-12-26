@@ -248,7 +248,7 @@ impl ToolList {
         list
     }
 
-    /// Whether the host understands an explicit runtime-stability promise.
+    /// Whether the list makes a runtime-stability promise in a version the host understands.
     #[must_use]
     pub fn is_runtime_stable(&self) -> bool {
         self.cache_policy
