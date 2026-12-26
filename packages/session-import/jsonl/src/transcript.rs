@@ -23,8 +23,10 @@ pub struct Origin {
 pub struct Transcript {
     events: Vec<ImportableSessionEvent>,
     counts: BTreeMap<&'static str, (&'static str, u64)>,
-    requested: BTreeSet<String>,
-    finished: BTreeSet<String>,
+    /// Position of the latest call of each identity.
+    calls: BTreeMap<String, usize>,
+    /// Positions of the calls that have no result yet.
+    open: BTreeSet<usize>,
     model: Option<(String, String)>,
 }
 
@@ -148,12 +150,13 @@ impl Transcript {
         }
     }
 
-    /// Add a tool call. A second call with the same identity is counted and left out.
+    /// Add a tool call.
+    ///
+    /// A source can give several calls one identity. Each is kept, and a result belongs to the
+    /// latest of them; Bcode tells them apart when it stores the history.
     pub fn tool_call(&mut self, origin: &Origin, call_id: &str, name: &str, arguments: String) {
-        if !self.requested.insert(call_id.to_owned()) {
-            self.repeated_tool_entry();
-            return;
-        }
+        self.calls.insert(call_id.to_owned(), self.events.len());
+        self.open.insert(self.events.len());
         self.push(
             origin,
             ImportableSessionEventKind::ToolCallRequested {
@@ -166,16 +169,20 @@ impl Transcript {
 
     /// Add the result of a tool call. Only the first result of a call is kept.
     pub fn tool_result(&mut self, origin: &Origin, call_id: &str, result: String, is_error: bool) {
-        if !self.finished.insert(call_id.to_owned()) {
-            self.repeated_tool_entry();
-            return;
-        }
-        if !self.requested.contains(call_id) {
+        if !self.calls.contains_key(call_id) {
             self.count(
                 "tool_results_without_call",
                 "tool result(s) without a call in the source shown under an unknown tool",
             );
             self.tool_call(origin, call_id, UNKNOWN_TOOL, "{}".to_owned());
+        }
+        if !self
+            .calls
+            .get(call_id)
+            .is_some_and(|call| self.open.remove(call))
+        {
+            self.count("repeated_tool_results", "repeated tool result(s) left out");
+            return;
         }
         self.push(
             origin,
@@ -187,34 +194,23 @@ impl Transcript {
         );
     }
 
-    fn repeated_tool_entry(&mut self) {
-        self.count(
-            "repeated_tool_entries",
-            "repeated tool call(s) or result(s) left out",
-        );
-    }
-
     /// Close the calls that have no result, and return the events and warnings.
     ///
     /// The closing result follows its call directly, so the history holds no open call at any
     /// later point.
     #[must_use]
     pub fn finish(mut self) -> (Vec<ImportableSessionEvent>, Vec<ImportWarning>) {
-        let open = self
-            .requested
-            .difference(&self.finished)
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        let open = std::mem::take(&mut self.open);
         self.count_many(
             "tool_calls_without_result",
             "tool call(s) without a result in the source closed as failed",
             open.len(),
         );
         let mut events = Vec::with_capacity(self.events.len() + open.len());
-        for event in self.events {
+        for (index, event) in self.events.into_iter().enumerate() {
             let closing = match &event.kind {
                 ImportableSessionEventKind::ToolCallRequested { tool_call_id, .. }
-                    if open.contains(tool_call_id) =>
+                    if open.contains(&index) =>
                 {
                     Some(ImportableSessionEvent {
                         external_event_id: event.external_event_id.clone(),
