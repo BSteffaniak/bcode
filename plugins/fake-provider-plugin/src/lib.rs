@@ -1088,7 +1088,7 @@ fn selected_event_script(request: &ModelTurnRequest) -> Result<Option<String>, S
         .map_err(|_| "invalid fake prompt script".to_owned())
 }
 
-/// The script of [`FAKE_EVENT_SCRIPT_TURNS_BY_MARKER_SETTING`], or else of
+/// The script of [`FAKE_EVENT_SCRIPT_TURNS_BY_MARKER_SETTING`], or when that is not set of
 /// [`FAKE_EVENT_SCRIPT_TURNS_SETTING`], for this request, if configured, matched and not
 /// exhausted.
 fn turn_event_script(request: &ModelTurnRequest) -> Result<Option<String>, String> {

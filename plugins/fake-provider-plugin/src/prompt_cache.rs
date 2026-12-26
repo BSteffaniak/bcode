@@ -371,7 +371,7 @@ pub fn validate(
 /// calls the first offered tool (normally `filesystem.read`) on the next unread path until every
 /// path has been called for, then replies with text. Otherwise, when the last message is the
 /// user's, a required/named tool choice produces one call and an `Auto` prompt mentioning `probe`
-/// produces a `cache_probe` style call. Everything else, including any request without tools or
+/// calls the first offered tool. Everything else, including any request without tools or
 /// with tool choice `None`, is a short text reply. Usage always comes from the simulator so cache
 /// accounting reflects the real prefix. A failure is pushed as an `Error` event and an errored
 /// finish.
