@@ -101,7 +101,7 @@ impl HelloPlugin {
         std::future::ready(counted)
     }
 
-    /// Use every host service of the invocation once, in order.
+    /// Use an exchange, an input, a nested service and an artifact of the host, in order.
     async fn use_every_host_service(
         &self,
         context: NativeServiceContext,
@@ -345,7 +345,7 @@ impl contract::v1::ExampleHello for HelloPlugin {
     }
 }
 
-/// One tool, which uses every host service of its invocation.
+/// One tool, which uses the same host services as `use-host-services`.
 impl bcode_tool::contract::v2::Tool for HelloPlugin {
     fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
         std::future::ready(Ok(ToolList::with_runtime_stable_discovery(
