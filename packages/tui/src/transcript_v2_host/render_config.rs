@@ -173,6 +173,7 @@ struct StructureInputs {
     config_rules: Vec<PresentationRule>,
     user_rules: Vec<PresentationRule>,
     reasoning_visible: bool,
+    session_depth: u16,
 }
 
 /// Inputs of one complete plugin-visual reconciliation.
@@ -390,6 +391,7 @@ impl TranscriptV2Host {
                 && inputs.config_rules == app.configured_structure_rules()
                 && inputs.user_rules == app.user_structure_rules()
                 && inputs.reasoning_visible == app.reasoning_visible()
+                && inputs.session_depth == app.session_depth()
         });
         if unchanged {
             return false;
@@ -400,6 +402,7 @@ impl TranscriptV2Host {
             config_rules: app.configured_structure_rules().to_vec(),
             user_rules: app.user_structure_rules().to_vec(),
             reasoning_visible: app.reasoning_visible(),
+            session_depth: app.session_depth(),
         };
         let config = structure_config(&inputs, theme);
         self.render.structure = Some(inputs);
@@ -790,6 +793,7 @@ pub fn app_structure_config(app: &BmuxApp, theme: &ResolvedThemeDefinition) -> S
             config_rules: app.configured_structure_rules().to_vec(),
             user_rules: app.user_structure_rules().to_vec(),
             reasoning_visible: app.reasoning_visible(),
+            session_depth: app.session_depth(),
         },
         theme,
     )
@@ -822,6 +826,7 @@ fn structure_config(inputs: &StructureInputs, theme: &ResolvedThemeDefinition) -
     config.target_fields = Arc::new(bcode_plugin::presentation::presentation_target_fields(
         &inputs.declarations,
     ));
+    config.depth = inputs.session_depth;
     config
 }
 

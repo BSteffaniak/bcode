@@ -3708,6 +3708,9 @@ fn schedule_monitor_refresh(chat: &mut ActiveChat) {
         for effect in chat.app.take_monitor_refresh() {
             chat.replace_effect(effect);
         }
+        if let Some(effect) = chat.app.take_session_depth_request(Instant::now()) {
+            chat.replace_effect(effect);
+        }
     }
 }
 
@@ -3773,6 +3776,13 @@ pub fn apply_effect_result_with_frontend(
             let root = chat.attached_session_id();
             chat.app.finish_workspace_preview(root, &request, result);
         }
+        TuiEffectResult::SessionDepthLoaded { session_id, result } => match result {
+            Ok(depth) => chat.app.apply_session_depth(session_id, depth),
+            Err(error) => {
+                tracing::debug!(%session_id, %error, "could not read the child-session depth");
+                chat.app.session_depth_failed(session_id, Instant::now());
+            }
+        },
         TuiEffectResult::SessionChildrenLoaded {
             parent_id,
             generation,

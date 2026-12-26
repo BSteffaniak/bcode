@@ -313,7 +313,7 @@ empty `match` matches every unit.
 | `status` | `requested`, `running`, `waiting`, `succeeded`, `failed`, `cancelled`, `timed_out` |
 | `is_error` | bool |
 | `turn` | `latest`, `previous`, `older` |
-| `min_depth` | child-session depth, inclusive |
+| `min_depth` | child-session depth, inclusive: `1` matches in every child session, `2` in children of children |
 | `lines`, `items` | `empty`, `one`, `few` (2–10), `some` (11–50), `many` (51–200), `huge` (over 200) |
 | `target` | the operation target (path, command, pattern), matched exactly |
 | `duration` | `<1s`, `1s..10s`, `10s..60s`, `>60s` |
@@ -445,10 +445,13 @@ or `visible = false` omits it. Fields of the same section (for example one
 #### Header fields
 
 `header.fields` chooses and orders the header. Tool and other unit headers may
-use `marker` (the disclosure glyph), `icon`, `label` (for example
-`Tool result`), `tool`, `target`, `status`, `timing`, `count`, and `title` (the
-producer's title). Group headers may use `marker`, `count` (`5 tool calls`),
-`tools` (`read ×3, grep ×2`), `status`, and `timing` (total duration).
+use `marker` (the disclosure glyph), `bullet` (the theme's bullet glyph), `icon`,
+`label` (for example `Tool result`), `tool` (the display name when a rule sets
+one), `target`, `status`, `timing`, `elapsed` (the bare duration of a finished
+call), `count` (lines of the result, `14 lines`), `plural`, and `title` (the
+producer's title). Group headers may use `marker`, `bullet`, `count`
+(`5 tool calls`), `plural`, `tool` (the tool every member shares), `tools`
+(`read ×3, grep ×2`), `status`, `timing` (total duration), and `elapsed`.
 
 | Unit | Default header |
 |---|---|
@@ -456,10 +459,13 @@ producer's title). Group headers may use `marker`, `count` (`5 tool calls`),
 | group | `["marker", "count", "tools", "status", "timing"]` |
 
 A leading `marker` is drawn as a prefix; other fields are joined with ` · `.
-`timing` also needs the `timing` part to be visible. A field that has no value
-for a unit is skipped. Unknown fields, and fields used on a kind they do not
-apply to (for example `tools` in a rule that matches only `tool`), produce
-warnings.
+`plural` joins a `tool` or `label` listed just before it: `tool`, `plural` reads
+`files` unless the count is one. After any other field, or when that field has no
+value (`tool` in a group of several tools), it adds nothing.
+`timing` and `elapsed` also need the `timing` part to be visible. A field that
+has no value for a unit is skipped. Unknown fields, and fields used on a kind
+they do not apply to (for example `tools` in a rule that matches only `tool`),
+produce warnings.
 
 #### Summaries
 
@@ -481,10 +487,12 @@ set   = { summary = { source = ["plugin", "template"], template = "[{status}] {t
 ```
 
 Templates substitute only these names in braces: `{tool}`, `{target}`,
-`{status}`, `{timing}`, `{count}`, `{title}`, `{first_line}`. There are no
-conditionals or formatting directives. Unknown names produce warnings and
-render empty; other braces are literal text. Templates are limited to 256 bytes,
-and the result is a single trimmed line.
+`{status}`, `{timing}`, `{elapsed}`, `{count}`, `{plural}`, `{title}`,
+`{first_line}`. `{count}` is the bare number of result lines and `{plural}` the
+`s` for it (`{count} line{plural}`); message units leave both, `{timing}` and
+`{elapsed}` empty. There are no conditionals or formatting directives. Unknown
+names produce warnings and render empty; other braces are literal text.
+Templates are limited to 256 bytes, and the result is a single trimmed line.
 
 #### Visibility floor
 

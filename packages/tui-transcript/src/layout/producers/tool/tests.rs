@@ -838,3 +838,44 @@ fn settled_requests_read_as_superseded_or_no_longer_needed_not_waiting() {
         assert!(!text.contains("denied"), "{text}");
     }
 }
+
+#[test]
+fn counts_plurals_and_elapsed_reach_headers_and_summaries() {
+    let timed = |output: Option<&str>| {
+        let mut call = invocation("read", ToolInvocationViewStatus::Finished, None, output);
+        call.timing.duration_ms = Some(2_000);
+        tool_item("t", call)
+    };
+    let render = |set: serde_json::Value, output, width| {
+        let rules = json!([{ "match": { "kind": "tool" }, "set": set }]);
+        let rendered = single(config(rules), timed(output)).render_item("t", width);
+        assert_geometry_inside(&rendered, width);
+        trimmed(&rendered)
+    };
+    let fields = json!({ "disclosure": "collapsed",
+        "header": { "fields": ["tool", "count", "plural", "elapsed"] } });
+    let template = json!({ "disclosure": "collapsed",
+        "header": { "template": "{tool} {count} line{plural}" } });
+    let summary = json!({ "disclosure": "summary", "summary": { "source": ["template"],
+        "template": "{count} line{plural} in {elapsed}" } });
+    let two = Some("a\nb\n");
+    assert_eq!(render(fields.clone(), two, 40)[0], "read · 2 lines · 2s");
+    assert_eq!(
+        render(fields.clone(), Some("a"), 40)[0],
+        "read · 1 line · 2s"
+    );
+    assert_eq!(render(fields.clone(), None, 40)[0], "read · 2s");
+    assert_eq!(render(template.clone(), two, 40)[0], "read 2 lines");
+    assert_eq!(render(summary.clone(), two, 40)[1], "  2 lines in 2s");
+    assert_eq!(render(summary.clone(), Some("a"), 40)[1], "  1 line in 2s");
+    for width in WIDTHS {
+        for set in [&fields, &template, &summary] {
+            for row in render(set.clone(), two, width) {
+                assert!(
+                    display_width(&row) <= usize::from(width),
+                    "{width}: {row:?}"
+                );
+            }
+        }
+    }
+}
