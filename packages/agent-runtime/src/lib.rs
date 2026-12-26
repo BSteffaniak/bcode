@@ -1611,7 +1611,8 @@ impl Default for RuntimePermissionContext {
 pub struct RuntimePermissionRequest {
     /// Stable permission context for this execution path.
     pub context: RuntimePermissionContext,
-    /// Requested provider tool call, retained for host correlation only.
+    /// Requested provider tool call, retained for host correlation only, except that policies may
+    /// match its name.
     pub call: ToolCall,
     /// Resolved tool registration, retained for host correlation only.
     pub tool: RegisteredTool,
@@ -3910,7 +3911,9 @@ fn validate_tool_host_context(host_context: &[bcode_tool::ToolHostContextEntry])
 ///
 /// Strict provider dialects require every declared property, so an optional argument the model
 /// leaves out arrives as `null`. Those `null`s are removed before preparation, permission
-/// checks and invocation see the arguments; values the tool schema accepts are unchanged.
+/// checks and invocation see the arguments; other values are unchanged. A `null` that the tool
+/// schema accepts can be removed too, for example where an optional property has only a
+/// `description`; see [`bcode_model_schema::omit_null_optional_properties`].
 #[must_use]
 pub fn canonical_tool_call(call: &ToolCall, definition: &ToolDefinition) -> ToolCall {
     ToolCall {
