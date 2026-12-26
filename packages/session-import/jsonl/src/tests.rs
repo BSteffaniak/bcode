@@ -141,7 +141,7 @@ fn damaged_and_half_written_lines_leave_the_rest() {
 }
 
 #[test]
-fn every_tool_call_is_closed_once() {
+fn every_tool_call_is_kept_and_closed_once() {
     let logs = Logs::new();
     let path = logs.write(
         "a.jsonl",
@@ -174,14 +174,16 @@ fn every_tool_call_is_closed_once() {
             "end 1 true",
             "call 2",
             "end 2 false",
+            "call 2",
+            "end 2 true",
             "go on",
             "call lost",
             "end lost false"
         ]
     );
-    assert_eq!(count(&session, "tool_calls_without_result"), Some(1));
+    assert_eq!(count(&session, "tool_calls_without_result"), Some(2));
     assert_eq!(count(&session, "tool_results_without_call"), Some(1));
-    assert_eq!(count(&session, "repeated_tool_entries"), Some(2));
+    assert_eq!(count(&session, "repeated_tool_results"), Some(1));
 }
 
 #[test]

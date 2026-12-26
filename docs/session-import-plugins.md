@@ -138,7 +138,7 @@ The import reports these with their number:
 * compactions whose summary the source keeps only encrypted (the history before them is kept);
 * messages of Claude Code itself, such as API errors;
 * damaged lines, lines over 64 MiB, and an unfinished last line;
-* repeated entries, and entries and content blocks of an unknown kind.
+* repeated entries and tool results, and entries and content blocks of an unknown kind.
 
 These are left out without a count: token usage and cost, permission and file-history state,
 progress and display events that repeat the conversation, and large tool results that Claude Code
