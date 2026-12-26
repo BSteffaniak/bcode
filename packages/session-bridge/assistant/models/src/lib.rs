@@ -78,13 +78,14 @@ pub struct Transcript {
     pub session_id: String,
     /// Title.
     pub title: Option<String>,
-    /// Items, oldest first.
+    /// Items, oldest first, except that pending permission prompts come last. A long
+    /// conversation shows only its newest part.
     pub items: Vec<TranscriptItem>,
     /// Whether a turn is running.
     pub turn_active: bool,
     /// Reasoning streaming right now.
     pub thinking: Option<String>,
-    /// Model in use.
+    /// Model in use: its id, without the provider.
     pub model: Option<String>,
     /// Pending permission request ids (also present as items).
     pub pending_permissions: Vec<String>,
@@ -114,7 +115,7 @@ pub struct ModelChoice {
     pub model: String,
     /// Display label.
     pub label: String,
-    /// Reasoning efforts it accepts (`low`, `medium`, `high`), if any.
+    /// Reasoning efforts it accepts (such as `low`, `medium` or `high`), if any.
     #[serde(default)]
     pub efforts: Vec<String>,
     /// US dollars per million input tokens, when priced.
@@ -126,7 +127,8 @@ pub struct ModelChoice {
 }
 
 impl ModelChoice {
-    /// `provider/model`, how a choice is remembered.
+    /// `provider/model`, how a choice is remembered; only the model id when the provider is
+    /// empty.
     #[must_use]
     pub fn id(&self) -> String {
         if self.provider.is_empty() {
@@ -155,7 +157,7 @@ pub enum AssistantEvent<Q> {
     Conversations(Vec<ConversationSummary>),
     /// A tool needs the application.
     Host(HostRequest<Q>),
-    /// Another instance of the application took this conversation.
+    /// Another instance of the application took the conversation with this session id.
     ClaimLost(String),
     /// Something failed, and the assistant goes on.
     Error(String),
