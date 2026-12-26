@@ -234,9 +234,11 @@ Operator responsibility for permitted use does not imply that arbitrary accounts
 
 ## Local serve payload
 
+The host builds this from the `serve` configuration above. A payload given to `plugin call` is ignored.
+
 ```json
 {
-  "invocation_id": "launcher-generated-correlation",
+  "invocation_id": "host-generated-correlation",
   "bind": "127.0.0.1:8080",
   "trusted_tls_ingress": false,
   "audience": "https://broker.example/actions",
