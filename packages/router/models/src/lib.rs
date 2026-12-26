@@ -39,10 +39,16 @@ pub enum ReasoningLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingObjective {
+    /// Penalizes estimated cost by [`ScoringWeights::cheapest_cost_weight`].
     Cheapest,
+    /// Gives models with the local capability a score bonus; latency is not
+    /// measured.
     Fastest,
+    /// Penalizes estimated cost by [`ScoringWeights::balanced_cost_weight`].
     Balanced,
+    /// Gives model quality additional weight.
     Strongest,
+    /// Excludes models without the local capability.
     LocalOnly,
 }
 
@@ -50,12 +56,20 @@ pub enum RoutingObjective {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingPreference {
+    /// Uses the balanced objective.
     Balanced,
+    /// Uses the strongest objective and prefers reasoning models and high
+    /// reasoning effort.
     Stronger,
+    /// Uses the fastest objective and prefers the `priority` latency class.
     Faster,
+    /// Uses the cheapest objective and prefers the `standard` latency class.
     Cheaper,
+    /// Routes the same way as [`Self::Cheaper`].
     Slower,
+    /// Uses the local-only objective and requires the local capability.
     Local,
+    /// Routes the same way as [`Self::Cheaper`].
     ConserveQuota,
 }
 
@@ -93,6 +107,12 @@ impl RoutingPreference {
 impl std::str::FromStr for PromptIntent {
     type Err = ParsePromptIntentError;
 
+    /// Parses an intent name or one of its short aliases, such as `code`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParsePromptIntentError`] when the value is not a recognized
+    /// name or alias. Matching is case-sensitive.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "general" => Ok(Self::General),
@@ -123,6 +143,8 @@ impl std::error::Error for ParsePromptIntentError {}
 
 impl RoutingObjective {
     /// Parses a routing objective from configuration or CLI input.
+    ///
+    /// Unrecognized names, as well as `balanced`, yield [`Self::Balanced`].
     #[must_use]
     pub fn from_name(value: &str) -> Self {
         match value {
@@ -138,14 +160,29 @@ impl RoutingObjective {
 /// Candidate scoring weights.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScoringWeights {
+    /// Multiplier applied to each model's quality rating.
     pub quality_weight: f64,
+    /// Multiplier on estimated cost, subtracted under
+    /// [`RoutingObjective::Balanced`].
     pub balanced_cost_weight: f64,
+    /// Multiplier on estimated cost, subtracted under
+    /// [`RoutingObjective::Cheapest`].
     pub cheapest_cost_weight: f64,
+    /// Added to local models under [`RoutingObjective::Fastest`]; half of it is
+    /// added under [`RoutingObjective::LocalOnly`].
     pub local_bonus: f64,
+    /// Additional quality multiplier under [`RoutingObjective::Strongest`].
     pub strongest_quality_weight: f64,
+    /// Added to every candidate when a first message needs at least medium
+    /// reasoning.
     pub first_message_reasoning_bonus: f64,
+    /// Added to code-capable models for coding and debugging prompts.
     pub code_bonus: f64,
+    /// Added to reasoning-capable models for high-reasoning prompts. Half of it
+    /// is also added per matched preferred capability, and a quarter per matched
+    /// preferred attribute.
     pub reasoning_bonus: f64,
+    /// Subtracted for a matching soft deny rule that sets no penalty of its own.
     pub policy_penalty: f64,
 }
 
@@ -168,8 +205,13 @@ impl Default for ScoringWeights {
 /// Context safety settings used before model scoring.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ContextPolicy {
+    /// Fraction added on top of the estimated input and output tokens; ignored
+    /// unless finite and positive.
     pub safety_margin_ratio: f64,
+    /// Requires models to fit at least the session's context tokens, unless
+    /// [`Self::allow_context_downgrade`] is set.
     pub preserve_session_context_floor: bool,
+    /// Disables the session context floor.
     pub allow_context_downgrade: bool,
 }
 
@@ -186,20 +228,34 @@ impl Default for ContextPolicy {
 /// Runtime options for a single routing request.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoutingOptions {
+    /// When set, only these models are candidates. When `None`, a request that
+    /// names a specific model is restricted to that model.
     pub allowed_models: Option<Vec<ModelId>>,
+    /// Name of the [`RoutingProfile`] to apply; unknown names are ignored.
     pub profile: Option<String>,
+    /// When set, determines the objective in place of rules and the profile.
     pub preference: Option<RoutingPreference>,
+    /// Context size of the session so far, used as a floor according to the
+    /// [`ContextPolicy`].
     pub session_context_tokens: Option<u32>,
+    /// Exclusions and penalties applied to matching candidates.
     pub dynamic_policy_effects: Vec<DynamicPolicyEffect>,
 }
 
 /// Candidate selector used by profile allow and deny policies.
+///
+/// A model matches when it satisfies every non-empty field.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateSelector {
+    /// The model's ID must be one of these.
     pub models: Vec<ModelId>,
+    /// The model's upstream name must be one of these.
     pub upstream_models: Vec<String>,
+    /// The model's provider must be one of these.
     pub providers: Vec<brouter_provider_models::ProviderId>,
+    /// The model must have all of these.
     pub capabilities: Vec<ModelCapability>,
+    /// The model must have all of these attribute values.
     pub attributes: BTreeMap<String, String>,
 }
 
@@ -219,17 +275,24 @@ impl CandidateSelector {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandidateDenyRule {
     pub selector: CandidateSelector,
+    /// Explanation reported for excluded or penalized candidates.
     pub reason: String,
+    /// Excludes matching models when true; otherwise only lowers their score.
     pub hard: bool,
+    /// Score penalty for a soft deny; `None` uses
+    /// [`ScoringWeights::policy_penalty`].
     pub penalty: Option<f64>,
 }
 
 /// Named routing profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoutingProfile {
+    /// Overrides the objective chosen by the router default and rules.
     pub objective: Option<RoutingObjective>,
+    /// When non-empty, a model must match at least one of these selectors.
     pub allow: Vec<CandidateSelector>,
     pub deny: Vec<CandidateDenyRule>,
+    /// Overrides the router's context policy.
     pub context_policy: Option<ContextPolicy>,
 }
 
@@ -244,13 +307,19 @@ pub struct ExcludedCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingRule {
     pub name: String,
+    /// The rule requires the lowercased prompt to contain at least one of these
+    /// substrings, unless the list is empty. The substrings are not lowercased.
     pub when_contains: Vec<String>,
+    /// When set, the rule only matches prompts with this intent.
     pub intent: Option<PromptIntent>,
+    /// Replaces the router's default objective; the last matching rule wins.
     pub objective: Option<RoutingObjective>,
     pub prefer_capabilities: Vec<ModelCapability>,
     pub require_capabilities: Vec<ModelCapability>,
     pub prefer_attributes: BTreeMap<String, String>,
     pub require_attributes: BTreeMap<String, String>,
+    /// Lets a match of this rule fire the LLM judge, subject to
+    /// [`JudgeTrigger::rule_triggered`].
     #[serde(default)]
     pub llm_judge: bool,
 }
@@ -260,14 +329,20 @@ pub struct RoutingRule {
 pub struct PromptFeatures {
     pub intent: PromptIntent,
     pub reasoning: ReasoningLevel,
+    /// Text of all request messages, joined by newlines.
     pub original_prompt: String,
+    /// Rough estimate of one token per four characters.
     pub estimated_input_tokens: u32,
+    /// The request's `max_tokens`, or 1024 when unset.
     pub estimated_output_tokens: u32,
+    /// Smallest context window a candidate may have. Routing adds the safety
+    /// margin and session floor of the [`ContextPolicy`].
     pub required_context_tokens: u32,
     pub required_capabilities: Vec<ModelCapability>,
     pub preferred_capabilities: Vec<ModelCapability>,
     pub required_attributes: BTreeMap<String, String>,
     pub preferred_attributes: BTreeMap<String, String>,
+    /// Names of the routing rules that matched.
     pub matched_rules: Vec<String>,
     pub is_first_message: bool,
 }
@@ -276,17 +351,22 @@ pub struct PromptFeatures {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoredCandidate {
     pub model_id: ModelId,
+    /// Higher is better.
     pub score: f64,
+    /// Cost of the estimated tokens at the model's per-million prices, with
+    /// negative prices counted as zero.
     pub estimated_cost: f64,
     pub reasons: Vec<String>,
-    /// Flat metadata fields used for LLM judge display.
+    /// Capabilities the model declares.
     pub capabilities: Vec<ModelCapability>,
     pub provider: String,
+    /// The model's quality rating; higher is better.
     pub quality: u8,
     #[serde(default)]
     pub attributes: BTreeMap<String, String>,
     #[serde(default)]
     pub display_badges: Vec<String>,
+    /// Provenance of the model's metadata and its output token limit.
     #[serde(default)]
     pub metadata: ResolvedModelMetadata,
 }
@@ -297,13 +377,18 @@ pub struct RoutingDecision {
     pub selected_model: ModelId,
     pub objective: RoutingObjective,
     pub features: PromptFeatures,
+    /// Reasons scored for the deterministic top pick, plus any notes added by
+    /// later adjustments. A judge override does not replace them.
     pub reasons: Vec<String>,
+    /// Candidates that passed filtering, ranked by score by the router. Later
+    /// stages may move the selected model to the front.
     pub candidates: Vec<ScoredCandidate>,
     #[serde(default)]
     pub excluded_candidates: Vec<ExcludedCandidate>,
     #[serde(default, skip_serializing_if = "SelectedRequestControls::is_empty")]
     pub request_controls: SelectedRequestControls,
-    /// LLM-generated reasoning for why this model was selected.
+    /// Result of the LLM judge, including a failure to parse its response;
+    /// `None` when no judge result was obtained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ModelReasoning>,
 }
@@ -311,10 +396,12 @@ pub struct RoutingDecision {
 /// Concrete request controls selected by the router/judge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedRequestControls {
+    /// Service tier or latency class, such as `standard` or `priority`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// IDs of the provider quota or resource pools that apply to the selection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_pools: Vec<String>,
 }
@@ -334,9 +421,11 @@ impl SelectedRequestControls {
 pub struct ModelReasoning {
     /// The model used to generate the reasoning.
     pub model_id: ModelId,
-    /// Free-text explanation of the routing decision.
+    /// Free-text explanation of the routing decision, or a description of why
+    /// the judge's response could not be used.
     pub rationale: String,
-    /// The model chosen by the LLM judge.
+    /// The model chosen by the LLM judge. If its response was unusable, the
+    /// deterministic top pick (the judge model when there are no candidates).
     pub chosen_model: ModelId,
     /// Service tier chosen by the LLM judge, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,20 +443,29 @@ pub struct ModelReasoning {
 // Re-export judge types so config package can use them without a circular dep.
 pub use brouter_provider_models::ProviderId;
 
+/// Settings for the LLM judge that can re-evaluate a routing decision.
 #[derive(Debug, Clone)]
 pub struct JudgeConfig {
+    /// Judge model tried first; other configured models serve as fallbacks.
     pub model: ModelId,
+    /// Provider whose models are tried first as fallbacks.
     pub provider: Option<ProviderId>,
+    /// Replaces the built-in judge system prompt.
     pub system_prompt: Option<String>,
     pub trigger: JudgeTrigger,
     pub shortlist: JudgeShortlistConfig,
     pub output: JudgeOutput,
+    /// Intended cost limit for a judge call; not currently enforced.
     pub max_estimated_cost: f64,
 }
 
+/// Conditions under which the LLM judge fires.
 #[derive(Debug, Clone)]
 pub struct JudgeTrigger {
+    /// Fires the judge when the top two candidate scores differ by less than
+    /// this.
     pub score_gap_threshold: f64,
+    /// Whether a matched rule with [`RoutingRule::llm_judge`] also fires it.
     pub rule_triggered: bool,
 }
 
@@ -377,13 +475,21 @@ pub fn should_fire_trigger(trigger: &JudgeTrigger, top_2_gap: f64, rule_triggere
     top_2_gap < trigger.score_gap_threshold || (trigger.rule_triggered && rule_triggered)
 }
 
+/// Settings for which candidates the LLM judge is shown.
 #[derive(Debug, Clone)]
 pub struct JudgeShortlistConfig {
+    /// Maximum number of candidates the server shows the judge. The CLI does
+    /// not apply this limit.
     pub size: usize,
+    /// Intended minimum score for shortlisted candidates; not currently
+    /// enforced.
     pub min_score: f64,
+    /// Intended exclusions from the shortlist; not currently enforced.
     pub deny: Vec<JudgeShortlistDeny>,
 }
 
+/// Selector for candidates to keep off the judge shortlist; not currently
+/// enforced.
 #[derive(Debug, Clone)]
 pub struct JudgeShortlistDeny {
     pub models: Vec<ModelId>,
@@ -393,10 +499,13 @@ pub struct JudgeShortlistDeny {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// Parameters of the judge's completion request.
 #[derive(Debug, Clone, Copy)]
 pub struct JudgeOutput {
+    /// Requests a JSON object response format.
     pub structured: bool,
     pub max_tokens: u32,
+    /// Sent only when greater than zero.
     pub temperature: f64,
 }
 
