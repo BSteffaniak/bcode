@@ -3,9 +3,11 @@
 #![allow(clippy::multiple_crate_versions)]
 
 //! `TypeSafe` Jev adapter for Bcode's provider-neutral judgement interface.
-//! Credentials are never captured in diagnostics; errors never include upstream bodies.
+//!
+//! Provider credentials are never passed to diagnostics; errors never include upstream bodies.
 //! Judgement request and response JSON is captured, after structural redaction, only while deep
-//! X-Ray observation is active.
+//! X-Ray observation is active. Redaction does not scan free text, so secrets written there are
+//! captured.
 
 mod diagnostics;
 
