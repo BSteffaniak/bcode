@@ -137,8 +137,9 @@ fn checked_outcome(record: &TaskRecord, outcome: TaskOutcome) -> TaskOutcome {
     }
 }
 
-/// Fail with `wait_cycle` when waiting on `on` would make `current` wait on itself through
-/// other waiting tasks. `created` are tasks created in the same commit, which wait on nothing.
+/// Fail with [`RuntimeError::Invalid`] when waiting on `on` would make `current` wait on itself
+/// through other waiting tasks. `created` are tasks created in the same commit, which wait on
+/// nothing.
 async fn check_wait_cycle(
     core: &Core,
     run_id: &bcode_workflow_models::RunId,

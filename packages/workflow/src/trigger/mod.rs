@@ -19,7 +19,8 @@
 //! The engine's supervisor runs one handle per binding per store: it holds a lease per binding,
 //! restarts failed triggers with backoff and reports each binding's [`TriggerStatus`]. Events
 //! from outside (the `signal` kind's CLI and webhook ingress) need no lease: they enter through
-//! [`Engine::emit_trigger_event`](crate::Engine::emit_trigger_event).
+//! [`Engine::emit_trigger_event`](crate::Engine::emit_trigger_event) and
+//! [`Engine::emit_webhook`](crate::Engine::emit_webhook) respectively.
 //!
 //! Built-in kinds are [`manual`], [`cron`] and [`signal`]. File and git triggers are contributed
 //! by plugins through the same contract as typed poll requests (see
