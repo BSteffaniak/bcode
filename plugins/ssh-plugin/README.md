@@ -16,8 +16,10 @@ bcode machine delete big                # off the list; the computer keeps every
   `--claude subscription` or `--claude broker` signs Claude Code in as well, which replaces the
   sign-in it has there.
 * Linux and macOS computers work, with any login shell. They need `sh`, `base64` and, to install
-  Bcode, `curl` and `tar`.
+  Bcode, `curl`, `tar` and `sha256sum` or `shasum`. Releases are for x86_64 and ARM64, those for
+  Linux built against glibc.
 * A computer that asks for a password or a host key confirmation works in commands that you run in a
   terminal. Keys with an agent are easier: several commands connect more than once.
-* The list is in `~/.local/share/ssh-machines`, which `bmux machine` shares.
+* The list is in `~/.local/share/ssh-machines`, or in `$XDG_DATA_HOME/ssh-machines` when that is
+  set, which `bmux machine` shares.
 * Bcode cannot create, copy, start or stop these computers, nor set when they stop.
