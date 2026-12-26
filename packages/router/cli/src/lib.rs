@@ -33,6 +33,7 @@ use clap::{Parser, Subcommand};
 use rand::TryRngCore as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use zeroize::Zeroizing;
 
 /// Runs the brouter command-line interface.
@@ -42,8 +43,8 @@ use zeroize::Zeroizing;
 /// returning.
 ///
 /// This also tries to install a global `tracing` subscriber, which by default appends
-/// to a log file. All log lines are written when this returns; `serve` returns on
-/// SIGINT and, on Unix, SIGTERM.
+/// to a log file and otherwise writes to standard error. All log lines are written when
+/// this returns; `serve` returns on SIGINT and, on Unix, SIGTERM.
 ///
 /// # Errors
 ///
@@ -108,44 +109,40 @@ pub async fn run_cli() -> Result<()> {
 }
 
 /// Installs the subscriber and returns the guard of the log file, if there is one.
+///
+/// Without a file, logs go to standard error, as standard output is for results.
 fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let json = std::env::var("BROUTER_LOG_FORMAT").is_ok_and(|value| value == "json");
-    if let Some(path) = log_file_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
+    let (writer, guard) = open_log_file().map_or_else(
+        || (BoxMakeWriter::new(std::io::stderr), None),
+        |file| {
             let (writer, guard) = tracing_appender::non_blocking(file);
-            if json {
-                let _ = tracing_subscriber::fmt()
-                    .json()
-                    .with_writer(writer)
-                    .with_env_filter(filter)
-                    .try_init();
-            } else {
-                let _ = tracing_subscriber::fmt()
-                    .with_writer(writer)
-                    .with_env_filter(filter)
-                    .try_init();
-            }
-            return Some(guard);
-        }
-    }
-    if json {
-        let _ = tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .try_init();
+            (BoxMakeWriter::new(writer), Some(guard))
+        },
+    );
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_env_filter(filter);
+    let _ = if std::env::var("BROUTER_LOG_FORMAT").is_ok_and(|value| value == "json") {
+        subscriber.json().try_init()
     } else {
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        subscriber.try_init()
+    };
+    guard
+}
+
+/// Opens the log file, or returns `None` if it is turned off or cannot be opened.
+fn open_log_file() -> Option<std::fs::File> {
+    let path = log_file_path()?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-    None
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
 }
 
 fn log_file_path() -> Option<PathBuf> {
