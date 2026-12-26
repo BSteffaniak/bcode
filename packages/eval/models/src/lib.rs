@@ -542,7 +542,8 @@ pub struct EvalCase {
 pub enum EvalJudgeConfig {
     /// Compare git diff against an expected patch.
     ///
-    /// New untracked files are absent from `git diff`.
+    /// New untracked files are absent from `git diff`. For a workspace outside git, such as that of
+    /// [`EvalIsolation::EmptyTemp`], the diff lists every file with its contents instead.
     ExactDiff {
         /// Expected patch path relative to suite directory.
         expected_patch: PathBuf,
@@ -626,7 +627,7 @@ pub enum EvalRegexTarget {
     Stdout,
     /// Captured stderr; only command variants write it.
     Stderr,
-    /// Captured git diff, without new untracked files.
+    /// Captured diff; [`EvalJudgeConfig::ExactDiff`] describes which files it covers.
     Diff,
     /// Stdout followed by stderr; only command variants write both.
     Output,
