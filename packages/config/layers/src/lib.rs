@@ -236,20 +236,7 @@ impl ConfigLoadOverrides {
 /// Build a TOML override selecting a model profile.
 #[must_use]
 pub fn model_profile_override_toml(profile: &str) -> String {
-    format!("[model]\nprofile = {}\n", toml_basic_string(profile))
-}
-
-/// Quote text as a TOML basic string as used by synthesized override layers.
-///
-/// Only backslashes, double quotes and newlines are escaped, so text holding
-/// other control characters (except tab) does not produce valid TOML.
-#[must_use]
-pub fn toml_basic_string(value: &str) -> String {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n");
-    format!("\"{escaped}\"")
+    format!("[model]\nprofile = {}\n", toml::Value::from(profile))
 }
 
 fn merge_config_toml_overrides(left: Option<String>, right: Option<String>) -> Option<String> {
@@ -1206,6 +1193,22 @@ mod tests {
         );
 
         assert!(matches!(result, Err(Failure::Hook)));
+    }
+
+    #[test]
+    fn a_model_profile_override_holds_any_name() {
+        for name in [
+            "plain",
+            "a\"b\\c\n\r\u{0}\u{1b}\u{7f}",
+            "\u{27}\u{27}\u{27}\"\"\"",
+            "",
+        ] {
+            let value: toml::Table = toml::from_str(&model_profile_override_toml(name)).unwrap();
+            assert_eq!(
+                get(&value, "model.profile").and_then(toml::Value::as_str),
+                Some(name)
+            );
+        }
     }
 
     #[test]

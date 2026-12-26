@@ -9015,7 +9015,7 @@ async fn handle_application_set_agent(
 fn permission_rule_response(
     agent_id: &str,
     category: &str,
-    pattern: String,
+    pattern: &str,
     action: &str,
 ) -> Response {
     match interaction_operations::add_permission_rule(agent_id, category, pattern, action) {
@@ -9103,7 +9103,7 @@ async fn handle_agent_permission_plugin_request(
             pattern,
             action,
         } => {
-            let response = permission_rule_response(&agent_id, &category, pattern, &action);
+            let response = permission_rule_response(&agent_id, &category, &pattern, &action);
             send_response(writer, request_id, response).await
         }
         request @ (AgentSkillPluginRequest::ListPluginServices
@@ -54287,7 +54287,7 @@ library = "test"
             assert!(!serde_json::to_string(&response).unwrap().contains(secret));
         }
         assert_eq!(
-            interaction_operations::add_permission_rule("build", "read", "*".to_owned(), secret),
+            interaction_operations::add_permission_rule("build", "read", "*", secret),
             Err(PermissionRuleError::UnknownAction)
         );
     }

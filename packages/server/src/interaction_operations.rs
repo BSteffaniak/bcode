@@ -1310,7 +1310,7 @@ impl From<bcode_config::ConfigError> for PermissionRuleError {
 pub fn add_permission_rule(
     agent_id: &str,
     category: &str,
-    pattern: String,
+    pattern: &str,
     action: &str,
 ) -> Result<PathBuf, PermissionRuleError> {
     bcode_config::upsert_agent_permission_rule(agent_id, category, pattern, action)
@@ -2047,9 +2047,7 @@ fn remember_rules(agent_id: &str, option: &bcode_session_models::PermissionRemem
 
 /// Persist one proposed rule through the configuration owner.
 fn store_rule(agent_id: &str, rule: &bcode_session_models::PermissionRuleProposal) {
-    if let Err(error) =
-        add_permission_rule(agent_id, &rule.category, rule.pattern.clone(), &rule.action)
-    {
+    if let Err(error) = add_permission_rule(agent_id, &rule.category, &rule.pattern, &rule.action) {
         tracing::warn!(?error, "remembering a permission choice failed");
     }
 }

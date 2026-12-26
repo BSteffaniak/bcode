@@ -317,6 +317,15 @@ impl ConfigDocument {
         }
     }
 
+    /// Finish without further checks, starting a file that did not exist yet with `heading`.
+    pub(crate) fn into_new_edit(self, heading: &str) -> ConfigEdit {
+        let mut edit = self.into_edit();
+        if edit.original.is_none() {
+            edit.updated.insert_str(0, heading);
+        }
+        edit
+    }
+
     /// Finish after checking that the file still has the configuration schema.
     fn into_schema_checked_edit(self) -> Result<ConfigEdit, ConfigError> {
         let edit = self.into_edit();

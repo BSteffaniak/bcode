@@ -12,7 +12,6 @@ use hyperchad_docs_config_derive::{ConfigDoc, ConfigDocEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 use thiserror::Error;
@@ -1080,7 +1079,7 @@ pub fn worktree_base_ref_override_toml(base_ref: WorktreeBaseRefConfig) -> Strin
         WorktreeBaseRefConfig::DefaultBranch => "default_branch",
         WorktreeBaseRefConfig::Head => "head",
     };
-    format!("[worktree]\nbase_ref = {}\n", toml_string(value))
+    format!("[worktree]\nbase_ref = \"{value}\"\n")
 }
 
 fn process_config_overrides() -> &'static std::sync::RwLock<Option<ConfigLoadOverrides>> {
@@ -5863,22 +5862,25 @@ fn validate_config_value(value: toml::Value, context: &str) -> Result<BcodeConfi
 /// `bcode.toml`.
 ///
 /// `category` must be one of `command`, `read`, `write`, `edit`, or `web`.
-/// `action` must be one of `allow`, `ask`, or `deny`.
+/// `action` must be one of `allow`, `ask`, or `deny`. Everything else in the file stays as it is.
 ///
 /// # Errors
 ///
-/// Returns an error when the state file cannot be read, the category or action
+/// Returns an error when the state file cannot be read or is not valid, the category or action
 /// is unknown, or the updated file cannot be written.
 pub fn upsert_agent_permission_rule(
     agent_id: &str,
     category: &str,
-    pattern: String,
+    pattern: &str,
     action: &str,
 ) -> Result<PathBuf, ConfigError> {
-    let action = parse_action(action)?;
-    update_permissions_state(|agents| {
-        insert_agent_permission_rule(agents, agent_id, category, pattern, action)
-    })
+    upsert_permission_rule_in(
+        &default_permissions_state_path(),
+        agent_id,
+        category,
+        pattern,
+        action,
+    )
 }
 
 mod setup;
@@ -8270,49 +8272,15 @@ fn update_model_ignores_state(
 }
 
 fn model_ignores_state_to_toml(providers: &BTreeMap<String, ModelIgnoreConfig>) -> String {
-    let mut output = String::new();
-    output.push_str(
-        "# Bcode runtime model ignore state. Managed automatically by the TUI and CLI.\n",
-    );
-    output.push_str(
-        "# Declarative [model.ignored] rules in bcode.toml are unioned with this file.\n\n",
-    );
-    for (provider, rules) in providers {
-        let mut provider_key = String::from("\"");
-        for character in provider.chars() {
-            match character {
-                '"' => provider_key.push_str("\\\""),
-                '\\' => provider_key.push_str("\\\\"),
-                character if character.is_control() => {
-                    let _ = write!(provider_key, "\\u{:04X}", u32::from(character));
-                }
-                character => provider_key.push(character),
-            }
-        }
-        provider_key.push('"');
-        let _ = writeln!(output, "[providers.{provider_key}]");
-        write_model_ignore_string_set(&mut output, "models", &rules.models);
-        write_string_slice(&mut output, "patterns", &rules.patterns);
-        output.push('\n');
-    }
-    output
-}
-
-fn write_model_ignore_string_set(output: &mut String, key: &str, values: &BTreeSet<String>) {
-    let values = values.iter().cloned().collect::<Vec<_>>();
-    write_string_slice(output, key, &values);
-}
-
-fn write_string_slice(output: &mut String, key: &str, values: &[String]) {
-    if values.is_empty() {
-        return;
-    }
-    let escaped = values
-        .iter()
-        .map(|value| toml::Value::String(value.clone()).to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let _ = writeln!(output, "{key} = [{escaped}]");
+    // Every string can be written as TOML, so a table of strings can.
+    let state = toml::to_string(&ModelIgnoresState {
+        providers: providers.clone(),
+    })
+    .expect("model ignore rules are TOML serializable");
+    format!(
+        "# Bcode runtime model ignore state. Managed automatically by the TUI and CLI.\n\
+         # Declarative [model.ignored] rules in bcode.toml are unioned with this file.\n\n{state}"
+    )
 }
 
 /// Load the runtime permissions state file.
@@ -8373,71 +8341,43 @@ pub fn load_permissions_state_from(
     Ok(config.agent)
 }
 
-fn update_permissions_state(
-    update: impl FnOnce(
-        &mut BTreeMap<String, bcode_agent_policy_models::AgentConfig>,
-    ) -> Result<(), ConfigError>,
-) -> Result<PathBuf, ConfigError> {
-    let path = default_permissions_state_path();
-    let mut agents = if path.exists() {
-        load_permissions_state_from(&path)?
-    } else {
-        BTreeMap::new()
-    };
-    update(&mut agents)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    std::fs::write(&path, permissions_state_to_toml(&agents)).map_err(|source| {
-        ConfigError::Io {
-            path: path.clone(),
-            source,
-        }
-    })?;
-    Ok(path)
-}
+/// Heading of a new permissions state file.
+const PERMISSIONS_STATE_HEADER: &str = "\
+# Bcode runtime permissions state. Managed automatically by
+# `bcode permission add` and the TUI always-allow prompts.
+# Entries here win over same-pattern rules in bcode.toml.
 
-fn permissions_state_to_toml(
-    agents: &BTreeMap<String, bcode_agent_policy_models::AgentConfig>,
-) -> String {
-    let mut output = String::new();
-    output.push_str("# Bcode runtime permissions state. Managed automatically by\n");
-    output.push_str("# `bcode permission add` and the TUI always-allow prompts.\n");
-    output.push_str("# Entries here win over same-pattern rules in bcode.toml.\n\n");
-    write_agents_toml(&mut output, agents);
-    output
-}
+";
 
-fn insert_agent_permission_rule(
-    agent: &mut BTreeMap<String, bcode_agent_policy_models::AgentConfig>,
+fn upsert_permission_rule_in(
+    path: &Path,
     agent_id: &str,
     category: &str,
-    pattern: String,
-    action: bcode_agent_policy_models::Action,
-) -> Result<(), ConfigError> {
-    let entry = agent.entry(agent_id.to_string()).or_default();
-    let permission = &mut entry.permission;
-    let map = match category {
-        "command" => &mut permission.command,
-        "read" => &mut permission.read,
-        "write" => &mut permission.write,
-        "edit" => &mut permission.edit,
-        "web" => &mut permission.web,
-        _ => return Err(ConfigError::UnknownPermissionCategory(category.to_string())),
-    };
-    map.insert(pattern, action);
-    Ok(())
-}
-
-fn parse_action(action: &str) -> Result<bcode_agent_policy_models::Action, ConfigError> {
-    match action {
-        "allow" => Ok(bcode_agent_policy_models::Action::Allow),
-        "ask" => Ok(bcode_agent_policy_models::Action::Ask),
-        "deny" => Ok(bcode_agent_policy_models::Action::Deny),
-        _ => Err(ConfigError::UnknownPermissionAction(action.to_string())),
+    pattern: &str,
+    action: &str,
+) -> Result<PathBuf, ConfigError> {
+    if !matches!(category, "command" | "read" | "write" | "edit" | "web") {
+        return Err(ConfigError::UnknownPermissionCategory(category.to_owned()));
+    }
+    if !matches!(action, "allow" | "ask" | "deny") {
+        return Err(ConfigError::UnknownPermissionAction(action.to_owned()));
+    }
+    let keys = ["agent", agent_id, "permission", category, pattern];
+    let mut attempts = 16;
+    loop {
+        let mut document = edit::ConfigDocument::read(path.to_owned())?;
+        document.set_str(&keys, action)?;
+        let context = format!("permissions state {}", display_from_current_dir(path));
+        validate_config_value(
+            parse_raw_toml_config(&document.render(), &context)?,
+            &context,
+        )?;
+        attempts -= 1;
+        match document.into_new_edit(PERMISSIONS_STATE_HEADER).apply() {
+            // Another session may have added a rule in the meantime. Add this one to its file.
+            Err(ConfigError::Composition { .. }) if attempts > 0 => {}
+            result => return result,
+        }
     }
 }
 
@@ -8464,115 +8404,6 @@ fn writable_config_path() -> PathBuf {
         return PathBuf::from(path);
     }
     default_config_dir().join(DEFAULT_CONFIG_FILE_NAME)
-}
-
-fn write_agents_toml(
-    output: &mut String,
-    agents: &BTreeMap<String, bcode_agent_policy_models::AgentConfig>,
-) {
-    for (agent_id, agent) in agents {
-        if !agent.tools.is_empty() {
-            writeln!(output, "[agent.{}.tools]", toml_table_key(agent_id))
-                .expect("writing to string should not fail");
-            for (tool, enabled) in &agent.tools {
-                writeln!(output, "{} = {}", toml_string(tool), enabled)
-                    .expect("writing to string should not fail");
-            }
-            output.push('\n');
-        }
-
-        let permission = &agent.permission;
-        let has_permission = !permission.command.is_empty()
-            || !permission.command_patterns.is_empty()
-            || permission.command_policy.is_some()
-            || !permission.tools.is_empty()
-            || !permission.read.is_empty()
-            || !permission.write.is_empty()
-            || !permission.edit.is_empty()
-            || !permission.web.is_empty()
-            || permission.external_directory
-                != bcode_agent_policy_models::default_external_directory_action();
-        if !has_permission {
-            continue;
-        }
-
-        writeln!(output, "[agent.{}.permission]", toml_table_key(agent_id))
-            .expect("writing to string should not fail");
-        if permission.external_directory
-            != bcode_agent_policy_models::default_external_directory_action()
-        {
-            writeln!(
-                output,
-                "external_directory = {}",
-                toml_string(action_name(permission.external_directory))
-            )
-            .expect("writing to string should not fail");
-        }
-        write_action_map(output, "command", &permission.command);
-        write_action_map(output, "command_patterns", &permission.command_patterns);
-        write_action_map(output, "tools", &permission.tools);
-        if let Some(policy) = &permission.command_policy {
-            let value = toml::Value::try_from(policy).expect("command policy is TOML serializable");
-            writeln!(output, "command_policy = {value}")
-                .expect("writing to string should not fail");
-        }
-        write_action_map(output, "read", &permission.read);
-        write_action_map(output, "write", &permission.write);
-        write_action_map(output, "edit", &permission.edit);
-        write_action_map(output, "web", &permission.web);
-        output.push('\n');
-    }
-}
-
-fn write_action_map(
-    output: &mut String,
-    name: &str,
-    map: &BTreeMap<String, bcode_agent_policy_models::Action>,
-) {
-    if map.is_empty() {
-        return;
-    }
-    output.push_str(name);
-    output.push_str(" = { ");
-    let mut first = true;
-    for (pattern, action) in map {
-        if !first {
-            output.push_str(", ");
-        }
-        first = false;
-        write!(
-            output,
-            "{} = {}",
-            toml_string(pattern),
-            toml_string(action_name(*action))
-        )
-        .expect("writing to string should not fail");
-    }
-    output.push_str(" }\n");
-}
-
-const fn action_name(action: bcode_agent_policy_models::Action) -> &'static str {
-    match action {
-        bcode_agent_policy_models::Action::Allow => "allow",
-        bcode_agent_policy_models::Action::Ask => "ask",
-        bcode_agent_policy_models::Action::Deny => "deny",
-    }
-}
-
-fn toml_table_key(key: &str) -> String {
-    let needs_quoting = key.is_empty()
-        || !key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if needs_quoting {
-        toml_string(key)
-    } else {
-        key.to_string()
-    }
-}
-
-fn toml_string(value: &str) -> String {
-    bcode_config_layers::toml_basic_string(value)
 }
 
 /// Load configuration from default paths.
@@ -8881,11 +8712,6 @@ command_policy = { version = 1, layers = [ { command = { "git *" = "deny" } }, {
         let config: super::BcodeConfig = toml::from_str(raw).unwrap();
         let encoded = toml::to_string(&config).expect("serialize config");
         let decoded: super::BcodeConfig = toml::from_str(&encoded).unwrap();
-        assert_eq!(decoded.agent, config.agent);
-        let mut state = String::new();
-        super::write_agents_toml(&mut state, &config.agent);
-        let decoded: bcode_agent_policy_models::AgentPermissionConfig =
-            toml::from_str(&state).unwrap();
         assert_eq!(decoded.agent, config.agent);
         let mut reversed = config.agent["build"].clone();
         reversed
@@ -13245,9 +13071,8 @@ command = { "cargo *" = "allow" }
             std::env::set_var("BCODE_CONFIG", &config_path);
         }
 
-        let written =
-            upsert_agent_permission_rule("build", "command", "echo hello".to_string(), "allow")
-                .expect("state write should succeed");
+        let written = upsert_agent_permission_rule("build", "command", "echo hello", "allow")
+            .expect("state write should succeed");
 
         assert_eq!(written, state_path);
         assert_eq!(default_permissions_state_path(), state_path);
@@ -13300,11 +13125,11 @@ command = { "cargo *" = "allow" }
             ("plan", "read", "/secret/**", "deny"),
             ("build", "command", "cargo *", "deny"),
         ] {
-            upsert_agent_permission_rule(agent, category, pattern.to_owned(), action)
+            upsert_agent_permission_rule(agent, category, pattern, action)
                 .expect("state write should succeed");
         }
         let before = std::fs::read(&state_path).expect("state file should be written");
-        let rejected = upsert_agent_permission_rule("build", "bash", "*".to_owned(), "allow");
+        let rejected = upsert_agent_permission_rule("build", "bash", "*", "allow");
         let after = std::fs::read(&state_path).expect("state file should remain");
         let loaded = load_permissions_state_from(&state_path).expect("state file should load");
         restore_env("BCODE_PERMISSIONS_STATE", previous_state);
@@ -13326,6 +13151,87 @@ command = { "cargo *" = "allow" }
             Action::Ask
         );
         assert_eq!(loaded["plan"].permission.read["/secret/**"], Action::Deny);
+    }
+
+    #[test]
+    fn a_permission_rule_changes_nothing_else_in_the_state_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("permissions.toml");
+        let before = "# mine\n[agent.build]\naccent = '#112233' # blue\n\n\
+            [agent.build.tools]\n'shell.run' = true\n\n\
+            [agent.build.permission]\nexternal_directory = 'ask' # stricter than bcode.toml\n\
+            command_policy = { version = 1, layers = [{ command = { z = 'deny' } }] }\n\
+            command = { 'a *' = 'deny' }\n";
+        std::fs::write(&path, before).unwrap();
+        let upsert = |pattern: &str, action: &str| {
+            super::upsert_permission_rule_in(&path, "build", "command", pattern, action).unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        assert_eq!(
+            upsert("a *", "allow"),
+            before.replace("'a *' = 'deny'", "'a *' = \"allow\"")
+        );
+        let added = upsert("b", "ask");
+        assert!(added.starts_with(before.split("command = {").next().unwrap()));
+        let build = &load_permissions_state_from(&path).unwrap()["build"];
+        assert_eq!(build.accent.as_deref(), Some("#112233"));
+        assert_eq!(build.permission.command.len(), 2);
+
+        // An invalid file, category or action changes nothing.
+        for (text, category, action) in [
+            (added.as_str(), "bash", "allow"),
+            (added.as_str(), "command", "maybe"),
+            ("[agent\n", "command", "allow"),
+            ("[agent.build.permission.bash]\n", "command", "allow"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            super::upsert_permission_rule_in(&path, "build", category, "x", action).unwrap_err();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn state_files_hold_any_text() {
+        let text: String = (0..=0xa0_u8)
+            .map(char::from)
+            .chain("\u{2028}é\u{27}\u{27}\u{27}\"\"\"".chars())
+            .collect();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("permissions.toml");
+        for (agent, pattern) in [("build", text.as_str()), (&text, "b"), ("build", "")] {
+            super::upsert_permission_rule_in(&path, agent, "command", pattern, "allow").unwrap();
+            let agents = load_permissions_state_from(&path).unwrap();
+            assert_eq!(agents[agent].permission.command[pattern], Action::Allow);
+        }
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.starts_with("# Bcode runtime permissions state."));
+        assert_eq!(written.matches("# Bcode runtime").count(), 1);
+
+        let rules = super::ModelIgnoreConfig {
+            models: std::iter::once(text.clone()).collect(),
+            patterns: vec![text.clone()],
+        };
+        let providers = BTreeMap::from([(text, rules)]);
+        let state = super::model_ignores_state_to_toml(&providers);
+        let state: super::ModelIgnoresState = toml::from_str(&state).unwrap();
+        assert_eq!(state.providers, providers);
+    }
+
+    #[test]
+    fn permission_rules_added_at_the_same_time_are_all_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("permissions.toml");
+        std::thread::scope(|scope| {
+            for pattern in ["a", "b", "c", "d"] {
+                let path = &path;
+                scope.spawn(move || {
+                    super::upsert_permission_rule_in(path, "build", "read", pattern, "allow")
+                        .unwrap();
+                });
+            }
+        });
+        let agents = load_permissions_state_from(&path).unwrap();
+        assert_eq!(agents["build"].permission.read.len(), 4);
     }
 
     #[test]
