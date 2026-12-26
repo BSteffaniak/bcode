@@ -27,8 +27,12 @@ use std::io::Cursor;
 ///
 /// * the request schema is unsupported;
 /// * the source exceeds its configured byte limit;
-/// * shell syntax is invalid; or
-/// * parser source locations cannot be represented safely.
+/// * shell syntax is invalid, including inside a command substitution;
+/// * an analyzed word cannot be parsed, or contains an arithmetic expansion or an unsupported
+///   form of parameter expansion;
+/// * a parameter expansion operand is reached at or beyond the nesting depth limit (limits
+///   exceeded elsewhere during traversal mark the result incomplete instead); or
+/// * parser source locations are missing or cannot be represented safely.
 pub fn analyze(
     request: &bcode_shell_command_analysis_models::ShellAnalysisRequest,
 ) -> Result<ShellAnalysis, ShellAnalysisError> {
