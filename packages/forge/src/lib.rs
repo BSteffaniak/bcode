@@ -1,9 +1,9 @@
 //! Code forge access for bcode: GitHub pull requests.
 //!
 //! [`GitHub`] implements [`PullRequestSource`]. With the `http` feature it asks GitHub's
-//! GraphQL API over HTTPS with a token ([`resolve_token`]: the configured variable,
-//! `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`), and falls back to `gh api graphql`, which
-//! uses `gh`'s own login and network settings; [`Transport`] pins either. Without the feature
+//! GraphQL API over HTTPS with a token (see [`resolve_token`]), and falls back to
+//! `gh api graphql`, which uses `gh`'s own login and network settings; [`Transport`] pins
+//! either. Without the feature
 //! (for lightweight binaries) only `gh` is used. GitHub Enterprise hosts are served when
 //! configured; their API lives at `https://<host>/api/graphql`.
 
@@ -590,7 +590,8 @@ impl GitHub {
         self
     }
 
-    /// Read the token from this variable before the standard ones.
+    /// Read the token from this variable before the standard ones. Only HTTPS requests use it;
+    /// `gh` is not told of it.
     #[must_use]
     pub fn token_env(mut self, name: impl Into<String>) -> Self {
         self.token_env = Some(name.into());
@@ -899,7 +900,8 @@ impl GitHub {
     /// reports errors is left for the caller to interpret ([`check_response`]), except that
     /// through `gh` one without data is an error. With [`Transport::Auto`] and the `http`
     /// feature, `gh` is tried only when HTTPS fails as unauthenticated or unavailable (which
-    /// includes server errors and rate limiting).
+    /// includes timeouts, server errors and rate limiting), so a mutation that GitHub applied
+    /// before such a failure runs again.
     ///
     /// # Errors
     /// * [`ForgeError::UnsupportedHost`] for a host this client does not serve.
@@ -1111,7 +1113,8 @@ fn retry_transient<A>(
 /// Whether GitHub answered a GraphQL request without its data for a reason worth retrying.
 ///
 /// That is: the query timed out ("Something went wrong while executing your query. This may be
-/// the result of a timeout…"), was rate limited, or the service was unavailable.
+/// the result of a timeout…"), was rate limited, or the service was unavailable. A response
+/// without `data.repository`, such as a mutation's, counts as without its data.
 #[must_use]
 pub fn transient_response(value: &Value) -> bool {
     let Some(errors) = response_errors(value) else {
