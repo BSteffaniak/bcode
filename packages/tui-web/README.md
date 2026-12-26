@@ -21,6 +21,7 @@ the lockfile's exact wasm-bindgen CLI version. When the Bcode toolchain lacks
 WASM std, it enters the resolved BMUX flake. It does not change Cargo's target
 directory or use a sibling checkout. Generation occurs in a private sibling
 staging directory; publication refuses to replace an existing output.
+The flake does not provide Python: `python3` 3.11 or newer must be on `PATH`.
 
 Manifest schema 2 identifies the bytes of six assets using SHA-256 and lengths,
 and records the remote BMUX source, wasm-bindgen version and CLI executable hash.
@@ -28,14 +29,15 @@ Its compatibility tuple is `session_view: 1`, `browser_bridge: 1`, `canvas: 1`.
 These hashes detect corruption/mixing; they are not publisher authentication.
 The manifest is an asset inventory, not an asserted native-parity feature list.
 
-For a checkout-built executable with the web-renderer feature, use:
+For a checkout-built executable with the web-renderer feature
+(`cargo xtask build --features web-renderer`), use:
 
 ```sh
 /path/to/bcode web --tui-assets /absolute/path/to/NEW_OUTPUT_DIRECTORY --session UUID
 ```
 
 The browser TUI has no session picker, so `--session` is required, with embedded
-assets too.
+assets too. `bcode session list` prints the session UUIDs.
 
 A web-enabled build embeds those same files in the executable when
 `BCODE_TUI_WEB_BUNDLE` names the built directory; release builds require it. Its
@@ -43,8 +45,9 @@ normal `bcode web` launch uses the embedded copy and never reads files beside th
 executable, checkout paths, or an acceptance-only route. `bcode web --verify-tui-assets`
 validates the embedded distribution and prints its artifact digest. The command opens the private
 launch URL through the platform browser opener; console output contains only a
-redacted address, not a reusable capability URL. The browser receives a scoped
-session launch token, not a daemon credential. Bootstrap removes the token from
+redacted address, not a reusable capability URL. The browser receives a launch
+token, not a daemon credential; it is valid for every session, not only the one
+named by `--session`, until that `bcode web` stops. Bootstrap removes the token from
 browser history, so reloading the page cannot reconnect; run `bcode web` again.
 
 Static embedding additionally sets `backend` in the launch hash and supplies
