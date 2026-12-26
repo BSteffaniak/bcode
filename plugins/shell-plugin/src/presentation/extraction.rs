@@ -53,7 +53,8 @@ pub struct Extraction {
     pub original: Range<usize>,
     pub text: String,
     pub correspondence: Vec<Correspondence>,
-    /// False for unterminated syntax, incomplete heredocs or opaque expansions.
+    /// False for unterminated syntax, incomplete heredocs or opaque expansions in a word.
+    /// Expansions in a heredoc only set `uncertain`.
     pub complete: bool,
     /// Expansions/unsupported shell syntax remain literal, never evaluated.
     /// Consumers must not interpret uncertain text as statically decoded code.

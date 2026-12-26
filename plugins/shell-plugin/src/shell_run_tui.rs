@@ -1,6 +1,6 @@
 //! Native TUI rendering for shell run artifacts.
 //!
-//! Terminal replay and emulation are shell-domain behavior. This adapter is the only component
+//! Terminal replay and emulation are shell-domain behavior. This plugin is the only component
 //! that may interpret shell artifact schemas and terminal recording references; generic TUI and
 //! transcript code routes opaque plugin visuals without understanding those values.
 
