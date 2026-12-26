@@ -193,6 +193,11 @@ pub fn build_judge_prompt(
 }
 
 /// Parse the judge response and validate the model selection.
+///
+/// `judge_model` is recorded as the returned `model_id`. The judge's model name
+/// is matched loosely against the `shortlist`. If the response cannot be parsed
+/// or names no matching model, `error` is set and `chosen_model` falls back to
+/// the first shortlist entry, or to `judge_model` if the shortlist is empty.
 #[allow(clippy::must_use_candidate)]
 pub fn parse_judge_response(
     raw: &str,
@@ -348,6 +353,8 @@ pub fn judge_request(
 }
 
 /// Returns the top-2 score gap from a sorted candidate list.
+///
+/// The gap is `0.0` for a single candidate and [`f64::MAX`] for an empty list.
 #[must_use]
 pub fn top_2_score_gap(candidates: &[ScoredCandidate]) -> f64 {
     if candidates.len() >= 2 {
@@ -360,7 +367,8 @@ pub fn top_2_score_gap(candidates: &[ScoredCandidate]) -> f64 {
     }
 }
 
-/// Extract JSON from a string that may contain markdown code fences.
+/// Extract the contents of a ```` ```json ```` code fence, or return the string
+/// unchanged if there are none.
 fn extract_json(s: &str) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let mut in_json = false;

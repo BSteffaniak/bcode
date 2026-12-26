@@ -36,6 +36,7 @@ pub enum RouterError {
     #[error("no configured model can satisfy the request")]
     NoCandidate,
     #[error("LLM judge call failed: {source}")]
+    /// An LLM judge call failed. No function in this crate returns this variant.
     Judge {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
@@ -128,10 +129,16 @@ impl Router {
 
     /// Selects a model for a chat completion request.
     ///
+    /// A request model other than `auto` or `brouter/auto`, and not starting with
+    /// `group:` or `profile:`, restricts selection to the configured model with
+    /// that ID. The router does not itself resolve groups or profiles from the
+    /// model name.
+    ///
     /// # Errors
     ///
-    /// Returns an error when no configured model satisfies the request's
-    /// required capabilities and context window.
+    /// Returns [`RouterError::NoCandidate`] when no model that the request allows
+    /// is eligible: it must have the required capabilities, attributes, and
+    /// context window, and be local if the objective is local-only.
     pub fn route_chat(
         &self,
         request: &ChatCompletionRequest,
@@ -141,6 +148,9 @@ impl Router {
     }
 
     /// Selects a model for a chat completion request from a restricted model set.
+    ///
+    /// When `allowed_models` is `Some`, it replaces any restriction implied by the
+    /// request's model name. `None` behaves like [`Self::route_chat`].
     ///
     /// # Errors
     ///
@@ -165,6 +175,10 @@ impl Router {
     }
 
     /// Selects a model using explicit routing options.
+    ///
+    /// The objective comes from the preference if set, otherwise from the
+    /// profile, otherwise from matching rules or the router's default. A profile
+    /// name that is not configured is ignored.
     ///
     /// # Errors
     ///
@@ -224,10 +238,15 @@ impl Router {
 
     /// Selects a model for precomputed prompt features.
     ///
+    /// Routing rules are matched against an empty prompt, and
+    /// `required_context_tokens` is recomputed from the estimated token counts
+    /// using the router's context policy.
+    ///
     /// # Errors
     ///
-    /// Returns an error when no configured model satisfies the requested
-    /// capabilities and context window.
+    /// Returns [`RouterError::NoCandidate`] when no configured model is eligible:
+    /// it must have the required capabilities, attributes, and context window,
+    /// and be local if the objective is local-only.
     pub fn route_features(&self, features: PromptFeatures) -> Result<RoutingDecision, RouterError> {
         let mut features = features;
         let objective = self.apply_rules("", &mut features);
