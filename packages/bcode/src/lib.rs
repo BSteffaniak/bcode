@@ -7596,7 +7596,9 @@ impl FrontendEventCursor {
 pub enum FrontendTurnStatus {
     /// The turn may still produce events.
     Active,
-    /// The turn completed successfully.
+    /// A provider round of the turn completed successfully.
+    ///
+    /// A turn that runs tools can still continue.
     Completed,
     /// The turn was cancelled.
     Cancelled,
