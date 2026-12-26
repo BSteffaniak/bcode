@@ -75,7 +75,7 @@ pub enum TriggerDisposition {
 pub enum ApplicationDisposition {
     /// Validated advice was installed at the actual consumer boundary.
     Applied,
-    /// Baseline was explicitly retained after optional advice.
+    /// Baseline was explicitly retained, with or without optional advice.
     BaselineRetained,
     /// Consumer or application evidence was unavailable.
     Unavailable,
@@ -528,7 +528,8 @@ pub struct OptionalRequest {
     /// Which model answers. Defaults to a dedicated judgement provider.
     #[serde(default, skip_serializing_if = "OptionalRoute::is_judgement")]
     pub route: OptionalRoute,
-    /// Bounded state and typed questions. Auto replaces model ID centrally.
+    /// Bounded state and typed questions. The selected model's ID replaces the model ID, which
+    /// must still not be empty.
     pub request: Request,
 }
 
@@ -816,9 +817,10 @@ pub struct SetupProvider {
     pub profiles: Vec<String>,
     /// Whether daemon environment credentials are available; not remote verification.
     pub environment_available: bool,
-    /// Model capabilities advertised by this provider, if discovery succeeded.
+    /// Advertised models that answer yes/no questions, if discovery succeeded.
     pub models: Vec<Model>,
-    /// Normalized discovery diagnostic; never a provider error body.
+    /// Normalized diagnostic for a missing account or failed discovery; never a provider error
+    /// body.
     pub unavailable_reason: Option<String>,
 }
 

@@ -457,7 +457,7 @@ pub struct ProviderAccountModels {
     pub provider_plugin_id: String,
     /// Authentication provider label and account label.
     pub display_name: String,
-    /// Centrally resolved model catalog for this account.
+    /// Centrally resolved model catalog for this account; also empty when resolving it failed.
     pub models: ModelList,
 }
 
@@ -1222,7 +1222,9 @@ impl PromptCacheMode {
         !matches!(self, Self::Off)
     }
 
-    /// Return whether conversation-prefix cache points should be emitted.
+    /// Return whether this mode requests [`PromptCacheFeature::ConversationPrefix`].
+    ///
+    /// Hosts place cache points in messages in every enabled mode, not only when this is true.
     #[must_use]
     pub const fn cache_conversation_prefix(self) -> bool {
         matches!(self, Self::Aggressive)
