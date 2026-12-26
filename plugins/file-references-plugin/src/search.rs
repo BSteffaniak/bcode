@@ -28,6 +28,8 @@ pub struct Config {
     /// Cooperative search deadline in milliseconds (1 to 1000).
     pub timeout_ms: u64,
     /// Maximum path-only discovery storage in bytes (1024 to 33,554,432).
+    ///
+    /// The filesystem service uses at most 1,048,576.
     pub max_bytes: u64,
 }
 
