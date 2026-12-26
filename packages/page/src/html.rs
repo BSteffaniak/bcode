@@ -480,9 +480,9 @@ impl Visitor for Sanitizer {
 ///
 /// Removes `<base>` and refresh `<meta>`, drops URL attributes with disallowed schemes
 /// (`javascript:`, `file:`, `data:` navigation, ...), and normalizes page-relative URLs
-/// (other than in `srcset`) so they resolve against the page origin. Scripts and event
-/// handlers are kept: whether they run is the script policy's decision. `srcset` is split at
-/// every comma, which breaks a `data:` URL in it.
+/// (other than in `srcset` and CSS) so they resolve against the page origin. Scripts and
+/// event handlers are kept: whether they run is the script policy's decision. `srcset` is
+/// split at every comma, which breaks a `data:` URL in it.
 #[must_use]
 pub fn sanitize(html: &str) -> (String, SanitizeReport) {
     let mut sanitizer = Sanitizer {
@@ -650,7 +650,7 @@ pub trait BridgeRewriter {
     /// The start of `element`: markup emitted instead of its start tag, or `None` to keep it.
     fn start(&mut self, element: &BridgeElement) -> Option<String>;
 
-    /// The end of `element` (its end tag, an enclosing element's end, or the end of the
+    /// The end of `element` (its end tag, an enclosing bridge element's end, or the end of the
     /// document when it was never closed): markup emitted instead of its end tag, or `None`
     /// to write `</name>`.
     fn end(&mut self, element: &BridgeElement) -> Option<String>;
@@ -749,8 +749,8 @@ impl Visitor for Bridge<'_> {
 ///
 /// Elements inside raw-text elements (`<script>`, `<style>`, ...) are text, not elements.
 /// Every bridge element is closed exactly once: a self-closing tag (`<bc-cite ... />`) is an
-/// empty element, an end tag closes the inner bridge elements still open, a stray bridge end
-/// tag is dropped, and elements open at the end of the document are closed there.
+/// empty element, a bridge end tag closes the inner bridge elements still open or is dropped
+/// when stray, and elements open at the end of the document are closed there.
 #[must_use]
 pub fn rewrite_bridge(html: &str, rewriter: &mut dyn BridgeRewriter) -> String {
     let mut bridge = Bridge {
