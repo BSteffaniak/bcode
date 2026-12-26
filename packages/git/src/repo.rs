@@ -113,7 +113,9 @@ pub struct PushOptions {
     pub force: bool,
     /// Configure the pushed branch as upstream.
     pub set_upstream: bool,
-    /// Push tags too.
+    /// Push all tags too.
+    ///
+    /// Without `refspec`, git pushes only the tags and not the current branch.
     pub tags: bool,
 }
 
