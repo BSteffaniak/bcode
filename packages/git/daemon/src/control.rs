@@ -29,7 +29,7 @@ pub enum Outcome {
     /// It did not exit when asked (it predates being asked, or is stuck) and was terminated
     /// by signal.
     Terminated,
-    /// No daemon had welcomed us there (see [`Found::pid`]); the socket file was removed.
+    /// Nothing listened there; the socket file was removed.
     Stale,
     /// It could not be stopped.
     Failed(String),
@@ -100,12 +100,17 @@ pub fn stop_all(state_dir: &Path) -> Vec<(Found, Outcome)> {
 /// a socket it leaves behind. Its clients carry on serving themselves.
 ///
 /// A daemon served by this process is never signalled: it is only asked, and counts as
-/// stopped once it agrees. Without a [`Found::pid`], only the socket file is removed.
+/// stopped once it agrees. Without a [`Found::pid`], the socket file is removed when nothing
+/// listens on it. What does listen may be a daemon that is stuck or speaks another protocol:
+/// it keeps its socket, without which nobody could reach it, and stopping it fails.
 #[must_use]
 pub fn stop(found: &Found) -> Outcome {
     let Some(pid) = found.pid else {
-        return match std::fs::remove_file(&found.socket) {
-            Ok(()) => Outcome::Stale,
+        return match remove_stale(&found.socket) {
+            Ok(true) => Outcome::Stale,
+            Ok(false) => Outcome::Failed(
+                "something listens there, but does not answer as a daemon of this version".into(),
+            ),
             Err(error) => Outcome::Failed(error.to_string()),
         };
     };
@@ -150,10 +155,24 @@ pub fn stop(found: &Found) -> Outcome {
         }
     };
     // A daemon stopped by signal leaves its socket behind; nobody answers there any more.
-    if UnixStream::connect(&found.socket).is_err() {
-        let _ = std::fs::remove_file(&found.socket);
-    }
+    let _ = remove_stale(&found.socket);
     outcome
+}
+
+/// Remove the socket file unless something listens on it; whether it is gone.
+fn remove_stale(socket: &Path) -> std::io::Result<bool> {
+    // Clients start daemons under this lock, so none can take the socket over between the
+    // look and the removal.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(socket.with_extension("lock"))?;
+    lock.lock()?;
+    if crate::paths::stale(socket)? {
+        std::fs::remove_file(socket)?;
+    }
+    Ok(!socket.exists())
 }
 
 /// Connect and say hello: the daemon's process id, and the open conversation.
