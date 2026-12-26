@@ -16,8 +16,10 @@ Default Cargo features are empty. `native-audio`, `local-inference`, `wayland`, 
 ## Workflow
 
 ```sh
-vox models list
-vox models install whisper-tiny.en
+vox model list
+vox model install tiny.en
+# Create ~/.config/vox/config.toml from examples/config.toml and set model_path
+# to the path printed by the install command.
 vox doctor
 vox --config ~/.config/vox/config.toml serve
 # Other terminal / compositor bindings:
@@ -28,13 +30,17 @@ vox cancel
 vox status --json
 ```
 
-Use `vox --help` for the exact installed command syntax and model IDs. Model installation is explicit and verifies a catalogued SHA-256 before publication. Downloaded model weights have their own licenses, separate from Vox and the inference library. Nothing uploads to a cloud service unless cloud recognition is explicitly selected.
+Use `vox --help` for the exact installed command syntax and `vox model list` for model IDs. Model installation is explicit and verifies a catalogued SHA-256 before publication. Downloaded model weights have their own licenses, separate from Vox and the inference library. Nothing uploads to a cloud service unless cloud recognition is explicitly selected.
 
 See `examples/config.toml` and `examples/hyprland.conf`. Start the service inside the graphical session with its Wayland, DBus, and audio environment. Do not run it as root. A service started over SSH normally lacks the required local desktop environment.
 
+Stopping `serve` with Ctrl-C or a signal leaves its socket behind, and the next `serve` fails until you remove it. After confirming no service is running, delete `$XDG_RUNTIME_DIR/vox/control-v1.sock`.
+
+A Vulkan build still uses the CPU unless the config sets `compute = "vulkan"` (or `"auto"`). Cloud recognition requires `backend = "cloud"`, `cloud_url` (the API base, such as `https://host/v1`), `cloud_model`, and an API key in the environment variable named by `cloud_key_env` (default `VOX_API_KEY`).
+
 ## Delivery policy
 
-Typing targets whichever field is focused when recognition finishes. It never silently switches to clipboard delivery. Wayland support requires a compositor exposing virtual-keyboard-v1; GNOME/KDE coverage must not be assumed. Clipboard mode is an explicit alternative and changes clipboard contents; clipboard managers may retain them.
+Typing targets whichever field is focused when recognition finishes. It never silently switches to clipboard delivery. Wayland support requires a compositor exposing virtual-keyboard-v1; GNOME/KDE coverage must not be assumed. Clipboard mode is an explicit alternative and changes clipboard contents; clipboard managers may retain them. It needs the `clipboard` Cargo feature, which `linux-desktop` does not include (build with `--features linux-desktop,clipboard`), plus `delivery = "clipboard"`, a Wayland session, and a compositor exposing ext-data-control-v1.
 
 No focus restoration or automatic Enter/submit. External typing defaults to single-line text. Bracketed paste is not a global desktop API: Bcode and cooperating terminal hosts should use semantic insertion instead. A failed delivery may have partially typed text and is never automatically replayed.
 
