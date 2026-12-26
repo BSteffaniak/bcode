@@ -67,6 +67,36 @@ fn launched_word(
                     return Err("unsupported exec launcher option".to_owned());
                 }
             }
+            // Not the keyword, which the analysis reads, but the program or a quoted word.
+            "time" => {
+                if matches!(
+                    value,
+                    "-p" | "-v"
+                        | "-a"
+                        | "-q"
+                        | "--portability"
+                        | "--verbose"
+                        | "--append"
+                        | "--quiet"
+                ) || value.starts_with("--output=")
+                    || value.starts_with("--format=")
+                {
+                    index += 1;
+                    continue;
+                }
+                if matches!(value, "-o" | "-f" | "--output" | "--format") {
+                    index += 1;
+                    if arguments.get(index).and_then(literal).is_none() {
+                        return Err("time option requires a static value".to_owned());
+                    }
+                    index += 1;
+                    continue;
+                }
+                if value.starts_with('-') {
+                    return Err("unsupported time launcher option".to_owned());
+                }
+            }
+            "builtin" => {}
             _ => return Ok(None),
         }
         break;
@@ -122,7 +152,7 @@ pub fn visit(subject: &Subject<'_>, mut visitor: impl FnMut(&Subject<'_>)) -> Re
             visitor(&view);
         }
         first = false;
-        if !matches!(name, "env" | "command" | "exec") {
+        if !matches!(name, "env" | "command" | "exec" | "builtin" | "time") {
             break;
         }
         let Some((index, launcher_is_inert)) = launched_word(name, arguments)? else {

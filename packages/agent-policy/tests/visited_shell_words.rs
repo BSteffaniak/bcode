@@ -1,0 +1,308 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+
+//! The plan agent's rules judge every command that a shell program runs, wherever it is written.
+
+use bcode_agent_policy::{
+    Action, AgentConfig, PLAN_AGENT, agent_config, default_config, evaluate_tool_call,
+};
+use bcode_agent_profile::{
+    AgentDecision, EvaluateToolCallRequest, EvaluateToolCallResponse, ToolPolicyOperation,
+};
+use bcode_shell_command_analysis::analyze;
+use bcode_shell_command_analysis_models::ShellAnalysisRequest;
+use std::path::Path;
+
+fn request(source: &str) -> EvaluateToolCallRequest {
+    let (analysis, analysis_error) = match analyze(&ShellAnalysisRequest::posix(source)) {
+        Ok(analysis) => (Some(analysis), None),
+        Err(error) => (None, Some(error)),
+    };
+    EvaluateToolCallRequest {
+        client_profile: None,
+        claimed: false,
+        session_id: bcode_session_models::SessionId::new(),
+        agent_id: PLAN_AGENT.to_owned(),
+        tool_name: "shell.run".to_owned(),
+        operation: ToolPolicyOperation::Command {
+            command: Some(source.to_owned()),
+            analysis,
+            analysis_error,
+        },
+        aliases: vec!["command".to_owned()],
+        requires_permission: true,
+        policy_profile: None,
+        cwd: Some("/tmp/project".to_owned()),
+        effective_config_toml: None,
+    }
+}
+
+fn evaluate(config: &AgentConfig, source: &str) -> EvaluateToolCallResponse {
+    evaluate_tool_call(config, &request(source), Path::new("/tmp/project")).response
+}
+
+fn decision(config: &AgentConfig, source: &str) -> AgentDecision {
+    evaluate(config, source).decision
+}
+
+fn plan() -> AgentConfig {
+    agent_config(&default_config(), PLAN_AGENT)
+}
+
+/// The plan agent's rules, and these commands allowed too.
+fn plan_with(commands: &[&str]) -> AgentConfig {
+    let mut config = plan();
+    for command in commands {
+        config
+            .permission
+            .command
+            .insert((*command).to_owned(), Action::Allow);
+    }
+    config
+}
+
+/// An agent that may run everything but `git push`.
+fn open() -> AgentConfig {
+    let mut config = plan_with(&["*"]);
+    config
+        .permission
+        .command
+        .insert("git push *".to_owned(), Action::Deny);
+    config
+        .permission
+        .command
+        .insert("git push".to_owned(), Action::Deny);
+    config
+}
+
+#[test]
+fn a_command_that_no_rule_allows_is_denied_in_every_expanded_word() {
+    let config = plan_with(&["sh *", "/bin/bash *", "env sh *"]);
+    for source in [
+        "for item in $(make x); do ls; done",
+        "case $(make x) in a) ls;; esac",
+        "case a in $(make x)) ls;; esac",
+        "ls <<EOF\n$(make x)\nEOF\n",
+        "ls <<EOF\n${y:-'$(make x)'}\nEOF\n",
+        "{ ls; } <<EOF\n`make x`\nEOF\n",
+        "ls < $(make x)",
+        "ls 2>&$(make x)",
+        "y[$(make x)]=a; ls",
+        "y=$(make x); ls",
+        "y=${z[$(make x)]}; ls",
+        "y=$(( $(make x) )); ls",
+        "ls \"${y:-'$(make x)'}\"",
+        "sh -c 'make x'",
+        "/bin/bash -lc 'ls && make x'",
+        "env sh -c 'make x'",
+        "sh -c \"$script\"",
+        "ls <(make x)",
+        "while read -r line; do ls; done < <(make x)",
+        "[[ -n $(make x) ]]",
+        "(( $(make x) ))",
+        "/bin/bash <<'EOF'\nmake x\nEOF\n",
+        "[[ -f x ]]",
+    ] {
+        assert_eq!(decision(&config, source), AgentDecision::Deny, "{source}");
+    }
+}
+
+#[test]
+fn a_denied_command_is_found_in_every_form() {
+    let config = open();
+    for source in [
+        "git push origin main",
+        "git {push,origin,main}",
+        "{git,push,origin,main}",
+        "git $'push' origin main",
+        "git $\"push\" origin main",
+        "builtin command git push",
+        "time git push",
+        "time -p git push",
+        "\\time -f %e -o out git push",
+        "coproc git push",
+        "trap 'git push' EXIT",
+        "mapfile -C 'git push #' -c 1 list",
+        "bash <<'EOF'\ngit push\nEOF",
+        "bash <<< 'git push'",
+        "bash -c '[[ -f x ]] && git push'",
+        "bash \"$@\"",
+        "sh $x",
+        "busybox \"$x\" -c 'git push'",
+        "x='a[$(git push)0]'; y=$((x+1)); ls",
+        "let 'a[$(git push)0]'",
+        "declare 'a[$(git push)0]=1'",
+        "printf -v 'a[$(git push)0]' x",
+        "test -v 'a[$(git push)0]'",
+        ": '; git push'; bash -c \"echo $_\"",
+        "read -r <<< '; git push'; bash -c \"echo $REPLY\"",
+        "export 'PS4=$(git push)'; set -x; ls",
+        "printf -v PS4 '$(git push)'; set -x; ls",
+        "x='a git push'; env NAME=$x make",
+        "x=-c; bash \"$x\" 'git push'",
+    ] {
+        assert_eq!(decision(&config, source), AgentDecision::Deny, "{source}");
+    }
+}
+
+#[test]
+fn ordinary_shell_forms_are_allowed_where_everything_else_is() {
+    let config = open();
+    for source in [
+        "n=0; n=$((n+1)); echo \"$n\"",
+        "until cargo test; do n=$((n+1)); [ \"$n\" -ge 3 ] && break; sleep $((n * 2)); done",
+        "echo \"${sha:0:7}\" \"${b//a/b}\" \"${arr[@]}\" \"${x^^}\" \"${x,,}\"",
+        "cat <<EOF\n$((1+1)) ${sha:0:7}\nEOF",
+        "bash -c '[[ -f x ]] && echo $((1+1))'",
+        "bash -lc \"cd $d && ls\"",
+        "bash -c 'list=(a b); diff <(ls a) <(ls b) <<< x'",
+        "tmp=$(mktemp -d); trap \"rm -rf $tmp\" EXIT",
+        "while read -r line; do echo \"$line\"; done < <(git log)",
+        "[[ -f x ]]",
+        "[ -f x ]",
+        "n=1",
+        "((n > 1))",
+        "echo HEAD@{1} {} {{.Name}} src/{a,b}.rs",
+        "make CC=gcc all",
+        "sed s/a/b/ \"$file\"",
+        "echo $(( $(date +%s) - start ))",
+        "cargo test |& tee log",
+        "server & pid=$!; trap \"kill $pid\" EXIT",
+        "trap \"kill $!\" EXIT",
+        "tmp=$(mktemp -d \"${TMPDIR:-/tmp}/x.XXXX\"); trap \"rm -rf $tmp\" EXIT",
+        "for i in {1..3}; do bash -c \"echo $i\"; done",
+        "env NAME=$x make all",
+        "bash \"$file\" argument",
+        "for file in tests/*.sh; do bash \"$file\" --fast; done",
+    ] {
+        let response = evaluate(&config, source);
+        assert_eq!(
+            response.decision,
+            AgentDecision::Allow,
+            "{source}: {response:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_names_the_construct_and_an_accepted_form() {
+    let config = open();
+    for (source, construct, accepted) in [
+        ("f() { ls; }; f", "shell function", "in place"),
+        ("ls $((y['1']))", "arithmetic", "only numbers, names"),
+        ("bash -c \"$(cat x)\"", "shell source", "single quotes"),
+        ("bash \"$1\" y", "shell source", "`--` before"),
+        ("alias ls=x", "alias", "command itself"),
+        ("env A=$(ls) make", "env", "double quotes"),
+        ("\"$x\" y", "which program runs", "without variables"),
+        ("ls ${y@P}", "@P", "print the value"),
+        ("sh -c 'ls \"${y//a/b}\"'", "expansion", "bash -c"),
+        ("zsh -c ls", "language", "bash -c"),
+        ("ls > \"$x\"", "redirection", "write its path"),
+        (
+            "y='a[$(ls)]'; ls $((y))",
+            "evaluates values",
+            "separate calls",
+        ),
+    ] {
+        let response = evaluate(&config, source);
+        assert_eq!(response.decision, AgentDecision::Deny, "{source}");
+        assert!(response.uncertain, "{source}");
+        let reason = response.reason.unwrap();
+        assert!(reason.contains(construct), "{source}: {reason}");
+        assert!(reason.contains(accepted), "{source}: {reason}");
+    }
+}
+
+#[test]
+fn an_analysis_from_another_build_is_refused_by_name() {
+    let mut request = request("ls");
+    let ToolPolicyOperation::Command {
+        analysis: Some(analysis),
+        ..
+    } = &mut request.operation
+    else {
+        unreachable!();
+    };
+    analysis.schema_version = 3;
+    let response = evaluate_tool_call(&open(), &request, Path::new("/tmp/project")).response;
+    assert_eq!(response.decision, AgentDecision::Deny);
+    assert!(response.uncertain);
+    let reason = response.reason.unwrap();
+    assert!(
+        reason.contains("version 3") && reason.contains("different builds"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn the_same_words_are_allowed_with_a_command_that_a_rule_allows() {
+    let config = plan_with(&["sh *", "/bin/bash *", "env sh *"]);
+    for source in [
+        "for item in $(ls x); do ls; done",
+        "case $(ls x) in a) ls;; esac",
+        "case a in $(ls x)) ls;; esac",
+        "ls <<EOF\n$(ls x)\nEOF\n",
+        "ls <<EOF\n${y:-'$(ls x)'}\nEOF\n",
+        "y=$(ls x); ls",
+        "ls \"${y:-'$(ls x)'}\"",
+        "sh -c 'ls x'",
+        "/bin/bash -lc 'ls && ls x'",
+        "env sh -c 'ls x'",
+    ] {
+        assert_eq!(decision(&config, source), AgentDecision::Allow, "{source}");
+    }
+}
+
+#[test]
+fn harmless_forms_stay_allowed_for_the_plan_agent() {
+    {
+        let config = plan();
+        for source in [
+            "for item in a 'b c' *.rs; do ls \"$item\"; done",
+            "case \"$z\" in a|b) ls;; *) git status;; esac",
+            "ls <<'EOF'\n$(make x) `make x`\nEOF\n",
+            "ls <<EOF\nit's \"$z\" ${z:-none}\nEOF\n",
+            "cargo test 2>&1",
+            "ls >&2",
+            "ls 2>&-",
+            "ls \"${z:-default}\"",
+            "y=a; ls \"$y\"",
+        ] {
+            assert_eq!(decision(&config, source), AgentDecision::Allow, "{source}");
+        }
+    }
+}
+
+#[test]
+fn write_rules_judge_a_file_that_a_descriptor_form_names() {
+    let mut config = plan();
+    for source in ["ls >&out", "ls 1>&'out'", "sh -c 'ls >&out'"] {
+        assert_eq!(decision(&config, source), AgentDecision::Deny, "{source}");
+    }
+    config
+        .permission
+        .write
+        .insert("out".to_owned(), Action::Allow);
+    assert_eq!(decision(&config, "ls >&out"), AgentDecision::Allow);
+    assert_eq!(decision(&config, "ls >&other"), AgentDecision::Deny);
+    // The word can turn out to be a descriptor or a file.
+    let unknown = evaluate(&config, "ls >&\"$z\"");
+    assert_eq!(unknown.decision, AgentDecision::Deny);
+    assert!(unknown.uncertain);
+}
+
+#[test]
+fn a_nested_command_that_asks_offers_its_own_rule() {
+    let mut config = plan_with(&["sh *"]);
+    config
+        .permission
+        .command
+        .insert("make *".to_owned(), Action::Ask);
+    // The span of `make x` in its script is also that of `ls -la`.
+    let response = evaluate(&config, "ls -la; sh -c 'make xy'");
+    assert_eq!(response.decision, AgentDecision::Ask);
+    assert_eq!(
+        response.shell.unwrap().remember_patterns,
+        ["make xy", "make *"]
+    );
+}

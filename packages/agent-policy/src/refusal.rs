@@ -3,7 +3,7 @@
 use crate::PolicyEvaluation;
 use bcode_agent_profile::{
     AgentDecision, EvaluateToolCallRequest, ShellPolicyDiagnostic, ShellPolicySubjectKind,
-    ToolPolicyOperation, UnaskedCall, refusal_without_asking,
+    UnaskedCall, refusal_without_asking,
 };
 use bcode_shell_command_analysis_models::{
     ShellAnalysis, ShellAnalysisCompleteness, ShellIncompleteReason, ShellSourceSpan,
@@ -54,11 +54,9 @@ fn why(request: &EvaluateToolCallRequest, result: &PolicyEvaluation) -> String {
             request.agent_id, request.tool_name
         )
     });
-    if result.response.uncertain {
-        if let Some(detail) = analysis_gap(&request.operation) {
-            why = format!("{why}: {detail}");
-        }
-    } else if let Some(rule) = &result.matched_rule {
+    if !result.response.uncertain
+        && let Some(rule) = &result.matched_rule
+    {
         why = format!("{why} (rule `{rule}`)");
     }
     why
@@ -84,20 +82,8 @@ fn shell_why(shell: &ShellPolicyDiagnostic) -> String {
     }
 }
 
-/// What the shell analysis could not judge about a command.
-fn analysis_gap(operation: &ToolPolicyOperation) -> Option<String> {
-    let ToolPolicyOperation::Command {
-        analysis,
-        analysis_error,
-        ..
-    } = operation
-    else {
-        return None;
-    };
-    if let Some(error) = analysis_error {
-        return Some(error.message.clone());
-    }
-    let analysis = analysis.as_ref()?;
+/// What the shell analysis could not judge about a command, and how to write it instead.
+pub fn analysis_gap(analysis: &ShellAnalysis) -> Option<String> {
     let ShellAnalysisCompleteness::Incomplete { reasons } = &analysis.completeness else {
         return None;
     };
@@ -106,27 +92,102 @@ fn analysis_gap(operation: &ToolPolicyOperation) -> Option<String> {
         .take(3)
         .map(|reason| incomplete(analysis, reason))
         .collect::<Vec<_>>();
-    (!reasons.is_empty()).then(|| reasons.join("; "))
+    Some(if reasons.is_empty() {
+        "its analysis is incomplete".to_owned()
+    } else {
+        reasons.join("; ")
+    })
 }
 
 fn incomplete(analysis: &ShellAnalysis, reason: &ShellIncompleteReason) -> String {
     match reason {
         ShellIncompleteReason::DynamicExecutable { span } => format!(
-            "which program runs is known only when it runs{}",
+            "which program runs is known only when it runs{}; write its name without variables, \
+             substitutions or braces",
             at(analysis, Some(*span))
         ),
         ShellIncompleteReason::DynamicShellSource { span } => format!(
-            "it runs shell source that is known only when it runs{}",
+            "it runs shell source that is known only when it runs{}; write commands without `eval` \
+             or `source`, put a script in single quotes and hand values to it as arguments, \
+             as in `bash -c 'ls \"$1\"' name \"$value\"`, \
+             or put `--` before the path of a script file, as in `bash -- \"$file\" argument`",
             at(analysis, Some(*span))
         ),
         ShellIncompleteReason::UnsupportedConstruct { construct, span } => {
-            format!("unsupported syntax, {construct}{}", at(analysis, *span))
+            let (name, detail) = construct
+                .split_once(": ")
+                .map_or((construct.as_str(), None), |(name, detail)| {
+                    (name, Some(detail))
+                });
+            let place = at(analysis, *span);
+            match (explain(name), detail) {
+                (Some(text), Some(detail)) => format!("{text}{place}: {detail}"),
+                (Some(text), None) => format!("{text}{place}"),
+                (None, _) => format!("unsupported syntax, {construct}{place}"),
+            }
         }
         ShellIncompleteReason::LimitExceeded { limit, maximum } => {
-            format!("it exceeds the limit of {maximum} for {limit:?}")
+            format!(
+                "it exceeds the limit of {maximum} for {limit:?}; split it into several commands"
+            )
         }
         _ => "it uses syntax that cannot be checked".to_owned(),
     }
+}
+
+/// What a construct that is not analyzed is, and an accepted form in its place.
+fn explain(construct: &str) -> Option<&'static str> {
+    Some(match construct {
+        "function_definition" => {
+            "it defines a shell function; write the commands in place, or in a loop"
+        }
+        "arithmetic" => {
+            "an arithmetic expression or a subscript has quotes, backslashes, backquotes or \
+             unbalanced parentheses; use only numbers, names, operators and `$(...)` in it"
+        }
+        "expansion" => {
+            "it has an expansion that is not known, such as `${ command; }`, or in the script of \
+             `sh` one that only Bash has; use `$(command)`, or `bash -c` for the script"
+        }
+        "prompt_expansion" => {
+            "`${name@P}` expands the value as a prompt, which can run commands; print the value \
+             itself"
+        }
+        "dollar_quotes" => {
+            "the script of `sh` has `$'...'` or `$\"...\"`, which not every `sh` knows; use \
+             `bash -c`"
+        }
+        "quote_in_parameter_operand" => {
+            "the default value in a `${name:-...}` within double quotes has quotes that shells \
+             read differently; set the variable in a command of its own"
+        }
+        "comment_in_command_substitution" => {
+            "a `$(...)` ends in a comment, which hides its `)`; leave the comment out"
+        }
+        "line_continuation_in_here_document" => {
+            "a line of a here-document ends in a backslash; quote the delimiter, as in `<<'EOF'`"
+        }
+        "here_document_in_parentheses" => {
+            "it has a here-document after `((`; put a space between the parentheses"
+        }
+        "substitution_in_expanded_variable" => {
+            "it sets a variable whose value the shell expands, such as `PS4` or `BASH_ENV`, to text \
+             that has a substitution or is not known; assign fixed text without one"
+        }
+        "substitution_in_subscript_text" => {
+            "it has text such as `name[$(command)]` and evaluates values as arithmetic, which \
+             would run the command; do the two in separate calls"
+        }
+        "alias_definition" => {
+            "it defines an alias, which can turn a later command into another one; write the \
+             command itself"
+        }
+        "nested_shell_language" => {
+            "it hands a script to a shell whose language is not analyzed; use `bash -c`"
+        }
+        "nested_shell_script" => "it hands a script to a shell that cannot be read",
+        _ => return None,
+    })
 }
 
 fn at(analysis: &ShellAnalysis, span: Option<ShellSourceSpan>) -> String {

@@ -1062,25 +1062,38 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
     let Some(command) = command.as_deref() else {
         return shell_fact_denied(request, "shell command is missing");
     };
-    if analysis_error.is_some() {
-        return shell_fact_unverifiable(request, "shell analysis failed");
+    if let Some(error) = analysis_error {
+        return shell_fact_unverifiable(request, &error.message);
     }
     let Some(analysis) = analysis.as_ref() else {
         return shell_fact_unverifiable(request, "structured shell analysis is missing");
     };
-    if analysis.schema_version != bcode_shell_command_analysis_models::SHELL_ANALYSIS_SCHEMA_VERSION
-        || analysis.source != command
-        || analysis.dialect != bcode_shell_command_analysis_models::ShellDialect::Posix
-        || !analysis.completeness.is_complete()
-    {
+    let schema = bcode_shell_command_analysis_models::SHELL_ANALYSIS_SCHEMA_VERSION;
+    if analysis.schema_version != schema {
         return shell_fact_unverifiable(
             request,
-            "structured shell analysis is invalid or incomplete",
+            &format!(
+                "its analysis has version {}, and the policy reads version {schema}; Bcode and its \
+                 plugins are from different builds, so update and restart them together",
+                analysis.schema_version
+            ),
         );
     }
-    if analysis.commands.is_empty() {
-        return shell_fact_unverifiable(request, "shell analysis contains no executable command");
+    if analysis.source != command
+        || analysis.dialect != bcode_shell_command_analysis_models::ShellDialect::Posix
+    {
+        return shell_fact_unverifiable(request, "its analysis is for another command");
     }
+    if let Some(gap) = refusal::analysis_gap(analysis) {
+        return shell_fact_unverifiable(request, &gap);
+    }
+    // A program that runs no command, such as `[[ -f file ]]`, is judged as a whole.
+    let whole = [whole_program(analysis)];
+    let commands = if analysis.commands.is_empty() {
+        &whole[..]
+    } else {
+        &analysis.commands
+    };
 
     let compiled = match compiled_commands::cached(config) {
         Ok(compiled) => compiled,
@@ -1091,7 +1104,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
     let mut results = Vec::new();
     let mut matches = Vec::new();
     let mut definite_deny = false;
-    for (subject_index, original) in analysis.commands.iter().enumerate() {
+    for (subject_index, original) in commands.iter().enumerate() {
         let subject = match environment::effective_command(original) {
             Ok(subject) => subject,
             Err(reason) => return shell_fact_unverifiable(request, reason),
@@ -1169,10 +1182,14 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
             if !matches!(
                 redirect.kind,
                 bcode_shell_command_analysis_models::ShellRedirectionKind::HereDocument
-                    | bcode_shell_command_analysis_models::ShellRedirectionKind::Duplicate
+                    | bcode_shell_command_analysis_models::ShellRedirectionKind::HereString
                     | bcode_shell_command_analysis_models::ShellRedirectionKind::Close
             ) {
-                return shell_fact_unverifiable(request, "shell redirection target is dynamic");
+                return shell_fact_unverifiable(
+                    request,
+                    "the file of a redirection is known only when it runs; write its path without \
+                     variables or substitutions",
+                );
             }
             continue;
         };
@@ -1187,10 +1204,8 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
             }
             bcode_shell_command_analysis_models::ShellRedirectionKind::Duplicate
             | bcode_shell_command_analysis_models::ShellRedirectionKind::Close
-            | bcode_shell_command_analysis_models::ShellRedirectionKind::HereDocument => continue,
-            bcode_shell_command_analysis_models::ShellRedirectionKind::HereString => {
-                return shell_fact_unverifiable(request, "unsupported shell redirection");
-            }
+            | bcode_shell_command_analysis_models::ShellRedirectionKind::HereDocument
+            | bcode_shell_command_analysis_models::ShellRedirectionKind::HereString => continue,
             _ => return shell_fact_denied(request, "unknown shell redirection kind"),
         };
         let compiled = compile_path_rules(rules);
@@ -1256,6 +1271,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         certainty,
         decision,
     );
+    let remember_patterns = shell_remember_patterns(&winner, &analysis.commands);
     let diagnostic = ShellPolicyDiagnostic {
         original_source: analysis.source.clone(),
         subject: winner.subject.clone(),
@@ -1268,7 +1284,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         subject_kind: winner.kind,
         subject_decision: decision,
         aggregate_decision: decision,
-        remember_patterns: shell_remember_patterns(winner.kind, &analysis.commands, winner.span),
+        remember_patterns,
         aggregate_reason: aggregate_reason.clone(),
     };
     let mut result = shell_evaluation(
@@ -1283,15 +1299,48 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
     result
 }
 
+/// The subject that stands for a program without commands.
+fn whole_program(
+    analysis: &bcode_shell_command_analysis_models::ShellAnalysis,
+) -> bcode_shell_command_analysis_models::ShellCommand {
+    use bcode_shell_command_analysis_models as shell;
+
+    let source = analysis.source.trim().to_owned();
+    let span =
+        shell::ShellSourceSpan::new(0, u32::try_from(analysis.source.len()).unwrap_or(u32::MAX));
+    shell::ShellCommand {
+        id: shell::ShellCommandId(0),
+        parent_id: None,
+        relation: shell::ShellCommandRelation::Root,
+        span,
+        executable: shell::ShellWord::Static {
+            // The command that does nothing.
+            value: ":".to_owned(),
+            span,
+        },
+        arguments: Vec::new(),
+        assignments: Vec::new(),
+        context: shell::ShellCommandContext::default(),
+        match_candidates: vec![shell::ShellCommandMatchCandidate {
+            subject: source.clone(),
+            kind: shell::ShellCommandMatchCandidateKind::Original,
+            transformation: None,
+        }],
+        source,
+    }
+}
+
 fn shell_remember_patterns(
-    kind: ShellPolicySubjectKind,
+    winner: &ShellSubjectDecision,
     commands: &[bcode_shell_command_analysis_models::ShellCommand],
-    span: Option<bcode_shell_command_analysis_models::ShellSourceSpan>,
 ) -> Vec<String> {
-    if kind != ShellPolicySubjectKind::Command {
+    if winner.kind != ShellPolicySubjectKind::Command {
         return Vec::new();
     }
-    let Some(command) = span.and_then(|span| commands.iter().find(|command| command.span == span))
+    // Commands of nested scripts have spans of their own script, so a span alone is ambiguous.
+    let Some(command) = commands
+        .iter()
+        .find(|command| Some(command.span) == winner.span && command.source == winner.subject)
     else {
         return Vec::new();
     };

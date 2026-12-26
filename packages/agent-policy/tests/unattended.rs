@@ -139,10 +139,11 @@ fn a_command_that_cannot_be_judged_is_refused_for_certain_and_says_what() {
         ),
         ("for f in $(ls); do $f; done", "known only when it runs"),
         ("eval \"$SCRIPT\"", "shell source"),
-        ("cat <<< text", "here"),
+        ("env MODE=$(ls) ls", "double quotes"),
+        ("f() { ls; }; f", "shell function"),
         ("printf 'open", "cannot check"),
         ("git $VERB", "`git <options>* push ...`"),
-        ("echo x > \"$FILE\"", "redirection target is dynamic"),
+        ("echo x > \"$FILE\"", "the file of a redirection"),
     ] {
         let attended = evaluate(&config, shell(command)).response;
         assert_eq!(attended.decision, AgentDecision::Deny, "{command}");
