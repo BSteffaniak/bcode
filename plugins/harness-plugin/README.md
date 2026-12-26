@@ -9,13 +9,38 @@ Parentage and destination hints never grant response/approval/control authority;
 active authenticated invocation of a child's canonical parent has delegated control.
 Mutation correlation must equal the retained open/submission/response/control ID.
 No auth secrets or native login inputs are accepted by these model-facing operations.
+The bundled default agents do not offer `harness.start`, `inspect` or `followup` to models.
+
+## External instance configuration
+
+External agents are declared under `[plugins.config."bcode.harness"]` or registered through
+Setup (see [`docs/managed-external-sessions.md`](../../docs/managed-external-sessions.md#declarative-configuration-and-local-native-registrations)).
+`enabled` and `instances` are required, `default_instance` is optional and must name an enabled
+entry, each key must equal its `instance_id`, and unknown fields are rejected:
+
+```toml
+[plugins.config."bcode.harness"]
+enabled = true
+default_instance = "claude"
+
+[plugins.config."bcode.harness".instances.claude]
+enabled = true
+
+[plugins.config."bcode.harness".instances.claude.instance]
+instance_id = "claude"
+plugin_id = "bcode.claude-code"
+executable = "/path/to/claude"
+config_namespace = "/path/to/claude-config"
+auth = { provider_id = "claude-code", profile = "native", credential_namespace = "/path/to/claude-config", custody = "native_managed" }
+```
 
 ## Native Bcode children
 
 `harness.delegate` with `instance_id: "bcode"` (or without `instance_id` when no default external
 instance is configured) creates a native Bcode child of the calling session through the host's
-`native-delegation/v1` interface instead of an external agent. `harness.wait` and
-`harness.context` are offered with it; `harness.continue`, `harness.result` and
+`native-delegation/v1` interface instead of an external agent. `harness.wait`,
+`harness.context`, the work queue tools (`harness.enqueue`, `queue`, `dequeue`, `dispatch`) and
+`harness.ledger` are offered with it; `harness.continue`, `harness.result`, `harness.respond` and
 `harness.interrupt` try the native interface first and fall back to the managed-session path for
 external children. Native delegation is enabled by default and configured under
 `[plugins.config."bcode.harness".native]` (`enabled`, `max_depth`, `max_active_children`,
@@ -25,12 +50,14 @@ external children. Native delegation is enabled by default and configured under
 For native children:
 
 * `worktree_name` asks the host to create a new Git worktree (repository `[worktree]`
-  configuration, base `HEAD`) and run the child there; the delegate result reports its path and
+  configuration, base `HEAD` unless `base_ref` there selects the default branch) and run the child there; the delegate result reports its path and
   branch. Worktrees are never removed automatically (`worktree.remove` after integration).
   Creation is refused (`native_delegation_disk_space_low`) while the worktree filesystem has less
   than `min_free_disk_bytes` free (default 4 GiB; 0 disables).
 * Pending entries carry bounded previews of what is asked (tool, argument preview with
-  secret-named fields withheld, policy reason, resources, question text). Only the user answers.
+  secret-named fields withheld, policy reason, resources, question text). The user can always
+  answer; the parent can too with `harness.respond`, but may approve only what it could run
+  without asking the user, and nothing for an `always_ask` child.
 * Refusals carry the host code as `reason` and, from the native delegation interface only, the
   host-authored one-line `detail`.
 * `failed_transient` marks a turn that failed because its provider, account or credentials were
@@ -58,10 +85,11 @@ form only.
   `delegated-binding` operation and submits the next turn.
 * `harness.result { session_id, after? }` reads bounded canonical history (`delegated-history`
   operation, which first drains one bounded native page) and returns activity
-  (`running`, `settled`, `needs_attention`, `interrupted`, `failed`, `idle`, `unknown`), the
+  (`running`, `settled`, `needs_attention`, `interrupted`, `failed`, `idle`, `unknown`,
+  `no_new_activity`), the
   latest result text preview, pending interactions (request ID, kind, prompt, tool and input
   previews, choices) and a cursor. Pending detection is advisory; responses are host-validated.
-* `harness.respond { session_id, request_id, approve | answer [, choice_id] }` and
+* `harness.respond { session_id, request_id, approve [, reason] | answer [, choice_id] }` and
   `harness.interrupt { session_id }` read the retained target and send a typed response or
   interruption.
 
@@ -80,7 +108,7 @@ Delegated control (see `docs/managed-external-sessions.md`) is what allows the p
 invocation to address the child: the host admits only the active invocation of the child's
 immutable canonical parent. The default build agent enables these tools and receives short
 guidance only when `harness.delegate` is offered; the plan agent cannot delegate, continue,
-respond or interrupt.
+respond, interrupt, enqueue, dequeue, dispatch or use the ledger.
 
 Submission retains `HarnessSessionTarget::Prepared` when native identity is not yet known.
 The first user submission uses this durable prepared target without inventing a native session.
