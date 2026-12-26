@@ -57,8 +57,7 @@ impl Default for PromptCacheThresholds {
 /// Expected prompt-cache behavior for one provider/model pair.
 ///
 /// Values derive from normalized capability claims, caller overrides, and defaults, never from
-/// model identifiers. `None` fields mean no source said; consumers apply documented conservative
-/// defaults.
+/// model identifiers. `None` fields mean no source said.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptCacheExpectations {
     /// Cache entry selection mechanism.
@@ -81,6 +80,7 @@ pub struct PromptCacheExpectations {
     /// default.
     pub min_prefix_declared: bool,
     /// Maximum explicit breakpoints one request may carry, when the caller declares it.
+    /// Verification skips the budget check on `None`; planning ignores this value.
     #[serde(default)]
     pub max_cache_points: Option<usize>,
     /// Thresholds for judging observed rounds.
@@ -126,10 +126,13 @@ pub struct CacheRoundObservation {
     /// Cache-read tokens from detailed usage buckets.
     #[serde(default)]
     pub detailed_cache_read_tokens: Option<u32>,
-    /// Explicit cache points the host placed in the request.
+    /// Explicit cache points the host placed in the request's messages.
     #[serde(default)]
     pub requested_cache_points: Option<usize>,
     /// Cache points the provider actually serialized.
+    ///
+    /// Some providers include system-prompt and tool points, which
+    /// [`requested_cache_points`](Self::requested_cache_points) does not count.
     #[serde(default)]
     pub emitted_cache_points: Option<usize>,
     /// Cache points the provider dropped to satisfy a budget or API shape.
@@ -208,6 +211,11 @@ impl CacheRoundObservation {
     /// Session usage is converted to the normalized [`TokenUsage`] shape first so the same
     /// accounting rules apply to live and historical observations. Persisted usage carries no
     /// request projection, so point accounting fields stay `None`.
+    ///
+    /// Usage details whose bucket is not spelled in snake case are silently ignored. This includes
+    /// the `cachereadinput` and `cachewriteinput` details that the server persists, so
+    /// [`detailed_cache_read_tokens`](Self::detailed_cache_read_tokens) and
+    /// [`cache_write_tokens_by_ttl`](Self::cache_write_tokens_by_ttl) omit them.
     #[must_use]
     pub fn from_session_usage(
         round: usize,
@@ -271,6 +279,9 @@ impl CacheRoundObservation {
 ///
 /// Keys are stable strings so measurements can flow into eval artifacts and JSON reports
 /// without a shared enum dependency.
+///
+/// Missing token and point counts add as zero, and a ratio with a zero denominator is `0.0`,
+/// except where a key says otherwise.
 pub mod measurement {
     /// Number of rounds observed.
     pub const ROUND_COUNT: &str = "prompt_cache.round_count";
@@ -290,7 +301,7 @@ pub mod measurement {
     pub const CACHE_WRITE_INPUT_TOKENS: &str = "prompt_cache.cache_write_input_tokens";
     /// Sum of complete input tokens across rounds.
     pub const INPUT_TOKENS: &str = "prompt_cache.input_tokens";
-    /// `uncached / input` over the final third of eligible rounds.
+    /// `uncached / input` over the final third (rounded down) of eligible rounds.
     pub const LATE_UNCACHED_RATIO: &str = "prompt_cache.late_uncached_ratio";
     /// `total cache writes / final round input`.
     pub const WRITE_AMPLIFICATION: &str = "prompt_cache.write_amplification";
