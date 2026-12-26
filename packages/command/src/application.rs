@@ -27,7 +27,8 @@ pub struct CommandInvocationRequest {
     pub invocation_id: String,
     /// Optional enabled-agent hint; not permission authority.
     pub agent_id: Option<String>,
-    /// Optional workspace hint; canonical session context takes precedence.
+    /// Optional workspace hint. The daemon does not act on it: it takes the directory from the
+    /// session, or without one from the client's runtime context.
     pub launch_root: Option<PathBuf>,
     /// Total execution deadline in milliseconds, between 1 and 900,000.
     /// Clients default to 30,000 and must explicitly opt in to longer operations.
@@ -51,7 +52,7 @@ pub struct CommandInvocationResult {
 pub enum CommandInvocationOutcome {
     /// Plugin returned a valid command response; `success` remains authoritative.
     Completed(InvokeCommandResponse),
-    /// Host routing, plugin execution, cancellation or decoding failed.
+    /// Host routing, request encoding, plugin execution or cancellation failed.
     Failed(CommandApplicationFailure),
     /// No trustworthy settled owner response arrived. Effects may have committed.
     /// This does not establish cancellation, rollback, or safe replay.

@@ -142,7 +142,8 @@ pub struct CliArgumentDescriptor {
     pub value_hint: String,
 }
 
-/// Extraction/reconstruction refuses lossy non-UTF8 defaults and future actions.
+/// A declaration refused by extraction (lossy non-UTF8 defaults, unsupported actions) or by
+/// validation (invalid grammar).
 #[derive(Debug, thiserror::Error)]
 #[error("unsupported CLI declaration: {0}")]
 pub struct CliDescriptorError(pub String);
@@ -157,7 +158,8 @@ impl CliDescriptor {
     /// same records, rather than an independently imposed plugin topology limit.
     ///
     /// # Errors
-    /// Rejects ambiguous names, invalid ranges and positional/action conflicts.
+    /// Rejects invalid or ambiguous names, invalid ranges, arguments without a spelling or
+    /// index, positional/action conflicts, noncontiguous positions and invalid trailing argv.
     pub fn validate(&self) -> Result<(), CliDescriptorError> {
         use std::collections::BTreeSet;
         let valid = |name: &str| {
@@ -234,6 +236,9 @@ impl CliDescriptor {
     ///
     /// # Errors
     /// Unsupported actions and non-UTF8 default values fail closed.
+    ///
+    /// # Panics
+    /// With debug assertions enabled, clap panics on an invalid command declaration.
     pub fn extract(mut command: Command) -> Result<Self, CliDescriptorError> {
         command.build();
         Self::extract_built(&mut command)
@@ -500,6 +505,9 @@ impl CliArgumentDescriptor {
 ///
 /// # Errors
 /// Returns clap's local diagnostic; public hosts must bound/redact as appropriate.
+///
+/// # Panics
+/// With debug assertions enabled, clap panics on an invalid command declaration.
 pub fn parse_local(
     command: Command,
     request: &CliArgvRequest,
@@ -515,6 +523,9 @@ pub fn parse_local(
 ///
 /// # Errors
 /// Returns a fixed parse diagnostic, or the handler's explicit error value.
+///
+/// # Panics
+/// With debug assertions enabled, clap panics on an invalid command declaration.
 pub async fn invoke_local<T, F, Fut>(
     command: Command,
     request: &CliArgvRequest,
@@ -533,6 +544,9 @@ where
 ///
 /// # Errors
 /// Invalid arguments fail before the daemon or handler is entered.
+///
+/// # Panics
+/// With debug assertions enabled, clap panics on an invalid command declaration.
 pub fn classify_local(
     command: Command,
     classify: fn(&clap::ArgMatches) -> bool,

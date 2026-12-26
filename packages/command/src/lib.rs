@@ -5,7 +5,7 @@
 //! Command contract types and the `commands/v1` service interface for Bcode.
 //!
 //! Plugins declare this interface in their manifest to contribute commands
-//! discoverable via the control panel and slash commands.
+//! discoverable via the command palette and slash commands.
 
 pub mod application;
 pub mod cli;
@@ -421,6 +421,8 @@ pub struct CommandContribution {
 
 impl CommandContribution {
     /// Build a host-owned command contribution.
+    ///
+    /// It appears on the palette only, and its host route is `id`.
     #[must_use]
     pub fn host_palette(id: &str, title: &str, description: &str, category: &str) -> Self {
         Self {
@@ -457,6 +459,9 @@ impl CommandContribution {
     }
 
     /// Return whether this contribution owns the supplied slash name or alias.
+    ///
+    /// The primary name matches only when the command supports the slash surface; aliases match
+    /// whether or not it does.
     #[must_use]
     pub fn matches_slash_name(&self, name: &str) -> bool {
         self.slash_name().is_some_and(|primary| primary == name)
@@ -666,9 +671,9 @@ pub fn bundled_host_palette_commands() -> Vec<CommandContribution> {
 
 /// Errors returned by command operations.
 ///
-/// * Invalid command ID or arguments.
-/// * Underlying provider / session error.
-/// * Permission denied for the action.
+/// * Unknown command.
+/// * Invalid arguments.
+/// * Execution failed.
 #[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
 pub enum CommandError {
     #[error("unknown command: {0}")]
