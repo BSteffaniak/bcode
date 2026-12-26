@@ -88,7 +88,7 @@ enum ProxyCommand {
     Up {
         /// Path to the brouter TOML config passed to the backend.
         ///
-        /// If it does not exist, brouter silently uses another config location or its defaults.
+        /// Without it, brouter looks for one itself. A file that does not exist is an error.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Port for the brouter backend to listen on.
@@ -429,6 +429,8 @@ async fn run_up(
     proxy_port: u16,
     no_build: bool,
 ) -> anyhow::Result<()> {
+    // The backend would refuse it too, but only after the build.
+    brouter_config::named_config_path(config.as_deref())?;
     if !no_build {
         build_backend().await?;
     }

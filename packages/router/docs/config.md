@@ -4,6 +4,8 @@
 
 An unknown key is an error. So are unknown names of objectives, intents, presets, and of capabilities in rules and selectors, and numbers that make no sense, such as a negative budget. Settings without effect and references to unknown models or providers are warnings. `brouter validate` and `brouter serve` report the same.
 
+The file is the one named by `--config` or else by `$BROUTER_CONFIG`; if a file named in one of these ways does not exist, that is an error. Otherwise brouter reads `$XDG_CONFIG_HOME/brouter/brouter.toml` (or `~/.config/brouter/brouter.toml`) or, if there is none, `./brouter.toml`.
+
 ## `[server]`
 
 - `host` string, default `"127.0.0.1"`

@@ -31,10 +31,11 @@ The binary is named `brouter`. Run it from the workspace with
 
 ## Config file
 
-The first existing file of these is used: `--config`, `$BROUTER_CONFIG`,
-`$XDG_CONFIG_HOME/brouter/brouter.toml` (or `~/.config/brouter/brouter.toml`
-when `XDG_CONFIG_HOME` is unset), and `./brouter.toml`. A `--config` path that
-does not exist therefore falls through to the next one. If none exists, `serve`
+The file that `--config` names is used, or else the one that `$BROUTER_CONFIG` names.
+If that file does not exist, the command fails. If neither is set, the first existing
+file of these is used: `$XDG_CONFIG_HOME/brouter/brouter.toml` (or
+`~/.config/brouter/brouter.toml` when `XDG_CONFIG_HOME` is unset), and
+`./brouter.toml`. If none exists, `serve`
 starts with providers detected from the environment; `check-config`, `doctor`,
 `route`, and `sessions` fail. Providers detected from the environment, for
 example through `OPENAI_API_KEY`, are also added to a config file that does not

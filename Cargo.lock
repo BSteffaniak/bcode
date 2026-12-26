@@ -6152,6 +6152,7 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "anyhow",
  "axum",
+ "brouter_config",
  "clap",
  "futures-util",
  "http 1.5.0",

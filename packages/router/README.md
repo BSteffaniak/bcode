@@ -125,10 +125,10 @@ cargo build --release -p brouter_cli
 ../../target/release/brouter serve --config brouter.toml
 ```
 
-brouter reads the first config file that exists among the `--config` path,
-`$BROUTER_CONFIG`, `$XDG_CONFIG_HOME/brouter/brouter.toml` (or
-`~/.config/brouter/brouter.toml`), and `./brouter.toml`. `serve --port <port>`
-(`-p`) overrides the configured port.
+brouter reads the config file that `--config` names, or else `$BROUTER_CONFIG`. If
+that file does not exist, brouter stops with an error. If neither is set, it reads
+`$XDG_CONFIG_HOME/brouter/brouter.toml` (or `~/.config/brouter/brouter.toml`), or
+else `./brouter.toml`. `serve --port <port>` (`-p`) overrides the configured port.
 
 Unless configured otherwise, the telemetry database (`brouter.db`), log file
 (`brouter.log`), and introspection cache (`introspection.json`) are stored in

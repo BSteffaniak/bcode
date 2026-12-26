@@ -1662,7 +1662,7 @@ enum Command {
     Serve {
         /// Path to the brouter TOML config.
         ///
-        /// A path that does not exist is ignored and the other config locations are tried.
+        /// Without it, brouter looks for one. A file that does not exist is an error.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Override the server port (overrides config file setting).
@@ -1677,7 +1677,7 @@ enum Command {
     CheckConfig {
         /// Path to the brouter TOML config.
         ///
-        /// A path that does not exist is ignored and the other config locations are tried.
+        /// Without it, brouter looks for one. A file that does not exist is an error.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Treat validation warnings as errors.
@@ -1701,7 +1701,7 @@ enum Command {
     Doctor {
         /// Path to the brouter TOML config.
         ///
-        /// A path that does not exist is ignored and the other config locations are tried.
+        /// Without it, brouter looks for one. A file that does not exist is an error.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Emit machine-readable JSON diagnostics, without checking provider reachability.
@@ -1712,7 +1712,7 @@ enum Command {
     Sessions {
         /// Path to the brouter TOML config.
         ///
-        /// A path that does not exist is ignored and the other config locations are tried.
+        /// Without it, brouter looks for one. A file that does not exist is an error.
         #[arg(long)]
         config: Option<PathBuf>,
         #[command(subcommand)]
@@ -1725,7 +1725,7 @@ enum Command {
     Route {
         /// Path to the brouter TOML config.
         ///
-        /// A path that does not exist is ignored and the other config locations are tried.
+        /// Without it, brouter looks for one. A file that does not exist is an error.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Prompt text to classify and route.

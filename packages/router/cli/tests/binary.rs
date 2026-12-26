@@ -130,6 +130,34 @@ fn route_follows_its_options() {
     assert!(!unknown.status.success());
 }
 
+#[test]
+fn a_named_config_that_does_not_exist_is_an_error() {
+    // There is a usable ./brouter.toml, which must not be taken instead.
+    let home = Home::new(CONFIG);
+    for command in ["serve", "validate", "doctor"] {
+        let named = home.run(&[command, "--config", "typo.toml"]);
+        let from_environment = home
+            .command(&[command])
+            .env("BROUTER_CONFIG", "typo.toml")
+            .output()
+            .expect("brouter should run");
+        for (output, named_by) in [(named, "--config"), (from_environment, "BROUTER_CONFIG")] {
+            assert!(!output.status.success(), "{command}");
+            let error = text(&output.stderr);
+            assert!(
+                error.contains("typo.toml") && error.contains(named_by),
+                "{command}: {error}"
+            );
+        }
+    }
+    let unset = home
+        .command(&["validate"])
+        .env("BROUTER_CONFIG", "")
+        .output()
+        .expect("brouter should run");
+    assert!(unset.status.success(), "{}", text(&unset.stderr));
+}
+
 #[cfg(unix)]
 mod unix {
     use std::io::{Read as _, Write as _};

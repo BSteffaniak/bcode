@@ -33,6 +33,13 @@ pub use validation::{ConfigProblem, validate_config, validate_config_warnings};
 pub enum ConfigError {
     #[error("failed to find configuration file, tried: {paths}")]
     ConfigPathNotFound { paths: String },
+    /// The user names a file that is not there. No other file is used instead.
+    #[error("configuration file {path}, named by {named_by}, does not exist")]
+    NamedConfigNotFound {
+        path: String,
+        /// `--config` or `BROUTER_CONFIG`.
+        named_by: &'static str,
+    },
     #[error("failed to read configuration file {path}: {source}")]
     Read {
         path: String,
@@ -56,19 +63,25 @@ pub enum ConfigError {
 ///    falling back to `$HOME/.config/brouter/brouter.toml`
 /// 4. `./brouter.toml` as a last resort
 ///
-/// The first candidate that exists is returned, so an explicit path that does not
-/// exist falls through to the later candidates.
+/// Only the last two are optional places. A path that the user names in one of the first
+/// two ways is used or is an error. An empty `$BROUTER_CONFIG` counts as unset.
 ///
 /// # Errors
 ///
-/// Returns [`ConfigError::ConfigPathNotFound`] when no config file is found at any
-/// of the candidate paths.
+/// Returns an error when:
+///
+/// * The file named by `cli_path` or `$BROUTER_CONFIG` does not exist
+///   ([`ConfigError::NamedConfigNotFound`]).
+/// * None is named and there is none at the default places
+///   ([`ConfigError::ConfigPathNotFound`]).
 pub fn resolve_config_path(cli_path: Option<&Path>) -> Result<PathBuf, ConfigError> {
-    let candidates = build_config_paths(cli_path);
-    for candidate in &candidates {
-        if candidate.exists() {
-            return Ok(candidate.clone());
-        }
+    if let Some(path) = named_config_path(cli_path)? {
+        return Ok(path);
+    }
+    let mut candidates = xdg_config_path().into_iter().collect::<Vec<_>>();
+    candidates.push(PathBuf::from("brouter.toml"));
+    if let Some(path) = candidates.iter().find(|path| path.exists()) {
+        return Ok(path.clone());
     }
     let paths = candidates
         .iter()
@@ -78,28 +91,29 @@ pub fn resolve_config_path(cli_path: Option<&Path>) -> Result<PathBuf, ConfigErr
     Err(ConfigError::ConfigPathNotFound { paths })
 }
 
-fn build_config_paths(cli_path: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-
-    if let Some(p) = cli_path {
-        paths.push(p.to_path_buf());
-    }
-    if let Some(env) = std::env::var_os("BROUTER_CONFIG") {
-        let p = PathBuf::from(env);
-        if !paths.contains(&p) {
-            paths.push(p);
+/// Returns the config file that the user names, with `cli_path` or else with
+/// `$BROUTER_CONFIG`, or `None` if they name none.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::NamedConfigNotFound`] when the file does not exist.
+pub fn named_config_path(cli_path: Option<&Path>) -> Result<Option<PathBuf>, ConfigError> {
+    let named = cli_path.map(|path| (path.to_path_buf(), "--config"));
+    let named = named.or_else(|| {
+        std::env::var_os("BROUTER_CONFIG")
+            .filter(|path| !path.is_empty())
+            .map(|path| (PathBuf::from(path), "BROUTER_CONFIG"))
+    });
+    match named {
+        // A file that cannot be checked is reported when it is read.
+        Some((path, named_by)) if matches!(path.try_exists(), Ok(false)) => {
+            Err(ConfigError::NamedConfigNotFound {
+                path: path.display().to_string(),
+                named_by,
+            })
         }
+        named => Ok(named.map(|(path, _)| path)),
     }
-    if let Some(xdg) = xdg_config_path()
-        && !paths.contains(&xdg)
-    {
-        paths.push(xdg);
-    }
-    let local = PathBuf::from("brouter.toml");
-    if !paths.contains(&local) {
-        paths.push(local);
-    }
-    paths
 }
 
 fn xdg_config_path() -> Option<PathBuf> {

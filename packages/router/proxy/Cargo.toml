@@ -13,6 +13,7 @@ version     = { workspace = true }
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
 axum = { workspace = true, features = ["tokio", "http1", "http2"] }
+brouter_config = { workspace = true }
 clap = { workspace = true, features = ["derive", "help", "std", "usage"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
@@ -37,4 +38,4 @@ path = "src/main.rs"
 
 [features]
 default          = []
-fail-on-warnings = []
+fail-on-warnings = ["brouter_config/fail-on-warnings"]
