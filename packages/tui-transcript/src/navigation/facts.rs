@@ -54,7 +54,8 @@ pub trait UnitFacts {
 }
 
 /// Facts that know nothing: every unit is [`UnitRole::Other`], no sequence is resident and no
-/// removal has a correspondence. Automatic reveal never triggers with these facts.
+/// removal has a correspondence. Assistant segments are never revealed with these facts;
+/// accepted submissions still are.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct NoUnitFacts;
 

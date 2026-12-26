@@ -116,7 +116,7 @@ pub struct MarkdownOptions {
     pub mermaid: bool,
     /// Whether inline images render (placeholders reserve rows until accepted).
     pub images: bool,
-    /// Accepted image and Mermaid visuals by contribution id (computed outside drawing, L8).
+    /// Accepted image, Mermaid and page visuals by contribution id (computed outside drawing, L8).
     /// Per unit like [`Self::details_open`]: ids start with the owning unit's
     /// [`markdown_document_id`] and `:`, and an acceptance re-measures only that unit.
     pub visuals: crate::layout::producers::markdown::MarkdownVisualState,

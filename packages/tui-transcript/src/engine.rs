@@ -699,7 +699,7 @@ impl TranscriptEngine {
 
     /// Replace the accepted Markdown visuals (L8) and re-measure only the resident units whose
     /// accepted visuals changed (L3), leaving every other unit's retained layout untouched and
-    /// unvisited by layout. Accepting a visual never changes a unit's height, but the units are
+    /// unvisited by layout. An accepted page can change its unit's height; the units are
     /// re-measured through the measured index like any revision. Invalidates the transcript
     /// only when a resident unit changed.
     pub fn set_markdown_visuals(

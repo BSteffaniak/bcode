@@ -286,8 +286,8 @@ pub struct ItemGeometry {
     pub content_keys: Vec<ContentKeyRegion>,
     /// Paint-only slots.
     pub paint_slots: Vec<PaintSlot>,
-    /// Reserved asynchronous visuals (Markdown images and Mermaid diagrams, L8) that host-side
-    /// workers render outside drawing.
+    /// Reserved asynchronous visuals (Markdown images, Mermaid diagrams and pages, L8) that
+    /// host-side workers render outside drawing.
     pub visual_slots: Vec<super::producers::markdown::VisualSlot>,
     /// Actionable Markdown contributions and fragment anchors (keyboard focus and activation
     /// of links, footnotes, `<details>` and Mermaid diagrams).
