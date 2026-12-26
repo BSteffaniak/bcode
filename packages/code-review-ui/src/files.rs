@@ -1179,7 +1179,7 @@ fn group_compare(doc: &ReviewDocument, source: &str, hidden: usize) -> Option<Gr
 fn dropped_paths(doc: &ReviewDocument, source: &str) -> Vec<String> {
     doc.comparison(source)
         .and_then(|comparison| comparison.delta.as_ref())
-        .map(|delta| {
+        .map_or_default(|delta| {
             delta
                 .files
                 .iter()
@@ -1187,7 +1187,6 @@ fn dropped_paths(doc: &ReviewDocument, source: &str) -> Vec<String> {
                 .map(|file| file.path.clone())
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// A group row's label: its name, then what its comparison found (`● +40 −12 · 3 files`,

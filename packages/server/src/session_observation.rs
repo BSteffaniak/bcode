@@ -1094,11 +1094,7 @@ impl std::fmt::Debug for SessionObservationRegistry {
             .debug_struct("SessionObservationRegistry")
             .field(
                 "handles",
-                &self
-                    .entries
-                    .lock()
-                    .map(|entries| entries.len())
-                    .unwrap_or_default(),
+                &self.entries.lock().map_or_default(|entries| entries.len()),
             )
             .finish_non_exhaustive()
     }

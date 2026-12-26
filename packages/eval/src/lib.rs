@@ -3755,9 +3755,8 @@ pub fn regression_report(
         Err(_) => serde_json::from_str::<EvalRunResult>(&baseline_text)?,
     };
     let candidate = load_run_result(candidate_path)?;
-    let regression_config = load_suite_snapshot_from_run(&candidate)
-        .map(|suite| suite.regression)
-        .unwrap_or_default();
+    let regression_config =
+        load_suite_snapshot_from_run(&candidate).map_or_default(|suite| suite.regression);
     let mut diagnostics = Vec::new();
     for candidate_variant in &candidate.variants {
         if let Some(base_variant) = baseline_run

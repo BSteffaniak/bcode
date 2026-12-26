@@ -983,8 +983,7 @@ impl ReviewSurface {
                     exchange
                         .session_id
                         .as_ref()
-                        .map(|session| format!(" (session `{session}`)"))
-                        .unwrap_or_default()
+                        .map_or_default(|session| format!(" (session `{session}`)"))
                 );
             }
         }

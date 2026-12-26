@@ -641,11 +641,7 @@ impl InboxSurface {
                             Line::from(item.kind.label()),
                             Line::from(item.summary.as_str()),
                             Line::from(from_label(item)),
-                            Line::from(
-                                item.since_ms
-                                    .map(|since| age(now_ms, since))
-                                    .unwrap_or_default(),
-                            ),
+                            Line::from(item.since_ms.map_or_default(|since| age(now_ms, since))),
                         ])
                     } else {
                         TableRow::rich(vec![Line::from_spans(vec![

@@ -74,7 +74,7 @@ impl HostTheme {
             .and_then(|theme| theme.color("accent"))
             .unwrap_or(DEFAULT_ACCENT);
         Self {
-            id: theme.map(|theme| theme.id.clone()).unwrap_or_default(),
+            id: theme.map_or_default(|theme| theme.id.clone()),
             styles: component_styles(theme, accent),
             fingerprint: theme.map_or(0, |theme| theme.fingerprint),
         }

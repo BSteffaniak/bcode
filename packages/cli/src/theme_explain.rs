@@ -807,9 +807,7 @@ mod tests {
     fn inputs(profile: Option<&str>) -> (tempfile::TempDir, ExplainInputs) {
         let directory = tempfile::tempdir().expect("tempdir");
         let roots = default_theme_roots(directory.path(), directory.path(), &[]);
-        let overlays = profile
-            .map(|profile| vec![profile.to_owned()])
-            .unwrap_or_default();
+        let overlays = profile.map_or_default(|profile| vec![profile.to_owned()]);
         let inputs = ExplainInputs {
             theme: "terminal-native".to_owned(),
             profile: profile.map(str::to_owned),

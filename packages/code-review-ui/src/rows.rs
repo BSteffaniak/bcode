@@ -1598,7 +1598,7 @@ impl RowContext<'_> {
         self.syntax
             .get(&key)
             .and_then(|highlight| highlight.line_matching(line, text))
-            .map(|tokens| {
+            .map_or_default(|tokens| {
                 tokens
                     .iter()
                     .map(|token| {
@@ -1606,7 +1606,6 @@ impl RowContext<'_> {
                     })
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Changed ranges of a unified removed or added line, paired positionally with the line at
@@ -2604,7 +2603,7 @@ impl Look {
             folded: folds.collapsed.contains(key),
             expanded: folds.expanded.contains(key),
             viewed,
-            new: look.map(|look| look.new.clone()).unwrap_or_default(),
+            new: look.map_or_default(|look| look.new.clone()),
             checkbox,
         }
     }

@@ -1542,8 +1542,7 @@ impl CodexSession {
                 self.binding.generation, self.observation_epoch, self.sequence
             );
             self.normalize_callback(method, params, native_id, &observation_id)?
-                .map(|kind| vec![(observation_id, kind)])
-                .unwrap_or_default()
+                .map_or_default(|kind| vec![(observation_id, kind)])
         } else {
             let mut kinds = Vec::new();
             for kind in self.normalize_notification(method, params)? {
@@ -1960,15 +1959,12 @@ impl CodexSession {
         kind: HarnessInteractionKind,
         prompt: &str,
     ) -> Result<(HarnessInteraction, Vec<String>), CodexError> {
-        let question_ids = params["questions"]
-            .as_array()
-            .map(|questions| {
-                questions
-                    .iter()
-                    .filter_map(|q| q["id"].as_str().map(str::to_owned))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let question_ids = params["questions"].as_array().map_or_default(|questions| {
+            questions
+                .iter()
+                .filter_map(|q| q["id"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        });
         if question_ids.len() > 32 {
             return Err(CodexError::Bounds);
         }
@@ -1998,7 +1994,7 @@ impl CodexSession {
             choices: if question_ids.len() == 1 {
                 params["questions"][0]["options"]
                     .as_array()
-                    .map(|options| {
+                    .map_or_default(|options| {
                         options
                             .iter()
                             .enumerate()
@@ -2014,7 +2010,6 @@ impl CodexSession {
                             })
                             .collect()
                     })
-                    .unwrap_or_default()
             } else {
                 Vec::new()
             },

@@ -1,8 +1,5 @@
 //! One scoped service socket with bounded same-client cancellation control.
 
-#[cfg(test)]
-include!("contextual_tests.rs");
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -167,3 +164,6 @@ pub async fn invoke(
         .await
         .map_err(|_| ClientError::RequestTimeout { timeout })?
 }
+
+#[cfg(test)]
+include!("contextual_tests.rs");

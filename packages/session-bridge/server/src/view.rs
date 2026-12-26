@@ -25,10 +25,7 @@ pub fn project(snapshot: &SessionViewSnapshot, max_items: usize) -> SessionView 
     let skipped = items.len().saturating_sub(max_items);
     let runtime = &snapshot.runtime;
     SessionView {
-        session_id: snapshot
-            .session_id
-            .map(|id| id.to_string())
-            .unwrap_or_default(),
+        session_id: snapshot.session_id.map_or_default(|id| id.to_string()),
         title: snapshot.title.clone(),
         items: items[skipped..].iter().filter_map(project_item).collect(),
         has_older: skipped > 0 || snapshot.transcript.has_older_history,

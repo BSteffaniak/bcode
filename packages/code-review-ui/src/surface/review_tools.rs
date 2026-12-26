@@ -107,8 +107,7 @@ impl ReviewSurface {
     pub fn assistant_review_place(&mut self, binding: bool) -> crate::assistant::ReviewPlace {
         let workspace_id = self
             .workspace()
-            .map(bcode_code_review::scope::annotation_workspace_id)
-            .unwrap_or_default();
+            .map_or_default(bcode_code_review::scope::annotation_workspace_id);
         crate::assistant::ReviewPlace {
             workspace_id,
             title: self.title.clone(),

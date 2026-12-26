@@ -308,8 +308,7 @@ fn expand_in_order(fixture: &GitFixture, order: &[&str]) -> (Screen, Vec<(u32, u
         .document()
         .unwrap()
         .revealed(&file)
-        .map(|set| set.iter().collect())
-        .unwrap_or_default();
+        .map_or_default(|set| set.iter().collect());
     // Compare the same region of the review: from the top, jump to the large file.
     scenario.key("g");
     stable(&mut scenario);

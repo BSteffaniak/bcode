@@ -421,8 +421,7 @@ impl Engine {
         if name == ".gitignore" {
             let parent = text
                 .rsplit_once('/')
-                .map(|(parent, _)| parent.to_owned())
-                .unwrap_or_default();
+                .map_or_default(|(parent, _)| parent.to_owned());
             pending
                 .ignore_dirs
                 .entry(root.clone())

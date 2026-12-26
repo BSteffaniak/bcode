@@ -331,7 +331,7 @@ impl OptionsForm {
                         Span::styled(" ›", theme.muted),
                     ]);
                     FormFieldComponent::new(
-                        field_id.clone(),
+                        field_id,
                         &field.label,
                         TextBlock::new(Text::from_lines(vec![value]))
                             .wrap(bmux_tui::text::TextWrap::None),

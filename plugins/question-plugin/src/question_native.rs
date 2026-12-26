@@ -504,7 +504,7 @@ mod tests {
         let snapshot = serde_json::to_value(controller.snapshot()).unwrap();
         let registry = question_tui_registry();
         let mut open =
-            Box::pin(registry.open_canonical(crate::QUESTION_INTERACTION_KIND, snapshot));
+            std::pin::pin!(registry.open_canonical(crate::QUESTION_INTERACTION_KIND, snapshot));
         let std::task::Poll::Ready(surface) = open
             .as_mut()
             .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))

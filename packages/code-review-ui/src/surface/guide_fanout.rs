@@ -1440,8 +1440,7 @@ impl ReviewSurface {
                 .map(|response| {
                     response
                         .version
-                        .map(|record| fanout::unsupported_sections(&record.version))
-                        .unwrap_or_default()
+                        .map_or_default(|record| fanout::unsupported_sections(&record.version))
                 });
             inbox.push(Message::GuideFanOut(Box::new(FanOutDone::Verified(result))));
         }));
@@ -1879,9 +1878,7 @@ async fn prepare(
         cost: price
             .as_ref()
             .and_then(|(input, _)| fanout::cost_of(plan.estimate.estimated_tokens, input)),
-        model: model
-            .map(|model| model.model.display_name)
-            .unwrap_or_default(),
+        model: model.map_or_default(|model| model.model.display_name),
         cap: plan.estimate.budget_tokens,
     };
     Ok(Prepared {

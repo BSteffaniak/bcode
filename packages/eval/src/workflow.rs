@@ -471,8 +471,7 @@ async fn execute_async(
     let output_text = snapshot
         .output
         .as_ref()
-        .map(|output| serde_json::to_string_pretty(output).unwrap_or_default())
-        .unwrap_or_default();
+        .map_or_default(|output| serde_json::to_string_pretty(output).unwrap_or_default());
     fs::write(rep_dir.join("stdout.log"), &output_text)?;
     write_json(rep_dir.join("workflow-run.json"), &snapshot)?;
     write_json(rep_dir.join("workflow-steps.json"), &steps)?;

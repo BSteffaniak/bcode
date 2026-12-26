@@ -4089,7 +4089,7 @@ impl PluginServiceConfigView {
             let config = configs
                 .get_mut(&id)
                 .ok_or_else(|| PluginLoadError::PluginNotLoaded(id.clone()))?;
-            config.config = value.clone();
+            config.config = value;
             // Derived values are not a diagnostic disclosure grant.
             config.redacted_config = serde_json::Value::Null;
         }
@@ -5430,8 +5430,7 @@ impl From<PluginHost> for PluginRuntimeHost {
                     PluginExecutorKind::Concurrent(Arc::new(plugin), None)
                 }
             };
-            let mut handle =
-                PluginExecutorHandle::new(manifest.clone(), concurrency, executor, metrics);
+            let mut handle = PluginExecutorHandle::new(manifest, concurrency, executor, metrics);
             handle.extensions = extensions;
             handle.json_schemas = json_schemas;
             *handle.worker.get_mut() = worker;
@@ -5625,14 +5624,14 @@ fn execute_plugin_service_invocation(
     );
     let bridge = invocation.bridge.clone();
     // What the host grants is bound to this exact invocation and passed explicitly.
-    let authority = bridge
-        .as_ref()
-        .map(|bridge| shared_invocation_host::HostAuthority {
-            credentials: bridge.credentials.clone(),
-            configured: None,
-            host: bridge.host.clone(),
-        })
-        .unwrap_or_default();
+    let authority =
+        bridge
+            .as_ref()
+            .map_or_default(|bridge| shared_invocation_host::HostAuthority {
+                credentials: bridge.credentials.clone(),
+                configured: None,
+                host: bridge.host.clone(),
+            });
     let mut delivered_events = 0_u64;
     let capture = invocation.diagnostics.0.clone();
     let invoke = || {

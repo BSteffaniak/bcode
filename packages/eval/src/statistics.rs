@@ -15,7 +15,7 @@ pub fn wilson(successes: usize, total: usize) -> Option<[f64; 2]> {
 }
 
 fn rate(successes: usize, total: usize) -> Option<f64> {
-    (total > 0).then(|| successes as f64 / total as f64)
+    (total > 0).then_some(successes as f64 / total as f64)
 }
 
 fn outcome_rates(pairs: &[&Value], field: &str) -> Value {

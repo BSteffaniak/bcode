@@ -4037,7 +4037,7 @@ mod tests {
                     cancellable: true,
                 },
                 bcode_session_models::SessionEventKind::RuntimeWorkFinished {
-                    work_id: work_id.clone(),
+                    work_id,
                     status: bcode_session_models::RuntimeWorkStatus::Completed,
                     finished_at_ms: Some(sequence),
                     message: Some("done".to_owned()),

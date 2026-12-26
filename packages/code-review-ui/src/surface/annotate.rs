@@ -1723,8 +1723,7 @@ impl ReviewSurface {
             let author = remote
                 .authors
                 .get(&first.comment_id)
-                .map(|(author, _)| author.clone())
-                .unwrap_or_default();
+                .map_or_default(|(author, _)| author.clone());
             let (state, style) = if remote.resolved {
                 ("resolved", theme.badge_resolved)
             } else if remote.waiting {
@@ -1752,10 +1751,9 @@ impl ReviewSurface {
                     Span::styled(location_label(&first.anchor), theme.path),
                     Span::raw(" "),
                     Span::styled(
-                        comments
-                            .last()
-                            .map(|last| last.body.lines().next().unwrap_or_default().to_owned())
-                            .unwrap_or_default(),
+                        comments.last().map_or_default(|last| {
+                            last.body.lines().next().unwrap_or_default().to_owned()
+                        }),
                         theme.text,
                     ),
                 ]),

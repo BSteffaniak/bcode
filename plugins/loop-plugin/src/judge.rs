@@ -360,8 +360,7 @@ pub fn judge(input: &JudgeInput, judgement: &dyn Judgement) -> Result<JudgeOutpu
         input
             .previous
             .as_ref()
-            .map(|previous| previous.checkpoints.clone())
-            .unwrap_or_default()
+            .map_or_default(|previous| previous.checkpoints.clone())
     });
     let previous_stalled = input
         .previous

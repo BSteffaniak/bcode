@@ -946,8 +946,7 @@ pub fn load_in(
     };
     let bcode_table = bcode
         .as_ref()
-        .map(|layered| layered.value.clone())
-        .unwrap_or_default();
+        .map_or_default(|layered| layered.value.clone());
     let base = section(&bcode_table);
     let git = match bcode_config_layers::load_layered_from_paths(
         &git_candidates,
@@ -1365,13 +1364,12 @@ pub fn run_command(
 fn string_list(value: Option<&toml::Value>) -> Vec<String> {
     value
         .and_then(toml::Value::as_array)
-        .map(|values| {
+        .map_or_default(|values| {
             values
                 .iter()
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn lookup<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> {

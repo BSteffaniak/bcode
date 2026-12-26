@@ -71,8 +71,7 @@ impl PluginServices for FakeServices {
     fn providers(&self, interface_id: &str) -> Vec<String> {
         self.providers
             .get(interface_id)
-            .map(|plugins| plugins.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|plugins| plugins.iter().cloned().collect())
     }
 
     async fn call(&self, call: PluginCall) -> Result<Value, PluginCallError> {

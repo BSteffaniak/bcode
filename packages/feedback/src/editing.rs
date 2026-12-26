@@ -172,8 +172,7 @@ impl FeedbackStore {
             let mut tags = set.tags.take().unwrap_or_else(|| {
                 item.triage
                     .as_ref()
-                    .map(|triage| triage.tags.clone())
-                    .unwrap_or_default()
+                    .map_or_default(|triage| triage.tags.clone())
             });
             tags.extend(request.add_tags.iter().cloned());
             tags.retain(|tag| !request.remove_tags.contains(tag));

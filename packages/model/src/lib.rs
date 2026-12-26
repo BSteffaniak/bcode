@@ -1033,7 +1033,7 @@ impl From<ProviderRequestValue> for serde_json::Value {
             ProviderRequestValue::Bool { value } => Self::Bool(value),
             ProviderRequestValue::Number { value } => value
                 .parse::<serde_json::Number>()
-                .map_or_else(|_| Self::String(value), Self::Number),
+                .map_or(Self::String(value), Self::Number),
             ProviderRequestValue::String { value } => Self::String(value),
             ProviderRequestValue::Array { value } => {
                 Self::Array(value.into_iter().map(Self::from).collect())

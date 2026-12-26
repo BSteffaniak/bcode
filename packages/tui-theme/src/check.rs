@@ -591,8 +591,7 @@ pub fn check_resolved(
                 },
                 row.palette_slot
                     .as_ref()
-                    .map(|slot| format!("; palette color ${slot} is kept exactly"))
-                    .unwrap_or_default()
+                    .map_or_default(|slot| format!("; palette color ${slot} is kept exactly"))
             ),
         ));
     }
@@ -675,8 +674,7 @@ fn unknown_key_findings(
         .filter(|role| !roles::is_known_role(role, role_namespaces))
     {
         let hint = roles::suggestion(role)
-            .map(|suggestion| format!("; did you mean {suggestion:?}?"))
-            .unwrap_or_default();
+            .map_or_default(|suggestion| format!("; did you mean {suggestion:?}?"));
         let message = format!("unknown style role {role:?}{hint}");
         findings.push(CheckFinding::warning(
             FindingCategory::UnknownKey,

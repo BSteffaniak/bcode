@@ -625,8 +625,7 @@ impl ModelProvider for OpenAiCompatibleProviderPlugin {
     ) -> author::Result<RunTurnResponse> {
         // Without a host there is no credential custody, and expired credentials are refused.
         let bridge = bcode_plugin_sdk::definition::product_invocation(cx)
-            .map(|invocation| invocation.bridge)
-            .unwrap_or_default();
+            .map_or_default(|invocation| invocation.bridge);
         self.serve_turn(bridge, &request, &events, &cancellation)
             .await
     }
@@ -4148,7 +4147,7 @@ fn parse_duration(value: &str) -> Option<Duration> {
     let trimmed = value.trim();
     let (number, multiplier) = trimmed
         .strip_suffix('d')
-        .map_or_else(|| (trimmed, 1), |number| (number, 86_400));
+        .map_or((trimmed, 1), |number| (number, 86_400));
     let (number, multiplier) = number
         .strip_suffix('h')
         .map_or((number, multiplier), |number| (number, 3_600));
@@ -5293,8 +5292,7 @@ fn validate_stream_response_headers(
     let content_type = headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .unwrap_or_default();
+        .map_or_default(str::trim);
     if content_type.is_empty() && dialect.allows_missing_stream_content_type() {
         return Ok(());
     }

@@ -871,7 +871,7 @@ mod tests {
                         .columns()
                         .iter()
                         .any(|column| column.gutter == DiffGutterMode::Full);
-                    let first = lines.first().map(Line::plain_text).unwrap_or_default();
+                    let first = lines.first().map_or_default(Line::plain_text);
                     assert_eq!(
                         first.starts_with(theme.icons.since_bar),
                         full && style.bar(),

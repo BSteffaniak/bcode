@@ -9,54 +9,6 @@ use bcode_session_models::OriginalUsage;
 pub struct MessagesUsage;
 pub struct ConverseUsage;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn messages_live_partial_fold_matches_offline_and_keeps_mixed_ttl() {
-        let reports = [
-            (
-                "message_start",
-                r#"{"input_tokens":10,"output_tokens":0,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}"#,
-            ),
-            ("message_delta", r#"{"output_tokens":5}"#),
-        ];
-        let mut original = OriginalUsage {
-            provider_id: "bcode.bedrock-provider".into(),
-            api_shape: "messages".into(),
-            complete: true,
-            ..Default::default()
-        };
-        let mut previous = None;
-        for (source, json) in reports {
-            let report = bcode_session_models::OriginalUsageReport {
-                source: source.into(),
-                usage_json: json.into(),
-                confirmed: std::collections::BTreeMap::new(),
-            };
-            let frame = OriginalUsage {
-                reports: vec![report.clone()],
-                ..original.clone()
-            };
-            previous = Some(MessagesUsage.observe(previous.as_ref(), &frame).unwrap());
-            original.reports.push(report);
-        }
-        let usage = MessagesUsage.normalize(&original).unwrap();
-        assert_eq!(Some(usage.clone()), previous);
-        assert_eq!(usage.input_tokens, Some(60));
-        assert_eq!(usage.output_tokens, Some(5));
-        assert_eq!(
-            usage
-                .details
-                .iter()
-                .filter(|detail| detail.bucket == bcode_model::ModelPricingBucket::CacheWriteInput)
-                .map(|detail| (detail.cache_ttl_seconds, detail.tokens))
-                .collect::<Vec<_>>(),
-            vec![(Some(300), 10), (Some(3600), 20)]
-        );
-    }
-}
-
 #[derive(Default)]
 struct MessagesTotals {
     usage: Option<TokenUsage>,
@@ -225,5 +177,53 @@ impl UsageDecoder for ConverseUsage {
             },
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn messages_live_partial_fold_matches_offline_and_keeps_mixed_ttl() {
+        let reports = [
+            (
+                "message_start",
+                r#"{"input_tokens":10,"output_tokens":0,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}"#,
+            ),
+            ("message_delta", r#"{"output_tokens":5}"#),
+        ];
+        let mut original = OriginalUsage {
+            provider_id: "bcode.bedrock-provider".into(),
+            api_shape: "messages".into(),
+            complete: true,
+            ..Default::default()
+        };
+        let mut previous = None;
+        for (source, json) in reports {
+            let report = bcode_session_models::OriginalUsageReport {
+                source: source.into(),
+                usage_json: json.into(),
+                confirmed: std::collections::BTreeMap::new(),
+            };
+            let frame = OriginalUsage {
+                reports: vec![report.clone()],
+                ..original.clone()
+            };
+            previous = Some(MessagesUsage.observe(previous.as_ref(), &frame).unwrap());
+            original.reports.push(report);
+        }
+        let usage = MessagesUsage.normalize(&original).unwrap();
+        assert_eq!(Some(usage.clone()), previous);
+        assert_eq!(usage.input_tokens, Some(60));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(
+            usage
+                .details
+                .iter()
+                .filter(|detail| detail.bucket == bcode_model::ModelPricingBucket::CacheWriteInput)
+                .map(|detail| (detail.cache_ttl_seconds, detail.tokens))
+                .collect::<Vec<_>>(),
+            vec![(Some(300), 10), (Some(3600), 20)]
+        );
     }
 }

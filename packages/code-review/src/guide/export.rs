@@ -215,18 +215,15 @@ fn write_section(
                 FindingKind::Suggestion => "Suggestion",
                 FindingKind::Note => "Note",
             };
-            let severity = finding
-                .severity
-                .map(|severity| {
-                    format!(
-                        " ({})",
-                        serde_json::to_value(severity)
-                            .ok()
-                            .and_then(|value| value.as_str().map(str::to_owned))
-                            .unwrap_or_default()
-                    )
-                })
-                .unwrap_or_default();
+            let severity = finding.severity.map_or_default(|severity| {
+                format!(
+                    " ({})",
+                    serde_json::to_value(severity)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                )
+            });
             let cites: Vec<String> = finding
                 .citations
                 .iter()

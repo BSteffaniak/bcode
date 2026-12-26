@@ -701,7 +701,7 @@ impl ReviewTools<'_> {
                 .store
                 .list_guide_versions(&bcode_code_review_models::ListGuideVersionsRequest {
                     repo_path: review.repo_root.clone(),
-                    guide_id: guide.guide.guide_id.clone(),
+                    guide_id: guide.guide.guide_id,
                 })?
                 .versions
             {

@@ -5548,7 +5548,7 @@ fn import_initiative_plan(
             for task in &plan.tasks {
                 let task_id = format!("{}-{}", initiative_id, stable_slug(&task.title));
                 let task_summary = TaskSummary {
-                    id: task_id.clone(),
+                    id: task_id,
                     initiative_id: initiative_id.clone(),
                     title: task.title.clone(),
                     description: task.description.clone(),

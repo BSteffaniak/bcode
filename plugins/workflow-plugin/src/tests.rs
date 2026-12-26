@@ -346,8 +346,7 @@ impl AgentSessions for FakeSessions {
             .turns
             .values()
             .find(|(_, admitted, _)| admitted == turn)
-            .map(|(_, _, prompt)| prompt.clone())
-            .unwrap_or_default();
+            .map_or_default(|(_, _, prompt)| prompt.clone());
         Ok(Some(TurnResult {
             outcome: TurnEnd::Completed,
             text: Some(format!("reviewed: {}", prompt.lines().next().unwrap_or(""))),

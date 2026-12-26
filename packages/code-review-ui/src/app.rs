@@ -1066,8 +1066,7 @@ impl ReviewApp {
         let resolved: Vec<Resolved> = self
             .resolved
             .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default();
+            .map_or_default(|mut queue| std::mem::take(&mut *queue));
         let mut changed = false;
         for Resolved { seq, result } in resolved {
             let Route::Opening(opening) = &mut self.route else {
@@ -1646,8 +1645,7 @@ impl ReviewApp {
         let work: Vec<ToolWork> = self
             .tool_work
             .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default();
+            .map_or_default(|mut queue| std::mem::take(&mut *queue));
         let mut changed = self.finish_guide_show();
         for item in work {
             changed = true;
@@ -1771,8 +1769,7 @@ impl ReviewApp {
             Route::Home => self
                 .home
                 .as_mut()
-                .map(|home| home.take_assistant_requests())
-                .unwrap_or_default(),
+                .map_or_default(|home| home.take_assistant_requests()),
             Route::Wizard(wizard) => wizard.take_assistant_requests(),
             Route::Review(review) => review.take_assistant_requests(),
             Route::Opening(_) => Vec::new(),

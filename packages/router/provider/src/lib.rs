@@ -51,13 +51,13 @@ impl ProviderRegistry {
 
     /// Returns the number of configured providers.
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.providers.len()
     }
 
     /// Returns true when no providers are configured.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
 

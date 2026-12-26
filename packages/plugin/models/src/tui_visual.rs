@@ -281,18 +281,14 @@ impl TuiVisualPresentation {
                 .take(MAX_TUI_VISUAL_PRESENTATION_ENTRIES)
                 .map(|(name, section)| (name.clone(), *section))
                 .collect(),
-            header_fields: resolved
-                .header
-                .as_ref()
-                .map(|header| {
-                    header
-                        .fields
-                        .iter()
-                        .take(MAX_TUI_VISUAL_PRESENTATION_ENTRIES)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default(),
+            header_fields: resolved.header.as_ref().map_or_default(|header| {
+                header
+                    .fields
+                    .iter()
+                    .take(MAX_TUI_VISUAL_PRESENTATION_ENTRIES)
+                    .cloned()
+                    .collect()
+            }),
             properties: resolved
                 .plugin
                 .iter()

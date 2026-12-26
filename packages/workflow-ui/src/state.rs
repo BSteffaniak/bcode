@@ -214,28 +214,25 @@ impl Catalog {
     #[must_use]
     pub fn visible(&self) -> Vec<&CatalogEntry> {
         let query = self.query().to_lowercase();
-        self.live
-            .snapshot()
-            .map(|snapshot| {
-                snapshot
-                    .entries()
-                    .iter()
-                    .filter(|entry| self.readiness.admits(entry))
-                    .filter(|entry| {
-                        self.source
-                            .as_ref()
-                            .is_none_or(|s| &snapshot.source_of(entry) == s)
-                    })
-                    .filter(|entry| {
-                        query.is_empty()
-                            || entry.name.to_lowercase().contains(&query)
-                            || entry
-                                .description()
-                                .is_some_and(|d| d.to_lowercase().contains(&query))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.live.snapshot().map_or_default(|snapshot| {
+            snapshot
+                .entries()
+                .iter()
+                .filter(|entry| self.readiness.admits(entry))
+                .filter(|entry| {
+                    self.source
+                        .as_ref()
+                        .is_none_or(|s| &snapshot.source_of(entry) == s)
+                })
+                .filter(|entry| {
+                    query.is_empty()
+                        || entry.name.to_lowercase().contains(&query)
+                        || entry
+                            .description()
+                            .is_some_and(|d| d.to_lowercase().contains(&query))
+                })
+                .collect()
+        })
     }
 
     /// The selected entry.
@@ -261,8 +258,7 @@ impl Catalog {
         let mut sources: Vec<String> = self
             .live
             .snapshot()
-            .map(|s| s.entries().iter().map(|e| s.source_of(e)).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.entries().iter().map(|e| s.source_of(e)).collect());
         sources.sort();
         sources.dedup();
         sources
@@ -411,8 +407,7 @@ impl Author {
     pub fn step_keys(&self) -> Vec<String> {
         self.workflow
             .as_ref()
-            .map(|w| w.steps.iter().map(|s| s.key.clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|w| w.steps.iter().map(|s| s.key.clone()).collect())
     }
 
     /// The selected top-level step's key (from the plane's selection).

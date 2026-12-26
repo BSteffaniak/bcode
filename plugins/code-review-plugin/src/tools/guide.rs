@@ -627,8 +627,7 @@ pub fn run(
             paths: descriptor
                 .context
                 .as_ref()
-                .map(|context| context.paths.clone())
-                .unwrap_or_default(),
+                .map_or_default(|context| context.paths.clone()),
             problems: config_problems
                 .iter()
                 .cloned()

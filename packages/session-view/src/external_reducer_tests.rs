@@ -1370,7 +1370,7 @@ fn bounded_accounting_matches_full_inspection_across_many_turns() {
                 "text",
                 HarnessObservationKind::Text {
                     text: format!("Reply {index}"),
-                    segment_id: Some(segment.clone()),
+                    segment_id: Some(segment),
                 },
             ),
             (

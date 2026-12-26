@@ -130,17 +130,14 @@ fn read_exports<'js>(
             })
             .ok()
     });
-    let meta = meta
-        .map(|value| {
-            serde_json::from_value::<ScriptMeta>(value).unwrap_or_else(|error| {
-                diagnostics.push(
-                    Diagnostic::error("invalid_meta", format!("export meta: {error}"))
-                        .on_field("meta"),
-                );
-                ScriptMeta::default()
-            })
+    let meta = meta.map_or_default(|value| {
+        serde_json::from_value::<ScriptMeta>(value).unwrap_or_else(|error| {
+            diagnostics.push(
+                Diagnostic::error("invalid_meta", format!("export meta: {error}")).on_field("meta"),
+            );
+            ScriptMeta::default()
         })
-        .unwrap_or_default();
+    });
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }

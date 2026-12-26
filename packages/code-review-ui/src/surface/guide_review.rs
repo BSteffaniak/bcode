@@ -243,8 +243,7 @@ impl ReviewSurface {
         let workspace = self
             .workspace
             .as_ref()
-            .map(|w| w.sources.clone())
-            .unwrap_or_default();
+            .map_or_default(|w| w.sources.clone());
         let series: BTreeSet<String> = self.commit_series.keys().cloned().collect();
         let inbox = self.inbox.clone();
         let repo = scope.repo_path;
@@ -682,8 +681,7 @@ impl ReviewSurface {
             .entries
             .iter()
             .find(|entry| entry.id == section_id)
-            .map(|entry| (entry.number.clone(), entry.title.clone()))
-            .unwrap_or_default();
+            .map_or_default(|entry| (entry.number.clone(), entry.title.clone()));
         let now = crate::assistant::panel::now_ms();
         let thread = GuideThread {
             thread_id: format!("gt-{now}-{}", active.threads.len() + 1),
@@ -986,19 +984,14 @@ impl ReviewSurface {
 
     /// Sessions of the guide's ask threads, for following their answers.
     pub(super) fn guide_thread_sessions(&self) -> Vec<String> {
-        self.guide
-            .state
-            .active
-            .as_ref()
-            .map(|active| {
-                active
-                    .threads
-                    .iter()
-                    .filter(|thread| thread.status == GuideThreadStatus::Open)
-                    .filter_map(|thread| thread.session_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.guide.state.active.as_ref().map_or_default(|active| {
+            active
+                .threads
+                .iter()
+                .filter(|thread| thread.status == GuideThreadStatus::Open)
+                .filter_map(|thread| thread.session_id.clone())
+                .collect()
+        })
     }
 
     /// A revision of what the current section's answers show.

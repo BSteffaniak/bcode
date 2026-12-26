@@ -19,6 +19,19 @@ pub struct SessionWorkingDocumentRequest {
     pub initial_text: Option<String>,
 }
 
+/// Bounded snapshot of a mutable working file; not canonical execution state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWorkingDocument {
+    /// Canonical owning session.
+    pub session_id: crate::SessionId,
+    /// Stable scope identity.
+    pub scope_id: String,
+    /// Owner-resolved local path; ordinary file permissions still apply.
+    pub path: String,
+    /// Current bounded UTF-8 content, not an immutable artifact snapshot.
+    pub text: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,17 +52,4 @@ mod tests {
         value["path"] = "/arbitrary/path".into();
         assert!(serde_json::from_value::<SessionWorkingDocumentRequest>(value).is_err());
     }
-}
-
-/// Bounded snapshot of a mutable working file; not canonical execution state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionWorkingDocument {
-    /// Canonical owning session.
-    pub session_id: crate::SessionId,
-    /// Stable scope identity.
-    pub scope_id: String,
-    /// Owner-resolved local path; ordinary file permissions still apply.
-    pub path: String,
-    /// Current bounded UTF-8 content, not an immutable artifact snapshot.
-    pub text: String,
 }

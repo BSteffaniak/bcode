@@ -615,8 +615,7 @@ pub async fn history(client: &BcodeClient, id: FeedbackId, json: bool) -> Result
 pub fn attachment_name(path: &Path) -> String {
     let file = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let mut name: String = file
         .chars()
         .map(|ch| {
@@ -646,8 +645,7 @@ pub fn media_type(path: &Path) -> &'static str {
     }
     let extension = path
         .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|extension| extension.to_string_lossy().to_lowercase());
     match extension.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",

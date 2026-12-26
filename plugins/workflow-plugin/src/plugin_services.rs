@@ -77,8 +77,7 @@ impl<A: PluginApplication + Send + Sync> PluginServices for ApplicationPluginSer
     fn providers(&self, interface_id: &str) -> Vec<String> {
         self.providers
             .get(interface_id)
-            .map(|providers| providers.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|providers| providers.iter().cloned().collect())
     }
 
     async fn call(&self, call: PluginCall) -> Result<Value, PluginCallError> {

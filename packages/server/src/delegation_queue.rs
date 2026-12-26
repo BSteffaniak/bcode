@@ -1361,8 +1361,7 @@ pub fn marked(state: &ServerState) -> Vec<SessionId> {
     state
         .sessions
         .session_store_root()
-        .map(|root| marked_sessions(&root.join(MARKER_DIR)))
-        .unwrap_or_default()
+        .map_or_default(|root| marked_sessions(&root.join(MARKER_DIR)))
 }
 
 #[cfg(test)]

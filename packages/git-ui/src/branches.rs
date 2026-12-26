@@ -308,18 +308,10 @@ impl BranchColors {
             if rule.bold {
                 style = style.add_modifier(Modifier::BOLD);
             }
-            let states = rule.state.as_ref().map(OneOrMany::list).unwrap_or_default();
-            let pulls = rule.pr.as_ref().map(OneOrMany::list).unwrap_or_default();
-            let reviews = rule
-                .review
-                .as_ref()
-                .map(OneOrMany::list)
-                .unwrap_or_default();
-            let checks = rule
-                .checks
-                .as_ref()
-                .map(OneOrMany::list)
-                .unwrap_or_default();
+            let states = rule.state.as_ref().map_or_default(OneOrMany::list);
+            let pulls = rule.pr.as_ref().map_or_default(OneOrMany::list);
+            let reviews = rule.review.as_ref().map_or_default(OneOrMany::list);
+            let checks = rule.checks.as_ref().map_or_default(OneOrMany::list);
             let mut description = Vec::new();
             if let Some(pattern) = &rule.pattern {
                 description.push(format!("/{pattern}/"));

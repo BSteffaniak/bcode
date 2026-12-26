@@ -265,7 +265,7 @@ fn covered_tools_for_plugin(state: &ServerState, plugin_id: &str) -> BTreeSet<St
         .registry()
         .manifests()
         .get(plugin_id)
-        .map(|manifest| {
+        .map_or_default(|manifest| {
             manifest
                 .managed_tools
                 .covered_tools
@@ -273,7 +273,6 @@ fn covered_tools_for_plugin(state: &ServerState, plugin_id: &str) -> BTreeSet<St
                 .cloned()
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 async fn exposure_for_session(

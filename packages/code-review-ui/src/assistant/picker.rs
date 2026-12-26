@@ -216,8 +216,7 @@ impl Picker {
         self.load
             .as_ref()
             .and_then(|load| load.as_ref().ok())
-            .map(|load| load.rows.iter().filter(|row| row.matches(&query)).collect())
-            .unwrap_or_default()
+            .map_or_default(|load| load.rows.iter().filter(|row| row.matches(&query)).collect())
     }
 
     /// Every loaded row.

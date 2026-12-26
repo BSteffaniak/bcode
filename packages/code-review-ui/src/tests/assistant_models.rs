@@ -649,8 +649,7 @@ fn answers_copy_and_draft_a_comment_at_the_cursor_line() {
     let drafts = setup
         .app()
         .review()
-        .map(|review| review.notes().drafts().to_vec())
-        .unwrap_or_default();
+        .map_or_default(|review| review.notes().drafts().to_vec());
     assert!(
         drafts.iter().any(|draft| draft.body == "Use a cap of 30s."),
         "{drafts:?} {:?}",
@@ -1405,8 +1404,7 @@ fn a_long_answer_shows_in_full_in_the_panel_and_scrolls_to_its_top() {
     let drafts = setup
         .app()
         .review()
-        .map(|review| review.notes().drafts().to_vec())
-        .unwrap_or_default();
+        .map_or_default(|review| review.notes().drafts().to_vec());
     assert!(
         drafts.iter().any(|draft| draft.body.trim() == text.trim()),
         "{drafts:?}"

@@ -313,8 +313,7 @@ impl GraphView {
         self.lineage = self
             .plane
             .as_ref()
-            .map(|plane| plane.lineage(item))
-            .unwrap_or_default();
+            .map_or_default(|plane| plane.lineage(item));
     }
 
     /// The selection.

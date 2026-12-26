@@ -180,8 +180,7 @@ async fn report_native(
         .as_ref()
         .is_none_or(|inventory| !inventory.issues.is_empty());
     let models: Vec<ExecutionModel> = inventory
-        .map(|inventory| inventory.models.into_iter().map(Into::into).collect())
-        .unwrap_or_default();
+        .map_or_default(|inventory| inventory.models.into_iter().map(Into::into).collect());
     for instance in instances.values() {
         let models: Vec<_> = models
             .iter()

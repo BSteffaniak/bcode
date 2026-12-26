@@ -295,8 +295,7 @@ async fn validate(hosted: &Hosted, request: ValidateRequest) -> Result<ValidateR
     }
     let file_name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let findings: Vec<Diagnostic> = snapshot
         .catalog
         .diagnostics

@@ -529,15 +529,11 @@ impl WorkflowUi {
             let placed = EventCx::new(&layout);
             let find = |id: &str| placed.find_visible_rect(&LayoutId::new(id.to_owned()));
             let plane = find(PLANE_SLOT);
-            let fields = self
-                .modal
-                .as_ref()
-                .map(|modal| {
-                    (0..modal.form().fields.len())
-                        .map(|i| find(&format!("{}.{i}", view::FORM_FIELD)).unwrap_or_default())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let fields = self.modal.as_ref().map_or_default(|modal| {
+                (0..modal.form().fields.len())
+                    .map(|i| find(&format!("{}.{i}", view::FORM_FIELD)).unwrap_or_default())
+                    .collect()
+            });
             let rows = find(view::INSPECTOR_ROWS);
             (layout, plane, fields, rows)
         };

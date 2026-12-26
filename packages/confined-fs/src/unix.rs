@@ -509,10 +509,9 @@ pub fn available_bytes(directory: &File) -> io::Result<u64> {
 pub fn is_private(file: &File) -> io::Result<bool> {
     let metadata = file.metadata()?;
     // SAFETY: geteuid has no preconditions.
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-        return Ok(false);
-    }
-    Ok(true)
+    let owned = metadata.uid() == unsafe { libc::geteuid() };
+    let shared = metadata.mode() & 0o077 != 0;
+    Ok(owned && !shared)
 }
 
 pub fn create_private_dir(path: &Path) -> io::Result<()> {

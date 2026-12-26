@@ -211,8 +211,7 @@ pub fn run(policy: &ReportPolicy) -> Split {
             format!("{verdict:?}"),
             best.map_or(0, |scored| scored.score_permille),
             pair.name,
-            best.map(|scored| scored.signals.join(" "))
-                .unwrap_or_default(),
+            best.map_or_default(|scored| scored.signals.join(" ")),
         ));
     }
     split

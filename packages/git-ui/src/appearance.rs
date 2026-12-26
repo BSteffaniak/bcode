@@ -216,8 +216,7 @@ pub fn key(
             let state_file = app
                 .appearance
                 .as_ref()
-                .map(|inputs| inputs.state_file.clone())
-                .unwrap_or_default();
+                .map_or_default(|inputs| inputs.state_file.clone());
             let saved = picker.apply(
                 &live,
                 |edits| {

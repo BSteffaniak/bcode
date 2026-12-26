@@ -282,7 +282,7 @@ impl Display {
         let join = |key: &str| {
             item.get(key)
                 .and_then(Value::as_array)
-                .map(|parts| {
+                .map_or_default(|parts| {
                     parts
                         .iter()
                         .filter_map(Value::as_str)
@@ -290,7 +290,6 @@ impl Display {
                         .collect::<Vec<_>>()
                         .join(SUMMARY_SEPARATOR)
                 })
-                .unwrap_or_default()
         };
         let mut text = join("summary");
         if text.trim().is_empty() {
@@ -360,16 +359,13 @@ fn tool_call(item: &Value) -> Option<(String, String, Value)> {
             json!({"command": item["command"], "cwd": item["cwd"]}),
         ),
         "fileChange" => {
-            let changes = item["changes"]
-                .as_array()
-                .map(|changes| {
-                    changes
-                        .iter()
-                        .take(64)
-                        .map(|change| json!({"path": change["path"], "kind": change["kind"]["type"]}))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let changes = item["changes"].as_array().map_or_default(|changes| {
+                changes
+                    .iter()
+                    .take(64)
+                    .map(|change| json!({"path": change["path"], "kind": change["kind"]["type"]}))
+                    .collect::<Vec<_>>()
+            });
             let primary_path = changes
                 .first()
                 .and_then(|change| change.get("path"))

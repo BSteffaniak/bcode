@@ -315,8 +315,7 @@ impl<'a> RetainedItem<'a> {
                 PaintSlotKind::Elapsed { started_at_ms } => self
                     .activity
                     .now_ms
-                    .map(|now| common::elapsed_label(now.saturating_sub(started_at_ms)))
-                    .unwrap_or_default(),
+                    .map_or_default(|now| common::elapsed_label(now.saturating_sub(started_at_ms))),
             };
             cx.write_line(local_rect(slot.rect), &Line::raw(text));
         }

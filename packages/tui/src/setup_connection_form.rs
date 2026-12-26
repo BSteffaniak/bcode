@@ -418,7 +418,7 @@ impl ConnectionForm {
             self.providers
                 .iter()
                 .find(|provider| provider.provider_id == self.fields[0].buffer().text())
-                .map(|provider| {
+                .map_or_default(|provider| {
                     provider
                         .methods
                         .iter()
@@ -434,7 +434,6 @@ impl ConnectionForm {
                         })
                         .collect()
                 })
-                .unwrap_or_default()
         } else {
             self.providers
                 .iter()

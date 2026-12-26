@@ -75,14 +75,10 @@ impl ThinkingDialogState {
             mode,
             effort: status.reasoning_effort.clone(),
             summary: status.reasoning_summary.clone(),
-            effort_values: reasoning
-                .map(|reasoning| {
-                    bcode_model::ordered_reasoning_effort_values(&reasoning.effort_values)
-                })
-                .unwrap_or_default(),
-            summary_values: reasoning
-                .map(|reasoning| reasoning.summary_values.clone())
-                .unwrap_or_default(),
+            effort_values: reasoning.map_or_default(|reasoning| {
+                bcode_model::ordered_reasoning_effort_values(&reasoning.effort_values)
+            }),
+            summary_values: reasoning.map_or_default(|reasoning| reasoning.summary_values.clone()),
             default_effort: reasoning.and_then(|reasoning| reasoning.default_effort.clone()),
             default_summary: reasoning.and_then(|reasoning| reasoning.default_summary.clone()),
             source,

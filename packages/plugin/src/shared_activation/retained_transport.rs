@@ -98,8 +98,8 @@ impl ProductHostSession {
                 }
             }
         };
-        response.map_or_else(
-            |_| RetainedHostOutcome::ResponseLimitExceeded { observed_bytes: 0 },
+        response.map_or(
+            RetainedHostOutcome::ResponseLimitExceeded { observed_bytes: 0 },
             RetainedHostOutcome::Completed,
         )
     }

@@ -127,10 +127,7 @@ impl HistoryRow {
             self.title,
             self.tag.label(),
             self.tag.workspace_id().unwrap_or_default(),
-            self.tag
-                .layer()
-                .map(|layer| format!("#{layer}"))
-                .unwrap_or_default(),
+            self.tag.layer().map_or_default(|layer| format!("#{layer}")),
             self.kind.label(),
         )
         .to_lowercase();

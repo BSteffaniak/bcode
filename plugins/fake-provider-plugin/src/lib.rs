@@ -1181,11 +1181,10 @@ fn with_last_tool_result(encoded: &str, messages: &[ModelMessage]) -> String {
         let value = latest
             .as_ref()
             .and_then(|value| value.pointer(pointer))
-            .map(|value| match value {
+            .map_or_default(|value| match value {
                 serde_json::Value::String(text) => text.clone(),
                 other => other.to_string(),
-            })
-            .unwrap_or_default();
+            });
         // The placeholder sits inside a JSON string of the encoded script.
         let escaped = serde_json::to_string(&value).unwrap_or_default();
         let inner = escaped
@@ -3235,7 +3234,7 @@ fn last_user_text_parts(messages: &[ModelMessage]) -> String {
         .iter()
         .rev()
         .find(|message| message.role == MessageRole::User)
-        .map(|message| {
+        .map_or_default(|message| {
             message
                 .content
                 .iter()
@@ -3246,7 +3245,6 @@ fn last_user_text_parts(messages: &[ModelMessage]) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         })
-        .unwrap_or_default()
 }
 
 fn last_tool_result(messages: &[ModelMessage]) -> Option<String> {
@@ -3433,8 +3431,7 @@ impl ModelProvider for FakeProviderPlugin {
     ) -> author::Result<RunTurnResponse> {
         // A call without a host has no state root and no bridge, which says so when used.
         let (config, bridge) = bcode_plugin_sdk::definition::product_invocation(cx)
-            .map(|invocation| (invocation.config, invocation.bridge))
-            .unwrap_or_default();
+            .map_or_default(|invocation| (invocation.config, invocation.bridge));
         self.serve_turn(
             &bridge,
             config.state_root.as_deref(),

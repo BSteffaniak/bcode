@@ -42,12 +42,9 @@ impl ReviewSurface {
         key.strip_prefix(AI_PREFIX).map_or_else(
             || self.notes.comment_refs(key),
             |exchange_id| {
-                self.notes
-                    .exchange(exchange_id)
-                    .map(|exchange| {
-                        vec![(format!("{exchange_id}@{}", exchange.updated_at_ms), false)]
-                    })
-                    .unwrap_or_default()
+                self.notes.exchange(exchange_id).map_or_default(|exchange| {
+                    vec![(format!("{exchange_id}@{}", exchange.updated_at_ms), false)]
+                })
             },
         )
     }
@@ -201,8 +198,7 @@ impl ReviewSurface {
         let revealed: Vec<ItemKey> = self
             .review
             .as_mut()
-            .map(|review| std::mem::take(&mut review.revealed))
-            .unwrap_or_default();
+            .map_or_default(|review| std::mem::take(&mut review.revealed));
         let mut persist = false;
         for key in &revealed {
             if let Some(id) = Self::item_card_id(key) {

@@ -81,8 +81,7 @@ pub fn required_names(object: &Map<String, Value>) -> Vec<&str> {
     object
         .get("required")
         .and_then(Value::as_array)
-        .map(|names| names.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+        .map_or_default(|names| names.iter().filter_map(Value::as_str).collect())
 }
 
 fn resolve<'a>(root: &'a Value, schema: &'a Value) -> Option<&'a Value> {
@@ -118,7 +117,7 @@ fn restore(root: &Value, schema: &Value, value: Value, depth: usize) -> Value {
             let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
                 return Value::Object(object);
             };
-            let required = schema.as_object().map(required_names).unwrap_or_default();
+            let required = schema.as_object().map_or_default(required_names);
             for (key, property) in properties {
                 let Some(child) = object.remove(key) else {
                     continue;

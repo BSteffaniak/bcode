@@ -1616,8 +1616,7 @@ fn resolve_model_metadata(
 ) -> ResolvedMetadataValues {
     let override_config = model.metadata_overrides.as_ref();
     let override_mode = override_config
-        .map(|overrides| MetadataOverrideMode::from_name(&overrides.mode))
-        .unwrap_or_default();
+        .map_or_default(|overrides| MetadataOverrideMode::from_name(&overrides.mode));
     let context_resolution = resolve_context_window(
         model,
         live_model,

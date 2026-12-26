@@ -534,16 +534,15 @@ fn page_policy_operation(
 ) -> Result<bcode_plugin_sdk::ToolPolicyPreparation, String> {
     let artifact_root = artifact_root(request)?;
     let store = artifact_root.as_deref().map(PageStore::for_artifact_root);
-    let plan = written_html(&definition.name, &request.invocation.arguments)?
-        .map(|html| {
+    let plan =
+        written_html(&definition.name, &request.invocation.arguments)?.map_or_default(|html| {
             resource_plan(
                 &html,
                 &config.source_rules(),
                 &Transport::from_environment(),
                 store.as_ref(),
             )
-        })
-        .unwrap_or_default();
+        });
     let descriptor = PageDescriptor {
         artifact_root,
         fetch: plan.allowed.iter().chain(&plan.asked).cloned().collect(),

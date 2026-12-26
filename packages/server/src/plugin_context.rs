@@ -2201,8 +2201,7 @@ library = "libtest_command_context.dylib"
                         command_id: format!("session-derivation.{suffix}"),
                         args: arguments
                             .clone()
-                            .map(|args| BTreeMap::from([("arguments".into(), args)]))
-                            .unwrap_or_default(),
+                            .map_or_default(|args| BTreeMap::from([("arguments".into(), args)])),
                         context: Some(bcode_command::CommandInvocationContext::new(
                             Some(session_id),
                             root,

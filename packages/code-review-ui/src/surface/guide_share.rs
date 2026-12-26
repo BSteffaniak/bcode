@@ -76,8 +76,7 @@ impl ReviewSurface {
         let repositories = self
             .workspace
             .as_ref()
-            .map(|workspace| forge_repositories(&workspace.sources))
-            .unwrap_or_default();
+            .map_or_default(|workspace| forge_repositories(&workspace.sources));
         Some(render_markdown(
             &active.version,
             &ExportOptions {
@@ -152,8 +151,7 @@ impl ReviewSurface {
         let repositories = self
             .workspace
             .as_ref()
-            .map(|workspace| forge_repositories(&workspace.sources))
-            .unwrap_or_default();
+            .map_or_default(|workspace| forge_repositories(&workspace.sources));
         let html = bcode_code_review::guide::export::render_html(
             &active.version,
             &ExportOptions {

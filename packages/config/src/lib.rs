@@ -6840,8 +6840,7 @@ pub fn update_runtime_auth_pool_preference(
         .auth
         .pools
         .get(pool)
-        .map(|entry| entry.profiles.clone())
-        .unwrap_or_default();
+        .map_or_default(|entry| entry.profiles.clone());
     if let Some(runtime_pool) = registry.pools.get(pool) {
         known_profiles.extend(
             runtime_pool
@@ -8349,8 +8348,7 @@ pub fn set_tui_streaming_presentation_override_at(
             .presentation
             .streaming
             .take()
-            .map(|previous| previous.extra)
-            .unwrap_or_default();
+            .map_or_default(|previous| previous.extra);
         let mut next = TuiStreamingState::from(&presentation_override);
         next.extra = extra;
         state.presentation.streaming = Some(next);

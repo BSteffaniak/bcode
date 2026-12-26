@@ -127,8 +127,7 @@ impl HostFailureObservers {
             .registry()
             .service_registry()
             .providers_for(contract::INTERFACE_ID_STR)
-            .map(|providers| providers.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|providers| providers.iter().cloned().collect::<Vec<_>>());
         if providers.is_empty() {
             return;
         }

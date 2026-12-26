@@ -335,30 +335,22 @@ fn list_content(ui: &WorkflowUi, now: Timestamp) -> (String, Vec<SelectableListI
         }
         Area::Author => {
             let workflow = ui.author.workflow.as_ref();
-            let items = workflow
-                .map(|w| {
-                    w.steps
-                        .iter()
-                        .enumerate()
-                        .map(|(index, step)| {
-                            SelectableListItem::rich(
-                                index.to_string(),
-                                Line::from_spans(vec![Span::styled(
-                                    step.key.clone(),
-                                    styles.text(),
-                                )]),
-                            )
-                            .trailing(
-                                Line::from_spans(vec![Span::styled(
-                                    step.kind.name(),
-                                    styles.muted(),
-                                )]),
-                                trailing,
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let items = workflow.map_or_default(|w| {
+                w.steps
+                    .iter()
+                    .enumerate()
+                    .map(|(index, step)| {
+                        SelectableListItem::rich(
+                            index.to_string(),
+                            Line::from_spans(vec![Span::styled(step.key.clone(), styles.text())]),
+                        )
+                        .trailing(
+                            Line::from_spans(vec![Span::styled(step.kind.name(), styles.muted())]),
+                            trailing,
+                        )
+                    })
+                    .collect()
+            });
             let title = workflow.map_or_else(|| "Steps".to_owned(), |w| w.name.clone());
             (title, items, "No steps.".to_owned())
         }

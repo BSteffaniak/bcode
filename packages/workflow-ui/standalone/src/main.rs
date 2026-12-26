@@ -43,17 +43,15 @@ const SCOPE_PREFIX: &str = "workflows.";
 
 /// `[tui.keybindings.scopes."workflows.*"]` from bcode's configuration.
 fn keymap_overrides() -> BTreeMap<String, BTreeMap<String, String>> {
-    bcode_config::load_config()
-        .map(|config| {
-            config
-                .tui
-                .keybindings
-                .scopes
-                .into_iter()
-                .filter(|(scope, _)| scope.starts_with(SCOPE_PREFIX))
-                .collect()
-        })
-        .unwrap_or_default()
+    bcode_config::load_config().map_or_default(|config| {
+        config
+            .tui
+            .keybindings
+            .scopes
+            .into_iter()
+            .filter(|(scope, _)| scope.starts_with(SCOPE_PREFIX))
+            .collect()
+    })
 }
 
 #[tokio::main]

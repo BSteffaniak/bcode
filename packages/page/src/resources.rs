@@ -857,8 +857,7 @@ fn content_type(header: Option<&str>, url: &Url, stylesheet: bool) -> String {
         .path_segments()
         .and_then(|mut segments| segments.next_back())
         .and_then(|name| name.rsplit_once('.'))
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|(_, extension)| extension.to_ascii_lowercase());
     match extension.as_str() {
         "js" | "mjs" | "cjs" => "text/javascript",
         "css" => "text/css",

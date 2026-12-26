@@ -787,7 +787,7 @@ fn yamlish_to_toml(frontmatter: &str) -> String {
             let raw_key = raw_key.trim().replace('-', "_");
             let value = raw_value.trim();
             if indent == 0 && value.is_empty() {
-                current_section = Some(raw_key.clone());
+                current_section = Some(raw_key);
                 continue;
             }
 
@@ -797,7 +797,7 @@ fn yamlish_to_toml(frontmatter: &str) -> String {
                     .map_or_else(|| raw_key.clone(), |section| format!("{section}.{raw_key}"))
             } else {
                 current_section = None;
-                raw_key.clone()
+                raw_key
             };
 
             if value.is_empty() {

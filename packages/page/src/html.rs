@@ -1261,8 +1261,7 @@ mod tests {
                 element.name,
                 element
                     .attribute("ref")
-                    .map(|value| format!(" {value}"))
-                    .unwrap_or_default()
+                    .map_or_default(|value| format!(" {value}"))
             ))
         }
 

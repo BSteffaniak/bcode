@@ -107,7 +107,7 @@ async fn recommended_models(
         },
     )
     .await
-    .map(|response| {
+    .map_or_default(|response| {
         response
             .choices
             .into_iter()
@@ -115,7 +115,6 @@ async fn recommended_models(
             .map(|choice| choice.model_id)
             .collect()
     })
-    .unwrap_or_default()
 }
 
 pub async fn revoke(state: &ServerState, binding_id: String) -> Result<bool, ExternalAuthError> {

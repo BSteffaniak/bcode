@@ -676,8 +676,7 @@ pub fn grep_rows(
     let values = payload
         .get("matches")
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+        .map_or_default(Vec::as_slice);
     let visible = &values[..values.len().min(25)];
     let line_number_width = visible
         .iter()

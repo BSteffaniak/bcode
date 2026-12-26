@@ -586,7 +586,7 @@ impl AtlasPlugins {
                 let subjects = self.group_subjects(&qualified, input);
                 if subjects.is_empty() {
                     let cached = self.groups.get(&qualified).map_or(0, BTreeMap::len);
-                    self.roots.grouped.insert(qualified.clone(), cached);
+                    self.roots.grouped.insert(qualified, cached);
                 }
                 if !subjects.is_empty() {
                     self.start(

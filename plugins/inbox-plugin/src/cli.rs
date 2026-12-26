@@ -288,8 +288,7 @@ fn render_list(snapshot: &InboxSnapshot, now_ms: u64) -> String {
         }
         let age = item
             .since_ms
-            .map(|since| format!("  {} ago", age(now_ms, since)))
-            .unwrap_or_default();
+            .map_or_default(|since| format!("  {} ago", age(now_ms, since)));
         let _ = writeln!(
             out,
             "  {}  [{}]  {}{age}",

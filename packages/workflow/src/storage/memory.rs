@@ -448,19 +448,15 @@ impl StorageReader for MemoryStorage {
 
     async fn commits(&self, run: &RunId, after: u64, limit: usize) -> StorageResult<Vec<Commit>> {
         let state = self.state.lock().await;
-        Ok(state
-            .runs
-            .get(run)
-            .map(|entry| {
-                entry
-                    .commits
-                    .iter()
-                    .filter(|commit| commit.seq > after)
-                    .take(limit)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(state.runs.get(run).map_or_default(|entry| {
+            entry
+                .commits
+                .iter()
+                .filter(|commit| commit.seq > after)
+                .take(limit)
+                .cloned()
+                .collect()
+        }))
     }
 
     async fn snapshot(&self, run: &RunId) -> StorageResult<Option<RunSnapshot>> {
@@ -486,40 +482,31 @@ impl StorageReader for MemoryStorage {
         Ok(state
             .runs
             .get(run)
-            .map(|entry| entry.tasks.values().cloned().collect())
-            .unwrap_or_default())
+            .map_or_default(|entry| entry.tasks.values().cloned().collect()))
     }
 
     async fn children(&self, run: &RunId, owner: TaskId) -> StorageResult<Vec<TaskRecord>> {
         let state = self.state.lock().await;
-        Ok(state
-            .runs
-            .get(run)
-            .map(|entry| {
-                entry
-                    .tasks
-                    .values()
-                    .filter(|task| task.owner == Some(owner))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(state.runs.get(run).map_or_default(|entry| {
+            entry
+                .tasks
+                .values()
+                .filter(|task| task.owner == Some(owner))
+                .cloned()
+                .collect()
+        }))
     }
 
     async fn signals(&self, run: &RunId, task: TaskId) -> StorageResult<Vec<SignalRecord>> {
         let state = self.state.lock().await;
-        Ok(state
-            .runs
-            .get(run)
-            .map(|entry| {
-                entry
-                    .signals
-                    .iter()
-                    .filter(|((owner, _), _)| *owner == task)
-                    .map(|(_, signal)| signal.clone())
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(state.runs.get(run).map_or_default(|entry| {
+            entry
+                .signals
+                .iter()
+                .filter(|((owner, _), _)| *owner == task)
+                .map(|(_, signal)| signal.clone())
+                .collect()
+        }))
     }
 
     async fn signal(
@@ -552,8 +539,7 @@ impl StorageReader for MemoryStorage {
         Ok(state
             .runs
             .get(run)
-            .map(|entry| entry.documents.values().cloned().collect())
-            .unwrap_or_default())
+            .map_or_default(|entry| entry.documents.values().cloned().collect()))
     }
 
     async fn outputs(&self, query: &OutputQuery) -> StorageResult<Vec<OutputRecord>> {
@@ -578,8 +564,7 @@ impl StorageReader for MemoryStorage {
         Ok(state
             .runs
             .get(run)
-            .map(|entry| entry.outputs.values().cloned().collect())
-            .unwrap_or_default())
+            .map_or_default(|entry| entry.outputs.values().cloned().collect()))
     }
 
     async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>> {

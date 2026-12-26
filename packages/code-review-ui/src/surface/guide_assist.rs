@@ -417,13 +417,12 @@ impl ReviewSurface {
             .cite
             .and_then(|cite| entry.citations.get(cite))
             .and_then(|id| active.target(id))
-            .map(|target| {
+            .map_or_default(|target| {
                 format!(
                     " at {}:{}-{}",
                     target.path, target.lines.start, target.lines.end
                 )
-            })
-            .unwrap_or_default();
+            });
         format!(
             "showing §{} {} ({} of {}){cited}",
             entry.number,

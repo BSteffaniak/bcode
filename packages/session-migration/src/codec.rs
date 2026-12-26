@@ -334,8 +334,7 @@ impl HistoricalEnvelope {
             "external_harness_operation" => payload
                 .pointer("/operation/record/page/observations")
                 .and_then(serde_json::Value::as_array)
-                .map(|values| values.iter().collect())
-                .unwrap_or_default(),
+                .map_or_default(|values| values.iter().collect()),
             _ => Vec::new(),
         };
         let required_schema = observations

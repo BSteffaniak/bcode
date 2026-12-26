@@ -48,8 +48,7 @@ fn resolve_profile(request: &ResolvePromptProfileRequest) -> PromptProfileRespon
         .effective_config_toml
         .as_deref()
         .and_then(|contents| bcode_config::decode_effective_config(contents).ok())
-        .map(|config| config.prompt_profile)
-        .unwrap_or_default();
+        .map_or_default(|config| config.prompt_profile);
     let mut response = PromptProfileResponse::default();
     bundled_profiles::install(&mut config, &mut response.diagnostics);
 

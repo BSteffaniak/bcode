@@ -444,7 +444,7 @@ pub fn describe(change: &FeedbackChange, by: Actor) -> Option<String> {
         }
         FeedbackChange::Detached { name, .. } => format!("{who} removed the attachment {name}"),
         FeedbackChange::StatusChanged { to, note, .. } => {
-            let note = note.as_deref().map(quote).unwrap_or_default();
+            let note = note.as_deref().map_or_default(quote);
             format!(
                 "{who} set the status to {to:?}{}{note}",
                 if note.is_empty() { "" } else { ": " }

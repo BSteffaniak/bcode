@@ -268,8 +268,7 @@ impl Inbox {
         let batch = self
             .queue
             .lock()
-            .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default();
+            .map_or_default(|mut q| std::mem::take(&mut *q));
         batch.into_iter().filter_map(|delivery| {
             (!delivery
                 .open

@@ -4935,8 +4935,7 @@ impl BcodeRuntimeModel {
                             >(&response.payload)
                             .ok()
                         })
-                        .map(|response| response.messages)
-                        .unwrap_or_default();
+                        .map_or_default(|response| response.messages);
                     Some(BcodeRuntimeMessage::PageBridgeMessages(messages))
                 },
             ));

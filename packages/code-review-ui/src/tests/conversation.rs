@@ -461,8 +461,7 @@ fn a_thread_is_a_card_and_viewing_it_folds_it_until_someone_replies() {
     let bar = |screen: &Screen| {
         screen
             .find("Approved")
-            .map(|at| screen.row_text(at.y))
-            .unwrap_or_default()
+            .map_or_default(|at| screen.row_text(at.y))
     };
     assert!(bar(&screen).contains("1 new"), "{}", screen.text());
     let screen = click_viewed(&mut scenario);

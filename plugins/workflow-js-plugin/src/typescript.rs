@@ -64,8 +64,7 @@ pub fn strip_types(file_name: &str, text: &str) -> Result<String, Diagnostic> {
         let rendered = captured
             .0
             .lock()
-            .map(|buffer| String::from_utf8_lossy(&buffer).trim().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|buffer| String::from_utf8_lossy(&buffer).trim().to_owned());
         let code = if matches!(error.code, swc_ts_fast_strip::ErrorCode::InvalidSyntax) {
             "syntax_error"
         } else {

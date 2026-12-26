@@ -273,8 +273,7 @@ fn frame(switcher: &ModelSwitcher, theme: &SwitcherTheme) -> Frame {
         active_index,
         details: switcher
             .active_entry()
-            .map(|entry| detail_items(switcher, entry))
-            .unwrap_or_default(),
+            .map_or_default(|entry| detail_items(switcher, entry)),
         table_columns,
         table_rows,
         table_state: RefCell::new(TableState::new(active_index)),

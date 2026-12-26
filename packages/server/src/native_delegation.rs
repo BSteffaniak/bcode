@@ -102,8 +102,7 @@ impl DelegationReservations {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&parent)
-            .map(|children| children.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|children| children.keys().copied().collect())
     }
 
     /// Record an in-flight reservation for `(parent, child)` until the returned guard drops.
@@ -626,8 +625,7 @@ pub fn inherited_children(state: &ServerState, parent: SessionId) -> Vec<Session
         .lock()
         .ok()
         .and_then(|links| links.get(&parent).cloned())
-        .map(|children| children.into_iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|children| children.into_iter().collect())
 }
 
 /// Forget delegation links for a session that went away.
@@ -1263,13 +1261,12 @@ fn spawn_failure(
 ) -> Failure {
     let kept = worktree
         .filter(|worktree| worktree.created)
-        .map(|worktree| {
+        .map_or_default(|worktree| {
             format!(
                 "; the worktree created for it at {} was kept",
                 worktree.path.display()
             )
-        })
-        .unwrap_or_default();
+        });
     Failure::new(
         if failure.code == crate::session_spawning::ACCOUNT_BUSY {
             ACCOUNT_BUSY

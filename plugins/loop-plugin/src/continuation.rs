@@ -198,16 +198,11 @@ pub fn continuation(
     continues.insert("iterations".into(), (earlier + judged.len() as u64).into());
     continues.insert(
         "evidence".into(),
-        json!(
-            last.map(|output| output.evidence.clone())
-                .unwrap_or_default()
-        ),
+        json!(last.map_or_default(|output| output.evidence.clone())),
     );
     continues.insert(
         "summary".into(),
-        last.map(|output| output.summary.clone())
-            .unwrap_or_default()
-            .into(),
+        last.map_or_default(|output| output.summary.clone()).into(),
     );
     continues.insert(
         "feedback".into(),

@@ -326,8 +326,7 @@ impl ScriptedHost {
             .lock()
             .expect("tools lock")
             .as_ref()
-            .map(|tools| tools.tools.iter().map(|tool| tool.name.clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|tools| tools.tools.iter().map(|tool| tool.name.clone()).collect())
     }
 
     /// The agent profiles the app registered.
@@ -340,8 +339,7 @@ impl ScriptedHost {
             .lock()
             .expect("tools lock")
             .as_ref()
-            .map(|tools| tools.profiles.clone())
-            .unwrap_or_default()
+            .map_or_default(|tools| tools.profiles.clone())
     }
 
     /// Sessions the app's tools are offered to now, in the order they were claimed.
@@ -968,8 +966,7 @@ impl ReviewHost for ScriptedHost {
             .expect("tools lock")
             .as_ref()
             .filter(|tools| tools.claimed.contains(&session_id))
-            .map(|tools| tools.tools.iter().map(|tool| tool.name.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|tools| tools.tools.iter().map(|tool| tool.name.clone()).collect());
         self.turn_tools
             .lock()
             .expect("turn tools lock")
@@ -1479,8 +1476,7 @@ impl Screen {
     pub fn row_text(&self, y: u16) -> String {
         self.buffer
             .row_symbols(y)
-            .map(|row| row.trim_end().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|row| row.trim_end().to_owned())
     }
 
     /// Symbols of the cells of row `y` inside `area`, trailing whitespace removed; empty when

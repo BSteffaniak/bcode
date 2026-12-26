@@ -922,8 +922,7 @@ impl ReviewTools<'_> {
             Self::template(review, config, record.version.origin.template.as_deref()).ok();
         let lint = template
             .as_ref()
-            .map(|template| lint(&record.version, template))
-            .unwrap_or_default();
+            .map_or_default(|template| lint(&record.version, template));
         let mut written = json!({
             "written": true,
             "guide_id": record.version.guide_id,
@@ -1494,8 +1493,7 @@ impl ReviewTools<'_> {
                 Ok(_) => {
                     let lint: Vec<LintItem> = scratch
                         .section(&id)
-                        .map(|section| lint_section(section, &scratch.citations))
-                        .unwrap_or_default();
+                        .map_or_default(|section| lint_section(section, &scratch.citations));
                     json!({
                         "id": id,
                         "citations": numbered_checks(&checks),

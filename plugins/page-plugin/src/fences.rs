@@ -237,7 +237,7 @@ pub fn observe_message(
         let draft = PageDraft {
             page_id: fence.page_id.clone(),
             title: fence.title.clone(),
-            html: fence.html.clone(),
+            html: fence.html,
             assets: Vec::new(),
             policy: policy.clone(),
             owner: PageOwner::Message {
@@ -339,12 +339,11 @@ pub fn pending(request: &FenceResourcesRequest) -> Result<PendingFenceResources,
         .fence_version(&page_id_of(&request.page_id)?, &request.source_digest)
         .map_err(|error| error.to_string())?
         .and_then(|record| record.resources)
-        .map(|resources| PendingFenceResources {
+        .map_or_default(|resources| PendingFenceResources {
             message_sequence: resources.message_sequence,
             urls: resources.pending,
             agent_id: resources.agent_id,
-        })
-        .unwrap_or_default())
+        }))
 }
 
 #[cfg(test)]

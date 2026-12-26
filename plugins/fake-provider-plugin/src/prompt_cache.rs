@@ -649,7 +649,7 @@ fn last_user_text(messages: &[ModelMessage]) -> String {
         .iter()
         .rev()
         .find(|message| message.role == MessageRole::User)
-        .map(|message| {
+        .map_or_default(|message| {
             message
                 .content
                 .iter()
@@ -660,7 +660,6 @@ fn last_user_text(messages: &[ModelMessage]) -> String {
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

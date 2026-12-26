@@ -70,10 +70,7 @@ fn answer(doc: &mut ReviewDocument, cache: &mut BTreeMap<String, SynthFile>, nee
                 *ticket,
                 &ReviewBlobLinesResponse {
                     start_line: request.start_line.max(1),
-                    lines: lines
-                        .get(first..end)
-                        .map(<[String]>::to_vec)
-                        .unwrap_or_default(),
+                    lines: lines.get(first..end).map_or_default(<[String]>::to_vec),
                     total_lines: u32::try_from(lines.len()).expect("fits"),
                     binary: false,
                 },

@@ -221,7 +221,7 @@ const fn field(
 }
 
 fn expr_text(expr: Option<&Expr>) -> String {
-    expr.map(|e| e.source().to_owned()).unwrap_or_default()
+    expr.map_or_default(|e| e.source().to_owned())
 }
 
 /// The editable fields of `step`: the common ones, then the kind's own.
@@ -245,7 +245,7 @@ pub fn step_fields(step: &Step) -> Vec<StepField> {
         field(
             "timeout_ms",
             "Timeout (ms)",
-            step.timeout_ms.map(|t| t.to_string()).unwrap_or_default(),
+            step.timeout_ms.map_or_default(|t| t.to_string()),
             "whole milliseconds",
         ),
     ];
@@ -267,7 +267,7 @@ pub fn step_fields(step: &Step) -> Vec<StepField> {
         StepKind::Sleep(sleep) => fields.push(field(
             "duration_ms",
             "Duration (ms)",
-            sleep.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
+            sleep.duration_ms.map_or_default(|d| d.to_string()),
             "whole milliseconds",
         )),
         StepKind::Wait(wait) => {

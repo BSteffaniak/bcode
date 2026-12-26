@@ -84,8 +84,7 @@ fn usage_with_io(
             report
                 .degraded_reason
                 .as_deref()
-                .map(|reason| format!(" ({reason})"))
-                .unwrap_or_default()
+                .map_or_default(|reason| format!(" ({reason})"))
         )?;
         return Ok(());
     }
@@ -98,8 +97,7 @@ fn usage_with_io(
             );
             let resets = window
                 .resets_at_unix
-                .map(|reset| format!(", resets at Unix {reset}"))
-                .unwrap_or_default();
+                .map_or_default(|reset| format!(", resets at Unix {reset}"));
             writeln!(output, "  {name} {}: {used}{resets}", window.window_id)?;
         }
     }

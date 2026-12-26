@@ -72,8 +72,7 @@ impl std::fmt::Debug for Watchers {
         let roots: Vec<PathBuf> = self
             .watches
             .lock()
-            .map(|watches| watches.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|watches| watches.keys().cloned().collect());
         f.debug_struct("Watchers").field("roots", &roots).finish()
     }
 }

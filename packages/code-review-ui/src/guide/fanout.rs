@@ -704,15 +704,12 @@ pub fn synthesis_prompt(
         .iter()
         .map(|area| format!("{} ({})", area.title, area.status.as_str()))
         .collect();
-    let missing = generation
-        .missing_message()
-        .map(|missing| {
-            format!(
-                "\n\nThe reviewer chose to continue without the rest: {missing}. Say in the \
+    let missing = generation.missing_message().map_or_default(|missing| {
+        format!(
+            "\n\nThe reviewer chose to continue without the rest: {missing}. Say in the \
                  scope section exactly which parts are missing; do not describe them as covered."
-            )
-        })
-        .unwrap_or_default();
+        )
+    });
     let layer_guides: Vec<String> = generation
         .areas
         .iter()

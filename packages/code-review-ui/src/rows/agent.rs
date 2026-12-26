@@ -799,8 +799,7 @@ impl Card<'_> {
                 let mut chars = label.chars();
                 let label = chars
                     .next()
-                    .map(|first| first.to_uppercase().chain(chars).collect::<String>())
-                    .unwrap_or_default();
+                    .map_or_default(|first| first.to_uppercase().chain(chars).collect::<String>());
                 (labelled(&label, keys.of(action)), ItemAction::Agent(action))
             })
             .collect::<Vec<_>>();

@@ -1907,8 +1907,7 @@ mod tests {
     #[test]
     fn committed_question_keeps_focus_and_input_across_acknowledgements() {
         fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
-            let std::task::Poll::Ready(value) = Box::pin(future)
-                .as_mut()
+            let std::task::Poll::Ready(value) = std::pin::pin!(future)
                 .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
             else {
                 panic!("opening a committed question performs no asynchronous work");

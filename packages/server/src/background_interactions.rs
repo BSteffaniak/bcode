@@ -626,8 +626,7 @@ pub async fn settled(
         .await
         .get(&key.interaction_id)
         .and_then(|pending| pending.background.as_ref())
-        .map(|background| background.title.clone())
-        .unwrap_or_default();
+        .map_or_default(|background| background.title.clone());
     report_later(state, session_id, key.clone(), title);
 }
 

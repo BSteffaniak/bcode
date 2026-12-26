@@ -857,15 +857,13 @@ impl ModelCatalog {
     /// Convert all catalog entries for a provider into `ModelInfo` values.
     #[must_use]
     pub fn provider_models_as_model_info(&self, provider_id: &str) -> Vec<ModelInfo> {
-        self.provider(provider_id)
-            .map(|provider| {
-                provider
-                    .models
-                    .values()
-                    .map(model_info_from_catalog_entry)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.provider(provider_id).map_or_default(|provider| {
+            provider
+                .models
+                .values()
+                .map(model_info_from_catalog_entry)
+                .collect()
+        })
     }
 
     /// Convert catalog entries for a provider matching a support target into `ModelInfo` values.
@@ -879,16 +877,14 @@ impl ModelCatalog {
         target: &ModelSupportTarget,
         include_unknown: bool,
     ) -> Vec<ModelInfo> {
-        self.provider(provider_id)
-            .map(|provider| {
-                provider
-                    .models
-                    .values()
-                    .filter(|entry| model_matches_support_target(entry, target, include_unknown))
-                    .map(|entry| model_info_from_catalog_entry_for_target(entry, target))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.provider(provider_id).map_or_default(|provider| {
+            provider
+                .models
+                .values()
+                .filter(|entry| model_matches_support_target(entry, target, include_unknown))
+                .map(|entry| model_info_from_catalog_entry_for_target(entry, target))
+                .collect()
+        })
     }
 
     /// Return fallback model ids matching a support target.
@@ -898,21 +894,19 @@ impl ModelCatalog {
         provider_id: &str,
         target: &ModelSupportTarget,
     ) -> Vec<String> {
-        self.provider(provider_id)
-            .map(|provider| {
-                provider
-                    .fallback_model_ids
-                    .iter()
-                    .filter(|model_id| {
-                        provider
-                            .models
-                            .get(*model_id)
-                            .is_some_and(|entry| model_matches_support_target(entry, target, false))
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.provider(provider_id).map_or_default(|provider| {
+            provider
+                .fallback_model_ids
+                .iter()
+                .filter(|model_id| {
+                    provider
+                        .models
+                        .get(*model_id)
+                        .is_some_and(|entry| model_matches_support_target(entry, target, false))
+                })
+                .cloned()
+                .collect()
+        })
     }
 
     /// Merge discovered models with catalog models resolved for an active serving target.

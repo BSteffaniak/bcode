@@ -416,7 +416,7 @@ fn feature_report(
     report.reliability = metrics.reliability.report(&plan.gates.bootstrap);
     report.detection_delay_ms = metrics.delay.report(&plan.gates.bootstrap);
     report.completeness =
-        (scheduled_pairs > 0).then(|| report.quality.pairs as f64 / scheduled_pairs as f64);
+        (scheduled_pairs > 0).then_some(report.quality.pairs as f64 / scheduled_pairs as f64);
     report.verdict = verdict(&report, &plan.gates, false);
     report
 }

@@ -46,20 +46,17 @@ fn bind_kinds(harness: &Harness, kinds: Vec<ReviewSourceKind>) {
 }
 
 fn lint_codes(answer: &Value) -> Vec<(String, Option<String>)> {
-    answer["lint"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| {
-                    (
-                        item["code"].as_str().unwrap_or_default().to_owned(),
-                        item["section"].as_str().map(str::to_owned),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    answer["lint"].as_array().map_or_default(|items| {
+        items
+            .iter()
+            .map(|item| {
+                (
+                    item["code"].as_str().unwrap_or_default().to_owned(),
+                    item["section"].as_str().map(str::to_owned),
+                )
+            })
+            .collect()
+    })
 }
 
 fn missing(answer: &Value) -> Vec<String> {

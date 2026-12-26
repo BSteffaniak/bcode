@@ -1262,8 +1262,7 @@ impl Panels {
                 .layout
                 .get_mut()
                 .arrangement()
-                .map(|arrangement| arrangement.relocated)
-                .unwrap_or_default();
+                .map_or_default(|arrangement| arrangement.relocated);
             let layout = self.layout.get_mut();
             for id in ids {
                 changed |= layout.reset_size(id).is_ok();

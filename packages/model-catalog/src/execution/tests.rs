@@ -292,11 +292,9 @@ fn provider_listed_models_may_be_attempted_unless_reported_unavailable() {
                             configured_model_id: None,
                             account_reference: None,
                             billing_route: ExecutionBillingRoute::ProviderApi,
-                            readiness: readiness
-                                .map(|readiness| {
-                                    BTreeMap::from([("observed-model".into(), readiness)])
-                                })
-                                .unwrap_or_default(),
+                            readiness: readiness.map_or_default(|readiness| {
+                                BTreeMap::from([("observed-model".into(), readiness)])
+                            }),
                         }],
                         vec![],
                     )

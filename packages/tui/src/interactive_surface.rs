@@ -667,7 +667,7 @@ fn focus_keys(keymap: &BmuxKeyMap) -> String {
         BmuxAction::InteractionFocusActive.id(),
     );
     // The last binding is the one every terminal can send: Ctrl-I is Tab in many.
-    keys.last().map(|key| (*key).to_owned()).unwrap_or_default()
+    keys.last().map_or_default(|key| (*key).to_owned())
 }
 
 impl InteractiveSurfaceState {

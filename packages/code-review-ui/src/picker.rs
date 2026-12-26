@@ -165,8 +165,7 @@ impl Picker {
     pub fn query(&self) -> String {
         self.input
             .as_ref()
-            .map(|input| input.borrow().buffer().text().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|input| input.borrow().buffer().text().to_owned())
     }
 
     /// The items shown.
@@ -186,19 +185,16 @@ impl Picker {
 
     /// Show `message` instead of the items (or clear it).
     pub fn set_message(&mut self, message: Option<PickerMessage>, theme: &ReviewTheme) {
-        self.body = message
-            .as_ref()
-            .map(|message| {
-                vec![Line::from_spans(vec![Span::styled(
-                    message.body.clone(),
-                    if message.error {
-                        theme.error
-                    } else {
-                        theme.muted
-                    },
-                )])]
-            })
-            .unwrap_or_default();
+        self.body = message.as_ref().map_or_default(|message| {
+            vec![Line::from_spans(vec![Span::styled(
+                message.body.clone(),
+                if message.error {
+                    theme.error
+                } else {
+                    theme.muted
+                },
+            )])]
+        });
         self.message = message;
     }
 

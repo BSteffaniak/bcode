@@ -77,17 +77,13 @@ pub(super) fn summary_text(counts: CompareCounts) -> String {
 impl ReviewSurface {
     /// The comparison row's content.
     fn compare_bar_model(&self) -> CompareBar {
-        let pushes: Vec<bool> = self
-            .stack_history
-            .as_ref()
-            .map(|history| {
-                history
-                    .pushes
-                    .iter()
-                    .map(|push| !push.split().0.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pushes: Vec<bool> = self.stack_history.as_ref().map_or_default(|history| {
+            history
+                .pushes
+                .iter()
+                .map(|push| !push.split().0.is_empty())
+                .collect()
+        });
         let len = pushes.len();
         let timeline_mode = self.services.compare_config().timeline;
         let comparing = self.comparing.active();
@@ -203,8 +199,7 @@ impl ReviewSurface {
         let counts = self.compare_counts();
         let when = self.baseline_labels()[0]
             .strip_prefix("you last looked · ")
-            .map(|ago| format!(" {ago}"))
-            .unwrap_or_default();
+            .map_or_default(|ago| format!(" {ago}"));
         let (one, many) = if counts.others == 0 {
             ("pull request changed", "pull requests changed")
         } else {

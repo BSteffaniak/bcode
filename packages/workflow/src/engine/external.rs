@@ -180,10 +180,7 @@ pub async fn spawn_tasks(
             input,
             state: TaskState::pending(Value::Null),
             memos: std::collections::BTreeMap::new(),
-            effect: registered
-                .as_ref()
-                .map(|kind| kind.effect())
-                .unwrap_or_default(),
+            effect: registered.as_ref().map_or_default(|kind| kind.effect()),
             effect_open: None,
             retry: task.retry.or_else(|| owned.run.policy.retry.clone()),
             attempt: 0,

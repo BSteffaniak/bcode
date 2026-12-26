@@ -445,6 +445,25 @@ impl CatalogUpdateShared {
     }
 }
 
+#[derive(Debug)]
+enum CatalogFlushError {
+    BeforeCommit(crate::db::SessionDbError),
+    AfterCommit(crate::db::SessionDbError),
+}
+
+impl std::fmt::Display for CatalogFlushError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeCommit(error) => {
+                write!(formatter, "catalog flush failed before commit: {error}")
+            }
+            Self::AfterCommit(error) => {
+                write!(formatter, "catalog close failed after commit: {error}")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,24 +497,5 @@ mod tests {
             std::fs::read(root).expect("unchanged fixture"),
             b"preserve existing data"
         );
-    }
-}
-
-#[derive(Debug)]
-enum CatalogFlushError {
-    BeforeCommit(crate::db::SessionDbError),
-    AfterCommit(crate::db::SessionDbError),
-}
-
-impl std::fmt::Display for CatalogFlushError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BeforeCommit(error) => {
-                write!(formatter, "catalog flush failed before commit: {error}")
-            }
-            Self::AfterCommit(error) => {
-                write!(formatter, "catalog close failed after commit: {error}")
-            }
-        }
     }
 }

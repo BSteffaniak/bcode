@@ -371,7 +371,7 @@ impl Tracker {
                 .work
                 .values()
                 .find(|work| &work.id == work_id)
-                .map(|work| {
+                .map_or_default(|work| {
                     let mut references = Vec::new();
                     if let Some(run) = &work.run {
                         references.push(format!("claude-run:{run}"));
@@ -381,8 +381,7 @@ impl Tracker {
                         references.push(format!("claude-tool:{tool}"));
                     }
                     references
-                })
-                .unwrap_or_default(),
+                }),
             Execution::Continuation {
                 continuation_id, ..
             } => self

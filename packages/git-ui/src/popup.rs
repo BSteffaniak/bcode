@@ -162,8 +162,7 @@ impl Menu {
     pub fn query(&self) -> String {
         self.filter
             .as_ref()
-            .map(|filter| filter.borrow().buffer().text().to_lowercase())
-            .unwrap_or_default()
+            .map_or_default(|filter| filter.borrow().buffer().text().to_lowercase())
     }
 
     /// Indices of items matching the filter (all words, any order).
@@ -347,8 +346,7 @@ impl Prompt {
     pub fn description(&self) -> String {
         self.body
             .as_ref()
-            .map(|body| body.borrow().buffer().text().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|body| body.borrow().buffer().text().to_owned())
     }
 
     /// The field that receives typing.

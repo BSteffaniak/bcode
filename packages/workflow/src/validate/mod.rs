@@ -80,8 +80,7 @@ impl Scope {
         Self::with(
             scope
                 .as_object()
-                .map(|entries| entries.keys().cloned().collect::<Vec<_>>())
-                .unwrap_or_default(),
+                .map_or_default(|entries| entries.keys().cloned().collect::<Vec<_>>()),
         )
     }
 

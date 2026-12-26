@@ -323,8 +323,7 @@ fn location(request: WorkRequest<'_>) -> String {
                 worktree
                     .branch
                     .as_deref()
-                    .map(|branch| format!(" (branch {branch})"))
-                    .unwrap_or_default(),
+                    .map_or_default(|branch| format!(" (branch {branch})")),
                 worktree.repository.display()
             )
         },

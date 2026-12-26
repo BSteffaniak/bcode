@@ -506,16 +506,16 @@ fn viewed_state_is_right_on_the_first_frame() {
                 path: old_path.clone(),
                 old_oid: identity.old_oid.clone(),
                 new_oid: identity.new_oid.clone(),
-                patch_id: patch.clone(),
+                patch_id: patch,
             });
         } else if !modified && patch.is_some() && identity.old_oid != identity.new_oid {
             modified = true;
             // Marked at other blobs with the same changes (before a rebase).
             marks.push(bcode_code_review_models::ViewedMark {
-                path: identity.path.clone(),
+                path: identity.path,
                 old_oid: Some("0".repeat(40)),
                 new_oid: Some("1".repeat(40)),
-                patch_id: patch.clone(),
+                patch_id: patch,
             });
         }
     }

@@ -48,8 +48,7 @@ fn members(graph: &RunGraph, cluster: &str) -> Vec<String> {
         .clusters
         .iter()
         .find(|candidate| candidate.key.as_str() == cluster)
-        .map(|cluster| cluster.members.iter().map(ToString::to_string).collect())
-        .unwrap_or_default()
+        .map_or_default(|cluster| cluster.members.iter().map(ToString::to_string).collect())
 }
 
 async fn graph(engine: &Engine, run: &RunId) -> RunGraph {

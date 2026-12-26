@@ -179,8 +179,7 @@ fn text(value: &Value) -> Option<String> {
 fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
     connection["nodes"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .map_or_default(Vec::as_slice)
         .iter()
 }
 
@@ -783,11 +782,7 @@ const fn verdict_label(verdict: ReviewVerdict) -> &'static str {
 
 /// The draft of `request`, failing when comments cannot be placed and may not go into the body.
 fn checked_draft(request: &ReviewSubmitRequest) -> Result<ReviewDraft, ReviewSourceError> {
-    let draft = request
-        .bundle
-        .as_ref()
-        .map(review_draft)
-        .unwrap_or_default();
+    let draft = request.bundle.as_ref().map_or_default(review_draft);
     if !request.unplaced_into_body && !draft.unplaced.is_empty() {
         return Err(ReviewSourceError::InvalidRequest(format!(
             "{} comment{} cannot be placed on the diff: {}",
@@ -807,11 +802,7 @@ pub fn preview_review(
         std::path::Path::new(&request.pull.repo_path),
         request.pull.repository.as_deref(),
     )?;
-    let draft = request
-        .bundle
-        .as_ref()
-        .map(review_draft)
-        .unwrap_or_default();
+    let draft = request.bundle.as_ref().map_or_default(review_draft);
     let body = review_body(&request.body, &draft, request.unplaced_into_body);
     let mut out = String::new();
     let _ = writeln!(

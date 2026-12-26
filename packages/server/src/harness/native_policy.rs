@@ -85,8 +85,7 @@ impl NativeApprovals {
             .lock()
             .ok()
             .and_then(|mut pending| pending.remove(&session))
-            .map(|approvals| approvals.into_values().collect())
-            .unwrap_or_default()
+            .map_or_default(|approvals| approvals.into_values().collect())
     }
 }
 

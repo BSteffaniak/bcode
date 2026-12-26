@@ -1995,8 +1995,7 @@ impl SurfaceState {
             .semantic
             .snapshot()
             .filter(|snapshot| snapshot.execution_lifecycle.session_id.is_some())
-            .map(|snapshot| snapshot.execution_lifecycle.summary())
-            .unwrap_or_default();
+            .map_or_default(|snapshot| snapshot.execution_lifecycle.summary());
         if !self.transcript.history_unavailable() {
             return lifecycle;
         }
@@ -2139,15 +2138,14 @@ impl SurfaceState {
         let layout = root.layout(constraints, &mut LayoutCx::new());
         let region = layout
             .find_logical_rect(&LayoutId::new(TRANSCRIPT_REGION))
-            .map(|rect| {
+            .map_or_default(|rect| {
                 Rect::new(
                     u16::try_from(rect.x).unwrap_or(0),
                     u16::try_from(rect.y).unwrap_or(0),
                     u16::try_from(rect.width).unwrap_or(0),
                     u16::try_from(rect.height).unwrap_or(0),
                 )
-            })
-            .unwrap_or_default();
+            });
         let result = f(self, &root, &layout, region);
         drop(root);
         self.composer = editor.into_inner();

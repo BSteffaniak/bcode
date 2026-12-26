@@ -104,8 +104,7 @@ fn object_instance(root: &Value, schema: &Value, strict: bool, depth: usize) -> 
     let required = schema
         .get("required")
         .and_then(Value::as_array)
-        .map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>());
     let mut object = Map::new();
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (key, property) in properties {

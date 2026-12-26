@@ -618,21 +618,15 @@ struct TranscriptOrder(BTreeMap<String, usize>);
 
 impl TranscriptOrder {
     fn of(panel: &SessionPanel) -> Self {
-        Self(
-            panel
-                .snapshot
-                .as_ref()
-                .map(|snapshot| {
-                    snapshot
-                        .transcript
-                        .items
-                        .iter()
-                        .enumerate()
-                        .map(|(index, item)| (item.id.get().to_owned(), index))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        )
+        Self(panel.snapshot.as_ref().map_or_default(|snapshot| {
+            snapshot
+                .transcript
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.id.get().to_owned(), index))
+                .collect()
+        }))
     }
 
     fn rank(&self, content: &str) -> Option<(usize, u32)> {
@@ -2775,8 +2769,7 @@ impl<H: Host> Atlas<H> {
         let expanded = self
             .painted
             .as_ref()
-            .map(|painted| painted.expanded.clone())
-            .unwrap_or_default();
+            .map_or_default(|painted| painted.expanded.clone());
         let context = PlaneInputContext::new(&self.index)
             .expanded(&expanded)
             .selected(selected);

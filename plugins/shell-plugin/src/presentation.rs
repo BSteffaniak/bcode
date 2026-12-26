@@ -319,14 +319,14 @@ fn island(
         return None;
     }
     let mut end = None;
-    for index in first..=last {
-        let Provenance::Source { id, range } = &document.fragments[index].provenance else {
+    for (offset, fragment) in document.fragments[first..=last].iter().enumerate() {
+        let Provenance::Source { id, range } = &fragment.provenance else {
             return None;
         };
         if *id != parent || end.is_some_and(|end| end != range.start) {
             return None;
         }
-        if index == first && range.start > encoded.start {
+        if offset == 0 && range.start > encoded.start {
             return None;
         }
         end = Some(range.end);

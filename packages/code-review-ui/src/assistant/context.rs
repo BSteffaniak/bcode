@@ -1002,8 +1002,7 @@ fn stack_lines(review: &ReviewView, lines: &mut Vec<String>) {
                 .layers
                 .iter()
                 .position(|number| *number == current)
-                .map(|index| format!(" ({}/{})", index + 1, stack.layers.len()))
-                .unwrap_or_default();
+                .map_or_default(|index| format!(" ({}/{})", index + 1, stack.layers.len()));
             let _ = write!(line, "  current=#{current}{position}");
         }
         let _ = write!(line, "  view={}", stack.view);

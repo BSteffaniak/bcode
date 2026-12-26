@@ -3888,8 +3888,7 @@ fn system_blocks(request: &ModelTurnRequest) -> Vec<SystemContentBlock> {
         .system_prompt
         .as_ref()
         .filter(|prompt| !prompt.trim().is_empty())
-        .map(|prompt| vec![SystemContentBlock::Text(prompt.clone())])
-        .unwrap_or_default();
+        .map_or_default(|prompt| vec![SystemContentBlock::Text(prompt.clone())]);
     if request.prompt_cache.cache_system_prompt && !system.is_empty() {
         system.push(SystemContentBlock::CachePoint(default_cache_point()));
     }
@@ -4339,16 +4338,10 @@ impl Settings {
         let resolved = config
             .as_ref()
             .map(bcode_config::BcodeConfig::resolved_model_selection);
-        let request_settings = request_context
-            .map(|context| context.settings.clone())
-            .unwrap_or_default();
-        let request_env = request_context
-            .map(|context| context.env.clone())
-            .unwrap_or_default();
+        let request_settings = request_context.map_or_default(|context| context.settings.clone());
+        let request_env = request_context.map_or_default(|context| context.env.clone());
         let request_auth = request_context.and_then(|context| context.auth.as_ref());
-        let request_auth_attributes = request_auth
-            .map(|auth| auth.attributes.clone())
-            .unwrap_or_default();
+        let request_auth_attributes = request_auth.map_or_default(|auth| auth.attributes.clone());
         let vault_backed_auth = request_auth
             .and_then(|auth| auth.backend.as_deref())
             .or_else(|| {
@@ -4361,18 +4354,15 @@ impl Settings {
                 })
             })
             .is_some_and(|backend| backend == "sshenv");
-        let request_auth_credentials = request_auth
-            .map(|auth| {
-                auth.credentials
-                    .iter()
-                    .map(|(key, credential)| (key.clone(), credential.value.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
+        let request_auth_credentials = request_auth.map_or_default(|auth| {
+            auth.credentials
+                .iter()
+                .map(|(key, credential)| (key.clone(), credential.value.clone()))
+                .collect::<BTreeMap<_, _>>()
+        });
         let profile_settings = resolved
             .as_ref()
-            .map(|selection| selection.settings.clone())
-            .unwrap_or_default();
+            .map_or_default(|selection| selection.settings.clone());
         let auth_settings = config
             .as_ref()
             .and_then(|config| {
@@ -4381,8 +4371,7 @@ impl Settings {
                     .and_then(|selection| selection.auth_profile.as_ref())
                     .and_then(|auth_profile| config.auth.profiles.get(auth_profile))
             })
-            .map(|auth| auth.settings.clone())
-            .unwrap_or_default();
+            .map_or_default(|auth| auth.settings.clone());
         let value = |keys: &[&str]| {
             first_nonempty(
                 keys.iter()
@@ -5589,13 +5578,11 @@ fn store_discovery(
         let mut unsupported_streaming_tool_models = cache
             .entries
             .get(&key)
-            .map(|cached| cached.unsupported_streaming_tool_models.clone())
-            .unwrap_or_default();
+            .map_or_default(|cached| cached.unsupported_streaming_tool_models.clone());
         let mut unsupported_prompt_cache_models = cache
             .entries
             .get(&key)
-            .map(|cached| cached.unsupported_prompt_cache_models.clone())
-            .unwrap_or_default();
+            .map_or_default(|cached| cached.unsupported_prompt_cache_models.clone());
         unsupported_streaming_tool_models
             .extend(cache.compatibility.unsupported_streaming_for(&key));
         unsupported_prompt_cache_models
@@ -5688,28 +5675,26 @@ impl PersistedCompatibilityCache {
         self.entries
             .iter()
             .find(|entry| &entry.key == key)
-            .map(|entry| {
+            .map_or_default(|entry| {
                 entry
                     .unsupported_streaming_tool_models
                     .keys()
                     .cloned()
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn unsupported_prompt_cache_for(&self, key: &DiscoveryCacheKey) -> BTreeSet<String> {
         self.entries
             .iter()
             .find(|entry| &entry.key == key)
-            .map(|entry| {
+            .map_or_default(|entry| {
                 entry
                     .unsupported_prompt_cache_models
                     .keys()
                     .cloned()
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn mark_streaming_tool_unsupported(

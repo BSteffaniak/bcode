@@ -247,16 +247,14 @@ impl ReviewDocument {
             view: comparison.view,
             changed_files,
             unchanged_files,
-            dropped: delta
-                .map(|delta| {
-                    delta
-                        .files
-                        .iter()
-                        .filter(|file| file.since == FileSince::Dropped)
-                        .map(|file| file.path.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
+            dropped: delta.map_or_default(|delta| {
+                delta
+                    .files
+                    .iter()
+                    .filter(|file| file.since == FileSince::Dropped)
+                    .map(|file| file.path.clone())
+                    .collect()
+            }),
             added,
             removed,
             files_shown: self.compare_files_shown.contains(&group.source.source_id),
@@ -444,9 +442,7 @@ impl ReviewDocument {
             AttributionState::Loaded(attribution) => Some(attribution),
             _ => None,
         };
-        let layers = attribution
-            .map(super::review::Attribution::layers)
-            .unwrap_or_default();
+        let layers = attribution.map_or_default(super::review::Attribution::layers);
         let group = &self.groups[state.group];
         let mut items = vec![ReviewItem::FileHeader(FileHeaderItem {
             file: key.clone(),

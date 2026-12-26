@@ -292,8 +292,7 @@ impl Inbox {
     fn drain(&self) -> Vec<WizardMessage> {
         self.0
             .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default()
+            .map_or_default(|mut queue| std::mem::take(&mut *queue))
     }
 }
 

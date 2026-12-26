@@ -781,8 +781,7 @@ impl BmuxApp {
         let declarations = self
             .plugin_presentation
             .as_deref()
-            .map(crate::plugin_tui::PluginTuiPresentation::presentation_declarations)
-            .unwrap_or_default();
+            .map_or_default(crate::plugin_tui::PluginTuiPresentation::presentation_declarations);
         if declarations == self.plugin_presentation_declarations {
             return false;
         }
@@ -838,10 +837,7 @@ impl BmuxApp {
 
     /// Advance renderer-neutral live text presentation and adapt any visible changes.
     pub fn advance_streaming_presentation(&mut self, now: Instant) -> bool {
-        if !self.session_view.advance_streaming_presentation(now) {
-            return false;
-        }
-        true
+        self.session_view.advance_streaming_presentation(now)
     }
 
     /// Return the current session title, if known.

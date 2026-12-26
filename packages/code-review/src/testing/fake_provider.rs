@@ -241,16 +241,13 @@ impl FakeConversation {
 impl FakeProvider {
     /// The conversation operations it serves.
     fn conversation_capabilities(&self) -> bcode_code_review_models::ConversationCapabilities {
-        self.conversation
-            .as_ref()
-            .map(|conversation| {
-                conversation
-                    .lock()
-                    .expect("conversation lock")
-                    .capabilities
-                    .clone()
-            })
-            .unwrap_or_default()
+        self.conversation.as_ref().map_or_default(|conversation| {
+            conversation
+                .lock()
+                .expect("conversation lock")
+                .capabilities
+                .clone()
+        })
     }
 
     /// Serve pull request conversations with `capabilities` (each pull request starts with an

@@ -235,8 +235,7 @@ pub async fn prepare_selected_presentation(
         let appearance = SavedAppearance::load();
         let visual = config
             .as_ref()
-            .map(|config| config.tui.visual_adapters.clone())
-            .unwrap_or_default();
+            .map_or_default(|config| config.tui.visual_adapters.clone());
         let presentation =
             super::plugin_tui::PluginTuiPresentation::with_selected_frontend_deployments(
                 startup.runtime,
@@ -347,9 +346,7 @@ fn load_presentation(static_plugins: &[bcode_plugin::StaticBundledPlugin]) -> Pr
                 bcode_plugin::static_bundled_default_plugin_ids(static_plugins).unwrap_or_default();
             bcode_config::plugin_selection_with_default_plugin_ids(config, &ids)
         });
-    let visual = presentation_config
-        .map(|config| config.tui.visual_adapters.clone())
-        .unwrap_or_default();
+    let visual = presentation_config.map_or_default(|config| config.tui.visual_adapters.clone());
     let presentation = super::plugin_tui::load_default_presentation_with_static_bundled(
         &selection,
         visual,

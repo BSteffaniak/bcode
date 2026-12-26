@@ -198,8 +198,7 @@ fn report(
             worktree
                 .branch
                 .as_deref()
-                .map(|branch| format!(" on branch {branch}"))
-                .unwrap_or_default(),
+                .map_or_default(|branch| format!(" on branch {branch}")),
             worktree.repository.display()
         );
     }

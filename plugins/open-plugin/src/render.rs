@@ -222,8 +222,7 @@ pub fn print_lines(document: &bmux_html::Document, width: u16, styled: bool) -> 
     }
     terminal
         .retained_buffer()
-        .map(|buffer| buffer_lines(buffer, area))
-        .unwrap_or_default()
+        .map_or_default(|buffer| buffer_lines(buffer, area))
 }
 
 /// The text of a page for builds without the page engine: its title and visible text, cut off

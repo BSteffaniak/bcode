@@ -64,9 +64,7 @@ fn manifest_defaults() -> Result<AgentDefaultsManifestExtension, toml::de::Error
 /// `build` profile. An unparsable manifest yields an empty map.
 #[must_use]
 pub fn withheld_tools() -> BTreeMap<String, String> {
-    manifest_defaults()
-        .map(|defaults| defaults.withheld_tools)
-        .unwrap_or_default()
+    manifest_defaults().map_or_default(|defaults| defaults.withheld_tools)
 }
 
 /// Built-in default agent policy, including the plugin-owned default tool selection.
@@ -354,9 +352,7 @@ fn enabled_tools_from_available_metadata(
 }
 
 fn load_tools_config() -> bcode_config::ToolsConfig {
-    bcode_config::load_config()
-        .map(|config| config.tools)
-        .unwrap_or_default()
+    bcode_config::load_config().map_or_default(|config| config.tools)
 }
 
 fn apply_tool_selection(

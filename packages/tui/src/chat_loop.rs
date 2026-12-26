@@ -645,15 +645,14 @@ impl ChatLoopState {
         let preview_inputs = chat
             .app
             .resolve_theme_selection_cached(&theme_name)
-            .map(
+            .map_or_default(
                 |theme| super::streaming_configurator::StreamingPreviewInputs {
                     structure: super::transcript_v2_host::render_config::app_structure_config(
                         &chat.app, &theme,
                     ),
                     theme: std::sync::Arc::new(theme),
                 },
-            )
-            .unwrap_or_default();
+            );
         self.streaming_configurator = Some(
             super::streaming_configurator::StreamingConfiguratorState::new(
                 Instant::now(),
@@ -5761,8 +5760,7 @@ fn apply_submit_message_result(
                 let directory = chat
                     .app
                     .working_directory()
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_default();
+                    .map_or_default(std::path::Path::to_path_buf);
                 if attempts <= MAX_NATIVE_RESENDS
                     && resend_retained_native(chat, &submission_id.0, &directory)
                 {
@@ -8284,7 +8282,7 @@ mod scheduler_tests {
             chat.app.stage_submission();
             let identity = chat.app.pending_submissions().last().unwrap().id().clone();
             let request = managed_test_request(&chat, &identity.0);
-            let retained = request.managed.clone().unwrap();
+            let retained = request.managed.unwrap();
             chat.app
                 .managed_composer
                 .requests

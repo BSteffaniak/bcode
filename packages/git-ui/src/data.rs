@@ -575,23 +575,20 @@ pub fn load_main(repo: &Repository, request: MainRequest, cx: &PresentContext) -
 
 /// Rows describing the pull request of branch `revision`, when it has one.
 fn pull_request_rows(revision: &str, cx: &PresentContext) -> Vec<DiffRow> {
-    cx.branches
-        .pull(revision)
-        .map(|pull| {
-            vec![
-                DiffRow::info(Line::from_spans(
-                    std::iter::once(Span::styled("Pull request ", cx.theme.muted))
-                        .chain(crate::pulls::summary(pull, &cx.theme))
-                        .collect::<Vec<_>>(),
-                )),
-                DiffRow::info(Line::from_spans(vec![Span::styled(
-                    pull.url.clone(),
-                    cx.theme.muted,
-                )])),
-                DiffRow::info(Line::new()),
-            ]
-        })
-        .unwrap_or_default()
+    cx.branches.pull(revision).map_or_default(|pull| {
+        vec![
+            DiffRow::info(Line::from_spans(
+                std::iter::once(Span::styled("Pull request ", cx.theme.muted))
+                    .chain(crate::pulls::summary(pull, &cx.theme))
+                    .collect::<Vec<_>>(),
+            )),
+            DiffRow::info(Line::from_spans(vec![Span::styled(
+                pull.url.clone(),
+                cx.theme.muted,
+            )])),
+            DiffRow::info(Line::new()),
+        ]
+    })
 }
 
 fn path_filter(path: Option<&String>) -> Vec<&str> {

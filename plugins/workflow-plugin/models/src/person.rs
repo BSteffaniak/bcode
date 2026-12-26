@@ -25,7 +25,7 @@ pub fn person_request(item: &AttentionItem) -> Option<PersonRequest> {
         id: item.id.clone(),
         source_id: item.source_id().to_owned(),
         kind,
-        session_id: item.session_id.map(|id| id.to_string()).unwrap_or_default(),
+        session_id: item.session_id.map_or_default(|id| id.to_string()),
         summary: item.summary.clone(),
         can_remember: item.allows(AttentionAction::ApproveAndRemember),
         commands: item.commands(),

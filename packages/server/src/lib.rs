@@ -8597,16 +8597,13 @@ async fn handle_core_runtime_request(
             send_response(writer, request_id, response).await
         }
         CoreRuntimeRequest::JudgementSetupValidate { selection_json } => {
-            let available = if selection_json.len() <= 1024 {
-                match serde_json::from_str::<bcode_model::judgement::SetupSelection>(
+            let available = selection_json.len() <= 1024
+                && match serde_json::from_str::<bcode_model::judgement::SetupSelection>(
                     &selection_json,
                 ) {
                     Ok(selection) => judgement::validate_setup_selection(state, &selection).await,
                     Err(_) => false,
-                }
-            } else {
-                false
-            };
+                };
             send_response(
                 writer,
                 request_id,
@@ -28866,8 +28863,7 @@ fn provider_invocation_service_routes(
                 .iter()
                 .find(|service| service.interface_id == bcode_model::contract::INTERFACE_ID_STR)
         })
-        .map(|service| service.invocation_operations.clone())
-        .unwrap_or_default();
+        .map_or_default(|service| service.invocation_operations.clone());
     if operations.is_empty()
         || operations.len() > MAX_INVOCATION_SERVICE_OPERATIONS
         || operations.iter().any(|operation| {
@@ -35408,8 +35404,7 @@ async fn append_trace_event_inner(
 fn current_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
+        .map_or_default(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn unix_timestamp() -> u64 {
@@ -36373,15 +36368,12 @@ async fn append_model_usage_event(
     usage: SessionTokenUsage,
     attempt: Option<&ModelRequestAttempt>,
 ) -> Result<(), String> {
-    let cost = attempt
-        .and_then(|attempt| attempt.pricing.as_ref())
-        .map_or_else(
-            || bcode_session_models::SessionCostEstimate::Unavailable {
-                reason:
-                    bcode_session_models::SessionCostUnavailableReason::RequestPricingUnavailable,
-            },
-            |pricing| bcode_model_catalog::price_usage_with_tariff(&usage, pricing),
-        );
+    let cost = attempt.and_then(|attempt| attempt.pricing.as_ref()).map_or(
+        bcode_session_models::SessionCostEstimate::Unavailable {
+            reason: bcode_session_models::SessionCostUnavailableReason::RequestPricingUnavailable,
+        },
+        |pricing| bcode_model_catalog::price_usage_with_tariff(&usage, pricing),
+    );
     trace_session_cost_estimate(Some(&cost));
     let event = state
         .sessions
@@ -40833,9 +40825,8 @@ mod tests {
         let manifest_path =
             bcode_session::db::session_dir_path(root.path(), session_id).join("manifest.json");
         let manifest_before = fs::read(&manifest_path).expect("manifest before");
-        let trace_files_before = std::fs::read_dir(trace_root.path())
-            .map(std::iter::Iterator::count)
-            .unwrap_or_default();
+        let trace_files_before =
+            std::fs::read_dir(trace_root.path()).map_or_default(std::iter::Iterator::count);
 
         for sequence in 1..=10_000 {
             let envelope = bcode_session_models::ToolContributionEnvelope::new(
@@ -40889,9 +40880,7 @@ mod tests {
             manifest_before
         );
         assert_eq!(
-            std::fs::read_dir(trace_root.path())
-                .map(std::iter::Iterator::count)
-                .unwrap_or_default(),
+            std::fs::read_dir(trace_root.path()).map_or_default(std::iter::Iterator::count),
             trace_files_before
         );
         assert!(

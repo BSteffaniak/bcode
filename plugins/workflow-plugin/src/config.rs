@@ -155,17 +155,15 @@ const UI_SCOPE_PREFIX: &str = "workflows.";
 #[must_use]
 pub fn ui_keymap_overrides()
 -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
-    bcode_config::load_config()
-        .map(|config| {
-            config
-                .tui
-                .keybindings
-                .scopes
-                .into_iter()
-                .filter(|(scope, _)| scope.starts_with(UI_SCOPE_PREFIX))
-                .collect()
-        })
-        .unwrap_or_default()
+    bcode_config::load_config().map_or_default(|config| {
+        config
+            .tui
+            .keybindings
+            .scopes
+            .into_iter()
+            .filter(|(scope, _)| scope.starts_with(UI_SCOPE_PREFIX))
+            .collect()
+    })
 }
 
 #[cfg(test)]

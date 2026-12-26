@@ -703,18 +703,16 @@ impl BridgeRewriter for TextTokens {
         let tail = match element.name.as_str() {
             CITE => element
                 .attribute("ref")
-                .map(|id| format!(" [[{}]]", escape_text(id)))
-                .unwrap_or_default(),
+                .map_or_default(|id| format!(" [[{}]]", escape_text(id))),
             FILE => element
                 .attribute("path")
                 .or_else(|| element.attribute("file"))
-                .map(|path| {
+                .map_or_default(|path| {
                     let line = element.attribute("line").and_then(parse_line);
                     escape_text(
                         &line.map_or_else(|| path.to_owned(), |line| format!("{path}:{line}")),
                     )
-                })
-                .unwrap_or_default(),
+                }),
             SECTION => return Some("<div>".to_owned()),
             _ => return None,
         };

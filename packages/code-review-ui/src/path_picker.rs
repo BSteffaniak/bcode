@@ -459,8 +459,7 @@ impl PathPicker {
         let messages = self
             .inbox
             .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default();
+            .map_or_default(|mut queue| std::mem::take(&mut *queue));
         let mut changed = !messages.is_empty();
         for message in messages {
             self.apply(message);
@@ -1595,8 +1594,7 @@ impl PathPicker {
     ) -> TreeViewItem {
         let selector = self
             .selector(exclude, index)
-            .map(ToString::to_string)
-            .unwrap_or_default();
+            .map_or_default(ToString::to_string);
         let count = self
             .counts
             .as_ref()

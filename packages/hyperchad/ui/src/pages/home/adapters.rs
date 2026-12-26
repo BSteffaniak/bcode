@@ -242,10 +242,7 @@ fn extracted_text_panel(text: &str, source_truncated: Option<bool>) -> Container
     let (text, display_truncated) = text
         .char_indices()
         .nth(MAX_EXTRACTED_TEXT_CHARS)
-        .map_or_else(
-            || (text, false),
-            |(byte_index, _)| (&text[..byte_index], true),
-        );
+        .map_or((text, false), |(byte_index, _)| (&text[..byte_index], true));
     container! {
         div border-top=((1, surface::BORDER)) margin-top=((space::SM)) padding-top=((space::SM)) {
             div color=(color::TEXT) font-size=((typeface::LABEL)) white-space="preserve-wrap" { (text) }
@@ -343,10 +340,9 @@ fn file_content_panel(path: &str, contents: &str) -> Containers {
     let (contents, display_truncated) = contents
         .char_indices()
         .nth(MAX_FILE_CONTENT_CHARS)
-        .map_or_else(
-            || (contents, false),
-            |(byte_index, _)| (&contents[..byte_index], true),
-        );
+        .map_or((contents, false), |(byte_index, _)| {
+            (&contents[..byte_index], true)
+        });
     let language = source_language(path);
     let rendered = language.map(|language| {
         let fence = markdown_code_fence(contents);
@@ -474,10 +470,9 @@ pub(super) fn render_filesystem_image_result(
 const MAX_DIFF_SIDE_CHARS: usize = 16_000;
 
 fn bounded_diff_side(text: &str) -> (&str, bool) {
-    text.char_indices().nth(MAX_DIFF_SIDE_CHARS).map_or_else(
-        || (text, false),
-        |(byte_index, _)| (&text[..byte_index], true),
-    )
+    text.char_indices()
+        .nth(MAX_DIFF_SIDE_CHARS)
+        .map_or((text, false), |(byte_index, _)| (&text[..byte_index], true))
 }
 
 fn line_range(start_line: Option<u64>, text: &str) -> Option<String> {
@@ -869,10 +864,9 @@ fn shell_output_panel(label: &str, output: &str, source_truncated: bool) -> Cont
     let (output, display_truncated) = output
         .char_indices()
         .nth(MAX_SHELL_OUTPUT_CHARS)
-        .map_or_else(
-            || (output, false),
-            |(byte_index, _)| (&output[..byte_index], true),
-        );
+        .map_or((output, false), |(byte_index, _)| {
+            (&output[..byte_index], true)
+        });
     container! {
         details open=true margin-top=((space::SM)) {
             summary color=(color::MUTED) font-size=((typeface::DETAIL)) { (label) }
@@ -1456,10 +1450,10 @@ pub(super) fn render_filesystem_change(
 const MAX_VIM_DIFF_CHARS: usize = 32_000;
 
 fn vim_diff_panel(diff: &str, source_truncated: bool) -> Containers {
-    let (diff, display_truncated) = diff.char_indices().nth(MAX_VIM_DIFF_CHARS).map_or_else(
-        || (diff, false),
-        |(byte_index, _)| (&diff[..byte_index], true),
-    );
+    let (diff, display_truncated) = diff
+        .char_indices()
+        .nth(MAX_VIM_DIFF_CHARS)
+        .map_or((diff, false), |(byte_index, _)| (&diff[..byte_index], true));
     container! {
         details open=true margin-top=((space::SM)) {
             summary color=(color::INFO) font-size=((typeface::DETAIL)) { "diff" }
@@ -1799,10 +1793,12 @@ const MAX_JSON_PANEL_CHARS: usize = 32_000;
 
 pub(super) fn json_panel(title: &str, value: &serde_json::Value) -> Containers {
     let json = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    let (json, truncated) = json.char_indices().nth(MAX_JSON_PANEL_CHARS).map_or_else(
-        || (json.as_str(), false),
-        |(byte_index, _)| (&json[..byte_index], true),
-    );
+    let (json, truncated) = json
+        .char_indices()
+        .nth(MAX_JSON_PANEL_CHARS)
+        .map_or((json.as_str(), false), |(byte_index, _)| {
+            (&json[..byte_index], true)
+        });
     container! {
         details margin-top=((space::SM)) {
             summary color=(color::MUTED) { (title) }

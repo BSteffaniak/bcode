@@ -1017,8 +1017,7 @@ fn apply_visual(
     let style = lines
         .get(first)
         .and_then(|line| line.spans.first())
-        .map(|span| span.style)
-        .unwrap_or_default();
+        .map_or_default(|span| span.style);
     let (start, notice) = match &accepted.visual {
         MarkdownVisual::Image(_) | MarkdownVisual::Page(_) => (prefix, Vec::new()),
         MarkdownVisual::Notice(text) => {

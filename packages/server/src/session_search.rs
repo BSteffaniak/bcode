@@ -1591,9 +1591,7 @@ async fn ingest_session_tail(
             // session is indexed once the provider recovers, without a hot loop.
             Some((plugin_id, provider_state, reason)) => Err(IngestionError::retryable(format!(
                 "session-search provider {plugin_id} is {provider_state:?}{}",
-                reason
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default()
+                reason.map_or_default(|reason| format!(": {reason}"))
             ))),
             None => Ok(()),
         };

@@ -78,7 +78,7 @@ pub struct RankingMetrics {
     pub admission_score: f64,
 }
 fn ratio(numerator: usize, denominator: usize) -> Option<f64> {
-    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+    (denominator > 0).then_some(numerator as f64 / denominator as f64)
 }
 fn gain(value: f64) -> f64 {
     value.exp2() - 1.0

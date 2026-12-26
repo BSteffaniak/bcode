@@ -44,104 +44,6 @@ fn raises_approval(observations: &[HarnessObservation]) -> bool {
     })
 }
 
-#[cfg(test)]
-mod recovery_lifetime_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn recovery_lifetime_requires_exact_released_identity_not_fingerprint() {
-        let root = tempfile::tempdir().unwrap();
-        let sessions_root = tempfile::tempdir().unwrap();
-        let sessions = crate::SessionManager::persistent(sessions_root.path()).unwrap();
-        let mut state = crate::tests::test_server_state(sessions);
-        state.state_root = root.path().to_path_buf();
-        let record = bcode_daemon_lifecycle::DaemonRecord::current(
-            &bcode_ipc::default_endpoint(),
-            root.path().join("unused.log"),
-            None,
-            "previous-daemon".into(),
-        )
-        .unwrap();
-        state
-            .daemon_status
-            .state_location_id
-            .clone_from(&record.state_location_id);
-        let lifetime =
-            bcode_daemon_lifecycle::ExecutionLifetime::begin(root.path(), &record).unwrap();
-        let instance: HarnessInstance = serde_json::from_value(serde_json::json!({
-            "instance_id":"fixture","plugin_id":"fixture","executable":"/not-invoked","config_namespace":"namespace",
-            "auth":{"provider_id":"fixture","profile":"native","credential_namespace":"namespace","custody":"native_managed"}
-        })).unwrap();
-        let mut release = bcode_session_models::external_harness::ExternalHarnessTransportRelease {
-            close_request_id: "close".into(),
-            instance,
-            reap_id: "actual-reap".into(),
-            binding: HarnessSessionBinding {
-                schema_version: 1,
-                session_id: SessionId::new().to_string(),
-                instance_id: "fixture".into(),
-                native_session_id: "exact-native".into(),
-                native_version: "exact-version".into(),
-                generation: 1,
-            },
-            lifetime: bcode_session_models::external_harness::ExternalHarnessLifetime {
-                daemon_instance_id: record.instance_id.clone(),
-                artifact_id: record.artifact_id.as_ref().unwrap().to_string(),
-                state_location_id: record.state_location_id.clone().unwrap(),
-            },
-        };
-        // A live old daemon's proven reap (an idle release) is trusted: it holds no lease on
-        // the session, so it cannot act on the released generation again.
-        verify_recorded_release_lifetime(&state, &release).unwrap();
-        // Reconstructed evidence of an abandoned transport proves no reap: its daemon must end.
-        let reaped = std::mem::replace(
-            &mut release.reap_id,
-            bcode_session_models::external_harness::ABANDONED_TRANSPORT_EVIDENCE.into(),
-        );
-        assert!(
-            verify_recorded_release_lifetime(&state, &release).is_err(),
-            "live old owner must block unproven release"
-        );
-        release.reap_id = reaped;
-        drop(lifetime);
-        verify_recorded_release_lifetime(&state, &release).unwrap();
-        let exact = release.lifetime.artifact_id.clone();
-        release
-            .lifetime
-            .artifact_id
-            .clone_from(&state.daemon_status.build_fingerprint);
-        assert!(
-            verify_recorded_release_lifetime(&state, &release).is_err(),
-            "fingerprint is not artifact identity"
-        );
-        release.lifetime.artifact_id = exact;
-        release.lifetime.state_location_id = "other-location".into();
-        assert!(verify_recorded_release_lifetime(&state, &release).is_err());
-        release.lifetime.state_location_id = record.state_location_id.unwrap();
-        release.lifetime.daemon_instance_id = "missing-owner".into();
-        assert!(
-            verify_recorded_release_lifetime(&state, &release).is_err(),
-            "missing lifetime is not death proof"
-        );
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn release_provenance_requires_published_runtime_lifetime() {
-        // A daemon without a published execution lifetime cannot record release provenance.
-        let state = Arc::new(crate::tests::test_server_state(
-            crate::SessionManager::default(),
-        ));
-        let store = CanonicalHarnessStore::new(&state);
-        assert!(
-            store.release_lifetime_provenance().is_err(),
-            "unpublished runtime lifetime cannot be invented"
-        );
-        drop(store);
-        drop(state);
-    }
-}
-
 /// Production adapter; weak state avoids a backend/ServerState reference cycle.
 #[derive(Clone)]
 pub struct CanonicalHarnessStore {
@@ -1070,5 +972,103 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
         limit: u16,
     ) -> Result<HarnessObservationPage, ManagedHarnessError> {
         super::canonical_history(&self.state()?, session_id, after, limit).await
+    }
+}
+
+#[cfg(test)]
+mod recovery_lifetime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recovery_lifetime_requires_exact_released_identity_not_fingerprint() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions_root = tempfile::tempdir().unwrap();
+        let sessions = crate::SessionManager::persistent(sessions_root.path()).unwrap();
+        let mut state = crate::tests::test_server_state(sessions);
+        state.state_root = root.path().to_path_buf();
+        let record = bcode_daemon_lifecycle::DaemonRecord::current(
+            &bcode_ipc::default_endpoint(),
+            root.path().join("unused.log"),
+            None,
+            "previous-daemon".into(),
+        )
+        .unwrap();
+        state
+            .daemon_status
+            .state_location_id
+            .clone_from(&record.state_location_id);
+        let lifetime =
+            bcode_daemon_lifecycle::ExecutionLifetime::begin(root.path(), &record).unwrap();
+        let instance: HarnessInstance = serde_json::from_value(serde_json::json!({
+            "instance_id":"fixture","plugin_id":"fixture","executable":"/not-invoked","config_namespace":"namespace",
+            "auth":{"provider_id":"fixture","profile":"native","credential_namespace":"namespace","custody":"native_managed"}
+        })).unwrap();
+        let mut release = bcode_session_models::external_harness::ExternalHarnessTransportRelease {
+            close_request_id: "close".into(),
+            instance,
+            reap_id: "actual-reap".into(),
+            binding: HarnessSessionBinding {
+                schema_version: 1,
+                session_id: SessionId::new().to_string(),
+                instance_id: "fixture".into(),
+                native_session_id: "exact-native".into(),
+                native_version: "exact-version".into(),
+                generation: 1,
+            },
+            lifetime: bcode_session_models::external_harness::ExternalHarnessLifetime {
+                daemon_instance_id: record.instance_id.clone(),
+                artifact_id: record.artifact_id.as_ref().unwrap().to_string(),
+                state_location_id: record.state_location_id.clone().unwrap(),
+            },
+        };
+        // A live old daemon's proven reap (an idle release) is trusted: it holds no lease on
+        // the session, so it cannot act on the released generation again.
+        verify_recorded_release_lifetime(&state, &release).unwrap();
+        // Reconstructed evidence of an abandoned transport proves no reap: its daemon must end.
+        let reaped = std::mem::replace(
+            &mut release.reap_id,
+            bcode_session_models::external_harness::ABANDONED_TRANSPORT_EVIDENCE.into(),
+        );
+        assert!(
+            verify_recorded_release_lifetime(&state, &release).is_err(),
+            "live old owner must block unproven release"
+        );
+        release.reap_id = reaped;
+        drop(lifetime);
+        verify_recorded_release_lifetime(&state, &release).unwrap();
+        let exact = release.lifetime.artifact_id.clone();
+        release
+            .lifetime
+            .artifact_id
+            .clone_from(&state.daemon_status.build_fingerprint);
+        assert!(
+            verify_recorded_release_lifetime(&state, &release).is_err(),
+            "fingerprint is not artifact identity"
+        );
+        release.lifetime.artifact_id = exact;
+        release.lifetime.state_location_id = "other-location".into();
+        assert!(verify_recorded_release_lifetime(&state, &release).is_err());
+        release.lifetime.state_location_id = record.state_location_id.unwrap();
+        release.lifetime.daemon_instance_id = "missing-owner".into();
+        assert!(
+            verify_recorded_release_lifetime(&state, &release).is_err(),
+            "missing lifetime is not death proof"
+        );
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn release_provenance_requires_published_runtime_lifetime() {
+        // A daemon without a published execution lifetime cannot record release provenance.
+        let state = Arc::new(crate::tests::test_server_state(
+            crate::SessionManager::default(),
+        ));
+        let store = CanonicalHarnessStore::new(&state);
+        assert!(
+            store.release_lifetime_provenance().is_err(),
+            "unpublished runtime lifetime cannot be invented"
+        );
+        drop(store);
+        drop(state);
     }
 }

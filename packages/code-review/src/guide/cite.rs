@@ -646,8 +646,7 @@ impl<'a> Check<'a> {
             .request
             .symbol
             .as_deref()
-            .map(|symbol| reader.symbol_sites(&self.citation.revision, symbol))
-            .unwrap_or_default()
+            .map_or_default(|symbol| reader.symbol_sites(&self.citation.revision, symbol))
             .into_iter()
             .take(MAX_CANDIDATES)
             .map(|site| json!({ "path": site.path, "line": site.line, "text": site.text }))
@@ -1054,7 +1053,7 @@ impl CitationReader for ReviewDataReader<'_> {
             },
             MAX_SYMBOL_SITES,
         )
-        .map(|(hits, _)| {
+        .map_or_default(|(hits, _)| {
             hits.into_iter()
                 .map(|hit| SymbolSite {
                     path: hit.path,
@@ -1063,7 +1062,6 @@ impl CitationReader for ReviewDataReader<'_> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
     }
 }
 

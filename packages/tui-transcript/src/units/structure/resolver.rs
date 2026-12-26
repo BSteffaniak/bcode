@@ -977,15 +977,14 @@ impl StructureResolver {
                 .group_heads
                 .get(leader)
                 .and_then(|head| self.groups.get(head))
-                .map(|group| match group {
+                .map_or_default(|group| match group {
                     ResolvedUnitPresentation::Group(group) => group
                         .members
                         .iter()
                         .map(|id| DisclosureTarget::Unit(id.clone()))
                         .collect(),
                     _ => Vec::new(),
-                })
-                .unwrap_or_default(),
+                }),
             _ => Vec::new(),
         };
         self.overrides.set(target.clone(), disclosure, &replaced)

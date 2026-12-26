@@ -256,8 +256,7 @@ impl TranscriptV2Host {
     pub fn latest_bar(&self) -> LatestBarState {
         self.last_frame
             .as_ref()
-            .map(|frame| frame.latest_bar)
-            .unwrap_or_default()
+            .map_or_default(|frame| frame.latest_bar)
     }
 
     /// Whether engine state changed since the last frame.

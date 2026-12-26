@@ -788,8 +788,7 @@ pub fn remote_notes(
             .collect();
         let capabilities = conversations
             .provider(key)
-            .map(|provider| provider.capabilities.clone())
-            .unwrap_or_default();
+            .map_or_default(|provider| provider.capabilities.clone());
         notes.push(RemoteNote {
             thread_id,
             anchor: placed.anchor.clone(),

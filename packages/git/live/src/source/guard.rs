@@ -184,8 +184,7 @@ impl ChangeSource for GuardedSource {
         let current = state
             .backend
             .as_ref()
-            .map(|backend| backend.source().counters())
-            .unwrap_or_default();
+            .map_or_default(|backend| backend.source().counters());
         add(state.retired, current)
     }
 

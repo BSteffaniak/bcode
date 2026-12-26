@@ -1011,8 +1011,7 @@ fn resolve_merged(
     for role in merged.styles.keys() {
         if !crate::roles::is_known_role(role, role_namespaces) {
             let hint = crate::roles::suggestion(role)
-                .map(|suggestion| format!("; did you mean {suggestion:?}?"))
-                .unwrap_or_default();
+                .map_or_default(|suggestion| format!("; did you mean {suggestion:?}?"));
             warnings.push(ThemeWarning {
                 theme: id.to_owned(),
                 message: format!("unknown style role {role:?}{hint}"),

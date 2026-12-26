@@ -118,8 +118,7 @@ fn assert_selection_on_text(screen: &Screen, scenario: &Scenario<ReviewSurface>,
         );
         let symbol = screen
             .cell(fragment.area.x, fragment.area.y)
-            .map(|cell| cell.symbol.to_string())
-            .unwrap_or_default();
+            .map_or_default(|cell| cell.symbol.to_string());
         let source = &text[fragment.source_range.clone()];
         if let Some(first) = source.chars().next().filter(|ch| !ch.is_whitespace()) {
             assert!(

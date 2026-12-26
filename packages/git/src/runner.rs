@@ -149,8 +149,7 @@ impl CommandLog {
             .outputs
             .get(&id)
             .and_then(|output| output.get(from..))
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default()
+            .map_or_default(<[u8]>::to_vec)
     }
 
     /// Changes whenever a record or output changes, to skip work when nothing did.

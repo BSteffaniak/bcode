@@ -89,7 +89,7 @@ fn parse_questions(payload: &Value) -> Option<Vec<Question>> {
                 let choices = question
                     .get("options")
                     .and_then(Value::as_array)
-                    .map(|options| {
+                    .map_or_default(|options| {
                         options
                             .iter()
                             .filter_map(|option| {
@@ -108,8 +108,7 @@ fn parse_questions(payload: &Value) -> Option<Vec<Question>> {
                                 })
                             })
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
                 Some(Question {
                     header: question
                         .get("header")

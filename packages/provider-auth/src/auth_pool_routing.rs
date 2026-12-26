@@ -355,7 +355,7 @@ fn parse_duration(value: &str) -> Option<Duration> {
     let trimmed = value.trim();
     let (number, multiplier) = trimmed
         .strip_suffix('d')
-        .map_or_else(|| (trimmed, 1), |number| (number, 86_400));
+        .map_or((trimmed, 1), |number| (number, 86_400));
     let (number, multiplier) = number
         .strip_suffix('h')
         .map_or((number, multiplier), |number| (number, 3_600));

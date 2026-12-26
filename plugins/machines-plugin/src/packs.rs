@@ -659,8 +659,8 @@ mod tests {
             "",
         );
         let rest = |all: &str| -> Vec<String> {
-            let lines = all.lines().filter(|line| !line.contains("/state [1]"));
-            lines.map(str::to_owned).collect()
+            let kept = all.lines().filter(|line| !line.contains("/state [1]"));
+            kept.map(str::to_owned).collect()
         };
         assert_eq!(rest(&show()), rest(&before));
         assert_eq!(run("cat web/state*/*/*", ""), "one\nthree\nmade\n");

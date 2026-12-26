@@ -188,16 +188,14 @@ impl FormModel {
         let Some((schema, properties)) = object else {
             let text = schema
                 .and_then(|s| s.get("default"))
-                .map(ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(ToString::to_string);
             let field = Field::new("value", "Value", FieldKind::Json, &text);
             return Self::new(title, vec![field], Shape::Single);
         };
         let required: Vec<&str> = schema
             .get("required")
             .and_then(Value::as_array)
-            .map(|list| list.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
+            .map_or_default(|list| list.iter().filter_map(Value::as_str).collect());
         let fields = properties
             .iter()
             .map(|(name, property)| {

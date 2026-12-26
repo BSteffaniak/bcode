@@ -164,8 +164,7 @@ impl ClientToolRegistry {
         let profiles = registry
             .providers
             .remove(&client_id)
-            .map(|previous| previous.profiles)
-            .unwrap_or_default();
+            .map_or_default(|previous| previous.profiles);
         registry.providers.insert(
             client_id,
             ProviderConnection {

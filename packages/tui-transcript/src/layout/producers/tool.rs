@@ -483,7 +483,7 @@ pub(super) fn timing_text(timing: &ToolTimingView, active: bool) -> Option<Strin
 }
 
 fn argument_sections(arguments: Option<&str>) -> (Vec<Section>, bool) {
-    let fields = arguments.map(argument_fields).unwrap_or_default();
+    let fields = arguments.map_or_default(argument_fields);
     let shell = fields.iter().any(|(label, _)| label == "command");
     let sections = fields
         .into_iter()
@@ -584,8 +584,7 @@ fn result_sections(tool: &ToolInvocationView, shell: Option<&str>) -> Vec<Sectio
         None => tool
             .result_text
             .as_deref()
-            .map(|text| vec![output_section(text, shell)])
-            .unwrap_or_default(),
+            .map_or_default(|text| vec![output_section(text, shell)]),
     }
 }
 
@@ -749,18 +748,15 @@ fn permission_anatomy(permission: &PermissionView, facts: Option<&UnitFacts>) ->
         permission
             .policy_source
             .as_ref()
-            .map(|source| format!("policy {source}"))
-            .unwrap_or_default(),
+            .map_or_default(|source| format!("policy {source}")),
         if permission.agent_id.is_empty() {
             String::new()
         } else {
             format!("agent {}", permission.agent_id)
         },
-        permission
-            .batch
-            .as_ref()
-            .map(|batch| format!("call {} of {}", batch.call_index + 1, batch.call_count))
-            .unwrap_or_default(),
+        permission.batch.as_ref().map_or_default(|batch| {
+            format!("call {} of {}", batch.call_index + 1, batch.call_count)
+        }),
     ]));
     let confirmation = permission
         .detail
@@ -841,18 +837,16 @@ fn interaction_anatomy(
         interaction
             .producer_id
             .as_ref()
-            .map(|producer| format!("producer {producer}"))
-            .unwrap_or_default(),
+            .map_or_default(|producer| format!("producer {producer}")),
         interaction
             .exchange_schema
             .as_ref()
-            .map(|schema| {
+            .map_or_default(|schema| {
                 interaction.exchange_schema_version.map_or_else(
                     || format!("schema {schema}"),
                     |v| format!("schema {schema} v{v}"),
                 )
-            })
-            .unwrap_or_default(),
+            }),
         snapshot,
     ]));
     let confirmation = interaction

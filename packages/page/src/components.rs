@@ -155,12 +155,10 @@ impl Components {
         let attribute = |name: &str| element.attribute(name).map(escape);
         let class = element
             .attribute("class")
-            .map(|class| format!(" {}", escape(class)))
-            .unwrap_or_default();
+            .map_or_default(|class| format!(" {}", escape(class)));
         let id = element
             .attribute("id")
-            .map(|id| format!(" id=\"{}\"", escape(id)))
-            .unwrap_or_default();
+            .map_or_default(|id| format!(" id=\"{}\"", escape(id)));
         Some(match element.name.as_str() {
             "bc-flow" | "bc-steps" => {
                 let down = element.attribute("direction").is_some_and(|direction| {
@@ -317,8 +315,7 @@ impl Components {
             .to_ascii_lowercase();
         let caption = attribute("caption")
             .or_else(|| attribute("title"))
-            .map(|caption| format!(" data-caption=\"{caption}\""))
-            .unwrap_or_default();
+            .map_or_default(|caption| format!(" data-caption=\"{caption}\""));
         if kind == "mermaid" {
             format!("<pre class=\"mermaid{class}\"{id}{caption}>")
         } else {

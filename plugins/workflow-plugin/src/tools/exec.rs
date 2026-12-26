@@ -534,12 +534,10 @@ impl Context<'_> {
             None => self.engine().submit(submission).await?,
         };
         let run = submitted.run.id;
-        let ended = if args.wait {
-            self.wait_for_run(&run, self.wait_limit(args.timeout_ms))
-                .await?
-        } else {
-            false
-        };
+        let ended = args.wait
+            && self
+                .wait_for_run(&run, self.wait_limit(args.timeout_ms))
+                .await?;
         let snapshot = self.snapshot(&run).await?;
         let mut result = run_result(&snapshot);
         if !submitted.created {
@@ -706,12 +704,10 @@ impl Context<'_> {
             .spawn_tasks(caller.run_id(), caller.task_id(), tasks, args.join)
             .await?;
         let ids: Vec<TaskId> = spawned.iter().map(|spawned| spawned.task).collect();
-        let waited = if args.wait {
-            self.wait_for_join(caller.run_id(), &ids, args.join, args.timeout_ms)
-                .await?
-        } else {
-            false
-        };
+        let waited = args.wait
+            && self
+                .wait_for_join(caller.run_id(), &ids, args.join, args.timeout_ms)
+                .await?;
         let tasks = self.task_records(caller.run_id(), &ids).await?;
         let results: Vec<Value> = spawned
             .iter()

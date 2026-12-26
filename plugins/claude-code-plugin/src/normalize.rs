@@ -793,11 +793,10 @@ impl Normalizer {
                 code: "native_observation_gap".into(),
                 message: "Native observations exceeded a bound; reconcile before continuing".into(),
             })
-            .map(|mut observation| {
+            .map_or_default(|mut observation| {
                 observation.completeness = HarnessCompleteness::Gap;
                 vec![observation]
-            })
-            .unwrap_or_default(),
+            }),
         );
         observations
     }

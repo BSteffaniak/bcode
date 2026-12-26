@@ -452,8 +452,7 @@ impl ReviewSurface {
         let labels = self.source_labels();
         let workspace_id = self
             .workspace()
-            .map(bcode_code_review::scope::annotation_workspace_id)
-            .unwrap_or_default();
+            .map_or_default(bcode_code_review::scope::annotation_workspace_id);
         let (guide, version) = lifecycle::since_guide(
             &workspace_id,
             GuideScope::Since {

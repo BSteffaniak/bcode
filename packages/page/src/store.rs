@@ -410,8 +410,7 @@ impl PageStore {
         let previous = self.latest(&draft.page_id)?;
         let mut assets = previous
             .as_ref()
-            .map(|record| record.source.assets.clone())
-            .unwrap_or_default();
+            .map_or_default(|record| record.source.assets.clone());
         for input in &draft.assets {
             let reference = self.put_asset(input)?;
             assets.insert(input.path.clone(), reference);

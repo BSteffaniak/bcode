@@ -214,8 +214,7 @@ impl NativeActivity {
             |sessions| {
                 sessions
                     .get(&session)
-                    .map(SessionActivity::states)
-                    .unwrap_or_default()
+                    .map_or_default(SessionActivity::states)
             },
         )
     }

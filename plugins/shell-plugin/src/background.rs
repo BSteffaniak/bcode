@@ -608,8 +608,7 @@ impl View {
         let size = self.log_bytes();
         let start = size.saturating_sub(bytes);
         let text = read_range(&self.log_path, start, size - start)
-            .map(|bytes| readable(&bytes))
-            .unwrap_or_default();
+            .map_or_default(|bytes| readable(&bytes));
         (text, start > 0)
     }
 

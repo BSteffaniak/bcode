@@ -1816,7 +1816,7 @@ impl PluginTuiPresentation {
                 key,
                 request: bcode_plugin_sdk::tui_visual::RenderTuiVisualRequest {
                     version: bcode_plugin_sdk::tui_visual::TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
-                    adapter_id: route.adapter_id.clone(),
+                    adapter_id: route.adapter_id,
                     invocation_id: invocation_id.to_owned(),
                     schema: schema.to_owned(),
                     schema_version,
@@ -5478,8 +5478,7 @@ library = "libcomposer_fixture.dylib"
             let text = self
                 .bytes
                 .lock()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default();
+                .map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned());
             vec![Line::from(text)]
         }
     }

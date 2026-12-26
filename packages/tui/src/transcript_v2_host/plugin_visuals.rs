@@ -225,8 +225,7 @@ impl TranscriptV2Host {
     fn presented_content_targets(&self) -> Vec<VisibleContentTarget> {
         self.last_frame
             .as_ref()
-            .map(|frame| self.engine.visible_content_targets(frame))
-            .unwrap_or_default()
+            .map_or_default(|frame| self.engine.visible_content_targets(frame))
     }
 
     /// `rect` (viewport cells) in terminal cells, clipped to the viewport and short of an

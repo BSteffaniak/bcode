@@ -33,9 +33,7 @@ impl ReviewSurface {
     #[must_use]
     pub fn view_context(&self) -> ReviewView {
         let workspace = self.workspace();
-        let scope_id = workspace
-            .map(bcode_code_review::scope::annotation_workspace_id)
-            .unwrap_or_default();
+        let scope_id = workspace.map_or_default(bcode_code_review::scope::annotation_workspace_id);
         let mut view = ReviewView {
             id: workspace
                 .filter(|workspace| !bcode_code_review::scope::is_transient(workspace))
@@ -210,22 +208,18 @@ impl ReviewSurface {
     }
 
     fn source_views(&self) -> Listed<SourceView> {
-        let heads: BTreeMap<&str, String> = self
-            .review
-            .as_ref()
-            .map(|review| {
-                review
-                    .doc
-                    .groups()
-                    .filter_map(|group| {
-                        Some((
-                            group.source.source_id.as_str(),
-                            group.source.head.commit_oid()?.to_owned(),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let heads: BTreeMap<&str, String> = self.review.as_ref().map_or_default(|review| {
+            review
+                .doc
+                .groups()
+                .filter_map(|group| {
+                    Some((
+                        group.source.source_id.as_str(),
+                        group.source.head.commit_oid()?.to_owned(),
+                    ))
+                })
+                .collect()
+        });
         Listed::of(
             self.sources.iter().map(|source| {
                 let (number, branch) = match &source.kind {
@@ -321,16 +315,14 @@ impl ReviewSurface {
                         || layer.head.clone(),
                         |delta| delta.pair.to.head_oid.clone(),
                     ),
-                    files: delta
-                        .map(|delta| {
-                            delta
-                                .files
-                                .iter()
-                                .take(MAX_DELTA_FILES)
-                                .map(|file| file_delta(&file.path, &file.since))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    files: delta.map_or_default(|delta| {
+                        delta
+                            .files
+                            .iter()
+                            .take(MAX_DELTA_FILES)
+                            .map(|file| file_delta(&file.path, &file.since))
+                            .collect()
+                    }),
                     files_omitted: delta
                         .map_or(0, |delta| delta.files.len().saturating_sub(MAX_DELTA_FILES)),
                     hidden: doc.source_filtered(&layer.source_id),
@@ -394,16 +386,14 @@ impl ReviewSurface {
                         delta.pair.from.as_ref().map(|from| from.head_oid.clone())
                     }),
                     to: delta.map_or_else(String::new, |delta| delta.pair.to.head_oid.clone()),
-                    files: delta
-                        .map(|delta| {
-                            delta
-                                .files
-                                .iter()
-                                .take(MAX_DELTA_FILES)
-                                .map(|file| file_delta(&file.path, &file.since))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    files: delta.map_or_default(|delta| {
+                        delta
+                            .files
+                            .iter()
+                            .take(MAX_DELTA_FILES)
+                            .map(|file| file_delta(&file.path, &file.since))
+                            .collect()
+                    }),
                     files_omitted: delta
                         .map_or(0, |delta| delta.files.len().saturating_sub(MAX_DELTA_FILES)),
                 })

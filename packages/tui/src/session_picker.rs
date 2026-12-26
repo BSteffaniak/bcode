@@ -918,8 +918,7 @@ fn search_result_item(
     let timestamp = result
         .event
         .as_deref()
-        .map(|event| format!(" @{}", event.timestamp_ms))
-        .unwrap_or_default();
+        .map_or_default(|event| format!(" @{}", event.timestamp_ms));
     let degraded = (result.outcome != bcode_session_search::SearchHitHydrationOutcome::Hydrated)
         .then_some(format!(" [{:?}]", result.outcome))
         .unwrap_or_default();
@@ -1272,7 +1271,7 @@ mod tests {
             app.replace_sessions(vec![newest.clone(), newer.clone(), oldest.clone()]);
             assert_eq!(app.selected_session_id(), Some(newest.id));
             app.select_next();
-            app.replace_sessions(vec![oldest.clone(), newest.clone(), newer.clone()]);
+            app.replace_sessions(vec![oldest, newest, newer.clone()]);
             assert_eq!(app.selected_session_id(), Some(newer.id));
         }
     }

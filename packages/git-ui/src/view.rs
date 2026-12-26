@@ -82,14 +82,13 @@ impl Frame {
                 app.main
                     .as_ref()
                     .and_then(|main| main.sections.get(section))
-                    .map(|section| {
+                    .map_or_default(|section| {
                         section
                             .rows
                             .iter()
                             .map(|row| row.wrap.then_some(row.gutter_spans))
                             .collect()
                     })
-                    .unwrap_or_default()
             })
             .collect();
         let popup = popup_items(app);
@@ -98,8 +97,9 @@ impl Frame {
                 app.main
                     .as_ref()
                     .and_then(|main| main.sections.get(section))
-                    .map(|section| section.rows.iter().map(|row| row.compact.clone()).collect())
-                    .unwrap_or_default()
+                    .map_or_default(|section| {
+                        section.rows.iter().map(|row| row.compact.clone()).collect()
+                    })
             })
             .collect();
         Self {
@@ -429,8 +429,7 @@ fn row_line(app: &App, row: Row) -> Line {
                     submodule
                         .describe
                         .as_ref()
-                        .map(|describe| format!("  {describe}"))
-                        .unwrap_or_default(),
+                        .map_or_default(|describe| format!("  {describe}")),
                     theme.muted,
                 ),
             ])
@@ -1089,8 +1088,7 @@ fn window_title(app: &App, window: Window, view: View) -> Line {
                     "Files · {}",
                     app.commit_files
                         .as_ref()
-                        .map(|files| files.title.clone())
-                        .unwrap_or_default()
+                        .map_or_default(|files| files.title.clone())
                 ),
                 title_style,
             ));
@@ -1276,7 +1274,7 @@ fn main_contents<'a>(app: &'a App, frame: &'a Frame) -> Vec<PanelContent<'a>> {
             Line::from_spans(title),
             None,
             Some((
-                list_viewport_id(&LayoutId::new(list_id.clone())),
+                list_viewport_id(&LayoutId::new(list_id)),
                 &app.main_lists[section],
             )),
             None,
@@ -1416,7 +1414,7 @@ const fn themed_terminal<'a>(
 }
 
 fn key(app: &App, action: Action) -> String {
-    app.keymap.key(action).map(display_key).unwrap_or_default()
+    app.keymap.key(action).map_or_default(display_key)
 }
 
 fn hints(app: &App) -> Line {

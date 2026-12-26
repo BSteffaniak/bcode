@@ -130,16 +130,13 @@ fn read_exports(session: &Session, module: &Value) -> Result<ScriptExports, Vec<
             })
             .ok()
     });
-    let meta = field(session, module, "meta", &mut diagnostics)
-        .map(|value| {
-            serde_json::from_value::<ScriptMeta>(value).unwrap_or_else(|error| {
-                diagnostics.push(
-                    Diagnostic::error("invalid_meta", format!("meta: {error}")).on_field("meta"),
-                );
-                ScriptMeta::default()
-            })
+    let meta = field(session, module, "meta", &mut diagnostics).map_or_default(|value| {
+        serde_json::from_value::<ScriptMeta>(value).unwrap_or_else(|error| {
+            diagnostics
+                .push(Diagnostic::error("invalid_meta", format!("meta: {error}")).on_field("meta"));
+            ScriptMeta::default()
         })
-        .unwrap_or_default();
+    });
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }

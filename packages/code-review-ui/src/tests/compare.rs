@@ -1632,8 +1632,7 @@ fn tree_labels(scenario: &Scenario<ReviewApp>) -> Vec<String> {
         .surface()
         .review()
         .and_then(|review| review.file_tree())
-        .map(|tree| tree.items().iter().map(|item| item.label.clone()).collect())
-        .unwrap_or_default()
+        .map_or_default(|tree| tree.items().iter().map(|item| item.label.clone()).collect())
 }
 
 #[test]

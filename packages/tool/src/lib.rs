@@ -281,25 +281,6 @@ impl ToolDiscoveryPolicy {
     }
 }
 
-#[cfg(test)]
-mod discovery_tests {
-    use super::*;
-
-    #[test]
-    fn discovery_policy_is_versioned_and_restrictive() {
-        let mut policy = ToolDiscoveryPolicy::new(false);
-        assert!(policy.allows(false, false));
-        assert!(!policy.allows(true, false));
-        policy.capabilities.push("ask_user".into());
-        assert!(!policy.allows(false, false));
-        assert!(policy.allows(false, true));
-        policy.version = 2;
-        assert!(!policy.allows(false, true));
-        let legacy: ToolList = serde_json::from_value(serde_json::json!({"tools":[]})).unwrap();
-        assert!(legacy.discovery.is_empty());
-    }
-}
-
 /// Compatibility alias declared by the tool provider that owns the real tool.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ToolCompatibilityAlias {
@@ -387,4 +368,23 @@ pub enum ToolReferenceResolution {
     },
     /// The reference did not match any known tool metadata.
     Unknown { reference: UnresolvedToolReference },
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_policy_is_versioned_and_restrictive() {
+        let mut policy = ToolDiscoveryPolicy::new(false);
+        assert!(policy.allows(false, false));
+        assert!(!policy.allows(true, false));
+        policy.capabilities.push("ask_user".into());
+        assert!(!policy.allows(false, false));
+        assert!(policy.allows(false, true));
+        policy.version = 2;
+        assert!(!policy.allows(false, true));
+        let legacy: ToolList = serde_json::from_value(serde_json::json!({"tools":[]})).unwrap();
+        assert!(legacy.discovery.is_empty());
+    }
 }

@@ -1773,7 +1773,7 @@ mod tests {
                 assert!(matches!(
                     normalize_canonical_row(&bcode_session_migration_target::CanonicalRow {
                         sequence: expected.sequence,
-                        event_kind: event_kind.clone(),
+                        event_kind,
                         schema_version: crate::CURRENT_EVENT_SCHEMA + 1,
                         payload: future.to_string(),
                     }),

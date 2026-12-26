@@ -720,7 +720,7 @@ impl<'a> Adapter<'a> {
             let before = self.commands.len();
             let nested_request = bcode_shell_command_analysis_models::ShellAnalysisRequest {
                 schema_version: self.request.schema_version,
-                source: script.clone(),
+                source: script,
                 dialect: self.request.dialect,
                 limits: self.request.limits,
             };

@@ -312,8 +312,7 @@ impl ReviewSurface {
         let preset_targets = match &self.modal {
             Some(Modal::Publish(flow)) => flow
                 .preset()
-                .map(|preset| preset.targets.clone())
-                .unwrap_or_default(),
+                .map_or_default(|preset| preset.targets.clone()),
             _ => Vec::new(),
         };
         Some(PrepareContext {

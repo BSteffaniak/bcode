@@ -6202,9 +6202,7 @@ mod tests {
 
             let live = SessionLiveEvent {
                 session_id: SessionId::new(),
-                kind: SessionLiveEventKind::ToolRequestDraft {
-                    event: event.clone(),
-                },
+                kind: SessionLiveEventKind::ToolRequestDraft { event },
             };
             let encoded = serde_json::to_vec(&live).expect("encode live request draft");
             let decoded: SessionLiveEvent =

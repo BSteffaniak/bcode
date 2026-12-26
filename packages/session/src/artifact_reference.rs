@@ -34,8 +34,7 @@ pub fn resolve_artifact_reference(
             }
             let segments = url
                 .path_segments()
-                .map(Iterator::collect::<Vec<_>>)
-                .unwrap_or_default();
+                .map_or_default(Iterator::collect::<Vec<_>>);
             let [invocation, artifact] = segments.as_slice() else {
                 return Err("artifact capability URI has an invalid path");
             };

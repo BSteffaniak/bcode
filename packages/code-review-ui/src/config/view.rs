@@ -228,8 +228,7 @@ impl ReviewViewConfig {
     pub fn from_plugin_config(value: Option<&toml::Value>) -> Self {
         value
             .and_then(toml::Value::as_table)
-            .map(Self::from_plugin_table)
-            .unwrap_or_default()
+            .map_or_default(Self::from_plugin_table)
     }
 
     /// Read the `review_v2` and `files` tables and `viewed_reset` of the review's plugin

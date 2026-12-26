@@ -599,8 +599,7 @@ impl bcode_plugin_sdk::tui::PluginTuiVisualAdapter for ShellRunTuiVisualAdapter 
         let protocol = replay
             .terminal
             .as_ref()
-            .map(|terminal| terminal.grid().protocol_state())
-            .unwrap_or_default();
+            .map_or_default(|terminal| terminal.grid().protocol_state());
         drop(replays);
         let text = match event {
             bmux_tui::event::Event::Key(stroke) => {

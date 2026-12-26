@@ -879,8 +879,7 @@ impl Assistant {
             let clock = self
                 .session
                 .as_deref()
-                .map(|session| self.agents.clock(session))
-                .unwrap_or_default();
+                .map_or_default(|session| self.agents.clock(session));
             let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let index = usize::try_from(clock.step).unwrap_or(0) % frames.len();
             Badge::Working(frames[index].to_owned())
@@ -1767,8 +1766,7 @@ impl Assistant {
         let done: Vec<Done> = self
             .inbox
             .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default();
+            .map_or_default(|mut queue| std::mem::take(&mut *queue));
         let mut changed = !done.is_empty();
         for done in done {
             self.finish(done, ui);
@@ -1960,16 +1958,13 @@ impl Assistant {
     fn finish_history(&mut self, done: Done, ui: &UiContext) {
         match done {
             Done::History(result) => {
-                let counts: Vec<String> = result
-                    .as_ref()
-                    .map(|load| {
-                        load.rows
-                            .iter()
-                            .take(super::picker::TURN_ROWS)
-                            .map(|row| row.session_id.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let counts: Vec<String> = result.as_ref().map_or_default(|load| {
+                    load.rows
+                        .iter()
+                        .take(super::picker::TURN_ROWS)
+                        .map(|row| row.session_id.clone())
+                        .collect()
+                });
                 if let Some(picker) = self.picker.as_mut() {
                     picker.load = Some(result);
                     picker.clamp();
@@ -3949,9 +3944,8 @@ impl Assistant {
         painted.feed = absolute(FEED_ID);
         painted.guide = absolute(GUIDE_TAB_ID);
         painted.history = absolute(HISTORY_ID);
-        painted.chips = absolute(super::chips::CHIPS_ID)
-            .map(|chips| self.chip_regions(chips))
-            .unwrap_or_default();
+        painted.chips =
+            absolute(super::chips::CHIPS_ID).map_or_default(|chips| self.chip_regions(chips));
         painted.history_delete = painted
             .history
             .and_then(|area| self.history_delete_region(area));
@@ -4658,8 +4652,7 @@ impl Component for Feed<'_> {
             .rows
             .borrow()
             .as_ref()
-            .map(|rows| rows.lines[first..first + count].to_vec())
-            .unwrap_or_default();
+            .map_or_default(|rows| rows.lines[first..first + count].to_vec());
         // Rows were laid out at this width; clipping keeps them (and their click cells) in place.
         let block = TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::None);
         let size = Size::new(
@@ -4797,23 +4790,6 @@ impl Component for GuideSlot {
     fn paint(&self, _layout: &LayoutNode, _cx: &mut PaintCx<'_, '_>) {}
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn titles_are_the_first_line_bounded() {
-        assert_eq!(
-            conversation_title("\n  Why did it move?\nmore"),
-            "Why did it move?"
-        );
-        let long = "word ".repeat(40);
-        let title = conversation_title(&long);
-        assert!(title.chars().count() <= MAX_TITLE_CHARS, "{title}");
-        assert!(title.ends_with('…'));
-    }
-}
-
 /// A message sent whose turn has not ended yet.
 #[derive(Debug)]
 struct Unsettled {
@@ -4844,4 +4820,21 @@ struct Guided {
     ticket: Option<u64>,
     /// The message is a held one being sent now.
     releasing: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_are_the_first_line_bounded() {
+        assert_eq!(
+            conversation_title("\n  Why did it move?\nmore"),
+            "Why did it move?"
+        );
+        let long = "word ".repeat(40);
+        let title = conversation_title(&long);
+        assert!(title.chars().count() <= MAX_TITLE_CHARS, "{title}");
+        assert!(title.ends_with('…'));
+    }
 }

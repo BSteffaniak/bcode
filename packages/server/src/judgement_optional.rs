@@ -427,8 +427,8 @@ impl OptionalJudgementAccess {
                     }
                     if provider.environment_available {
                         candidates.push(SetupSelection {
-                            provider_plugin_id: provider.plugin_id.clone(),
-                            model_id: model.model_id.clone(),
+                            provider_plugin_id: provider.plugin_id,
+                            model_id: model.model_id,
                             auth_profile: String::new(),
                         });
                     }

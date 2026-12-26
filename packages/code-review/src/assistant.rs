@@ -1170,8 +1170,7 @@ impl<'a> ReviewTools<'a> {
         let mut brief = GroupBrief {
             selector: groups
                 .first()
-                .map(|&index| review.group_key(&review.resolved[index]).selector())
-                .unwrap_or_default(),
+                .map_or_default(|&index| review.group_key(&review.resolved[index]).selector()),
             omitted: entries.len().saturating_sub(max_files),
             ..GroupBrief::default()
         };
@@ -2258,8 +2257,7 @@ impl<'a> ReviewTools<'a> {
                 response.message,
                 response
                     .output
-                    .map(|output| format!("\n{output}"))
-                    .unwrap_or_default()
+                    .map_or_default(|output| format!("\n{output}"))
             ))
         } else {
             let response = self.store.publish_preview(request)?;
@@ -2358,8 +2356,7 @@ fn write_hunks(out: &mut String, hunks: &[bcode_code_review_models::ReviewHunk])
             hunk.new_count,
             hunk.heading
                 .as_deref()
-                .map(|heading| format!(" {heading}"))
-                .unwrap_or_default()
+                .map_or_default(|heading| format!(" {heading}"))
         );
         for line in &hunk.lines {
             let number = |line: Option<u32>| line.map_or_else(String::new, |line| line.to_string());

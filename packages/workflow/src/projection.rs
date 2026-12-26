@@ -340,15 +340,12 @@ fn tree_node(
         step_key: task.step_key.clone(),
         status: NodeStatus::from_state(&task.state),
         abort_requested: task.abort_requested,
-        children: children
-            .get(&Some(task.id))
-            .map(|owned| {
-                owned
-                    .iter()
-                    .map(|child| tree_node(child, children))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        children: children.get(&Some(task.id)).map_or_default(|owned| {
+            owned
+                .iter()
+                .map(|child| tree_node(child, children))
+                .collect()
+        }),
     }
 }
 

@@ -208,16 +208,12 @@ pub fn resolve_commit_series(
             current: 0,
         });
     }
-    let mut view = saved.map_or_else(
-        || {
-            if plan.contiguous {
-                ReviewSeriesView::Combined
-            } else {
-                ReviewSeriesView::AllMembers
-            }
-        },
-        |p| p.view,
-    );
+    let default_view = if plan.contiguous {
+        ReviewSeriesView::Combined
+    } else {
+        ReviewSeriesView::AllMembers
+    };
+    let mut view = saved.map_or(default_view, |p| p.view);
     if view == ReviewSeriesView::Combined && plan.combined.is_none() {
         view = ReviewSeriesView::AllMembers;
     }

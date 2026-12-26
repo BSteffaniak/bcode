@@ -52,8 +52,7 @@ impl ReviewSurface {
     fn panel_sources(&self) -> Vec<String> {
         self.review
             .as_ref()
-            .map(|review| review.files.sources().to_vec())
-            .unwrap_or_default()
+            .map_or_default(|review| review.files.sources().to_vec())
     }
 
     /// What "since" refers to, for sentences (`you last looked (4m ago)`, `the previous push`).

@@ -160,8 +160,7 @@ impl Visitor for Replacer<'_> {
         let caption = block
             .caption
             .as_deref()
-            .map(|caption| format!("<figcaption>{}</figcaption>", escape(caption)))
-            .unwrap_or_default();
+            .map_or_default(|caption| format!("<figcaption>{}</figcaption>", escape(caption)));
         Decision::Replace(match drawn {
             Drawn::Svg(svg) => {
                 format!("<figure class=\"bc-diagram\" role=\"img\">{svg}{caption}</figure>")

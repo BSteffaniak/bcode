@@ -1402,10 +1402,7 @@ fn importable_to_summary(
         client_count: 0,
         created_at_ms: summary.created_at_ms.unwrap_or(0),
         updated_at_ms: summary.updated_at_ms.or(summary.created_at_ms).unwrap_or(0),
-        working_directory: summary
-            .working_directory
-            .map(Into::into)
-            .unwrap_or_default(),
+        working_directory: summary.working_directory.map_or_default(Into::into),
         import: Some(SessionImportSummary {
             content_digest: None,
             source_id: summary.source_id,

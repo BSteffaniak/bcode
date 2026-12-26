@@ -1652,8 +1652,7 @@ impl ReviewSurface {
             .workspace
             .as_ref()
             .and_then(|w| w.presentation.as_ref())
-            .map(|p| p.series_views.clone())
-            .unwrap_or_default();
+            .map_or_default(|p| p.series_views.clone());
         let first = self.first_source();
         let cancel = self.opening.start();
         let browse = self.browse_options();
@@ -1697,23 +1696,19 @@ impl ReviewSurface {
     /// The paths the workspace's viewed marks name, for loading their fingerprints on open.
     fn viewed_inputs(&self) -> loader::ViewedInputs {
         loader::ViewedInputs {
-            marked: self
-                .workspace
-                .as_ref()
-                .map(|workspace| {
-                    bcode_code_review::viewed::effective_marks(workspace)
-                        .into_iter()
-                        .map(|mark| mark.path)
-                        .chain(
-                            workspace
-                                .group_viewed_marks
-                                .values()
-                                .flatten()
-                                .map(|mark| mark.path.clone()),
-                        )
-                        .collect()
-                })
-                .unwrap_or_default(),
+            marked: self.workspace.as_ref().map_or_default(|workspace| {
+                bcode_code_review::viewed::effective_marks(workspace)
+                    .into_iter()
+                    .map(|mark| mark.path)
+                    .chain(
+                        workspace
+                            .group_viewed_marks
+                            .values()
+                            .flatten()
+                            .map(|mark| mark.path.clone()),
+                    )
+                    .collect()
+            }),
             transient_scope: None,
         }
     }
@@ -2889,8 +2884,7 @@ impl ReviewSurface {
             .workspace
             .as_ref()
             .and_then(|w| w.presentation.as_ref())
-            .map(|p| p.series_views.clone())
-            .unwrap_or_default();
+            .map_or_default(|p| p.series_views.clone());
         let first = self.first_source();
         // Atomic refresh: retain the previous document until the replacement is ready.
         let browse = self.browse_options();
@@ -4090,12 +4084,10 @@ impl ReviewSurface {
         };
         // The pointer moving anywhere updates which panel shows its controls (none once it
         // left the body).
-        let hover = if mouse.kind == MouseEventKind::Move {
-            self.route_body(event)
-                .is_some_and(|routed| routed.outcome != EventOutcome::Ignored)
-        } else {
-            false
-        };
+        let hover = mouse.kind == MouseEventKind::Move
+            && self
+                .route_body(event)
+                .is_some_and(|routed| routed.outcome != EventOutcome::Ignored);
         match self.route_mouse(event, *mouse, host) {
             Action::None if hover => Action::Redraw,
             action => action,

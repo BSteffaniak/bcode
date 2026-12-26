@@ -103,8 +103,7 @@ impl SetupSettingsForm {
             .active_context
             .as_ref()
             .and_then(|id| config.contexts.as_ref()?.entries.get(id))
-            .map(|context| context.auth.profiles.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|context| context.auth.profiles.keys().cloned().collect());
         form.account_selection = Some((Box::new(config), names));
         form.refresh_profile();
         form

@@ -484,8 +484,7 @@ fn git(repo: &std::path::Path, args: &[&str]) -> String {
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default()
+        .map_or_default(|output| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

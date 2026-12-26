@@ -247,8 +247,7 @@ fn buttons(
     let capabilities = cx
         .conversations
         .provider(&link.pull)
-        .map(|provider| provider.capabilities.clone())
-        .unwrap_or_default();
+        .map_or_default(|provider| provider.capabilities.clone());
     if let Some(activity) = activity {
         if cx.may_judge(&link.pull) && activity.state != PullState::Merged {
             buttons.push((
@@ -472,14 +471,13 @@ fn stack(rows: &mut Rows, layers: &[&LayerLink], cx: &CardContext<'_>, theme: &R
             .conversations
             .activity(&link.pull)
             .and_then(|activity| activity.url.as_ref())
-            .map(|_| {
+            .map_or_default(|_| {
                 vec![(
                     format!(" Open {} ", theme.icons.external),
                     CardAction::OpenLayer(u16::try_from(index).unwrap_or(u16::MAX)),
                     theme.pill,
                 )]
-            })
-            .unwrap_or_default();
+            });
         rows.row_with_buttons(parts, open);
     }
 }

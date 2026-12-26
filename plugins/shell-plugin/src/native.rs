@@ -714,8 +714,7 @@ fn run_background_shell_tool(
         set_env: descriptor
             .bcode_runtime
             .as_ref()
-            .map(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")))
-            .unwrap_or_default(),
+            .map_or_default(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH"))),
         timeout_ms,
         moved_from_foreground: arguments.background != Some(true),
         supervisor,
@@ -1806,8 +1805,7 @@ fn run_terminal_shell_command_inner(
     let private_env = private_shell_environment(&shell_config.remove_env);
     let runtime_env = paths
         .bcode_runtime
-        .map(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")))
-        .unwrap_or_default();
+        .map_or_default(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")));
     let (mut child, mut reader) = terminal_process::spawn(
         &terminal_process::TerminalSpawn {
             program: &program,
@@ -3671,7 +3669,7 @@ mod tests {
             *latest.lock().expect("commit") = Some(recording::ShellRecordingCommit {
                 path: PathBuf::from("combined.bcsr"),
                 finalized: true,
-                ..commit.clone()
+                ..commit
             });
             updates.publish();
             let updates: Vec<bcode_tool::ToolPresentationUpdate> = events

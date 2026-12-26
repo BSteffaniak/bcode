@@ -134,8 +134,7 @@ impl ScriptCallError {
                     "{key} was aborted{}",
                     reason
                         .as_ref()
-                        .map(|reason| format!(": {reason}"))
-                        .unwrap_or_default()
+                        .map_or_default(|reason| format!(": {reason}"))
                 ),
                 status,
                 detail: None,

@@ -318,7 +318,7 @@ impl AttentionWatch {
         self.summary
             .as_ref()
             .filter(|_| self.config.indicator)
-            .map(|summary| {
+            .map_or_default(|summary| {
                 summary
                     .counts
                     .by_session
@@ -326,7 +326,6 @@ impl AttentionWatch {
                     .map(|(session, count)| (SessionId::from(*session), *count))
                     .collect()
             })
-            .unwrap_or_default()
     }
 }
 

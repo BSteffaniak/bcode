@@ -83,14 +83,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn regions_from_env() -> Vec<String> {
-    std::env::var("BCODE_MODEL_DISCOVERY_BEDROCK_REGIONS")
-        .map(|regions| {
-            regions
-                .split(',')
-                .map(str::trim)
-                .filter(|region| !region.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    std::env::var("BCODE_MODEL_DISCOVERY_BEDROCK_REGIONS").map_or_default(|regions| {
+        regions
+            .split(',')
+            .map(str::trim)
+            .filter(|region| !region.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    })
 }

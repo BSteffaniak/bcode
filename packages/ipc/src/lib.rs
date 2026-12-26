@@ -3806,9 +3806,7 @@ fn windows_user_scope(
 ) -> String {
     let domain = domain.unwrap_or_default().trim().to_lowercase();
     let username = username.unwrap_or_default().trim().to_lowercase();
-    let profile = profile
-        .map(|path| path.as_os_str().to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let profile = profile.map_or_default(|path| path.as_os_str().to_string_lossy().to_lowercase());
     short_scope_digest(&[domain.as_bytes(), username.as_bytes(), profile.as_bytes()])
 }
 

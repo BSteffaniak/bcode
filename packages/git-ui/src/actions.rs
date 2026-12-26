@@ -68,8 +68,7 @@ fn edit_command(app: &App, path: &str, line: Option<u32>) -> External {
         .split_whitespace()
         .next()
         .and_then(|program| std::path::Path::new(program).file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let full = app.repo.root().join(path);
     let target = quote(&full.to_string_lossy());
     let command = match (line, program.as_str()) {
@@ -393,8 +392,7 @@ impl App {
                 let initial = prefill
                     .chosen
                     .as_ref()
-                    .map(|(_, text)| text.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|(_, text)| text.clone());
                 let prefill = prefill.chosen;
                 self.prompt(
                     title,
@@ -2623,8 +2621,7 @@ pub fn submit_prompt(app: &mut App, prompt: Prompt) -> Update<Msg> {
                 .repo
                 .root()
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|name| name.to_string_lossy().into_owned());
             let suggestion = parent.join(format!("{name}-{}", value.replace('/', "-")));
             app.prompt(
                 "Worktree path",
@@ -2667,8 +2664,7 @@ pub fn submit_prompt(app: &mut App, prompt: Prompt) -> Update<Msg> {
                 .custom_commands
                 .get(command)
                 .and_then(|custom| custom.prompts.get(values.len()))
-                .map(|prompt| prompt.name.clone())
-                .unwrap_or_default();
+                .map_or_default(|prompt| prompt.name.clone());
             values.push((name, text));
             custom_command(app, command, values)
         }
@@ -2691,12 +2687,12 @@ pub fn custom_command(app: &mut App, index: usize, values: Vec<(String, String)>
         );
     }
     let mut text = command.command.clone();
-    let mut stash = None;
+    let mut selector = None;
     if text.contains("{stash}")
         && let Some(Row::Stash(index)) = app.selected(View::Stash)
     {
         match app.repo.stash_selector(&app.snapshot.stashes[index]) {
-            Ok(selector) => stash = Some(selector),
+            Ok(found) => selector = Some(found),
             Err(error) => {
                 app.toast(error.message(), true);
                 return Update::redraw().maybe(app.refresh());
@@ -2744,7 +2740,7 @@ pub fn custom_command(app: &mut App, index: usize, values: Vec<(String, String)>
             _ => None,
         },
     );
-    replace("{stash}", stash);
+    replace("{stash}", selector);
     replace("{current_branch}", app.current_branch());
     replace(
         "{repo}",
@@ -2786,8 +2782,7 @@ pub fn head_label(app: &App) -> Line {
         .repo
         .root()
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let mut spans = vec![
         Span::styled(
             name,

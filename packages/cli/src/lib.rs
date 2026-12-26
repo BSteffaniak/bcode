@@ -2887,7 +2887,7 @@ mod build_version_tests {
                 bcode_build_info::BuildInfo::new("1.2.3", mode, git, "1234abcd")
                     .expect("build info"),
             ));
-            let output = root_command_with_build_info(info).render_version().clone();
+            let output = root_command_with_build_info(info).render_version();
             assert_eq!(output, expected);
         }
     }
@@ -8326,9 +8326,7 @@ fn auth_resets_status(
         let response = host
             .invoke_endpoint::<bcode_model::contract::client::AuthResetCreditsEndpoint>(
                 &plan.provider_plugin_id,
-                &bcode_model::contract::client::AuthResetCreditsRequest {
-                    request: request.clone(),
-                },
+                &bcode_model::contract::client::AuthResetCreditsRequest { request },
             );
         profiles.push(auth_resets_profile_report(target, response));
     }
@@ -8915,9 +8913,7 @@ fn required_prime_windows(
     _pool: &str,
     declared_pool: Option<&bcode_config::AuthPoolConfig>,
 ) -> BTreeMap<String, Vec<String>> {
-    declared_pool
-        .map(|pool| pool.priming.required_windows.clone())
-        .unwrap_or_default()
+    declared_pool.map_or_default(|pool| pool.priming.required_windows.clone())
 }
 
 fn provider_context_for_prime_target(
@@ -8952,9 +8948,7 @@ fn refresh_prime_usage_windows(
         };
         let response = host.invoke_endpoint::<bcode_model::contract::client::AuthUsageEndpoint>(
             &plan.provider_plugin_id,
-            &bcode_model::contract::client::AuthUsageRequest {
-                request: request.clone(),
-            },
+            &bcode_model::contract::client::AuthUsageRequest { request },
         );
         match response {
             Ok(response) => {
@@ -20584,8 +20578,10 @@ fn print_non_trace_session_event(event: &SessionEvent) {
                 model_selection_source_label(*selection_source),
                 external_auth_binding
                     .as_deref()
-                    .map(|binding| format!(", connection={}", &binding[..binding.len().min(12)]))
-                    .unwrap_or_default()
+                    .map_or_default(|binding| format!(
+                        ", connection={}",
+                        &binding[..binding.len().min(12)]
+                    ))
             );
             if let Some(account) = account_reference {
                 println!("  account: {account}");

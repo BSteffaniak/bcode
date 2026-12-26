@@ -320,8 +320,7 @@ impl AppSession {
             origin_context: summary
                 .origin
                 .as_ref()
-                .map(|origin| origin.context.clone())
-                .unwrap_or_default(),
+                .map_or_default(|origin| origin.context.clone()),
         }
     }
 }
@@ -951,8 +950,7 @@ fn model_option_of_info(
         effort_values: model
             .reasoning
             .as_ref()
-            .map(|reasoning| reasoning.effort_values.clone())
-            .unwrap_or_default(),
+            .map_or_default(|reasoning| reasoning.effort_values.clone()),
         default_effort: model
             .reasoning
             .as_ref()
@@ -982,8 +980,7 @@ fn model_option_of_status(status: &bcode_model::SessionModelStatus) -> ModelOpti
         effort_values: status
             .reasoning
             .as_ref()
-            .map(|reasoning| reasoning.effort_values.clone())
-            .unwrap_or_default(),
+            .map_or_default(|reasoning| reasoning.effort_values.clone()),
         default_effort: status
             .reasoning
             .as_ref()

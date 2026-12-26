@@ -28,13 +28,12 @@ async fn external_candidates() -> Vec<bcode_provider_auth_models::external::Exte
     bcode_client::BcodeClient::default_endpoint()
         .discover_external_auth()
         .await
-        .map(|candidates| {
+        .map_or_default(|candidates| {
             candidates
                 .into_iter()
                 .filter(|candidate| candidate.available)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Confirm and persist approval for one discovered connection.

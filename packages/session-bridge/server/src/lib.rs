@@ -774,8 +774,7 @@ impl Bridge {
                     efforts: model
                         .reasoning
                         .as_ref()
-                        .map(|reasoning| reasoning.effort_values.clone())
-                        .unwrap_or_default(),
+                        .map_or_default(|reasoning| reasoning.effort_values.clone()),
                     input_usd_per_million: model
                         .pricing
                         .as_ref()

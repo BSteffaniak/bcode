@@ -193,8 +193,7 @@ pub async fn resolve(
             .auth_provider_registry()
             .get(provider_id)
             .filter(|registered| registered.plugin_id == owner_plugin_id)
-            .map(|registered| registered.contribution.methods.clone())
-            .unwrap_or_default()
+            .map_or_default(|registered| registered.contribution.methods.clone())
     };
     resolve_with(
         config,

@@ -69,8 +69,7 @@ async fn post(
         .expect("status");
     let body = response
         .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or_default();
+        .map_or_default(|(_, body)| body);
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 

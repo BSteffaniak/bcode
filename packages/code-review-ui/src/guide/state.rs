@@ -766,7 +766,7 @@ fn flatten(sections: &[Section], prefix: &str, depth: u16, entries: &mut Vec<Sec
                 part: Some(part.id.clone()),
             });
         }
-        let children_prefix = number.clone();
+        let children_prefix = number;
         let mut children = Vec::new();
         flatten(
             &section.children,
@@ -845,8 +845,7 @@ impl GuideState {
             let viewed = self
                 .active
                 .as_ref()
-                .map(|active| active.viewed.clone())
-                .unwrap_or_default();
+                .map_or_default(|active| active.viewed.clone());
             let mut active =
                 ActiveGuide::new(guide.guide, version.version, loaded.marks, loaded.freshness);
             active.threads = loaded.threads;
@@ -1155,7 +1154,7 @@ mod tests {
         let mut state = GuideState::default();
         for index in 0..(MAX_JUMPS + 10) {
             let key = ItemKey::Composer;
-            state.push_jump(key.clone());
+            state.push_jump(key);
             if index == 0 {
                 assert_eq!(state.jumps.len(), 1);
             }

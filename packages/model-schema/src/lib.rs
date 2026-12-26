@@ -303,8 +303,7 @@ fn normalize_object(
         }
         let required = properties
             .as_object()
-            .map(|properties| properties.keys().cloned().map(Value::String).collect())
-            .unwrap_or_default();
+            .map_or_default(|properties| properties.keys().cloned().map(Value::String).collect());
         object.insert("required".to_string(), Value::Array(required));
     }
     Ok(())

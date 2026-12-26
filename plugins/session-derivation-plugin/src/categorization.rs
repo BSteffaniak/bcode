@@ -562,9 +562,7 @@ mod tests {
                 .observation;
             let callback = OptionalCallbackData {
                 response: serde_json::to_vec(&ServiceBridgeResponse::Service(
-                    ToolInvocationServiceResolution::Responded {
-                        payload: payload.clone(),
-                    },
+                    ToolInvocationServiceResolution::Responded { payload },
                 ))
                 .unwrap(),
                 captured: std::sync::Mutex::new(Vec::new()),

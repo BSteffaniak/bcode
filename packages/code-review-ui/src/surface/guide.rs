@@ -508,8 +508,7 @@ impl ReviewSurface {
         let workspace = self
             .workspace
             .as_ref()
-            .map(|w| w.sources.clone())
-            .unwrap_or_default();
+            .map_or_default(|w| w.sources.clone());
         self.guide.assessed.clone_from(&sources);
         let canonical: Vec<ResolvedSource> = self
             .review
@@ -1187,15 +1186,13 @@ impl ReviewSurface {
         let workspace = self
             .workspace
             .as_ref()
-            .map(|w| w.sources.clone())
-            .unwrap_or_default();
+            .map_or_default(|w| w.sources.clone());
         let heads = self
             .guide
             .state
             .active
             .as_ref()
-            .map(|g| g.version.heads.clone())
-            .unwrap_or_default();
+            .map_or_default(|g| g.version.heads.clone());
         host.spawn(Box::pin(async move {
             let result = services
                 .blocking(move || {

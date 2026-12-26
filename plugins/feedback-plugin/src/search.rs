@@ -55,16 +55,14 @@ impl<'a> Hit<'a> {
             excerpt: triage.is_none().then(|| one_line(&item.text)),
             severity: triage.and_then(|triage| triage.severity),
             category: triage.and_then(|triage| triage.category.as_deref()),
-            tags: triage
-                .map(|triage| {
-                    triage
-                        .tags
-                        .iter()
-                        .take(MAX_LISTED_TAGS)
-                        .map(String::as_str)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            tags: triage.map_or_default(|triage| {
+                triage
+                    .tags
+                    .iter()
+                    .take(MAX_LISTED_TAGS)
+                    .map(String::as_str)
+                    .collect()
+            }),
             occurrences: item
                 .occurrence_summary
                 .as_ref()

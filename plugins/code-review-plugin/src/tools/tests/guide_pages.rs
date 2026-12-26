@@ -251,15 +251,12 @@ fn guides_of(harness: &Harness) -> Vec<String> {
     if let Some(id) = got["guide"]["guide_id"].as_str() {
         return vec![id.to_owned()];
     }
-    got["guides"]
-        .as_array()
-        .map(|guides| {
-            guides
-                .iter()
-                .filter_map(|guide| guide["guide_id"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+    got["guides"].as_array().map_or_default(|guides| {
+        guides
+            .iter()
+            .filter_map(|guide| guide["guide_id"].as_str().map(str::to_owned))
+            .collect()
+    })
 }
 
 /// The section titles of the current version of `guide_id` (version 1 expected), sorted.

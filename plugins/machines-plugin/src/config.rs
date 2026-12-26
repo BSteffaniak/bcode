@@ -311,8 +311,7 @@ impl Settings {
     pub fn profile_layers(&self, profile: Option<&str>) -> Vec<String> {
         profile
             .and_then(|name| self.profiles.get(name))
-            .map(|profile| profile.layers.clone())
-            .unwrap_or_default()
+            .map_or_default(|profile| profile.layers.clone())
     }
 
     /// The settings before the provider is known, which may choose it.

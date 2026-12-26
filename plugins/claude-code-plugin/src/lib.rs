@@ -2043,8 +2043,8 @@ async fn handle_tool_callback(
     let Some(queue) = queue else {
         return false;
     };
-    let (handled, disposition) = queue.lock().map_or_else(
-        |_| (None, diagnostics::CallbackDisposition::Unavailable),
+    let (handled, disposition) = queue.lock().map_or(
+        (None, diagnostics::CallbackDisposition::Unavailable),
         |mut queue| {
             let bound = queue.scope().is_some();
             let action = queue.callback(request_id, request);

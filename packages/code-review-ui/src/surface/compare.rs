@@ -511,9 +511,7 @@ async fn record_and_keep(
             looks,
         })
         .await;
-    let release = recorded
-        .map(|recorded| recorded.pruned_heads)
-        .unwrap_or_default();
+    let release = recorded.map_or_default(|recorded| recorded.pruned_heads);
     let _: Result<ReviewVersionsKeepResponse, _> = services
         .call(ReviewVersionsKeepRequest {
             repo_path: repo.display().to_string(),
@@ -724,10 +722,8 @@ impl ReviewSurface {
                 .push(layer);
         }
         for ((provider, repository), layers) in scopes {
-            let reviewed: Vec<(u64, ReviewedRevision)> = self
-                .workspace
-                .as_ref()
-                .map(|workspace| {
+            let reviewed: Vec<(u64, ReviewedRevision)> =
+                self.workspace.as_ref().map_or_default(|workspace| {
                     layers
                         .iter()
                         .filter_map(|layer| {
@@ -735,8 +731,7 @@ impl ReviewSurface {
                             Some((layer.number, revision.clone()))
                         })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             let seeded = looks::pass_looks(&provider, &repository, &reviewed, review_id.as_deref());
             let numbers: Vec<u64> = layers.iter().map(|layer| layer.number).collect();
             self.comparing.asked.extend(numbers.iter().copied());
@@ -1145,11 +1140,13 @@ impl ReviewSurface {
             for (source_id, compared) in &self.comparing.pairs {
                 if compared.pair == delta.pair {
                     // The steps the source already carries (they belong to its head).
-                    let (steps, current_version) = review
-                        .doc
-                        .comparison(source_id)
-                        .map(|comparison| (comparison.steps.clone(), comparison.current_version))
-                        .unwrap_or_default();
+                    let (steps, current_version) =
+                        review
+                            .doc
+                            .comparison(source_id)
+                            .map_or_default(|comparison| {
+                                (comparison.steps.clone(), comparison.current_version)
+                            });
                     review.doc.set_comparison(
                         source_id,
                         Some(GroupComparison {
@@ -1679,15 +1676,13 @@ impl ReviewSurface {
             Baseline::LastLooked => {
                 let detail = self
                     .last_looked_detail()
-                    .map(|detail| format!(" · {detail}"))
-                    .unwrap_or_default();
+                    .map_or_default(|detail| format!(" · {detail}"));
                 [format!("you last looked{detail}"), "last looked".to_owned()]
             }
             Baseline::PreviousPush => {
                 let when = self
                     .last_push_detail()
-                    .map(|when| format!(" · {when}"))
-                    .unwrap_or_default();
+                    .map_or_default(|when| format!(" · {when}"));
                 [format!("previous push{when}"), "prev push".to_owned()]
             }
             Baseline::Between { from_ms, to_ms } => {

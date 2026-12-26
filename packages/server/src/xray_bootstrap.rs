@@ -283,9 +283,7 @@ impl ServerState {
         };
         drop(token);
         let config = XrayHttpConfig {
-            allowed_origins: origin_grant
-                .map(|grant| BTreeSet::from([grant.origin]))
-                .unwrap_or_default(),
+            allowed_origins: origin_grant.map_or_default(|grant| BTreeSet::from([grant.origin])),
             ..XrayHttpConfig::default()
         };
         let listener = xray_http::bind(&config)
