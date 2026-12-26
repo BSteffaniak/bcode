@@ -53,9 +53,9 @@ or breaks off, it ends with an `error` event and a stream error instead.
 ## Configuration
 
 A config loaded with `brouter_config::load_config` has presets applied, chosen by `preset` or else
-the provider id: `openrouter`, `openai`, `anthropic`, `ollama` or `deepseek`. A preset overrides
-`kind` and fills in an unset `base_url` and, except for `ollama`, `api_key_env`. The provider id
-chooses no preset if `kind` is `anthropic` or `openai-codex` and the preset has another kind.
+the provider id: `openrouter`, `openai`, `anthropic`, `ollama` or `deepseek`. A preset fills
+in an unset `kind`, `base_url` and, except for `ollama`, `api_key_env`. The provider id chooses no
+preset if `kind` is set and the preset has another kind. `openai-codex` providers get no preset.
 
 ## Credentials
 

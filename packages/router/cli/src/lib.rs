@@ -356,7 +356,7 @@ async fn check_provider(
     provider_id: &str,
     provider: &ProviderConfig,
 ) -> Result<String> {
-    if provider.kind == ProviderKind::OpenaiCodex {
+    if provider.kind() == ProviderKind::OpenaiCodex {
         let configured_models = config
             .models
             .values()
@@ -366,7 +366,7 @@ async fn check_provider(
             "sshenv-backed ChatGPT/Codex provider configured, {configured_models} configured models"
         ));
     }
-    let base_url = provider.base_url.as_deref().unwrap_or(match provider.kind {
+    let base_url = provider.base_url.as_deref().unwrap_or(match provider.kind() {
         ProviderKind::OpenAiCompatible => bail!("missing base_url"),
         ProviderKind::Anthropic => "https://api.anthropic.com/v1",
         ProviderKind::OpenaiCodex => unreachable!("openai-codex handled above"),
@@ -375,7 +375,7 @@ async fn check_provider(
     let mut request = client.get(url);
     if let Some(api_key_env) = &provider.api_key_env {
         let api_key = std::env::var(api_key_env)?;
-        request = match provider.kind {
+        request = match provider.kind() {
             ProviderKind::OpenAiCompatible => request.bearer_auth(api_key),
             ProviderKind::Anthropic => request
                 .header("x-api-key", api_key)

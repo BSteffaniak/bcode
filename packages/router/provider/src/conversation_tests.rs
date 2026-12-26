@@ -874,7 +874,7 @@ pub fn model() -> RouteableModel {
 
 fn provider(kind: ProviderKind, base_url: String) -> ProviderConfig {
     let mut provider = serde_json::from_value::<ProviderConfig>(json!({})).expect("defaults");
-    provider.kind = kind;
+    provider.kind = Some(kind);
     provider.base_url = Some(base_url);
     provider
 }

@@ -172,8 +172,7 @@ pub fn telemetry_database_path(config: &BrouterConfig) -> Option<PathBuf> {
 
 /// Applies provider presets, environment auto-detection, and default policies.
 ///
-/// What is configured explicitly stays as it is, except that a preset decides
-/// the kind of its provider.
+/// What is configured explicitly stays as it is.
 pub fn apply_default_config(config: &mut BrouterConfig) {
     apply_provider_presets(config);
     apply_env_provider_autodetection(config);
@@ -192,10 +191,11 @@ fn apply_provider_presets(config: &mut BrouterConfig) {
             .as_deref()
             .unwrap_or(provider_id)
             .to_lowercase();
-        // The provider id is only a hint, which an explicit other kind refutes.
-        let is_other_kind = provider.kind != ProviderKind::default()
-            && preset_kind(&preset).is_some_and(|kind| kind != provider.kind);
-        if provider.preset.is_none() && is_other_kind {
+        // The provider id is only a hint, which an explicit other kind refutes. An explicit
+        // preset still gives its address and key to another kind, but Codex has its own.
+        let is_other_kind = provider.kind.is_some() && provider.kind != preset_kind(&preset);
+        let is_codex = provider.kind == Some(ProviderKind::OpenaiCodex);
+        if is_other_kind && (provider.preset.is_none() || is_codex) {
             continue;
         }
         apply_provider_preset(provider, &preset);
@@ -215,7 +215,7 @@ fn apply_provider_preset(provider: &mut ProviderConfig, preset: &str) {
     let Some(kind) = preset_kind(preset) else {
         return;
     };
-    provider.kind = kind;
+    provider.kind.get_or_insert(kind);
     provider.introspection.enabled.get_or_insert(true);
     match preset {
         "openrouter" => {
@@ -245,10 +245,7 @@ fn apply_provider_preset(provider: &mut ProviderConfig, preset: &str) {
         }
         "ollama" => {
             provider.base_url.get_or_insert_with(|| {
-                std::env::var("OLLAMA_HOST").map_or_else(
-                    |_| "http://localhost:11434/v1".to_string(),
-                    |host| format!("{}/v1", host.trim_end_matches('/')),
-                )
+                ollama_base_url(std::env::var("OLLAMA_HOST").ok().as_deref())
             });
         }
         "deepseek" => {
@@ -261,6 +258,39 @@ fn apply_provider_preset(provider: &mut ProviderConfig, preset: &str) {
         }
         _ => {}
     }
+}
+
+/// Returns the API root for a value of `OLLAMA_HOST`, which Ollama also reads as the
+/// address to listen on. Scheme, host and port are all optional in it.
+fn ollama_base_url(host: Option<&str>) -> String {
+    let host = host.unwrap_or_default().trim().trim_end_matches('/');
+    if host.contains("://") {
+        return format!("{host}/v1");
+    }
+    let (host, path) = host.split_once('/').unwrap_or((host, ""));
+    let path = if path.is_empty() {
+        String::new()
+    } else {
+        format!("/{path}")
+    };
+    // More than one colon outside of brackets is an IPv6 address without a port.
+    let (name, port) = if host.matches(':').count() > 1 && !host.starts_with('[') {
+        (format!("[{host}]"), None)
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if !port.contains(']') => (name.to_string(), Some(port)),
+            _ => (host.to_string(), None),
+        }
+    };
+    let name = match name.as_str() {
+        "" => "localhost",
+        // To listen on every address is no address to connect to.
+        "0.0.0.0" => "127.0.0.1",
+        "[::]" => "[::1]",
+        name => name,
+    };
+    let port = port.filter(|port| !port.is_empty()).unwrap_or("11434");
+    format!("http://{name}:{port}{path}/v1")
 }
 
 fn apply_env_provider_autodetection(config: &mut BrouterConfig) {
@@ -286,7 +316,7 @@ fn insert_auto_provider(config: &mut BrouterConfig, provider_id: &str, preset: &
         return;
     }
     let mut provider = ProviderConfig {
-        kind: ProviderKind::OpenAiCompatible,
+        kind: None,
         preset: Some(preset.to_string()),
         base_url: None,
         api_key_env: None,
@@ -329,7 +359,8 @@ fn apply_default_omit_request_fields(config: &mut BrouterConfig) {
         if provider.controls.omit_request_fields.is_empty()
             && provider.omit_request_fields.is_empty()
         {
-            let detected = default_omit_request_fields(provider.kind, provider.base_url.as_deref());
+            let detected =
+                default_omit_request_fields(provider.kind(), provider.base_url.as_deref());
             if !detected.is_empty() {
                 provider.controls.omit_request_fields = detected;
             }
@@ -342,7 +373,7 @@ fn apply_default_provider_introspection(config: &mut BrouterConfig) {
         if provider.introspection.disabled {
             continue;
         }
-        match provider.kind {
+        match provider.kind() {
             ProviderKind::OpenaiCodex => {
                 provider.introspection.enabled.get_or_insert(true);
                 provider.introspection.account.get_or_insert(true);
@@ -954,11 +985,11 @@ fn append_fallback_catalog_models(
         let provider_id = ProviderId::new(provider_id.clone());
         let family = provider_family(
             provider_id.as_str(),
-            provider.kind,
+            provider.kind(),
             provider.base_url.as_deref(),
         );
         for catalog_model in catalog.models().iter().filter(|model| {
-            model.provider_kind == brouter_catalog::provider_kind_name(provider.kind)
+            model.provider_kind == brouter_catalog::provider_kind_name(provider.kind())
                 && model.provider_family == family
         }) {
             if models.iter().any(|model| {
@@ -1107,8 +1138,12 @@ fn model_config_to_routeable(
     let provider = config.providers.get(&model.provider);
     let catalog_model = provider.and_then(|provider| {
         catalog.find(
-            provider.kind,
-            &provider_family(&model.provider, provider.kind, provider.base_url.as_deref()),
+            provider.kind(),
+            &provider_family(
+                &model.provider,
+                provider.kind(),
+                provider.base_url.as_deref(),
+            ),
             &model.model,
         )
     });
@@ -1541,7 +1576,7 @@ mod tests {
         config.providers.insert(
             "local".to_string(),
             ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
+                kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some("http://localhost:11434/v1".to_string()),
                 api_key_env: None,
@@ -1584,7 +1619,7 @@ mod tests {
         config.providers.insert(
             "codex".to_string(),
             ProviderConfig {
-                kind: ProviderKind::OpenaiCodex,
+                kind: Some(ProviderKind::OpenaiCodex),
                 preset: None,
                 base_url: None,
                 api_key_env: None,
@@ -1652,7 +1687,7 @@ mod tests {
         config.providers.insert(
             "openai".to_string(),
             ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
+                kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some("https://api.openai.com/v1".to_string()),
                 api_key_env: None,
@@ -1702,7 +1737,7 @@ mod tests {
         config.providers.insert(
             "openai".to_string(),
             ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
+                kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some("https://api.openai.com/v1".to_string()),
                 api_key_env: None,
@@ -1801,8 +1836,67 @@ mod tests {
     fn a_provider_id_does_not_change_an_explicit_kind() {
         let config = parsed("[providers.openai]\nkind = \"openai-codex\"");
 
-        assert_eq!(config.providers["openai"].kind, ProviderKind::OpenaiCodex);
+        assert_eq!(config.providers["openai"].kind(), ProviderKind::OpenaiCodex);
         assert_eq!(config.providers["openai"].base_url, None);
+
+        let config = parsed(
+            r#"
+            [providers.anthropic]
+            kind = "open-ai-compatible"
+            [providers.ollama]
+            [providers.named]
+            preset = "openrouter"
+            kind = "anthropic"
+            [providers.codex]
+            preset = "openai"
+            kind = "openai-codex"
+            [providers.plain]
+            preset = "anthropic"
+            "#,
+        );
+        let provider = |id: &str| {
+            let provider = &config.providers[id];
+            (provider.kind(), provider.base_url.as_deref())
+        };
+        assert_eq!(
+            provider("anthropic"),
+            (ProviderKind::OpenAiCompatible, None)
+        );
+        assert!(provider("ollama").1.is_some());
+        assert_eq!(
+            provider("named"),
+            (
+                ProviderKind::Anthropic,
+                Some("https://openrouter.ai/api/v1")
+            )
+        );
+        assert_eq!(provider("codex"), (ProviderKind::OpenaiCodex, None));
+        assert_eq!(
+            provider("plain"),
+            (
+                ProviderKind::Anthropic,
+                Some("https://api.anthropic.com/v1")
+            )
+        );
+    }
+
+    #[test]
+    fn ollama_host_becomes_a_url() {
+        for (host, url) in [
+            (None, "http://localhost:11434/v1"),
+            (Some(""), "http://localhost:11434/v1"),
+            (Some("127.0.0.1:11434"), "http://127.0.0.1:11434/v1"),
+            (Some("box"), "http://box:11434/v1"),
+            (Some(":8000"), "http://localhost:8000/v1"),
+            (Some("0.0.0.0"), "http://127.0.0.1:11434/v1"),
+            (Some("[::1]:8000"), "http://[::1]:8000/v1"),
+            (Some("[::1]"), "http://[::1]:11434/v1"),
+            (Some("::1"), "http://[::1]:11434/v1"),
+            (Some("box:8000/ollama/"), "http://box:8000/ollama/v1"),
+            (Some("https://box.example/"), "https://box.example/v1"),
+        ] {
+            assert_eq!(ollama_base_url(host), url, "{host:?}");
+        }
     }
 
     fn model<'a>(models: &'a [RouteableModel], id: &str) -> &'a RouteableModel {

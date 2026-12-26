@@ -3151,7 +3151,7 @@ mod tests {
                 .providers
                 .get_mut(provider)
                 .expect("provider should exist")
-                .kind = ProviderKind::Anthropic;
+                .kind = Some(ProviderKind::Anthropic);
         };
         set_kind(&mut config, "failing");
         let app = build_app(&config, TelemetryStore::memory());
@@ -3215,7 +3215,7 @@ mod tests {
             .providers
             .get_mut("healthy")
             .expect("provider should exist")
-            .kind = ProviderKind::Anthropic;
+            .kind = Some(ProviderKind::Anthropic);
         let url = spawn_upstream(build_app(&config, TelemetryStore::memory())).await;
         let address = url
             .trim_start_matches("http://")
@@ -3270,7 +3270,7 @@ mod tests {
                 .providers
                 .get_mut("healthy")
                 .expect("provider should exist")
-                .kind = kind;
+                .kind = Some(kind);
             let telemetry = TelemetryStore::memory();
             let response = build_app(&config, telemetry.clone())
                 .oneshot(chat_request("hello", true))
@@ -3536,7 +3536,7 @@ mod tests {
         config.providers.insert(
             "healthy".to_string(),
             ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
+                kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some(base_url),
                 api_key_env: None,
@@ -3589,7 +3589,7 @@ mod tests {
         providers.insert(
             "failing".to_string(),
             ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
+                kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some(failing_base_url),
                 api_key_env: None,
@@ -3609,7 +3609,7 @@ mod tests {
         providers.insert(
             "healthy".to_string(),
             ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
+                kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some(healthy_base_url),
                 api_key_env: None,

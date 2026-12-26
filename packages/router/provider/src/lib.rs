@@ -133,7 +133,7 @@ impl ProviderClient {
                 .ok_or_else(|| ProviderError::UnknownProvider {
                     provider_id: provider_id.to_string(),
                 })?;
-        match provider.kind {
+        match provider.kind() {
             ProviderKind::OpenAiCompatible => {
                 self.openai_compatible_introspection(provider_id, provider, request)
                     .await
@@ -179,7 +179,7 @@ impl ProviderClient {
         request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, ProviderError> {
         let provider = provider_for(registry, model)?;
-        match provider.kind {
+        match provider.kind() {
             ProviderKind::OpenAiCompatible => {
                 let response = self
                     .openai_compatible_chat_completions(
@@ -256,7 +256,7 @@ impl ProviderClient {
         request: &ChatCompletionRequest,
     ) -> Result<ProviderStreamResponse, ProviderError> {
         let provider = provider_for(registry, model)?;
-        match provider.kind {
+        match provider.kind() {
             ProviderKind::OpenAiCompatible => {
                 let response = self
                     .openai_compatible_chat_completions(
@@ -318,7 +318,7 @@ impl ProviderClient {
         request: &EmbeddingsRequest,
     ) -> Result<ProviderResponse, ProviderError> {
         let provider = provider_for(registry, model)?;
-        match provider.kind {
+        match provider.kind() {
             ProviderKind::OpenAiCompatible => {
                 let response = self
                     .openai_compatible_embeddings(provider, model, request)
@@ -568,7 +568,7 @@ impl ProviderClient {
         tracing::info!(
             component = "provider",
             provider_id = %model.provider,
-            provider_kind = %provider.kind.debug_name(),
+            provider_kind = %provider.kind().debug_name(),
             model_id = %model.id,
             upstream_model = %model.upstream_model,
             base_url = %base_url,
@@ -682,7 +682,7 @@ pub fn sent_controls(
     let Some(provider) = registry.provider(&model.provider) else {
         return SentControls::default();
     };
-    let body = match provider.kind {
+    let body = match provider.kind() {
         ProviderKind::OpenAiCompatible => {
             Ok(openai_compatible_request_body(provider, model, request))
         }
@@ -1339,7 +1339,7 @@ mod tests {
             metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
         };
         let provider = ProviderConfig {
-            kind: ProviderKind::OpenAiCompatible,
+            kind: Some(ProviderKind::OpenAiCompatible),
             preset: None,
             base_url: Some("http://localhost/v1".to_string()),
             api_key_env: None,
@@ -1383,7 +1383,7 @@ mod tests {
             metadata: brouter_catalog_models::ResolvedModelMetadata::default(),
         };
         let provider = ProviderConfig {
-            kind: ProviderKind::OpenAiCompatible,
+            kind: Some(ProviderKind::OpenAiCompatible),
             preset: None,
             base_url: Some("http://localhost/v1".to_string()),
             api_key_env: None,
@@ -1600,7 +1600,7 @@ mod tests {
         providers.insert(
             "fake".to_string(),
             ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
+                kind: Some(ProviderKind::OpenAiCompatible),
                 preset: None,
                 base_url: Some(base_url),
                 api_key_env: None,

@@ -544,7 +544,7 @@ fn unused_setting_warnings(config: &BrouterConfig, warnings: &mut Problems) {
 
 fn provider_warnings(id: &str, provider: &ProviderConfig, warnings: &mut Problems) {
     let path = format!("providers.{id}");
-    let is_codex = provider.kind == ProviderKind::OpenaiCodex;
+    let is_codex = provider.kind() == ProviderKind::OpenaiCodex;
     if is_codex {
         let ignored = "has no effect for openai-codex providers";
         warnings.add_if(
@@ -557,13 +557,19 @@ fn provider_warnings(id: &str, provider: &ProviderConfig, warnings: &mut Problem
             format!("{path}.api_key_env"),
             ignored,
         );
+        warnings.add_if(provider.preset.is_some(), format!("{path}.preset"), ignored);
     } else if provider.auth_profile.is_none()
         && let Some(env_var) = &provider.api_key_env
     {
         missing_env_warning(format!("{path}.api_key_env"), env_var, warnings);
     }
     warnings.add_if(
-        provider.kind == ProviderKind::OpenAiCompatible && provider.base_url.is_none(),
+        !is_codex && provider.auth_profile.is_some() && provider.api_key_env.is_none(),
+        format!("{path}.auth_profile"),
+        "has no effect without api_key_env, which names the key in the profile",
+    );
+    warnings.add_if(
+        provider.kind() == ProviderKind::OpenAiCompatible && provider.base_url.is_none(),
         format!("{path}.base_url"),
         "is missing, so requests to this provider fail",
     );
@@ -586,14 +592,14 @@ fn provider_warnings(id: &str, provider: &ProviderConfig, warnings: &mut Problem
         path_of("usage_endpoints"),
         codex_only,
     );
-    if provider.kind != ProviderKind::OpenAiCompatible {
+    if provider.kind() != ProviderKind::OpenAiCompatible {
         warnings.add_if(
             !provider.effective_omit_request_fields().is_empty(),
             format!("{path}.controls.omit_request_fields"),
             "has no effect; only open-ai-compatible providers use it",
         );
     }
-    if provider.kind == ProviderKind::Anthropic {
+    if provider.kind() == ProviderKind::Anthropic {
         let ignored = "has no effect for anthropic providers";
         warnings.add_if(
             !provider.effective_attribute_mappings().is_empty(),
@@ -700,8 +706,12 @@ fn model_warnings(
     let catalog = FallbackCatalog::default();
     let cataloged = config.providers.get(&model.provider).and_then(|provider| {
         catalog.find(
-            provider.kind,
-            &provider_family(&model.provider, provider.kind, provider.base_url.as_deref()),
+            provider.kind(),
+            &provider_family(
+                &model.provider,
+                provider.kind(),
+                provider.base_url.as_deref(),
+            ),
             &model.model,
         )
     });
@@ -1238,6 +1248,22 @@ mod tests {
             warnings(&config("[router]\ndebug_headers = true")),
             ["router.debug_headers"]
         );
+    }
+
+    #[test]
+    fn provider_settings_without_effect_are_warnings() {
+        for (toml, setting) in [
+            (
+                "[providers.codex]\nkind = \"openai-codex\"\npreset = \"openai\"",
+                "providers.codex.preset",
+            ),
+            (
+                "[providers.two]\nbase_url = \"http://localhost\"\nauth_profile = \"p\"",
+                "providers.two.auth_profile",
+            ),
+        ] {
+            assert_eq!(warnings(&base_with(toml)), [setting], "{toml}");
+        }
     }
 
     #[test]

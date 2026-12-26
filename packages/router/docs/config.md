@@ -183,7 +183,8 @@ Supported preferences are `balanced`, `stronger`, `faster`, `cheaper`,
 - `OPENROUTER_API_KEY` -> OpenRouter preset
 - `OPENAI_API_KEY` -> OpenAI preset
 - `ANTHROPIC_API_KEY` -> Anthropic preset
-- `OLLAMA_HOST` -> Ollama OpenAI-compatible preset
+- `OLLAMA_HOST` -> Ollama OpenAI-compatible preset. The value is one that Ollama takes, such as `127.0.0.1:11434` or `http://box:11434`.
+- `DEEPSEEK_API_KEY` -> DeepSeek preset
 
 Auto-detected providers enable startup catalog introspection and discovered models. Provider presets can also be used explicitly:
 
@@ -196,8 +197,8 @@ Built-in profiles available without config: `balanced`, `cheap`, `fast`, `strong
 
 ## `[providers.<id>]`
 
-- `kind`: `open-ai-compatible`, `anthropic`, or `openai-codex`; defaults to `open-ai-compatible`
-- `preset`: optional provider preset: `openrouter`, `openai`, `anthropic`, `ollama`, or `deepseek`. Without it, a provider with one of these IDs gets that preset, unless `kind` says otherwise.
+- `kind`: `open-ai-compatible`, `anthropic`, or `openai-codex`; defaults to that of the preset, else to `open-ai-compatible`. A `kind` that is set always applies.
+- `preset`: optional provider preset: `openrouter`, `openai`, `anthropic`, `ollama`, or `deepseek`. It fills in what is not set. Without it, a provider with one of these IDs gets that preset, unless `kind` is set to another kind than the preset has.
 - `base_url` optional string; required for OpenAI-compatible providers
 - `api_key_env` optional string
 - `timeout_ms` optional integer; for streamed chat responses it limits only the wait for the response to start

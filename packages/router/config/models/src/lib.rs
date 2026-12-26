@@ -817,12 +817,13 @@ const fn default_candidate_limit() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
-    #[serde(default)]
-    pub kind: ProviderKind,
+    /// API that the provider speaks; see [`Self::kind()`]. What is set here is never changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProviderKind>,
     /// Built-in settings to apply: `openrouter`, `openai`, `anthropic`, `ollama` or `deepseek`.
     /// When unset, the provider id is used as the preset name, unless `kind` is set to another
-    /// kind than that preset has. A preset overrides `kind` and fills in unset connection
-    /// settings.
+    /// kind than that preset has. A preset fills in unset connection settings and an unset
+    /// `kind`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     /// API root URL. Required for OpenAI-compatible providers; `openai-codex` ignores it.
@@ -868,6 +869,12 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
+    /// Returns the kind of the provider, which is OpenAI-compatible if it is not set.
+    #[must_use]
+    pub fn kind(&self) -> ProviderKind {
+        self.kind.unwrap_or_default()
+    }
+
     /// Returns virtual variants merged from declarative controls and legacy fields.
     #[must_use]
     pub fn effective_virtual_variants(&self) -> VirtualVariantsConfig {
