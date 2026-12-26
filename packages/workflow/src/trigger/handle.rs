@@ -1,6 +1,7 @@
 //! Running triggers and how they are stopped.
 
 use std::future::Future;
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -89,8 +90,7 @@ impl TriggerHandle {
         }
     }
 
-    /// Ask the trigger to stop and wait for it. Dropping this future once it has started
-    /// waiting leaves the task running rather than aborting it.
+    /// Ask the trigger to stop and wait for it. Dropping this future aborts the task.
     ///
     /// # Errors
     ///
@@ -100,14 +100,31 @@ impl TriggerHandle {
         self.join().await
     }
 
-    /// Wait for the trigger's result.
+    /// Ask the trigger to stop and wait up to `grace` for it; past that, end its task and wait
+    /// up to `abort_grace` for it to be gone. Returns whether the task has ended: one that never
+    /// yields cannot be ended.
+    pub(crate) async fn stop_within(mut self, grace: Duration, abort_grace: Duration) -> bool {
+        self.stop.send_replace(true);
+        if tokio::time::timeout(grace, self.join()).await.is_ok() {
+            return true;
+        }
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+        tokio::time::timeout(abort_grace, self.join()).await.is_ok()
+    }
+
+    /// Wait for the trigger's result. The task stays owned while this waits, so dropping the
+    /// future leaves the handle able to end it.
     pub(crate) async fn join(&mut self) -> Result<(), TriggerError> {
-        match self.task.take() {
-            Some(task) => match task.await {
-                Ok(result) => result,
-                Err(error) => Err(TriggerError::Failed(format!("trigger task ended: {error}"))),
-            },
-            None => Ok(()),
+        let Some(task) = self.task.as_mut() else {
+            return Ok(());
+        };
+        let ended = task.await;
+        self.task = None;
+        match ended {
+            Ok(result) => result,
+            Err(error) => Err(TriggerError::Failed(format!("trigger task ended: {error}"))),
         }
     }
 }
@@ -117,5 +134,51 @@ impl Drop for TriggerHandle {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    struct Ended(Arc<AtomicBool>);
+
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A trigger that ignores the stop request, and whether its task has ended.
+    fn stubborn() -> (TriggerHandle, Arc<AtomicBool>) {
+        let ended = Arc::new(AtomicBool::new(false));
+        let guard = Ended(Arc::clone(&ended));
+        let handle = TriggerHandle::spawn(move |_stop| async move {
+            let _guard = guard;
+            std::future::pending().await
+        });
+        (handle, ended)
+    }
+
+    #[tokio::test]
+    async fn a_trigger_that_does_not_stop_in_time_is_ended() {
+        let (handle, ended) = stubborn();
+        let grace = Duration::from_millis(20);
+        assert!(handle.stop_within(grace, Duration::from_secs(10)).await);
+        assert!(ended.load(Ordering::SeqCst), "its task is gone");
+
+        // Giving up on `stop` ends the task too.
+        let (handle, ended) = stubborn();
+        assert!(tokio::time::timeout(grace, handle.stop()).await.is_err());
+        for _ in 0..1_000 {
+            if ended.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("the task was left running");
     }
 }

@@ -1,8 +1,11 @@
-//! Default retry policies, step timeouts, wait cycles and the driving heartbeat.
+//! Default retry policies, step timeouts, wait cycles, and driving: its heartbeat and stopping.
 
 use std::time::Duration;
 
-use bcode_workflow_models::{RetryPolicy, RunId, RunStatus, TaskOutcome, TaskStatus, Workflow};
+use bcode_workflow_models::{
+    Body, Exhaustion, LoopStep, RetryPolicy, RunId, RunStatus, Step, StepKind, TaskOutcome,
+    TaskStatus, Workflow,
+};
 use serde_json::{Value, json};
 
 use super::kinds::World;
@@ -275,3 +278,50 @@ both_backends!(
     timeouts_fail_parked_steps_after_aborting_owned_work,
     waits_that_would_form_a_cycle_are_refused,
 );
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_engine_stops_when_asked() {
+    let store = Store::new(Backend::Memory).await;
+    let (clock, world) = setup();
+    let engine = engine(&store, "a", &clock, &world);
+    // Every pass makes progress: the loop never runs out of iterations.
+    let workflow = Workflow::new(
+        "busy",
+        vec![Step::new(
+            "again".into(),
+            StepKind::Loop(LoopStep {
+                body: Body::Step(Box::new(plugin("echo", "echo", Value::Null))),
+                until: Some("false".into()),
+                max: None,
+                on_exhausted: Exhaustion::Fail,
+            }),
+        )],
+    );
+    let run = engine
+        .submit(submission(workflow, Value::Null))
+        .await
+        .expect("submit")
+        .run
+        .id;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let driver = engine.clone();
+    let driving = tokio::spawn(async move {
+        driver
+            .drive(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    until_status(&engine, &run, "again", TaskStatus::Waiting).await;
+    stop.send(()).expect("stop");
+    tokio::time::timeout(Duration::from_secs(10), driving)
+        .await
+        .expect("the engine stops although work is left")
+        .expect("join")
+        .expect("drive");
+    assert_eq!(status_of(&engine, &run).await, RunStatus::Active);
+    assert!(
+        engine.owned_runs().await.is_empty(),
+        "the lease is released"
+    );
+}

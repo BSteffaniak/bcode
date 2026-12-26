@@ -392,8 +392,9 @@ impl Engine {
 
     /// Drive owned and adoptable runs until `shutdown` resolves, then release every run lease.
     ///
-    /// `shutdown` is polled only after a pass that makes no progress, so long phases and busy
-    /// runs delay it.
+    /// `shutdown` is polled after every pass, so a busy run does not delay it. The phases of the
+    /// pass under way are finished first: an effect cut off halfway could not be told from one
+    /// that never happened.
     ///
     /// While driving, a heartbeat renews owned leases on its own schedule, so a phase that
     /// runs longer than a lease's lifetime does not lose its run. Work that waits on the
@@ -413,6 +414,9 @@ impl Engine {
             loop {
                 let report = self.tick().await?;
                 if report.progressed() {
+                    if futures::poll!(shutdown.as_mut()).is_ready() {
+                        return Ok(());
+                    }
                     continue;
                 }
                 let renew_at = self
