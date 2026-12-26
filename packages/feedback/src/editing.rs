@@ -3,8 +3,9 @@
 //!
 //! Each change is one transaction that updates the item and records the change in its history.
 //! Changes that make earlier triage stale queue the item for triage again in the same
-//! transaction: editing the text of an item that was triaged or is being triaged, and answering
-//! a triage question, unless the caller says otherwise. Other changes queue it only when asked.
+//! transaction: editing the text of an item that was triaged or had triage asked for, and
+//! answering a triage question, unless the caller says otherwise. Other changes queue it only
+//! when asked.
 
 use std::path::Path;
 
@@ -152,8 +153,9 @@ impl FeedbackStore {
     /// adding or removing tags sets the whole resulting tag set.
     ///
     /// # Errors
-    /// * [`FeedbackStoreError::Invalid`] for out-of-bounds values, too many tags or facets, an
-    ///   empty request, or a full history.
+    /// * [`FeedbackStoreError::Invalid`] for out-of-bounds values, too many tags or facets, or a
+    ///   full history.
+    /// * [`FeedbackStoreError::Forbidden`] for an empty request.
     /// * [`FeedbackStoreError::NotFound`] for an unknown item, or a database error.
     pub fn update(
         &self,
@@ -228,8 +230,9 @@ impl FeedbackStore {
     /// Remove an attachment, as the person, and delete its stored copy.
     ///
     /// # Errors
-    /// * [`FeedbackStoreError::Forbidden`] when an agent asks; only people remove attachments.
-    /// * [`FeedbackStoreError::NotFound`] for an unknown item or attachment.
+    /// * [`FeedbackStoreError::Forbidden`] when an agent asks (only people remove attachments),
+    ///   or the item has no attachment with that number.
+    /// * [`FeedbackStoreError::NotFound`] for an unknown item.
     /// * [`FeedbackStoreError::Invalid`] for a full history, or a database error.
     pub fn detach(
         &self,

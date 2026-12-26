@@ -163,7 +163,7 @@ pub struct Candidate {
     pub id: FeedbackId,
     /// Its status.
     pub status: FeedbackStatus,
-    /// When it last changed status or was last reported, in Unix milliseconds.
+    /// When it was last updated or reported, in Unix milliseconds.
     pub last_active_ms: u64,
     /// Its features.
     pub features: Features,
@@ -174,7 +174,7 @@ pub struct Candidate {
 pub struct Learned {
     /// Items whose alias equals the report's fingerprint and entity signature.
     pub aliases: BTreeSet<FeedbackId>,
-    /// Items known to be distinct from reports with this fingerprint or entity signature.
+    /// Items known to be distinct from reports with this fingerprint and entity signature.
     pub distinct: BTreeSet<FeedbackId>,
 }
 
@@ -187,7 +187,7 @@ pub struct Scored {
     pub score_permille: u16,
     /// How it matched.
     pub matcher: Matcher,
-    /// Signals for and against, such as `entities:tools=page_create` or `-app`.
+    /// Signals for and against, such as `entities.tools=page_create` or `-kind_mismatch`.
     pub signals: Vec<String>,
 }
 
@@ -209,8 +209,8 @@ pub enum Outcome {
 /// are never matched. A learned alias, then an equal fingerprint of an exact kind, attaches
 /// outright with score 1000. Otherwise the composite score decides:
 ///
-/// * at or above the attach threshold, with supporting entity or template evidence and no
-///   evidence against, the best candidate is attached;
+/// * at or above the attach threshold, with supporting entity or template evidence, a second
+///   independent piece of evidence and no evidence against, the best candidate is attached;
 /// * below the review threshold the report is new;
 /// * otherwise up to [`MAX_ADJUDICATION_CANDIDATES`] candidates at or above the review
 ///   threshold go to review, best first.

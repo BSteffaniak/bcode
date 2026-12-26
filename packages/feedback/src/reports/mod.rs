@@ -43,7 +43,7 @@ use schema::{ALIASES, COUNTERS, DISTINCT, MERGES, OCCURRENCES, REPORTS};
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Most merge hops followed to find the item that absorbed another.
 const MAX_MERGE_HOPS: usize = 8;
-/// Most held reports settled again in one pass.
+/// Most received and held reports, together, settled in one pass.
 pub const MAX_HELD_PER_PASS: usize = 16;
 /// Notice state of a settled report its session has not been told about.
 const NOTICE_PENDING: &str = "pending";
@@ -68,7 +68,8 @@ impl FeedbackStore {
     ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for an out-of-bounds request or policy, or a database
-    /// error. A failure after the report was saved leaves it `received`, to be settled again.
+    /// error. A failure after the report was saved but before it was settled leaves it
+    /// `received`, to be settled again.
     pub fn report(
         &self,
         request: &ReportFeedbackRequest,

@@ -114,7 +114,7 @@ pub(super) fn is_kind_word(word: &str) -> bool {
 ///   followed by `:`, `/`, `=` or a space and a subject. The subject is lowercased, limited to
 ///   `[a-z0-9._:/-]` and bounded; for tool and plugin kinds it is the bare name.
 /// * A hint naming only a tool or plugin kind takes its subject from the report when the text
-///   names exactly one tool or plugin. A hint naming only another kind maps to nothing, since
+///   names exactly one tool or plugin. A hint naming only another kind is not usable, since
 ///   those kinds need a subject to mean one problem.
 /// * Without a usable hint, a report whose text names exactly one tool together with words
 ///   saying it was not offered maps to `tool_unavailable`. No other kind is inferred.

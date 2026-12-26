@@ -109,7 +109,7 @@ impl FeedbackStore {
     /// Queue an item for triage: for the first time, again after it was blocked or skipped, or
     /// again after it was triaged, when it is triaged anew with its history.
     ///
-    /// A request that was skipped, blocked or had a turn admitted is queued at once; one whose
+    /// The request is queued for immediate delivery and any lease on it is dropped. One whose
     /// turn was admitted, or that was blocked or completed, gets a new generation so a new turn
     /// is delivered.
     ///
@@ -185,7 +185,8 @@ impl FeedbackStore {
             .transpose()
     }
 
-    /// Lease queued, untriaged items whose retry delay has passed, oldest first.
+    /// Lease queued, untriaged items whose retry delay has passed, oldest first. The request can
+    /// ask to ignore the delay.
     ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for a bad holder, lease or limit, or a database error.
@@ -242,9 +243,10 @@ impl FeedbackStore {
     /// was triaged meanwhile.
     ///
     /// # Errors
-    /// * [`FeedbackStoreError::Conflict`] when the generation changed, a person blocked or
-    ///   skipped delivery, or another holder's lease is running.
-    /// * [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::NotFound`], or a database error.
+    /// * [`FeedbackStoreError::Conflict`] when the generation changed, delivery was blocked or
+    ///   skipped, another holder's lease is running, or there is no triage request (as for an
+    ///   unknown item).
+    /// * [`FeedbackStoreError::Invalid`], or a database error.
     pub fn triage_started(
         &self,
         request: &TriageStartedRequest,
@@ -284,8 +286,9 @@ impl FeedbackStore {
     ///
     /// # Errors
     /// * [`FeedbackStoreError::Conflict`] when the generation changed, the request is no longer
-    ///   queued, or another holder's lease is running.
-    /// * [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::NotFound`], or a database error.
+    ///   queued, another holder's lease is running, or there is no triage request (as for an
+    ///   unknown item).
+    /// * [`FeedbackStoreError::Invalid`], or a database error.
     pub fn triage_failed(
         &self,
         request: &TriageFailedRequest,
@@ -369,13 +372,15 @@ impl FeedbackStore {
     /// A failed turn is delivered again as a new generation after a delay that grows with the
     /// round's turns, until the round reaches [`MAX_FAILED_TRIAGE_TURNS`] turns, then delivery
     /// is blocked with the last failure as its reason. A turn that finished without triaging
-    /// is delivered again until [`MAX_TRIAGE_GENERATIONS`] turns did so, then delivery is
-    /// blocked. A cancelled turn blocks delivery: a person stopped it.
+    /// is delivered again, also after a delay, until the round reaches
+    /// [`MAX_TRIAGE_GENERATIONS`] turns, then delivery is blocked. A cancelled turn blocks
+    /// delivery: a person stopped it.
     /// Nothing changes when the turn is no longer the item's current one or the item was
     /// triaged meanwhile.
     ///
     /// # Errors
-    /// [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::NotFound`], or a database error.
+    /// * [`FeedbackStoreError::Conflict`] when the untriaged item has no triage request.
+    /// * [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::NotFound`], or a database error.
     pub fn triage_turn_ended(
         &self,
         request: &TriageTurnEndedRequest,

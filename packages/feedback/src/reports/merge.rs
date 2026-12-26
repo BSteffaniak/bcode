@@ -32,9 +32,10 @@ impl FeedbackStore {
     /// Merge `loser` into `survivor`, as `actor`. Returns the survivor.
     ///
     /// # Errors
-    /// * [`FeedbackStoreError::Invalid`] for a self-merge or malformed reasoning.
-    /// * [`FeedbackStoreError::Forbidden`] when either item is merged already, its status is
-    ///   not known to this build, or an agent merges an item a person verified or dismissed.
+    /// * [`FeedbackStoreError::Invalid`] for a self-merge, malformed reasoning, or an item whose
+    ///   status is not known to this build.
+    /// * [`FeedbackStoreError::Forbidden`] when either item is merged already, or an agent
+    ///   merges away an item a person verified or dismissed.
     /// * [`FeedbackStoreError::NotFound`], or a database error.
     pub fn merge(
         &self,
@@ -139,7 +140,9 @@ impl FeedbackStore {
     /// previous status returns. Returns the restored item.
     ///
     /// # Errors
-    /// * [`FeedbackStoreError::Forbidden`] when the item is not merged.
+    /// * [`FeedbackStoreError::Forbidden`] when the item is not merged or no merge of it is
+    ///   recorded.
+    /// * [`FeedbackStoreError::Invalid`] for a malformed reason.
     /// * [`FeedbackStoreError::NotFound`], or a database error.
     pub fn unmerge(
         &self,
@@ -253,6 +256,7 @@ impl FeedbackStore {
     /// # Errors
     /// * [`FeedbackStoreError::Forbidden`] for the occurrence that created the item.
     /// * [`FeedbackStoreError::NotFound`] when the item or attached occurrence is missing.
+    /// * [`FeedbackStoreError::Invalid`] for a malformed reason or an invalid policy.
     /// * A database error.
     pub fn detach_occurrence(
         &self,

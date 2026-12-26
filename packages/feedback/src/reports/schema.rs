@@ -13,11 +13,13 @@ use crate::database::column;
 
 /// Reports as received, with how each was settled and its delivery to the intake agent.
 pub const REPORTS: &str = "feedback_reports";
-/// One row per session that reported an item's problem.
+/// Reports of an item's problem; a session's repeats raise the count of its row.
 pub const OCCURRENCES: &str = "feedback_occurrences";
-/// Report shapes the intake agent tied to an item; later identical reports attach directly.
+/// Report shapes tied to an item by the intake agent or a merge; later identical reports attach
+/// directly.
 pub const ALIASES: &str = "feedback_aliases";
-/// Report shapes the intake agent ruled distinct from an item; never shortlisted again.
+/// Report shapes ruled distinct from an item, by the intake agent or by detaching an
+/// occurrence; never shortlisted again.
 pub const DISTINCT: &str = "feedback_distinct_pairs";
 /// Merges, with what moved so they can be undone.
 pub const MERGES: &str = "feedback_merges";

@@ -5,8 +5,8 @@
 //! derives from the batch key and generation: a retry after a lost acknowledgement finds the
 //! turn already admitted. A turn that ends with reports undecided delivers them again as a new
 //! generation, up to [`MAX_TRIAGE_GENERATIONS`]; after that, or when a person cancels it, the
-//! remaining reports are filed as new items, since keeping problems separate is the safe
-//! default.
+//! remaining reports are filed as new items (or held by a cap), since keeping problems separate
+//! is the safe default.
 //!
 //! The same queue carries audits: a sample of the filter's own decisions, which the intake agent
 //! confirms or disputes without changing them.
@@ -196,7 +196,8 @@ impl FeedbackStore {
     }
 
     /// Record that a leased batch could not be delivered: retry after a delay, or file its
-    /// reports as new items.
+    /// reports as new items. Without a retry, a cap may hold a report instead, and audits are
+    /// dropped.
     ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for an invalid policy, or a database error.
@@ -293,7 +294,8 @@ impl FeedbackStore {
 
     /// Record that a batch's intake turn ended. Reports it did not decide are delivered again
     /// as a new generation, or filed as new items once generations run out or a person
-    /// cancelled the turn.
+    /// cancelled the turn. In those last cases a cap may hold a report instead, and audits are
+    /// dropped.
     ///
     /// Ending the same turn twice changes nothing the second time.
     ///
@@ -369,8 +371,10 @@ impl FeedbackStore {
     ///
     /// # Errors
     /// * [`FeedbackStoreError::Forbidden`] when the report is not awaiting a decision.
+    /// * [`FeedbackStoreError::ReportNotFound`] for an unknown report.
     /// * [`FeedbackStoreError::NotFound`] when a named item does not exist.
-    /// * [`FeedbackStoreError::Invalid`] for malformed reasoning or related items.
+    /// * [`FeedbackStoreError::Invalid`] for malformed reasoning or related items, an invalid
+    ///   policy, or an attach target that is merged or has an unrecognized status.
     /// * A database error.
     pub fn adjudicate(
         &self,

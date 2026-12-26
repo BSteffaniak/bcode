@@ -10,8 +10,9 @@
 //! session's transcript may be compacted, but items, triage and status live here.
 //!
 //! Items recorded with [`FeedbackStore::record_for_triage`] carry a durable triage request,
-//! written in the same transaction, that dispatchers lease and deliver to the intake session
-//! until a turn triages the item (see [`dispatch`]).
+//! written in the same transaction. Unless triage was skipped, dispatchers lease it and deliver
+//! it to the intake session until a turn triages the item or delivery is blocked (see
+//! [`dispatch`]).
 //!
 //! Compatibility: schema version 1 gained the `feedback_triage_requests` table additively. It
 //! is created on open when missing; builds that predate it ignore it, and items they record
@@ -25,8 +26,8 @@
 //! wording. Fields a person set win over triage until the person clears them.
 //!
 //! Status rules: an [`Actor::Agent`] may only move an item between
-//! [`FeedbackStatus::Open`] and [`FeedbackStatus::AgentResolved`], and never touches an item
-//! a person has verified or dismissed. Only an [`Actor::User`] verifies or dismisses.
+//! [`FeedbackStatus::Open`] and [`FeedbackStatus::AgentResolved`], and never changes the status
+//! of an item a person has verified or dismissed. Only an [`Actor::User`] verifies or dismisses.
 
 mod attachments;
 mod database;
@@ -64,31 +65,35 @@ const MAX_SCAN: usize = 5_000;
 /// Failure of a store operation.
 #[derive(Debug, thiserror::Error)]
 pub enum FeedbackStoreError {
-    /// The request violates a bound.
+    /// Validation failed: the request, policy or item breaks a bound or rule.
     #[error(transparent)]
     Invalid(#[from] FeedbackValidationError),
-    /// No item has this id.
+    /// No item has this id, or the item does not have the occurrence asked for.
     #[error("{0} does not exist")]
     NotFound(FeedbackId),
     /// No report has this id.
     #[error("{0} does not exist")]
     ReportNotFound(bcode_feedback_models::ReportId),
-    /// The actor may not make this status change.
+    /// The operation is not allowed for this actor or in the current state, or it names
+    /// nothing to act on.
     #[error("{0}")]
     Forbidden(&'static str),
-    /// An attachment source is missing, a symbolic link, too large, or the item is full.
+    /// An attachment source is missing or unreadable, is or contains a symbolic link or special
+    /// file, is too large or nested too deeply, or the item is full.
     #[error("attachment rejected: {0}")]
     AttachmentRejected(String),
-    /// The item changed concurrently; read it again and retry.
+    /// The item or its triage request is not in the expected state, for example because it
+    /// changed concurrently; read it again.
     #[error("{0} changed concurrently; read it again")]
     Conflict(FeedbackId),
     /// The database was written by a newer or unknown schema; it is left untouched.
     #[error("feedback store schema {0} is not supported by this build")]
     UnsupportedSchema(i64),
-    /// The database path is not a regular file or its directory cannot be created.
+    /// The database path or an attachment's stored path is unusable, for example because a
+    /// directory cannot be created or a copy cannot be written.
     #[error("feedback store path {0} is unusable: {1}")]
     Path(PathBuf, String),
-    /// A stored row does not decode.
+    /// A stored row does not decode, or a value cannot be encoded for storage.
     #[error("feedback store holds invalid data: {0}")]
     Corrupt(String),
     /// The database rejected an operation.
@@ -139,9 +144,10 @@ impl FeedbackStore {
     /// Open, creating if needed, the store at an explicit database path.
     ///
     /// # Errors
-    /// * [`FeedbackStoreError::Path`] when the path is not a regular file or its directory
-    ///   cannot be created.
+    /// * [`FeedbackStoreError::Path`] when the path has no parent, cannot be inspected or is not
+    ///   a regular file, or its directory cannot be created.
     /// * [`FeedbackStoreError::UnsupportedSchema`] when the database has an unknown version.
+    /// * [`FeedbackStoreError::Corrupt`] when the schema version cannot be read.
     /// * [`FeedbackStoreError::Database`] when `SQLite` fails.
     pub fn open_at(path: &Path) -> Result<Self, FeedbackStoreError> {
         let parent = path
@@ -213,10 +219,12 @@ impl FeedbackStore {
         })
     }
 
-    /// List matching items, newest first.
+    /// List matching items in the query's order, newest first by default.
     ///
-    /// A call scans a bounded number of rows. When the scan budget runs out before `limit`
-    /// matches are found, the page holds fewer items and `next_before` continues the scan.
+    /// A call scans a bounded number of rows. Newest first, when the scan budget runs out before
+    /// `limit` matches are found, the page holds fewer items and `next_before` continues the
+    /// scan. In other orders only the first 5000 rows are considered, and `next_offset` pages
+    /// through the matches among them.
     ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for a bad limit, or a database error.
@@ -368,7 +376,8 @@ impl FeedbackStore {
     ///
     /// # Errors
     /// * [`FeedbackStoreError::Forbidden`] when an agent sets a status reserved for people, or
-    ///   changes an item a person verified or dismissed.
+    ///   changes an item a person verified or dismissed; or when anyone changes a merged item or
+    ///   sets [`FeedbackStatus::Merged`].
     /// * [`FeedbackStoreError::Conflict`] when the status changed since it was read.
     /// * [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::NotFound`], or a database error.
     pub fn set_status(
@@ -424,7 +433,8 @@ impl FeedbackStore {
         self.get(request.id)
     }
 
-    /// Link one item to another, as the person. Linking twice with the same kind is a no-op.
+    /// Link one item to another, as the person. Linking twice with the same kind adds no second
+    /// link or history entry.
     ///
     /// # Errors
     /// See [`Self::link_as`].

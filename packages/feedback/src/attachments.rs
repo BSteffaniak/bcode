@@ -1,7 +1,8 @@
 //! Attachments: files and directory trees copied into `<root>/attachments/fb-<n>/`.
 //!
-//! Sources are checked before anything is copied: the path must be absolute, contain no
-//! symbolic links, and stay within [`MAX_ATTACHMENT_BYTES`] and [`MAX_ATTACHMENT_FILES`].
+//! Sources are checked before anything is copied: the path must be absolute, neither it nor
+//! anything under it may be a symbolic link, and it must stay within [`MAX_ATTACHMENT_BYTES`]
+//! and [`MAX_ATTACHMENT_FILES`].
 //! The copy is written beside its final name and renamed into place, so a failed copy never
 //! leaves a partial attachment, and a copy whose row cannot be recorded is removed.
 
@@ -37,8 +38,9 @@ impl FeedbackStore {
     /// # Errors
     /// * [`FeedbackStoreError::Invalid`] for a malformed request.
     /// * [`FeedbackStoreError::NotFound`] for an unknown item.
-    /// * [`FeedbackStoreError::AttachmentRejected`] when the source is missing, a symbolic
-    ///   link, contains one, is too large, or the item already has [`MAX_ATTACHMENTS`].
+    /// * [`FeedbackStoreError::AttachmentRejected`] when the source is missing or unreadable, is
+    ///   or contains a symbolic link or special file, is too large or nested too deeply, or the
+    ///   item already has [`MAX_ATTACHMENTS`].
     /// * [`FeedbackStoreError::Path`] when the copy cannot be written, or a database error.
     pub fn attach_as(
         &self,
