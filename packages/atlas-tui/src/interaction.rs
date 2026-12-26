@@ -312,8 +312,8 @@ pub fn generic_response(text: &str) -> ToolExchangeResolution {
 
 /// The interaction adapter capability Atlas declares while resolving `interaction`.
 ///
-/// With it the daemon routes the resolution to a consumer that supports its schema and version.
-/// `None` when it lacks a schema, a schema version or a producer.
+/// The daemon refuses a resolution from a client that declares no adapter for the exchange's
+/// producer, schema and version. `None` when `interaction` lacks one of these.
 #[must_use]
 pub fn adapter_for(
     interaction: &InteractionViewSummary,

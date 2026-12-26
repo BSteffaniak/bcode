@@ -30,9 +30,9 @@ use super::plugin::role_style;
 use super::status::Status;
 use crate::theme::AtlasTheme;
 
-/// Logical lines of a user message kept at `Condensed` (a preview limit; rows still wrap).
+/// Logical lines of a user message kept at `Condensed`, and the most rows they wrap to.
 pub const CONDENSED_USER_LINES: usize = 3;
-/// Logical lines of an assistant message kept at `Condensed`.
+/// Logical lines of an assistant message kept at `Condensed`, and the most rows they take.
 pub const CONDENSED_ASSISTANT_LINES: usize = 4;
 /// Most transcript items a `Condensed` band considers, newest last (a work bound).
 pub const CONDENSED_MAX_ITEMS: usize = 64;
@@ -380,7 +380,7 @@ pub fn outline<'a>(session: &SessionData<'a>, data: &BandData<'a>) -> Rows<'a> {
     rows
 }
 
-/// The first `limit` logical lines of `text`, with an ellipsis line when more remain (a
+/// The first `limit` logical lines of `text`, ending in an ellipsis when more remain (a
 /// preview limit; the kept lines still wrap through BMUX).
 fn first_lines(text: &str, limit: usize) -> String {
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());

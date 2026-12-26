@@ -36,7 +36,7 @@ pub const INITIAL_ITEMS: usize = 48;
 pub const PAGE_ITEMS: usize = 32;
 /// The item limit of a latest-window request, unless it asks for more items than this.
 pub const MAX_WINDOW_ITEMS: usize = 256;
-/// How long one event wait lasts before commands are checked.
+/// How long one event wait lasts at most; a command ends it at once.
 const EVENT_POLL: Duration = Duration::from_millis(100);
 /// First delay between reattachment attempts; it doubles up to [`MAX_RECONNECT_DELAY`].
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
