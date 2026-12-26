@@ -42,7 +42,9 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
-use switchy_database::query::{FilterableQuery as _, SortDirection, where_eq, where_not_eq};
+use switchy_database::query::{
+    FilterableQuery as _, SortDirection, count_all, where_eq, where_not_eq,
+};
 use switchy_database::schema::{Column, DataType, create_table};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
 use switchy_database_connection::{SqliteAccess, SqliteOpenOptions, open_sqlite_rusqlite};
@@ -55,6 +57,10 @@ const BLIMS_STATE_DIR_ENV: &str = "BCODE_BLIMS_STATE_DIR";
 const DEFAULT_STATE_ROOT: &str = ".bcode/blims";
 const DATABASE_FILE_NAME: &str = "blims.sqlite";
 const SCHEMA_VERSION: i64 = 1;
+
+/// How tables, starter content and projections are made. Raise it with any change to one of them,
+/// so that a database made the way before is brought up to date when it opens.
+const PROJECTION_VERSION: i64 = 1;
 
 /// How long a call waits for another one to finish with the database. Calls hold it for
 /// milliseconds; only a rebuild of a long event log takes longer.
@@ -2227,22 +2233,95 @@ fn open_database(path: &Path, access: SqliteAccess) -> Result<Box<dyn Database>,
     }
 }
 
-/// Create the tables and starter content that the database lacks, and rebuild its projections.
-///
-/// One write transaction holds the checks for starter content and their inserts, so that two calls
-/// that open the database at once do not both insert it.
+/// Create the tables and starter content that the database lacks, and bring its projections up to
+/// date.
 #[allow(clippy::future_not_send)]
 async fn initialize_schema(database: &dyn Database) -> Result<(), BlimsStateError> {
-    in_transaction(database, |database| {
-        Box::pin(async move {
-            create_core_tables(database).await?;
-            seed_core_rows(database).await?;
-            record_missing_events(database).await?;
-            rebuild_projections_from_database(database).await?;
-            Ok(())
-        })
+    in_transaction(database, |_| Box::pin(async { Ok(()) })).await
+}
+
+/// Bring the database up to date inside the caller's write transaction. That replays no event when
+/// the database already is.
+async fn ensure_current(database: &dyn Database) -> Result<(), BlimsStateError> {
+    if is_current(database).await? {
+        return Ok(());
+    }
+    create_core_tables(database).await?;
+    seed_core_rows(database).await?;
+    record_missing_events(database).await?;
+    rebuild_projections_from_database(database).await?;
+    Ok(())
+}
+
+/// Whether the projections are those of the whole event log, as this version makes them.
+async fn is_current(database: &dyn Database) -> Result<bool, BlimsStateError> {
+    if !database.table_exists(ProjectionStamp::TABLE).await? {
+        return Ok(false);
+    }
+    has_stamp(database, &measure_projections(database).await?).await
+}
+
+async fn has_stamp(
+    database: &dyn Database,
+    stamp: &ProjectionStamp,
+) -> Result<bool, BlimsStateError> {
+    let stored = database
+        .select(ProjectionStamp::TABLE)
+        .limit(1)
+        .execute_first(database)
+        .await?;
+    Ok(stored.is_some_and(|stored| row_matches(&stored, &stamp.values())))
+}
+
+/// Record that the projections now include every event.
+async fn stamp_projections(database: &dyn Database) -> Result<(), BlimsStateError> {
+    let stamp = measure_projections(database).await?;
+    if !has_stamp(database, &stamp).await? {
+        write_projection(database, &stamp).await?;
+    }
+    Ok(())
+}
+
+/// What the projections were when they were last brought up to date. This version updates it with
+/// every event it records, so a difference means that the projections are behind or damaged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectionStamp {
+    projection_version: i64,
+    last_event_id: i64,
+    /// The rows of every projection together.
+    row_count: i64,
+    /// When a starter row was made. Versions without a stamp write every row anew each time they
+    /// open the database, with the time of the opening in place of the event's.
+    first_row_at: String,
+}
+
+async fn measure_projections(database: &dyn Database) -> Result<ProjectionStamp, BlimsStateError> {
+    let mut row_count = 0;
+    for table in PROJECTIONS {
+        let counted = database
+            .select(table)
+            .project_as(count_all(), "row_count")
+            .execute_first(database)
+            .await?
+            .ok_or(BlimsStateError::MissingColumn("row_count"))?;
+        row_count += required_i64(&counted, "row_count")?;
+    }
+    let first = database
+        .select("memories")
+        .columns(&["created_at"])
+        .sort("id", SortDirection::Asc)
+        .limit(1)
+        .execute_first(database)
+        .await?;
+    Ok(ProjectionStamp {
+        projection_version: PROJECTION_VERSION,
+        last_event_id: latest_event_id(database).await?,
+        row_count,
+        first_row_at: first
+            .map(|row| required_text(&row, "created_at"))
+            .transpose()?
+            .unwrap_or_default(),
     })
-    .await
 }
 
 async fn create_core_tables(
@@ -2280,6 +2359,16 @@ async fn create_base_tables(
         .column(text_column("key"))
         .column(text_column("value"))
         .primary_key("key")
+        .execute(database)
+        .await?;
+    create_table(ProjectionStamp::TABLE)
+        .if_not_exists(true)
+        .column(text_column("id"))
+        .column(int_column("projection_version"))
+        .column(int_column("last_event_id"))
+        .column(int_column("row_count"))
+        .column(text_column("first_row_at"))
+        .primary_key("id")
         .execute(database)
         .await?;
     create_table("events")
@@ -3576,6 +3665,41 @@ struct CompanyData {
     world_objects: Vec<WorldObjectRecord>,
 }
 
+/// Read the company's state with `operation`, which changes nothing. Calls that only read do not
+/// wait for each other.
+fn read_database<T>(
+    working_directory: &Path,
+    operation: impl for<'a> FnOnce(
+        &'a dyn Database,
+    )
+        -> Pin<Box<dyn Future<Output = Result<T, BlimsStateError>> + 'a>>
+    + Send
+    + 'static,
+) -> Result<T, BlimsStateError>
+where
+    T: Send + 'static,
+{
+    with_connection(working_directory, move |database| {
+        Box::pin(async move {
+            // One snapshot for the check and the read, so that both see the same events.
+            let mut snapshot = database
+                .begin_transaction_with_mode(TransactionMode::Deferred)
+                .await?;
+            if !is_current(&*snapshot).await? {
+                snapshot.rollback().await?;
+                initialize_schema(database).await?;
+                snapshot = database
+                    .begin_transaction_with_mode(TransactionMode::Deferred)
+                    .await?;
+            }
+            let result = operation(&*snapshot).await;
+            // Nothing was written; closing the connection ends the snapshot in any case.
+            let _ = snapshot.rollback().await;
+            result
+        })
+    })
+}
+
 /// Run `operation` in one transaction: it changes everything it records, or nothing.
 fn with_database<T>(
     working_directory: &Path,
@@ -3594,7 +3718,7 @@ where
     })
 }
 
-/// Run `operation` in a write transaction.
+/// Run `operation` in a write transaction, on a database that is up to date before and after.
 ///
 /// It takes the write lock at once. An operation reads before it writes, and one that had to turn
 /// its read lock into a write lock would fail when another did the same.
@@ -3610,7 +3734,13 @@ async fn in_transaction<T>(
     let transaction = database
         .begin_transaction_with_mode(TransactionMode::Immediate)
         .await?;
-    match operation(&*transaction).await {
+    let attempt = async {
+        ensure_current(&*transaction).await?;
+        let value = operation(&*transaction).await?;
+        stamp_projections(&*transaction).await?;
+        Ok(value)
+    };
+    match attempt.await {
         Ok(value) => {
             transaction.commit().await?;
             Ok(value)
@@ -3648,7 +3778,6 @@ where
             .expect("current-thread Tokio runtime should build");
         runtime.block_on(async {
             let database = open_database(&paths.database_path, SqliteAccess::ReadWrite)?;
-            initialize_schema(database.as_ref()).await?;
             operation(database.as_ref()).await
         })
     })
@@ -4095,7 +4224,7 @@ fn message_conversation(conversation_id: String, agent_id: String) -> Conversati
 }
 
 fn load_company_data(working_directory: &Path) -> Result<CompanyData, BlimsStateError> {
-    with_database(working_directory, |database| {
+    read_database(working_directory, |database| {
         Box::pin(load_company_data_from_database(database))
     })
 }
@@ -4893,7 +5022,7 @@ fn create_initiative(
 }
 
 fn list_initiatives(working_directory: &Path) -> Result<Vec<InitiativeSummary>, BlimsStateError> {
-    with_database(working_directory, |database| {
+    read_database(working_directory, |database| {
         Box::pin(async move {
             database
                 .select("initiatives")
@@ -4912,7 +5041,7 @@ fn inspect_initiative(
     request: &InitiativeInspectRequest,
 ) -> Result<InitiativeSummary, BlimsStateError> {
     let initiative_id = request.initiative_id.clone();
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move { load_initiative(database, &initiative_id).await })
     })
 }
@@ -5030,7 +5159,7 @@ fn set_guidance(
 }
 
 fn list_guidance(working_directory: &Path) -> Result<Vec<GuidanceSummary>, BlimsStateError> {
-    with_database(working_directory, |database| {
+    read_database(working_directory, |database| {
         Box::pin(async move { load_guidance(database).await })
     })
 }
@@ -5050,7 +5179,7 @@ async fn load_guidance(database: &dyn Database) -> Result<Vec<GuidanceSummary>, 
 
 fn list_events(request: &EventListRequest) -> Result<Vec<BlimsEventSummary>, BlimsStateError> {
     let limit = usize::try_from(request.limit.min(500)).unwrap_or(500);
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move {
             database
                 .select("events")
@@ -5090,6 +5219,7 @@ async fn rebuild_projections_from_database(
     let events = load_event_stream(database).await?;
     let state = replay_events(&events)?;
     apply_projection_state(database, &state).await?;
+    stamp_projections(database).await?;
     Ok(state.report(events.len()))
 }
 
@@ -5210,7 +5340,7 @@ async fn load_event_stream(database: &dyn Database) -> Result<Vec<StoredEvent>, 
 }
 
 fn list_tasks(working_directory: &Path) -> Result<Vec<TaskSummary>, BlimsStateError> {
-    with_database(working_directory, |database| {
+    read_database(working_directory, |database| {
         Box::pin(async move {
             database
                 .select("tasks")
@@ -5237,7 +5367,7 @@ fn list_tasks(working_directory: &Path) -> Result<Vec<TaskSummary>, BlimsStateEr
 
 fn inspect_task(request: &TaskInspectRequest) -> Result<TaskSummary, BlimsStateError> {
     let task_id = request.task_id.clone();
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move {
             database
                 .select("tasks")
@@ -5312,7 +5442,7 @@ fn apply_task_outcome_to_stats(stats: &mut AgentStatsRecord, success: bool) {
 
 fn build_task_work_prompt(request: &TaskInspectRequest) -> Result<TaskWorkPrompt, BlimsStateError> {
     let task_id = request.task_id.clone();
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move {
             let data = load_company_data_from_database(database).await?;
             let task = database
@@ -5346,7 +5476,7 @@ fn build_task_work_prompt(request: &TaskInspectRequest) -> Result<TaskWorkPrompt
 }
 
 fn list_artifacts(working_directory: &Path) -> Result<Vec<ArtifactSummary>, BlimsStateError> {
-    with_database(working_directory, |database| {
+    read_database(working_directory, |database| {
         Box::pin(async move {
             database
                 .select("artifacts")
@@ -5401,7 +5531,7 @@ fn create_artifact(
 
 fn inspect_artifact(request: &ArtifactInspectRequest) -> Result<ArtifactDetail, BlimsStateError> {
     let artifact_id = request.artifact_id.clone();
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move { load_artifact(database, &artifact_id).await })
     })
 }
@@ -5529,7 +5659,7 @@ fn register_proposal(
 }
 
 fn list_proposals(working_directory: &Path) -> Result<Vec<WorkProposalSummary>, BlimsStateError> {
-    with_database(working_directory, |database| {
+    read_database(working_directory, |database| {
         Box::pin(async move {
             database
                 .select("work_proposals")
@@ -5547,7 +5677,7 @@ fn list_proposals(working_directory: &Path) -> Result<Vec<WorkProposalSummary>, 
 
 fn inspect_proposal(request: &ProposalRequest) -> Result<WorkProposalSummary, BlimsStateError> {
     let proposal_id = request.proposal_id.clone();
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move { load_proposal(database, &proposal_id).await })
     })
 }
@@ -5638,7 +5768,7 @@ fn build_agent_talk_prompt(
     request: &AgentTalkPromptRequest,
 ) -> Result<AgentTalkPrompt, BlimsStateError> {
     let agent_id = request.agent_id.clone();
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move {
             let data = load_company_data_from_database(database).await?;
             let agent = data
@@ -5800,7 +5930,7 @@ fn build_initiative_plan_prompt(
     request: &InitiativePlanPromptRequest,
 ) -> Result<InitiativePlanningPrompt, BlimsStateError> {
     let initiative_id = request.initiative_id.clone();
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move {
             let data = load_company_data_from_database(database).await?;
             let initiative = load_initiative(database, &initiative_id).await?;
@@ -6426,7 +6556,7 @@ fn operation_status_event(
 }
 
 fn dashboard_projection(working_directory: &Path) -> Result<DashboardProjection, BlimsStateError> {
-    with_database(working_directory, |database| {
+    read_database(working_directory, |database| {
         Box::pin(async move { dashboard_projection_from_database(database, None).await })
     })
 }
@@ -7124,7 +7254,7 @@ fn list_activity_items(
     request: &ActivityListRequest,
 ) -> Result<Vec<ActivityItem>, BlimsStateError> {
     let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move {
             database
                 .select("events")
@@ -7151,7 +7281,7 @@ fn list_activity_items(
 
 fn list_ceo_inbox_items(request: &CeoInboxRequest) -> Result<Vec<CeoInboxItem>, BlimsStateError> {
     let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move {
             let mut items = Vec::new();
             items.extend(
@@ -7184,7 +7314,7 @@ fn list_prepared_ai_work(
     request: &AiWorkListRequest,
 ) -> Result<Vec<PreparedAiWorkItem>, BlimsStateError> {
     let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
-    with_database(&request.working_directory, move |database| {
+    read_database(&request.working_directory, move |database| {
         Box::pin(async move { list_prepared_ai_work_from_database(database, limit).await })
     })
 }
@@ -7220,7 +7350,7 @@ fn list_operations(
 ) -> Result<Vec<BlimsOperationSummary>, BlimsStateError> {
     let limit = usize::try_from(request.limit).unwrap_or(usize::MAX);
     let working_directory = request.working_directory.clone();
-    with_database(&working_directory, move |database| {
+    read_database(&working_directory, move |database| {
         Box::pin(async move {
             database
                 .select("operations")
@@ -8399,6 +8529,42 @@ projected!(AgentContractRecord => "agent_contracts", |record| {
     "reporting_expectations": REPORTING_EXPECTATIONS,
     "disciplinary_policy": DISCIPLINARY_POLICY,
 });
+projected!(ProjectionStamp => "projection_state", |record| {
+    "id": "default".to_string(),
+    "projection_version": record.projection_version,
+    "last_event_id": record.last_event_id,
+    "row_count": record.row_count,
+    "first_row_at": record.first_row_at.clone(),
+});
+
+/// The tables that the event log gives, which [`ProjectionStamp`] counts.
+const PROJECTIONS: [&str; 24] = [
+    "companies",
+    <Recorded<BlimsOperationSummary>>::TABLE,
+    <Recorded<InitiativeRecord>>::TABLE,
+    <Recorded<ProjectSummary>>::TABLE,
+    <Recorded<GuidanceSummary>>::TABLE,
+    <Recorded<ArtifactDetail>>::TABLE,
+    <Recorded<WorkProposalSummary>>::TABLE,
+    <Recorded<WorktreeRecord>>::TABLE,
+    <Recorded<TaskSummary>>::TABLE,
+    <Recorded<ReportRecord>>::TABLE,
+    <Recorded<ConversationRecord>>::TABLE,
+    WorldRecord::TABLE,
+    RoomRecord::TABLE,
+    WorldObjectRecord::TABLE,
+    AgentRecord::TABLE,
+    AgentStatsRecord::TABLE,
+    AgentRelationshipRecord::TABLE,
+    <Recorded<AgentMemoryRecord>>::TABLE,
+    AgentPermissionRecord::TABLE,
+    <Recorded<PermissionEscalationRecord>>::TABLE,
+    <Recorded<ContractViolationRecord>>::TABLE,
+    DepartmentRecord::TABLE,
+    TeamRecord::TABLE,
+    AgentContractRecord::TABLE,
+];
+
 /// Write a record's row, new or changed.
 async fn write_projection<T: Projected>(
     database: &dyn Database,

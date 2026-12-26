@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use switchy_database::query::{FilterableQuery as _, where_eq};
+use switchy_database::schema::{create_trigger, drop_table};
 use switchy_database::{Database, DatabaseValue};
 use switchy_database_connection::SqliteAccess;
 
@@ -16,9 +17,9 @@ use super::{COMMANDS, QUERIES, Serve, client};
 use crate::wire::{Command, CommandContext};
 use crate::{
     BlimsCommand, BlimsEventPayload, BlimsOperationSummary, BlimsStateError, CommandSubmitRequest,
-    DATABASE_FILE_NAME, DEFAULT_STATE_ROOT, EventContext, append_event, create_company_state,
-    create_core_tables, initialize_schema, insert_event, seed_core_rows, submit_command,
-    with_database,
+    DATABASE_FILE_NAME, DEFAULT_STATE_ROOT, EventContext, PROJECTIONS, Projected as _,
+    ProjectionStamp, append_event, create_company_state, create_core_tables, initialize_schema,
+    insert_event, seed_core_rows, submit_command, with_database,
 };
 
 /// A company in a directory of its own, removed at the end of the test.
@@ -117,6 +118,30 @@ impl Office {
         .unwrap();
     }
 
+    /// Leave the database as a version without a stamp does.
+    fn forget_stamp(&self) {
+        connected(Some(&self.directory), async |database| {
+            drop_table(ProjectionStamp::TABLE)
+                .execute(database)
+                .await
+                .unwrap();
+        });
+    }
+
+    /// Change one text in the row `id` of `table`, behind the plugin's back.
+    fn alter(&self, table: &str, id: &str, column: &str, value: &str) {
+        connected(Some(&self.directory), async |database| {
+            let altered = database
+                .update(table)
+                .value(column, value)
+                .filter(Box::new(where_eq("id", id)))
+                .execute(database)
+                .await
+                .unwrap();
+            assert_eq!(altered.len(), 1);
+        });
+    }
+
     /// Submit a command without running it, for a worker to claim.
     fn queue(&self, command_id: &str, kind: &str) {
         self.record(vec![submitted(command_id, kind)]);
@@ -134,7 +159,7 @@ impl Office {
             .latest_event_id
     }
 
-    /// The database's rows as they are. Opening it as the plugin does would rebuild them first.
+    /// The database's rows as they are. Opening it as the plugin does may rebuild them first.
     fn rows(&self) -> Tables {
         connected(Some(&self.directory), async |database| {
             tables(database).await
@@ -804,6 +829,7 @@ fn a_lost_world_recovers() {
                 },
             ),
         ]);
+        office.forget_stamp();
         let world = office.query::<client::ProjectionWorldGetEndpoint>(json!({}));
         assert_eq!(world.template_id, "hacker-garage");
         assert_eq!(world.rooms.len(), 4);
@@ -904,6 +930,7 @@ fn stuck_operations_recover_and_unrecorded_ones_keep_their_state() {
             .await
             .unwrap();
     });
+    office.forget_stamp();
 
     let stuck = office.operation("op-stuck");
     assert_eq!(stuck.status, "failed");
@@ -915,6 +942,121 @@ fn stuck_operations_recover_and_unrecorded_ones_keep_their_state() {
 
     let claimed = office.query::<client::OperationClaimNextEndpoint>(json!({"worker_id": "other"}));
     assert_eq!(claimed.unwrap().id, "op-waiting");
+}
+
+/// The projections of a long event log are read and kept up to date without replaying it.
+#[test]
+fn many_operations_are_replayed_only_when_the_projections_are_behind_or_on_request() {
+    const OPERATIONS: usize = 3000;
+    let office = Office::open();
+    office.record(
+        (0..OPERATIONS)
+            .map(|number| submitted(&format!("tick-{number}"), "world.tick"))
+            .collect(),
+    );
+
+    // A rebuild would undo this change, which no stamp shows.
+    office.alter("operations", "op-tick-7", "actor", "altered");
+    let actor = || {
+        connected(Some(&office.directory), async |database| {
+            let operation = database
+                .select("operations")
+                .filter(Box::new(where_eq("id", "op-tick-7")))
+                .execute_first(database)
+                .await
+                .unwrap()
+                .unwrap();
+            operation
+                .get("actor")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+    };
+    office.query::<client::OperationListEndpoint>(json!({}));
+    office.submit("move", move_to("review")).unwrap();
+    office.command::<client::WorldTickEndpoint, _>(json!({"tick_id": "one"}));
+    create_company_state(&office.directory).unwrap();
+    assert_eq!(office.operation("op-move").status, "completed");
+    assert_eq!(actor(), "altered", "a call replayed the event log");
+
+    office.query::<client::EventRebuildProjectionsEndpoint>(json!({}));
+    assert_eq!(actor(), "ceo");
+    office.assert_rebuilds("many operations");
+}
+
+#[test]
+fn a_rebuild_writes_only_rows_that_differ() {
+    let office = furnished_office();
+    office.submit("kept", move_to("review")).unwrap();
+    connected(Some(&office.directory), async |database| {
+        for table in PROJECTIONS {
+            let guard = |event: &str| create_trigger(format!("{table}_{event}"), table);
+            for guard in [
+                guard("insert").before_insert(),
+                guard("update").before_update(),
+                guard("delete").before_delete(),
+            ] {
+                guard
+                    .raise_abort("a row was written")
+                    .execute(database)
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    office.query::<client::EventRebuildProjectionsEndpoint>(json!({}));
+
+    // The guards do refuse a write.
+    let refused = client::CompanyPauseEndpoint::serve(Command::new(office.request(json!({}))));
+    assert!(refused.is_err());
+}
+
+#[test]
+fn projections_that_are_behind_or_damaged_are_rebuilt() {
+    let office = Office::with_plan();
+    let whole = office.rows();
+    let restored = |damage: &str| {
+        office.query::<client::TaskListEndpoint>(json!({}));
+        assert_eq!(office.rows(), whole, "after {damage}");
+    };
+    for table in ["tasks", "world_rooms", "worlds", ProjectionStamp::TABLE] {
+        connected(Some(&office.directory), async |database| {
+            database.delete(table).execute(database).await.unwrap();
+        });
+        restored(&format!("losing the rows of `{table}`"));
+    }
+
+    // An older version writes every row anew, by its own rules.
+    office.alter("tasks", "launch-build", "status", "lost");
+    office.alter(
+        "memories",
+        &first_memory(&whole),
+        "created_at",
+        "2030-01-01T00:00:00.000",
+    );
+    restored("an older version opened the database");
+
+    // It also records events that the projections of this version do not have.
+    connected(Some(&office.directory), async |database| {
+        let context = EventContext::of_operation("older");
+        let (kind, payload) = submitted("older", "world.tick");
+        insert_event(database, &context, kind, kind.to_string(), &payload)
+            .await
+            .unwrap();
+    });
+    assert_eq!(office.operation("op-older").status, "queued");
+    office.assert_rebuilds("an event of an older version");
+}
+
+/// The id of the memory whose time the stamp keeps.
+fn first_memory(rows: &Tables) -> String {
+    rows["memories"]
+        .iter()
+        .map(|row| row[0].1.as_str().unwrap().to_string())
+        .min()
+        .unwrap()
 }
 
 /// Each call has a connection of its own. All of them read before they write.
