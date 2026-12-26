@@ -312,6 +312,9 @@ fn find_matching_candidate(model_name: &str, shortlist: &[ScoredCandidate]) -> O
 }
 
 /// Build a chat completion request for the judge model.
+///
+/// [`JudgeConfig::system_prompt`] is not read; pass the prompt to use as
+/// `system_prompt`.
 #[must_use]
 pub fn judge_request(
     config: &JudgeConfig,

@@ -134,6 +134,9 @@ impl Router {
     /// that ID. The router does not itself resolve groups or profiles from the
     /// model name.
     ///
+    /// Input tokens are estimated from message text alone, so tool definitions,
+    /// tool calls, and images do not count toward the context a model must fit.
+    ///
     /// # Errors
     ///
     /// Returns [`RouterError::NoCandidate`] when no model that the request allows
