@@ -67,7 +67,7 @@ impl<D: AtlasDataSource> AtlasDriver<D> {
         &self.source
     }
 
-    /// Whether any command is still running.
+    /// Whether no command is running.
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.pending.is_empty()

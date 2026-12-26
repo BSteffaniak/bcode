@@ -83,7 +83,7 @@ impl ClientDataSource {
         }
     }
 
-    /// Negotiate the multiplexed connection again with the budgets last requested, when it was
+    /// Negotiate the multiplexed connection again with the budgets last negotiated, when it was
     /// lost (the daemon stopped while idle, or was replaced). Until then the source runs within
     /// the dedicated-connection limits. Returns whether a connection is open afterwards.
     pub async fn restore_multiplexed(&self) -> bool {

@@ -155,9 +155,9 @@ pub struct SessionGlance {
     pub model: Option<String>,
     /// Cumulative metered tokens.
     pub tokens: Option<u64>,
-    /// Cumulative cost in US dollars.
+    /// Estimated cumulative cost in US dollars, without requests that have no estimate.
     pub cost_usd: Option<f64>,
-    /// Bounded preview of the latest result.
+    /// Bounded preview of the latest user or assistant message.
     pub last_result_preview: Option<String>,
     /// Direct child count, when known.
     pub child_count: Option<u64>,

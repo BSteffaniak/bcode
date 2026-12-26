@@ -150,6 +150,8 @@ fn merge_unknown(prior: &toml::Table, next: &mut toml::Table) {
 /// Save view state to the state file at `path`, atomically and without touching other
 /// sections.
 ///
+/// The file is not locked: one of two concurrent changes to it, in any section, can be lost.
+///
 /// # Errors
 ///
 /// * [`PersistenceError::Unsupported`] when `state` or the file holds a version this build
