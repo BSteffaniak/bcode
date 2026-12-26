@@ -185,7 +185,8 @@ impl PageServer {
         ))
     }
 
-    /// Name the page `page_id` of `scope` (bridge messages carry the title).
+    /// Name the page `page_id` of `scope` (bridge messages carry the title). Ignored unless the
+    /// page is already served.
     pub fn set_title(&self, scope: &str, page_id: &str, title: Option<String>) {
         let key = format!("{scope}\u{0}{page_id}");
         let pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
