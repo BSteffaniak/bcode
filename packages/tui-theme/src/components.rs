@@ -76,7 +76,8 @@ pub struct ThreadCardRoles {
 
 /// Derive component styles from `theme`, or terminal defaults when there is none.
 ///
-/// `accent` colors the focused border and the informational state when the theme sets neither.
+/// `accent` colors the focused border and the informational state where the theme does not set
+/// them.
 #[must_use]
 pub fn component_styles(theme: Option<&ResolvedThemeDefinition>, accent: Color) -> ComponentStyles {
     let style = |role: &str| theme.and_then(|theme| theme.style(role));

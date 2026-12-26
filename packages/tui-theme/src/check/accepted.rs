@@ -3,9 +3,9 @@
 //! A theme can carry findings its author has reviewed and accepted, such as an
 //! upstream color scheme's own low contrast, instead of changing its colors.
 //! Accepted findings live in a TOML file ([`ACCEPTED_FILE_NAME`]) keyed by
-//! theme selection, variant, finding kind, and the finding's role pair or
-//! subject. Each contrast entry records the measured ratio, so a finding that
-//! gets worse is reported even though it is accepted.
+//! theme selection, variant, finding kind, and the finding's role pair, or
+//! subject and message. Each contrast entry records the measured ratio, so a
+//! finding that gets worse is reported even though it is accepted.
 //!
 //! [`ThemeCheck::apply_acceptance`] compares a check with the accepted
 //! findings: every current warning is accepted, improved (a contrast ratio
@@ -181,8 +181,10 @@ impl AcceptedFinding {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AcceptancePolicy {
     /// Contrast findings are acceptable only when their text color is a
-    /// palette color kept exactly; colors Bcode derives must meet their
-    /// threshold. Bundled themes use this policy.
+    /// palette color that seed derivation kept exactly (the row has a
+    /// [`palette_slot`](super::ContrastRow::palette_slot)); authored and
+    /// computed colors must meet their threshold. Bundled themes use this
+    /// policy.
     pub palette_contrast_only: bool,
 }
 
@@ -222,7 +224,7 @@ pub struct BlessSummary {
     pub updated: usize,
     /// Entries kept unchanged.
     pub kept: usize,
-    /// Stale entries removed.
+    /// Entries removed: stale ones, and those the policy no longer allows.
     pub removed: usize,
     /// Findings left unaccepted because the policy does not allow them.
     pub refused: usize,
@@ -234,7 +236,7 @@ impl AcceptedFindings {
     /// # Errors
     ///
     /// * [`AcceptedFindingsError::Parse`] when the source is not valid TOML or
-    ///   has unknown fields;
+    ///   does not match the format (for example it has unknown fields);
     /// * [`AcceptedFindingsError::Version`] for another `schema_version`;
     /// * [`AcceptedFindingsError::Entry`] when a contrast entry lacks its
     ///   roles or ratio, or another entry lacks its subject or message;
@@ -357,13 +359,13 @@ fn validate_entry(entry: &AcceptedFinding) -> Result<(), AcceptedFindingsError> 
 /// A current warning, recorded in the accepted-findings shape.
 struct CurrentFinding {
     record: AcceptedFinding,
-    /// A contrast finding whose text color Bcode derives rather than keeping
-    /// a palette color.
+    /// A contrast finding with no palette slot recorded for its text color.
     derived: bool,
 }
 
-/// Every warning of `report`, one record per variant it occurs in: failing
-/// contrast pairs, then the other warning findings.
+/// Every warning of `report`: the selection-wide findings, then, once per
+/// variant they occur in, failing contrast pairs and the other warning
+/// findings.
 fn current_findings(report: &ThemeCheck) -> Vec<CurrentFinding> {
     let blank = |variant: Option<CheckVariant>, kind: FindingCategory| AcceptedFinding {
         theme: report.theme.clone(),

@@ -8,7 +8,7 @@
 //!
 //! Below the rows, the contrast rows ([`ContrastControls`]) adjust the contrast of the palette
 //! the cursor previews (for the follow row, the palette Bcode presents). Tab moves focus from
-//! the rows to the contrast slider, the minimum contrast and back ([`AppPicker::contrast_key`]);
+//! the rows through each contrast row in turn and back ([`AppPicker::contrast_key`]);
 //! each edit previews at once, and applying saves the edited values per theme, shared with
 //! Bcode and every other app, beside the app's own choice.
 //!
@@ -293,7 +293,7 @@ impl AppPicker {
         }
     }
 
-    /// Change contrast `row` one step (`raise` raises the factor or moves the floor to the
+    /// Change contrast `row` one step (`raise` raises a slider or moves the floor to the
     /// next preset), as a wheel notch over it does. Returns the appearance to present, or
     /// `None` when the value did not change.
     pub fn step_contrast(

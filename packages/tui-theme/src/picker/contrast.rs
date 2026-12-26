@@ -3,10 +3,10 @@
 //!
 //! Contrast and color are kept per palette. The rows show the values the edited palette presents
 //! (configured, saved, or edited while the picker is open); an edit changes only the edited
-//! value of that palette. [`ContrastControls`] remembers each edited palette's values from
-//! before its first edit, so cancelling can restore them, and the edits alone are what applying
-//! saves ([`ContrastOverride::saved_over`] merges one palette's edits into the values saved
-//! for it).
+//! value of that palette. A picker can have [`ContrastControls`] remember a palette's values
+//! from before its first edit ([`ContrastControls::remember_original`]), so cancelling can
+//! restore them, and the edits alone are what applying saves
+//! ([`ContrastOverride::saved_over`] merges one palette's edits into the values saved for it).
 //!
 //! Keys reach the rows as [`ContrastKey`]s: the horizontal keys change the focused row, `0`
 //! resets it, and the vertical and focus keys move between the rows or leave them
@@ -139,11 +139,11 @@ pub enum ContrastKey {
 /// Where focus leaves the contrast rows to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContrastExit {
-    /// Above the rows (up from the slider).
+    /// Above the rows (up from the first row).
     Above,
-    /// The control after the rows (next from the minimum).
+    /// The control after the rows (next from the last row).
     After,
-    /// The control before the rows (previous from the slider).
+    /// The control before the rows (previous from the first row).
     Before,
 }
 
@@ -340,7 +340,7 @@ impl ContrastControls {
         &self.edits
     }
 
-    /// The per-theme values every edited palette had when the picker opened, to restore.
+    /// The values recorded with [`Self::remember_original`], by palette, to restore.
     #[must_use]
     pub const fn originals(&self) -> &BTreeMap<String, Option<ContrastOverride>> {
         &self.originals
@@ -356,8 +356,8 @@ pub fn minimum_choices() -> impl Iterator<Item = MinimumContrast> {
     )
 }
 
-/// Where `factor` sits on the slider, in hundredths of the accepted range (exact for every
-/// value on the slider's step grid).
+/// Where `factor` sits on the slider, in hundredths of the accepted range, rounded to the
+/// nearest one.
 #[must_use]
 pub fn factor_position(factor: ContrastFactor) -> u64 {
     let range = crate::adjustment::CONTRAST_FACTOR_MAX - crate::adjustment::CONTRAST_FACTOR_MIN;

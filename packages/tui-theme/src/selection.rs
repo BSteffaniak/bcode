@@ -2,7 +2,7 @@
 //!
 //! The TUI and command-line tooling (`bcode theme explain`) must resolve the
 //! same theme and stack the same structural presentation layers, so both call
-//! these pure functions instead of assembling layers independently.
+//! these shared functions instead of assembling layers independently.
 
 use bcode_presentation_policy_models::{LayerSource, PresentationRule, RuleLayer};
 

@@ -15,7 +15,7 @@
 //!
 //! * the palette or profile its configuration pins;
 //! * its own saved choice;
-//! * Bcode's saved choice;
+//! * Bcode's saved choice, when the app has no saved choice of its own;
 //! * the configured `[tui.theme]` selection and its defaults.
 
 use std::path::{Path, PathBuf};
@@ -121,8 +121,8 @@ impl ThemePreferences {
     ///
     /// # Errors
     ///
-    /// * A message naming the problem when a selection key has the wrong type or an unknown
-    ///   value.
+    /// * A message naming the problem when a selection, contrast or color key has the wrong
+    ///   type, an unknown value or a value out of range.
     pub fn from_toml(table: &toml::Value) -> Result<Self, String> {
         table
             .clone()
@@ -273,7 +273,7 @@ pub struct AppearanceResolution {
 
 impl AppearanceResolution {
     /// The saved choices this appearance presents: the program's own when it has them, else
-    /// Bcode's.
+    /// Bcode's. A pinned palette or profile keeps its saved value here, although it is ignored.
     #[must_use]
     pub fn effective_saved(&self) -> &SavedAppearance {
         self.app_saved.as_ref().unwrap_or(&self.saved)
@@ -474,9 +474,9 @@ impl AppearanceSources {
 
 /// Keeps a program's appearance current.
 ///
-/// A background thread re-reads the sources whenever their files change (checked every
-/// `interval`) or the terminal reports a different background, and hands each new resolution to
-/// the program. Dropping it stops the thread.
+/// A background thread reloads the sources whenever their files change (checked every
+/// `interval`) and resolves them again, as it does when the terminal reports a different
+/// background, and hands each new resolution to the program. Dropping it stops the thread.
 #[derive(Debug)]
 pub struct AppearanceWatcher {
     messages: std::sync::mpsc::Sender<WatchMessage>,
@@ -502,7 +502,8 @@ impl BackgroundReporter {
 
 impl AppearanceWatcher {
     /// Watch the sources `load` reads, starting from `initial` (which the program already
-    /// presents) on a terminal with `background`. `apply` receives every changed resolution.
+    /// presents) on a terminal with `background`. `apply` receives the resolution made after
+    /// each change of the inputs or the background, even when it equals the previous one.
     #[must_use]
     pub fn spawn(
         initial: AppearanceSources,

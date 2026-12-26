@@ -270,7 +270,13 @@ pub trait ColorContext {
 ///
 /// # Errors
 ///
-/// Returns a message when evaluating an `or(…)` argument fails.
+/// Returns a message when a reference cannot be resolved or evaluating an
+/// `or(…)` argument fails.
+///
+/// # Panics
+///
+/// Panics on a hand-built `readable` call without arguments, unless `context`
+/// adjusts palette colors; [`parse`] never produces one.
 pub fn palette_source(
     expr: &Expr,
     context: &mut impl ColorContext,
@@ -296,8 +302,15 @@ pub fn palette_source(
 ///
 /// # Errors
 ///
-/// Returns a message for missing references (outside `or`), malformed
-/// literals, numbers used as colors, or colors used as numbers.
+/// Returns a message for references or literals that cannot be resolved,
+/// numbers used as colors, or functions without a number or with the wrong
+/// number of colors. A reference that does not exist is not an error: it
+/// yields [`Evaluated::Missing`].
+///
+/// # Panics
+///
+/// Panics on a hand-built `readable` call without arguments, unless `context`
+/// adjusts palette colors; [`parse`] never produces one.
 pub fn evaluate(expr: &Expr, context: &mut impl ColorContext) -> Result<Evaluated, String> {
     match expr {
         Expr::Reference(name) => Ok(context

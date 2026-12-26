@@ -2,7 +2,8 @@
 //!
 //! The registry is the single inventory of roles Bcode understands. It drives
 //! unknown-role diagnostics, `bcode theme roles`, documentation, and — for
-//! schema-v2 themes — derivation of every unset role from the seed palette.
+//! schema-v2 themes — derivation from the seed palette of unset roles that
+//! define one.
 
 /// Role category, used for documentation and listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

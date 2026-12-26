@@ -14,7 +14,8 @@ use crate::chrome::{RawChrome, TuiBorders, TuiChrome};
 use crate::contrast::{AdjustedChannel, ContrastAdjustment};
 use crate::expr::{self, ColorContext, Evaluated};
 
-/// Semantic style roles every version-1 theme must resolve through definition or inheritance.
+/// Semantic style roles a complete theme resolves. `bcode theme check` warns about missing
+/// ones; resolution does not fail.
 pub const REQUIRED_SEMANTIC_STYLE_ROLES: &[&str] = &[
     "canvas",
     "text.primary",
@@ -65,7 +66,8 @@ pub const REQUIRED_SEMANTIC_STYLE_ROLES: &[&str] = &[
     "tool.timed_out.title",
 ];
 
-/// Semantic container roles every version-1 theme must resolve through definition or inheritance.
+/// Semantic container roles a complete theme resolves. `bcode theme check` warns about missing
+/// ones; resolution does not fail.
 pub const REQUIRED_CONTAINER_ROLES: &[&str] = &[
     "transcript.user",
     "transcript.assistant",
@@ -80,8 +82,9 @@ pub const REQUIRED_CONTAINER_ROLES: &[&str] = &[
 
 /// Newest theme definition schema version supported by this build.
 ///
-/// Version 2 adds palette expressions, seed derivation, `[chrome]`, and
-/// `[presentation]`. Version-1 files keep their exact version-1 semantics.
+/// Version 2 adds palette expressions, seed derivation, `[chrome]`,
+/// `[presentation]`, and the `profile` and `base` kinds. Version-1 files keep
+/// their exact version-1 semantics.
 pub const THEME_SCHEMA_VERSION: u32 = 2;
 /// Oldest theme definition schema version supported by this build.
 pub const MIN_THEME_SCHEMA_VERSION: u32 = 1;
@@ -179,8 +182,8 @@ pub enum ThemeKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContrastPolicy {
-    /// Raise only roles filled by seed derivation; authored colors are kept
-    /// exactly as written.
+    /// Raise only roles filled by seed derivation, except colors they take
+    /// unchanged from the palette; authored colors are kept exactly as written.
     #[default]
     Derived,
     /// Also raise authored roles that fail their pair.
@@ -209,7 +212,7 @@ pub enum ResolvedThemeVariant {
     Light,
 }
 
-/// One parsed, validated version-1 theme definition.
+/// One parsed, validated theme definition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeDefinition {
     source_name: String,
@@ -280,8 +283,9 @@ impl ThemeDefinition {
 ///
 /// # Errors
 ///
-/// Returns an error for oversized input, malformed TOML, unsupported schema
-/// versions, invalid ids, or collection limits.
+/// Returns an error for oversized input, malformed TOML or unknown fields,
+/// unsupported schema versions, version-2 features in a version-1 file,
+/// invalid ids, or collection limits.
 pub fn parse_theme_definition(
     source_name: impl Into<String>,
     source: &str,
@@ -420,7 +424,8 @@ impl ThemeCatalog {
     /// # Errors
     ///
     /// Returns an error for missing layers, inheritance cycles/depth, excessive
-    /// overlays, unresolved variables, or invalid colors.
+    /// overlays, unresolved variables, palette reference cycles, invalid colors
+    /// or color expressions, or too many focus gradient colors.
     pub fn resolve(
         &self,
         selection: &ThemeSelection,
@@ -1232,7 +1237,8 @@ impl<'a> PaletteResolver<'a> {
         Ok(apply_modifiers(style, &raw.modifiers))
     }
 
-    /// Derive a role from seeds; `None` unless every input resolves exactly.
+    /// Derive a role from seeds; `None` unless every required input resolves exactly
+    /// (`optional_fg` is left unset when it does not).
     ///
     /// Also returns the channels whose color is a palette entry taken
     /// unchanged, with the entry's name.

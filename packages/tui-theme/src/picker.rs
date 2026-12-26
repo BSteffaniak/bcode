@@ -838,7 +838,7 @@ impl LiveAppearance {
     /// Save the per-theme contrast values `contrast` edited with `persist_contrast` (skipped
     /// when there are none), then `selection` with `persist`, which receives the app's own
     /// choice to write (`None` removes it, so the app follows Bcode's), and end the preview.
-    /// Nothing is written when the choice is unchanged. The applied appearance becomes the
+    /// `persist` is skipped when the choice is unchanged. The applied appearance becomes the
     /// latest, and resolutions of the previous saved choices are ignored from now on.
     /// `present` shows the latest appearance under the same lock as [`Self::offer`], so a
     /// watched appearance offered meanwhile is never replaced by an older one. Returns the

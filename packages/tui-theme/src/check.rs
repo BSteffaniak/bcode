@@ -44,13 +44,13 @@ pub const TEXT_CONTRAST: f64 = 4.5;
 /// WCAG 2.x AA minimum contrast for secondary text and non-text UI.
 pub const SECONDARY_CONTRAST: f64 = 3.0;
 
-/// How serious a finding is. Only warnings affect `--strict`.
+/// How serious a finding is. Only warnings can fail a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     /// Informational; never fails a check.
     Info,
-    /// A problem worth fixing; fails a strict check.
+    /// A problem worth fixing; fails a check unless accepted.
     Warning,
 }
 
@@ -232,8 +232,10 @@ pub struct ContrastRow {
     pub outcome: ContrastOutcome,
     /// Why the pair is unmeasured, or which fallback supplied a color.
     pub note: Option<String>,
-    /// Palette entry the pair's text color is taken from unchanged. Resolution
-    /// keeps such a color exactly rather than raising it to the threshold.
+    /// Palette entry the pair's text color is taken from unchanged by seed
+    /// derivation; `None` for authored and computed colors. Resolution keeps
+    /// such a color exactly rather than raising it to the threshold, unless the
+    /// theme opts in with `contrast = "enforce"`.
     pub palette_slot: Option<String>,
 }
 
@@ -472,7 +474,8 @@ impl ThemeCheck {
         )
     }
 
-    /// Number of warnings; a strict check fails when this is nonzero.
+    /// Number of warnings, accepted ones included. A check that was not compared with accepted
+    /// findings fails when this is nonzero.
     #[must_use]
     pub fn warning_count(&self) -> usize {
         self.all_findings()

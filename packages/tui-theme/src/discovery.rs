@@ -72,10 +72,11 @@ pub struct DiscoveredThemes {
     pub diagnostics: Vec<ThemeDiscoveryDiagnostic>,
 }
 
-/// Discover the default user/project roots plus configured explicit roots.
+/// List the default user/project roots plus configured explicit roots.
 ///
-/// Root order is bundled, user, project, explicit. Later valid definitions
-/// replace earlier definitions with the same stable id.
+/// Precedence, lowest first, is bundled (not a root in this list), user,
+/// project, explicit. Later valid definitions replace earlier definitions with
+/// the same stable id.
 #[must_use]
 pub fn default_theme_roots(
     user_config_dir: &Path,
@@ -102,8 +103,9 @@ pub fn default_theme_roots(
 ///
 /// Missing roots are represented explicitly. Directory roots are shallow and
 /// include only direct `.toml` candidates, matching discovery semantics. This
-/// routine performs only the same bounded, confined reads as discovery and
-/// never parses or mutates theme files.
+/// routine confines candidates as discovery does and never parses or mutates
+/// theme files. It reads each candidate whole, but hashes only contents within
+/// discovery's byte limits.
 #[must_use]
 pub fn theme_input_signature(roots: &[ThemeDiscoveryRoot]) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -146,9 +148,10 @@ pub fn theme_input_signature(roots: &[ThemeDiscoveryRoot]) -> u64 {
 /// Discover valid theme definitions from confined roots.
 ///
 /// Missing roots are ignored. Candidate files must be regular `.toml` files.
-/// Directory roots are shallow by design: every accepted candidate must remain
-/// directly under the canonicalized authorized root. Symlinked candidates are
-/// accepted only when their canonical target remains under that root.
+/// Directory roots are shallow by design: only their direct entries are
+/// candidates. A candidate in a directory root, symlinked or not, is accepted
+/// only when its canonical path remains under the canonicalized root. A root
+/// may also name a single file.
 ///
 /// # Errors
 ///

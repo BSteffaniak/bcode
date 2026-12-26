@@ -1,10 +1,11 @@
 //! Renderer chrome: the shape of the interface, independent of color.
 //!
 //! `[chrome.tui]` selects border glyphs, focus effects, icon sets, density,
-//! separators, speaker-label treatment, surface layering, and motion. Every
-//! value is a closed enumeration mapped onto BMUX primitives by the terminal
-//! renderer; themes never supply layout code. Sections for other renderers
-//! (`[chrome.<renderer>]`) are preserved as opaque data for those renderers.
+//! separators, speaker-label treatment, surface layering, motion, and more.
+//! Values are closed enumerations, switches, bounded numbers and text, or
+//! colors, mapped onto BMUX primitives by the terminal renderer; themes never
+//! supply layout code. Sections for other renderers (`[chrome.<renderer>]`)
+//! are preserved as opaque data for those renderers.
 
 use std::collections::BTreeMap;
 
