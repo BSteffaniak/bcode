@@ -6,7 +6,7 @@ use crate::{HarnessContractError, id, text, wire};
 use crate::{ManagedToolAdvertisement, ManagedToolOperation, ManagedToolRequest};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Version of the asynchronous host queue protocol (not a plugin service).
+/// Version of the asynchronous host queue messages, not of the `harness-tool-queue/v1` interface.
 pub const MANAGED_TOOL_BRIDGE_VERSION: u16 = 1;
 /// Maximum encoded queue message.
 pub const MAX_MANAGED_TOOL_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -64,8 +64,9 @@ pub struct ManagedToolNameMap {
 impl ManagedToolNameMap {
     /// Build a deterministic, collision-free mapping for a set of canonical tool names.
     ///
-    /// Inputs are sorted in `BTreeSet` order before assignment so the host and every plugin
-    /// compute identical wire names regardless of input ordering.
+    /// Inputs are sorted in `BTreeSet` order before assignment so the same set of names gets
+    /// identical wire names regardless of input ordering. In another set, such as a filtered one,
+    /// a name can get a different wire name.
     #[must_use]
     pub fn from_canonical_names<I, S>(names: I) -> Self
     where
