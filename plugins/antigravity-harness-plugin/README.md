@@ -56,6 +56,11 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
 * An open that fails before any native session could exist (spawn, handshake, version or
   capability mismatch, `session/new` rejection, resume), or because `agy` rejects the selected
   model, can be retried; otherwise it stays uncertain until a later generation supersedes it.
+* `agy models` accepts no `--gemini-dir` and reads `.gemini` in the user's home directory. For an
+  instance with another directory it runs with a temporary home directory whose `.gemini` links to
+  that directory (Unix only; elsewhere the models of such an instance cannot be listed). On macOS
+  `Library/Keychains` is linked too, so that `agy` finds a login it keeps in the keychain. The
+  keychain belongs to the user, not to the directory, so it may decide the account.
 * Native processes receive only a non-credential environment allowlist (locale, user
   directories, proxy and trust-store selection, session bus); API-key variables are dropped.
 

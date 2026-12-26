@@ -289,7 +289,15 @@ def main():
             held.wait()
         return 0
     if args == ["models"]:
+        # Like agy, which has no --gemini-dir here, always the account below the home directory.
+        account = os.path.join(os.environ["HOME"], ".gemini", "MODELS")
+        with open("models-home", "w") as home:
+            home.write(os.environ["HOME"])
         print("Fetching available models...")
+        if os.path.exists(account):
+            with open(account) as models:
+                print(models.read())
+            return 0
         print("gemini-4-neon-high\tGemini 4 Neon (High)")
         print("gemini-4-neon-medium\tGemini 4 Neon (Medium)")
         print("gemini-3.8-flash-low\tGemini 3.8 Flash (Low)")

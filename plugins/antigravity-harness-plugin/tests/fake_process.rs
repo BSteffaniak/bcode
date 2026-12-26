@@ -6,7 +6,7 @@ use bcode_antigravity_harness_plugin::auth;
 use bcode_antigravity_harness_plugin::session::AcpSession;
 use bcode_antigravity_harness_plugin::tool_bridge::Queue as ToolQueue;
 use bcode_antigravity_harness_plugin::transport::{
-    AcpError, Clock, Launch, Readiness, probe_version, run_bounded_cli,
+    AcpError, Clock, Launch, Readiness, probe_version, run_bounded_cli, run_models,
 };
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding, HarnessAuthCustody,
@@ -139,7 +139,7 @@ fn version_models_and_auth_readiness_work_against_fake_acp() {
     let launch = test_launch(tmp.path());
 
     assert_eq!(probe_version(&launch).expect("version"), "1.5.15");
-    let models_out = run_bounded_cli(&launch, &["models"]).expect("models");
+    let models_out = run_models(&launch).expect("models");
     assert!(models_out.contains("gemini-4-neon-high\tGemini 4 Neon (High)"));
 
     let auth_binding = HarnessAuthBinding {
@@ -1380,6 +1380,20 @@ fn is_running(pid: &str) -> bool {
         .status()
         .expect("ps")
         .success()
+}
+
+#[test]
+fn models_are_those_of_the_instances_own_account() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    std::fs::write(launch.gemini_dir.join("MODELS"), "own-model\tOwn Model\n").expect("models");
+    let models = run_models(&launch).expect("models");
+    assert!(models.contains("own-model\tOwn Model"), "{models}");
+    // The temporary home directory is gone, but not the account it linked to.
+    let home = std::fs::read_to_string(launch.working_directory.join("models-home")).expect("home");
+    assert_ne!(Some(PathBuf::from(&home)), std::env::home_dir());
+    assert!(!Path::new(&home).exists(), "{home}");
+    assert!(launch.gemini_dir.join("MODELS").exists());
 }
 
 /// The time limit covers the output, which a process that `agy` started can keep open.

@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -140,7 +140,7 @@ const CLOCK_SLICE: Duration = Duration::from_millis(100);
 pub struct Launch {
     pub executable: PathBuf,
     /// Native configuration and credential namespace, passed to `agy acp` as `--gemini-dir`.
-    /// [`run_bounded_cli`] does not pass it.
+    /// [`run_bounded_cli`] does not use it; [`run_models`] does.
     pub gemini_dir: PathBuf,
     pub working_directory: PathBuf,
     /// Time allowed for each synchronous RPC reply, or for a whole short-lived CLI run. A value
@@ -212,8 +212,82 @@ pub fn probe_version(launch: &Launch) -> Result<String, AcpError> {
     Ok(version.to_owned())
 }
 
-/// Run a short-lived `agy` subcommand (such as `--version` or `models`) with bounded stdout/stderr
-/// and a hard timeout.
+/// Run `agy models` for the account in the launch's native namespace.
+///
+/// Unlike `agy acp`, `agy models` accepts no `--gemini-dir`: it always reads `.gemini` in the home
+/// directory. For any other namespace it gets a temporary home directory whose `.gemini` links to
+/// it, so it never lists the models of another account. On macOS that directory also links the
+/// user's keychains, where `agy` can keep its login.
+///
+/// # Errors
+/// * As [`run_bounded_cli`].
+/// * Returns `Disconnected` if the temporary home directory cannot be created, or `Unsupported` if
+///   it is needed on a platform other than Unix.
+///
+/// # Panics
+/// * As [`run_bounded_cli`].
+pub fn run_models(launch: &Launch) -> Result<String, AcpError> {
+    // Kept until the run is over.
+    let (command, _home) = models_command(launch, std::env::home_dir().as_deref())?;
+    run_bounded(launch, command)
+}
+
+/// The `agy models` command for a user with home directory `user_home`, with the temporary home
+/// directory it runs in, if it needs one.
+fn models_command(
+    launch: &Launch,
+    user_home: Option<&Path>,
+) -> Result<(Command, Option<tempfile::TempDir>), AcpError> {
+    let mut command = launch.base_command()?;
+    command.arg("models");
+    if let Some(user_home) = user_home
+        && user_home.join(".gemini") == launch.gemini_dir
+    {
+        if cfg!(unix) {
+            command.env("HOME", user_home);
+        }
+        return Ok((command, None));
+    }
+    let keychains = user_home
+        .filter(|_| cfg!(target_os = "macos"))
+        .map(|home| home.join(KEYCHAINS))
+        .filter(|keychains| keychains.is_dir());
+    let home = linked_home(&launch.gemini_dir, keychains.as_deref())?;
+    command.env("HOME", home.path());
+    Ok((command, Some(home)))
+}
+
+/// Where macOS keeps a user's keychains, below the home directory.
+const KEYCHAINS: &str = "Library/Keychains";
+
+/// A temporary home directory whose `.gemini` is `gemini_dir` and whose keychains are `keychains`.
+#[cfg(unix)]
+fn linked_home(gemini_dir: &Path, keychains: Option<&Path>) -> Result<tempfile::TempDir, AcpError> {
+    let home = tempfile::tempdir().map_err(|_| AcpError::Disconnected)?;
+    let link = |target: &Path, name: &str| {
+        let link = home.path().join(name);
+        link.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::os::unix::fs::symlink(target, link))
+            .map_err(|_| AcpError::Disconnected)
+    };
+    link(gemini_dir, ".gemini")?;
+    if let Some(keychains) = keychains {
+        link(keychains, KEYCHAINS)?;
+    }
+    Ok(home)
+}
+
+#[cfg(not(unix))]
+fn linked_home(
+    _gemini_dir: &Path,
+    _keychains: Option<&Path>,
+) -> Result<tempfile::TempDir, AcpError> {
+    Err(AcpError::Unsupported)
+}
+
+/// Run a short-lived `agy` command (such as `--version`) with bounded stdout/stderr and a hard
+/// timeout.
 ///
 /// The timeout covers the output too: a process that `agy` started may hold the pipes open after
 /// `agy` itself ended. Such a run fails, and its reader threads end when the pipes close.
@@ -1191,5 +1265,68 @@ pub fn wipe_value(value: &mut Value) {
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn models_launch(gemini_dir: PathBuf) -> Launch {
+        Launch {
+            executable: "/usr/bin/agy".into(),
+            gemini_dir,
+            working_directory: "/".into(),
+            timeout: Duration::from_secs(1),
+            clock: Clock::system(),
+            instructions: None,
+        }
+    }
+
+    fn home_of(command: &Command) -> PathBuf {
+        command
+            .get_envs()
+            .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
+            .expect("HOME")
+            .into()
+    }
+
+    #[test]
+    fn models_of_the_default_directory_run_in_the_users_own_home() {
+        let user = tempfile::tempdir().expect("user home");
+        let launch = models_launch(user.path().join(".gemini"));
+        let (command, temporary) = models_command(&launch, Some(user.path())).expect("command");
+        assert!(temporary.is_none());
+        assert_eq!(home_of(&command), user.path());
+    }
+
+    #[test]
+    fn models_of_another_directory_run_in_a_home_with_the_users_keychains_on_macos() {
+        let user = tempfile::tempdir().expect("user home");
+        std::fs::create_dir_all(user.path().join(KEYCHAINS)).expect("keychains");
+        let launch = models_launch(user.path().join("other"));
+        let (command, temporary) = models_command(&launch, Some(user.path())).expect("command");
+        let home = temporary.expect("temporary home");
+        assert_eq!(home_of(&command), home.path());
+        assert_eq!(
+            std::fs::read_link(home.path().join(".gemini")).expect("account link"),
+            launch.gemini_dir
+        );
+        let keychains = std::fs::read_link(home.path().join(KEYCHAINS)).ok();
+        let expected = cfg!(target_os = "macos").then(|| user.path().join(KEYCHAINS));
+        assert_eq!(keychains, expected);
+    }
+
+    #[test]
+    fn removing_a_linked_home_keeps_the_keychains() {
+        let user = tempfile::tempdir().expect("user home");
+        let keychain = user.path().join("login.keychain-db");
+        std::fs::write(&keychain, "kept").expect("keychain");
+        let home = linked_home(Path::new("/other"), Some(user.path())).expect("home");
+        let linked = home.path().join(KEYCHAINS).join("login.keychain-db");
+        assert_eq!(std::fs::read_to_string(&linked).expect("linked"), "kept");
+        home.close().expect("remove");
+        assert!(!linked.exists());
+        assert!(keychain.exists());
     }
 }

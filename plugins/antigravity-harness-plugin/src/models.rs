@@ -1,7 +1,7 @@
 //! Optional `harness-models/v1` service: `agy models` discovery and exact selected open.
 //! Advertised models are not entitlement or proof of successful inference. Discovery and the
 //! native open run without holding plugin state.
-use crate::transport::{AcpError, probe_version, run_bounded_cli};
+use crate::transport::{AcpError, probe_version, run_models};
 use crate::{AntigravityHarness, config::Config, failure};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessModel, HarnessModelEvidence, HarnessModelsRequest,
@@ -107,7 +107,7 @@ impl AntigravityHarness {
                             .and_then(|state| state.cached_inspect_version(&request.instance))
                             .map_or_else(|| probe_version(&launch), Ok)?,
                     };
-                let output = run_bounded_cli(&launch, &["models"])?;
+                let output = run_models(&launch)?;
                 let models = parse_agy_models_output(&output);
                 if let Ok(mut state) = self.state.lock() {
                     state.record_models(&request.instance, native_version.clone(), models.clone());
