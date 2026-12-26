@@ -1,4 +1,8 @@
 //! xAI live model discovery.
+//!
+//! Of the capabilities, only input and output modalities are discovered. Tool use and parallel
+//! tool calls are assumed for every model; `false` or `None` for the others does not mean
+//! unsupported.
 
 use crate::{Error, Result, generated_at};
 use bcode_model_catalog_models::{CatalogCapabilities, LiveCatalogSnapshot, LiveModel};
