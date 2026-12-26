@@ -1,8 +1,8 @@
 //! Reading of `OpenAI` chat requests for routes that rebuild them.
 //!
-//! Whatever such a route cannot translate is an error here, so that no part of
-//! a request is lost in silence. Error texts complete the sentence "the
-//! provider cannot serve this request: ...".
+//! What is known to change the answer and no such route can translate is an error
+//! here, so that it is not lost in silence. Unknown fields are ignored. Error
+//! texts complete the sentence "the provider cannot serve this request: ...".
 
 use brouter_api_models::{ChatCompletionRequest, ChatMessage, MessageContent};
 use brouter_config_models::ProviderConfig;
