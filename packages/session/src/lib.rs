@@ -2564,7 +2564,8 @@ impl SessionManager {
     /// Normalized compaction checkpoints summarize the preceding imported prefix;
     /// their boundaries are rebased to committed canonical event sequences.
     ///
-    /// The import is not atomic: a failure can leave a partially imported session.
+    /// The import record and all events are committed together. When that fails, the session
+    /// made for them is removed again.
     ///
     /// # Errors
     ///
@@ -2582,7 +2583,7 @@ impl SessionManager {
 
     /// Import a fully normalized external session and record the application it belongs to.
     ///
-    /// Like [`Self::import_session`], this is not atomic.
+    /// Commits like [`Self::import_session`].
     ///
     /// # Errors
     ///
@@ -2599,34 +2600,20 @@ impl SessionManager {
         let session = self
             .create_session_with_origin(name, working_directory, origin)
             .await?;
-        let imported = self
-            .append_event(
-                session.id,
-                SessionEventKind::SessionImported {
-                    source_id: import.source_id,
-                    source_display_name: import.source_display_name,
-                    external_session_id: import.external_session_id,
-                    imported_at_ms: import.imported_at_ms,
-                    content_digest: import.content_digest,
-                },
-            )
-            .await?;
-        let mut previous_sequence = imported.sequence;
-        for (mut event, provenance) in events {
-            if let SessionEventKind::ContextCompacted {
-                compacted_through_sequence,
-                ..
-            } = &mut event
-            {
-                // Normalized import checkpoints summarize the preceding imported prefix.
-                // Source ordinals are not canonical sequences: creation/import events
-                // precede this prefix and must be accounted for by committed receipts.
-                *compacted_through_sequence = previous_sequence;
+        let record = SessionEventKind::SessionImported {
+            source_id: import.source_id,
+            source_display_name: import.source_display_name,
+            external_session_id: import.external_session_id,
+            imported_at_ms: import.imported_at_ms,
+            content_digest: import.content_digest,
+        };
+        let events = std::iter::once((record, None)).chain(events).collect();
+        if let Err(error) = self.append_imported_events(session.id, events).await {
+            // Nothing was imported, so nothing may stay in the session list.
+            if let Err(cleanup) = self.delete_session(session.id).await {
+                tracing::warn!(session_id = %session.id, %cleanup, "a failed import left its session");
             }
-            previous_sequence = self
-                .append_event_with_provenance(session.id, event, provenance)
-                .await?
-                .sequence;
+            return Err(error);
         }
         self.session_summary(session.id).await
     }
@@ -3989,6 +3976,136 @@ mod tests {
                 && *compacted_through_sequence < page.events[index].sequence));
         assert!(matches!(&page.events.last().expect("tail").kind,
             SessionEventKind::SystemMessage { text } if text == "tail"));
+    }
+
+    #[tokio::test]
+    async fn a_large_import_is_stored_together_and_subscribers_follow_it() {
+        const MESSAGES: u64 = 500;
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::persistent(root.path()).unwrap();
+        let mut mutations = manager.subscribe_mutations();
+        let follower = tokio::spawn(async move {
+            let mut sequences = Vec::new();
+            while sequences.last() != Some(&(MESSAGES + 2)) {
+                sequences.push(mutations.recv().await.expect("no lag").event.sequence);
+            }
+            sequences
+        });
+        let mut events = (0..MESSAGES)
+            .map(|index| {
+                (
+                    SessionEventKind::AssistantMessage {
+                        text: format!("answer {index}"),
+                    },
+                    Some(bcode_session_models::SessionEventProvenance {
+                        source_event_id: Some(index.to_string()),
+                        source_timestamp_ms: Some(1_000 + index),
+                        source_locator: None,
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        events.push((
+            SessionEventKind::ContextCompacted {
+                summary: "summary".into(),
+                compacted_through_sequence: 1,
+            },
+            None,
+        ));
+        let session = manager
+            .import_session(
+                Some("large".into()),
+                test_working_directory(),
+                bcode_session_models::SessionImportSummary {
+                    content_digest: None,
+                    source_id: "test".into(),
+                    source_display_name: "test".into(),
+                    external_session_id: "large".into(),
+                    imported_at_ms: 1,
+                },
+                events,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            follower.await.unwrap(),
+            (0..=MESSAGES + 2).collect::<Vec<_>>()
+        );
+        manager.shutdown_catalog_updates().await;
+        drop(manager);
+
+        let manager = SessionManager::persistent(root.path()).unwrap();
+        manager.wait_catalog_loaded().await.unwrap();
+        let summary = manager.session_summary(session.id).await.unwrap();
+        assert_eq!(summary.import.unwrap().external_session_id, "large");
+        let history = manager.session_history(session.id).await.unwrap();
+        assert_eq!(history.last().unwrap().sequence, MESSAGES + 2);
+        let last = &history[history.len() - 2];
+        assert_eq!(last.timestamp_ms, 1_000 + MESSAGES - 1);
+        assert_eq!(
+            last.provenance.as_ref().unwrap().source_event_id.as_deref(),
+            Some("499")
+        );
+        assert!(matches!(
+            history.last().unwrap().kind,
+            SessionEventKind::ContextCompacted {
+                compacted_through_sequence: 501,
+                ..
+            }
+        ));
+        manager.shutdown_catalog_updates().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_leaves_no_session() {
+        let root = tempfile::tempdir().unwrap();
+        for manager in [
+            SessionManager::default(),
+            SessionManager::persistent(root.path()).unwrap(),
+        ] {
+            for _ in 0..2 {
+                let result = manager
+                    .import_session(
+                        Some("broken".into()),
+                        test_working_directory(),
+                        bcode_session_models::SessionImportSummary {
+                            content_digest: None,
+                            source_id: "test".into(),
+                            source_display_name: "test".into(),
+                            external_session_id: "broken".into(),
+                            imported_at_ms: 1,
+                        },
+                        vec![
+                            (
+                                SessionEventKind::AssistantMessage { text: "a".into() },
+                                None,
+                            ),
+                            // Such an event is refused, and the whole import with it.
+                            (
+                                SessionEventKind::InertHistory {
+                                    event_type: "old".into(),
+                                    payload: serde_json::Value::Null,
+                                },
+                                None,
+                            ),
+                        ],
+                    )
+                    .await;
+                assert!(result.is_err());
+                assert_eq!(
+                    manager.list_sessions(&test_working_directory()).await,
+                    [] as [SessionSummary; 0]
+                );
+            }
+            manager.shutdown_catalog_updates().await;
+        }
+        let restored = SessionManager::persistent(root.path()).unwrap();
+        restored.wait_catalog_loaded().await.unwrap();
+        assert_eq!(
+            restored.list_sessions(&test_working_directory()).await,
+            [] as [SessionSummary; 0]
+        );
+        restored.shutdown_catalog_updates().await;
     }
 
     #[test]

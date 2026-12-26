@@ -139,12 +139,7 @@ impl ImportApplication for ImportSearchApplicationHandle<'_> {
             &request.working_directory,
         )
         .await
-        .map_err(|_| {
-            import_failure(
-                "session_import_failed",
-                "session import failed; inspect canonical state before retrying",
-            )
-        })?;
+        .map_err(|error| import_failure(error.code, &error.message))?;
         crate::session_operations::require_selected_location(self.state, session_id)
             .await
             .map_err(|error| import_failure(&error.code, &error.message))?;
@@ -194,14 +189,17 @@ impl ImportSearchApplicationHandle<'_> {
     /// * `session_import_load_failed` when the plugin cannot read or decode the file.
     /// * `session_import_invalid_source` when the plugin answers for another source or file.
     /// * `session_import_conflict` when the external session was imported with other content.
-    /// * `session_import_incomplete` when an earlier import of the same content stopped partway;
-    ///   delete that session before importing again.
+    /// * `session_import_session_required` when the file holds several sessions and
+    ///   `external_session_id` names none; the message lists them.
+    /// * `session_import_incomplete` when an import of the same content by an earlier version
+    ///   stopped partway; delete that session before importing again.
     /// * `session_import_catalog_unavailable` when the session catalog cannot be loaded.
     /// * `session_origin_invalid` or `session_import_failed` when session creation fails.
     pub async fn import_session_file(
         &self,
         source_id: &str,
         path: &std::path::Path,
+        external_session_id: Option<&str>,
         working_directory: &std::path::Path,
         origin: Option<bcode_session_models::SessionOrigin>,
     ) -> Result<ApplicationImportResult, ImportApplicationFailure> {
@@ -217,6 +215,7 @@ impl ImportSearchApplicationHandle<'_> {
             self.state,
             source_id,
             path,
+            external_session_id,
             working_directory,
             origin,
         )

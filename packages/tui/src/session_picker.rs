@@ -67,7 +67,6 @@ pub struct SessionPickerApp {
     list_area: Option<bmux_tui::geometry::Rect>,
     status: String,
     empty_message: String,
-    last_import: Option<(SessionSummary, Vec<bcode_ipc::SessionImportWarning>)>,
     search_results: Vec<bcode_session_search::HydratedSessionSearchHit>,
     search_query_complete: bool,
     search_coverage_complete: bool,
@@ -97,7 +96,6 @@ impl SessionPickerApp {
             catalog_selection: CatalogSelection::FollowTop,
             status: "Select a session or press Ctrl-N to create one".to_owned(),
             empty_message: "No matching sessions. Press Ctrl-N to create a new session.".to_owned(),
-            last_import: None,
             list_area: None,
             catalog_cursor: None,
             catalog_next_cursor: None,
@@ -282,22 +280,6 @@ impl SessionPickerApp {
     pub fn set_idle_empty_message(&mut self) {
         "No matching sessions. Press Ctrl-N to create a new session."
             .clone_into(&mut self.empty_message);
-    }
-
-    /// Record the most recent successful external import for the warning panel.
-    pub fn set_last_import(
-        &mut self,
-        import: Option<(SessionSummary, Vec<bcode_ipc::SessionImportWarning>)>,
-    ) {
-        self.last_import = import;
-    }
-
-    /// Return the most recent successful external import, if any.
-    #[must_use]
-    pub const fn last_import(
-        &self,
-    ) -> Option<&(SessionSummary, Vec<bcode_ipc::SessionImportWarning>)> {
-        self.last_import.as_ref()
     }
 
     /// Replace metadata, following the first row until the user navigates or starts an action.

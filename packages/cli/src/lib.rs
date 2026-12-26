@@ -4468,10 +4468,15 @@ enum SessionImportCommand {
     /// Each file is a separate import: a failure is reported for that file and the rest
     /// continue. Files are only read. Importing identical content again returns the existing
     /// session; different content under the same session id is reported as a conflict.
+    ///
+    /// An `opencode` database can hold several sessions. Without --session they are listed.
     File {
         /// Import source that reads the files.
         #[arg(long, default_value = "sdk-json")]
         source: String,
+        /// Session to import from a file that holds several.
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
         /// Application id recorded as the imported sessions' origin.
         #[arg(long, value_name = "APP_ID")]
         origin: Option<String>,
@@ -18857,6 +18862,7 @@ async fn import_session_files(
 ) -> Result<(), CliError> {
     let SessionImportCommand::File {
         source,
+        session,
         origin,
         origin_name,
         cwd,
@@ -18878,9 +18884,10 @@ async fn import_session_files(
     for path in paths {
         let path = std::path::absolute(&path)?;
         let result = client
-            .import_session_file(
+            .import_session_from_file(
                 source.clone(),
                 path.clone(),
+                session.clone(),
                 working_directory.clone(),
                 origin.clone(),
             )

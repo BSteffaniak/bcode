@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MANIFEST: &str = include_str!("../bcode-plugin.toml");
 const SOURCE_ID: &str = "pi";
 const SOURCE_DISPLAY_NAME: &str = "Pi";
+const IMAGE_MARKER: &str = "[image not imported]";
 const DISCOVERY_LINE_BUDGET: usize = 2_000;
 const TITLE_MAX_CHARS: usize = 120;
 
@@ -230,6 +231,7 @@ fn load_pi_session(path: &Path) -> Result<ImportableSession, std::io::Error> {
     let mut skipped_thinking = 0_u64;
     let mut skipped_images = 0_u64;
     let mut malformed_lines = 0_u64;
+    let mut current_model: Option<(String, String)> = None;
 
     for line in reader.lines() {
         let line = line?;
@@ -246,6 +248,7 @@ fn load_pi_session(path: &Path) -> Result<ImportableSession, std::io::Error> {
                     string_field(&value, "provider"),
                     string_field(&value, "modelId"),
                 ) {
+                    current_model = Some((provider.clone(), model.clone()));
                     events.push(import_event(
                         &value,
                         ImportableSessionEventKind::ModelChanged { provider, model },
@@ -278,19 +281,29 @@ fn load_pi_session(path: &Path) -> Result<ImportableSession, std::io::Error> {
                 };
                 match message.get("role").and_then(Value::as_str) {
                     Some("user") => {
-                        let (text, image_notes) =
-                            content_text_and_image_notes(message.get("content"));
-                        skipped_images = skipped_images
-                            .saturating_add(u64::try_from(image_notes.len()).unwrap_or(u64::MAX));
+                        let (text, images) = content_text_and_images(message.get("content"));
+                        skipped_images = skipped_images.saturating_add(images);
+                        let text = with_image_markers(text, images);
                         if !text.trim().is_empty() {
                             events.push(import_event(
                                 &value,
                                 ImportableSessionEventKind::UserMessage { text },
                             ));
                         }
-                        append_image_notes(&mut events, &value, "user message", image_notes);
                     }
                     Some("assistant") => {
+                        // A reply names its own model, which can run without a `model_change`.
+                        let model =
+                            string_field(message, "provider").zip(string_field(message, "model"));
+                        if let Some((provider, model)) =
+                            model.filter(|model| current_model.as_ref() != Some(model))
+                        {
+                            current_model = Some((provider.clone(), model.clone()));
+                            events.push(import_event(
+                                &value,
+                                ImportableSessionEventKind::ModelChanged { provider, model },
+                            ));
+                        }
                         if let Some(blocks) = message.get("content").and_then(Value::as_array) {
                             let mut text = String::new();
                             for block in blocks {
@@ -344,11 +357,12 @@ fn load_pi_session(path: &Path) -> Result<ImportableSession, std::io::Error> {
                                         ));
                                     }
                                     Some("image") => {
-                                        let note = image_note("assistant message", block);
                                         events.push(import_event(
                                             &value,
                                             ImportableSessionEventKind::SystemMessage {
-                                                text: note,
+                                                text:
+                                                    "[An image of this Pi reply was not imported]"
+                                                        .to_owned(),
                                             },
                                         ));
                                         skipped_images = skipped_images.saturating_add(1);
@@ -369,10 +383,9 @@ fn load_pi_session(path: &Path) -> Result<ImportableSession, std::io::Error> {
                         }
                     }
                     Some("toolResult") => {
-                        let (result, image_notes) =
-                            content_text_and_image_notes(message.get("content"));
-                        skipped_images = skipped_images
-                            .saturating_add(u64::try_from(image_notes.len()).unwrap_or(u64::MAX));
+                        let (result, images) = content_text_and_images(message.get("content"));
+                        skipped_images = skipped_images.saturating_add(images);
+                        let result = with_image_markers(result, images);
                         let tool_call_id =
                             string_field(message, "toolCallId").unwrap_or_else(|| {
                                 string_field(&value, "id").unwrap_or_else(|| "unknown".to_string())
@@ -389,7 +402,6 @@ fn load_pi_session(path: &Path) -> Result<ImportableSession, std::io::Error> {
                                 is_error,
                             },
                         ));
-                        append_image_notes(&mut events, &value, "tool result", image_notes);
                     }
                     Some(other) => warnings.push(ImportWarning::new(
                         "unknown_message_role",
@@ -411,8 +423,8 @@ fn load_pi_session(path: &Path) -> Result<ImportableSession, std::io::Error> {
     }
     if skipped_images > 0 {
         warnings.push(ImportWarning::counted(
-            "preserved_image_references",
-            "preserved Pi image references as inert system notes",
+            "images_not_imported",
+            "Pi images shown as a marker only",
             skipped_images,
         ));
     }
@@ -469,7 +481,7 @@ fn read_summary(path: &Path) -> Result<ImportableSessionSummary, std::io::Error>
                     continue;
                 };
                 if message.get("role").and_then(Value::as_str) == Some("user") {
-                    let (text, _) = content_text_and_image_notes(message.get("content"));
+                    let (text, _) = content_text_and_images(message.get("content"));
                     let text = text.trim();
                     if !text.is_empty() && !text.starts_with('<') {
                         first_user = Some(truncate_title(text));
@@ -521,12 +533,13 @@ fn diagnostic_summary(root: &Path, code: &str, message: String) -> ImportableSes
     }
 }
 
-fn content_text_and_image_notes(content: Option<&Value>) -> (String, Vec<String>) {
+/// The text of a message, and how many images it has.
+fn content_text_and_images(content: Option<&Value>) -> (String, u64) {
     match content {
-        Some(Value::String(text)) => (text.clone(), Vec::new()),
+        Some(Value::String(text)) => (text.clone(), 0),
         Some(Value::Array(blocks)) => {
             let mut text = String::new();
-            let mut image_notes = Vec::new();
+            let mut images = 0_u64;
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => append_text(
@@ -536,38 +549,22 @@ fn content_text_and_image_notes(content: Option<&Value>) -> (String, Vec<String>
                             .and_then(Value::as_str)
                             .unwrap_or_default(),
                     ),
-                    Some("image") => image_notes.push(image_note("content block", block)),
+                    Some("image") => images = images.saturating_add(1),
                     _ => {}
                 }
             }
-            (text, image_notes)
+            (text, images)
         }
-        _ => (String::new(), Vec::new()),
+        _ => (String::new(), 0),
     }
 }
 
-fn append_image_notes(
-    events: &mut Vec<ImportableSessionEvent>,
-    source: &Value,
-    context: &str,
-    notes: Vec<String>,
-) {
-    events.extend(notes.into_iter().map(|text| {
-        import_event(
-            source,
-            ImportableSessionEventKind::SystemMessage {
-                text: format!("Imported Pi image in {context}: {text}"),
-            },
-        )
-    }));
-}
-
-fn image_note(context: &str, block: &Value) -> String {
-    let path = string_field(block, "path")
-        .or_else(|| string_field(block, "filePath"))
-        .or_else(|| string_field(block, "url"))
-        .unwrap_or_else(|| "<inline image>".to_owned());
-    format!("{context} image reference {path}")
+/// Mark the images in the message they belong to, so a prompt of only an image stays a prompt.
+fn with_image_markers(mut text: String, images: u64) -> String {
+    for _ in 0..images {
+        append_text(&mut text, IMAGE_MARKER);
+    }
+    text
 }
 
 fn maybe_usage_event(source: &Value) -> Option<ImportableSessionEvent> {
@@ -750,6 +747,82 @@ mod tests {
     }
 
     #[test]
+    fn speakers_and_the_model_of_each_reply_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.jsonl");
+        let reply = |model: &str, text: &str| {
+            serde_json::json!({"type": "message", "message": {
+                "role": "assistant", "provider": "anthropic", "model": model,
+                "content": [{"type": "text", "text": text}],
+            }})
+        };
+        let lines = [
+            serde_json::json!({"type": "session", "id": "models"}),
+            serde_json::json!({"type": "message", "message": {"role": "user", "content": "Hi"}}),
+            reply("opus", "one"),
+            serde_json::json!({"type": "model_change", "provider": "anthropic", "modelId": "sonnet"}),
+            reply("sonnet", "two"),
+            reply("opus", "three"),
+        ];
+        std::fs::write(&path, lines.map(|line| line.to_string()).join("\n")).unwrap();
+        let model = |model: &str| ImportableSessionEventKind::ModelChanged {
+            provider: "anthropic".to_owned(),
+            model: model.to_owned(),
+        };
+        let assistant = |text: &str| ImportableSessionEventKind::AssistantMessage {
+            text: text.to_owned(),
+        };
+        assert_eq!(
+            load_pi_session(&path)
+                .unwrap()
+                .events
+                .into_iter()
+                .map(|event| event.kind)
+                .collect::<Vec<_>>(),
+            [
+                ImportableSessionEventKind::UserMessage {
+                    text: "Hi".to_owned()
+                },
+                model("opus"),
+                assistant("one"),
+                model("sonnet"),
+                assistant("two"),
+                model("opus"),
+                assistant("three"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prompt_of_only_an_image_is_still_the_users() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("image.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"session","id":"s1","cwd":"/tmp"}"#,
+                "\n",
+                r#"{"type":"message","id":"m1","message":{"role":"user","content":[{"type":"image","path":"a.png"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let session = load_pi_session(&path).unwrap();
+
+        assert!(session.events.iter().any(|event| matches!(
+            &event.kind,
+            ImportableSessionEventKind::UserMessage { text } if text == IMAGE_MARKER
+        )));
+        assert!(
+            !session.events.iter().any(|event| matches!(
+                event.kind,
+                ImportableSessionEventKind::SystemMessage { .. }
+            ))
+        );
+    }
+
+    #[test]
     fn load_maps_core_pi_events_and_aggregates_warnings() {
         let session =
             load_pi_session(&fixture_path("pi-session.jsonl")).expect("session should load");
@@ -774,8 +847,8 @@ mod tests {
         )));
         assert!(session.events.iter().any(|event| matches!(
             &event.kind,
-            ImportableSessionEventKind::SystemMessage { text }
-                if text.contains("image reference")
+            ImportableSessionEventKind::UserMessage { text }
+                if text.contains("Please fix the thing") && text.contains(IMAGE_MARKER)
         )));
         assert!(
             session
@@ -793,7 +866,7 @@ mod tests {
             session
                 .warnings
                 .iter()
-                .any(|warning| warning.code == "preserved_image_references")
+                .any(|warning| warning.code == "images_not_imported")
         );
         assert!(
             session

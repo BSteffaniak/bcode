@@ -165,7 +165,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 74 adds multiplexed session subscription connections with negotiated budgets.
 /// Version 75 adds newest-first milestone pages.
 /// Version 76 adds plugin service notification subscriptions on multiplexed connections.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 76;
+/// Version 77 adds the session choice of a named import file.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 77;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -1572,6 +1573,9 @@ pub enum Request {
     ImportSessionFile {
         source_id: String,
         path: PathBuf,
+        /// Which session of the file to import; needed when the file holds several.
+        #[serde(default)]
+        external_session_id: Option<String>,
         /// Working directory for imported history without its own.
         working_directory: PathBuf,
         /// Application recorded as the imported session's origin.
@@ -4111,7 +4115,7 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 76);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 77);
         assert_ne!(ProtocolVersion(75), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());

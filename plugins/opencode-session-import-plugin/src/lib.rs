@@ -4,29 +4,36 @@
 
 //! `OpenCode` `SQLite` session import provider plugin.
 
+mod history;
+
 use bcode_config::SessionImportPathMode;
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_session_import::{
     DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportFailure,
-    ImportSourceInfo, ImportWarning, ImportableSession, ImportableSessionEvent,
-    ImportableSessionEventKind, ImportableSessionStatus, ImportableSessionSummary,
-    ListImportSourcesResponse, LoadImportableSessionRequest, SessionImportService,
+    ImportSourceInfo, ImportableSession, ImportableSessionStatus, ImportableSessionSummary,
+    ListImportSourcesResponse, LoadImportableSessionRequest, SESSION_REQUIRED_CODE,
+    SessionImportService,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use futures::executor::block_on;
+use history::{MessageV1, MessageV2, PartV1, Revert};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use switchy_database::query::{
     FilterableQuery as _, SelectQuery, Sort, SortDirection, count, join_columns, qualified_column,
     where_eq_expression,
 };
-use switchy_database::{Database, DatabaseError, DatabaseValue, Row};
+use switchy_database::{Database, DatabaseValue, Row};
 use switchy_database_connection::{SqliteAccess, SqliteOpenOptions, open_sqlite_rusqlite};
 
 const MANIFEST: &str = include_str!("../bcode-plugin.toml");
 const SOURCE_ID: &str = "opencode";
 const SOURCE_DISPLAY_NAME: &str = "OpenCode";
 const TITLE_MAX_CHARS: usize = 120;
+/// Most sessions the answer to a file without a named session lists.
+const LISTED_SESSIONS: usize = 20;
 
 /// `OpenCode` session import provider plugin.
 #[derive(Default)]
@@ -110,8 +117,43 @@ fn load_session(
             "unsupported import source",
         ));
     }
-    load_opencode_session(&request.locator, &request.external_session_id)
-        .map_err(|error| ImportFailure::new("load_failed", error.to_string()))
+    let load_failed =
+        |error: ImportDatabaseError| ImportFailure::new("load_failed", error.to_string());
+    let session_id = if request.external_session_id.is_empty() {
+        only_session(Path::new(&request.locator)).map_err(load_failed)??
+    } else {
+        request.external_session_id.clone()
+    };
+    load_opencode_session(&request.locator, &session_id).map_err(load_failed)
+}
+
+/// The session of a database that holds exactly one, or a failure that lists its sessions.
+fn only_session(path: &Path) -> Result<Result<String, ImportFailure>, ImportDatabaseError> {
+    let connection = open_read_only(path)?;
+    let sessions = list_sessions(connection.as_ref(), path, true)?;
+    if let [session] = sessions.as_slice() {
+        return Ok(Ok(session.external_session_id.clone()));
+    }
+    if sessions.is_empty() {
+        return Err("this OpenCode database holds no sessions".into());
+    }
+    let mut message = format!(
+        "this OpenCode database holds {} sessions; name one of them (`--session <SESSION_ID>` on the command line). Newest first:",
+        sessions.len()
+    );
+    for session in sessions.iter().take(LISTED_SESSIONS) {
+        let _ = write!(
+            message,
+            "\n  {}  {}  ({})",
+            session.external_session_id,
+            session.title.as_deref().unwrap_or("<untitled>"),
+            session.working_directory.as_deref().unwrap_or("-")
+        );
+    }
+    if sessions.len() > LISTED_SESSIONS {
+        let _ = write!(message, "\n  and {} more", sessions.len() - LISTED_SESSIONS);
+    }
+    Ok(Err(ImportFailure::new(SESSION_REQUIRED_CODE, message)))
 }
 
 fn discover_opencode_sessions(
@@ -169,29 +211,92 @@ fn discover_database_sessions(
     working_directory: Option<&Path>,
 ) -> Result<Vec<ImportableSessionSummary>, ImportDatabaseError> {
     let connection = open_read_only(path)?;
-    let rows = block_on(
-        summary_query()
-            .filter(Box::new(where_eq_expression(
-                qualified_column("session", "time_archived"),
-                DatabaseValue::Null,
-            )))
-            .sorts(vec![Sort {
-                expression: qualified_column("session", "time_updated").into(),
-                direction: SortDirection::Desc,
-            }])
-            .execute(connection.as_ref()),
-    )?;
-    let summaries = rows.iter().map(|row| summary_from_row(path, row));
-    let mut sessions = Vec::new();
-    for summary in summaries {
-        let summary = summary?;
-        if let Some(working_directory) = working_directory
-            && summary.working_directory.as_deref().map(Path::new) != Some(working_directory)
-        {
-            continue;
-        }
-        sessions.push(summary);
+    let mut sessions = list_sessions(connection.as_ref(), path, false)?;
+    if let Some(working_directory) = working_directory {
+        sessions.retain(|summary| {
+            summary.working_directory.as_deref().map(Path::new) == Some(working_directory)
+        });
     }
+    Ok(sessions)
+}
+
+/// How a database stores its conversations; see [`history`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    V1,
+    V2,
+}
+
+impl Layout {
+    const fn session_table(self) -> &'static str {
+        match self {
+            Self::V1 => "session",
+            Self::V2 => "session_v2",
+        }
+    }
+
+    const fn message_table(self) -> &'static str {
+        match self {
+            Self::V1 => "message",
+            Self::V2 => "session_message",
+        }
+    }
+}
+
+/// The layouts that hold current conversations, in the order they take precedence.
+///
+/// Version 2 of `OpenCode` copies version 1 sessions into its own tables and leaves the old rows
+/// behind. They matter only until that copy is complete.
+fn layouts(connection: &dyn Database) -> Result<Vec<Layout>, ImportDatabaseError> {
+    block_on(async {
+        if !connection.table_exists("session_v2").await? {
+            return Ok(vec![Layout::V1]);
+        }
+        if !connection.table_exists("session").await? || migration_completed(connection).await? {
+            return Ok(vec![Layout::V2]);
+        }
+        Ok(vec![Layout::V2, Layout::V1])
+    })
+}
+
+async fn migration_completed(connection: &dyn Database) -> Result<bool, ImportDatabaseError> {
+    if !connection.table_exists("kv").await? {
+        return Ok(false);
+    }
+    let row = switchy_database::query::select("kv")
+        .project(qualified_column("kv", "value"))
+        .filter(Box::new(where_eq_expression(
+            qualified_column("kv", "key"),
+            DatabaseValue::String("migration.v1-v2".to_owned()),
+        )))
+        .execute_first(connection)
+        .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let state = serde_json::from_str::<Value>(&required_string(&row, "value")?)?;
+    Ok(state.get("phase").and_then(Value::as_str) == Some("completed"))
+}
+
+/// List the sessions of a database, the most recently updated first.
+fn list_sessions(
+    connection: &dyn Database,
+    path: &Path,
+    include_archived: bool,
+) -> Result<Vec<ImportableSessionSummary>, ImportDatabaseError> {
+    let mut known = BTreeSet::new();
+    let mut sessions = Vec::new();
+    for layout in layouts(connection)? {
+        for row in block_on(summary_query(layout).execute(connection))? {
+            // An archived session still hides the version 1 row it was copied from.
+            if known.insert(required_string(&row, "id")?)
+                && (include_archived || optional_i64(&row, "time_archived")?.is_none())
+            {
+                sessions.push(summary_from_row(path, &row)?);
+            }
+        }
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at_ms));
     Ok(sessions)
 }
 
@@ -199,41 +304,95 @@ fn summary_from_row(
     path: &Path,
     row: &Row,
 ) -> Result<ImportableSessionSummary, ImportDatabaseError> {
-    let external_session_id: String = required_string(row, "id")?;
-    let title: String = required_string(row, "title")?;
-    let directory: String = required_string(row, "directory")?;
-    let created_at_ms = i64_to_u64(required_i64(row, "time_created")?);
-    let updated_at_ms = i64_to_u64(required_i64(row, "time_updated")?);
-    let message_count = i64_to_u64(required_i64(row, "message_count")?);
     Ok(ImportableSessionSummary {
         source_id: SOURCE_ID.to_string(),
         source_display_name: SOURCE_DISPLAY_NAME.to_string(),
-        external_session_id,
+        external_session_id: required_string(row, "id")?,
         locator: path.to_string_lossy().into_owned(),
-        title: clean_title(&title),
-        working_directory: Some(directory),
-        created_at_ms,
-        updated_at_ms,
-        message_count,
+        title: optional_string(row, "title")?
+            .as_deref()
+            .and_then(clean_title),
+        working_directory: Some(required_string(row, "directory")?),
+        created_at_ms: i64_to_u64(required_i64(row, "time_created")?),
+        updated_at_ms: i64_to_u64(required_i64(row, "time_updated")?),
+        message_count: i64_to_u64(required_i64(row, "message_count")?),
         status: ImportableSessionStatus::Available,
         warnings: Vec::new(),
     })
 }
 
-#[allow(clippy::too_many_lines)]
 fn load_opencode_session(
     locator: &str,
     external_session_id: &str,
 ) -> Result<ImportableSession, ImportDatabaseError> {
     let path = PathBuf::from(locator);
     let connection = open_read_only(&path)?;
-    let summary = load_summary(connection.as_ref(), &path, external_session_id)?;
-    let mut events = Vec::new();
-    let mut warnings = Vec::new();
-    let mut malformed_messages = 0_u64;
-    let mut malformed_parts = 0_u64;
-    let mut unknown_parts = 0_u64;
+    for layout in layouts(connection.as_ref())? {
+        let Some(row) = block_on(
+            summary_query(layout)
+                .filter(equals(layout.session_table(), "id", external_session_id))
+                .execute_first(connection.as_ref()),
+        )?
+        else {
+            continue;
+        };
+        let revert = revert(connection.as_ref(), layout, external_session_id)?;
+        let (events, warnings) = match layout {
+            Layout::V1 => history::convert_v1(
+                messages_v1(connection.as_ref(), external_session_id)?,
+                revert.as_ref(),
+            ),
+            Layout::V2 => history::convert_v2(
+                &messages_v2(connection.as_ref(), external_session_id)?,
+                revert.as_ref(),
+            ),
+        };
+        return Ok(ImportableSession {
+            summary: summary_from_row(&path, &row)?,
+            events,
+            warnings,
+        });
+    }
+    Err(format!("the OpenCode database holds no session {external_session_id}").into())
+}
 
+/// Read back to where the user undid a session. `OpenCode` deletes the undone messages only when
+/// the session continues.
+fn revert(
+    connection: &dyn Database,
+    layout: Layout,
+    session_id: &str,
+) -> Result<Option<Revert>, ImportDatabaseError> {
+    let table = layout.session_table();
+    if !block_on(connection.column_exists(table, "revert"))? {
+        return Ok(None);
+    }
+    let row = block_on(
+        switchy_database::query::select(table)
+            .columns(&["revert"])
+            .filter(equals(table, "id", session_id))
+            .execute_first(connection),
+    )?;
+    let Some(stored) = row
+        .map(|row| optional_string(&row, "revert"))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let stored = serde_json::from_str::<Value>(&stored)?;
+    let field = |name| stored.get(name).and_then(Value::as_str).map(str::to_owned);
+    Ok(field("messageID").map(|message_id| Revert {
+        message_id,
+        part_id: field("partID"),
+    }))
+}
+
+/// Read version 1 messages with their parts in `OpenCode`'s order: messages by time, parts by id.
+fn messages_v1(
+    connection: &dyn Database,
+    session_id: &str,
+) -> Result<Vec<MessageV1>, ImportDatabaseError> {
     let rows = block_on(
         switchy_database::query::select("message")
             .project_as(qualified_column("message", "id"), "message_id")
@@ -248,137 +407,122 @@ fn load_opencode_session(
                 qualified_column("message", "id"),
                 true,
             )])
-            .filter(Box::new(where_eq_expression(
-                qualified_column("message", "session_id"),
-                DatabaseValue::String(external_session_id.to_owned()),
-            )))
-            .sorts(
-                [
-                    ("message", "time_created"),
-                    ("message", "id"),
-                    ("part", "time_created"),
-                    ("part", "id"),
-                ]
-                .into_iter()
-                .map(|(table, column)| Sort {
-                    expression: qualified_column(table, column).into(),
-                    direction: SortDirection::Asc,
-                })
-                .collect(),
-            )
-            .execute(connection.as_ref()),
+            .filter(equals("message", "session_id", session_id))
+            .sorts(vec![
+                ascending("message", "time_created"),
+                ascending("message", "id"),
+                ascending("part", "id"),
+            ])
+            .execute(connection),
     )?;
-
-    let mut current_message_id: Option<String> = None;
-    let mut current_message: Option<Value> = None;
-    let mut emitted_message = false;
-    for row in rows {
-        let row = MessagePartRow {
-            message_id: required_string(&row, "message_id")?,
-            message_time: required_i64(&row, "message_time")?,
-            message_data: required_string(&row, "message_data")?,
-            part_id: optional_string(&row, "part_id")?,
-            part_time: optional_i64(&row, "part_time")?,
-            part_data: optional_string(&row, "part_data")?,
-        };
-        if current_message_id.as_deref() != Some(row.message_id.as_str()) {
-            if let Some(message) = current_message.take()
-                && !emitted_message
-            {
-                emit_message_fallback(&mut events, &message, current_message_id.as_deref());
-            }
-            current_message_id = Some(row.message_id.clone());
-            current_message = serde_json::from_str::<Value>(&row.message_data).map_or_else(
-                |_| {
-                    malformed_messages = malformed_messages.saturating_add(1);
-                    None
-                },
-                Some,
-            );
-            emitted_message = false;
+    let mut messages: Vec<MessageV1> = Vec::new();
+    for row in &rows {
+        let id = required_string(row, "message_id")?;
+        let time_ms = i64_to_u64(required_i64(row, "message_time")?);
+        if messages.last().is_none_or(|message| message.id != id) {
+            messages.push(MessageV1 {
+                id,
+                time_ms,
+                data: serde_json::from_str(&required_string(row, "message_data")?).ok(),
+                parts: Vec::new(),
+            });
         }
-        if let (Some(part_id), Some(part_data)) = (row.part_id.as_deref(), row.part_data.as_deref())
-        {
-            let Ok(part) = serde_json::from_str::<Value>(part_data) else {
-                malformed_parts = malformed_parts.saturating_add(1);
-                continue;
-            };
-            if emit_part(
-                &mut events,
-                &part,
-                part_id,
-                row.part_time.or(Some(row.message_time)),
-            ) {
-                emitted_message = true;
-            } else {
-                unknown_parts = unknown_parts.saturating_add(1);
-            }
+        if let (Some(message), Some(id), Some(data)) = (
+            messages.last_mut(),
+            optional_string(row, "part_id")?,
+            optional_string(row, "part_data")?,
+        ) {
+            message.parts.push(PartV1 {
+                id,
+                time_ms: optional_i64(row, "part_time")?
+                    .and_then(i64_to_u64)
+                    .or(time_ms),
+                data: serde_json::from_str(&data).ok(),
+            });
         }
     }
-    if let Some(message) = current_message
-        && !emitted_message
-    {
-        emit_message_fallback(&mut events, &message, current_message_id.as_deref());
-    }
-
-    add_count_warning(
-        &mut warnings,
-        "malformed_messages",
-        "malformed OpenCode message rows were skipped",
-        malformed_messages,
-    );
-    add_count_warning(
-        &mut warnings,
-        "malformed_parts",
-        "malformed OpenCode part rows were skipped",
-        malformed_parts,
-    );
-    add_count_warning(
-        &mut warnings,
-        "unknown_parts",
-        "unknown OpenCode part rows were skipped",
-        unknown_parts,
-    );
-
-    Ok(ImportableSession {
-        summary,
-        events,
-        warnings,
-    })
+    Ok(messages)
 }
 
-fn summary_query() -> SelectQuery<'static> {
-    switchy_database::query::select("session")
-        .project(qualified_column("session", "id"))
-        .project(qualified_column("session", "title"))
-        .project(qualified_column("session", "directory"))
-        .project(qualified_column("session", "time_created"))
-        .project(qualified_column("session", "time_updated"))
-        .project_as(count(qualified_column("message", "id")), "message_count")
+/// Read version 2 messages in sequence, with the parts builds since late 2026 store apart.
+fn messages_v2(
+    connection: &dyn Database,
+    session_id: &str,
+) -> Result<Vec<MessageV2>, ImportDatabaseError> {
+    let rows = block_on(
+        switchy_database::query::select("session_message")
+            .columns(&["id", "type", "time_created", "data"])
+            .filter(equals("session_message", "session_id", session_id))
+            .sorts(vec![ascending("session_message", "seq")])
+            .execute(connection),
+    )?;
+    let mut parts = BTreeMap::<String, Vec<Option<Value>>>::new();
+    if block_on(connection.table_exists("session_part"))? {
+        for row in block_on(
+            switchy_database::query::select("session_part")
+                .columns(&["message_id", "data"])
+                .filter(equals("session_part", "session_id", session_id))
+                .sorts(vec![
+                    ascending("session_part", "message_id"),
+                    ascending("session_part", "ordinal"),
+                ])
+                .execute(connection),
+        )? {
+            parts
+                .entry(required_string(&row, "message_id")?)
+                .or_default()
+                .push(serde_json::from_str(&required_string(&row, "data")?).ok());
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let id = required_string(row, "id")?;
+            Ok(MessageV2 {
+                parts: parts.remove(&id).unwrap_or_default(),
+                id,
+                kind: required_string(row, "type")?,
+                time_ms: i64_to_u64(required_i64(row, "time_created")?),
+                data: serde_json::from_str(&required_string(row, "data")?).ok(),
+            })
+        })
+        .collect()
+}
+
+fn equals(
+    table: &'static str,
+    column: &'static str,
+    value: &str,
+) -> Box<dyn switchy_database::query::BooleanExpression> {
+    Box::new(where_eq_expression(
+        qualified_column(table, column),
+        DatabaseValue::String(value.to_owned()),
+    ))
+}
+
+fn ascending(table: &'static str, column: &'static str) -> Sort {
+    Sort {
+        expression: qualified_column(table, column).into(),
+        direction: SortDirection::Asc,
+    }
+}
+
+fn summary_query(layout: Layout) -> SelectQuery<'static> {
+    let (session, message) = (layout.session_table(), layout.message_table());
+    switchy_database::query::select(session)
+        .project(qualified_column(session, "id"))
+        .project(qualified_column(session, "title"))
+        .project(qualified_column(session, "directory"))
+        .project(qualified_column(session, "time_created"))
+        .project(qualified_column(session, "time_updated"))
+        .project(qualified_column(session, "time_archived"))
+        .project_as(count(qualified_column(message, "id")), "message_count")
         .left_joins(vec![join_columns(
-            "message",
-            qualified_column("message", "session_id"),
-            qualified_column("session", "id"),
+            message,
+            qualified_column(message, "session_id"),
+            qualified_column(session, "id"),
             true,
         )])
-        .group_by(qualified_column("session", "id"))
-}
-
-fn load_summary(
-    connection: &dyn Database,
-    path: &Path,
-    external_session_id: &str,
-) -> Result<ImportableSessionSummary, ImportDatabaseError> {
-    let row = block_on(
-        summary_query()
-            .filter(Box::new(where_eq_expression(
-                qualified_column("session", "id"),
-                DatabaseValue::String(external_session_id.to_owned()),
-            )))
-            .execute_first(connection),
-    )?
-    .ok_or(DatabaseError::NoRow)?;
-    summary_from_row(path, &row)
+        .group_by(qualified_column(session, "id"))
 }
 
 // Database values are decoded strictly: unsupported external representations remain errors.
@@ -406,238 +550,6 @@ fn optional_i64(row: &Row, column: &str) -> Result<Option<i64>, ImportDatabaseEr
 
 fn required_i64(row: &Row, column: &str) -> Result<i64, ImportDatabaseError> {
     optional_i64(row, column)?.ok_or_else(|| format!("null OpenCode column {column}").into())
-}
-
-#[derive(Debug)]
-struct MessagePartRow {
-    message_id: String,
-    message_time: i64,
-    message_data: String,
-    part_id: Option<String>,
-    part_time: Option<i64>,
-    part_data: Option<String>,
-}
-
-fn emit_message_fallback(
-    events: &mut Vec<ImportableSessionEvent>,
-    message: &Value,
-    message_id: Option<&str>,
-) {
-    let role = message.get("role").and_then(Value::as_str);
-    let timestamp_ms = timestamp_from_message(message);
-    if let Some(model_event) = maybe_model_changed(message, message_id, timestamp_ms) {
-        events.push(model_event);
-    }
-    if let Some(agent_id) = message
-        .get("agent")
-        .and_then(Value::as_str)
-        .filter(|agent| !agent.is_empty())
-    {
-        events.push(import_event(
-            message_id,
-            timestamp_ms,
-            ImportableSessionEventKind::AgentChanged {
-                agent_id: agent_id.to_string(),
-            },
-        ));
-    }
-    let Some(text) = message
-        .get("text")
-        .or_else(|| message.get("content"))
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-    else {
-        return;
-    };
-    let kind = match role {
-        Some("assistant") => ImportableSessionEventKind::AssistantMessage {
-            text: text.to_string(),
-        },
-        Some("system") => ImportableSessionEventKind::SystemMessage {
-            text: text.to_string(),
-        },
-        _ => ImportableSessionEventKind::UserMessage {
-            text: text.to_string(),
-        },
-    };
-    events.push(import_event(message_id, timestamp_ms, kind));
-}
-
-#[allow(clippy::too_many_lines)]
-fn emit_part(
-    events: &mut Vec<ImportableSessionEvent>,
-    part: &Value,
-    part_id: &str,
-    timestamp: Option<i64>,
-) -> bool {
-    let timestamp_ms = timestamp.and_then(i64_to_u64);
-    match part.get("type").and_then(Value::as_str) {
-        Some("text") => {
-            let Some(text) = part
-                .get("text")
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-            else {
-                return true;
-            };
-            events.push(import_event(
-                Some(part_id),
-                timestamp_ms,
-                ImportableSessionEventKind::AssistantMessage {
-                    text: text.to_string(),
-                },
-            ));
-            true
-        }
-        Some("reasoning") => {
-            let Some(text) = part
-                .get("text")
-                .or_else(|| part.get("thinking"))
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-            else {
-                return true;
-            };
-            events.push(import_event(
-                Some(part_id),
-                timestamp_ms,
-                ImportableSessionEventKind::AssistantReasoningMessage {
-                    text: text.to_string(),
-                },
-            ));
-            true
-        }
-        Some("tool") => {
-            let call_id = string_field(part, "callID")
-                .or_else(|| string_field(part, "callId"))
-                .or_else(|| string_field(part, "id"))
-                .unwrap_or_else(|| part_id.to_string());
-            let tool_name = string_field(part, "tool").unwrap_or_else(|| "unknown".to_string());
-            let state = part.get("state");
-            let arguments_json = state
-                .and_then(|state| state.get("input"))
-                .or_else(|| part.get("input"))
-                .map_or_else(|| "{}".to_string(), ToString::to_string);
-            events.push(import_event(
-                Some(part_id),
-                timestamp_ms,
-                ImportableSessionEventKind::ToolCallRequested {
-                    tool_call_id: call_id.clone(),
-                    tool_name,
-                    arguments_json,
-                },
-            ));
-            if let Some(output) = state
-                .and_then(|state| state.get("output"))
-                .or_else(|| part.get("output"))
-            {
-                let result = output
-                    .as_str()
-                    .map_or_else(|| output.to_string(), ToString::to_string);
-                let is_error = state
-                    .and_then(|state| state.get("status"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|status| matches!(status, "error" | "failed"));
-                events.push(import_event(
-                    Some(part_id),
-                    timestamp_ms,
-                    ImportableSessionEventKind::ToolCallFinished {
-                        tool_call_id: call_id,
-                        result,
-                        is_error,
-                    },
-                ));
-            }
-            true
-        }
-        Some("step-finish") => {
-            if let Some(usage) = usage_event(part, Some(part_id), timestamp_ms) {
-                events.push(usage);
-            }
-            true
-        }
-        Some("agent") => {
-            if let Some(agent_id) =
-                string_field(part, "agent").or_else(|| string_field(part, "name"))
-            {
-                events.push(import_event(
-                    Some(part_id),
-                    timestamp_ms,
-                    ImportableSessionEventKind::AgentChanged { agent_id },
-                ));
-            }
-            true
-        }
-        Some("snapshot") => true,
-        Some(_) | None => false,
-    }
-}
-
-fn maybe_model_changed(
-    message: &Value,
-    message_id: Option<&str>,
-    timestamp_ms: Option<u64>,
-) -> Option<ImportableSessionEvent> {
-    let provider = string_field(message, "providerID").or_else(|| {
-        message
-            .pointer("/model/providerID")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-    });
-    let model = string_field(message, "modelID").or_else(|| {
-        message
-            .pointer("/model/modelID")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-    });
-    provider.zip(model).map(|(provider, model)| {
-        import_event(
-            message_id,
-            timestamp_ms,
-            ImportableSessionEventKind::ModelChanged { provider, model },
-        )
-    })
-}
-
-fn usage_event(
-    value: &Value,
-    event_id: Option<&str>,
-    timestamp_ms: Option<u64>,
-) -> Option<ImportableSessionEvent> {
-    let tokens = value.get("tokens")?;
-    Some(import_event(
-        event_id,
-        timestamp_ms,
-        ImportableSessionEventKind::ModelUsage {
-            input_tokens: u64_to_u32(tokens.get("input").and_then(Value::as_u64)),
-            output_tokens: u64_to_u32(tokens.get("output").and_then(Value::as_u64)),
-            total_tokens: u64_to_u32(tokens.get("total").and_then(Value::as_u64)),
-            cached_input_tokens: u64_to_u32(tokens.pointer("/cache/read").and_then(Value::as_u64)),
-            cache_write_input_tokens: u64_to_u32(
-                tokens.pointer("/cache/write").and_then(Value::as_u64),
-            ),
-            reasoning_tokens: u64_to_u32(tokens.get("reasoning").and_then(Value::as_u64)),
-        },
-    ))
-}
-
-fn timestamp_from_message(message: &Value) -> Option<u64> {
-    message
-        .pointer("/time/created")
-        .and_then(Value::as_i64)
-        .and_then(i64_to_u64)
-}
-
-fn import_event(
-    external_event_id: Option<&str>,
-    timestamp_ms: Option<u64>,
-    kind: ImportableSessionEventKind,
-) -> ImportableSessionEvent {
-    ImportableSessionEvent {
-        external_event_id: external_event_id.map(ToString::to_string),
-        timestamp_ms,
-        kind,
-    }
 }
 
 fn opencode_import_enabled() -> bool {
@@ -692,6 +604,8 @@ fn open_read_only(path: &Path) -> Result<Box<dyn Database>, ImportDatabaseError>
 }
 
 fn clean_title(title: &str) -> Option<String> {
+    // Titles are printed in terminals, so they must not carry control sequences.
+    let title = title.replace(char::is_control, " ");
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return None;
@@ -732,31 +646,8 @@ fn unavailable_summary(
     summary
 }
 
-fn add_count_warning(
-    warnings: &mut Vec<ImportWarning>,
-    code: &'static str,
-    message: &'static str,
-    count: u64,
-) {
-    if count > 0 {
-        warnings.push(ImportWarning::counted(code, message, count));
-    }
-}
-
-fn string_field(value: &Value, field: &str) -> Option<String> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
-}
-
 fn i64_to_u64(value: i64) -> Option<u64> {
     u64::try_from(value).ok()
-}
-
-fn u64_to_u32(value: Option<u64>) -> Option<u32> {
-    value.and_then(|value| u32::try_from(value).ok())
 }
 
 #[cfg(test)]

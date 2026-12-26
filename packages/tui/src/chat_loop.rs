@@ -465,6 +465,8 @@ pub struct ChatLoopState {
     pinned_interaction_viewport: Option<(String, u16)>,
     session_picker: Option<super::session_picker::SessionPickerApp>,
     session_picker_generation: u64,
+    /// What to tell in a just imported session once it is open.
+    import_notice: Option<(bcode_session_models::SessionId, String)>,
     session_picker_launch_directory: std::path::PathBuf,
     pub(super) interactive_surface_queue: InteractiveSurfaceQueue,
     /// The user asked for the next open question, so it gets the keys when it opens.
@@ -575,6 +577,7 @@ impl ChatLoopState {
             pinned_interaction_viewport: None,
             session_picker: None,
             session_picker_generation: 0,
+            import_notice: None,
             session_picker_launch_directory: std::path::PathBuf::new(),
             interactive_surface_queue: InteractiveSurfaceQueue::default(),
             focus_next_surface: false,
@@ -2780,7 +2783,7 @@ impl ChatLoopState {
         match result {
             Ok((session, warnings)) => {
                 let session_id = session.id;
-                picker.set_last_import(Some((session, warnings)));
+                self.import_notice = import_notice(&warnings).map(|text| (session_id, text));
                 self.session_picker = None;
                 Some(session_id)
             }
@@ -3686,6 +3689,22 @@ fn plugin_command_presentation(
     }
 }
 
+/// What an import has to tell about lossy content and earlier imports, one line each.
+fn import_notice(warnings: &[bcode_ipc::SessionImportWarning]) -> Option<String> {
+    use std::fmt::Write as _;
+    if warnings.is_empty() {
+        return None;
+    }
+    let mut notice = "About this import:".to_owned();
+    for warning in warnings {
+        let _ = write!(notice, "\n- {}", warning.message);
+        if let Some(count) = warning.count {
+            let _ = write!(notice, " ({count})");
+        }
+    }
+    Some(notice)
+}
+
 /// One-time hint for other agents' credentials Bcode found but has not connected.
 fn external_connection_notice(applications: &[String]) -> Option<String> {
     let (last, rest) = applications.split_last()?;
@@ -3889,6 +3908,12 @@ pub fn apply_effect_result_with_frontend(
                 session_flow::complete_switch_session(chat, session_id, *result);
             }
             draft_autosave.reset_for_session_change();
+            if let Some((imported, notice)) = loop_state.import_notice.take()
+                && successful
+                && imported == session_id
+            {
+                chat.app.push_ephemeral_system_plain(notice);
+            }
             if !successful {
                 return;
             }
@@ -9838,6 +9863,19 @@ pub fn request_execution_picker(chat: &mut ActiveChat, state: &mut ChatLoopState
 
 #[cfg(test)]
 mod external_connection_notice_tests {
+    #[test]
+    fn an_import_tells_every_warning_and_nothing_without_any() {
+        assert_eq!(super::import_notice(&[]), None);
+        assert_eq!(
+            super::import_notice(&[
+                bcode_ipc::SessionImportWarning::new("a", "replaced the partial session"),
+                bcode_ipc::SessionImportWarning::counted("b", "skipped rows", 2),
+            ])
+            .as_deref(),
+            Some("About this import:\n- replaced the partial session\n- skipped rows (2)")
+        );
+    }
+
     #[test]
     fn notice_names_each_new_source_once_and_is_absent_without_any() {
         assert_eq!(super::external_connection_notice(&[]), None);

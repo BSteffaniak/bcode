@@ -5,17 +5,16 @@
 //! plugin-host interface routing still requires a unique provider. Provider adapters own
 //! locator confinement and format conversion. Portable import contracts contain only data.
 
-#[cfg(test)]
-use crate::ErrorResponse;
 use crate::ServerState;
 use bcode_plugin::PluginServiceCallError;
 use bcode_session_import::{
     DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportFailure,
-    ImportableSession, ImportableSessionEvent, ImportableSessionEventKind,
+    ImportWarning, ImportableSession, ImportableSessionEvent, ImportableSessionEventKind,
     ListImportSourcesResponse, LoadImportableSessionRequest, contract,
 };
 use bcode_session_models::{
     ClientId, SessionEventKind, SessionEventProvenance, SessionId, SessionImportSummary,
+    SessionSummary,
 };
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
@@ -729,122 +728,25 @@ fn imported_session_event_kind(
     }
 }
 
-/// Import an external session by source/external id.
-///
-/// # Errors
-///
-/// Returns an error if session import is disabled, no provider can load the
-/// requested session, or native Bcode session creation fails.
-#[allow(clippy::too_many_lines)]
-pub async fn import_external_session(
-    state: &ServerState,
-    source_id: &str,
-    external_session_id: &str,
-    fallback_working_directory: &Path,
-) -> Result<(SessionId, Vec<bcode_session_import::ImportWarning>), String> {
-    let config_paths = bcode_config::default_config_paths_from(fallback_working_directory);
-    require_import_enabled(bcode_config::load_config_from_paths(&config_paths))?;
-    let routes = import_source_routes(state)
-        .await
-        .map_err(|error| error.code.to_owned())?;
-    let (plugin_id, _) = routes
-        .get(source_id)
-        .ok_or_else(|| "unknown_import_source".to_owned())?;
-    if let Some(existing) = all_cached_sessions(state)
-        .await
-        .into_iter()
-        .find(|session| {
-            session.import.as_ref().is_some_and(|import| {
-                import.source_id == source_id && import.external_session_id == external_session_id
-            })
-        })
-    {
-        return Ok((existing.id, Vec::new()));
-    }
-    let discovery = provider_discover(
-        state,
-        plugin_id,
-        DiscoverImportableSessionsRequest {
-            source_id: Some(source_id.to_owned()),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    let Some(summary) = discovery.sessions.into_iter().find(|summary| {
-        summary.status == bcode_session_import::ImportableSessionStatus::Available
-            && summary.source_id == source_id
-            && summary.external_session_id == external_session_id
-    }) else {
-        return Err("external session not found".to_owned());
-    };
-    let importable = provider_load(
-        state,
-        plugin_id,
-        LoadImportableSessionRequest {
-            source_id: summary.source_id.clone(),
-            external_session_id: summary.external_session_id.clone(),
-            locator: summary.locator.clone(),
-        },
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    if importable.summary.source_id != source_id
-        || importable.summary.external_session_id != external_session_id
-        || importable.summary.locator != summary.locator
-    {
-        return Err("session_import_invalid_source".to_owned());
-    }
-    let name = importable
-        .summary
-        .title
-        .clone()
-        .or_else(|| Some(importable.summary.external_session_id.clone()));
-    let working_directory = importable
-        .summary
-        .working_directory
-        .clone()
-        .map_or_else(|| fallback_working_directory.to_path_buf(), PathBuf::from);
-    let events = importable
-        .events
-        .into_iter()
-        .scan(0_u64, |compacted_through_sequence, event| {
-            let provenance = import_event_provenance(&event, &importable.summary.locator);
-            let kind = imported_session_event_kind(event.kind, compacted_through_sequence);
-            Some((kind, provenance))
-        })
-        .collect();
-    let session = state
-        .sessions
-        .import_session(
-            name,
-            working_directory,
-            SessionImportSummary {
-                content_digest: None,
-                source_id: importable.summary.source_id,
-                source_display_name: importable.summary.source_display_name,
-                external_session_id: importable.summary.external_session_id,
-                imported_at_ms: current_unix_millis(),
-            },
-            events,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok((session.id, importable.warnings))
-}
+/// Warning code: an earlier version made the import, which may be incomplete or wrong.
+const UNVERIFIED_IMPORT_CODE: &str = "unverified_earlier_import";
+/// Warning code: whether an earlier import is complete could not be checked now.
+const UNCHECKED_IMPORT_CODE: &str = "unchecked_earlier_import";
+/// Warning code: the conversation's last agent does not exist in Bcode.
+const UNKNOWN_AGENT_CODE: &str = "unknown_agent";
 
-/// Why importing a named file failed.
+/// Why an explicit import failed.
 ///
-/// Codes are stable. After `session_import_failed` a partly imported session can remain.
+/// Codes are stable. A failed import leaves no session behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportFileError {
+pub struct ImportError {
     /// Stable failure code.
     pub code: &'static str,
     /// Secret-safe detail.
     pub message: String,
 }
 
-impl ImportFileError {
+impl ImportError {
     fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -853,23 +755,66 @@ impl ImportFileError {
     }
 }
 
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl From<super::plugin_operations::PublicPluginError> for ImportError {
+    fn from(error: super::plugin_operations::PublicPluginError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
+
+/// Import an external session by source/external id.
+///
+/// An earlier import is returned without reading the source again.
+///
+/// # Errors
+///
+/// * `session_import_configuration_unavailable` or `session_import_disabled` by configuration.
+/// * `unknown_import_source` when no enabled plugin advertises `source_id`.
+/// * `external_session_not_found` when the source does not list the session as available.
+/// * `session_import_load_failed` when the source cannot read the session.
+/// * the errors [`import_session_file`] lists for the catalog and for canonical creation.
+pub async fn import_external_session(
+    state: &ServerState,
+    source_id: &str,
+    external_session_id: &str,
+    fallback_working_directory: &Path,
+) -> Result<(SessionId, Vec<ImportWarning>), ImportError> {
+    let config_paths = bcode_config::default_config_paths_from(fallback_working_directory);
+    require_import_enabled(bcode_config::load_config_from_paths(&config_paths))?;
+    let _serialized = serialize_imports(state).await?;
+    if let Some(existing) = earlier_import(state, source_id, external_session_id).await {
+        let warnings = unverified_import_warning(&existing).into_iter().collect();
+        return Ok((existing.id, warnings));
+    }
+    let importable = load_listed_session(state, source_id, external_session_id).await?;
+    create_import(state, importable, fallback_working_directory, None).await
+}
+
 /// Import one source-owned file the caller names, such as an SDK JSON conversation.
 ///
-/// The source plugin reads the file without changing it. Importing the same external session
-/// again with identical content returns the existing canonical session; different content under
-/// the same external session id is a conflict and nothing is merged. Returns the session id,
-/// the source warnings and whether a new session was created.
+/// `external_session_id` names the session when the file holds several. The source plugin reads
+/// the file without changing it. Importing the same external session again with identical content
+/// returns the existing canonical session; different content under the same external session id
+/// is a conflict and nothing is merged. Returns the session id, the warnings and whether a new
+/// session was created.
 ///
 /// # Errors
 ///
 /// * `session_import_disabled` when import is turned off.
 /// * `unknown_import_source` when no enabled plugin advertises `source_id`.
 /// * `invalid_import_path` when `path` is not an absolute path to a file.
+/// * `session_import_session_required` when the file holds several sessions and none was named;
+///   the message lists them.
 /// * `session_import_load_failed` when the plugin cannot read or decode the file.
-/// * `session_import_invalid_source` when the plugin answers for another source or file.
+/// * `session_import_invalid_source` when the plugin answers for another source, file or session.
 /// * `session_import_conflict` when the external session was imported with other content.
-/// * `session_import_incomplete` when an earlier import of the same content stopped before
-///   all of its events were written; that session must be deleted before importing again.
+/// * `session_import_incomplete` when an import by an earlier version stopped before all of its
+///   events were written; that session must be deleted before importing again.
 /// * `session_import_catalog_unavailable` when the session catalog cannot be loaded, so an
 ///   earlier import of the same conversation cannot be ruled out.
 /// * `session_origin_invalid` or `session_import_failed` when canonical creation fails.
@@ -877,187 +822,437 @@ pub async fn import_session_file(
     state: &ServerState,
     source_id: &str,
     path: &Path,
+    external_session_id: Option<&str>,
     fallback_working_directory: &Path,
     origin: Option<bcode_session_models::SessionOrigin>,
-) -> Result<(SessionId, Vec<bcode_session_import::ImportWarning>, bool), ImportFileError> {
+) -> Result<(SessionId, Vec<ImportWarning>, bool), ImportError> {
     if !state.startup_config.session_import.enabled {
-        return Err(ImportFileError::new(
-            "session_import_disabled",
-            "session import is disabled",
-        ));
+        return Err(import_disabled());
     }
     if !path.is_absolute() || !path.is_file() {
-        return Err(ImportFileError::new(
+        return Err(ImportError::new(
             "invalid_import_path",
             "the import file must be an existing absolute path",
         ));
     }
-    let (importable, locator) = load_session_file(state, source_id, path).await?;
+    let importable = load_session_file(state, source_id, path, external_session_id).await?;
     let digest = import_content_digest(&importable.events)?;
-    // One file import at a time, against the fully loaded catalog: an earlier import of the
-    // same conversation is always found, so it is never created twice.
-    let _serialized = state.session_file_imports.lock().await;
-    state.sessions.wait_catalog_loaded().await.map_err(|_| {
-        ImportFileError::new(
-            "session_import_catalog_unavailable",
-            "the session catalog could not be loaded, so an earlier import of this conversation cannot be ruled out",
-        )
-    })?;
-    let event_count = importable.events.len();
-    if let Some(existing) = all_cached_sessions(state)
-        .await
-        .into_iter()
-        .find(|session| {
-            session.import.as_ref().is_some_and(|import| {
-                import.source_id == source_id
-                    && import.external_session_id == importable.summary.external_session_id
-            })
-        })
-    {
-        let recorded = existing
-            .import
-            .as_ref()
-            .and_then(|import| import.content_digest.as_deref());
-        return if recorded == Some(digest.as_str()) {
-            if imported_events_complete(state, existing.id, event_count).await {
-                Ok((existing.id, Vec::new(), false))
-            } else {
-                Err(ImportFileError::new(
+    let _serialized = serialize_imports(state).await?;
+    let external_id = &importable.summary.external_session_id;
+    if let Some(existing) = earlier_import(state, source_id, external_id).await {
+        require_same_content(&existing, &digest, external_id)?;
+        let events = importable.events.len();
+        let warnings = match imported_events_complete(state, existing.id, events).await {
+            Ok(true) => Vec::new(),
+            Ok(false) => {
+                return Err(ImportError::new(
                     "session_import_incomplete",
                     format!(
                         "session {} holds an import of this conversation that stopped before all of its events were written; delete it and import again",
                         existing.id
                     ),
-                ))
+                ));
             }
-        } else {
-            Err(ImportFileError::new(
-                "session_import_conflict",
-                format!(
-                    "session {} already holds external session {} with different content; nothing was merged",
-                    existing.id, importable.summary.external_session_id
-                ),
-            ))
+            // It says nothing about the import, which can be fine: another daemon may own it.
+            Err(error) => {
+                tracing::warn!(session_id = %existing.id, %error, "an earlier import could not be read");
+                vec![ImportWarning::new(
+                    UNCHECKED_IMPORT_CODE,
+                    format!(
+                        "session {} already holds this conversation; it could not be read now to check that it is complete",
+                        existing.id
+                    ),
+                )]
+            }
         };
+        return Ok((existing.id, warnings, false));
     }
-    let name = importable
-        .summary
-        .title
-        .clone()
-        .or_else(|| Some(importable.summary.external_session_id.clone()));
-    let working_directory = importable
-        .summary
-        .working_directory
-        .clone()
-        .map_or_else(|| fallback_working_directory.to_path_buf(), PathBuf::from);
-    let events = importable
-        .events
-        .into_iter()
-        .scan(0_u64, |compacted_through_sequence, event| {
-            let provenance = import_event_provenance(&event, &locator);
-            let kind = imported_session_event_kind(event.kind, compacted_through_sequence);
-            Some((kind, provenance))
-        })
-        .collect();
-    let import = SessionImportSummary {
-        source_id: importable.summary.source_id,
-        source_display_name: importable.summary.source_display_name,
-        external_session_id: importable.summary.external_session_id,
-        imported_at_ms: current_unix_millis(),
-        content_digest: Some(digest),
-    };
-    let session = state
-        .sessions
-        .import_session_with_origin(name, working_directory, import, events, origin)
-        .await
-        .map_err(|error| match error {
-            bcode_session::SessionError::InvalidOrigin(error) => {
-                ImportFileError::new("session_origin_invalid", error.to_string())
-            }
-            _ => ImportFileError::new(
-                "session_import_failed",
-                "session import failed; inspect canonical state before retrying",
-            ),
-        })?;
-    Ok((session.id, importable.warnings, true))
+    let (session_id, warnings) =
+        create_import(state, importable, fallback_working_directory, origin).await?;
+    Ok((session_id, warnings, true))
+}
+
+/// Let one import run at a time, against the fully loaded catalog: an earlier import of the same
+/// conversation is then always found, so it is never created twice.
+async fn serialize_imports(
+    state: &ServerState,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, ImportError> {
+    let serialized = state.session_imports.lock().await;
+    state.sessions.wait_catalog_loaded().await.map_err(|_| {
+        ImportError::new(
+            "session_import_catalog_unavailable",
+            "the session catalog could not be loaded, so an earlier import of this conversation cannot be ruled out",
+        )
+    })?;
+    Ok(serialized)
+}
+
+/// Find the earlier import of one external session.
+///
+/// Earlier versions could import a session twice. One whose content is recorded then wins.
+async fn earlier_import(
+    state: &ServerState,
+    source_id: &str,
+    external_session_id: &str,
+) -> Option<SessionSummary> {
+    let mut found = None;
+    for session in all_cached_sessions(state).await {
+        let Some(import) = session.import.as_ref().filter(|import| {
+            import.source_id == source_id && import.external_session_id == external_session_id
+        }) else {
+            continue;
+        };
+        if import.content_digest.is_some() {
+            return Some(session);
+        }
+        found = found.or(Some(session));
+    }
+    found
 }
 
 /// Whether all `event_count` imported events follow the import record of `session_id`.
 ///
 /// Imported events are written in order right after the import record, so the import is
 /// complete exactly when the last of them exists. Two bounded reads; nothing is replayed.
+///
+/// # Errors
+///
+/// Returns an error when the session cannot be read, for example while another daemon owns it.
 async fn imported_events_complete(
     state: &ServerState,
     session_id: SessionId,
     event_count: usize,
-) -> bool {
-    let Ok(prefix) = state
+) -> Result<bool, bcode_session::SessionError> {
+    let prefix = state
         .sessions
         .session_events_range(session_id, 0, u64::MAX, 3)
-        .await
-    else {
-        return false;
-    };
+        .await?;
     let Some(imported) = prefix
         .iter()
         .find(|event| matches!(event.kind, SessionEventKind::SessionImported { .. }))
         .map(|event| event.sequence)
     else {
-        return false;
+        return Ok(false);
     };
     let last = imported.saturating_add(u64::try_from(event_count).unwrap_or(u64::MAX));
-    state
+    let events = state
         .sessions
         .session_events_range(session_id, last, last, 1)
-        .await
-        .is_ok_and(|events| events.iter().any(|event| event.sequence == last))
+        .await?;
+    Ok(events.iter().any(|event| event.sequence == last))
 }
 
-/// Ask the source's plugin to read one named file; returns the session and its locator.
+/// What to know about an import from the list that an earlier version made.
+///
+/// Those versions did not record the content of such an import. Only the sources they could
+/// import event by event are concerned; every other import was stored at once.
+fn unverified_import_warning(session: &SessionSummary) -> Option<ImportWarning> {
+    let import = session.import.as_ref()?;
+    if import.content_digest.is_some() {
+        return None;
+    }
+    let fault = match import.source_id.as_str() {
+        "opencode" => "shows your prompts as replies and may be cut short",
+        "pi" => "may be cut short",
+        _ => return None,
+    };
+    Some(ImportWarning::new(
+        UNVERIFIED_IMPORT_CODE,
+        format!(
+            "session {} was imported by an earlier version of Bcode, so its history {fault}; it was not changed. To replace it, delete it and import again; anything added to it in Bcode is lost",
+            session.id
+        ),
+    ))
+}
+
+fn require_same_content(
+    session: &SessionSummary,
+    digest: &str,
+    external_session_id: &str,
+) -> Result<(), ImportError> {
+    let recorded = session
+        .import
+        .as_ref()
+        .and_then(|import| import.content_digest.as_deref());
+    if recorded == Some(digest) {
+        return Ok(());
+    }
+    let difference = if recorded.is_some() {
+        "with different content"
+    } else {
+        "from an earlier version of Bcode that did not record its content"
+    };
+    Err(ImportError::new(
+        "session_import_conflict",
+        format!(
+            "session {} already holds external session {external_session_id} {difference}; nothing was merged. To replace it, delete it and import again",
+            session.id
+        ),
+    ))
+}
+
+/// Create the canonical session of a loaded external session.
+async fn create_import(
+    state: &ServerState,
+    importable: ImportableSession,
+    fallback_working_directory: &Path,
+    origin: Option<bcode_session_models::SessionOrigin>,
+) -> Result<(SessionId, Vec<ImportWarning>), ImportError> {
+    let digest = import_content_digest(&importable.events)?;
+    let ImportableSession {
+        summary,
+        mut events,
+        mut warnings,
+    } = importable;
+    if let Some(warning) = select_known_agent(state, &mut events).await {
+        warnings.push(warning);
+    }
+    let name = summary
+        .title
+        .or_else(|| Some(summary.external_session_id.clone()));
+    let working_directory = summary
+        .working_directory
+        .map_or_else(|| fallback_working_directory.to_path_buf(), PathBuf::from);
+    let session = state
+        .sessions
+        .import_session_with_origin(
+            name,
+            working_directory,
+            SessionImportSummary {
+                content_digest: Some(digest),
+                source_id: summary.source_id,
+                source_display_name: summary.source_display_name,
+                external_session_id: summary.external_session_id,
+                imported_at_ms: current_unix_millis(),
+            },
+            canonical_events(events, &summary.locator),
+            origin,
+        )
+        .await
+        .map_err(|error| match error {
+            bcode_session::SessionError::InvalidOrigin(error) => {
+                ImportError::new("session_origin_invalid", error.to_string())
+            }
+            error => {
+                tracing::warn!(%error, "session import failed");
+                ImportError::new(
+                    "session_import_failed",
+                    "the import failed and left no session; import again to retry",
+                )
+            }
+        })?;
+    Ok((session.id, warnings))
+}
+
+/// Continue with Bcode's default agent when the conversation's last agent does not exist here.
+async fn select_known_agent(
+    state: &ServerState,
+    events: &mut Vec<ImportableSessionEvent>,
+) -> Option<ImportWarning> {
+    let last = events.iter().rev().find_map(|event| match &event.kind {
+        ImportableSessionEventKind::AgentChanged { agent_id } => Some(agent_id.clone()),
+        _ => None,
+    })?;
+    if super::resolve_agent_id(state, &last).await.is_some() {
+        return None;
+    }
+    let agent_id = super::default_agent_id(&super::list_profiles(state, None).await);
+    let warning = ImportWarning::new(
+        UNKNOWN_AGENT_CODE,
+        format!("Bcode has no agent `{last}`; the session continues with `{agent_id}`"),
+    );
+    events.push(ImportableSessionEvent {
+        external_event_id: None,
+        timestamp_ms: None,
+        kind: ImportableSessionEventKind::AgentChanged { agent_id },
+    });
+    Some(warning)
+}
+
+/// Convert source events into canonical events with provenance.
+fn canonical_events(
+    events: Vec<ImportableSessionEvent>,
+    locator: &str,
+) -> Vec<(SessionEventKind, Option<SessionEventProvenance>)> {
+    let mut call_ids = ImportedCallIds::default();
+    let mut compacted_through_sequence = 0;
+    events
+        .into_iter()
+        .map(|mut event| {
+            let provenance = import_event_provenance(&event, locator);
+            call_ids.make_unique(&mut event.kind);
+            let kind = imported_session_event_kind(event.kind, &mut compacted_through_sequence);
+            (kind, provenance)
+        })
+        .collect()
+}
+
+/// Tool call ids of one import. A session holds each id once, but some providers count calls
+/// from the start in every reply. The suffix keeps to the characters every provider accepts.
+#[derive(Default)]
+struct ImportedCallIds {
+    used: std::collections::BTreeSet<String>,
+    /// Source id to the number of its requests and the id of the latest.
+    latest: std::collections::BTreeMap<String, (u64, String)>,
+}
+
+impl ImportedCallIds {
+    fn make_unique(&mut self, kind: &mut ImportableSessionEventKind) {
+        match kind {
+            ImportableSessionEventKind::ToolCallRequested { tool_call_id, .. } => {
+                let (requests, latest) = self.latest.entry(tool_call_id.clone()).or_default();
+                *requests += 1;
+                let mut unique = if *requests == 1 {
+                    tool_call_id.clone()
+                } else {
+                    format!("{tool_call_id}_{requests}")
+                };
+                while !self.used.insert(unique.clone()) {
+                    *requests += 1;
+                    unique = format!("{tool_call_id}_{requests}");
+                }
+                latest.clone_from(&unique);
+                *tool_call_id = unique;
+            }
+            ImportableSessionEventKind::ToolCallFinished { tool_call_id, .. } => {
+                if let Some((_, latest)) = self.latest.get(tool_call_id) {
+                    tool_call_id.clone_from(latest);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Load a session its source lists as available.
+async fn load_listed_session(
+    state: &ServerState,
+    source_id: &str,
+    external_session_id: &str,
+) -> Result<ImportableSession, ImportError> {
+    let plugin_id = import_source_plugin(state, source_id).await?;
+    let load_failed = |error: PluginServiceCallError| {
+        tracing::warn!(source_id, %error, "external session could not be loaded");
+        ImportError::new(
+            "session_import_load_failed",
+            "the import source could not read the session",
+        )
+    };
+    let discovery = provider_discover(
+        state,
+        &plugin_id,
+        DiscoverImportableSessionsRequest {
+            source_id: Some(source_id.to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(load_failed)?;
+    let summary = discovery
+        .sessions
+        .into_iter()
+        .find(|summary| {
+            summary.status == bcode_session_import::ImportableSessionStatus::Available
+                && summary.source_id == source_id
+                && summary.external_session_id == external_session_id
+        })
+        .ok_or_else(|| {
+            ImportError::new(
+                "external_session_not_found",
+                "external session was not found",
+            )
+        })?;
+    let importable = provider_load(
+        state,
+        &plugin_id,
+        LoadImportableSessionRequest {
+            source_id: summary.source_id,
+            external_session_id: summary.external_session_id,
+            locator: summary.locator.clone(),
+        },
+    )
+    .await
+    .map_err(load_failed)?;
+    require_answer(
+        &importable,
+        source_id,
+        &summary.locator,
+        Some(external_session_id),
+    )?;
+    Ok(importable)
+}
+
+/// Ask the source's plugin to read one named file.
 async fn load_session_file(
     state: &ServerState,
     source_id: &str,
     path: &Path,
-) -> Result<(bcode_session_import::ImportableSession, String), ImportFileError> {
-    let routes = import_source_routes(state)
-        .await
-        .map_err(|error| ImportFileError::new(error.code, error.message))?;
-    let (plugin_id, _) = routes.get(source_id).ok_or_else(|| {
-        ImportFileError::new(
-            "unknown_import_source",
-            "no enabled importer for this source",
-        )
-    })?;
+    external_session_id: Option<&str>,
+) -> Result<ImportableSession, ImportError> {
+    let plugin_id = import_source_plugin(state, source_id).await?;
     let locator = path.to_string_lossy().into_owned();
     let importable = provider_load(
         state,
-        plugin_id,
+        &plugin_id,
         LoadImportableSessionRequest {
             source_id: source_id.to_owned(),
-            external_session_id: String::new(),
+            external_session_id: external_session_id.unwrap_or_default().to_owned(),
             locator: locator.clone(),
         },
     )
     .await
-    .map_err(|error| ImportFileError::new("session_import_load_failed", error.to_string()))?;
-    if importable.summary.source_id != source_id
-        || importable.summary.locator != locator
-        || importable.summary.external_session_id.is_empty()
+    .map_err(|error| match error {
+        PluginServiceCallError::Service { code, message }
+            if code == bcode_session_import::SESSION_REQUIRED_CODE =>
+        {
+            ImportError::new("session_import_session_required", message)
+        }
+        error => ImportError::new("session_import_load_failed", error.to_string()),
+    })?;
+    require_answer(&importable, source_id, &locator, external_session_id)?;
+    Ok(importable)
+}
+
+async fn import_source_plugin(state: &ServerState, source_id: &str) -> Result<String, ImportError> {
+    import_source_routes(state)
+        .await?
+        .remove(source_id)
+        .map(|(plugin_id, _)| plugin_id)
+        .ok_or_else(|| {
+            ImportError::new(
+                "unknown_import_source",
+                "session import source is unknown or disabled",
+            )
+        })
+}
+
+/// Refuse an answer for another source, file or session than was asked for.
+fn require_answer(
+    importable: &ImportableSession,
+    source_id: &str,
+    locator: &str,
+    external_session_id: Option<&str>,
+) -> Result<(), ImportError> {
+    let summary = &importable.summary;
+    if summary.source_id != source_id
+        || summary.locator != locator
+        || summary.external_session_id.is_empty()
+        || external_session_id.is_some_and(|id| id != summary.external_session_id)
     {
-        return Err(ImportFileError::new(
+        return Err(ImportError::new(
             "session_import_invalid_source",
-            "the importer answered for another source or file",
+            "the importer answered for another source, file or session",
         ));
     }
-    Ok((importable, locator))
+    Ok(())
 }
 
 /// Digest of normalized import events, used to tell identical re-imports from conflicts.
 fn import_content_digest(
     events: &[bcode_session_import::ImportableSessionEvent],
-) -> Result<String, ImportFileError> {
+) -> Result<String, ImportError> {
     let encoded = serde_json::to_vec(events)
-        .map_err(|error| ImportFileError::new("session_import_load_failed", error.to_string()))?;
+        .map_err(|error| ImportError::new("session_import_load_failed", error.to_string()))?;
     Ok(Sha256::digest(encoded)
         .iter()
         .fold(String::with_capacity(64), |mut text, byte| {
@@ -1080,14 +1275,24 @@ fn import_event_provenance(
     )
 }
 
+fn import_disabled() -> ImportError {
+    ImportError::new("session_import_disabled", "session import is disabled")
+}
+
 fn require_import_enabled(
     config: Result<bcode_config::BcodeConfig, bcode_config::ConfigError>,
-) -> Result<(), String> {
-    let config = config.map_err(|_| "session import configuration is unavailable".to_owned())?;
-    if !config.session_import.enabled {
-        return Err("session import is disabled".to_owned());
+) -> Result<(), ImportError> {
+    let config = config.map_err(|_| {
+        ImportError::new(
+            "session_import_configuration_unavailable",
+            "session import configuration is unavailable; fix configuration before retrying",
+        )
+    })?;
+    if config.session_import.enabled {
+        Ok(())
+    } else {
+        Err(import_disabled())
     }
-    Ok(())
 }
 
 const fn import_service_error(
@@ -1142,6 +1347,8 @@ fn configured_import_source_enabled(
         && match source {
             "pi" => policy.pi.enabled,
             "opencode" => policy.opencode.enabled,
+            "claude-code" => policy.claude_code.enabled,
+            "codex" => policy.codex.enabled,
             _ => true,
         }
 }
@@ -1254,6 +1461,13 @@ pub async fn call_import_service(
     ))
 }
 
+/// Ask the selected sources for their sessions.
+///
+/// A source that fails is skipped and reported by a row with the status `Unavailable`.
+///
+/// # Errors
+/// Rejects an unknown source and a provider that answers for a source it does not own. A failure
+/// is an error only when the request names the source.
 async fn aggregate_discovery(
     state: &ServerState,
     routes: &ImportSourceRoutes,
@@ -1275,14 +1489,22 @@ async fn aggregate_discovery(
     };
     let mut sessions = Vec::new();
     for plugin_id in selected {
-        let discovery = provider_discover(state, &plugin_id, request.clone())
-            .await
-            .map_err(|_| {
-                import_service_error(
+        let Ok(discovery) = provider_discover(state, &plugin_id, request.clone()).await else {
+            if request.source_id.is_some() {
+                return Err(import_service_error(
                     "session_import_unavailable",
                     "session import discovery failed",
-                )
-            })?;
+                ));
+            }
+            tracing::warn!(%plugin_id, "import discovery skipped a source that failed");
+            sessions.extend(
+                routes
+                    .values()
+                    .filter(|(owner, _)| owner == &plugin_id)
+                    .map(|(_, source)| unavailable_source(source)),
+            );
+            continue;
+        };
         for session in discovery.sessions {
             if routes
                 .get(&session.source_id)
@@ -1298,17 +1520,112 @@ async fn aggregate_discovery(
                 .as_ref()
                 .is_none_or(|source| source == &session.source_id)
             {
-                if sessions.len() >= 1024 {
-                    return Err(import_service_error(
-                        "session_import_response_limit",
-                        "aggregated session import discovery exceeds the public response budget",
-                    ));
-                }
                 sessions.push(session);
             }
         }
     }
-    Ok(DiscoverImportableSessionsResponse { sessions })
+    Ok(DiscoverImportableSessionsResponse {
+        sessions: newest_within_budget(sessions, request.include_diagnostics),
+    })
+}
+
+/// The row that reports a source whose discovery failed, without the provider's own message.
+fn unavailable_source(
+    source: &bcode_session_import::ImportSourceInfo,
+) -> bcode_session_import::ImportableSessionSummary {
+    source_report(
+        &source.source_id,
+        &source.display_name,
+        "unavailable",
+        bcode_session_import::ImportableSessionStatus::Unavailable,
+        bcode_session_import::ImportWarning::new(
+            "source_unavailable",
+            format!("{} sessions could not be read", source.display_name),
+        ),
+    )
+}
+
+/// A row that tells something about a source and is not a session.
+fn source_report(
+    source_id: &str,
+    source_display_name: &str,
+    kind: &str,
+    status: bcode_session_import::ImportableSessionStatus,
+    warning: bcode_session_import::ImportWarning,
+) -> bcode_session_import::ImportableSessionSummary {
+    bcode_session_import::ImportableSessionSummary {
+        source_id: source_id.to_owned(),
+        source_display_name: source_display_name.to_owned(),
+        external_session_id: format!("diagnostic:{kind}"),
+        locator: String::new(),
+        title: Some(warning.message.clone()),
+        working_directory: None,
+        created_at_ms: None,
+        updated_at_ms: None,
+        message_count: None,
+        status,
+        warnings: vec![warning],
+    }
+}
+
+/// Keep the newest sessions that fit the public response budget.
+///
+/// Other agents can hold thousands of sessions, and one such source must not make discovery fail
+/// for all. A session that is left out can still be imported by its id. With diagnostics, a row
+/// says how many were left out.
+fn newest_within_budget(
+    mut sessions: Vec<bcode_session_import::ImportableSessionSummary>,
+    include_diagnostics: bool,
+) -> Vec<bcode_session_import::ImportableSessionSummary> {
+    use bcode_session_import::ImportableSessionStatus;
+    /// Leaves room for the omission row and the response's own framing.
+    const MAX_SUMMARY_BYTES: usize = 240 * 1024;
+    const MAX_SESSIONS: usize = 1023;
+
+    // Diagnostic rows come first, so that they are never the ones left out.
+    sessions.sort_by_key(|session| {
+        (
+            session.status == ImportableSessionStatus::Available,
+            std::cmp::Reverse(session.updated_at_ms),
+        )
+    });
+    let mut bytes = 0_usize;
+    let kept = sessions
+        .iter()
+        .take(MAX_SESSIONS)
+        .take_while(|session| {
+            // JSON is never smaller than the response encoding of the same summary.
+            bytes = bytes.saturating_add(
+                serde_json::to_vec(session).map_or(MAX_SUMMARY_BYTES, |json| json.len()),
+            );
+            bytes <= MAX_SUMMARY_BYTES
+        })
+        .count();
+    let omitted = sessions.split_off(kept);
+    if let Some(first) = omitted.first() {
+        tracing::warn!(
+            omitted = omitted.len(),
+            "import discovery returned only the newest sessions"
+        );
+        if include_diagnostics {
+            let message = format!(
+                "{} older session(s) are not listed; import them by id",
+                omitted.len()
+            );
+            sessions.push(source_report(
+                &first.source_id,
+                &first.source_display_name,
+                "omitted",
+                ImportableSessionStatus::Diagnostic,
+                bcode_session_import::ImportWarning::counted(
+                    "omitted_sessions",
+                    message,
+                    u64::try_from(omitted.len()).unwrap_or(u64::MAX),
+                ),
+            ));
+        }
+    }
+    sessions
 }
 
 fn encode_import_service_response<E>(
@@ -1338,39 +1655,6 @@ where
         payload: response.payload,
         error: None,
     })
-}
-
-#[cfg(test)]
-fn import_error_response(error: &str) -> ErrorResponse {
-    let (code, message) = match error {
-        "session import configuration is unavailable" => (
-            "session_import_configuration_unavailable",
-            "session import configuration is unavailable; fix configuration before retrying",
-        ),
-        "session import is disabled" => ("session_import_disabled", "session import is disabled"),
-        "no session import providers are loaded" => (
-            "session_import_unavailable",
-            "session import provider is unavailable",
-        ),
-        "unknown_import_source" => (
-            "unknown_import_source",
-            "session import source is unknown or disabled",
-        ),
-        "session_import_ambiguous_source" => (
-            "session_import_ambiguous_source",
-            "session import source ownership is ambiguous",
-        ),
-        "session_import_unavailable" => (
-            "session_import_unavailable",
-            "session import source discovery failed",
-        ),
-        "external session not found" => (
-            "external_session_not_found",
-            "external session was not found",
-        ),
-        _ => ("import_failed", "session import failed"),
-    };
-    ErrorResponse::new(code, message)
 }
 
 /// Resolve a synthetic external session ID into an imported native Bcode session ID.
@@ -1730,6 +2014,47 @@ mod tests {
         }
     }
 
+    /// Replies the fixture conversation holds; enough to stop an import between two of them.
+    #[cfg(unix)]
+    const FIXTURE_REPLIES: usize = 30;
+
+    /// A conversation whose provider counts tool calls from the start in every reply, held with
+    /// an agent Bcode does not have.
+    #[cfg(unix)]
+    fn fixture_import_events() -> Vec<bcode_session_import::ImportableSessionEvent> {
+        let event = |kind| bcode_session_import::ImportableSessionEvent {
+            external_event_id: None,
+            timestamp_ms: None,
+            kind,
+        };
+        let mut events = vec![
+            event(ImportableSessionEventKind::AgentChanged {
+                agent_id: "foreign".into(),
+            }),
+            event(ImportableSessionEventKind::UserMessage {
+                text: "question".into(),
+            }),
+        ];
+        for reply in 0..FIXTURE_REPLIES {
+            events.extend([
+                event(ImportableSessionEventKind::ToolCallRequested {
+                    tool_call_id: "call_0".into(),
+                    tool_name: "read".into(),
+                    arguments_json: "{}".into(),
+                }),
+                event(ImportableSessionEventKind::ToolCallFinished {
+                    tool_call_id: "call_0".into(),
+                    result: format!("result {reply}"),
+                    is_error: false,
+                }),
+                event(ImportableSessionEventKind::AssistantMessage {
+                    text: format!("reply {reply}"),
+                }),
+            ]);
+        }
+        events
+    }
+
     #[cfg(unix)]
     #[derive(Default)]
     struct ImportFixture<const PI: bool, const ADVERTISE_PI: bool = false>;
@@ -1792,7 +2117,7 @@ mod tests {
             Box::pin(std::future::ready(Ok(
                 bcode_session_import::ImportableSession {
                     summary: fixture_import_summary(self.source()),
-                    events: vec![],
+                    events: fixture_import_events(),
                     warnings: vec![],
                 },
             )))
@@ -2051,6 +2376,181 @@ mod tests {
             .unwrap();
         }
     }
+
+    /// The `OpenCode` source, whose sessions cannot be read.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct UnreadableImportFixture;
+
+    #[cfg(unix)]
+    impl Plugin for UnreadableImportFixture {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn contract::v1::SessionImport>();
+        }
+    }
+
+    #[cfg(unix)]
+    impl contract::v1::SessionImport for UnreadableImportFixture {
+        async fn list_sources(
+            &self,
+            _cx: &Call,
+        ) -> author::Result<bcode_session_import::ListImportSourcesResponse> {
+            let source = FixtureSource {
+                pi: false,
+                advertise_pi: false,
+            };
+            Ok(SessionImportService::list_sources(&source).await)
+        }
+
+        fn discover_sessions(
+            &self,
+            _cx: &Call,
+            _request: bcode_session_import::DiscoverImportableSessionsRequest,
+        ) -> impl Future<
+            Output = author::Result<
+                Result<
+                    bcode_session_import::DiscoverImportableSessionsResponse,
+                    bcode_session_import::ImportFailure,
+                >,
+            >,
+        > + Send {
+            std::future::ready(Ok(Err(bcode_session_import::ImportFailure::new(
+                "discover_failed",
+                "private-fixture-secret",
+            ))))
+        }
+
+        fn load_session(
+            &self,
+            _cx: &Call,
+            _request: bcode_session_import::LoadImportableSessionRequest,
+        ) -> impl Future<
+            Output = author::Result<
+                Result<
+                    bcode_session_import::ImportableSession,
+                    bcode_session_import::ImportFailure,
+                >,
+            >,
+        > + Send {
+            std::future::ready(Err(author::Error::service("unexpected_call", "not loaded")))
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_skips_and_reports_a_source_that_fails() {
+        use bcode_session_import::ImportableSessionStatus;
+        const PI_MANIFEST: &str =
+            include_str!("../../../plugins/pi-session-import-plugin/bcode-plugin.toml");
+        const OPENCODE_MANIFEST: &str =
+            include_str!("../../../plugins/opencode-session-import-plugin/bcode-plugin.toml");
+        let pi = bcode_plugin::StaticBundledPlugin::from_definition(PI_MANIFEST, || {
+            import_definition::<ImportFixture<true>>(PI_MANIFEST)
+        });
+        let unreadable =
+            bcode_plugin::StaticBundledPlugin::from_definition(OPENCODE_MANIFEST, || {
+                import_definition::<UnreadableImportFixture>(OPENCODE_MANIFEST)
+            });
+        let state = fixture_import_state(
+            &[pi, unreadable],
+            std::collections::BTreeSet::from([
+                "bcode.pi-session-import".into(),
+                "bcode.opencode-session-import".into(),
+            ]),
+        );
+        let discover = |source| {
+            let frame = discover_frame(source);
+            let state = &state;
+            async move {
+                super::call_import_service(state, contract::OP_DISCOVER_SESSIONS.as_str(), &frame)
+                    .await
+            }
+        };
+        let response = discover(None).await.unwrap();
+        let sessions = answer::<client::DiscoverSessionsEndpoint>(&response.payload)
+            .unwrap()
+            .sessions;
+        let rows = sessions
+            .iter()
+            .map(|row| (row.source_id.as_str(), row.status))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                ("opencode", ImportableSessionStatus::Unavailable),
+                ("pi", ImportableSessionStatus::Available),
+            ]
+        );
+        assert_eq!(sessions[0].warnings[0].code, "source_unavailable");
+        assert!(!format!("{sessions:?}").contains("private-fixture-secret"));
+
+        assert!(discover(Some("pi")).await.is_ok());
+        let failure = discover(Some("opencode")).await.unwrap_err();
+        assert_eq!(failure.code, "session_import_unavailable");
+    }
+
+    #[test]
+    fn each_configured_source_can_be_disabled() {
+        let mut policy = bcode_config::SessionImportConfig::default();
+        for source in ["pi", "opencode", "claude-code", "codex"] {
+            assert!(super::configured_import_source_enabled(&policy, source));
+        }
+        policy.claude_code.enabled = false;
+        policy.codex.enabled = false;
+        assert!(!super::configured_import_source_enabled(
+            &policy,
+            "claude-code"
+        ));
+        assert!(!super::configured_import_source_enabled(&policy, "codex"));
+        assert!(super::configured_import_source_enabled(&policy, "pi"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_of_thousands_of_sessions_keeps_the_newest_within_the_budget() {
+        let sessions = (0..5_000_u64)
+            .map(|index| {
+                let mut summary = fixture_import_summary("pi");
+                summary.external_session_id = index.to_string();
+                summary.title = Some("t".repeat(120));
+                summary.updated_at_ms = Some(index);
+                summary
+            })
+            .collect::<Vec<_>>();
+        let few = super::newest_within_budget(sessions[..3].to_vec(), true);
+        assert_eq!(few.len(), 3);
+
+        let kept = super::newest_within_budget(sessions.clone(), false);
+        assert!(kept.len() > 500, "{}", kept.len());
+        let ids = kept
+            .iter()
+            .map(|session| session.external_session_id.clone())
+            .collect::<Vec<_>>();
+        let newest = (0..5_000_u64)
+            .rev()
+            .take(kept.len())
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, newest);
+
+        let reported = super::newest_within_budget(sessions, true);
+        let row = reported.last().unwrap();
+        assert_eq!(
+            row.status,
+            bcode_session_import::ImportableSessionStatus::Diagnostic
+        );
+        assert_eq!(
+            row.warnings[0].count,
+            Some(u64::try_from(5_001 - reported.len()).unwrap())
+        );
+        assert!(
+            super::encode_import_service_response::<client::DiscoverSessionsEndpoint>(&Ok(
+                bcode_session_import::DiscoverImportableSessionsResponse { sessions: reported }
+            ))
+            .is_ok()
+        );
+    }
+
     #[test]
     fn history_snapshot_requires_unique_source_message_provenance() {
         let event = bcode_session_import::ImportableSessionEvent {
@@ -2553,47 +3053,15 @@ mod tests {
             message: "private-configuration-detail".into(),
         }))
         .unwrap_err();
-        let response = import_error_response(&error);
-        assert_eq!(response.code, "session_import_configuration_unavailable");
-        assert!(!response.message.contains("private-configuration-detail"));
+        assert_eq!(error.code, "session_import_configuration_unavailable");
+        assert!(!error.message.contains("private-configuration-detail"));
         let mut config = bcode_config::BcodeConfig::default();
         assert!(require_import_enabled(Ok(config.clone())).is_ok());
         config.session_import.enabled = false;
         assert_eq!(
-            require_import_enabled(Ok(config)).unwrap_err(),
-            "session import is disabled"
+            require_import_enabled(Ok(config)).unwrap_err().code,
+            "session_import_disabled"
         );
-    }
-
-    #[test]
-    fn import_errors_are_stable_and_secret_safe() {
-        for (detail, code, message) in [
-            (
-                "session import is disabled",
-                "session_import_disabled",
-                "session import is disabled",
-            ),
-            (
-                "no session import providers are loaded",
-                "session_import_unavailable",
-                "session import provider is unavailable",
-            ),
-            (
-                "external session not found",
-                "external_session_not_found",
-                "external session was not found",
-            ),
-            (
-                "secret-plugin-or-session-detail",
-                "import_failed",
-                "session import failed",
-            ),
-        ] {
-            let error = import_error_response(detail);
-            assert_eq!(error.code, code);
-            assert_eq!(error.message, message);
-            assert!(!error.message.contains("secret-plugin-or-session-detail"));
-        }
     }
 
     #[test]
@@ -2671,6 +3139,7 @@ mod tests {
             &state,
             "sdk-json",
             &file,
+            None,
             root.path(),
             Some(origin.clone()),
         )
@@ -2704,6 +3173,7 @@ mod tests {
             &state,
             "sdk-json",
             &file,
+            None,
             root.path(),
             Some(origin.clone()),
         )
@@ -2720,16 +3190,18 @@ mod tests {
             "changed.json",
             &["orders and users", "and audit"],
         );
-        let conflict = super::import_session_file(&state, "sdk-json", &changed, root.path(), None)
-            .await
-            .unwrap_err();
+        let conflict =
+            super::import_session_file(&state, "sdk-json", &changed, None, root.path(), None)
+                .await
+                .unwrap_err();
         assert_eq!(conflict.code, "session_import_conflict");
 
         let corrupt = root.path().join("corrupt.json");
         std::fs::write(&corrupt, b"{").unwrap();
-        let failure = super::import_session_file(&state, "sdk-json", &corrupt, root.path(), None)
-            .await
-            .unwrap_err();
+        let failure =
+            super::import_session_file(&state, "sdk-json", &corrupt, None, root.path(), None)
+                .await
+                .unwrap_err();
         assert_eq!(failure.code, "session_import_load_failed");
         assert_eq!(std::fs::read(&corrupt).unwrap(), b"{");
         assert_eq!(
@@ -2738,7 +3210,7 @@ mod tests {
             "sources are only read"
         );
         assert_eq!(
-            super::import_session_file(&state, "pi", &file, root.path(), None)
+            super::import_session_file(&state, "pi", &file, None, root.path(), None)
                 .await
                 .unwrap_err()
                 .code,
@@ -2772,8 +3244,8 @@ mod tests {
         let file = sdk_file(root.path(), "conversation.json", &["orders and users"]);
         let state = sdk_import_state(root.path());
         let (first, second) = tokio::join!(
-            super::import_session_file(&state, "sdk-json", &file, root.path(), None),
-            super::import_session_file(&state, "sdk-json", &file, root.path(), None),
+            super::import_session_file(&state, "sdk-json", &file, None, root.path(), None),
+            super::import_session_file(&state, "sdk-json", &file, None, root.path(), None),
         );
         let (first, second) = (first.unwrap(), second.unwrap());
         assert_eq!(first.0, second.0, "both imports name one session");
@@ -2783,11 +3255,39 @@ mod tests {
         // A daemon that starts again finds the earlier import before its catalog is warm.
         let restarted = sdk_import_state(root.path());
         let (again, _, created) =
-            super::import_session_file(&restarted, "sdk-json", &file, root.path(), None)
+            super::import_session_file(&restarted, "sdk-json", &file, None, root.path(), None)
                 .await
                 .unwrap();
         assert_eq!((again, created), (first.0, false));
         drop(restarted);
+    }
+
+    #[cfg(unix)]
+    fn listed_import_state(root: &std::path::Path) -> crate::ServerState {
+        const PI_MANIFEST: &str =
+            include_str!("../../../plugins/pi-session-import-plugin/bcode-plugin.toml");
+        crate::tests::test_server_state_with_plugins(
+            bcode_session::SessionManager::persistent_lazy(root.join("sessions")),
+            crate::tests::load_test_plugins(
+                &bcode_plugin::PluginSelection {
+                    mode: bcode_plugin::PluginSelectionMode::Explicit,
+                    enabled: std::collections::BTreeSet::from(["bcode.pi-session-import".into()]),
+                    disabled: std::collections::BTreeSet::new(),
+                },
+                &[bcode_plugin::StaticBundledPlugin::from_definition(
+                    PI_MANIFEST,
+                    || import_definition::<ImportFixture<true>>(PI_MANIFEST),
+                )],
+            )
+            .unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    async fn import_fixture(
+        state: &crate::ServerState,
+    ) -> Result<(SessionId, Vec<bcode_session_import::ImportWarning>), super::ImportError> {
+        super::import_external_session(state, "pi", "fixture", std::path::Path::new("/")).await
     }
 
     #[cfg(unix)]
@@ -2796,23 +3296,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let state = sdk_import_state(root.path());
         let file = sdk_file(root.path(), "conversation.json", &["first", "second"]);
-        let (importable, locator) = super::load_session_file(&state, "sdk-json", &file)
+        let mut importable = super::load_session_file(&state, "sdk-json", &file, None)
             .await
             .unwrap();
         let digest = super::import_content_digest(&importable.events).unwrap();
-        // An earlier import recorded the content but only wrote its first event.
-        let partial = importable
-            .events
-            .into_iter()
-            .take(1)
-            .scan(0_u64, |compacted, event| {
-                let provenance = super::import_event_provenance(&event, &locator);
-                Some((
-                    super::imported_session_event_kind(event.kind, compacted),
-                    provenance,
-                ))
-            })
-            .collect();
+        // An import by an earlier version recorded the content but only wrote its first event.
+        importable.events.truncate(1);
+        let partial = super::canonical_events(importable.events, &importable.summary.locator);
         let stopped = state
             .sessions
             .import_session(
@@ -2829,11 +3319,160 @@ mod tests {
             )
             .await
             .unwrap();
-        let error = super::import_session_file(&state, "sdk-json", &file, root.path(), None)
+        let error = super::import_session_file(&state, "sdk-json", &file, None, root.path(), None)
             .await
             .unwrap_err();
         assert_eq!(error.code, "session_import_incomplete");
         assert!(error.message.contains(&stopped.id.to_string()), "{error:?}");
         drop(state);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listed_imports_at_once_while_the_catalog_loads_create_one_session() {
+        let root = tempfile::tempdir().unwrap();
+        // The agent Bcode does not have is followed by one it has.
+        let events = fixture_import_events().len() + 1;
+        let state = listed_import_state(root.path());
+        let (id, warnings) = import_fixture(&state).await.unwrap();
+        let codes = |warnings: &[bcode_session_import::ImportWarning]| {
+            warnings
+                .iter()
+                .map(|warning| warning.code.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&warnings), [super::UNKNOWN_AGENT_CODE]);
+        assert_eq!(
+            super::imported_events_complete(&state, id, events)
+                .await
+                .ok(),
+            Some(true)
+        );
+        assert_ne!(
+            state
+                .sessions
+                .current_agent_selection(id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("foreign")
+        );
+        drop(state);
+
+        let state = listed_import_state(root.path());
+        assert!(!state.sessions.catalog_loaded());
+        let (first, second) = tokio::join!(import_fixture(&state), import_fixture(&state));
+        assert_eq!(first.unwrap(), (id, Vec::new()));
+        assert_eq!(second.unwrap(), (id, Vec::new()));
+        assert_eq!(super::all_cached_sessions(&state).await.len(), 1);
+        drop(state);
+
+        let root = tempfile::tempdir().unwrap();
+        let state = listed_import_state(root.path());
+        assert!(!state.sessions.catalog_loaded());
+        let (first, second) = tokio::join!(import_fixture(&state), import_fixture(&state));
+        assert_eq!(first.unwrap().0, second.unwrap().0);
+        assert_eq!(super::all_cached_sessions(&state).await.len(), 1);
+        drop(state);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_complete_import_that_cannot_be_read_is_never_called_faulty() {
+        let root = tempfile::tempdir().unwrap();
+        let file = sdk_file(root.path(), "conversation.json", &["orders and users"]);
+        let import = async |state: &crate::ServerState| {
+            super::import_session_file(state, "sdk-json", &file, None, root.path(), None)
+                .await
+                .unwrap()
+        };
+        let owner = sdk_import_state(root.path());
+        let (id, _, _) = import(&owner).await;
+        drop(owner);
+
+        let state = sdk_import_state(root.path());
+        state.sessions.wait_catalog_loaded().await.unwrap();
+        let stored = root.path().join("sessions").join(id.to_string());
+        let away = root.path().join("away");
+        std::fs::rename(&stored, &away).unwrap();
+        let (again, warnings, created) = import(&state).await;
+        assert_eq!((again, created), (id, false));
+        assert_eq!(warnings[0].code, super::UNCHECKED_IMPORT_CODE);
+        assert!(!warnings[0].message.contains("delete"), "{warnings:?}");
+        drop(state);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_import_of_an_earlier_version_is_kept_and_named_unverified() {
+        let root = tempfile::tempdir().unwrap();
+        let state = listed_import_state(root.path());
+        let earlier = state
+            .sessions
+            .import_session(
+                None,
+                root.path().to_path_buf(),
+                earlier_import_record("pi", None),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let (id, warnings) = import_fixture(&state).await.unwrap();
+        assert_eq!(id, earlier.id);
+        assert_eq!(warnings[0].code, super::UNVERIFIED_IMPORT_CODE);
+        assert!(warnings[0].message.contains(&id.to_string()));
+
+        // Only OpenCode sessions had the wrong speakers, and only these sources were imported
+        // event by event.
+        let warning = |source: &str, digest: Option<&str>| {
+            let mut session = earlier.clone();
+            session.import = Some(earlier_import_record(source, digest));
+            super::unverified_import_warning(&session).map(|warning| warning.message)
+        };
+        assert!(warning("opencode", None).unwrap().contains("prompts"));
+        assert!(!warning("pi", None).unwrap().contains("prompts"));
+        for source in ["claude-code", "codex", "sdk-json"] {
+            assert_eq!(warning(source, None), None);
+        }
+        assert_eq!(warning("opencode", Some("digest")), None);
+        drop(state);
+    }
+
+    fn earlier_import_record(source: &str, digest: Option<&str>) -> SessionImportSummary {
+        SessionImportSummary {
+            source_id: source.into(),
+            source_display_name: source.into(),
+            external_session_id: "fixture".into(),
+            imported_at_ms: 1,
+            content_digest: digest.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn repeated_tool_call_ids_become_unique_with_their_results() {
+        let mut ids = super::ImportedCallIds::default();
+        let mut converted = Vec::new();
+        for id in ["a", "a_2", "a"] {
+            for mut kind in [
+                ImportableSessionEventKind::ToolCallRequested {
+                    tool_call_id: id.into(),
+                    tool_name: "read".into(),
+                    arguments_json: "{}".into(),
+                },
+                ImportableSessionEventKind::ToolCallFinished {
+                    tool_call_id: id.into(),
+                    result: String::new(),
+                    is_error: false,
+                },
+            ] {
+                ids.make_unique(&mut kind);
+                if let ImportableSessionEventKind::ToolCallRequested { tool_call_id, .. }
+                | ImportableSessionEventKind::ToolCallFinished { tool_call_id, .. } = kind
+                {
+                    converted.push(tool_call_id);
+                }
+            }
+        }
+        assert_eq!(converted, ["a", "a", "a_2", "a_2", "a_3", "a_3"]);
     }
 }
