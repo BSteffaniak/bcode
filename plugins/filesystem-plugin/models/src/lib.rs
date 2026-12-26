@@ -7,6 +7,10 @@
 //! Path discovery (`filesystem-paths/v1`) is declared in `bpdl/path-search.bpdl`. Requests
 //! never carry workspace grants; the provider authorizes each invocation through its
 //! invocation-bound host bridge, and unknown request fields are refused.
+//!
+//! The provider answers [`SearchPathsState::Unavailable`] to a `search_query` over 1024 bytes
+//! and to a non-empty `directory` that is over 4096 bytes or 64 components, or has a
+//! backslash, a control character or an empty, `.` or `..` component (as in `src/`).
 
 /// The path-discovery contract generated from `bpdl/path-search.bpdl`.
 #[allow(
