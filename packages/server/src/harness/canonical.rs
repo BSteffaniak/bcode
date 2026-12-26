@@ -5,8 +5,9 @@ use super::{
 };
 use bcode_harness_models::{
     HarnessAssistanceGrant, HarnessInspection, HarnessInstance, HarnessInteraction,
-    HarnessInteractionKind, HarnessObservationPage, HarnessReceipt, HarnessRequest,
-    HarnessRequestKind, HarnessServiceResponse, HarnessSessionBinding, HarnessSessionTarget,
+    HarnessInteractionKind, HarnessObservation, HarnessObservationKind, HarnessObservationPage,
+    HarnessReceipt, HarnessRequest, HarnessRequestKind, HarnessServiceResponse,
+    HarnessSessionBinding, HarnessSessionTarget,
 };
 use bcode_session_models::{
     SessionId,
@@ -30,6 +31,17 @@ fn storage_failure(
     };
     tracing::warn!(target: "bcode_server::harness", stage, category, "managed canonical stage failed");
     ManagedHarnessError::Storage
+}
+
+/// Whether a page brings a new approval that the host's rules may answer.
+fn raises_approval(observations: &[HarnessObservation]) -> bool {
+    observations.iter().any(|observation| {
+        matches!(
+            &observation.kind,
+            HarnessObservationKind::Interaction { interaction }
+                if interaction.kind == HarnessInteractionKind::Approval
+        )
+    })
 }
 
 #[cfg(test)]
@@ -941,15 +953,8 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
     ) -> Result<super::store::CommittedPage, ManagedHarnessError> {
         let state = self.state()?;
         Self::local_owner(&state, owner)?;
-        let raises_approval = page.observations.iter().any(|observation| {
-            matches!(
-                &observation.kind,
-                bcode_harness_models::HarnessObservationKind::Interaction { interaction }
-                    if interaction.kind == bcode_harness_models::HarnessInteractionKind::Approval
-            )
-        });
         // Decided before commit, so an approval the host answers is never offered to the user.
-        let host_decisions = if raises_approval {
+        let host_decisions = if raises_approval(&page.observations) {
             let plugin_id = self.selected(owner).await?.instance.plugin_id;
             super::native_policy::decide_page(
                 &state,
