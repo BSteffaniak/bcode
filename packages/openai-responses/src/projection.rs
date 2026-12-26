@@ -158,186 +158,286 @@ pub fn image_ref_text(call_id: &str, image: &bcode_model::ImageRefContent) -> St
 
 /// Project a tool message into function-call outputs, plus follow-up messages for extra content.
 ///
-/// Every `ToolResultContent` variant is projected: inline images become data URLs, image
-/// references become descriptive text, and text content becomes a user message.
+/// All outputs come first, in result order, because a Responses input may not place another item
+/// between a call and its output. Every `ToolResultContent` variant is projected: inline images
+/// become data URLs, image references become descriptive text, and text content becomes a user
+/// message. Each follow-up message names the call it belongs to.
 #[must_use]
 pub fn responses_tool_items(message: &bcode_model::ModelMessage) -> Vec<ResponsesInputItem> {
-    responses_tool_items_with_cache_boundaries(message, false)
-}
-
-fn responses_tool_items_with_cache_boundaries(
-    message: &bcode_model::ModelMessage,
-    stable_cache_boundaries: bool,
-) -> Vec<ResponsesInputItem> {
-    let mut items = Vec::new();
-    let cache_boundary = message
-        .content
-        .iter()
-        .any(|block| matches!(block, bcode_model::ContentBlock::CachePoint { .. }));
-    for block in &message.content {
-        let bcode_model::ContentBlock::ToolResult { result } = block else {
-            continue;
-        };
-        items.push(ResponsesInputItem::FunctionCallOutput {
+    let results = message.content.iter().filter_map(|block| match block {
+        bcode_model::ContentBlock::ToolResult { result } => Some(result),
+        _ => None,
+    });
+    let mut items = results
+        .clone()
+        .map(|result| ResponsesInputItem::FunctionCallOutput {
             call_id: result.call_id.clone(),
             output: result.output.clone(),
-        });
-        for content in &result.content {
-            match content {
-                bcode_model::ToolResultContent::Image { image } => {
-                    items.push(ResponsesInputItem::Message {
-                        role: "user".to_string(),
-                        content: vec![
-                            ResponsesContent::InputText {
-                                text: format!(
-                                    "Image content returned by tool call {}:",
-                                    result.call_id
-                                ),
-                                prompt_cache_breakpoint: None,
-                            },
-                            ResponsesContent::InputImage {
-                                image_url: image_data_url(image),
-                            },
-                        ],
-                    });
-                }
-                bcode_model::ToolResultContent::ImageRef { image } => {
-                    items.push(ResponsesInputItem::Message {
-                        role: "user".to_string(),
-                        content: vec![ResponsesContent::InputText {
-                            text: image_ref_text(&result.call_id, image),
-                            prompt_cache_breakpoint: None,
-                        }],
-                    });
-                }
-                bcode_model::ToolResultContent::Text { text } => {
-                    items.push(ResponsesInputItem::Message {
-                        role: "user".to_string(),
-                        content: vec![ResponsesContent::InputText {
-                            text: text.clone(),
-                            prompt_cache_breakpoint: None,
-                        }],
-                    });
-                }
-            }
-        }
-    }
-    if stable_cache_boundaries && !items.is_empty() {
-        items.push(ResponsesInputItem::Message {
-            role: "user".to_string(),
-            content: vec![ResponsesContent::InputText {
-                text: "Tool results received.".to_string(),
-                prompt_cache_breakpoint: cache_boundary.then(|| {
-                    crate::ResponsesPromptCacheBreakpoint {
-                        mode: "explicit".to_string(),
-                    }
-                }),
-            }],
-        });
-    }
+        })
+        .collect::<Vec<_>>();
+    items.extend(results.flat_map(|result| {
+        result
+            .content
+            .iter()
+            .map(|content| tool_result_follow_up(&result.call_id, content))
+    }));
     items
 }
 
-/// Append placeholder outputs for tool calls that never produced a result.
-///
-/// Providers reject a `function_call` without a matching `function_call_output`, so an interrupted
-/// call must be closed before any later item is appended.
-pub fn append_missing_responses_tool_outputs(
-    input: &mut Vec<ResponsesInputItem>,
-    pending_tool_call_ids: &mut BTreeSet<String>,
-) {
-    input.extend(
-        std::mem::take(pending_tool_call_ids)
-            .into_iter()
-            .map(|call_id| ResponsesInputItem::FunctionCallOutput {
-                call_id,
-                output: INTERRUPTED_TOOL_OUTPUT.to_string(),
-            }),
-    );
+fn tool_result_follow_up(
+    call_id: &str,
+    content: &bcode_model::ToolResultContent,
+) -> ResponsesInputItem {
+    match content {
+        bcode_model::ToolResultContent::Image { image } => ResponsesInputItem::Message {
+            role: "user".to_string(),
+            content: vec![
+                ResponsesContent::InputText {
+                    text: format!("Image content returned by tool call {call_id}:"),
+                    prompt_cache_breakpoint: None,
+                },
+                ResponsesContent::InputImage {
+                    image_url: image_data_url(image),
+                },
+            ],
+        },
+        bcode_model::ToolResultContent::ImageRef { image } => {
+            user_text_item(image_ref_text(call_id, image))
+        }
+        bcode_model::ToolResultContent::Text { text } => user_text_item(format!(
+            "Text content returned by tool call {call_id}:\n{text}"
+        )),
+    }
 }
 
-/// Append one input item, repairing structural tool-protocol violations.
+fn user_text_item(text: String) -> ResponsesInputItem {
+    ResponsesInputItem::Message {
+        role: "user".to_string(),
+        content: vec![ResponsesContent::InputText {
+            text,
+            prompt_cache_breakpoint: None,
+        }],
+    }
+}
+
+/// A tool call of the open round, with its output once a result arrived.
+#[derive(Debug)]
+struct OpenToolCall {
+    call_id: String,
+    output: Option<String>,
+}
+
+/// Assembles projected items into a well-formed Responses input.
 ///
-/// Duplicated tool calls and orphaned tool results are downgraded to plain messages rather than
-/// emitted as structured items, because providers reject malformed call/output pairings. Any
-/// pending call is closed with a placeholder output before an unrelated item is appended. After the
-/// last item, close the rest with [`append_missing_responses_tool_outputs`].
-pub fn push_sanitized_responses_input_item(
-    input: &mut Vec<ResponsesInputItem>,
-    seen_tool_call_ids: &mut BTreeSet<String>,
-    pending_tool_call_ids: &mut BTreeSet<String>,
-    item: ResponsesInputItem,
-) {
-    match item {
-        ResponsesInputItem::FunctionCall {
-            call_id,
-            name,
-            arguments,
-        } => {
-            if !seen_tool_call_ids.insert(call_id.clone()) {
-                append_missing_responses_tool_outputs(input, pending_tool_call_ids);
-                input.push(ResponsesInputItem::Message {
-                    role: "user".to_string(),
-                    content: vec![ResponsesContent::InputText {
-                        text: format!(
-                            "Historical assistant tool call omitted from structured tool protocol because its call id was duplicated. Call id: {call_id}; tool: {name}; arguments: {arguments}"
-                        ),
-                        prompt_cache_breakpoint: None,
-                    }],
-                });
-                return;
-            }
-            pending_tool_call_ids.insert(call_id.clone());
-            input.push(ResponsesInputItem::FunctionCall {
+/// Providers reject a `function_call` without its `function_call_output`, and an output without its
+/// call. A round of calls therefore stays open while tool messages arrive, whether they carry one
+/// result each or all of them. It is written when any other item, or the end of the input, closes
+/// it:
+///
+/// * the outputs, in the order of the calls; a call that has no result gets
+///   [`INTERRUPTED_TOOL_OUTPUT`];
+/// * the follow-up messages of the results, in the order they arrived;
+/// * with stable cache boundaries, one fixed boundary message.
+///
+/// Duplicated tool calls and orphaned tool results become plain messages.
+#[derive(Debug, Default)]
+pub struct ResponsesInputAssembler {
+    input: Vec<ResponsesInputItem>,
+    seen_tool_call_ids: BTreeSet<String>,
+    open_calls: Vec<OpenToolCall>,
+    follow_ups: Vec<ResponsesInputItem>,
+    stable_tool_cache_boundaries: bool,
+    /// The boundary owed to the open round, and whether it carries a cache breakpoint.
+    boundary: Option<bool>,
+}
+
+impl ResponsesInputAssembler {
+    /// Start an input.
+    ///
+    /// When `stable_tool_cache_boundaries` is set, each round of tool results is followed by a
+    /// fixed user message. That message receives a cache breakpoint only if a tool message of the
+    /// round carries a portable cache point.
+    #[must_use]
+    pub fn new(stable_tool_cache_boundaries: bool) -> Self {
+        Self {
+            stable_tool_cache_boundaries,
+            ..Self::default()
+        }
+    }
+
+    /// Start an input that continues a stored response covering all of `covered`.
+    ///
+    /// Tool calls at the end of `covered` were issued by the stored response, which still waits for
+    /// their outputs. They are open here without being part of the input. Calls followed by later
+    /// covered content were already answered.
+    #[must_use]
+    pub fn continuing(
+        covered: &[bcode_model::ModelMessage],
+        stable_tool_cache_boundaries: bool,
+    ) -> Self {
+        let call_ids = |messages: &[bcode_model::ModelMessage]| {
+            messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    bcode_model::ContentBlock::ToolCall { call } => Some(call.id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let response_start = covered
+            .iter()
+            .rposition(|message| {
+                !matches!(
+                    message.role,
+                    bcode_model::MessageRole::Assistant | bcode_model::MessageRole::System
+                )
+            })
+            .map_or(0, |index| index + 1);
+        Self {
+            seen_tool_call_ids: call_ids(covered).into_iter().collect(),
+            open_calls: call_ids(&covered[response_start..])
+                .into_iter()
+                .map(|call_id| OpenToolCall {
+                    call_id,
+                    output: None,
+                })
+                .collect(),
+            ..Self::new(stable_tool_cache_boundaries)
+        }
+    }
+
+    /// Append the items projected from `message`.
+    ///
+    /// Returns, for each item, whether it kept its structured form. An item that would violate the
+    /// tool protocol is kept as plain text instead.
+    pub fn push_message(
+        &mut self,
+        message: &bcode_model::ModelMessage,
+        items: Vec<ResponsesInputItem>,
+    ) -> Vec<bool> {
+        let replayed = message
+            .content
+            .iter()
+            .any(|block| provider_extension_item(block).is_some());
+        let tool_results = message.role == bcode_model::MessageRole::Tool && !replayed;
+        if tool_results && self.stable_tool_cache_boundaries && !items.is_empty() {
+            let marked = message
+                .content
+                .iter()
+                .any(|block| matches!(block, bcode_model::ContentBlock::CachePoint { .. }));
+            self.boundary = Some(marked || self.boundary == Some(true));
+        }
+        // New calls after the first result start the next round. Replayed provider items are exempt:
+        // the provider itself may have interleaved them.
+        if !replayed
+            && !tool_results
+            && !items.is_empty()
+            && self.open_calls.iter().any(|call| call.output.is_some())
+        {
+            self.close_round();
+        }
+        items
+            .into_iter()
+            .map(|item| self.push_item(item, tool_results))
+            .collect()
+    }
+
+    fn push_item(&mut self, item: ResponsesInputItem, from_tool_results: bool) -> bool {
+        match item {
+            ResponsesInputItem::FunctionCall {
                 call_id,
                 name,
                 arguments,
-            });
-        }
-        ResponsesInputItem::FunctionCallOutput { call_id, output } => {
-            if pending_tool_call_ids.remove(&call_id) {
-                input.push(ResponsesInputItem::FunctionCallOutput { call_id, output });
-            } else {
-                append_missing_responses_tool_outputs(input, pending_tool_call_ids);
-                input.push(ResponsesInputItem::Message {
-                    role: "user".to_string(),
-                    content: vec![ResponsesContent::InputText {
-                        text: format!(
-                            "Historical tool result omitted from structured tool protocol because its matching assistant tool call is unavailable. Call id: {call_id}; result: {output}"
-                        ),
-                        prompt_cache_breakpoint: None,
-                    }],
+            } => {
+                if self.open_calls.iter().all(|call| call.output.is_some()) {
+                    self.close_round();
+                }
+                if !self.seen_tool_call_ids.insert(call_id.clone()) {
+                    self.follow_ups.push(user_text_item(format!(
+                        "Historical assistant tool call omitted from structured tool protocol because its call id was duplicated. Call id: {call_id}; tool: {name}; arguments: {arguments}"
+                    )));
+                    return false;
+                }
+                self.open_calls.push(OpenToolCall {
+                    call_id: call_id.clone(),
+                    output: None,
                 });
+                self.input.push(ResponsesInputItem::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                });
+                true
+            }
+            ResponsesInputItem::FunctionCallOutput { call_id, output } => {
+                if let Some(call) = self
+                    .open_calls
+                    .iter_mut()
+                    .find(|call| call.call_id == call_id && call.output.is_none())
+                {
+                    call.output = Some(output);
+                    return true;
+                }
+                self.follow_ups.push(user_text_item(format!(
+                    "Historical tool result omitted from structured tool protocol because its matching assistant tool call is unavailable. Call id: {call_id}; result: {output}"
+                )));
+                false
+            }
+            ResponsesInputItem::Message { .. } if from_tool_results => {
+                self.follow_ups.push(item);
+                true
+            }
+            ResponsesInputItem::Message { .. }
+            | ResponsesInputItem::Reasoning { .. }
+            | ResponsesInputItem::Compaction { .. } => {
+                self.close_round();
+                self.input.push(item);
+                true
             }
         }
-        ResponsesInputItem::Message { role, content } => {
-            append_missing_responses_tool_outputs(input, pending_tool_call_ids);
-            input.push(ResponsesInputItem::Message { role, content });
-        }
-        ResponsesInputItem::Reasoning {
-            id,
-            summary,
-            encrypted_content,
-        } => {
-            append_missing_responses_tool_outputs(input, pending_tool_call_ids);
-            input.push(ResponsesInputItem::Reasoning {
-                id,
-                summary,
-                encrypted_content,
+    }
+
+    fn close_round(&mut self) {
+        self.input.extend(self.open_calls.drain(..).map(|call| {
+            ResponsesInputItem::FunctionCallOutput {
+                call_id: call.call_id,
+                output: call
+                    .output
+                    .unwrap_or_else(|| INTERRUPTED_TOOL_OUTPUT.to_string()),
+            }
+        }));
+        self.input.append(&mut self.follow_ups);
+        if let Some(marked) = self.boundary.take() {
+            self.input.push(ResponsesInputItem::Message {
+                role: "user".to_string(),
+                content: vec![ResponsesContent::InputText {
+                    text: "Tool results received.".to_string(),
+                    prompt_cache_breakpoint: marked.then(|| {
+                        crate::ResponsesPromptCacheBreakpoint {
+                            mode: "explicit".to_string(),
+                        }
+                    }),
+                }],
             });
         }
-        ResponsesInputItem::Compaction {
-            id,
-            encrypted_content,
-            created_by,
-        } => {
-            append_missing_responses_tool_outputs(input, pending_tool_call_ids);
-            input.push(ResponsesInputItem::Compaction {
-                id,
-                encrypted_content,
-                created_by,
-            });
+    }
+
+    /// Close the last round and return the input.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<ResponsesInputItem> {
+        self.close_round();
+        self.input
+    }
+}
+
+/// The input item a provider extension block carries, when it decodes as one.
+fn provider_extension_item(block: &bcode_model::ContentBlock) -> Option<ResponsesInputItem> {
+    match block {
+        bcode_model::ContentBlock::ProviderExtension { value } => {
+            serde_json::from_value(value.clone()).ok()
         }
+        _ => None,
     }
 }
 
@@ -351,23 +451,10 @@ pub fn model_message_to_responses_input(
     message: &bcode_model::ModelMessage,
     provider_tool_name: &dyn Fn(&str) -> String,
 ) -> Vec<ResponsesInputItem> {
-    model_message_to_responses_input_with_cache_boundaries(message, provider_tool_name, false)
-}
-
-fn model_message_to_responses_input_with_cache_boundaries(
-    message: &bcode_model::ModelMessage,
-    provider_tool_name: &dyn Fn(&str) -> String,
-    stable_tool_cache_boundaries: bool,
-) -> Vec<ResponsesInputItem> {
     let extension_items = message
         .content
         .iter()
-        .filter_map(|block| match block {
-            bcode_model::ContentBlock::ProviderExtension { value } => {
-                serde_json::from_value::<ResponsesInputItem>(value.clone()).ok()
-            }
-            _ => None,
-        })
+        .filter_map(provider_extension_item)
         .collect::<Vec<_>>();
     if !extension_items.is_empty() {
         return extension_items;
@@ -378,17 +465,15 @@ fn model_message_to_responses_input_with_cache_boundaries(
         bcode_model::MessageRole::Assistant => {
             responses_assistant_items(message, provider_tool_name)
         }
-        bcode_model::MessageRole::Tool => {
-            responses_tool_items_with_cache_boundaries(message, stable_tool_cache_boundaries)
-        }
+        bcode_model::MessageRole::Tool => responses_tool_items(message),
     }
 }
 
 /// Project a message slice into sanitized Responses input items.
 ///
 /// `start` skips already-transmitted history when the caller reuses server-side conversation
-/// state; pass `0` to project the full history. A tool result whose call lies before `start` becomes
-/// a plain user message, not a `function_call_output`.
+/// state; pass `0` to project the full history. The skipped messages must be exactly what the stored
+/// response covers: results of the calls that end them are sent as outputs of those calls.
 #[must_use]
 pub fn model_messages_to_responses_input(
     messages: &[bcode_model::ModelMessage],
@@ -406,9 +491,8 @@ pub fn model_messages_to_responses_input(
 /// Project a message slice like [`model_messages_to_responses_input`], optionally retaining stable
 /// cacheable boundary content after tool results.
 ///
-/// When `stable_tool_cache_boundaries` is set, each tool message that carries results (and is not
-/// replayed from provider extensions) is followed by a fixed user message. That message receives a
-/// cache breakpoint only if the tool message carries a portable cache point.
+/// When `stable_tool_cache_boundaries` is set, each round of tool results is followed by one fixed
+/// user message. See [`ResponsesInputAssembler::new`].
 #[must_use]
 pub fn model_messages_to_responses_input_with_cache_boundaries(
     messages: &[bcode_model::ModelMessage],
@@ -416,25 +500,13 @@ pub fn model_messages_to_responses_input_with_cache_boundaries(
     provider_tool_name: &dyn Fn(&str) -> String,
     stable_tool_cache_boundaries: bool,
 ) -> Vec<ResponsesInputItem> {
-    let mut input = Vec::new();
-    let mut seen_tool_call_ids = BTreeSet::new();
-    let mut pending_tool_call_ids = BTreeSet::new();
-    for message in messages.iter().skip(start.min(messages.len())) {
-        for item in model_message_to_responses_input_with_cache_boundaries(
-            message,
-            provider_tool_name,
-            stable_tool_cache_boundaries,
-        ) {
-            push_sanitized_responses_input_item(
-                &mut input,
-                &mut seen_tool_call_ids,
-                &mut pending_tool_call_ids,
-                item,
-            );
-        }
+    let (covered, new_messages) = messages.split_at(start.min(messages.len()));
+    let mut assembler = ResponsesInputAssembler::continuing(covered, stable_tool_cache_boundaries);
+    for message in new_messages {
+        let items = model_message_to_responses_input(message, provider_tool_name);
+        assembler.push_message(message, items);
     }
-    append_missing_responses_tool_outputs(&mut input, &mut pending_tool_call_ids);
-    input
+    assembler.finish()
 }
 
 #[cfg(test)]
@@ -606,20 +678,10 @@ mod tests {
 
     #[test]
     fn duplicate_tool_call_ids_are_downgraded_to_messages() {
-        let mut input = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut pending = BTreeSet::new();
-        let call = || ResponsesInputItem::FunctionCall {
-            call_id: "dup".to_string(),
-            name: "read".to_string(),
-            arguments: "{}".to_string(),
-        };
-
-        push_sanitized_responses_input_item(&mut input, &mut seen, &mut pending, call());
-        push_sanitized_responses_input_item(&mut input, &mut seen, &mut pending, call());
+        let input = model_messages_to_responses_input(&[calls(&["dup", "dup"])], 0, &identity);
 
         assert!(matches!(&input[0], ResponsesInputItem::FunctionCall { .. }));
-        // The duplicate closes the pending call, then degrades to a plain message.
+        // The duplicate degrades to a plain message behind the outputs of its round.
         assert!(matches!(
             &input[1],
             ResponsesInputItem::FunctionCallOutput { call_id, .. } if call_id == "dup"
@@ -629,18 +691,10 @@ mod tests {
 
     #[test]
     fn orphaned_tool_results_are_downgraded_to_messages() {
-        let mut input = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut pending = BTreeSet::new();
-
-        push_sanitized_responses_input_item(
-            &mut input,
-            &mut seen,
-            &mut pending,
-            ResponsesInputItem::FunctionCallOutput {
-                call_id: "orphan".to_string(),
-                output: "result".to_string(),
-            },
+        let input = model_messages_to_responses_input(
+            &results(&["orphan"], None, None, false),
+            0,
+            &identity,
         );
 
         assert_eq!(input.len(), 1);
@@ -921,6 +975,254 @@ mod tests {
             second_stable[..first_stable.len()],
             "moving the three-point window must not remove prior rendered boundary content"
         );
+    }
+
+    /// Render items as short labels, so an expected order reads as one list.
+    fn labels(input: &[ResponsesInputItem]) -> Vec<String> {
+        input
+            .iter()
+            .map(|item| match item {
+                ResponsesInputItem::FunctionCall { call_id, .. } => format!("call {call_id}"),
+                ResponsesInputItem::FunctionCallOutput { call_id, output } => {
+                    if output == INTERRUPTED_TOOL_OUTPUT {
+                        format!("interrupted {call_id}")
+                    } else {
+                        format!("output {call_id}={output}")
+                    }
+                }
+                ResponsesInputItem::Message { content, .. } => {
+                    let marked = content.iter().any(|content| {
+                        matches!(
+                            content,
+                            ResponsesContent::InputText {
+                                prompt_cache_breakpoint: Some(_),
+                                ..
+                            }
+                        )
+                    });
+                    let text = content
+                        .iter()
+                        .find_map(|content| match content {
+                            ResponsesContent::InputText { text, .. }
+                            | ResponsesContent::OutputText { text } => Some(text.as_str()),
+                            ResponsesContent::InputImage { .. } => None,
+                        })
+                        .unwrap_or_default();
+                    format!("{}{text}", if marked { "*" } else { "" })
+                }
+                ResponsesInputItem::Reasoning { .. } => "reasoning".to_string(),
+                ResponsesInputItem::Compaction { .. } => "compaction".to_string(),
+            })
+            .collect()
+    }
+
+    fn calls(ids: &[&str]) -> bcode_model::ModelMessage {
+        bcode_model::ModelMessage {
+            role: bcode_model::MessageRole::Assistant,
+            content: ids
+                .iter()
+                .map(|id| bcode_model::ContentBlock::ToolCall {
+                    call: bcode_model::ToolCall {
+                        id: (*id).to_string(),
+                        name: "read".to_string(),
+                        arguments: serde_json::json!({}),
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn result(id: &str, image: bool) -> bcode_model::ContentBlock {
+        bcode_model::ContentBlock::ToolResult {
+            result: bcode_model::ToolResult {
+                call_id: id.to_string(),
+                output: format!("ok-{id}"),
+                is_error: false,
+                content: if image {
+                    vec![bcode_model::ToolResultContent::Image {
+                        image: bcode_model::ImageContent {
+                            mime_type: "image/png".to_string(),
+                            data_base64: "AAAA".to_string(),
+                            metadata: bcode_model::ImageMetadata::default(),
+                        },
+                    }]
+                } else {
+                    Vec::new()
+                },
+            },
+        }
+    }
+
+    /// Tool messages for one round, with one message for each result or one for all of them.
+    ///
+    /// `boundary` puts a cache point behind the result at that index.
+    fn results(
+        ids: &[&str],
+        image: Option<usize>,
+        boundary: Option<usize>,
+        grouped: bool,
+    ) -> Vec<bcode_model::ModelMessage> {
+        let blocks = ids.iter().enumerate().map(|(index, id)| {
+            let mut blocks = vec![result(id, image == Some(index))];
+            if boundary == Some(index) {
+                blocks.push(bcode_model::ContentBlock::CachePoint {
+                    hint: bcode_model::PromptCachePoint::default(),
+                });
+            }
+            blocks
+        });
+        let contents = if grouped {
+            vec![blocks.flatten().collect()]
+        } else {
+            blocks.collect::<Vec<_>>()
+        };
+        contents
+            .into_iter()
+            .map(|content| bcode_model::ModelMessage {
+                role: bcode_model::MessageRole::Tool,
+                content,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_outputs_precede_images_and_one_boundary() {
+        for ids in [&["b", "a"][..], &["c", "a", "b"][..]] {
+            for grouped in [false, true] {
+                for image in std::iter::once(None).chain((0..ids.len()).map(Some)) {
+                    for boundary in std::iter::once(None).chain((0..ids.len()).map(Some)) {
+                        for stable in [false, true] {
+                            let mut messages = vec![calls(ids)];
+                            messages.extend(results(ids, image, boundary, grouped));
+                            messages.push(text_message(bcode_model::MessageRole::User, "next"));
+                            let input = model_messages_to_responses_input_with_cache_boundaries(
+                                &messages, 0, &identity, stable,
+                            );
+
+                            let mut expected = ids
+                                .iter()
+                                .map(|id| format!("call {id}"))
+                                .collect::<Vec<_>>();
+                            expected.extend(ids.iter().map(|id| format!("output {id}=ok-{id}")));
+                            if let Some(image) = image {
+                                expected.push(format!(
+                                    "Image content returned by tool call {}:",
+                                    ids[image]
+                                ));
+                            }
+                            if stable {
+                                let mark = if boundary.is_some() { "*" } else { "" };
+                                expected.push(format!("{mark}Tool results received."));
+                            }
+                            expected.push("next".to_string());
+                            assert_eq!(
+                                labels(&input),
+                                expected,
+                                "grouped={grouped} image={image:?} boundary={boundary:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outputs_follow_call_order_and_only_a_missing_result_is_interrupted() {
+        for grouped in [false, true] {
+            let mut messages = vec![calls(&["a", "b", "c"])];
+            // Results arrive out of order, and "b" never produced one.
+            messages.extend(results(&["c", "a"], Some(0), Some(1), grouped));
+            messages.extend([calls(&["d"])]);
+            messages.extend(results(&["d"], None, None, grouped));
+            let input = model_messages_to_responses_input_with_cache_boundaries(
+                &messages, 0, &identity, true,
+            );
+            assert_eq!(
+                labels(&input),
+                [
+                    "call a",
+                    "call b",
+                    "call c",
+                    "output a=ok-a",
+                    "interrupted b",
+                    "output c=ok-c",
+                    "Image content returned by tool call c:",
+                    "*Tool results received.",
+                    "call d",
+                    "output d=ok-d",
+                    "Tool results received.",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_call_does_not_interrupt_its_round() {
+        let mut messages = vec![calls(&["a", "a", "b"])];
+        messages.extend(results(&["a", "b"], None, None, true));
+        let input = labels(&model_messages_to_responses_input(&messages, 0, &identity));
+        assert_eq!(
+            input[..4],
+            ["call a", "call b", "output a=ok-a", "output b=ok-b"]
+        );
+        assert!(input[4].contains("call id was duplicated"));
+        assert_eq!(input.len(), 5);
+    }
+
+    #[test]
+    fn continued_response_answers_the_calls_it_holds() {
+        for grouped in [false, true] {
+            for ids in [&["a"][..], &["b", "a"][..]] {
+                let mut messages = vec![
+                    text_message(bcode_model::MessageRole::User, "start"),
+                    text_message(bcode_model::MessageRole::Assistant, "looking"),
+                    calls(ids),
+                ];
+                let start = messages.len();
+                messages.extend(results(ids, Some(0), None, grouped));
+                let input = model_messages_to_responses_input(&messages, start, &identity);
+                let mut expected = ids
+                    .iter()
+                    .map(|id| format!("output {id}=ok-{id}"))
+                    .collect::<Vec<_>>();
+                expected.push(format!("Image content returned by tool call {}:", ids[0]));
+                assert_eq!(labels(&input), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn continued_response_closes_only_its_own_unanswered_calls() {
+        let mut messages = vec![calls(&["old"]), calls_with_text("two calls", &["a", "b"])];
+        messages.insert(
+            1,
+            text_message(bcode_model::MessageRole::User, "never mind"),
+        );
+        let start = messages.len();
+        messages.extend(results(&["b", "stray"], None, None, true));
+        messages.push(text_message(bcode_model::MessageRole::User, "next"));
+        let input = labels(&model_messages_to_responses_input(
+            &messages, start, &identity,
+        ));
+        assert_eq!(input[..2], ["interrupted a", "output b=ok-b"]);
+        assert!(input[2].contains("Call id: stray; result: ok-stray"));
+        assert_eq!(input[3..], ["next"]);
+
+        // A response that already received the results has no open call.
+        let input = model_messages_to_responses_input(&messages, messages.len() - 1, &identity);
+        assert_eq!(labels(&input), ["next"]);
+    }
+
+    fn calls_with_text(text: &str, ids: &[&str]) -> bcode_model::ModelMessage {
+        let mut message = calls(ids);
+        message.content.insert(
+            0,
+            bcode_model::ContentBlock::Text {
+                text: text.to_string(),
+            },
+        );
+        message
     }
 
     #[test]

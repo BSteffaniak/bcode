@@ -9085,6 +9085,61 @@ mod tests {
     }
 
     #[test]
+    fn mantle_openai_parallel_results_share_one_cache_boundary() {
+        let mut request = test_model_turn_request();
+        request.prompt_cache.mode = bcode_model::PromptCacheMode::Auto;
+        request.metadata.insert(
+            "model_cache_capabilities".to_string(),
+            "explicit_cache_points".to_string(),
+        );
+        let ids = ["call-b", "call-a", "call-c"];
+        request.messages = vec![ModelMessage {
+            role: MessageRole::Assistant,
+            content: ids
+                .iter()
+                .map(|id| ContentBlock::ToolCall {
+                    call: ToolCall {
+                        id: (*id).to_string(),
+                        name: "read".to_string(),
+                        arguments: serde_json::json!({}),
+                    },
+                })
+                .collect(),
+        }];
+        // The agent runtime sends one message for each result.
+        request.messages.extend(ids.iter().map(|id| ModelMessage {
+            role: MessageRole::Tool,
+            content: vec![
+                ContentBlock::ToolResult {
+                    result: bcode_model::ToolResult {
+                        call_id: (*id).to_string(),
+                        output: format!("ok-{id}"),
+                        is_error: false,
+                        content: Vec::new(),
+                    },
+                },
+                ContentBlock::CachePoint {
+                    hint: bcode_model::PromptCachePoint::default(),
+                },
+            ],
+        }));
+
+        let value =
+            build_mantle_openai_request(&request, "openai.test-model").expect("request builds");
+        let input = value["input"].as_array().expect("input");
+        let outputs = &input[input.len() - 4..input.len() - 1];
+        for (item, id) in outputs.iter().zip(ids) {
+            assert_eq!(item["type"], "function_call_output");
+            assert_eq!(item["call_id"], id);
+            assert_eq!(item["output"], format!("ok-{id}"));
+        }
+        let boundary = &input[input.len() - 1]["content"][0];
+        assert_eq!(boundary["text"], "Tool results received.");
+        assert_eq!(boundary["prompt_cache_breakpoint"]["mode"], "explicit");
+        assert!(!value.to_string().contains("interrupted"));
+    }
+
+    #[test]
     fn mantle_openai_request_projects_tools_with_bedrock_names() {
         let mut request = test_model_turn_request();
         request.tools = vec![ToolDefinition {

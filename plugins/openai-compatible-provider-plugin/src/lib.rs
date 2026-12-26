@@ -7065,7 +7065,7 @@ fn model_messages_to_responses_input(
     responses_input_with_representation(request, project_reused_history, dialect).0
 }
 
-// Ordinals follow converted items through the existing sanitizer. Only whole, supported
+// Ordinals follow converted items through the shared assembler. Only whole, supported
 // source blocks are certified; reused remote history and opaque/rich shapes remain unknown.
 fn responses_input_with_representation(
     request: &ModelTurnRequest,
@@ -7087,15 +7087,12 @@ fn responses_input_with_representation(
     } else {
         0
     };
-    let mut input = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut pending = BTreeSet::new();
-    for (message_index, message) in request
-        .messages
-        .iter()
-        .enumerate()
-        .skip(start.min(request.messages.len()))
-    {
+    let start = start.min(request.messages.len());
+    let mut assembler = bcode_openai_responses::ResponsesInputAssembler::continuing(
+        &request.messages[..start],
+        false,
+    );
+    for (message_index, message) in request.messages.iter().enumerate().skip(start) {
         let items = if dialect == OpenAiCompatibleDialect::ChatGptCodex
             && message.role == MessageRole::System
         {
@@ -7150,27 +7147,18 @@ fn responses_input_with_representation(
                 }
             }
         }
-        for (slot, item) in items.into_iter().enumerate() {
-            let retained = match &item {
-                ResponsesInputItem::FunctionCallOutput { call_id, .. } => pending.contains(call_id),
-                _ => true,
-            };
-            bcode_openai_responses::push_sanitized_responses_input_item(
-                &mut input,
-                &mut seen,
-                &mut pending,
-                item,
-            );
-            if let Some(receipt) = &mut receipt {
-                for (_, entry_index) in mappings.iter().filter(|(index, _)| *index == slot) {
-                    receipt.entries[*entry_index].disposition =
-                        if retained { D::Represented } else { D::Dropped };
-                }
+        let retained = assembler.push_message(message, items);
+        if let Some(receipt) = &mut receipt {
+            for (slot, entry_index) in mappings {
+                receipt.entries[entry_index].disposition = if retained[slot] {
+                    D::Represented
+                } else {
+                    D::Dropped
+                };
             }
         }
     }
-    bcode_openai_responses::append_missing_responses_tool_outputs(&mut input, &mut pending);
-    (input, receipt)
+    (assembler.finish(), receipt)
 }
 
 fn validate_context_lineage(request: &ModelTurnRequest) -> Result<(), ProviderError> {
@@ -14859,8 +14847,11 @@ mod tests {
         assert_eq!(wire["input"][1]["type"], "function_call_output");
         assert_eq!(wire["input"][1]["call_id"], "a");
         assert_eq!(wire["input"][2]["role"], "user");
-        assert_eq!(wire["input"][2]["content"][0]["text"], "a-rich");
         assert_eq!(wire["input"][3]["role"], "user");
+        assert_eq!(
+            wire["input"][3]["content"][0]["text"],
+            "Text content returned by tool call a:\na-rich"
+        );
         assert!(
             wire["input"]
                 .as_array()
@@ -16620,6 +16611,76 @@ mod tests {
         );
 
         assert_eq!(items.len(), 1);
+    }
+
+    /// A round of calls to `ids`, answered by one message for each result or one for all.
+    fn tool_round(ids: &[&str], grouped: bool) -> Vec<ModelMessage> {
+        let results = ids
+            .iter()
+            .map(|id| ContentBlock::ToolResult {
+                result: bcode_model::ToolResult {
+                    call_id: (*id).to_string(),
+                    output: format!("ok-{id}"),
+                    is_error: false,
+                    content: Vec::new(),
+                },
+            })
+            .collect::<Vec<_>>();
+        let mut messages = vec![ModelMessage {
+            role: MessageRole::Assistant,
+            content: ids
+                .iter()
+                .map(|id| ContentBlock::ToolCall {
+                    call: ToolCall {
+                        id: (*id).to_string(),
+                        name: "lookup".to_string(),
+                        arguments: serde_json::json!({}),
+                    },
+                })
+                .collect(),
+        }];
+        let size = if grouped { results.len() } else { 1 };
+        messages.extend(results.chunks(size).map(|content| ModelMessage {
+            role: MessageRole::Tool,
+            content: content.to_vec(),
+        }));
+        messages
+    }
+
+    #[test]
+    fn responses_reuse_answers_the_calls_of_the_stored_response() {
+        use bcode_model::ContextRepresentationDisposition as D;
+        let settings = test_settings(test_api_key_auth(), OpenAiCompatibleDialect::ResponsesApi);
+        for ids in [&["call-1"][..], &["call-2", "call-1", "call-3"][..]] {
+            for grouped in [false, true] {
+                let mut messages = vec![text_message(MessageRole::User, "look")];
+                messages.extend(tool_round(ids, grouped));
+                let mut request = test_request(messages);
+                attach_lineage(&mut request, &[(2, 0)]);
+                request.conversation_reuse = bcode_model::ConversationReuseHints {
+                    mode: bcode_model::ConversationReuseMode::Auto,
+                    previous_provider_response_id: Some("resp_1".to_string()),
+                    new_messages_start_index: Some(2),
+                    ..Default::default()
+                };
+                let (body, receipt) =
+                    build_responses_request_with_representation(&settings, &request, "model")
+                        .expect("request should build");
+                assert_eq!(body["previous_response_id"], "resp_1");
+                let expected = ids
+                    .iter()
+                    .map(|id| {
+                        serde_json::json!({
+                            "type": "function_call_output",
+                            "call_id": id,
+                            "output": format!("ok-{id}"),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(body["input"], serde_json::json!(expected));
+                assert_eq!(receipt.unwrap().entries[0].disposition, D::Represented);
+            }
+        }
     }
 
     #[test]
