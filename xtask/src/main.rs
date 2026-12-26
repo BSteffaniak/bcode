@@ -30,6 +30,8 @@ const DEV_CODESIGN_KEYCHAIN_RELATIVE_DIR: &str = "Library/Application Support/bc
 const DEV_CODESIGN_KEYCHAIN_NAME: &str = "bcode-dev-signing.keychain-db";
 const DEV_CODESIGN_PASSWORD_FILE: &str = "password";
 const DEV_CODESIGN_P12_PASSWORD: &str = "bcode-dev-signing";
+/// Describes the packaged Tesseract runtimes; only packaged trees hold it.
+const RUNTIME_MANIFEST: &str = "manifest.json";
 const WINDOWS_TIMESTAMP_URL: &str = "http://timestamp.digicert.com";
 
 #[derive(Debug)]
@@ -82,6 +84,84 @@ enum GeneratedWriteMode {
     DryRun,
 }
 
+impl GeneratedWriteMode {
+    /// What happened to generated content that `written` describes when it is written.
+    const fn outcome(self, written: &'static str) -> &'static str {
+        match self {
+            Self::Write => written,
+            Self::Check => "up to date:",
+            Self::DryRun => "dry run, nothing written:",
+        }
+    }
+}
+
+/// The commands with their usage. The first word of a usage is the command's name.
+const COMMANDS: [(CommandName, &str); 13] = [
+    (
+        CommandName::Architecture,
+        "architecture [--target <triple>]",
+    ),
+    (CommandName::BmuxLockCheck, "bmux-lock-check"),
+    (
+        CommandName::Build,
+        "build [--target <triple>] [--features <feature,...>]",
+    ),
+    (
+        CommandName::Release,
+        "release --target <triple> --version <version> [--features <feature,...>] [--out-dir <path>] [--skip-notarize]",
+    ),
+    (
+        CommandName::VerifyRelease,
+        "verify-release --target <triple> --version <version> [--features <feature,...>] [--out-dir <path>]",
+    ),
+    (
+        CommandName::DevRelease,
+        "dev-release [--target <triple>] [--features <feature,...>] [--identity <name>]",
+    ),
+    (
+        CommandName::DevSign,
+        "dev-sign --target <triple> [--binary <path>] [--identity <name>]",
+    ),
+    (
+        CommandName::UpdateTesseractCatalog,
+        "update-tesseract-catalog [--check | --dry-run]",
+    ),
+    (
+        CommandName::DiscoverTesseractUpstream,
+        "discover-tesseract-upstream",
+    ),
+    (
+        CommandName::UpdateTesseractPolicy,
+        "update-tesseract-policy [--prune] [--check | --dry-run]",
+    ),
+    (
+        CommandName::PackageTesseractRuntimes,
+        "package-tesseract-runtimes [--target <triple>] [--binary <path>] [--out-dir <path>]",
+    ),
+    (
+        CommandName::SmokeTestTesseract,
+        "smoke-test-tesseract [--target <triple>] [--binary <path>] [--out-dir <path>]",
+    ),
+    (
+        CommandName::ThemeGallery,
+        "theme-gallery [--check | --dry-run]",
+    ),
+];
+
+impl CommandName {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "help" | "--help" | "-h" => return Some(Self::Help),
+            "tesseract-smoke" => return Some(Self::SmokeTestTesseract),
+            _ => {}
+        }
+        COMMANDS
+            .into_iter()
+            .find(|(_, usage)| usage.split(' ').next() == Some(name))
+            .map(|(command, _)| command)
+    }
+}
+
 #[derive(Debug)]
 struct Options {
     command: CommandName,
@@ -100,24 +180,10 @@ struct Options {
 impl Options {
     fn parse() -> Result<Self> {
         let mut args = env::args().skip(1);
-        let command = match args.next().as_deref() {
-            Some("architecture") => CommandName::Architecture,
-            Some("bmux-lock-check") => CommandName::BmuxLockCheck,
-            Some("build") => CommandName::Build,
-            Some("release") => CommandName::Release,
-            Some("verify-release") => CommandName::VerifyRelease,
-            Some("dev-sign") => CommandName::DevSign,
-            Some("dev-release") => CommandName::DevRelease,
-            Some("update-tesseract-catalog") => CommandName::UpdateTesseractCatalog,
-            Some("discover-tesseract-upstream") => CommandName::DiscoverTesseractUpstream,
-            Some("update-tesseract-policy") => CommandName::UpdateTesseractPolicy,
-            Some("package-tesseract-runtimes") => CommandName::PackageTesseractRuntimes,
-            Some("smoke-test-tesseract" | "tesseract-smoke") => CommandName::SmokeTestTesseract,
-            Some("theme-gallery") => CommandName::ThemeGallery,
-            Some("help" | "--help" | "-h") | None => CommandName::Help,
-            Some(command) => {
-                return Err(format_error(format!("unknown xtask command `{command}`")));
-            }
+        let command = match args.next() {
+            None => CommandName::Help,
+            Some(name) => CommandName::parse(&name)
+                .ok_or_else(|| format_error(format!("unknown xtask command `{name}`")))?,
         };
 
         let mut target = env::var("TARGET").unwrap_or_else(|_| host_target());
@@ -425,14 +491,16 @@ fn update_tesseract_policy(options: &Options) -> Result<()> {
     let rendered = render_tesseract_sync_policy(&update.policy);
     write_generated_file(&policy_path, &rendered, options)?;
     println!(
-        "updated Tesseract policy: default={}, latest={}, versions={}, leptonica={}, tessdata={}",
+        "{} Tesseract policy: default={}, latest={}, versions={}, leptonica={}, tessdata={}",
+        options.generated_write_mode.outcome("updated"),
         update.policy.default,
         update.policy.latest,
         update.policy.versions.join(","),
         update.policy.leptonica_default,
         update.policy.tessdata_commit
     );
-    update_tesseract_catalog(options)
+    // Not read back from the file, which a dry run leaves as it was.
+    sync_tesseract_catalog(&update.policy, options)
 }
 
 fn discover_upstream_tesseract_state() -> Result<UpstreamTesseractState> {
@@ -569,9 +637,13 @@ fn render_tesseract_sync_policy(policy: &TesseractSyncPolicy) -> String {
 fn update_tesseract_catalog(options: &Options) -> Result<()> {
     let root = workspace_root();
     let policy_path = root.join("packages/tesseract-sys/bundled/sync-policy.toml");
+    sync_tesseract_catalog(&read_tesseract_sync_policy(&policy_path)?, options)
+}
+
+fn sync_tesseract_catalog(policy: &TesseractSyncPolicy, options: &Options) -> Result<()> {
+    let root = workspace_root();
     let catalog_path = root.join("packages/tesseract-sys/bundled/catalog.generated.toml");
-    let policy = read_tesseract_sync_policy(&policy_path)?;
-    validate_tesseract_sync_policy(&policy)?;
+    validate_tesseract_sync_policy(policy)?;
 
     let resolved_tesseract = policy
         .versions
@@ -608,12 +680,13 @@ fn update_tesseract_catalog(options: &Options) -> Result<()> {
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
 
-    let catalog = render_tesseract_catalog(&policy, &resolved_tesseract, &leptonica, &tessdata);
+    let catalog = render_tesseract_catalog(policy, &resolved_tesseract, &leptonica, &tessdata);
     write_generated_file(&catalog_path, &catalog, options)?;
-    sync_tesseract_feature_blocks(&root, &policy, options)?;
+    sync_tesseract_feature_blocks(&root, policy, options)?;
 
     println!(
-        "synced bundled Tesseract catalog: {} version(s), {} tessdata language(s)",
+        "{} bundled Tesseract catalog: {} version(s), {} tessdata language(s)",
+        options.generated_write_mode.outcome("synced"),
         policy.versions.len(),
         policy.tessdata_languages.len()
     );
@@ -1080,13 +1153,7 @@ fn smoke_test_tesseract(options: &Options) -> Result<()> {
     }
     ensure_dir(&runtime_root)?;
     let expected_runtime = latest_bundled_runtime_root(&options.target)?;
-    if runtime_tree_manifest(&runtime_root)? != runtime_tree_manifest(&expected_runtime)? {
-        return Err(format_error(format!(
-            "packaged Tesseract runtime {} does not exactly match built runtime {}",
-            runtime_root.display(),
-            expected_runtime.display()
-        )));
-    }
+    verify_packaged_runtime(&runtime_root, &expected_runtime)?;
     run_command(
         Command::new(&binary)
             .arg("--version")
@@ -1176,6 +1243,43 @@ fn runtime_tree_manifest(root: &Path) -> Result<BTreeMap<String, (u64, String)>>
     Ok(manifest)
 }
 
+/// Checks that `packaged` holds exactly the files of `built` and the manifest that describes them.
+fn verify_packaged_runtime(packaged: &Path, built: &Path) -> Result<()> {
+    let mut expected = runtime_tree_manifest(built)?;
+    let description = runtime_manifest(built)?;
+    expected.insert(
+        RUNTIME_MANIFEST.to_owned(),
+        (
+            description.len() as u64,
+            sha256_bytes(description.as_bytes()),
+        ),
+    );
+    let actual = runtime_tree_manifest(packaged)?;
+    let mut differences = Vec::new();
+    for (path, content) in &expected {
+        match actual.get(path) {
+            None => differences.push(format!("missing {path}")),
+            Some(found) if found != content => differences.push(format!("changed {path}")),
+            Some(_) => {}
+        }
+    }
+    differences.extend(
+        actual
+            .keys()
+            .filter(|path| !expected.contains_key(*path))
+            .map(|path| format!("additional {path}")),
+    );
+    if differences.is_empty() {
+        return Ok(());
+    }
+    Err(format_error(format!(
+        "packaged Tesseract runtime {} does not exactly match built runtime {}: {}",
+        packaged.display(),
+        built.display(),
+        differences.join(", ")
+    )))
+}
+
 fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
     ensure_dir(source)?;
     fs::create_dir_all(destination)?;
@@ -1199,6 +1303,15 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
 }
 
 fn write_runtime_manifest(runtime_root: &Path) -> Result<()> {
+    fs::write(
+        runtime_root.join(RUNTIME_MANIFEST),
+        runtime_manifest(runtime_root)?,
+    )?;
+    Ok(())
+}
+
+/// The contents of the manifest for the runtimes below `runtime_root`.
+fn runtime_manifest(runtime_root: &Path) -> Result<String> {
     let catalog = load_cargo_toml(
         &workspace_root().join("packages/tesseract-sys/bundled/catalog.generated.toml"),
     )?;
@@ -1230,15 +1343,13 @@ fn write_runtime_manifest(runtime_root: &Path) -> Result<()> {
             languages.sort();
         }
     }
-    let manifest = format!(
+    Ok(format!(
         "{{\n  \"default\": \"{}\",\n  \"latest\": \"{}\",\n  \"versions\": [{}],\n  \"languages\": [{}]\n}}\n",
         json_escape(&default),
         json_escape(&latest),
         json_array(&versions),
         json_array(&languages)
-    );
-    fs::write(runtime_root.join("manifest.json"), manifest)?;
-    Ok(())
+    ))
 }
 
 fn json_array(values: &[String]) -> String {
@@ -4185,21 +4296,18 @@ fn format_error(message: impl Into<String>) -> XtaskError {
 }
 
 fn print_help() {
+    let commands = COMMANDS
+        .iter()
+        .map(|(_, usage)| *usage)
+        .chain([
+            "xray-dev [--demo] [--no-open] [--require-pairing] [--lifetime-seconds <1..86400>]",
+        ])
+        .map(|usage| format!("  cargo xtask {usage}\n"))
+        .collect::<String>();
     println!(
         "Bcode release tasks\n\n\
          Usage:\n\
-           cargo xtask architecture [--target <triple>]\n\
-           cargo xtask bmux-lock-check\n\
-           cargo xtask xray-dev [--demo] [--no-open] [--lifetime-seconds <1..86400>]\n\
-           cargo xtask build [--target <triple>] [--features <feature,...>]\n\
-           cargo xtask release --target <triple> --version <version> [--features <feature,...>]\n\
-           cargo xtask verify-release --target <triple> --version <version> [--features <feature,...>]\n\
-           cargo xtask dev-release [--target <triple>] [--features <feature,...>] [--identity <name>]\n\
-           cargo xtask dev-sign --target <triple> [--binary <path>] [--identity <name>]\n\
-           cargo xtask update-tesseract-catalog\n\
-           cargo xtask discover-tesseract-upstream\n\
-           cargo xtask update-tesseract-policy [--prune]\n\
-           cargo xtask theme-gallery [--check | --dry-run]\n\n\
+         {commands}\n\
          Supported release targets:\n\
            * aarch64-apple-darwin\n\
            * x86_64-apple-darwin\n\
@@ -4829,23 +4937,74 @@ mod tests {
     }
 
     #[test]
-    fn runtime_tree_manifest_detects_content_and_layout_drift() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let source = temp.path().join("source");
-        let packaged = temp.path().join("packaged");
-        fs::create_dir_all(source.join("5.5.2/lib")).expect("source dirs");
-        fs::write(source.join("5.5.2/lib/tesseract.dll"), b"dll").expect("source DLL");
-        copy_dir_recursive(&source, &packaged).expect("copy runtime");
-        assert_eq!(
-            runtime_tree_manifest(&source).expect("source manifest"),
-            runtime_tree_manifest(&packaged).expect("packaged manifest")
-        );
+    fn every_listed_command_is_parsed_as_itself() {
+        for (command, usage) in COMMANDS {
+            let name = usage.split(' ').next().expect("name");
+            assert_eq!(CommandName::parse(name), Some(command), "{usage}");
+        }
+        assert_eq!(CommandName::parse("unknown"), None);
+    }
 
-        fs::write(packaged.join("5.5.2/lib/tesseract.dll"), b"changed").expect("change DLL");
-        assert_ne!(
-            runtime_tree_manifest(&source).expect("source manifest"),
-            runtime_tree_manifest(&packaged).expect("changed manifest")
-        );
+    #[test]
+    fn only_a_written_update_is_reported_as_one() {
+        for (mode, reported) in [
+            (GeneratedWriteMode::Write, true),
+            (GeneratedWriteMode::Check, false),
+            (GeneratedWriteMode::DryRun, false),
+        ] {
+            assert_eq!(mode.outcome("updated") == "updated", reported);
+        }
+    }
+
+    #[test]
+    fn packaged_runtime_must_match_the_built_one_and_its_manifest() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let built = temp.path().join("built");
+        let packaged = temp.path().join("packaged");
+        fs::create_dir_all(built.join("5.5.2/lib")).expect("built lib");
+        fs::create_dir_all(built.join("5.5.2/tessdata")).expect("built tessdata");
+        fs::write(built.join("5.5.2/lib/tesseract.dll"), b"dll").expect("built DLL");
+        fs::write(built.join("5.5.2/tessdata/eng.traineddata"), b"eng").expect("built language");
+
+        let after = |change: &dyn Fn(&Path)| {
+            recreate_dir(&packaged).expect("destination");
+            copy_dir_recursive(&built, &packaged).expect("copy runtime");
+            write_runtime_manifest(&packaged).expect("manifest");
+            change(&packaged);
+            verify_packaged_runtime(&packaged, &built).map_err(|error| error.to_string())
+        };
+        after(&|_| ()).expect("freshly packaged runtime");
+
+        let library = "5.5.2/lib/tesseract.dll";
+        let remove = |path: &'static str| {
+            move |root: &Path| fs::remove_file(root.join(path)).expect("remove file")
+        };
+        let write = |path: &'static str, content: &'static str| {
+            move |root: &Path| fs::write(root.join(path), content).expect("write file")
+        };
+        let cases: [(&dyn Fn(&Path), &str); 7] = [
+            (&remove(library), "missing 5.5.2/lib/tesseract.dll"),
+            (&write(library, "DLL"), "changed 5.5.2/lib/tesseract.dll"),
+            (&write("5.5.2/extra", ""), "additional 5.5.2/extra"),
+            (
+                &write("5.5.2/manifest.json", "{}"),
+                "additional 5.5.2/manifest.json",
+            ),
+            (&remove(RUNTIME_MANIFEST), "missing manifest.json"),
+            (&write(RUNTIME_MANIFEST, "{}"), "changed manifest.json"),
+            (
+                &|root| {
+                    let path = root.join(RUNTIME_MANIFEST);
+                    let manifest = fs::read_to_string(&path).expect("read manifest");
+                    fs::write(&path, manifest.replace("5.5.2\"]", "5.5.3\"]")).expect("manifest");
+                },
+                "changed manifest.json",
+            ),
+        ];
+        for (change, expected) in cases {
+            let error = after(change).expect_err(expected);
+            assert!(error.ends_with(&format!(": {expected}")), "{error}");
+        }
     }
 
     #[test]
