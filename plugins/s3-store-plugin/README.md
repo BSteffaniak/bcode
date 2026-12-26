@@ -14,7 +14,7 @@ bcode s3-store logout      # forgets the bucket and its key here; the files stay
 bucket, on Amazon S3 also to list it (`s3:ListBucket`), and nothing else. Without that permission,
 Amazon S3 answers 403 instead of 404 for a file that is not there yet: `login` succeeds, but
 `bcode machine prepare` cannot pack. Without a terminal, name the address, and give the key's ID and its secret as two lines of standard
-input. `--region` is needed only where the address does not show it.
+input. `--region` is needed only where the address does not show it and it is not `us-east-1`. R2 needs none.
 
 * **Keep the bucket private.** What is packed may hold your code. Machines never get the key, only
   links to single files that expire.
@@ -24,3 +24,5 @@ input. `--region` is needed only where the address does not show it.
 
 For Cloudflare R2: create a bucket, then an R2 API token with *Object Read & Write* for that bucket
 only. The page then shows the access key and the address to which you add the bucket's name.
+
+For Amazon S3, the address is `https://BUCKET.s3.REGION.amazonaws.com`; `s3://BUCKET` is not accepted.
