@@ -17,7 +17,7 @@ pub enum NotGiven {
 }
 
 /// Start a session with the task as its first message. Returns once its agent has the task, which
-/// it then works on without this computer.
+/// it then works on without this computer. A turn that fails at once is a task that was not given.
 ///
 /// The Bcode there tries for minutes where that cannot give the task twice. Nothing is tried again
 /// from here: a connection that ends does not tell how far it came.

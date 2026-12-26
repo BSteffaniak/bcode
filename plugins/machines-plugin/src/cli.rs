@@ -1124,13 +1124,10 @@ async fn start_task(
     file: Option<&Path>,
 ) -> Result<(), String> {
     let (record, config) = settings_of(settings, provider, machine)?;
-    let agent = config
-        .agent
-        .with(record.unwrap_or_default().agent)
-        .with(chosen);
+    let agent = agent_for_task(config, record, chosen);
     let session = task::give(provider, machine, &agent, task)
         .await
-        .map_err(|failure| not_given(&machine.name, &failure, file))?;
+        .map_err(|failure| not_given(&machine.name, &agent, &failure, file))?;
     eprintln!(
         "An agent on {} has the task. Look at it with:",
         machine.name
@@ -1139,8 +1136,19 @@ async fn start_task(
     Ok(())
 }
 
+/// The agent for a task: that of the settings, unless one was chosen for the machine when it was
+/// created, or for this task.
+fn agent_for_task(
+    config: MachinesConfig,
+    record: Option<Record>,
+    chosen: AgentConfig,
+) -> AgentConfig {
+    let machines = record.unwrap_or_default().agent;
+    config.agent.with(machines).with(chosen)
+}
+
 /// Says that a task was not given, and how to give it later. `file` is where its text came from.
-fn not_given(name: &str, failure: &NotGiven, file: Option<&Path>) -> String {
+fn not_given(name: &str, agent: &AgentConfig, failure: &NotGiven, file: Option<&Path>) -> String {
     let text = file.map_or_else(
         || "\"TASK\"".to_owned(),
         |file| format!("--file {}", file.display()),
@@ -1156,7 +1164,15 @@ fn not_given(name: &str, failure: &NotGiven, file: Option<&Path>) -> String {
     match failure {
         NotGiven::Certainly(reason) => {
             let reason = there(reason);
-            format!("No agent on {name} got the task: {reason}\nGive it later with `{again}`.")
+            let other = if agent.harness().is_none() {
+                "\nIt was for Bcode's own agent. `--harness NAME` gives it to that of a tool."
+            } else {
+                ""
+            };
+            format!(
+                "No agent on {name} works on the task: {reason}{other}\n\
+                 Give it later with `{again}`."
+            )
         }
         NotGiven::Perhaps(reason) => {
             let reason = there(reason);
@@ -1732,8 +1748,14 @@ mod tests {
     #[test]
     fn a_task_that_was_not_given_can_be_given_later() {
         let reason = || "it is slow".to_owned();
+        let own = AgentConfig::default();
+        let tool = AgentConfig {
+            harness: Some("tool".to_owned()),
+            ..AgentConfig::default()
+        };
         let message = not_given(
             "web",
+            &tool,
             &NotGiven::Certainly(reason()),
             Some(Path::new("a.md")),
         );
@@ -1741,12 +1763,53 @@ mod tests {
         assert!(message.contains("it is slow") && !message.contains("machine sessions"));
         let busy = NotGiven::Certainly("end its work with `bcode server stop`".to_owned());
         assert!(
-            not_given("web", &busy, None).contains("`bcode machine run web bcode server stop`"),
+            not_given("web", &tool, &busy, None)
+                .contains("`bcode machine run web bcode server stop`"),
             "the daemon of this computer is not meant"
         );
-        let message = not_given("web", &NotGiven::Perhaps(reason()), None);
+        assert!(!message.contains("--harness"));
+        let message = not_given("web", &own, &NotGiven::Certainly(reason()), None);
+        assert!(message.contains("Bcode's own agent") && message.contains("--harness"));
+        let message = not_given("web", &own, &NotGiven::Perhaps(reason()), None);
         assert!(message.contains("`bcode machine task web \"TASK\"`"));
         assert!(message.contains("`bcode machine sessions` first"));
+    }
+
+    #[test]
+    fn a_task_goes_to_the_same_agent_with_create_and_later() {
+        let config = |text: &str| -> MachinesConfig { toml::from_str(text).expect("settings") };
+        let set = r#"agent = { harness = "tool", model = "large" }"#;
+        for (settings, options) in [
+            (set, &[][..]),
+            ("", &[]),
+            ("", &["--harness", "other"]),
+            (set, &["--harness", "other"]),
+            (set, &["--model", "small"]),
+            (set, &["--harness", "none"]),
+        ] {
+            let words = |command: &[&'static str]| [command, options].concat();
+            let Ok(Operation::Create(create)) = parse(&words(&["create", "box", "--task", "a"]))
+            else {
+                panic!("create");
+            };
+            let Ok(Operation::Task(task)) = parse(&words(&["task", "box", "a"])) else {
+                panic!("task");
+            };
+            let record = Record {
+                agent: create.agent,
+                ..Record::default()
+            };
+            // `create` remembers what was chosen, and a task without options follows that too.
+            let created = agent_for_task(config(settings), Some(record), AgentConfig::default());
+            // A machine that was made without options, and one that is not remembered here.
+            for record in [Some(Record::default()), None] {
+                let later = agent_for_task(config(settings), record, task.agent.clone());
+                assert_eq!(later, created, "{settings} {options:?}");
+            }
+            if options.is_empty() && !settings.is_empty() {
+                assert_eq!(created.harness(), Some("tool"));
+            }
+        }
     }
 
     #[test]

@@ -187,7 +187,9 @@ bcode machine task fix-tabs "Now the same for panes"  # on a machine that runs, 
 ```
 
 Both return once the agent has the task and print the command that shows it, such as
-`bcode machine open fix-tabs --session ID`. The agent works on when this computer is off.
+`bcode machine open fix-tabs --session ID`. The agent works on when this computer is off. When
+Bcode's own agent cannot begin, for example because the machine has no model, the command fails with
+the reason. It waits at most three seconds for that.
 
 Say which agent that is for all machines, a provider or a profile, or with `--harness`, `--model` and
 `--directory` for one machine or one task:
