@@ -6,7 +6,8 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
 ## Integration and API
 
 * Plugin ID `bcode.antigravity-harness`; auth provider `bcode.antigravity` (native Google OAuth
-  custody only for v1; ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` are rejected).
+  custody only for v1). Setup discovery fails while `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set;
+  native processes never receive either.
 * `plugin_definition()` is the plugin's single shared definition; bundled hosts register
   it directly and dynamic packaging wraps the same definition.
 * Services declared in `bcode-plugin.toml`:
@@ -56,10 +57,30 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
 
 ## Configuration
 
+Add an instance through the setup action in the TUI's `/model` picker, which looks for `agy` on
+`PATH`, uses `~/.gemini` and offers sign-in. Or declare it in `bcode.toml` (see
+[declarative configuration](../../docs/managed-external-sessions.md#declarative-configuration-and-local-native-registrations)),
+with the Gemini directory as both namespaces:
+
+```toml
+[plugins.config."bcode.harness"]
+enabled = true
+
+[plugins.config."bcode.harness".instances.antigravity]
+enabled = true
+
+[plugins.config."bcode.harness".instances.antigravity.instance]
+instance_id = "antigravity"
+plugin_id = "bcode.antigravity-harness"
+executable = "/etc/profiles/per-user/me/bin/agy"
+config_namespace = "/home/me/.gemini"
+auth = { provider_id = "bcode.antigravity", profile = "native", credential_namespace = "/home/me/.gemini", custody = "native_managed" }
+```
+
 `plugins.config."bcode.antigravity-harness"` decodes into `config::Config`:
 
 ```toml
-[instances.antigravity]
+[plugins.config."bcode.antigravity-harness".instances.antigravity]
 executable    = "/etc/profiles/per-user/me/bin/agy"
 gemini_dir    = "/home/me/.gemini"
 exact_version = "1.5.15"
@@ -70,12 +91,15 @@ absolute, and `executable` and `gemini_dir` must match the harness instance. The
 top-level `auth_working_directory` (absolute; default: the instance's Gemini directory) is the
 working directory for account inspection, login status checks and `agy models`.
 
+Update `exact_version` after upgrading `agy`: a stale value blocks the sign-in handoff. A session
+can be resumed only with the `agy` version recorded in its binding.
+
 ## Tests
 
 * `cargo test -p bcode_antigravity_harness_plugin` — unit tests and offline fake ACP server
   (`tests/fixtures/acp_server.py`) covering open, resume, turn submission, streaming chunks,
   permission callbacks, cancellation (the fixture only ends a cancelled turn once its pending
-  permission is answered), mid-session model/mode switching, process loss mid-turn, output
+  permission is answered), mid-session mode switching, process loss mid-turn, output
   ordering at exit, and physical reap recovery.
 * `tests/native_subscription.rs` (`#[ignore]`) — live opt-in turn against installed `agy`.
   Run with
