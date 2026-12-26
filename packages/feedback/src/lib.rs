@@ -25,9 +25,10 @@
 //! History: every change after recording is an event, so an edited text keeps its previous
 //! wording. Fields a person set win over triage until the person clears them.
 //!
-//! Status rules: an [`Actor::Agent`] may only move an item between
-//! [`FeedbackStatus::Open`] and [`FeedbackStatus::AgentResolved`], and never changes the status
-//! of an item a person has verified or dismissed. Only an [`Actor::User`] verifies or dismisses.
+//! Status rules: apart from merging and undoing a merge, an [`Actor::Agent`] may only move an
+//! item between [`FeedbackStatus::Open`] and [`FeedbackStatus::AgentResolved`], and never changes
+//! the status of an item a person has verified or dismissed. Only an [`Actor::User`] verifies or
+//! dismisses.
 
 mod attachments;
 mod database;

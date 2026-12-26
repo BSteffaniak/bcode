@@ -173,6 +173,8 @@ impl FeedbackStore {
 
     /// Record that a leased batch's intake turn was admitted.
     ///
+    /// Nothing changes, without an error, when `holder` does not hold the batch's lease.
+    ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for malformed references, or a database error.
     pub fn adjudication_started(
@@ -198,6 +200,9 @@ impl FeedbackStore {
     /// Record that a leased batch could not be delivered: retry after a delay, or file its
     /// reports as new items. Without a retry, a cap may hold a report instead, and audits are
     /// dropped.
+    ///
+    /// Nothing changes, without an error, when `holder` does not hold the batch's lease or its
+    /// turn was already admitted.
     ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for an invalid policy, or a database error.
@@ -367,14 +372,15 @@ impl FeedbackStore {
     /// the filter: an attach makes the report's shape an alias of the item, and every
     /// shortlisted item it did not choose becomes a known-distinct pair.
     ///
-    /// For an audited report the filter's decision stands; the verdict is recorded.
+    /// For an audited report the filter's decision stands; the verdict is recorded. A merged
+    /// attach target stands for the item that absorbed it.
     ///
     /// # Errors
     /// * [`FeedbackStoreError::Forbidden`] when the report is not awaiting a decision.
     /// * [`FeedbackStoreError::ReportNotFound`] for an unknown report.
     /// * [`FeedbackStoreError::NotFound`] when a named item does not exist.
     /// * [`FeedbackStoreError::Invalid`] for malformed reasoning or related items, an invalid
-    ///   policy, or an attach target that is merged or has an unrecognized status.
+    ///   policy, or an attach target with an unrecognized status.
     /// * A database error.
     pub fn adjudicate(
         &self,

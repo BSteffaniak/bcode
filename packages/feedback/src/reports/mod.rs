@@ -96,6 +96,9 @@ impl FeedbackStore {
 
     /// Settle reports a crash left `received`, and held reports a cap may now let through.
     ///
+    /// One call takes only the oldest [`MAX_HELD_PER_PASS`] of both, so reports that stay held
+    /// can keep later ones waiting.
+    ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for an invalid policy, or a database error.
     pub fn settle_received(
