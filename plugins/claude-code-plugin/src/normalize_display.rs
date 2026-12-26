@@ -1,7 +1,8 @@
 //! Bounded, untrusted display projections of native content.
 //!
-//! Tool inputs, tool outputs, reasoning and usage leave the normalizer only through these
-//! helpers: bounded, as display text, and never as dispatchable Bcode tool calls.
+//! Durable tool inputs, tool outputs, reasoning and usage leave the normalizer through these
+//! helpers: bounded, as display data, and never as dispatchable Bcode tool calls. Transient
+//! live text is bounded separately by `live.rs`.
 use super::{HarnessObservationKind, MAX_HARNESS_ITEMS, MAX_HARNESS_TEXT_BYTES, Value, json};
 use crate::live::prefix_at_char_boundary;
 use bcode_harness_models::{MAX_HARNESS_PREVIEW_BYTES, MAX_HARNESS_TOOL_INPUT_BYTES};

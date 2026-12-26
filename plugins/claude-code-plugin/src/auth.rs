@@ -4,7 +4,11 @@ use std::collections::BTreeMap;
 /// Prepare namespace-specific login handoff data without launching or reading credentials.
 ///
 /// # Errors
-/// Rejects unsupported versions/custody, mismatched namespace/executable, nonabsolute paths, and malformed identifiers. This does not verify a remote account.
+/// Returns [`HarnessFailure::InvalidRequest`] for an invalid instance, or an environment value
+/// that is oversized or contains NUL. Returns [`HarnessFailure::Policy`] for another plugin or
+/// provider, custody or billing other than the native account, unverified login support, a
+/// mismatched namespace or executable, nonabsolute paths, a working directory that is not UTF-8,
+/// or an empty or oversized expected version. This does not verify a remote account.
 pub fn native_login_handoff_data(
     instance: &HarnessInstance,
     options: &LaunchOptions,

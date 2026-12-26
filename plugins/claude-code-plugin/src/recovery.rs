@@ -81,7 +81,8 @@ pub fn validate_resume(
 ///
 /// Bindings record the probed executable version, which may differ from the configured
 /// expected version after an upgrade. Any well-formed native version (or the exact
-/// configured value) is resumable; the relaunch binds the newly probed version.
+/// configured value) is resumable; the resumed binding keeps its recorded version, and the
+/// newly probed one only gates verified features.
 pub fn resumable_version(version: &str, selected: &InstanceConfig) -> bool {
     version == selected.exact_version
         || bcode_claude_code::parse_version(version.as_bytes())

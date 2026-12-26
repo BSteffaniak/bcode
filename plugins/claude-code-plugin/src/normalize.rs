@@ -1,8 +1,8 @@
 //! Native protocol normalization.
 //!
-//! Raw native frames never leave this module. Assistant text, reasoning, tool inputs and
-//! tool outputs leave only through the bounded projections in `normalize_display.rs`, as
-//! untrusted display content that never dispatches or authorizes a Bcode tool.
+//! Raw native frames never reach the host. Assistant text, reasoning, tool inputs and
+//! tool outputs leave only as bounded, untrusted display content that never dispatches or
+//! authorizes a Bcode tool.
 #[path = "normalize_display.rs"]
 pub mod display;
 #[path = "normalizer_retention.rs"]
@@ -29,7 +29,7 @@ pub struct Normalizer {
     /// Reserved for verified submission acceptance; raw message IDs cannot set it.
     pub turn_id: Option<String>,
     pub submitted: bool,
-    /// Populated exclusively from a host-admitted open scope once its shared contract is wired.
+    /// Populated exclusively from a host-admitted open scope.
     /// Native protocol input never writes this field.
     pub assistance_grant: Option<HarnessAssistanceGrant>,
     pending_grants: BTreeMap<String, HarnessAssistanceGrant>,
@@ -377,7 +377,7 @@ impl Normalizer {
         })
     }
     /// Record one native callback as a pending interaction, or report it as unsupported;
-    /// `None` when the callback exceeds bounds or lacks host-admitted scope.
+    /// `None` when too many callbacks are pending or `request_id` is already pending.
     fn callback(
         &mut self,
         request_id: String,
@@ -755,7 +755,7 @@ impl Normalizer {
 }
 /// The prompt and choices of a native `AskUserQuestion` form. One question offers its options
 /// (with what each means); several questions, or several selections, are answered in one reply,
-/// so every form the native agent can ask is answerable.
+/// so every well-formed form within the contract's bounds is answerable.
 fn question_form(input: &Value) -> Option<(String, Vec<HarnessChoice>)> {
     use std::fmt::Write as _;
     let questions = input.get("questions")?.as_array()?;

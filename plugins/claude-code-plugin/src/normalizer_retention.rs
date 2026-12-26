@@ -262,10 +262,6 @@ impl Normalizer {
         }
         self.event_ready(event)
     }
-    /// Pump staged records into one durable page cycle until the observation budget is
-    /// used, the record budget is exhausted, or evidence needs host acknowledgement or
-    /// hydration. Records without execution evidence (text, partial-message frames,
-    /// state markers) do not each require a separate host round trip.
     /// Secret-free pump state for diagnostics: staged records, unacknowledged execution
     /// evidence, and a pending hydration request.
     pub fn pump_state(&self) -> (usize, bool, bool) {
@@ -276,6 +272,10 @@ impl Normalizer {
         )
     }
 
+    /// Pump staged records into one durable page cycle until the observation budget is
+    /// used, the record budget is exhausted, or evidence needs host acknowledgement or
+    /// hydration. Records without execution evidence (text, partial-message frames,
+    /// state markers) do not each require a separate host round trip.
     pub fn pump_batch(
         &mut self,
         max_observations: usize,

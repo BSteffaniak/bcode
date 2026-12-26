@@ -135,7 +135,8 @@ impl StreamState {
     }
 
     /// Apply the request's acknowledgement and hydration, then pump staged native records into
-    /// the unoffered queue. Repeating the same request is idempotent and offers nothing.
+    /// the unoffered queue. Repeating the same request does not reapply either and offers
+    /// nothing, though it can pump further staged records.
     fn advance(
         &mut self,
         prepared: &HarnessPreparedSession,
@@ -306,8 +307,10 @@ struct Process {
 }
 /// The managed Claude Code harness.
 ///
-/// Operations run on the plugin's own runtime, which also drives the retained native
-/// sessions, and serialize on its state; the host only awaits their answers.
+/// Operations on retained state run on the plugin's own runtime, which also drives the
+/// retained native sessions, and serialize on that state; the host only awaits their answers.
+/// Candidate discovery runs on that runtime without the state, and login preparation runs
+/// inline.
 #[derive(Default)]
 pub struct ClaudeCodePlugin {
     runtime: RetainedRuntime,
@@ -997,7 +1000,8 @@ async fn wait_for_observations(
 
 /// What a waiting `observe` should do next.
 enum ObservationReadiness {
-    /// Run the operation now: durable evidence is ready or a failure must be reported.
+    /// Run the operation now: durable evidence is ready, live text must not wait, or a
+    /// failure must be reported.
     Run,
     /// Only transient live text is ready; a short coalescing wait is allowed.
     LiveOnly(Arc<observation_wake::ObservationWake>, u64),
@@ -1455,8 +1459,9 @@ impl PluginState {
         })
     }
     /// Advance a retained session's observation state for a waiting `observe`. Returns the
-    /// wake handle and current sequence while nothing durable is ready to offer; `Run`
-    /// means the ordinary operation should run now (ready, or a failure it will report).
+    /// wake handle and current sequence while the page can still wait; `Run` means the
+    /// ordinary operation should run now (durable evidence ready, live text that must not
+    /// wait, or a failure it will report).
     fn advance_observation(
         &self,
         instance: &HarnessInstance,
@@ -1533,7 +1538,7 @@ impl PluginState {
         }
         Ok(process)
     }
-    /// A later generation resuming a conversation whose process this plugin closed and reaped
+    /// A later generation opening a conversation whose process this plugin closed and reaped
     /// replaces it; the closed process is only a record of an earlier generation.
     fn release_superseded_process(&mut self, open: &HarnessOpenRequest) {
         if self

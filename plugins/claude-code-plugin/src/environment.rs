@@ -1,7 +1,8 @@
 //! The environment Claude Code runs in.
 //!
 //! It gets what a terminal would give it to sign in with and to reach its service, and nothing
-//! else of the daemon's. The values are never logged, stored or reported.
+//! else of the daemon's. The values are never logged. A login handoff reports those that are
+//! not for signing in as part of its plan.
 use std::collections::BTreeMap;
 
 /// What any program needs, and how it reaches the network.
