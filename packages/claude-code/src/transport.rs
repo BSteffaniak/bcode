@@ -1545,9 +1545,12 @@ fn route_message(
         shared.identity_changed.notify_waiters();
     }
     let previous = state.settlement();
-    // A session-scoped/startup/stale result cannot settle an attributed attempt.
+    // A session-scoped/startup/stale result cannot settle an attributed attempt. Once that has
+    // its result, the next one ends a turn that the native session started by itself, such as
+    // the one after a background command.
     if (kind != "result"
         || state.attributed_mode != Some(true)
+        || !state.lifecycle.awaits_submission_result()
         || state.attribution.answers_current(attribution.as_ref()))
         && state.lifecycle.observe(&value).is_err()
     {
@@ -1645,7 +1648,7 @@ mod sdk_handshake_tests {
         assert!(client.wait_reaped().await.is_err());
     }
 
-    fn handshake_transport() -> (ClaudeClient, mpsc::Receiver<Write>) {
+    pub(super) fn handshake_transport() -> (ClaudeClient, mpsc::Receiver<Write>) {
         let (writes, written) = mpsc::channel(8);
         let (stop, _stopped) = watch::channel(false);
         let shared = Shared {
@@ -2036,6 +2039,158 @@ mod sdk_handshake_tests {
             "actual tool callbacks still block new input"
         );
         drop(client);
+    }
+}
+
+/// Whether the agent takes the next message after what it did by itself.
+#[cfg(test)]
+mod next_turn_tests {
+    use super::*;
+    use crate::SettlementSupport::{Unknown, VerifiedSessionState};
+
+    const MESSAGE: &str = "00000000-0000-4000-8000-000000000001";
+    const NEXT: &str = "00000000-0000-4000-8000-000000000002";
+    /// Every native frame has an ID of its own.
+    static FRAMES: AtomicU64 = AtomicU64::new(1);
+
+    struct Agent {
+        client: ClaudeClient,
+        _written: mpsc::Receiver<Write>,
+        events: EventSender,
+        _received: EventReceiver,
+    }
+
+    impl Agent {
+        fn new(support: crate::SettlementSupport) -> Self {
+            let (client, written) = sdk_handshake_tests::handshake_transport();
+            client.shared.lock().lifecycle = Lifecycle::new(support, 8);
+            let (events, received) = event_channel(1 << 20);
+            Self {
+                client,
+                _written: written,
+                events,
+                _received: received,
+            }
+        }
+
+        /// Give it a message, as `submit_with_uuid` does once the message may be given.
+        fn give(&self, uuid: &str) {
+            assert!(self.client.can_submit_next_turn());
+            let mut state = self.client.shared.lock();
+            state.attributed_mode = Some(true);
+            let uuid = crate::SubmissionUuid::new(uuid.into()).unwrap();
+            state.attribution.retain(uuid).unwrap();
+            state.lifecycle.submit();
+        }
+
+        fn says(&self, frames: impl IntoIterator<Item = Value>) {
+            for frame in frames {
+                route(frame, &self.client.shared, &self.events).unwrap();
+            }
+        }
+
+        fn takes_a_message(&self) -> bool {
+            self.client.can_submit_next_turn()
+        }
+    }
+
+    fn reply(message: Option<&str>) -> Value {
+        of_message(json!({"type":"assistant"}), message)
+    }
+
+    fn result(message: Option<&str>) -> Value {
+        of_message(
+            json!({"type":"result","is_error":false,"queued_turn_count":0}),
+            message,
+        )
+    }
+
+    fn of_message(mut frame: Value, message: Option<&str>) -> Value {
+        frame["session_id"] = json!("fixture-session");
+        let number = FRAMES.fetch_add(1, Ordering::Relaxed);
+        frame["uuid"] = json!(format!("11111111-1111-4111-8111-{number:012}"));
+        if let Some(message) = message {
+            frame["user_message_uuid"] = json!(message);
+        }
+        frame
+    }
+
+    fn state(state: &str) -> Value {
+        json!({"type":"system","subtype":"session_state_changed","state":state})
+    }
+
+    fn task(subtype: &str, status: &str) -> Value {
+        json!({"type":"system","subtype":subtype,"task_id":"shell",
+            "task_type":"local_bash","status":status})
+    }
+
+    /// A turn that leaves a command running in the background, up to its idle marker.
+    fn turn_with_a_background_command() -> [Value; 5] {
+        [
+            state("running"),
+            task("task_started", "running"),
+            reply(Some(MESSAGE)),
+            result(Some(MESSAGE)),
+            state("idle"),
+        ]
+    }
+
+    // The order of `background_sleep_three_seconds` in
+    // tests/fixtures/claude-2.1.308-evidence.json.
+    #[test]
+    fn a_turn_that_the_agent_started_by_itself_ends_with_its_own_result() {
+        for support in [Unknown, VerifiedSessionState] {
+            let agent = Agent::new(support);
+            agent.give(MESSAGE);
+            agent.says(turn_with_a_background_command());
+            assert!(agent.takes_a_message(), "{support:?}");
+            agent.says([
+                task("task_notification", "completed"),
+                state("running"),
+                reply(None),
+            ]);
+            assert!(!agent.takes_a_message(), "it works again: {support:?}");
+            agent.says([result(None), state("idle")]);
+            assert!(agent.takes_a_message(), "it is idle again: {support:?}");
+        }
+    }
+
+    #[test]
+    fn a_background_task_that_ends_without_a_turn_does_not_keep_an_idle_agent_busy() {
+        for status in ["completed", "failed", "stopped", "killed"] {
+            let agent = Agent::new(VerifiedSessionState);
+            agent.give(MESSAGE);
+            agent.says(turn_with_a_background_command());
+            agent.says([task("task_updated", status)]);
+            assert!(agent.takes_a_message(), "{status}");
+        }
+    }
+
+    #[test]
+    fn the_result_of_the_agents_own_turn_does_not_end_the_turn_of_a_message() {
+        for support in [Unknown, VerifiedSessionState] {
+            let agent = Agent::new(support);
+            agent.give(MESSAGE);
+            agent.says(turn_with_a_background_command());
+            // The message arrives just as the agent starts to work by itself.
+            agent.give(NEXT);
+            agent.says([reply(None), result(None), state("idle")]);
+            assert!(!agent.takes_a_message(), "{support:?}");
+            agent.says([reply(Some(NEXT)), result(Some(NEXT)), state("idle")]);
+            assert!(agent.takes_a_message(), "{support:?}");
+        }
+    }
+
+    #[test]
+    fn an_answered_callback_of_background_work_does_not_keep_an_idle_agent_busy() {
+        let agent = Agent::new(VerifiedSessionState);
+        agent.give(MESSAGE);
+        agent.says(turn_with_a_background_command());
+        agent.says([json!({"type":"control_request","request_id":"approval",
+            "request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}})]);
+        assert!(!agent.takes_a_message(), "it waits for an answer");
+        agent.client.shared.lock().callbacks.remove("approval");
+        assert!(agent.takes_a_message());
     }
 }
 

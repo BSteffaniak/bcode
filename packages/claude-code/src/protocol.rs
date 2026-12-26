@@ -163,11 +163,26 @@ enum BackgroundContinuation {
     Unresolved,
 }
 
+/// Whose result the transport waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Awaited {
+    /// There was no turn yet.
+    Nothing,
+    /// A submission of the host has no result yet.
+    Submission,
+    /// Every submission has its result. A turn that runs is the native session's own.
+    NativeTurn,
+}
+
 pub struct Lifecycle {
     support: SettlementSupport,
+    /// What settlement goes by: the native marker, set back when tasks or callbacks change.
     state: Option<SessionState>,
+    /// The turn as the native side tells it. A task that ends after the idle marker need not
+    /// start a turn, so it does not make an idle session busy.
+    turn: SessionState,
     result: bool,
-    submitted: bool,
+    awaited: Awaited,
     tasks: BTreeSet<String>,
     background_snapshot: BTreeSet<String>,
     max_tasks: usize,
@@ -180,8 +195,9 @@ impl Lifecycle {
         Self {
             support,
             state: None,
+            turn: SessionState::Idle,
             result: false,
-            submitted: false,
+            awaited: Awaited::Nothing,
             tasks: BTreeSet::new(),
             background_snapshot: BTreeSet::new(),
             max_tasks,
@@ -194,22 +210,36 @@ impl Lifecycle {
     /// have arrived with nothing queued; background work continues as observations.
     /// Verified mode additionally waits for the native idle marker.
     pub(crate) fn can_submit(&self) -> bool {
-        if !self.submitted {
+        if self.awaited == Awaited::Nothing {
             return true;
         }
         if self.uncertain
             || !self.result
-            || self.state == Some(SessionState::RequiresAction)
+            || self.turn == SessionState::RequiresAction
             || self.queued_user_sends.is_some_and(|count| count != 0)
         {
             return false;
         }
-        self.support == SettlementSupport::Unknown || self.state == Some(SessionState::Idle)
+        self.support == SettlementSupport::Unknown || self.turn == SessionState::Idle
     }
+    /// The host gives the native session a message.
     pub(crate) const fn submit(&mut self) {
-        self.submitted = true;
+        self.start_turn();
+        self.awaited = Awaited::Submission;
+    }
+    /// A turn runs, for a message or because the native session started one by itself.
+    const fn start_turn(&mut self) {
+        if matches!(self.awaited, Awaited::Nothing) {
+            self.awaited = Awaited::NativeTurn;
+        }
         self.result = false;
         self.state = Some(SessionState::Running);
+        self.turn = SessionState::Running;
+    }
+    /// Whether a submission of the host still waits for its result. The result of a turn that the
+    /// native session started by itself names no submission.
+    pub(crate) fn awaits_submission_result(&self) -> bool {
+        self.awaited == Awaited::Submission
     }
     pub(crate) const fn attention(&mut self) {
         self.state = Some(SessionState::RequiresAction);
@@ -309,7 +339,7 @@ impl Lifecycle {
         if matches!(kind, "assistant" | "stream_event")
             && value.get("parent_tool_use_id").is_none_or(Value::is_null)
         {
-            self.submit();
+            self.start_turn();
         }
         self.observe_background_tool_intent(value, kind)?;
         if kind == "user"
@@ -324,6 +354,9 @@ impl Lifecycle {
         if kind == "result" {
             // Preserve current-activity idle: supported hosts can emit it just before result.
             self.result = true;
+            if self.awaited == Awaited::Submission {
+                self.awaited = Awaited::NativeTurn;
+            }
             self.queued_user_sends = value
                 .get("queued_turn_count")
                 .map(|count| count.as_u64().ok_or(Error::Protocol))
@@ -335,7 +368,8 @@ impl Lifecycle {
         match value.get("subtype").and_then(Value::as_str) {
             Some("session_state_changed") => {
                 let state = value.get("state").ok_or(Error::Protocol)?.clone();
-                self.state = Some(serde_json::from_value(state).map_err(|_| Error::Protocol)?);
+                self.turn = serde_json::from_value(state).map_err(|_| Error::Protocol)?;
+                self.state = Some(self.turn);
             }
             Some("background_tasks_changed") => self.observe_background_snapshot(value)?,
             Some("task_started") => {

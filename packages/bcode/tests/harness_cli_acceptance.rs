@@ -1804,6 +1804,24 @@ fn a_native_question_is_listed_and_answered_from_any_directory() {
 
 #[test]
 #[cfg(feature = "static-bundled-harness-plugin")]
+fn an_agent_that_worked_by_itself_takes_the_next_message_of_every_client() {
+    let cli = Cli::registered("multi_turn");
+    std::fs::write(cli.native.join("wakes-by-itself"), "").unwrap();
+    let session = cli.start_unattended("turn-1");
+    // Every message comes from a client of its own, while those of earlier ones are still attached.
+    for turn in 1..=3 {
+        cli.await_effect(&format!("woke-turn-{turn}"));
+        let message = format!("turn-{}", turn + 1);
+        let sent = cli.run(&cli.config, &["send", &session, &message, "--json"]);
+        assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+        cli.await_effect(&message);
+        assert!(!cli.native.join(format!("{message}.duplicate")).exists());
+    }
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
 fn a_model_that_the_harness_takes_without_listing_it_is_used() {
     let cli = Cli::registered("multi_turn");
     let refused = cli.start_with("--model=claude-missing-1", "turn-1");

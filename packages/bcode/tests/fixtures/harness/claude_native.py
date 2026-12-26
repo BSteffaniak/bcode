@@ -107,6 +107,30 @@ def noisy_turn(session, content):
           "status":"completed", "summary":"no errors", "session_id":session})
 
 
+def wake_by_itself(root, session, content):
+    """What the real CLI does when a background command ends after its turn: it starts a turn
+    that no message asked for, so none of its frames names one.
+
+    The order is that of `background_sleep_three_seconds` in the recorded native evidence."""
+    task = "fixture-wake-" + content
+    emit({"type":"system", "subtype":"task_updated", "task_id":task,
+          "patch":{"status":"completed"}, "session_id":session})
+    emit({"type":"system", "subtype":"task_notification", "task_id":task,
+          "status":"completed", "summary":"done", "session_id":session})
+    emit({"type":"system", "subtype":"background_tasks_changed", "tasks":[],
+          "session_id":session})
+    emit({"type":"system", "subtype":"session_state_changed",
+          "session_id":session, "state":"running"})
+    emit({"type":"assistant", "session_id":session, "uuid":str(uuid.uuid4()),
+          "message":{"role":"assistant",
+                     "content":[{"type":"text","text":"woke after " + content}]}})
+    emit({"type":"result", "subtype":"success", "session_id":session, "is_error":False,
+          "result":"woke after " + content, "uuid":str(uuid.uuid4()), "queued_turn_count":0})
+    emit({"type":"system", "subtype":"session_state_changed",
+          "session_id":session, "state":"idle"})
+    effect(root, "woke-" + content)
+
+
 def rich_turn(root, session, submission_uuid, content):
     """Partial-message streaming, thinking, one native tool and its result.
 
@@ -308,6 +332,11 @@ def main():
                 raise SystemExit(90)
             if (root / "noisy").exists():
                 noisy_turn(session, content)
+            wakes = (root / "wakes-by-itself").exists()
+            if wakes:
+                emit({"type":"system", "subtype":"task_started",
+                      "task_id":"fixture-wake-" + content, "task_type":"local_bash",
+                      "description":"Build", "session_id":session})
             rich = (root / "rich-output").exists()
             if rich:
                 rich_turn(root, session, submission_uuid, content)
@@ -326,6 +355,8 @@ def main():
             emit(result)
             emit({"type":"system", "subtype":"session_state_changed",
                   "session_id":session, "state":"idle"})
+            if wakes:
+                wake_by_itself(root, session, content)
         elif (frame.get("type") == "user" and submission_uuid is not None
               and frame.get("message", {}).get("content") == "queued-follow-up"):
             # The follow-up a client sent while the answered turn was still running. The host
