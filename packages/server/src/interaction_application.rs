@@ -120,7 +120,9 @@ impl<'a> InteractionApplicationHandle<'a> {
     /// Resolve a permission through its canonical owner. No plugin effect can grant a permission.
     ///
     /// # Errors
-    /// Rejects caller/session mismatch; returns false when no longer pending.
+    /// Rejects caller/session mismatch. Returns false when no longer pending, or when a
+    /// permission recovered after a restart cannot be decided, such as with `remember`; that one
+    /// stays pending.
     pub async fn resolve_permission(
         &self,
         session_id: SessionId,
@@ -421,7 +423,8 @@ impl<'a> InteractionApplicationHandle<'a> {
     /// Submit an opaque schema-aware raw resolution when no semantic controller is available.
     ///
     /// # Errors
-    /// Rejects host-only outcomes, oversized resolutions and incompatible consumers.
+    /// Rejects host-only outcomes, oversized resolutions and incompatible consumers. An unknown
+    /// or already resolved `exchange_id` returns [`InteractionControllerError::NotPending`].
     pub async fn resolve_exchange(
         &self,
         exchange_id: &str,

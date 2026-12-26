@@ -183,9 +183,10 @@ impl SessionCatalog {
     /// 256 candidates and only one bounded merged window is returned.
     ///
     /// # Errors
-    /// Returns an error for invalid limits, oversized queries, relative directory scopes,
-    /// changed cursor selections and unavailable cursor locations. Revision updates are
-    /// permitted because pages are live keyset windows rather than coherent snapshots.
+    /// Returns an error for limits outside `1..=256`, text queries over 4096 bytes, invalid
+    /// origin filters, relative directory scopes, changed cursor selections and unavailable
+    /// cursor locations. Revision updates are permitted because pages are live keyset windows
+    /// rather than coherent snapshots.
     pub async fn page_with_scope(
         &self,
         state: &Arc<ServerState>,
@@ -444,6 +445,8 @@ impl SessionCatalog {
     }
 
     /// Force a catalog refresh for the selected sources.
+    ///
+    /// `None` or an empty `sources` selects all of them.
     pub async fn refresh(
         &self,
         state: &Arc<ServerState>,

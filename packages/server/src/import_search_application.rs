@@ -180,11 +180,24 @@ impl ImportApplication for ImportSearchApplicationHandle<'_> {
 impl ImportSearchApplicationHandle<'_> {
     /// Import one file the caller names through its source plugin, recording `origin`.
     ///
+    /// A working directory recorded in the file takes precedence over `working_directory`.
+    /// Importing the same external session again with identical content returns the existing
+    /// session and ignores `origin`.
+    ///
     /// # Errors
     ///
-    /// Returns the stable import failure codes of
-    /// [`crate::session_import::import_session_file`], `application_stopped` during shutdown,
-    /// and `invalid_working_directory` for a relative fallback directory.
+    /// * `application_stopped` during shutdown.
+    /// * `invalid_working_directory` when `working_directory` is relative.
+    /// * `session_import_disabled` when import is turned off.
+    /// * `unknown_import_source` when no enabled plugin advertises `source_id`.
+    /// * `invalid_import_path` when `path` is not an absolute path to a file.
+    /// * `session_import_load_failed` when the plugin cannot read or decode the file.
+    /// * `session_import_invalid_source` when the plugin answers for another source or file.
+    /// * `session_import_conflict` when the external session was imported with other content.
+    /// * `session_import_incomplete` when an earlier import of the same content stopped partway;
+    ///   delete that session before importing again.
+    /// * `session_import_catalog_unavailable` when the session catalog cannot be loaded.
+    /// * `session_origin_invalid` or `session_import_failed` when session creation fails.
     pub async fn import_session_file(
         &self,
         source_id: &str,

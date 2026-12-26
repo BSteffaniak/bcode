@@ -210,13 +210,15 @@ pub enum ManagedHarnessError {
     /// The current durable generation does not authorize this operation.
     #[error("managed harness ownership generation changed")]
     StaleOwner,
-    /// A retained mutation ID was reused with different content.
+    /// The operation conflicts with current state, such as a mutation ID reused with different
+    /// content or a missing native target.
     #[error("conflicting managed harness mutation")]
     Conflict,
     /// Prior delivery has an unresolved outcome and must not be repeated.
     #[error("managed harness outcome uncertain; reconcile without replay")]
     Uncertain,
-    /// An enabled matching plugin was not available or failed to answer.
+    /// An enabled matching plugin was not available or failed to answer, the daemon is shutting
+    /// down, or a bounded capacity is exhausted.
     #[error("managed harness plugin unavailable")]
     Unavailable,
     /// A bounded operation exceeded its configured deadline.
@@ -424,6 +426,8 @@ impl HarnessPluginTransport {
     /// # Errors
     /// Rejects foreign instance/namespace, unsupported custody/method, non-auth requests,
     /// malformed responses, disabled plugins, oversized payloads and native transport failures.
+    /// A login begin that is neither freshly authorized nor a terminal preparation returns
+    /// [`ManagedHarnessError::Uncertain`].
     pub async fn invoke_sensitive_auth(
         &self,
         admission: &crate::harness_dispatch::ManagedAuthAdmission,

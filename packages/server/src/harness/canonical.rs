@@ -295,6 +295,8 @@ impl CanonicalHarnessStore {
         result
     }
     /// Bind the owning daemon without retaining its lifetime.
+    ///
+    /// Live parent-assistance consent is shared only with clones of this store.
     #[must_use]
     pub fn new(state: &Arc<crate::ServerState>) -> Self {
         Self {

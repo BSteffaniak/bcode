@@ -76,6 +76,11 @@ impl EmbeddedDaemonHost {
     ///   registered through `bcode_daemon_lifecycle` directly.
     ///
     /// A failed first registration is final: later calls return the same error.
+    ///
+    /// # Panics
+    ///
+    /// Panics instead of returning [`EmbeddedDaemonHostError::AlreadyRegistered`] when that
+    /// failure happens inside a Tokio runtime.
     pub fn register(
         options: EmbeddedDaemonHostOptions,
     ) -> Result<&'static Self, EmbeddedDaemonHostError> {
@@ -135,6 +140,8 @@ impl EmbeddedDaemonHost {
 
     /// Stop the daemons started here, waiting up to `wait` for their cleanup (releasing
     /// sessions and plugins) to finish. Returns whether they finished in time.
+    ///
+    /// The shutdown is permanent: this host cannot serve a daemon again.
     pub async fn shutdown(&self, wait: Duration) -> bool {
         self.shutdown.cancel();
         let served: Vec<_> = lock(&self.served).drain(..).collect();

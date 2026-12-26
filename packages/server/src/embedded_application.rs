@@ -31,6 +31,9 @@ impl<'a> EmbeddedApplication<'a> {
     }
 
     /// Access caller-bound renderer-neutral pending interaction operations.
+    ///
+    /// They fail as unauthorized until [`Self::register_interaction_consumer`] registers this
+    /// caller.
     #[must_use]
     pub const fn interaction_application(&self) -> crate::InteractionApplicationHandle<'_> {
         crate::InteractionApplicationHandle::new(self.state, self.client_id)
@@ -75,7 +78,8 @@ impl<'a> EmbeddedApplication<'a> {
     }
 
     /// Explicitly opt this embedded callback caller into semantic interaction consumption.
-    /// Existing selection and authentication context is preserved.
+    /// Existing selection and authentication context is preserved. `versions` replaces any
+    /// earlier opt-in, so an empty set withdraws it.
     ///
     /// # Errors
     /// Rejects non-embedded callers, shutdown, and unsupported versions before registration.
