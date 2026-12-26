@@ -171,7 +171,11 @@ mod turn_context;
 mod turn_context_tests;
 mod user_instructions;
 mod worktree_creation;
+mod worktree_locks;
 mod worktree_operations;
+mod worktree_removal;
+#[cfg(test)]
+mod worktree_removal_tests;
 
 use bcode_agent_profile::application::AgentApplication as _;
 use bcode_command::application::CommandApplication as _;
@@ -486,6 +490,7 @@ pub struct ServerState {
     session_bulk_migrations: Mutex<BTreeMap<String, SessionBulkMigrationOperation>>,
     worktree_creations: Mutex<BTreeMap<String, WorktreeCreateOperation>>,
     worktree_creation_gate: Arc<tokio::sync::Semaphore>,
+    worktree_locks: worktree_locks::WorktreeLocks,
     next_session_search_backfill_id: std::sync::atomic::AtomicU64,
     model_catalog: bcode_model_catalog::ModelCatalogResolver,
     selected_provider_plugin_id: Option<String>,
@@ -2030,6 +2035,7 @@ impl ServerState {
             session_bulk_migrations: Mutex::default(),
             worktree_creations: Mutex::default(),
             worktree_creation_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            worktree_locks: worktree_locks::WorktreeLocks::default(),
             next_session_search_backfill_id: std::sync::atomic::AtomicU64::new(1),
             model_catalog: init
                 .model_catalog
@@ -3229,8 +3235,8 @@ impl ServerState {
                 result = state.sessions.backfill_catalog() => result,
             };
             match result {
-                Ok(summaries) => {
-                    for summary in summaries {
+                Ok(backfill) => {
+                    for summary in backfill.sessions {
                         tokio::select! {
                             biased;
                             _ = shutdown.recv() => return,
@@ -7769,25 +7775,9 @@ fn handle_request_inner<'a>(
             send_response(writer, request_id, response).await
         }),
         SessionLifecycleRequest::RemoveWorktree(request) => Box::pin(async move {
-            let Some(cwd) = request.cwd else {
-                return send_response(
-                    writer,
-                    request_id,
-                    Response::Err(ErrorResponse::new(
-                        "worktree_cwd_required",
-                        "worktree requests must include the caller working directory",
-                    )),
-                )
-                .await;
-            };
-            let result = Box::pin(
-                ServicesApplicationHandle::new(state, client_id).remove_worktree(
-                    cwd,
-                    request.path,
-                    request.force,
-                ),
-            )
-            .await;
+            let result =
+                Box::pin(ServicesApplicationHandle::new(state, client_id).remove_worktree(request))
+                    .await;
             let response = result.map_or_else(
                 |error| Response::Err(ErrorResponse::new(error.code, error.message)),
                 |response| Response::Ok(ResponsePayload::WorktreeRemoved(response)),
@@ -10855,12 +10845,6 @@ async fn validate_session_working_directory(
                 format!("session working directory cannot be resolved: {error}"),
             )
         })
-}
-
-fn path_is_inside(path: &Path, root: &Path) -> bool {
-    let normalized_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let normalized_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    normalized_path == normalized_root || normalized_path.starts_with(normalized_root)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -33187,6 +33171,17 @@ async fn resolve_server_plugin_bridge_request(
         }
         ServiceBridgeRequest::InvokeService(request)
             if request.interface_id
+                == bcode_plugin_sdk::worktree_host::contract::INTERFACE_ID_STR =>
+        {
+            let resolution = if request.invocation_id == call.id && !cancel_state.is_cancelled() {
+                worktree_removal::serve_host(state, &request).await
+            } else {
+                ToolInvocationServiceResolution::Cancelled
+            };
+            ServiceBridgeResponse::Service(resolution)
+        }
+        ServiceBridgeRequest::InvokeService(request)
+            if request.interface_id
                 == bcode_tool::admission::process_admission::INTERFACE_ID_STR
                 || request.interface_id
                     == bcode_tool::admission::web_admission::INTERFACE_ID_STR =>
@@ -54401,18 +54396,6 @@ library = "test"
                 .await
                 .expect("complete history");
         assert!(complete_history.len() >= history_page.events.len());
-
-        assert!(matches!(
-            worktree_operations::remove(
-                &state,
-                &working_directory,
-                &working_directory,
-                false,
-            )
-            .await,
-            Err(worktree_operations::RemoveError::SessionInside { session_id, .. })
-                if session_id == session.id
-        ));
 
         assert!(matches!(
             session_operations::append_presentation_note(

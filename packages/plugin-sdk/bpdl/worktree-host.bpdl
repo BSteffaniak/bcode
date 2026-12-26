@@ -1,0 +1,46 @@
+/// Worktree operations that need the host's knowledge of sessions. A tool calls
+/// them during its invocation; the host serves them over the tool-invocation
+/// bridge, where they cross as JSON.
+plugin bcode.worktree_host version 1;
+
+capability WORKTREE_HOST = bcode.worktree.host;
+
+@capability(WORKTREE_HOST)
+@interface-version(1)
+interface worktree-host {
+    /// Remove one linked worktree.
+    @strict
+    record remove-request {
+        /// Absolute directory to discover the repository from.
+        cwd: string,
+        /// Absolute path of the worktree to remove.
+        path: string,
+        /// Skip the checks for unfinished Git operations, uncommitted or ignored files,
+        /// and an unretained HEAD. It never skips the check for sessions.
+        force: bool,
+    }
+
+    /// A session named to the user.
+    @strict
+    record named-session {
+        id: string,
+        /// Its title, shortened, when it has one.
+        title: string?,
+    }
+
+    /// Result of a removal.
+    @strict
+    record remove-response {
+        /// The removed worktree, as requested.
+        path: string,
+        /// Idle and finished sessions that lost their directory.
+        idle_sessions: list<named-session>,
+        /// Idle sessions whose directory is unknown, because their stored metadata cannot be
+        /// read. They may have lost it.
+        unreadable_sessions: list<named-session>,
+    }
+
+    /// Remove a worktree unless a session in it works, waits for an answer or is open in
+    /// a client. Fails with a code and a message that says what to do.
+    command remove(request: remove-request) -> remove-response;
+}

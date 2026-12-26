@@ -227,9 +227,36 @@ pub struct WorktreeRemoveRequest {
     pub path: PathBuf,
     /// Force removal, skipping the checks for unfinished Git operations, uncommitted or ignored
     /// files, and an unretained `HEAD`. The main worktree is still refused, and the daemon still
-    /// refuses a worktree with a session rooted in it.
+    /// refuses a worktree in which a session works, waits for an answer or is open in a client.
     #[serde(default)]
     pub force: bool,
+    /// Refuse with [`WORKTREE_IDLE_SESSIONS_CODE`] when idle sessions would lose their directory.
+    /// The message names them. A caller sets this until its user has confirmed the removal.
+    #[serde(default)]
+    pub refuse_idle_sessions: bool,
+}
+
+/// Failure code of a removal that only waits for a confirmation, because of
+/// [`WorktreeRemoveRequest::refuse_idle_sessions`].
+pub const WORKTREE_IDLE_SESSIONS_CODE: &str = "worktree_idle_sessions";
+
+/// A session named to the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSession {
+    /// Session identity.
+    pub id: SessionId,
+    /// Its title, shortened, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl std::fmt::Display for WorktreeSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.title {
+            Some(title) => write!(formatter, "\"{title}\" ({})", self.id),
+            None => write!(formatter, "{}", self.id),
+        }
+    }
 }
 
 /// Worktree removal response.
@@ -237,4 +264,26 @@ pub struct WorktreeRemoveRequest {
 pub struct WorktreeRemoveResponse {
     /// Removed worktree path.
     pub path: PathBuf,
+    /// Idle sessions that lost their directory. Only the daemon's removal fills this in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_sessions: Vec<WorktreeSession>,
+    /// Idle sessions whose directory is unknown, because their stored metadata cannot be read.
+    /// They may have lost it. Only the daemon's removal fills this in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_sessions: Vec<WorktreeSession>,
+}
+
+impl WorktreeRemoveResponse {
+    /// One line for each session that a person should know about.
+    #[must_use]
+    pub fn session_notes(&self) -> Vec<String> {
+        let idle = self
+            .idle_sessions
+            .iter()
+            .map(|session| format!("idle session {session} lost its directory"));
+        let unreadable = self.unreadable_sessions.iter().map(|session| {
+            format!("session {session} cannot be read, so it may have lost its directory")
+        });
+        idle.chain(unreadable).collect()
+    }
 }

@@ -400,6 +400,93 @@ fn registry_dir(state: &ServerState) -> Option<PathBuf> {
         .map(|root| root.join(REGISTRY_DIR))
 }
 
+/// Whether a live daemon follows a job of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Registered {
+    /// No live process holds a registration of the session. Its job may still run.
+    Left,
+    /// This daemon or another live process follows a job of the session.
+    Followed,
+}
+
+/// The sessions of all jobs that may still run, whether this daemon follows them, released them,
+/// or another daemon follows them or will.
+///
+/// A registration that names no session is passed over: it is damaged for good, or a daemon is
+/// writing it at this moment, and then a turn of its session runs there.
+///
+/// # Errors
+/// Fails when the registrations cannot be listed or read.
+pub async fn registered_sessions(
+    state: &ServerState,
+) -> std::io::Result<BTreeMap<SessionId, Registered>> {
+    let mut sessions = match registry_dir(state) {
+        Some(dir) => tokio::task::spawn_blocking(move || stored_sessions(&dir))
+            .await
+            .map_err(std::io::Error::other)??,
+        None => BTreeMap::new(),
+    };
+    for session in state.background_jobs.sessions() {
+        sessions.insert(session, Registered::Followed);
+    }
+    Ok(sessions)
+}
+
+fn stored_sessions(dir: &Path) -> std::io::Result<BTreeMap<SessionId, Registered>> {
+    // A job that ends removes its registration at any time.
+    let existing = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
+    };
+    let mut sessions = BTreeMap::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => return existing(error).map(|()| sessions),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        match stored_session(&path) {
+            Ok(Some((session, registered))) => {
+                let known = sessions.entry(session).or_insert(registered);
+                *known = registered.max(*known);
+            }
+            Ok(None) => {}
+            Err(error) => existing(error)?,
+        }
+    }
+    Ok(sessions)
+}
+
+/// The session that the registration at `path` names, if it names one.
+fn stored_session(path: &Path) -> std::io::Result<Option<(SessionId, Registered)>> {
+    /// What every version of a registration has.
+    #[derive(Deserialize)]
+    struct Owner {
+        session_id: SessionId,
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let owner = match serde_json::from_slice::<Owner>(&bytes) {
+        Ok(owner) => owner,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "background job registration names no session");
+            return Ok(None);
+        }
+    };
+    // Only a complete registration is tried, because its writer has locked it already. The lock
+    // is given back at once; a daemon that wants to follow the job just then tries again later.
+    // Where locks cannot be tried, somebody may hold it.
+    let registered = match file.try_lock_shared() {
+        Ok(()) => Registered::Left,
+        Err(_) => Registered::Followed,
+    };
+    Ok(Some((owner.session_id, registered)))
+}
+
 fn request(state: &ServerState, job_id: &str, session: SessionId) -> JobRequest {
     JobRequest {
         job_id: job_id.to_owned(),

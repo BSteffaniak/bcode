@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::worktree_locks::DirectoryGuard;
 use bcode_plugin_sdk::child_outcome::ChildOutcome;
 use bcode_session_models::delegation::{
     MAX_DELEGATION_DETAIL_BYTES, MAX_DELEGATION_FAILURE_BYTES,
@@ -1152,13 +1153,13 @@ enum Creation {
 ///
 /// Uses the repository's `[worktree]` configuration (root, branch prefix, setup) like
 /// `worktree.create`, serialized with other daemon worktree creations. The worktree is never
-/// removed by delegation.
+/// removed by delegation. No removal can take it while the caller holds the returned guard.
 async fn create_child_worktree(
     state: &ServerState,
     parent: &SessionSummary,
     name: &str,
     min_free_bytes: u64,
-) -> Result<NativeDelegationWorktree, Failure> {
+) -> Result<(NativeDelegationWorktree, DirectoryGuard), Failure> {
     let cwd = parent.working_directory.clone();
     let config =
         bcode_config::load_config_from_paths(&bcode_config::default_config_paths_from(&cwd))
@@ -1187,6 +1188,7 @@ async fn create_child_worktree(
         .acquire_owned()
         .await
         .map_err(|_| Failure::new(WORKTREE_FAILED, "worktree creation is unavailable"))?;
+    let guard = state.worktree_locks.repository(cwd.clone()).await;
     let disk = state.disk_space.clone();
     // Checked under the creation gate, so each creation sees the space earlier ones used.
     let created = tokio::task::spawn_blocking(move || {
@@ -1202,7 +1204,7 @@ async fn create_child_worktree(
             for warning in &response.warnings {
                 tracing::warn!(parent = %parent.id, worktree = %response.path.display(), "{warning}");
             }
-            Ok(NativeDelegationWorktree {
+            let worktree = NativeDelegationWorktree {
                 path: response
                     .path
                     .canonicalize()
@@ -1210,7 +1212,8 @@ async fn create_child_worktree(
                 branch: response.branch,
                 base_commit: response.provenance.map(|provenance| provenance.base_commit),
                 created: true,
-            })
+            };
+            Ok((worktree, guard))
         }
         Ok(Err(Creation::Failed(error))) => {
             tracing::warn!(parent = %parent.id, %error, "delegated child worktree was not created");
@@ -1224,40 +1227,43 @@ async fn create_child_worktree(
 }
 
 /// The worktree a delegation asks for: created for a new child, or the existing child's
-/// directory for an identical retry. Points `input` at it.
+/// directory for an identical retry. Points `input` at it. The guard of a created worktree is to
+/// be held until the child has moved in.
 async fn prepare_child_worktree(
     state: &ServerState,
     parent: &SessionSummary,
     input: &mut NativeDelegateRequest,
     existing: bool,
-) -> Result<Option<NativeDelegationWorktree>, Failure> {
+) -> Result<(Option<NativeDelegationWorktree>, Option<DirectoryGuard>), Failure> {
     let Some(creation) = input.create_worktree.take() else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    let worktree = if existing {
+    let (worktree, guard) = if existing {
         let child = state
             .sessions
             .session_summary_non_owning(input.child_id)
             .await
             .map_err(|error| session_failure(&error))?;
-        NativeDelegationWorktree {
+        let worktree = NativeDelegationWorktree {
             path: child.working_directory,
             branch: None,
             base_commit: None,
             created: false,
-        }
+        };
+        (worktree, None)
     } else {
-        create_child_worktree(
+        let (worktree, guard) = create_child_worktree(
             state,
             parent,
             &creation.name,
             input.limits.min_free_disk_bytes,
         )
-        .await?
+        .await?;
+        (worktree, Some(guard))
     };
     input.working_directory = Some(worktree.path.clone());
     input.worktree = true;
-    Ok(Some(worktree))
+    Ok((Some(worktree), guard))
 }
 
 /// A spawn failure with its inner stage and code, naming a worktree created for the child.
@@ -1390,7 +1396,8 @@ pub async fn start_child(
     if !explicit_model {
         Box::pin(preflight_account(state, runtime.as_ref())).await?;
     }
-    let worktree = prepare_child_worktree(state, &parent, &mut input, existing.is_some()).await?;
+    let (worktree, moving_in) =
+        prepare_child_worktree(state, &parent, &mut input, existing.is_some()).await?;
     let mut request = spawn_request(start, input, &parent, intent.clone(), mode, agent);
     request.admission.execution.reasoning = child_reasoning(&selection, explicit_model);
     let spawned = Box::pin(spawn_reconciling(
@@ -1400,6 +1407,8 @@ pub async fn start_child(
         request,
     ))
     .await;
+    // The child is in its worktree now, or failed to start.
+    drop(moving_in);
     if let Some(failure) = spawned.failure {
         return Err(spawn_failure(&failure, worktree.as_ref()));
     }

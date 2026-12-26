@@ -3,9 +3,11 @@
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliRegistration};
 use bcode_worktree_models::{
-    WorktreeBaseRef, WorktreeCreateRequest, WorktreeListRequest, WorktreeRemoveRequest,
+    WORKTREE_IDLE_SESSIONS_CODE, WorktreeBaseRef, WorktreeCreateRequest, WorktreeListRequest,
+    WorktreeRemoveRequest, WorktreeRemoveResponse,
 };
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -70,8 +72,13 @@ struct WorktreeRemoveArgs {
     path: PathBuf,
     #[arg(long)]
     repo: Option<PathBuf>,
+    /// Discard uncommitted, ignored or unretained work. Sessions that use the worktree still
+    /// block its removal.
     #[arg(long)]
     force: bool,
+    /// Do not ask when idle sessions lose their directory.
+    #[arg(long)]
+    yes: bool,
     #[arg(long)]
     json: bool,
 }
@@ -189,20 +196,82 @@ async fn remove(
     client: &bcode_client::BcodeClient,
     args: WorktreeRemoveArgs,
 ) -> Result<(), String> {
-    let response = client
-        .remove_worktree(WorktreeRemoveRequest {
-            cwd: args.repo,
-            path: args.path,
-            force: args.force,
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    if args.json {
-        println!("{}", json(&response)?);
-    } else {
-        println!("removed\t{}", display_from_current_dir(&response.path));
+    let removed = remove_confirmed(
+        args,
+        |request| client.remove_worktree(request),
+        std::io::stdin().is_terminal(),
+        confirm_on_terminal,
+    )
+    .await?;
+    println!("{}", removed.output);
+    for note in removed.notes {
+        eprintln!("{note}");
     }
     Ok(())
+}
+
+/// What a removal prints.
+struct Removed {
+    /// For standard output, which scripts read.
+    output: String,
+    /// For standard error.
+    notes: Vec<String>,
+}
+
+/// Remove a worktree with `send`. Without `--yes`, `confirm` answers the question whether idle
+/// sessions may lose their directory; without a `terminal`, the removal fails instead.
+async fn remove_confirmed<F>(
+    args: WorktreeRemoveArgs,
+    send: impl Fn(WorktreeRemoveRequest) -> F,
+    terminal: bool,
+    confirm: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<Removed, String>
+where
+    F: Future<Output = Result<WorktreeRemoveResponse, bcode_client::ClientError>>,
+{
+    let mut request = WorktreeRemoveRequest {
+        cwd: args.repo,
+        path: args.path,
+        force: args.force,
+        refuse_idle_sessions: !args.yes,
+    };
+    let mut result = send(request.clone()).await;
+    if let Err(bcode_client::ClientError::Server { code, message }) = &result
+        && code == WORKTREE_IDLE_SESSIONS_CODE
+    {
+        if !terminal {
+            return Err(format!("{message}. Pass --yes to remove the worktree"));
+        }
+        if !confirm(message)? {
+            return Err("the worktree was not removed".to_owned());
+        }
+        request.refuse_idle_sessions = false;
+        result = send(request).await;
+    }
+    let response = result.map_err(|error| error.to_string())?;
+    Ok(if args.json {
+        Removed {
+            output: json(&response)?,
+            notes: Vec::new(),
+        }
+    } else {
+        Removed {
+            output: format!("removed\t{}", display_from_current_dir(&response.path)),
+            notes: response.session_notes(),
+        }
+    })
+}
+
+fn confirm_on_terminal(message: &str) -> Result<bool, String> {
+    eprint!("{message}\nRemove the worktree? [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| error.to_string())?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 impl WorktreeCliBaseRef {
@@ -238,5 +307,87 @@ mod tests {
                 ..
             }) if name == "feature"
         ));
+    }
+
+    /// Remove a worktree with an idle session. Returns the result and how often the daemon was
+    /// asked.
+    fn removal(
+        arguments: &[&str],
+        terminal: bool,
+        answer: bool,
+    ) -> (Result<Removed, String>, usize) {
+        let command = [&["worktree", "remove", "/work/feature"][..], arguments].concat();
+        let matches = WorktreeCli::command()
+            .try_get_matches_from(command)
+            .expect("worktree command should parse");
+        let WorktreeCliCommand::Remove(args) = WorktreeCli::from_arg_matches(&matches)
+            .expect("matches should decode")
+            .command
+        else {
+            panic!("a removal");
+        };
+        let asked = std::cell::Cell::new(0);
+        let send = |request: WorktreeRemoveRequest| {
+            asked.set(asked.get() + 1);
+            std::future::ready(if request.refuse_idle_sessions {
+                Err(bcode_client::ClientError::Server {
+                    code: WORKTREE_IDLE_SESSIONS_CODE.to_owned(),
+                    message: "it names idle work".to_owned(),
+                })
+            } else {
+                Ok(WorktreeRemoveResponse {
+                    path: request.path,
+                    idle_sessions: vec![bcode_worktree_models::WorktreeSession {
+                        id: bcode_session_models::SessionId::new(),
+                        title: Some("idle work".to_owned()),
+                    }],
+                    unreadable_sessions: Vec::new(),
+                })
+            })
+        };
+        let confirm = |question: &str| {
+            assert!(question.contains("idle work"), "{question}");
+            Ok(answer)
+        };
+        let mut result = std::pin::pin!(remove_confirmed(args, send, terminal, confirm));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(result) = result.as_mut().poll(&mut context) else {
+            panic!("the answers are ready");
+        };
+        (result, asked.get())
+    }
+
+    #[test]
+    fn a_removal_asks_about_idle_sessions_and_needs_yes_without_a_terminal() {
+        let (refused, asked) = removal(&[], false, true);
+        let message = refused.err().expect("nobody can answer");
+        assert!(message.contains("idle work"), "{message}");
+        assert!(message.contains("--yes"), "{message}");
+        assert_eq!(asked, 1);
+
+        let (declined, asked) = removal(&[], true, false);
+        assert!(declined.is_err());
+        assert_eq!(asked, 1);
+
+        assert!(removal(&[], true, true).0.is_ok());
+        assert_eq!(removal(&["--yes"], false, false).1, 1);
+    }
+
+    #[test]
+    fn plain_output_is_one_line_and_names_sessions_on_standard_error() {
+        let removed = removal(&["--yes"], false, false).0.expect("removed");
+        assert!(
+            removed.output.starts_with("removed\t"),
+            "{}",
+            removed.output
+        );
+        assert_eq!(removed.output.lines().count(), 1);
+        assert!(removed.notes[0].contains("idle work"));
+
+        let removed = removal(&["--yes", "--json"], false, false)
+            .0
+            .expect("removed");
+        assert!(removed.output.contains("idle_sessions"));
+        assert_eq!(removed.notes, Vec::<String>::new());
     }
 }

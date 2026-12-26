@@ -381,8 +381,19 @@ impl WorktreeRemoval {
         setup_remove_worktree(&repo, &self.registered, force)?;
         Ok(WorktreeRemoveResponse {
             path: self.requested,
+            idle_sessions: Vec::new(),
+            unreadable_sessions: Vec::new(),
         })
     }
+}
+
+/// The Git directory that all worktrees of the repository around `cwd` share.
+///
+/// # Errors
+///
+/// Returns an error when `cwd` is in no repository.
+pub fn repository_directory(cwd: &Path) -> Result<PathBuf, WorktreeError> {
+    Ok(resolved(discover_repo(cwd)?.commondir()))
 }
 
 /// Find the linked worktree at `path` in the repository discovered from `cwd`, to remove it.

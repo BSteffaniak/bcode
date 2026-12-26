@@ -20,10 +20,13 @@ use bcode_command::{
 };
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
-use bcode_plugin_sdk::{activation, notifications, tui_visual};
+use bcode_plugin_sdk::{
+    ServiceBridge, ServiceBridgeRequest, ServiceBridgeResponse, activation, notifications,
+    tui_visual, worktree_host,
+};
 use bcode_tool::{
     ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
-    ToolInvocationResult, ToolList,
+    ToolInvocationResult, ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
 };
 use bcode_worktree_models::{WorktreeCreateRequest, WorktreeListRequest, WorktreeRemoveRequest};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
@@ -426,7 +429,7 @@ fn invoke_tool(
     match invocation.name.as_str() {
         "worktree.list" => invoke_list(invocation, &descriptor),
         "worktree.create" => invoke_create(invocation, &descriptor),
-        "worktree.remove" => invoke_remove(invocation, &descriptor),
+        "worktree.remove" => invoke_remove(&context.bridge, invocation, &descriptor),
         _ => ToolInvocationResponse {
             output: format!("unsupported worktree tool: {}", invocation.name),
             is_error: true,
@@ -493,22 +496,21 @@ fn invoke_create(
 }
 
 fn invoke_remove(
+    bridge: &ServiceBridge,
     invocation: &ToolInvocationRequest,
     descriptor: &WorktreePreparationDescriptor,
 ) -> ToolInvocationResponse {
-    let mut request = match invocation_arguments::<WorktreeRemoveRequest>(invocation) {
+    let request = match invocation_arguments::<WorktreeRemoveRequest>(invocation) {
         Ok(request) => request,
         Err(error) => return tool_error(error.to_string()),
     };
-    let Some(cwd) = descriptor.cwd.clone() else {
+    let Some(cwd) = descriptor.cwd.as_ref() else {
         return tool_error("worktree.remove preparation descriptor is missing cwd".to_string());
     };
-    let Some(path) = descriptor.path.clone() else {
+    let Some(path) = descriptor.path.as_ref() else {
         return tool_error("worktree.remove preparation descriptor is missing path".to_string());
     };
-    request.cwd = Some(cwd.clone());
-    request.path = path;
-    match bcode_worktree::remove_worktree(&cwd, &request.path, request.force) {
+    match remove_through_host(bridge, &invocation.tool_call_id, cwd, path, request.force) {
         Ok(response) => json_tool_response_with_artifact(
             &response,
             &invocation.tool_call_id,
@@ -516,7 +518,58 @@ fn invoke_remove(
             WORKTREE_REMOVE_SCHEMA,
             "Worktree removed",
         ),
-        Err(error) => tool_error(error.to_string()),
+        Err(error) => tool_error(error),
+    }
+}
+
+/// Ask the host to remove the worktree. Only the host knows whether a session uses it, so there
+/// is no way around it when it cannot be asked.
+fn remove_through_host(
+    bridge: &ServiceBridge,
+    invocation_id: &str,
+    cwd: &std::path::Path,
+    path: &std::path::Path,
+    force: bool,
+) -> Result<worktree_host::RemoveResponse, String> {
+    let text = |path: &std::path::Path| {
+        path.to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| format!("{} is not valid Unicode", path.display()))
+    };
+    let payload = serde_json::to_value(worktree_host::contract::client::RemoveRequest {
+        request: worktree_host::RemoveRequest {
+            cwd: text(cwd)?,
+            path: text(path)?,
+            force,
+        },
+    })
+    .map_err(|error| error.to_string())?;
+    let response = bridge
+        .request(&ServiceBridgeRequest::InvokeService(
+            ToolInvocationServiceRequest {
+                invocation_id: invocation_id.to_owned(),
+                request_id: format!("worktree-remove-{invocation_id}"),
+                route_id: None,
+                interface_id: worktree_host::contract::INTERFACE_ID_STR.to_owned(),
+                operation: worktree_host::contract::OP_REMOVE.as_str().to_owned(),
+                payload,
+            },
+        ))
+        .map_err(|error| {
+            format!("the host did not answer; check whether the worktree still exists: {error}")
+        })?;
+    match response {
+        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload }) => {
+            serde_json::from_value(payload)
+                .map_err(|error| format!("the host's answer could not be read: {error}"))
+        }
+        ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
+            message, ..
+        }) => Err(message),
+        ServiceBridgeResponse::Service(_) => Err(
+            "this host cannot tell which sessions use the worktree, so it was not removed"
+                .to_owned(),
+        ),
     }
 }
 
@@ -573,14 +626,14 @@ fn create_definition() -> ToolDefinition {
 fn remove_definition() -> ToolDefinition {
     ToolDefinition {
         name: "worktree.remove".to_string(),
-        description: "Remove a registered Git worktree without deleting its branch.".to_string(),
+        description: "Remove a registered Git worktree without deleting its branch. Refused while a session in it works, waits for an answer or is open in a client. Finished and idle sessions, such as settled delegated children, do not block; the result names those that lost their directory.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["path"],
             "properties": {
                 "cwd": { "type": "string" },
                 "path": { "type": "string", "description": "The worktree to remove. A relative path starts at cwd." },
-                "force": { "type": "boolean" }
+                "force": { "type": "boolean", "description": "Also discard uncommitted, ignored or unretained work. It does not override sessions that use the worktree." }
             }
         }),
     }
@@ -885,12 +938,112 @@ pub(crate) mod tests {
         assert!(!created.is_error, "{}", created.output);
         assert!(repo.path().join("made/README.md").is_file());
 
-        let removed = invoke_remove(
-            &create_invocation(serde_json::json!({"path": "../made"})),
+        // The host gets the path that was created and that the permission named.
+        let made = nested.join("../made");
+        let removed = remove_with_host(
+            &serde_json::json!({"path": "../made", "force": true}),
             &descriptor(remove_definition()),
+            move |request| {
+                assert_eq!(std::path::Path::new(&request.path), made);
+                assert!(request.force);
+                Some(Ok(worktree_host::RemoveResponse {
+                    path: request.path,
+                    idle_sessions: vec![worktree_host::NamedSession {
+                        id: "child".to_owned(),
+                        title: Some("finished child".to_owned()),
+                    }],
+                    unreadable_sessions: Vec::new(),
+                }))
+            },
         );
         assert!(!removed.is_error, "{}", removed.output);
-        assert!(!repo.path().join("made").exists());
+        assert!(removed.output.contains("finished child"));
+        assert!(
+            repo.path().join("made/README.md").is_file(),
+            "the tool itself removes nothing"
+        );
+    }
+
+    type HostAnswer = Option<Result<worktree_host::RemoveResponse, String>>;
+
+    /// A host that answers removals. Without an answer it does not know the service.
+    struct RemovalHost<F>(F);
+
+    impl<F> std::fmt::Debug for RemovalHost<F> {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("RemovalHost")
+        }
+    }
+
+    impl<F> bcode_plugin_sdk::ProductHostBridge for RemovalHost<F>
+    where
+        F: Fn(worktree_host::RemoveRequest) -> HostAnswer + Send + Sync + 'static,
+    {
+        fn request(
+            &self,
+            request: &ServiceBridgeRequest,
+        ) -> Result<ServiceBridgeResponse, bcode_plugin_sdk::ServiceBridgeError> {
+            let ServiceBridgeRequest::InvokeService(request) = request;
+            assert_eq!(
+                request.interface_id,
+                worktree_host::contract::INTERFACE_ID_STR
+            );
+            let worktree_host::contract::client::RemoveRequest { request } =
+                serde_json::from_value(request.payload.clone()).unwrap();
+            Ok(ServiceBridgeResponse::Service(match (self.0)(request) {
+                None => ToolInvocationServiceResolution::Cancelled,
+                Some(Ok(response)) => ToolInvocationServiceResolution::Responded {
+                    payload: serde_json::to_value(response).unwrap(),
+                },
+                Some(Err(message)) => ToolInvocationServiceResolution::Failed {
+                    code: "worktree_has_session".to_owned(),
+                    message,
+                },
+            }))
+        }
+    }
+
+    fn remove_with_host(
+        arguments: &serde_json::Value,
+        descriptor: &WorktreePreparationDescriptor,
+        answer: impl Fn(worktree_host::RemoveRequest) -> HostAnswer + Send + Sync + 'static,
+    ) -> ToolInvocationResponse {
+        let bridge = ServiceBridge::from_owned(
+            std::sync::Arc::new(RemovalHost(answer)),
+            bcode_plugin_sdk::ServiceCancellation::default(),
+        );
+        invoke_remove(&bridge, &create_invocation(arguments.clone()), descriptor)
+    }
+
+    #[test]
+    fn a_worktree_that_the_host_does_not_remove_stays() {
+        let repo = committed_repository();
+        let worktree = repo.path().join("feature");
+        git(
+            repo.path(),
+            &["worktree", "add", "-q", "-b", "feature", "feature"],
+        );
+        let descriptor = WorktreePreparationDescriptor {
+            cwd: Some(repo.path().to_path_buf()),
+            path: Some(worktree.clone()),
+        };
+        let arguments = serde_json::json!({"path": "feature", "force": true});
+
+        let refused = remove_with_host(&arguments, &descriptor, |_| {
+            Some(Err("session \"fix\" is working".to_owned()))
+        });
+        assert!(refused.is_error);
+        assert!(refused.output.contains("session \"fix\" is working"));
+
+        let unknown = remove_with_host(&arguments, &descriptor, |_| None);
+        assert!(unknown.is_error, "{}", unknown.output);
+        let unavailable = invoke_remove(
+            &ServiceBridge::default(),
+            &create_invocation(arguments),
+            &descriptor,
+        );
+        assert!(unavailable.is_error, "{}", unavailable.output);
+        assert!(worktree.join("README.md").is_file());
     }
 
     #[test]

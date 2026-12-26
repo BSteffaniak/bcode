@@ -156,6 +156,8 @@ async fn run(state: Arc<ServerState>, operation_id: String, request: WorktreeCre
         .await;
         return;
     }
+    // Held until the session has moved in, so that no removal comes between.
+    let _repository = state.worktree_locks.repository(cwd.clone()).await;
     let config_paths = bcode_config::default_config_paths_from(&cwd);
     let Ok(config) = bcode_config::load_config_from_paths(&config_paths) else {
         fail(

@@ -27,18 +27,19 @@ pub trait WorktreeApplication: Sync {
         &self,
         cwd: PathBuf,
     ) -> impl Future<Output = Result<crate::WorktreeListResponse, WorktreeApplicationFailure>> + Send;
-    /// Remove an unused worktree; sessions rooted within it prevent removal.
+    /// Remove a worktree. Idle and finished sessions in it lose their directory; the response
+    /// names them.
     ///
     /// # Errors
     ///
-    /// Fails when the host is unavailable, `cwd` or `path` is relative, a session is rooted within the worktree, the target is
-    /// the main worktree or not registered, a safety check refuses removal without `force`, or Git
-    /// fails.
+    /// Fails when `request.cwd` is missing, it or `request.path` is relative, the host is
+    /// unavailable, or its session catalog cannot be read. Also fails, whatever `force` says, when
+    /// a session within the worktree works, waits for an answer or is open in a client, and when
+    /// the target is the main worktree or not registered. Idle sessions fail it only with
+    /// `refuse_idle_sessions`. Without `force`, a safety check can refuse. Git can fail.
     fn remove_worktree(
         &self,
-        cwd: PathBuf,
-        path: PathBuf,
-        force: bool,
+        request: crate::WorktreeRemoveRequest,
     ) -> impl Future<Output = Result<crate::WorktreeRemoveResponse, WorktreeApplicationFailure>> + Send;
     /// Admit idempotent transient creation. Conflicting identity reuse is rejected.
     ///

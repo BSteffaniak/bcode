@@ -1,6 +1,5 @@
 //! Transport-neutral application operations for worktree behavior.
 
-use super::ServerState;
 use std::path::Path;
 
 /// Refuse relative paths, which the daemon could only resolve against its own directory.
@@ -26,42 +25,6 @@ pub fn list(
     cwd: &Path,
 ) -> Result<bcode_worktree_models::WorktreeListResponse, bcode_worktree::WorktreeError> {
     bcode_worktree::list_worktrees(cwd)
-}
-
-/// Application failure while removing one worktree.
-#[derive(Debug, thiserror::Error)]
-pub enum RemoveError {
-    /// A canonical session remains rooted inside the target worktree.
-    #[error(
-        "session {session_id} is rooted inside worktree {path}; move or delete it before removal"
-    )]
-    SessionInside {
-        session_id: bcode_session_models::SessionId,
-        path: String,
-    },
-    /// The domain worktree operation failed.
-    #[error(transparent)]
-    Worktree(#[from] bcode_worktree::WorktreeError),
-}
-
-/// Remove one unused worktree through the domain owner.
-pub async fn remove(
-    state: &ServerState,
-    cwd: &Path,
-    path: &Path,
-    force: bool,
-) -> Result<bcode_worktree_models::WorktreeRemoveResponse, RemoveError> {
-    let sessions = state.sessions.cached_sessions(cwd).await;
-    if let Some(session) = sessions
-        .iter()
-        .find(|session| super::path_is_inside(&session.working_directory, path))
-    {
-        return Err(RemoveError::SessionInside {
-            session_id: session.id,
-            path: bcode_plugin_sdk::path::display_from_current_dir(path).to_string(),
-        });
-    }
-    Ok(bcode_worktree::remove_worktree(cwd, path, force)?)
 }
 
 /// Normalize domain failures without publishing Git stderr, paths, or setup output.
@@ -96,20 +59,6 @@ pub fn normalize_error(
     }
 }
 
-/// Preserve the removal safety category without exposing canonical session paths.
-#[must_use]
-pub fn normalize_remove_error(
-    error: RemoveError,
-) -> bcode_worktree_models::application::WorktreeApplicationFailure {
-    match error {
-        RemoveError::SessionInside { .. } => bcode_worktree_models::application::WorktreeApplicationFailure {
-            code: "worktree_has_session".into(),
-            message: "a canonical session is rooted inside the worktree; move or delete it before removal".into(),
-        },
-        RemoveError::Worktree(error) => normalize_error(&error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -137,12 +86,10 @@ mod tests {
     }
 
     #[test]
-    fn rooted_session_removal_failure_is_secret_safe() {
-        let public = super::normalize_remove_error(super::RemoveError::SessionInside {
-            session_id: bcode_session_models::SessionId::new(),
-            path: "secret-path".into(),
-        });
-        assert_eq!(public.code, "worktree_has_session");
-        assert!(!public.message.contains("secret-path"));
+    fn a_refused_removal_says_why() {
+        let refusal = bcode_worktree::RemoveRefusal::UncommittedWork;
+        let public = super::normalize_error(&refusal.into());
+        assert_eq!(public.code, "worktree_remove_refused");
+        assert!(public.message.contains("uncommitted"), "{public:?}");
     }
 }

@@ -159,7 +159,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64},
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-pub use store::{SessionDiscoveryCandidate, SessionStore, SessionStoreError};
+pub use store::{CatalogBackfill, SessionDiscoveryCandidate, SessionStore, SessionStoreError};
 use store_executor::SessionStoreExecutor;
 pub use store_stamp::SessionStoreStamp;
 use thiserror::Error;
@@ -1573,16 +1573,16 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns an error if catalog backfill fails.
-    pub async fn backfill_catalog(&self) -> Result<Vec<SessionSummary>, SessionStoreError> {
+    pub async fn backfill_catalog(&self) -> Result<CatalogBackfill, SessionStoreError> {
         let Some(store) = self.store.clone() else {
-            return Ok(Vec::new());
+            return Ok(CatalogBackfill::default());
         };
-        let summaries = store.backfill_catalog().await?;
-        if summaries.is_empty() {
-            return Ok(summaries);
+        let backfill = store.backfill_catalog().await?;
+        if backfill.sessions.is_empty() {
+            return Ok(backfill);
         }
         let mut inner = self.inner.lock().await;
-        for summary in &summaries {
+        for summary in &backfill.sessions {
             inner.sessions.entry(summary.id).or_insert_with(|| {
                 SessionHandle::new(
                     SessionState::from_catalog_summary(summary.clone()),
@@ -1592,7 +1592,7 @@ impl SessionManager {
                 .with_activity_notifications(self.activity_tx.clone())
             });
         }
-        Ok(summaries)
+        Ok(backfill)
     }
 
     /// Return first-class health for one session without event-log replay or repair.

@@ -252,7 +252,7 @@ bcode worktree create task-name \
 bcode worktree remove ../task-name --yes --json
 ```
 
-Removal is intentionally confirmation-gated. Paths remain subject to daemon-owned canonicalization and confinement.
+Removal is intentionally confirmation-gated. A session that uses the worktree blocks it, also with `--force`; the result lists the idle sessions that lost their directory in `idle_sessions`. Paths remain subject to daemon-owned canonicalization and confinement.
 
 ### Human-readable use
 

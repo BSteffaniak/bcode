@@ -549,19 +549,16 @@ impl WorktreeApplication for ServicesApplicationHandle<'_> {
 
     async fn remove_worktree(
         &self,
-        cwd: PathBuf,
-        path: PathBuf,
-        force: bool,
+        request: bcode_worktree_models::WorktreeRemoveRequest,
     ) -> Result<bcode_worktree_models::WorktreeRemoveResponse, WorktreeApplicationFailure> {
         self.require_running()
             .map_err(|(code, message)| WorktreeApplicationFailure {
                 code: code.into(),
                 message: message.into(),
             })?;
-        worktree_operations::require_absolute([cwd.as_path(), path.as_path()])?;
-        worktree_operations::remove(self.state, &cwd, &path, force)
+        crate::worktree_removal::remove(self.state, request)
             .await
-            .map_err(worktree_operations::normalize_remove_error)
+            .map_err(|error| error.public())
     }
 
     async fn start_worktree_creation(
@@ -1333,15 +1330,22 @@ mod tests {
             )
             .unwrap()
         };
+        let removal =
+            |cwd: &PathBuf, path: &PathBuf| bcode_worktree_models::WorktreeRemoveRequest {
+                cwd: Some(cwd.clone()),
+                path: path.clone(),
+                force: true,
+                refuse_idle_sessions: false,
+            };
         let app = || ServicesApplicationHandle::new(&state, ClientId::new());
         let failures = [
             app().list_worktrees(relative.clone()).await.map(drop),
             app()
-                .remove_worktree(absolute.clone(), relative.clone(), true)
+                .remove_worktree(removal(&absolute, &relative))
                 .await
                 .map(drop),
             app()
-                .remove_worktree(relative.clone(), absolute.clone(), true)
+                .remove_worktree(removal(&relative, &absolute))
                 .await
                 .map(drop),
             app()

@@ -68,14 +68,14 @@ impl SessionStoreExecutor {
 
     pub async fn backfill_catalog(
         &self,
-    ) -> Result<Vec<bcode_session_models::SessionSummary>, SessionStoreError> {
+    ) -> Result<crate::store::CatalogBackfill, SessionStoreError> {
         let store = self.store.clone();
-        let summaries = spawn_blocking(move || store.backfill_catalog()).await??;
-        for summary in summaries.iter().cloned() {
+        let backfill = spawn_blocking(move || store.backfill_catalog()).await??;
+        for summary in backfill.sessions.iter().cloned() {
             self.catalog_updates.schedule(summary).await;
         }
         self.catalog_updates.flush().await;
-        Ok(summaries)
+        Ok(backfill)
     }
 
     #[cfg(test)]

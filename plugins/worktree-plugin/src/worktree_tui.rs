@@ -9,13 +9,17 @@ use bcode_plugin_sdk::tui::{
 };
 use bcode_session_models::SessionId;
 use bcode_tui_components::tool_card::{ToolCardStyle, push_tool_card_detail, tool_card_header};
-use bcode_worktree_models::WorktreeInfo;
+use bcode_worktree_models::application::WorktreeApplicationFailure;
+use bcode_worktree_models::{
+    WORKTREE_IDLE_SESSIONS_CODE, WorktreeInfo, WorktreeRemoveRequest, WorktreeRemoveResponse,
+};
 use bmux_text_edit::TextEditBuffer;
 use bmux_tui::component::{Component, Constraints, LayoutCx};
+use bmux_tui::composition::TextBlock;
 use bmux_tui::event::Event;
 #[cfg(test)]
 use bmux_tui::frame::Frame;
-use bmux_tui::geometry::Rect;
+use bmux_tui::geometry::{Rect, Size};
 use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
@@ -315,8 +319,10 @@ impl bcode_plugin_sdk::tui::PluginTuiSurfaceFactory for WorktreeCommandSurfaceFa
                 input_area: Rect::new(0, 0, 0, 0),
                 session_id,
                 creation: Creation::Idle,
+                removal: Removal::Idle,
                 inbound: Arc::default(),
                 open_session: Arc::new(open_daemon_session),
+                remove_worktree: Arc::new(remove_through_daemon),
             })
                 as bcode_plugin_sdk::tui::BoxedPluginTuiSurface)
         })
@@ -339,6 +345,34 @@ fn open_daemon_session(name: String, directory: PathBuf) -> OpenSessionFuture {
             .map(|session| session.id)
             .map_err(|error| error.to_string())
     })
+}
+
+/// Removes a worktree unless a session uses it.
+type RemoveWorktree = Arc<dyn Fn(WorktreeRemoveRequest) -> RemoveWorktreeFuture + Send + Sync>;
+type RemoveWorktreeFuture = std::pin::Pin<
+    Box<
+        dyn Future<Output = Result<WorktreeRemoveResponse, WorktreeApplicationFailure>>
+            + Send
+            + 'static,
+    >,
+>;
+
+/// Only the daemon knows which sessions use a worktree, so it removes them.
+fn remove_through_daemon(request: WorktreeRemoveRequest) -> RemoveWorktreeFuture {
+    Box::pin(async move {
+        let client = bcode_client::BcodeClient::default_endpoint();
+        bcode_worktree_models::application::WorktreeApplication::remove_worktree(&client, request)
+            .await
+    })
+}
+
+/// How far a removal has come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Removal {
+    Idle,
+    Running(PathBuf),
+    /// Idle sessions lose their directory with this worktree. Choosing it again removes it.
+    Confirm(PathBuf),
 }
 
 /// How far a creation has come. Its steps run as host tasks and report through [`Inbound`].
@@ -378,6 +412,7 @@ impl CreatedWorktree {
 struct Inbound {
     worktree: Option<Result<CreatedWorktree, String>>,
     session: Option<Result<SessionId, String>>,
+    removal: Option<Result<WorktreeRemoveResponse, WorktreeApplicationFailure>>,
 }
 
 struct WorktreeCommandSurface {
@@ -397,8 +432,10 @@ struct WorktreeCommandSurface {
     /// new session is opened there.
     session_id: Option<SessionId>,
     creation: Creation,
+    removal: Removal,
     inbound: Arc<Mutex<Inbound>>,
     open_session: OpenSession,
+    remove_worktree: RemoveWorktree,
 }
 
 struct WorktreeSurfaceTheme {
@@ -439,6 +476,9 @@ impl WorktreeCommandSurface {
     ) {
         let theme = WorktreeSurfaceTheme::resolve(theme);
         frame.fill(LocalRect::terminal(area), " ", theme.canvas);
+        let status = StatusText::new(self.status.as_deref(), area, &theme);
+        // The status and the row of key hints below it.
+        let footer = status.area.height.max(1).saturating_add(1);
         write_line(
             frame,
             area,
@@ -480,7 +520,7 @@ impl WorktreeCommandSurface {
                 area.x,
                 y,
                 area.width,
-                list_height.min(area.bottom().saturating_sub(y).saturating_sub(2)),
+                list_height.min(area.bottom().saturating_sub(y).saturating_sub(footer)),
             );
             let state = worktree_list_state(self.selected);
             list.paint(self.list_area, &state, theme.canvas, frame);
@@ -507,7 +547,7 @@ impl WorktreeCommandSurface {
                 area.x,
                 y,
                 area.width,
-                4.min(area.bottom().saturating_sub(y).saturating_sub(2)),
+                4.min(area.bottom().saturating_sub(y).saturating_sub(footer)),
             );
             let area = self.input_area;
             let layout = input.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
@@ -532,18 +572,11 @@ impl WorktreeCommandSurface {
         } else {
             self.input_area = Rect::new(0, 0, 0, 0);
         }
-        self.render_footer(area, frame, &theme);
+        status.paint(frame);
+        self.render_hints(area, frame, &theme);
     }
 
-    fn render_footer(&self, area: Rect, frame: &mut PaintCx<'_, '_>, theme: &WorktreeSurfaceTheme) {
-        if let Some(status) = &self.status {
-            write_line(
-                frame,
-                area,
-                area.y.saturating_add(area.height.saturating_sub(2)),
-                Line::from_spans(vec![Span::styled(status.clone(), theme.focused)]),
-            );
-        }
+    fn render_hints(&self, area: Rect, frame: &mut PaintCx<'_, '_>, theme: &WorktreeSurfaceTheme) {
         let hints = self
             .hints
             .iter()
@@ -561,6 +594,55 @@ impl WorktreeCommandSurface {
             i64::from(area.bottom().saturating_sub(1)),
             LocalRect::new(0, 0, area.width, 1),
             |cx| hints.paint(&layout, cx),
+        );
+    }
+}
+
+/// The status, wrapped above the row of key hints. It names sessions and says what to do about
+/// them, so it takes the rows it needs, up to half of the surface.
+struct StatusText {
+    block: TextBlock,
+    layout: bmux_tui::component::LayoutNode,
+    area: Rect,
+}
+
+impl StatusText {
+    fn new(status: Option<&str>, surface: Rect, theme: &WorktreeSurfaceTheme) -> Self {
+        let block = TextBlock::new(status.unwrap_or_default()).style(theme.focused);
+        let above_hints = surface.height.saturating_sub(1);
+        let most = (surface.height / 2).max(1).min(above_hints);
+        let layout = block.layout(
+            Constraints::loose(Size::new(surface.width, most)),
+            &mut LayoutCx::new(),
+        );
+        let height = if status.is_some() {
+            u16::try_from(layout.size.height).map_or(most, |height| height.min(most))
+        } else {
+            0
+        };
+        let area = Rect::new(
+            surface.x,
+            surface.y.saturating_add(above_hints.saturating_sub(height)),
+            surface.width,
+            height,
+        );
+        Self {
+            block,
+            layout,
+            area,
+        }
+    }
+
+    fn paint(&self, frame: &mut PaintCx<'_, '_>) {
+        let area = self.area;
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        frame.with_child(
+            i32::from(area.x),
+            i64::from(area.y),
+            LocalRect::new(0, 0, area.width, area.height),
+            |cx| self.block.paint(&self.layout, cx),
         );
     }
 }
@@ -691,7 +773,7 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
                 {
                     return self.cancel();
                 }
-                if self.creation != Creation::Idle {
+                if self.is_busy() {
                     return PluginTuiAction::None;
                 }
                 if host.keymap_action(scope, *stroke).as_deref()
@@ -704,7 +786,7 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
                         self.create_name = self.create_input.buffer().text().to_owned();
                         return self.create_worktree(host);
                     }
-                    return self.activate_selected();
+                    return self.activate_selected(host);
                 }
                 let Some(stroke) =
                     ControlInput::from_host(host, scope, *stroke, supported, creating)
@@ -714,7 +796,7 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
                 };
                 Event::Key(stroke)
             }
-            _ if self.creation != Creation::Idle => return PluginTuiAction::None,
+            _ if self.is_busy() => return PluginTuiAction::None,
             event => event.clone(),
         };
         let event = &event;
@@ -752,15 +834,17 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
             return match list.handle_event(self.list_area, &mut state, event) {
                 SelectableListOutcome::Focused(index) => {
                     self.selected = index;
+                    self.withdraw_confirmation();
                     PluginTuiAction::Redraw
                 }
                 SelectableListOutcome::Redraw => {
                     self.selected = state.focused().unwrap_or(self.selected);
+                    self.withdraw_confirmation();
                     PluginTuiAction::Redraw
                 }
                 SelectableListOutcome::Selected(index) => {
                     self.selected = index;
-                    self.activate_selected()
+                    self.activate_selected(host)
                 }
                 SelectableListOutcome::Ignored => PluginTuiAction::None,
             };
@@ -769,10 +853,17 @@ impl bcode_plugin_sdk::tui::PluginTuiSurface for WorktreeCommandSurface {
     }
 
     fn poll(&mut self, host: &dyn PluginTuiHost) -> PluginTuiAction {
-        let (worktree, session) = {
+        let (worktree, session, removal) = {
             let mut inbound = self.inbound.lock().unwrap_or_else(PoisonError::into_inner);
-            (inbound.worktree.take(), inbound.session.take())
+            (
+                inbound.worktree.take(),
+                inbound.session.take(),
+                inbound.removal.take(),
+            )
         };
+        if let Some(result) = removal {
+            return self.worktree_removed(result);
+        }
         match (worktree, session) {
             (Some(result), _) => self.worktree_created(result, host),
             (None, Some(result)) => self.session_created(result),
@@ -883,8 +974,36 @@ impl WorktreeCommandSurface {
         })
     }
 
-    /// Close the surface. A running creation is not interrupted, so say that it goes on.
+    /// Whether a host task runs whose result decides what comes next.
+    fn is_busy(&self) -> bool {
+        self.creation != Creation::Idle || matches!(self.removal, Removal::Running(_))
+    }
+
+    /// The user chose another worktree than the one to confirm.
+    fn withdraw_confirmation(&mut self) {
+        let chosen = self
+            .worktrees
+            .get(self.selected)
+            .map(|worktree| &worktree.path);
+        if let Removal::Confirm(path) = &self.removal
+            && chosen != Some(path)
+        {
+            self.removal = Removal::Idle;
+            self.status = None;
+        }
+    }
+
+    /// Close the surface. A running task is not interrupted, so say that it goes on.
     fn cancel(&self) -> PluginTuiAction {
+        if let Removal::Running(path) = &self.removal {
+            return close(PluginTuiSurfaceOutcome {
+                status: Some(format!(
+                    "the removal of worktree {} goes on",
+                    display(path, &self.repo_path)
+                )),
+                ..PluginTuiSurfaceOutcome::default()
+            });
+        }
         let status = match &self.creation {
             Creation::Idle => return PluginTuiAction::Close { outcome: None },
             Creation::Worktree => {
@@ -908,9 +1027,9 @@ impl WorktreeCommandSurface {
         ) && !self.worktrees.is_empty()
     }
 
-    fn activate_selected(&mut self) -> PluginTuiAction {
+    fn activate_selected(&mut self, host: &dyn PluginTuiHost) -> PluginTuiAction {
         match self.id {
-            "command.work-tree.remove" => self.remove_selected(),
+            "command.work-tree.remove" => self.remove_selected(host),
             "command.work-tree.attach" => self.attach_selected(),
             _ => PluginTuiAction::Close { outcome: None },
         }
@@ -929,7 +1048,8 @@ impl WorktreeCommandSurface {
         }
     }
 
-    fn remove_selected(&mut self) -> PluginTuiAction {
+    /// Start removing the worktree. [`Self::poll`] takes the result.
+    fn remove_selected(&mut self, host: &dyn PluginTuiHost) -> PluginTuiAction {
         let Some(worktree) = self.worktrees.get(self.selected) else {
             return PluginTuiAction::None;
         };
@@ -937,15 +1057,54 @@ impl WorktreeCommandSurface {
             self.status = Some("refusing to remove main worktree".to_string());
             return PluginTuiAction::Redraw;
         }
-        match bcode_worktree::remove_worktree(&self.repo_path, &worktree.path, false) {
-            Ok(response) => PluginTuiAction::Close {
-                outcome: Some(serde_json::json!({
-                    "status": format!("removed worktree {}", display(&response.path, &self.repo_path)),
-                    "append_text": format!("Removed worktree: {}", display(&response.path, &self.repo_path)),
-                })),
-            },
-            Err(error) => {
-                self.status = Some(format!("worktree remove failed: {error}"));
+        let path = worktree.path.clone();
+        let removal = (self.remove_worktree)(WorktreeRemoveRequest {
+            cwd: Some(self.repo_path.clone()),
+            path: path.clone(),
+            force: false,
+            refuse_idle_sessions: self.removal != Removal::Confirm(path.clone()),
+        });
+        self.removal = Removal::Running(path);
+        self.status = Some("removing worktree…".to_string());
+        let inbound = Arc::clone(&self.inbound);
+        host.spawn(Box::pin(async move {
+            let result = removal.await;
+            inbound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .removal = Some(result);
+        }));
+        PluginTuiAction::Redraw
+    }
+
+    fn worktree_removed(
+        &mut self,
+        result: Result<WorktreeRemoveResponse, WorktreeApplicationFailure>,
+    ) -> PluginTuiAction {
+        let Removal::Running(path) = std::mem::replace(&mut self.removal, Removal::Idle) else {
+            return PluginTuiAction::None;
+        };
+        match result {
+            Ok(response) => {
+                let shown = display(&path, &self.repo_path);
+                let mut note = vec![format!("Removed worktree: {shown}")];
+                note.extend(response.session_notes());
+                close(PluginTuiSurfaceOutcome {
+                    status: Some(format!("removed worktree {shown}")),
+                    append_text: Some(PluginTuiText::Plain(note.join("\n"))),
+                    ..PluginTuiSurfaceOutcome::default()
+                })
+            }
+            Err(failure) if failure.code == WORKTREE_IDLE_SESSIONS_CODE => {
+                self.status = Some(format!(
+                    "{}. Choose the worktree again to remove it.",
+                    failure.message
+                ));
+                self.removal = Removal::Confirm(path);
+                PluginTuiAction::Redraw
+            }
+            Err(failure) => {
+                self.status = Some(format!("worktree remove failed: {}", failure.message));
                 PluginTuiAction::Redraw
             }
         }
@@ -1162,8 +1321,10 @@ mod tests {
             input_area: Rect::new(0, 0, 0, 0),
             session_id: None,
             creation: Creation::Idle,
+            removal: Removal::Idle,
             inbound: Arc::default(),
             open_session: Arc::new(open_daemon_session),
+            remove_worktree: Arc::new(remove_through_daemon),
         };
         let area = Rect::new(0, 0, 18, 8);
         let mut buffer = bmux_tui::buffer::Buffer::empty(area);
@@ -1243,8 +1404,10 @@ mod tests {
             input_area: Rect::new(0, 0, 0, 0),
             session_id,
             creation: Creation::Idle,
+            removal: Removal::Idle,
             inbound: Arc::default(),
             open_session,
+            remove_worktree: Arc::new(remove_through_daemon),
         }
     }
 
@@ -1331,6 +1494,148 @@ mod tests {
         assert_eq!(again.poll(&host), PluginTuiAction::Redraw);
         assert_eq!(again.creation, Creation::Idle);
         assert!(again.status.unwrap().contains("worktree create failed"));
+    }
+
+    /// A remove surface with a main and two linked worktrees, the first linked one selected.
+    /// The daemon's stand-in answers with `answers` in order and records what it is asked.
+    fn remove_surface(
+        answers: Vec<Result<WorktreeRemoveResponse, WorktreeApplicationFailure>>,
+    ) -> (
+        WorktreeCommandSurface,
+        Arc<Mutex<Vec<WorktreeRemoveRequest>>>,
+    ) {
+        let mut surface = create_surface(
+            std::path::Path::new("/work/repo"),
+            "",
+            None,
+            Arc::new(|_, _| panic!("no session is created")),
+        );
+        surface.id = "command.work-tree.remove";
+        surface.lines = ["Select:", "main", "feature", "other"]
+            .map(str::to_owned)
+            .into();
+        surface.worktrees = ["/work/repo", "/work/feature", "/work/other"]
+            .map(|path| WorktreeInfo {
+                path: path.into(),
+                is_main: path.ends_with("repo"),
+                branch: None,
+                commit: None,
+            })
+            .into();
+        surface.selected = 1;
+        surface.list_area = Rect::new(0, 4, 40, 3);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let answers = Mutex::new(answers.into_iter());
+        surface.remove_worktree = Arc::new(move |request| {
+            seen.lock().unwrap().push(request);
+            let answer = answers.lock().unwrap().next().expect("another answer");
+            Box::pin(std::future::ready(answer))
+        });
+        (surface, asked)
+    }
+
+    fn refusal(code: &str, message: &str) -> WorktreeApplicationFailure {
+        WorktreeApplicationFailure {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn removing_asks_the_daemon_and_confirms_idle_sessions() {
+        let host = inline_host();
+        let idle = bcode_worktree_models::WorktreeSession {
+            id: SessionId::new(),
+            title: Some("finished child".to_owned()),
+        };
+        let unreadable = bcode_worktree_models::WorktreeSession {
+            id: SessionId::new(),
+            title: None,
+        };
+        let unreadable_id = unreadable.id.to_string();
+        let needs_confirmation = || {
+            Err(refusal(
+                WORKTREE_IDLE_SESSIONS_CODE,
+                "it names finished child",
+            ))
+        };
+        let (mut surface, asked) = remove_surface(vec![
+            needs_confirmation(),
+            needs_confirmation(),
+            Ok(WorktreeRemoveResponse {
+                path: "/work/feature".into(),
+                idle_sessions: vec![idle],
+                unreadable_sessions: vec![unreadable],
+            }),
+        ]);
+
+        surface.handle_event(&key("enter"), &host);
+        // Nothing starts twice while the daemon works.
+        assert_eq!(
+            surface.handle_event(&key("enter"), &host),
+            PluginTuiAction::None
+        );
+        assert_eq!(surface.poll(&host), PluginTuiAction::Redraw);
+        let status = surface.status.clone().unwrap();
+        assert!(status.contains("finished child"), "{status}");
+
+        // Going to another worktree and back withdraws the question.
+        surface.handle_event(&key("down"), &host);
+        assert_eq!(surface.status, None);
+        surface.handle_event(&key("up"), &host);
+        surface.handle_event(&key("enter"), &host);
+        assert_eq!(surface.poll(&host), PluginTuiAction::Redraw);
+
+        surface.handle_event(&key("enter"), &host);
+        let outcome = outcome(surface.poll(&host));
+        let (note, _) = outcome.append_text.unwrap().into_parts();
+        assert!(note.starts_with("Removed worktree: "), "{note}");
+        assert!(note.contains("finished child"), "{note}");
+        assert!(note.contains(&unreadable_id), "{note}");
+
+        let asked = asked.lock().unwrap();
+        assert!(asked.iter().all(|request| {
+            request.path == std::path::Path::new("/work/feature") && !request.force
+        }));
+        let refuse_idle = asked
+            .iter()
+            .map(|request| request.refuse_idle_sessions)
+            .collect::<Vec<_>>();
+        assert_eq!(refuse_idle, [true, true, false]);
+        drop(asked);
+    }
+
+    #[test]
+    fn a_session_that_blocks_a_removal_is_shown_in_full() {
+        let host = inline_host();
+        let message = "the worktree is in use. Session \"fix\" is working; stop it with cancel";
+        let (mut surface, _) = remove_surface(vec![Err(refusal("worktree_has_session", message))]);
+        surface.handle_event(&key("enter"), &host);
+        assert_eq!(surface.poll(&host), PluginTuiAction::Redraw);
+        assert_eq!(surface.removal, Removal::Idle);
+
+        for (width, height) in [(0, 0), (1, 1), (3, 2), (24, 16)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut buffer = bmux_tui::buffer::Buffer::empty(area);
+            let theme = test_plugin_theme();
+            surface.render_with_theme(
+                area,
+                &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+                Some(&theme),
+            );
+            assert!(surface.list_area.bottom() <= area.bottom().max(surface.list_area.y));
+            if width == 24 {
+                let shown = buffer
+                    .cells()
+                    .iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>();
+                let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(words.contains("stop it with cancel"), "{words}");
+                assert_eq!(surface.list_area.height, 3);
+            }
+        }
     }
 
     #[test]

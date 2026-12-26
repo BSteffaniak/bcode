@@ -53,6 +53,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 const DEFAULT_CLIENT_IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Checking and deleting a worktree with large build output takes minutes on a slow disk.
+const WORKTREE_REMOVAL_TIMEOUT: Duration = Duration::from_mins(10);
 const DEFAULT_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CLIENT_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// An import reads and stores a whole conversation, which can be hundreds of megabytes.
@@ -4571,7 +4573,8 @@ impl BcodeClient {
         }
     }
 
-    /// Remove a Git worktree.
+    /// Remove a Git worktree, unless a session in it works, waits for an answer or is open in a
+    /// client. The response names the idle sessions that lost their directory.
     ///
     /// `request.cwd` defaults to the caller's working directory, against which a relative `cwd`
     /// and a relative `path` are resolved.
@@ -4585,7 +4588,13 @@ impl BcodeClient {
     ) -> Result<WorktreeRemoveResponse, ClientError> {
         request.cwd = Some(resolve_caller_path(request.cwd));
         request.path = resolve_caller_path(Some(request.path));
-        match self.send_request(Request::RemoveWorktree(request)).await? {
+        match self
+            .send_request_with_timeout(
+                Request::RemoveWorktree(request),
+                self.request_timeout.max(WORKTREE_REMOVAL_TIMEOUT),
+            )
+            .await?
+        {
             ResponsePayload::WorktreeRemoved(response) => Ok(response),
             _ => Err(ClientError::UnexpectedResponse),
         }
@@ -12541,23 +12550,12 @@ impl bcode_worktree_models::application::WorktreeApplication for BcodeClient {
     }
     async fn remove_worktree(
         &self,
-        cwd: PathBuf,
-        path: PathBuf,
-        force: bool,
+        request: bcode_worktree_models::WorktreeRemoveRequest,
     ) -> Result<
         bcode_worktree_models::WorktreeRemoveResponse,
         bcode_worktree_models::application::WorktreeApplicationFailure,
     > {
-        Self::remove_worktree(
-            self,
-            bcode_ipc::WorktreeRemoveRequest {
-                cwd: Some(cwd),
-                path,
-                force,
-            },
-        )
-        .await
-        .map_err(|error| {
+        Self::remove_worktree(self, request).await.map_err(|error| {
             let error = session_application_failure(error);
             bcode_worktree_models::application::WorktreeApplicationFailure {
                 code: error.code,

@@ -8,7 +8,7 @@ use crate::{
 use bcode_metrics::MetricsRegistry;
 use bcode_session_models::{SessionId, SessionSummary};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -27,6 +27,16 @@ pub enum SessionStoreError {
     CatalogLoad(String),
     #[error(transparent)]
     Lease(#[from] lease::SessionLeaseError),
+}
+
+/// What a catalog backfill found in the store.
+#[derive(Debug, Default)]
+pub struct CatalogBackfill {
+    /// Every stored session, latest update first.
+    pub sessions: Vec<SessionSummary>,
+    /// Sessions of `sessions` without a readable manifest. Their summary is a placeholder, whose
+    /// working directory is the store root.
+    pub without_manifest: BTreeSet<SessionId>,
 }
 
 /// One indexed activity boundary and its trustworthy display metadata, if available.
@@ -199,8 +209,9 @@ impl SessionStore {
         Ok(sessions)
     }
 
-    pub(crate) fn backfill_catalog(&self) -> Result<Vec<SessionSummary>, SessionStoreError> {
+    pub(crate) fn backfill_catalog(&self) -> Result<CatalogBackfill, SessionStoreError> {
         let (mut summaries, fallback) = self.discover_session_summaries()?;
+        let without_manifest = fallback.iter().map(|summary| summary.id).collect();
         summaries.extend(fallback);
         summaries.sort_by(|left, right| {
             left.id
@@ -209,10 +220,10 @@ impl SessionStore {
         });
         summaries.dedup_by_key(|summary| summary.id);
         summaries.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at_ms));
-        if summaries.is_empty() {
-            return Ok(summaries);
-        }
-        Ok(summaries)
+        Ok(CatalogBackfill {
+            sessions: summaries,
+            without_manifest,
+        })
     }
 
     #[cfg(test)]
@@ -892,7 +903,12 @@ mod tests {
         assert_eq!(catalog.len(), 3);
         assert_eq!(catalog[&ids[0]].summary, summary);
         let readable = store.discover_readable_session_summaries().unwrap();
-        let backfill = store.backfill_catalog().unwrap();
+        let super::CatalogBackfill {
+            sessions: backfill,
+            without_manifest,
+        } = store.backfill_catalog().unwrap();
+        assert!(without_manifest.contains(&ids[1]));
+        assert!(!without_manifest.contains(&ids[0]));
         assert_eq!(readable.len(), 3);
         assert_eq!(backfill.len(), 3);
         for results in [&readable, &backfill] {

@@ -78,6 +78,34 @@ not trusted, as warnings on standard error.
 when a commit there is on no branch or tag, or when a Git operation such as a rebase is unfinished
 there, unless you pass `--force`.
 
+### Sessions in a worktree that is removed
+
+The daemon removes worktrees for the command line, the agent tool and the TUI alike. Before it does,
+it looks at every session whose directory is the worktree or below it, whatever directory you run the
+command in:
+
+* A session that works, waits for an answer, runs a background command or is open in a client blocks
+  the removal, also with `--force`. So does one that another Bcode process has in use. The message
+  names the session and says how to stop it. After a background command has ended, it can take a
+  while until Bcode notices, for example when its plugin does not answer.
+* An idle or finished session, such as the finished child of a delegation, does not block. It stays
+  readable but loses its directory, so the command line and the TUI name these sessions and ask first.
+  `--yes` answers that question in advance. The agent tool, which its permission covers, names them in
+  its result.
+* When the sessions cannot be determined, because the session catalog cannot be read, nothing is
+  removed and the message says why. The same holds while a session is in use whose own metadata cannot
+  be read, as that of a newer Bcode version, because its directory is unknown then. When nobody uses
+  such a session, the removal goes on and names it, because it may have lost its directory. A
+  background command that no running Bcode process follows does not count as use there.
+
+A removal waits up to a minute while a worktree is being created in the same repository. After such a
+wait it checks again, without `--force`, that no work would be lost. The deletion itself can take
+minutes and does not hold up anything else. The sessions are checked for the last time directly before
+it: do not start one in the worktree while it is being deleted.
+
+With the bundled worktree plugin disabled, `bcode worktree remove` always needs `--yes`, and names the
+idle sessions after the removal.
+
 ## TUI
 
 The command palette includes:
@@ -86,7 +114,8 @@ The command palette includes:
 * `Create Session Worktree` moves the current session into the new worktree. From a draft without a
   session, it opens a new session there.
 * `Attach Worktree`
-* `Remove Worktree`
+* `Remove Worktree` removes the chosen worktree. When idle sessions lose their directory, it names them
+  and waits until you choose the worktree again.
 
 Slash commands are also available:
 

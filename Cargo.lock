@@ -3960,6 +3960,7 @@ dependencies = [
  "bcode_web_search_plugin",
  "bcode_worktree",
  "bcode_worktree_models",
+ "bcode_worktree_plugin",
  "bcode_xray",
  "bcode_xray_models",
  "bmux_plugin_sdk",

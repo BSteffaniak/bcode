@@ -91,7 +91,9 @@ maximum parallel throughput; integrate each child's branch afterwards (merge or 
 * Delegation never removes worktrees or branches. When the child cannot be started after its
   worktree was created, the failure detail names the kept worktree. Remove a worktree with
   `worktree.remove` (or `bcode worktree remove`) once its work is integrated; removal refuses
-  uncommitted or unretained work unless forced, and keeps the branch.
+  uncommitted or unretained work unless forced, and keeps the branch. A finished child does not
+  block it; one that still works or waits does, also when forced (see
+  [worktrees](worktrees.md#sessions-in-a-worktree-that-is-removed)).
 
 ## Authority
 

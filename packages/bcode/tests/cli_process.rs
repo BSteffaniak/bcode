@@ -1980,6 +1980,113 @@ fn worktree_commands_act_where_the_caller_is_not_where_the_daemon_runs() {
     drop(daemon);
 }
 
+/// From the main checkout, a removal sees the sessions of the worktree, also those below it.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // One ordered journey; splitting it would start more daemons.
+fn worktree_removal_from_the_main_checkout_sees_the_sessions_of_the_worktree() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let hold = root.path().join("hold-turn");
+    std::fs::write(&hold, "").unwrap();
+    for arguments in [
+        &["init", "--quiet", "--initial-branch", "main"][..],
+        &["commit", "--quiet", "--allow-empty", "-m", "initial"][..],
+    ] {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Bcode Test",
+                "-c",
+                "user.email=bcode@example.test",
+            ])
+            .args(arguments)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    }
+    let _daemon = start_graph_test_daemon_with_setup(&root, |plugins| {
+        link_fixture_plugin(plugins, "FAKE_PROVIDER", "bcode.fake-provider");
+        let config = format!(
+            "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.default-agents\", \"bcode.fake-provider\"]\n\
+             [model]\nprovider_plugin_id = \"bcode.fake-provider\"\nmodel_id = \"fake-echo\"\n\
+             [model.prompt_cache]\nmode = \"off\"\n\
+             [model.settings]\nfake_turn_hold_file = '{}'\nfake_turn_hold_marker = \"hold\"\n",
+            hold.display()
+        );
+        std::fs::write(root.path().join("bcode.toml"), &config).unwrap();
+        std::fs::write(repo.join("bcode.toml"), &config).unwrap();
+    });
+    let in_repo = |arguments: &[&str]| {
+        let mut command = isolated_cli(root.path());
+        command
+            .current_dir(&repo)
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        run_cli_command(command, arguments, Stdio::piped(), Stdio::null())
+    };
+    let created = in_repo(&["worktree", "create", "feature", "--path", "../feature"]);
+    assert!(created.status.success(), "{created:?}");
+    let feature = root.path().join("feature");
+    let below = feature.join("below");
+    std::fs::create_dir(&below).unwrap();
+    let session = |title: &str, directory: &std::path::Path, more: &[&str]| {
+        let mut arguments = vec![
+            "session",
+            "create",
+            title,
+            "--json",
+            "--cwd",
+            directory.to_str().unwrap(),
+        ];
+        arguments.extend(more);
+        graph_cli_json(root.path(), &arguments)["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let idle = session("idle one", &below, &[]);
+    let elsewhere = session("elsewhere", &repo, &[]);
+    let child = session("finished child", &feature, &["--parent", &elsewhere]);
+    graph_cli_json(
+        root.path(),
+        &["send", &child, "say something", "--wait", "--json"],
+    );
+    let working = session("busy one", &below, &[]);
+    graph_cli_json(root.path(), &["send", &working, "hold this", "--json"]);
+
+    for force in [&[][..], &["--force"][..]] {
+        let arguments = [&["worktree", "remove", "../feature", "--yes"][..], force].concat();
+        let refused = in_repo(&arguments);
+        assert!(!refused.status.success(), "{refused:?}");
+        let message = String::from_utf8_lossy(&refused.stderr);
+        assert!(message.contains("busy one"), "{message}");
+        assert!(
+            message.contains(&format!("bcode cancel {working}")),
+            "{message}"
+        );
+        assert!(!message.contains("finished child"), "{message}");
+        assert!(!message.contains("elsewhere"), "{message}");
+        assert!(below.is_dir());
+    }
+
+    // The turn ends, and nothing is left that needs the directory.
+    std::fs::remove_file(&hold).unwrap();
+    graph_cli_json(
+        root.path(),
+        &["send", &working, "one more", "--wait", "--json"],
+    );
+    let removed = in_repo(&["worktree", "remove", "../feature", "--yes"]);
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!feature.exists());
+    let message = String::from_utf8_lossy(&removed.stderr);
+    for lost in [&idle, &child, &working] {
+        assert!(message.contains(lost.as_str()), "{message}");
+    }
+    assert!(!message.contains(&elsewhere), "{message}");
+}
+
 #[test]
 fn worktree_removal_requires_confirmation_before_daemon_access() {
     let fixture = tempfile::tempdir().expect("worktree fixture");

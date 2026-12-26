@@ -1428,12 +1428,20 @@ async fn handle_worktree_command(command: WorktreeCommand) -> Result<(), CliErro
             ensure_server_running().await?;
             let client = BcodeClient::default_endpoint();
             let response = client
-                .remove_worktree(bcode_worktree_models::WorktreeRemoveRequest { cwd, path, force })
+                .remove_worktree(bcode_worktree_models::WorktreeRemoveRequest {
+                    cwd,
+                    path,
+                    force,
+                    refuse_idle_sessions: false,
+                })
                 .await?;
             if json {
                 print_json(&response)?;
             } else {
                 write_worktree_path(&mut std::io::stdout().lock(), &response.path)?;
+                for note in response.session_notes() {
+                    eprintln!("{note}");
+                }
             }
         }
     }

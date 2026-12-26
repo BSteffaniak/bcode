@@ -42,6 +42,7 @@ pub use bcode_plugin_models::partial_json;
 pub mod tui;
 pub mod tui_visual;
 pub mod workspace_access;
+pub mod worktree_host;
 pub use definition::{InvocationHost, InvocationHostPort};
 pub use workspace_access::WorkspaceContext;
 

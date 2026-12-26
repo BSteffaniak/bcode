@@ -136,6 +136,7 @@ bcode_skills_plugin = { workspace = true }
 bcode_tantivy_session_search_plugin = { workspace = true }
 bcode_vim_edit_plugin = { workspace = true, features = ["tui"] }
 bcode_web_search_plugin = { workspace = true, features = ["frontend"] }
+bcode_worktree_plugin = { workspace = true }
 hyperchad = { workspace = true, features = ["router", "router-form"] }
 png = { workspace = true }
 switchy = { workspace = true, features = ["database", "database-schema"] }
