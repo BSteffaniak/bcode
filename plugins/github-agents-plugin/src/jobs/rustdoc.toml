@@ -8,8 +8,13 @@ prompt = '''
 Review the documentation of the Rust package `{package}` in `{path}` against its code, and correct what
 would mislead or fail somebody who uses the package.
 
-Read the code before you judge its documentation, and check every claim. Change something only for one of
-these reasons:
+Go through all of it in one pass, file by file, private items too: list the source files first, and for
+each documented item compare every sentence with the code that it describes, also in other packages.
+What you skip stays wrong, since the next review starts from scratch and skips other things. Do not stop
+at the first findings. Mistakes hide most in what a type, a field or a module says about how others use
+it, in defaults and limits, in what happens on failure, and in lists of cases.
+
+Change something only for one of these reasons:
 
 * It is wrong: the code does something else, or what it names is gone or has another name.
 * It contradicts other documentation of the package.
@@ -20,7 +25,8 @@ these reasons:
   `# Panics`, or an unsafe one has no `# Safety`.
 
 Before you keep a change, name to yourself what a reader of the old text would do wrong. If there is
-nothing, undo it. In particular these are no reasons:
+nothing, undo it. Hold text that you only add to more than text that you correct: somebody would have to
+make a mistake in ordinary use without it. In particular these are no reasons:
 
 * A summary that is true but does not list every case. `# Errors` names the kinds of failure that a
   caller can tell apart or prevent, not each step that can fail.
