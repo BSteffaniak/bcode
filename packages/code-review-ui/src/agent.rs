@@ -676,6 +676,7 @@ pub async fn ask(
                 target: scope.target.clone(),
                 scope: scope.scope.clone(),
                 anchor: exchange.anchor.clone(),
+                thread_id: None,
                 session_id: session.clone(),
             })
             .await

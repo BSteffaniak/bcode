@@ -86,6 +86,9 @@ pub struct DocAnchor {
     /// Blob of the anchored side when a line anchor was made, when that side is a blob object
     /// (recorded on the persisted anchor; see [`DraftAnchor::blob_oid`]).
     pub blob_oid: Option<String>,
+    /// Blob of the other side, for a selection over both (recorded on the persisted anchor; see
+    /// [`DraftAnchor::other_blob_oid`]).
+    pub other_blob_oid: Option<String>,
 }
 
 impl DocAnchor {
@@ -97,6 +100,7 @@ impl DocAnchor {
             target: AnchorTarget::Review,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
         }
     }
 
@@ -129,6 +133,7 @@ impl DocAnchor {
             group: None,
             head_oid: self.head_oid.clone(),
             blob_oid: self.blob_oid.clone(),
+            other_blob_oid: self.other_blob_oid.clone(),
             reply_to: None,
         };
         match &self.target {
@@ -413,6 +418,7 @@ mod tests {
             group: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         }
     }
@@ -461,6 +467,7 @@ mod tests {
             target: AnchorTarget::Lines(lines),
             head_oid: Some("abc".to_owned()),
             blob_oid: Some("def".to_owned()),
+            other_blob_oid: None,
         };
         let draft = doc.to_draft_anchor();
         assert_eq!(draft.source_id.as_deref(), Some("s"));

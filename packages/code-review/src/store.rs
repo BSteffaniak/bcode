@@ -584,6 +584,9 @@ pub enum StoreError {
     /// does not read or write.
     #[error("review guide rejected: {0}")]
     Guide(#[from] crate::guide::document::GuideDocumentError),
+    /// A request names a thread its review does not have.
+    #[error("the review has no thread {0}")]
+    UnknownThread(String),
 }
 
 fn review_context_for_request(
@@ -2157,6 +2160,7 @@ fn save_draft_for_request(
                     &target_kind,
                     &target_json,
                     request.anchor,
+                    request.thread_id.as_deref(),
                     &request.body,
                 )
                 .await
@@ -2213,6 +2217,7 @@ fn link_thread_session_for_request(
                     &target_kind,
                     &target_json,
                     &request.anchor,
+                    request.thread_id.as_deref(),
                     &request.session_id,
                 )
                 .await
@@ -2239,6 +2244,7 @@ fn resolve_thread_for_request(
                     &target_kind,
                     &target_json,
                     &request.anchor,
+                    request.thread_id.as_deref(),
                     request.resolved,
                 )
                 .await
@@ -2265,6 +2271,7 @@ fn classify_thread_for_request(
                     &target_kind,
                     &target_json,
                     &request.anchor,
+                    request.thread_id.as_deref(),
                     request.thread_kind,
                     request.severity,
                 )

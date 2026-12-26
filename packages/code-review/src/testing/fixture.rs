@@ -239,6 +239,20 @@ impl GitFixture {
         format!("stack/layer_{layer}.rs")
     }
 
+    /// Cut the end off the loose object `oid`, so reading it fails halfway. It must be of some
+    /// kilobytes: Git takes a small damaged object for a missing one.
+    ///
+    /// # Panics
+    ///
+    /// * When the object is not a loose one of this repository.
+    pub fn damage_object(&self, oid: &str) {
+        let (directory, file) = oid.split_at(2);
+        let path = self.root().join(".git/objects").join(directory).join(file);
+        let whole = std::fs::read(&path).expect("a loose object");
+        std::fs::remove_file(&path).expect("remove the object");
+        std::fs::write(&path, &whole[..whole.len() / 2]).expect("write the object");
+    }
+
     /// Run git in the fixture and return its standard output.
     ///
     /// # Panics

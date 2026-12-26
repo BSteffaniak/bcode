@@ -543,6 +543,7 @@ fn a_thread_on_a_source_as_a_whole_shows_with_that_source_only() {
             group: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         },
         body: "body".into(),

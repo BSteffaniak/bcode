@@ -243,7 +243,7 @@ impl CatFileRegistry {
 }
 
 /// Decoded blob content with line offsets.
-struct BlobText {
+pub(super) struct BlobText {
     bytes: Vec<u8>,
     /// Start offset of every line.
     line_starts: Vec<usize>,
@@ -267,6 +267,21 @@ impl BlobText {
             line_starts,
             binary,
         }
+    }
+
+    /// The content.
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Whether git would treat the content as binary; it has no lines then.
+    pub(super) const fn is_binary(&self) -> bool {
+        self.binary
+    }
+
+    /// Every line, numbered as [`Self::lines`] numbers them.
+    pub(super) fn raw_lines(&self) -> Vec<&[u8]> {
+        crate::follow::lines_of(&self.bytes)
     }
 
     fn lines(&self, start_line: u32, count: u32) -> ReviewBlobLinesResponse {
@@ -336,7 +351,17 @@ impl BlobService {
         root: &Path,
         request: &ReviewBlobLinesRequest,
     ) -> Result<ReviewBlobLinesResponse, DataError> {
-        let text = match &request.blob {
+        let text = self.text(root, &request.blob)?;
+        Ok(text.lines(request.start_line, request.count))
+    }
+
+    /// Read a whole blob. Fails as [`Self::lines`] does.
+    pub(super) fn text(
+        &mut self,
+        root: &Path,
+        blob: &ReviewBlobSelector,
+    ) -> Result<Arc<BlobText>, DataError> {
+        Ok(match blob {
             ReviewBlobSelector::Object { oid } => {
                 git::validate_oid(oid)?;
                 // Cached blobs are keyed by full object id; an abbreviated id goes through
@@ -365,8 +390,7 @@ impl BlobService {
                     }
                 }
             }
-        };
-        Ok(text.lines(request.start_line, request.count))
+        })
     }
 
     fn cached(&mut self, oid: &str) -> Option<Arc<BlobText>> {
