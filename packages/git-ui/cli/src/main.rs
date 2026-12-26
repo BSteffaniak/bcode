@@ -16,7 +16,8 @@ use clap::Parser;
 // Each flag is an independent command-line switch.
 #[allow(clippy::struct_excessive_bools)]
 struct Args {
-    /// Run as if started in this directory.
+    /// Run as if started in this directory. Relative --config and --import-lazygit paths still
+    /// resolve against the current directory.
     #[arg(short = 'C', long = "path", value_name = "DIR")]
     path: Option<PathBuf>,
     /// Extra configuration file, layered above every other bcode-git file.
@@ -28,7 +29,8 @@ struct Args {
     /// Print which configuration files are read, in order, and exit.
     #[arg(long)]
     print_config_paths: bool,
-    /// Print the effective configuration as a bcode-git config file and exit.
+    /// Print the effective git UI settings as a bcode-git config file and exit. Keybindings and
+    /// theme from the [tui] sections of bcode.toml are not included.
     #[arg(long)]
     print_config: bool,
     /// Print settings converted from a lazygit config.yml (found automatically when no path
