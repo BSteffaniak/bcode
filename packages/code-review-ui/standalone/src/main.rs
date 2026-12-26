@@ -6,8 +6,9 @@
 //!
 //! It takes the same subcommands as `bcode review`. Its sessions and plugin services are
 //! served by Bcode's daemon hosted inside the app itself, unless `--bcode` or `BCODE_BIN`
-//! names an installed Bcode to use instead. Sessions open in the installed Bcode's terminal
-//! app either way.
+//! names an installed Bcode to use instead. A daemon that already answers at the app's
+//! endpoint, such as one hosted by another running `bcode-review`, is used rather than
+//! starting one. Sessions open in the installed Bcode's terminal app either way.
 
 use std::process::ExitCode;
 use std::time::Duration;
