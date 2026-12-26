@@ -562,6 +562,75 @@ fn disabling_a_plugin_removes_every_contribution() {
 }
 
 #[test]
+fn late_answers_of_a_removed_provider_are_ignored() {
+    let mut provider = FakeProvider {
+        contributions: contributions(),
+        revision: 1,
+        ..FakeProvider::default()
+    };
+    provider
+        .groups
+        .insert(("branch".into(), id(1)), "main".into());
+    provider.decorations.insert(
+        id(1),
+        PanelDecoration {
+            session_id: id(1),
+            badges: Vec::new(),
+            status: Some("attached".into()),
+        },
+    );
+    let relisted = provider.clone();
+    let mut harness = Harness::new(provider, vec![summary(1, "/repo")], PluginLimits::default());
+    harness.view.settings.grouping = vec![GroupingStrategy::Plugin(qualified_id(PLUGIN, "branch"))];
+    harness.sync();
+    let start = |harness: &mut Harness| {
+        harness.plugins.tasks(
+            harness.now_ms,
+            &PluginTaskInput {
+                graph: &harness.graph,
+                grouping: &harness.view.settings.grouping,
+                visible: &[id(1)],
+            },
+        )
+    };
+    // The description is answered; the group and decorate calls are still running when the
+    // provider goes away.
+    for task in start(&mut harness) {
+        let completion = block_on(run_task(&harness.host, task, harness.plugins.limits()));
+        harness
+            .plugins
+            .complete(completion, harness.now_ms, &mut harness.graph);
+    }
+    let late: Vec<_> = start(&mut harness)
+        .into_iter()
+        .filter(|task| matches!(task, PluginTask::Group { .. } | PluginTask::Decorate { .. }))
+        .map(|task| block_on(run_task(&harness.host, task, harness.plugins.limits())))
+        .collect();
+    assert_eq!(late.len(), 2);
+    assert!(late.iter().all(|completion| completion.result.is_ok()));
+    harness.host.disable(PLUGIN);
+    harness.sync();
+    for relist in [false, true] {
+        if relist {
+            harness.host.enable(PLUGIN, relisted.clone());
+            harness.sync();
+        }
+        let revision = harness.plugins.revision();
+        for completion in late.clone() {
+            harness
+                .plugins
+                .complete(completion, harness.now_ms, &mut harness.graph);
+        }
+        assert!(harness.plugins.decorations(id(1)).is_empty());
+        assert_eq!(
+            harness.layout().nodes[&NodeId::Session(id(1))].frame,
+            FrameId::Root
+        );
+        assert_eq!(harness.plugins.revision(), revision);
+    }
+}
+
+#[test]
 fn invalid_descriptions_and_failures_back_off_without_contributions() {
     let mut invalid = contributions();
     invalid.groupers.push(invalid.groupers[0].clone());

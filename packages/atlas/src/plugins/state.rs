@@ -689,10 +689,13 @@ impl AtlasPlugins {
     }
 
     /// Apply a finished task. Node results are validated against the provider's description,
-    /// bounded, and written into `graph`.
+    /// bounded, and written into `graph`. A task no longer in flight (its provider was removed
+    /// meanwhile) is ignored, also when the provider is listed again.
     pub fn complete(&mut self, completion: PluginCompletion, now_ms: u64, graph: &mut WorldGraph) {
         let PluginCompletion { task, result } = completion;
-        self.in_flight.remove(&task.key());
+        if !self.in_flight.remove(&task.key()) {
+            return;
+        }
         let result = match result {
             Ok(outcome) => outcome,
             Err(error) => {
