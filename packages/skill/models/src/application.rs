@@ -15,10 +15,19 @@ pub struct SkillApplicationFailure {
 /// Session activation and invocation remain session-owned operations.
 pub trait SkillApplication: Sync {
     /// Read the current skill inventory and discovery diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the owning application cannot serve the request.
     fn list_skills(
         &self,
     ) -> impl Future<Output = Result<crate::SkillList, SkillApplicationFailure>> + Send;
     /// Describe one known skill, rejecting disabled or missing registries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the owning application cannot serve the request, skills are
+    /// disabled, or the skill is unknown, disabled, or cannot be loaded.
     fn describe_skill(
         &self,
         skill_id: crate::SkillId,

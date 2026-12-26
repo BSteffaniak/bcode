@@ -4,7 +4,8 @@
 
 //! Shared skill models for Bcode.
 //!
-//! This crate intentionally contains only leaf data types for the skill domain.
+//! This crate contains leaf data types for the skill domain and the
+//! [`application::SkillApplication`] discovery trait.
 
 pub mod application;
 
@@ -42,6 +43,11 @@ impl Display for SkillId {
 impl FromStr for SkillId {
     type Err = SkillError;
 
+    /// Parse a skill ID, keeping any surrounding whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SkillError::InvalidSkillId`] when `value` is empty or only whitespace.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if value.trim().is_empty() {
             Err(SkillError::InvalidSkillId(value.to_string()))
@@ -55,11 +61,11 @@ impl FromStr for SkillId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillSourceKind {
-    /// Repository-local `.bcode/skills` source.
+    /// Repository-local source such as `.bcode/skills` or `skills`.
     Repository,
     /// Compatibility source such as `.claude/skills`.
     Compatibility,
-    /// User-level configuration directory source.
+    /// User-level configuration or state directory source.
     User,
     /// Explicitly configured path source.
     Configured,
@@ -74,16 +80,20 @@ pub enum SkillSourceKind {
 pub struct SkillSource {
     pub kind: SkillSourceKind,
     pub label: String,
+    /// The skill's directory or Markdown file, when known.
     #[serde(default)]
     pub path: Option<String>,
+    /// Rank among sources; the lower value wins when skill IDs collide.
     pub precedence: u16,
 }
 
-/// Activation metadata used for suggestions and auto-activation.
+/// Activation metadata declared by a skill.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillActivation {
+    /// Words or phrases that cause the skill to be suggested when a prompt contains them.
     #[serde(default)]
     pub keywords: Vec<String>,
+    /// Declared file patterns. Bcode does not currently match files against them.
     #[serde(default)]
     pub file_patterns: Vec<String>,
 }
@@ -95,6 +105,7 @@ pub struct SkillPermissionHints {
     pub tools: Vec<String>,
     #[serde(default)]
     pub categories: Vec<String>,
+    /// The entries of `tools` as references not yet matched to available tools.
     #[serde(default)]
     pub unresolved_tools: Vec<UnresolvedToolReference>,
 }
@@ -114,7 +125,8 @@ pub struct SkillPermissionPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillPermissionMode {
-    /// Use configured global/per-skill defaults.
+    /// The default: no opinion if the policy declares no tools or categories, otherwise ask
+    /// before undeclared tool use.
     #[default]
     Inherit,
     /// Enforce declared skill permissions.
@@ -123,7 +135,8 @@ pub enum SkillPermissionMode {
     Ask,
     /// Warn but continue when undeclared tools are requested.
     Warn,
-    /// Block undeclared tool use and do not allow user override unless config explicitly permits it.
+    /// Deny undeclared tool use without asking. A policy with unknown or ambiguous tool
+    /// references asks instead.
     Strict,
     /// Disable skill permission enforcement for this skill.
     Disabled,
@@ -189,8 +202,12 @@ pub enum SkillToolPolicyOutcome {
 /// Canonical model policy requested by a skill.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillModelPolicy {
+    /// Model to use if there is no `required` one and the session is still on its default
+    /// model selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred: Option<SkillModelRequest>,
+    /// Model to switch to whatever the current selection is. Host configuration decides what
+    /// happens if it cannot be resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required: Option<SkillModelRequest>,
     /// Skill-wide thinking effort, including skills that do not select a model.
@@ -211,9 +228,12 @@ pub struct SkillModelRequest {
 /// Skill-requested thinking/reasoning effort.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillThinkingEffort {
+    /// The effort as written in the skill.
     pub source_label: String,
+    /// Set when the written value is a recognized provider-independent level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalized_level: Option<GenericThinkingEffort>,
+    /// An unrecognized written value, to be passed to the provider as is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_value: Option<String>,
 }
@@ -242,6 +262,7 @@ pub struct SkillSummary {
     pub activation: SkillActivation,
     #[serde(default)]
     pub diagnostics: Vec<SkillDiagnostic>,
+    /// Keeps the skill out of the catalog advertised to the model.
     #[serde(default)]
     pub disable_model_invocation: bool,
 }
@@ -250,6 +271,7 @@ pub struct SkillSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillManifest {
     pub summary: SkillSummary,
+    /// Declared permissions for information; enforcement uses `permission_policy`.
     #[serde(default)]
     pub permissions: SkillPermissionHints,
     #[serde(default)]
@@ -257,6 +279,7 @@ pub struct SkillManifest {
     #[serde(default)]
     pub model_policy: SkillModelPolicy,
     pub instructions: String,
+    /// Additional key-value metadata. The `SKILL.md` parser leaves it empty.
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
 }
@@ -301,13 +324,15 @@ pub struct SkillContextRequest {
     pub max_bytes: Option<usize>,
 }
 
-/// Bounded skill context for model prompt injection.
+/// Skill context for model prompt injection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillContextResponse {
     pub skill_id: SkillId,
     pub context: String,
     pub source: SkillSource,
+    /// Length of `context` in bytes.
     pub bytes_loaded: usize,
+    /// Whether `context` reached its byte budget, and so may have been cut short.
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_policy: Option<SkillModelPolicy>,
