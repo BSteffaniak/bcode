@@ -25,6 +25,8 @@ pub mod path_search;
 #[cfg(feature = "native")]
 mod replacement;
 #[cfg(feature = "native")]
+mod text_search;
+#[cfg(feature = "native")]
 mod write_receipt;
 // Include preserves the native implementation's private root module paths.
 #[cfg(feature = "native")]
