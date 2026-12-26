@@ -66,7 +66,7 @@ pub type Spawned = (Box<dyn TerminalChild>, Box<dyn Read + Send>);
 pub struct TerminalSpawn<'a> {
     pub program: &'a str,
     pub args: &'a [String],
-    /// Working directory; the home directory when `None`.
+    /// Working directory; when `None`, the home directory (on Windows this process's own).
     pub cwd: Option<&'a Path>,
     /// Inherited environment variables the process must not see.
     pub remove_env: Vec<&'a str>,

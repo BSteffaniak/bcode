@@ -149,7 +149,8 @@ pub struct CommandPresentationPolicy {
     pub max_source_bytes: usize,
     /// Most embedded programs presented; the visual adapter rejects a limit above 128.
     pub max_regions: usize,
-    /// Deepest nesting of embedded programs; the visual adapter rejects a limit above 8.
+    /// Deepest nesting of programs, counting the command itself as one; the visual adapter rejects
+    /// a limit above 8.
     pub max_depth: usize,
 }
 impl Default for CommandPresentationPolicy {
