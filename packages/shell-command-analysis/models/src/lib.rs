@@ -37,7 +37,10 @@ pub enum ShellDialect {
     Posix,
 }
 
-/// Half-open UTF-8 byte range in the original shell source.
+/// Half-open UTF-8 byte range in shell source.
+///
+/// Ranges extracted from inside a command substitution are relative to that substitution's script,
+/// not to the original source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellSourceSpan {
     /// Inclusive start byte offset.
@@ -67,6 +70,9 @@ impl ShellSourceSpan {
 }
 
 /// Bounded resource limits applied to one analysis request.
+///
+/// The node, command and redirection counts start afresh in each command substitution's script, so
+/// they do not bound the totals for the whole request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellAnalysisLimits {
     /// Maximum source length in bytes.
@@ -75,7 +81,7 @@ pub struct ShellAnalysisLimits {
     pub max_nodes: u32,
     /// Maximum shell syntax nesting depth.
     pub max_nesting_depth: u16,
-    /// Maximum nested substitutions traversed.
+    /// Maximum nesting depth of command substitutions traversed; not a total count.
     pub max_substitutions: u16,
     /// Maximum executable commands extracted.
     pub max_commands: u32,
@@ -133,7 +139,7 @@ pub struct ShellCommandId(pub u32);
 pub enum ShellCommandRelation {
     /// Top-level command.
     Root,
-    /// Child of a grouped command or control-flow construct.
+    /// Child of a grouped command or control-flow construct, including one inside a substitution.
     Nested,
     /// Command contained in a command substitution.
     CommandSubstitution,
@@ -235,22 +241,27 @@ pub struct ShellPipelinePosition {
     pub index: u16,
     /// Number of commands in the pipeline.
     pub count: u16,
-    /// Whether pipeline output is negated with `!`.
+    /// Whether the pipeline's exit status is negated with `!`.
     pub negated: bool,
 }
 
 /// Control-flow and nesting context for an executable command.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellCommandContext {
-    /// Pipeline membership, when present.
+    /// Position of a command that is itself a member of a pipeline of two or more commands. Absent
+    /// for commands inside a group or compound command that is such a member.
     pub pipeline: Option<ShellPipelinePosition>,
-    /// Whether execution occurs in a conditional position or branch.
+    /// Whether the command is in an `&&`/`||` list, a pipeline of several commands, or an `if`,
+    /// `case`, `while` or `until` construct. This includes parts that always run.
     pub conditional: bool,
-    /// Whether execution is asynchronous via `&`.
+    /// Whether the innermost list item holding the command ends in `&`. A group or compound command
+    /// run with `&` does not pass this on to the commands inside it.
     pub background: bool,
-    /// Number of enclosing loops.
+    /// Number of enclosing loops, counted from the start of the innermost process substitution if
+    /// there is one.
     pub loop_depth: u16,
-    /// Number of enclosing command/process substitutions.
+    /// Number of enclosing command/process substitutions. A process substitution restarts the count
+    /// at 1.
     pub substitution_depth: u16,
 }
 
@@ -281,9 +292,12 @@ pub struct ShellCommandMatchCandidate {
 /// One independently executable shell command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellCommand {
-    /// Stable identifier within this analysis result.
+    /// Stable identifier within this analysis result. Not unique around process substitutions: a
+    /// command inside one can have the same value as the command containing it.
     pub id: ShellCommandId,
-    /// Parent command when this command is nested inside another command's word or script.
+    /// Parent command when this command is nested inside another command's word or script. Commands
+    /// from substitutions nested within a command substitution all name the command containing the
+    /// outermost one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<ShellCommandId>,
     /// Relationship to the parent syntax node.
@@ -294,10 +308,11 @@ pub struct ShellCommand {
     pub source: String,
     /// Executable word.
     pub executable: ShellWord,
-    /// Argument words, excluding assignment prefixes and redirections.
+    /// Argument words, excluding assignments, redirections and process substitutions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<ShellWord>,
-    /// Environment/variable assignments preceding the executable.
+    /// Environment/variable assignments preceding the executable, and any words after it that the
+    /// parser classifies as assignments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<ShellAssignment>,
     /// Execution context.
@@ -336,7 +351,8 @@ pub struct ShellFileDescriptor(pub u16);
 /// One syntax-derived shell redirection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellRedirection {
-    /// Command that owns this redirection, when applicable.
+    /// Command that owns this redirection, when applicable. Inside a command substitution, this is
+    /// numbered within that substitution's script and may not match the owner's [`ShellCommand::id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_id: Option<ShellCommandId>,
     /// Redirection behavior.
@@ -344,12 +360,14 @@ pub struct ShellRedirection {
     /// Explicit source descriptor, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_fd: Option<ShellFileDescriptor>,
-    /// Target word or descriptor spelling.
+    /// Target word or descriptor spelling; for a here-document, the delimiter.
     pub target: ShellWord,
-    /// Statically resolved path, when the target is a path and fully literal.
+    /// The target's value when it is fully literal. This is not always a path: it is also set for
+    /// descriptor duplication and for here-documents (the delimiter). Absent for here-strings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_path: Option<String>,
-    /// Exact source range for the complete redirection.
+    /// Source range ending where the target ends, with its start found by scanning back over the
+    /// operator and descriptor. It does not include a here-document body.
     pub span: ShellSourceSpan,
 }
 
@@ -392,18 +410,20 @@ pub enum ShellAnalysisLimitKind {
     Redirections,
 }
 
-/// Whether analysis covered every execution-capable construct.
+/// Whether the analyzer recorded a gap in its coverage of execution-capable constructs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ShellAnalysisCompleteness {
-    /// Every execution-capable construct was traversed.
+    /// No gap was recorded. This does not prove that every substitution was traversed: the analyzer
+    /// does not look for them in redirection targets, here-document bodies, array assignment values,
+    /// `for` word lists, or `case` subjects and patterns.
     Complete,
     /// Analysis produced useful facts but cannot authorize automatically.
     Incomplete { reasons: Vec<ShellIncompleteReason> },
 }
 
 impl ShellAnalysisCompleteness {
-    /// Return whether complete traversal was proven.
+    /// Return whether this is [`Self::Complete`]; see that variant for what it does not prove.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         matches!(self, Self::Complete)
@@ -431,9 +451,10 @@ pub struct ShellAnalysis {
     pub dialect: ShellDialect,
     /// Exact original source.
     pub source: String,
-    /// Extracted executable leaves in source traversal order.
+    /// Extracted executable leaves in traversal order: those from a command substitution follow the
+    /// command containing it, and those from a process substitution argument precede it.
     pub commands: Vec<ShellCommand>,
-    /// Extracted redirections in source traversal order.
+    /// Extracted redirections in traversal order, which can differ from source order.
     pub redirections: Vec<ShellRedirection>,
     /// Traversal completeness.
     pub completeness: ShellAnalysisCompleteness,
@@ -455,7 +476,8 @@ pub enum ShellAnalysisErrorKind {
     SourceLimitExceeded,
     /// Shell source is syntactically invalid.
     Syntax,
-    /// Parser failed without a safely usable partial result.
+    /// Parser failed without a safely usable partial result, or the analyzer rejected an unsupported
+    /// or too deeply nested expansion.
     Parser,
 }
 
