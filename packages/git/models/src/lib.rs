@@ -346,7 +346,8 @@ pub enum DiffLineKind {
 pub struct DiffLine {
     /// Line kind.
     pub kind: DiffLineKind,
-    /// Old-side line number, absent for added lines.
+    /// Old-side line number, absent for added lines and, in a combined diff, for removed lines
+    /// that the first parent lacks.
     pub old_line: Option<u32>,
     /// New-side line number, absent for removed lines.
     pub new_line: Option<u32>,
