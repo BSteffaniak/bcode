@@ -44,13 +44,38 @@ On Windows with the MSVC toolchain:
 
 The first interactive launch offers a quick connection choice. When a supported provider key is detected, Bcode shows its source, a recommended coding model, and billing guidance; one confirmation remembers the choice and opens the composer. You can instead sign in with a supported subscription, enter an API key, or open Advanced setup.
 
-Bcode remembers nonsecret connection and model references in `<resolved state root>/startup.toml`, not in `bcode.toml`. Environment-backed connections require the selected variable to remain available on future launches; Bcode does not copy that key into the state file. Entered credentials and subscription tokens use the authentication backend. Explicit configuration, model profiles, and request overrides remain authoritative over remembered defaults. The remembered choice is state, not configuration, so it also works when configuration is read-only (for example managed by Nix). A session keeps the choice it started with: re-running onboarding changes new sessions, and daemon restart recovery replays the session's recorded choice without reading `startup.toml` again.
+Bcode remembers nonsecret connection and model references in `<resolved state root>/startup.toml`, not in `bcode.toml`. Environment-backed connections require the selected variable to remain available on future launches; Bcode does not copy that key into the state file. Entered credentials and subscription tokens use the authentication backend. Explicit configuration, model profiles, and request overrides remain authoritative over remembered defaults. The remembered choice is state, not configuration, so it also works when configuration is read-only; see [Read-only configuration](#read-only-configuration). A session keeps the choice it started with: re-running onboarding changes new sessions, and daemon restart recovery replays the session's recorded choice without reading `startup.toml` again.
 
 Healthy returning launches skip setup. Missing selected credentials, disabled providers, and locally known unsupported models produce targeted connection guidance rather than silently choosing another account. Detection and local catalog checks are not proof of remote authentication or credit. Providers without a bundled offline recommendation require explicit model selection in Advanced setup.
 
 Advanced setup remains available through `bcode --onboard` or `bcode onboard`. Permissions, optional session imports, and plugin customization are not prerequisites for the first prompt. Automation and noninteractive invocations do not open the quick chooser.
 
 Running `bcode` after setup opens the TUI. The client starts a matching local daemon automatically when needed; normal use does not require a separate server command.
+
+## Read-only configuration
+
+`bcode login openai`, `bcode login xai`, `bcode provider configure bedrock` and the setup plan ("Apply setup plan?") write the account and the model into `bcode.toml`. When that file is read-only, for example because Nix or Home Manager generates it, it stays as it is and Bcode uses its state directory:
+
+* The account goes to the runtime account registry, `<resolved state root>/auth/subscriptions.json`. It holds no secrets; credentials stay in the vault or in the AWS credential chain.
+* The model and account to start with go to `<resolved state root>/startup.toml`, the same choice that the first launch remembers. A new choice replaces the one before.
+
+`bcode auth login PROVIDER` saves the account in the same registry. It also selects the account, but only when nothing else selects a model; otherwise it prints what does.
+
+New sessions use the choice at once. The command prints both places and the `bcode.toml` lines that declare the same, to copy into the configuration that generates the file. Once they are there, the configuration decides and the saved choice is no longer used.
+
+What the configuration declares always wins over the saved choice, and so do environment variables such as `BCODE_MODEL_PROVIDER` or a detected provider key. A startup preference from `/model-defaults` other than the remembered default also decides before it. The command then says that the choice is not in effect and what is used instead.
+
+An account that the configuration declares keeps its settings too. `bcode provider configure bedrock --aws-profile NAME` therefore saves nothing when the declared account has another AWS profile, and prints the lines to change.
+
+A configuration that selects a context uses only the accounts it declares. The commands save no choice in this case and show the lines to add.
+
+`bcode auth status` and the setup screen (`bcode onboard`) tell where the selection in effect comes from. After signing out, the account stays selected; `bcode login` again with the same provider uses the same account and keeps its model unless `--model` names another. `bcode provider configure bedrock` keeps the AWS profile, region and endpoint that were saved for the same `--profile` when they are left out.
+
+Without `--aws-profile`, a Bedrock account uses the default AWS credential chain of the Bcode daemon: its environment, the default AWS profile or the role of the machine. Bcode does not check beforehand that the chain finds credentials.
+
+A Bedrock choice with a region, an endpoint or several models cannot be read by a Bcode older than this feature: it reports the file as unsupported and does not start a session with it. Delete `<resolved state root>/startup.toml` before going back to an older version. If `/model-defaults` recorded such a choice, delete `<resolved state root>/selection/preferences.json` as well. Other choices stay readable. If one of these files is damaged, `bcode auth status` names it.
+
+A file that `BCODE_CONFIG` names counts as the user configuration: when it selects no model, the saved choice applies.
 
 ## Choose a provider
 
