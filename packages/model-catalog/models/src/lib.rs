@@ -27,9 +27,11 @@ pub struct ModelCatalogDiagnostics {
     pub remote_revision: Option<String>,
     /// Whether remote catalog access is enabled.
     pub remote_enabled: bool,
-    /// Normalized cache availability status.
+    /// Normalized cache availability status: `disabled`, `missing`, `fresh`, `stale`, `expired`
+    /// or `corrupt`. Determined at startup; a successful refresh changes it to `fresh`.
     pub cache_state: String,
-    /// Age of the cached catalog in seconds, when known.
+    /// Age in seconds of the cached catalog as of startup, when known. A successful refresh resets
+    /// it to zero; it does not otherwise advance.
     pub cache_age_seconds: Option<u64>,
     /// Whether a refresh is currently running.
     pub refresh_in_progress: bool,
@@ -89,10 +91,12 @@ pub struct ProviderCatalog {
     /// Default Codex/subscription model id.
     #[serde(default)]
     pub default_codex_model_id: Option<String>,
-    /// Bundled fallback model ids for providers without a live model-list API.
+    /// Fallback model ids in preference order, considered when choosing a recommended model.
+    /// Remote catalog overlays append ids to the bundled list.
     #[serde(default)]
     pub fallback_model_ids: Vec<String>,
-    /// Provider defaults used for discovered models without exact catalog metadata.
+    /// Provider-wide default metadata. Catalog enrichment currently applies only
+    /// `max_image_input_base64_bytes`, to discovered models that still lack that limit.
     #[serde(default)]
     pub defaults: Option<ModelCatalogDefaults>,
     /// Descriptive provider error-handling metadata.
@@ -147,7 +151,8 @@ pub struct RecoverableErrorPatternScope {
 /// Error match conditions for a recoverable error pattern.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverableErrorPatternMatch {
-    /// Provider error category to match.
+    /// Provider error category to match, in `snake_case` such as `rate_limit`. An unrecognized
+    /// name is ignored, which drops this condition.
     #[serde(default)]
     pub category: Option<String>,
     /// Provider error code to match exactly.
@@ -167,7 +172,10 @@ pub struct RecoverableErrorPatternMatch {
     pub provider_message_contains: Option<String>,
 }
 
-/// Default metadata for provider-discovered models without exact catalog entries.
+/// Provider-wide default model metadata.
+///
+/// Catalog enrichment currently applies only `max_image_input_base64_bytes`, to any discovered
+/// model that still lacks that limit, whether or not it has a catalog entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCatalogDefaults {
     /// Default context window in tokens.
@@ -212,7 +220,8 @@ pub struct ModelCatalogEntry {
     pub model_id: String,
     /// Human-readable model name.
     pub display_name: String,
-    /// Supported aliases; exact model ids or glob-like patterns ending in `*`.
+    /// Supported aliases; exact model ids, prefix patterns (`prefix*`) or substring patterns
+    /// (`*text*`).
     #[serde(default)]
     pub aliases: BTreeSet<String>,
     /// Provider/public availability status.
@@ -255,9 +264,9 @@ pub struct ModelCatalogEntry {
     pub reasoning: Option<CatalogReasoning>,
     /// Provider API surface required to invoke this model.
     ///
-    /// Some providers serve newer models only through a surface an integration cannot drive. When
-    /// a model requires an unsupported surface, discovery marks it unsupported rather than
-    /// offering it and failing at request time.
+    /// Some providers serve newer models only through particular surfaces. Catalog enrichment
+    /// records the surface on the resolved model so requests can be routed to it; declaring one
+    /// does not by itself mark the model unsupported.
     #[serde(default)]
     pub api_surface: Option<CatalogApiSurface>,
     /// Provider-native extended-thinking control shape, when reasoning is supported.
@@ -296,7 +305,8 @@ pub struct ModelDeployment {
     /// Maximum output tokens exposed by this deployment.
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
-    /// Deployment-specific capability overrides. Empty means use model-level capabilities.
+    /// Deployment-specific capabilities, applied on top of the model-level ones. A `false` boolean
+    /// flag does not remove a model-level capability.
     #[serde(default)]
     pub capabilities: CatalogCapabilities,
     /// Deployment-specific reasoning metadata.
@@ -341,6 +351,10 @@ impl ModelSupportTarget {
     }
 
     /// Return true when this target is compatible with the requested active target.
+    ///
+    /// The check is directional, with `self` as the declared target: provider, authentication mode
+    /// and API surface must be equal, and an absent or `provider_native` integration on `self`
+    /// accepts any requested integration.
     #[must_use]
     pub fn matches(&self, target: &Self) -> bool {
         self.provider == target.provider
@@ -447,6 +461,7 @@ pub struct CatalogPricingRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogPricingBucket {
+    /// Input tokens neither read from nor written to the prompt cache.
     Input,
     CacheReadInput,
     CacheWriteInput,

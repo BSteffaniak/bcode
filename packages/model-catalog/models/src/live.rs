@@ -94,7 +94,7 @@ pub struct LiveModelMetadata {
     /// Last time this model was seen in a provider snapshot.
     #[serde(default)]
     pub last_seen_at: Option<String>,
-    /// Live snapshot/provider source label.
+    /// Live snapshot/provider source label. A `remote_` prefix marks data from a remote overlay.
     #[serde(default)]
     pub source: Option<String>,
 }
