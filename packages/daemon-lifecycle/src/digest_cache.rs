@@ -256,18 +256,26 @@ fn sha256_from_start(file: &mut fs::File, path: &Path) -> Result<String, DaemonL
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Whether this process is a Cargo test harness: its executable sits in a target profile's
-/// `deps` directory, where Cargo builds unit and integration test binaries.
+/// Whether this process is a Cargo test harness: its executable sits where Cargo builds unit and
+/// integration test binaries.
 fn cargo_test_harness() -> bool {
     static HARNESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HARNESS.get_or_init(|| {
-        std::env::current_exe().is_ok_and(|executable| {
-            executable
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == "deps")
-        })
+        std::env::current_exe().is_ok_and(|executable| is_cargo_build_output(&executable))
     })
+}
+
+/// Whether `executable` is in a target profile's `deps` directory or, in the newer layout of
+/// Cargo's build directory, in its `build/<package>/<hash>/out`.
+fn is_cargo_build_output(executable: &Path) -> bool {
+    let named = |level: usize, expected: &str| {
+        executable
+            .ancestors()
+            .nth(level)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == expected)
+    };
+    named(1, "deps") || (named(1, "out") && named(4, "build"))
 }
 
 /// The persistent cache under `state_dir`, unless that would be the user's real state.
@@ -373,6 +381,18 @@ mod tests {
 
     /// Test binaries derive their artifact identity through this cache: they must never
     /// write the user's real state directory.
+    #[test]
+    fn test_binaries_are_recognized_in_both_cargo_layouts() {
+        let recognized = |path: &str| super::is_cargo_build_output(std::path::Path::new(path));
+        assert!(recognized("/work/target/debug/deps/bcode_ipc-0123"));
+        assert!(recognized(
+            "/work/target/debug/build/bcode_ipc/0123/out/bcode_ipc-0123"
+        ));
+        assert!(!recognized("/work/target/debug/bcode"));
+        assert!(!recognized("/usr/bin/bcode"));
+        assert!(!recognized("/opt/out/bcode"));
+    }
+
     #[test]
     fn a_test_harness_never_caches_in_the_implicit_state_directory() {
         assert!(super::cargo_test_harness());

@@ -2347,7 +2347,10 @@ mod tests {
     }
 
     #[test]
-    fn failed_apply_does_not_modify_original_file() {
+    fn failed_apply_does_not_modify_original_file_when_nvim_is_available() {
+        if !nvim_available() {
+            return;
+        }
         let file = NamedTempFile::new().expect("temp file");
         fs::write(file.path(), "foo").expect("write original");
         let error = run_vim_edit(VimEditRequest {

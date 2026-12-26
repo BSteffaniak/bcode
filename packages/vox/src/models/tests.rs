@@ -17,6 +17,15 @@ fn fixture() -> ModelEntry {
     model
 }
 
+/// Model storage refuses to live below a directory that others can write to, which the mode of
+/// a plain temporary directory allows under some umasks.
+fn private_directory() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 fn root(temp: &tempfile::TempDir) -> PathBuf {
     temp.path().join("vox/models")
 }
@@ -93,7 +102,7 @@ fn roots_are_absolute_and_resolution_has_no_environment_mutations() {
 
 #[test]
 fn listing_missing_directory_is_bounded_and_nonmutating() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let listed = list_at(&root).unwrap();
     assert_eq!(listed.len(), catalog().len());
@@ -107,7 +116,7 @@ fn listing_missing_directory_is_bounded_and_nonmutating() {
 
 #[test]
 fn listing_distinguishes_missing_regular_wrong_size_and_symlink_without_hashing() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let models = catalog();
     let directory = storage::Directory::open(&root, true).unwrap();
@@ -133,7 +142,7 @@ fn listing_distinguishes_missing_regular_wrong_size_and_symlink_without_hashing(
 
 #[test]
 fn install_is_private_verified_and_reused_without_fetching() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     let path = write_fixture(&root, &model, BYTES).unwrap();
@@ -156,7 +165,7 @@ fn install_is_private_verified_and_reused_without_fetching() {
 
 #[test]
 fn verification_rejects_bad_magic_hash_truncation_and_trailing_data() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     let path = write_fixture(&root, &model, BYTES).unwrap();
@@ -186,7 +195,7 @@ fn verification_rejects_bad_magic_hash_truncation_and_trailing_data() {
 
 #[test]
 fn failed_download_does_not_publish_and_cleans_only_its_temporary() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     let directory = storage::Directory::open(&root, true).unwrap();
@@ -210,7 +219,7 @@ fn failed_download_does_not_publish_and_cleans_only_its_temporary() {
 
 #[test]
 fn digest_failure_does_not_publish() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     let mut bad = BYTES.to_vec();
@@ -221,7 +230,7 @@ fn digest_failure_does_not_publish() {
 
 #[test]
 fn cancellation_before_install_does_not_create_directories() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let cancel = Cancellation::new();
     cancel.cancel();
@@ -234,7 +243,7 @@ fn cancellation_before_install_does_not_create_directories() {
 
 #[test]
 fn cancellation_after_download_prevents_publication_and_cleans_up() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     let cancel = Cancellation::new();
@@ -251,7 +260,7 @@ fn cancellation_after_download_prevents_publication_and_cleans_up() {
 #[test]
 fn cancelled_verification_returns_cancelled_without_reading() {
     let model = fixture();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let path = write_fixture(&root, &model, BYTES).unwrap();
     let cancel = Cancellation::new();
@@ -312,7 +321,7 @@ fn cancellation_during_read_prevents_the_next_write() {
 
 #[test]
 fn storage_rejects_leaf_symlink_and_does_not_remove_its_target() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     storage::Directory::open(&root, true).unwrap();
@@ -333,13 +342,13 @@ fn storage_rejects_leaf_symlink_and_does_not_remove_its_target() {
 
 #[test]
 fn storage_rejects_ancestor_symlinks_and_insecure_directories() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let outside = temp.path().join("outside");
     fs::create_dir(&outside).unwrap();
     symlink(&outside, temp.path().join("vox")).unwrap();
     assert!(storage::Directory::open(&root(&temp), true).is_err());
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-    let other = tempfile::tempdir().unwrap();
+    let other = private_directory();
     let root = root(&other);
     storage::Directory::open(&root, true).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
@@ -348,7 +357,7 @@ fn storage_rejects_ancestor_symlinks_and_insecure_directories() {
 
 #[test]
 fn storage_rejects_hardlinks_and_directories_instead_of_removing_them() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     let path = write_fixture(&root, &model, BYTES).unwrap();
@@ -365,7 +374,7 @@ fn storage_rejects_hardlinks_and_directories_instead_of_removing_them() {
 
 #[test]
 fn concurrent_operations_are_busy_and_publication_never_clobbers() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     let directory = storage::Directory::open(&root, true).unwrap();
@@ -387,7 +396,7 @@ fn concurrent_operations_are_busy_and_publication_never_clobbers() {
 
 #[test]
 fn removal_is_exact_and_idempotent_including_a_missing_root() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let model = fixture();
     remove_at(&root, &model).unwrap();
@@ -403,7 +412,7 @@ fn removal_is_exact_and_idempotent_including_a_missing_root() {
 
 #[test]
 fn directory_handles_remain_confined_after_path_replacement() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_directory();
     let root = root(&temp);
     let directory = storage::Directory::open(&root, true).unwrap();
     let moved = temp.path().join("moved-models");

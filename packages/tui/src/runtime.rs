@@ -1528,7 +1528,11 @@ mod managed_reattach_tests {
     /// credentials, so the probe can bind the default daemon endpoint.
     #[cfg(unix)]
     fn run_isolated_probe(probe: &str) {
-        let root = tempfile::tempdir().unwrap();
+        // Strict IPC refuses a socket below a directory that others can write to.
+        let root = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let sockets = root.path().join("ipc");
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
             .create(&sockets)

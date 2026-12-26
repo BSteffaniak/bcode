@@ -10,7 +10,8 @@ threads-required = "num-test-threads"
 # Tests must never write into the user's real Bcode state. This gives every test a disposable
 # BCODE_STATE_DIR under the target directory and marks the user's state directories forbidden:
 # debug builds panic when a state directory resolves inside one, so a test that escapes the
-# isolation fails loudly (see scripts/nextest-isolate-user-state.py).
+# isolation fails loudly (see scripts/nextest-isolate-user-state.py). The same script gives the run
+# a private TMPDIR, which is removed when nextest ends, also when it is stopped.
 [scripts.setup.isolate-user-state]
 command = "python3 scripts/nextest-isolate-user-state.py"
 

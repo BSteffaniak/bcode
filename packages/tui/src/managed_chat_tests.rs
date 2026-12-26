@@ -7,7 +7,11 @@ fn managed_attach_and_composer_do_not_materialize_unrelated_credentials() {
     if std::env::var_os(PROBE).is_some() {
         return;
     }
-    let directory = tempfile::tempdir().unwrap();
+    // Strict IPC refuses a socket below a directory that others can write to.
+    let directory = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let root = directory.path().to_path_buf();
     // Socket custody must be private from creation, independent of tempfile's
     // parent mode and the process umask. Never repair permissions on an existing path.

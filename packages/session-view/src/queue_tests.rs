@@ -38,8 +38,11 @@ fn private_queue_ipc_fixture() -> (
     bcode_ipc::LocalIpcListener,
 ) {
     // Keep the Unix socket path short and resolve aliases such as macOS /tmp.
-    let socket = tempfile::tempdir_in("/tmp").unwrap();
-    // Let strict IPC create its own private parent instead of trusting tempfile's mode.
+    // Strict IPC refuses a socket below a directory that others can write to.
+    let socket = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
     let endpoint = bcode_ipc::IpcEndpoint::unix_socket(
         socket
             .path()

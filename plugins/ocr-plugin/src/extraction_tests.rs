@@ -178,15 +178,17 @@ mod processes {
         wait_for(|| std::fs::read_to_string(&pid).ok())
     }
 
+    /// A killed process counts as ended before its parent, this process, has reaped it.
     fn assert_ends(pid: &str) {
         wait_for(|| {
-            let alive = std::process::Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(Stdio::null())
-                .status()
-                .expect("kill")
-                .success();
-            (!alive).then_some(())
+            let state = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .expect("ps")
+                .stdout;
+            let state = String::from_utf8_lossy(&state);
+            let state = state.trim();
+            (state.is_empty() || state.starts_with('Z')).then_some(())
         });
     }
 

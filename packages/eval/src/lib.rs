@@ -953,7 +953,19 @@ fn agent_daemon_isolation_mode(variant: &EvalVariant) -> &str {
         .unwrap_or("isolated")
 }
 
+/// The private directory of an isolated daemon's socket, removed when the isolation ends.
+///
+/// Only an empty directory is removed, so a daemon that still runs keeps its socket.
+struct SocketDirectory(PathBuf);
+
+impl Drop for SocketDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 struct AgentDaemonIsolation {
+    _socket_directory: Option<SocketDirectory>,
     _environment: Vec<EnvVarGuard>,
     _state: Option<bcode_config::StateLocationGuard>,
     _config: Option<bcode_config::ConfigOverrideGuard>,
@@ -984,6 +996,7 @@ fn prepare_agent_daemon_isolation(
             )));
         }
         return Ok(AgentDaemonIsolation {
+            _socket_directory: None,
             _environment: Vec::new(),
             _state: None,
             _config: None,
@@ -1043,6 +1056,9 @@ fn prepare_agent_daemon_isolation(
     )
     .map_err(|error| EvalError::Validation(error.to_string()))?;
     Ok(AgentDaemonIsolation {
+        _socket_directory: socket
+            .parent()
+            .map(|directory| SocketDirectory(directory.to_path_buf())),
         _environment: guards,
         _state: Some(bcode_config::push_process_state_location(
             location.primary(),
@@ -5960,12 +5976,16 @@ required = false
     #[cfg(unix)]
     #[test]
     fn isolated_agent_socket_resolves_symlinked_root() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
         // Keep the real socket below the Unix address-length limit independently of TMPDIR.
-        let scratch = tempfile::tempdir_in("/tmp").unwrap();
+        // Strict IPC refuses a socket below a directory that others can write to.
+        let scratch = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         let target = scratch.path().join("target");
-        fs::create_dir(&target).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&target).unwrap();
         let alias = scratch.path().join("alias");
         symlink(&target, &alias).unwrap();
         let variant = Path::new("variant");
@@ -6027,7 +6047,8 @@ required = false
 
     #[test]
     fn isolated_agent_state_overrides_and_restores_explicit_process_selection() {
-        let root = std::env::temp_dir().join(format!("bcode-eval-state-{}", std::process::id()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let outer = root.join("outer");
         fs::create_dir_all(&outer).unwrap();
         let locations = bcode_config::resolve_state_location_set(
