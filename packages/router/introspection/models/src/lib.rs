@@ -113,11 +113,12 @@ pub struct ModelCatalogSnapshot {
 pub struct CatalogModel {
     /// Name by which the provider knows the model.
     pub upstream_model: String,
-    /// Other names for the model.
+    /// Other names for the model. Routing does not match on them.
     #[serde(default)]
     pub aliases: Vec<String>,
     pub fields: ModelMetadataFields,
-    /// Capability data as reported by the provider, without interpretation.
+    /// Capability data as reported by the provider, without interpretation. The
+    /// built-in adapters leave it empty.
     #[serde(default)]
     pub raw_capabilities: BTreeMap<String, String>,
     /// Uninterpreted provider data about the model. The built-in adapters store
@@ -191,6 +192,7 @@ pub struct AccountSnapshot {
 pub enum AccountStatus {
     Available,
     Exhausted,
+    /// Does not by itself exclude the provider from routing.
     Disabled,
     #[default]
     Unknown,
@@ -202,6 +204,7 @@ pub struct ResourcePool {
     /// Pool identifier. A configured pool is merged with a fetched or cached
     /// pool of the same provider that has this identifier.
     pub id: String,
+    /// Descriptive only; `applies_to` determines which models the pool affects.
     pub scope: ResourceScope,
     pub kind: ResourceKind,
     pub unit: ResourceUnit,
@@ -215,7 +218,8 @@ pub struct ResourcePool {
     pub refill_at_ms: Option<u64>,
     /// Reset time as Unix time in milliseconds.
     pub reset_at_ms: Option<u64>,
-    /// Expiry time as Unix time in milliseconds.
+    /// Expiry time as Unix time in milliseconds. An expired pool still affects
+    /// routing.
     pub expires_at_ms: Option<u64>,
     pub applies_to: ResourceSelector,
     pub provenance: MetadataProvenance,
@@ -285,7 +289,8 @@ pub struct ResourceSelector {
     /// The candidate's upstream model name must be one of these.
     #[serde(default)]
     pub upstream_models: Vec<String>,
-    /// The candidate's configured brouter model ID must be one of these.
+    /// The candidate's brouter model ID must be one of these. Aliases and virtual
+    /// variants have IDs of their own.
     #[serde(default)]
     pub configured_models: Vec<ModelId>,
     /// Attributes that must all match. When matching against request controls,
