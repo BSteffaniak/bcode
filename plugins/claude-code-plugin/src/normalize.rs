@@ -340,7 +340,8 @@ impl Normalizer {
         self.observations_from_kinds(kinds)
     }
     /// What a background task or subagent is doing, from its native task frames: what it is
-    /// (`started: …`) and how it ended (`completed: …`), remembering each task's description.
+    /// (`started a command: …`) and how it ended (`command completed: …`), remembering each
+    /// task's description.
     fn task_status(&mut self, subtype: &str, id: &str, value: &Value) -> String {
         const MAX_TASKS: usize = 256;
         const MAX_TEXT: usize = 200;
