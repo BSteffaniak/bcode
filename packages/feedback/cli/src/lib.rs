@@ -649,6 +649,7 @@ async fn run_report_command(client: &BcodeClient, command: FeedbackCommand) -> R
             let reports = feedback::reports(
                 client,
                 &ReportQuery {
+                    id: None,
                     states: states.into_iter().map(Into::into).collect(),
                     session_id: session,
                     limit,

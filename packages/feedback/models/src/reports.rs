@@ -650,6 +650,10 @@ pub struct StoredReport {
     /// Why it is held, while it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_reason: Option<String>,
+    /// Why the last attempt to have the intake agent decide it failed. Kept when the report was
+    /// then filed or held without a decision; gone once a new turn starts or the agent decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// What filing a report did, at once.
@@ -669,6 +673,9 @@ pub struct ReportReceipt {
 /// Filters for listing stored reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportQuery {
+    /// Only this report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<ReportId>,
     /// Any of these states; all when empty.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub states: BTreeSet<ReportState>,
@@ -682,6 +689,7 @@ pub struct ReportQuery {
 impl Default for ReportQuery {
     fn default() -> Self {
         Self {
+            id: None,
             states: BTreeSet::new(),
             session_id: None,
             limit: 25,
@@ -847,6 +855,10 @@ impl LeaseAdjudicationRequest {
     }
 }
 
+/// Start of the idempotency key of a batch's intake turn; the batch key and the generation
+/// follow.
+pub const BATCH_KEY_PREFIX: &str = "feedback-reports:";
+
 /// Reports leased together for one intake turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdjudicationBatch {
@@ -864,7 +876,7 @@ impl AdjudicationBatch {
     /// The idempotency key of this generation's intake turn.
     #[must_use]
     pub fn idempotency_key(&self) -> String {
-        format!("feedback-reports:{}:{}", self.key, self.generation)
+        format!("{BATCH_KEY_PREFIX}{}:{}", self.key, self.generation)
     }
 }
 
@@ -901,7 +913,7 @@ pub struct AdjudicationFailedRequest {
     pub key: String,
     /// The lease holder.
     pub holder: String,
-    /// What went wrong. The store does not record it.
+    /// What went wrong, recorded on the batch's reports.
     pub reason: String,
     /// Retry after a delay; otherwise its undecided reports are filed as new items, subject to
     /// the caps, and its audits are dropped.
@@ -919,6 +931,23 @@ pub struct StartedAdjudication {
     pub turn_id: String,
 }
 
+/// Ask whether reports wait for one generation of a batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdjudicationDeliveryRequest {
+    /// The batch.
+    pub key: String,
+    /// The generation, from 1.
+    pub generation: u32,
+}
+
+/// Reports wait for a generation of a batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdjudicationDelivery {
+    /// The admitted turn; absent while its admission has not been recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}
+
 /// A batch's intake turn ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdjudicationTurnEndedRequest {
@@ -927,9 +956,13 @@ pub struct AdjudicationTurnEndedRequest {
     /// The turn that ended.
     pub turn_id: String,
     /// How it ended. For a batch, undecided reports are delivered again after a failed or
-    /// finished turn, up to [`crate::MAX_TRIAGE_GENERATIONS`] generations. After that, or when
-    /// cancelled, they are filed as new items, subject to the caps, and audits are dropped.
+    /// finished turn, up to [`crate::MAX_TRIAGE_GENERATIONS`] turns. After that, or when
+    /// cancelled, they are filed as new items, subject to the caps, and audits are dropped. A
+    /// turn that never started does not count.
     pub ending: IntakeTurnEnding,
+    /// What happened, recorded on the reports it left undecided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Tokens the turn used, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,

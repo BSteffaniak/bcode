@@ -23,7 +23,7 @@ pub const ALIASES: &str = "feedback_aliases";
 pub const DISTINCT: &str = "feedback_distinct_pairs";
 /// Merges, with what moved so they can be undone.
 pub const MERGES: &str = "feedback_merges";
-/// Running totals for statistics, one row per counter.
+/// Running totals for statistics, and where the settling passes stopped, one row per counter.
 pub const COUNTERS: &str = "feedback_counters";
 
 /// Columns added to `feedback_items`, all nullable.
@@ -39,7 +39,12 @@ const ITEM_COLUMNS: [(&str, DataType); 8] = [
 ];
 
 /// Columns added to this module's tables after they were first created, all nullable.
-const LATER_COLUMNS: [(&str, &str, DataType); 1] = [
+const LATER_COLUMNS: [(&str, &str, DataType); 3] = [
+    // Why the last delivery to the intake agent, or the turn it started, failed.
+    (REPORTS, "last_error", DataType::Text),
+    // Generations that count toward no limit, because their turn never started or they belong
+    // to an earlier review of the report; absent means 0.
+    (REPORTS, "uncounted", DataType::BigInt),
     // Whether the merge added the duplicate link, 0 when a person had linked the items before;
     // absent on older merges, which reads as added.
     (MERGES, "added_link", DataType::BigInt),

@@ -87,6 +87,8 @@ interface feedback {
         turn_id: string,
         /// How it ended.
         ending: intake-turn-ending,
+        /// What happened, recorded on the reports it left undecided.
+        detail: string?,
         /// Tokens the turn used, when known.
         tokens: u64?,
     }
@@ -101,6 +103,9 @@ interface feedback {
         untriaged,
         /// A person cancelled it; delivery is blocked until they ask again.
         cancelled,
+        /// It never started; deliver a new generation after a growing delay. It counts toward
+        /// no limit on turns.
+        not_started,
     }
 
     /// An admitted intake turn with reports it has not decided yet.
@@ -111,6 +116,20 @@ interface feedback {
         session_id: string,
         /// The admitted turn.
         turn_id: string,
+    }
+
+    /// Ask whether reports wait for one generation of a batch.
+    record adjudication-delivery-request {
+        /// The batch.
+        key: string,
+        /// The generation, from 1.
+        generation: u32,
+    }
+
+    /// Reports wait for a generation of a batch.
+    record adjudication-delivery {
+        /// The admitted turn; absent while its admission has not been recorded.
+        turn_id: string?,
     }
 
     /// A leased batch could not be delivered.
@@ -740,6 +759,8 @@ interface feedback {
         @default signals: list<string>,
         /// Why it is held, while it is.
         held_reason: string?,
+        /// Why the last attempt to have the intake agent decide it failed.
+        last_error: string?,
     }
 
     /// Where a report stands.
@@ -837,6 +858,8 @@ interface feedback {
 
     /// Filters for listing stored reports.
     record report-query {
+        /// Only this report.
+        id: report-id?,
         /// Any of these states; all when empty.
         @default states: list<report-state>,
         /// Reports from this session only.
@@ -1260,6 +1283,7 @@ interface feedback {
     command adjudication-started(request: adjudication-started-request) -> unit;
     command adjudication-failed(request: adjudication-failed-request) -> unit;
     command started-adjudications(request: started-triage-query) -> list<started-adjudication>;
+    command adjudication-delivery(request: adjudication-delivery-request) -> adjudication-delivery?;
     command adjudication-turn-ended(request: adjudication-turn-ended-request) -> unit;
     command pending-notices(request: notice-query) -> list<report-notice>;
     command notices-shown(request: notices-shown-request) -> unit;

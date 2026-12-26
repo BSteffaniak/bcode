@@ -335,6 +335,7 @@ impl FeedbackStore {
                     Outcome::New(best) => best.into_iter().collect(),
                 };
                 let shortlist: Vec<_> = shortlist.iter().map(scored_json).collect();
+                let (generation, uncounted) = report.new_review();
                 tx.update(REPORTS)
                     .where_eq("id", int(report.stored.id.0)?)
                     .value("state", ReportState::Pending.as_str())
@@ -343,12 +344,14 @@ impl FeedbackStore {
                     .value("queue", REVIEW)
                     .value("shortlist_json", json(&shortlist)?)
                     .value("batch_key", DatabaseValue::Null)
-                    .value("generation", 1)
+                    .value("generation", int(generation)?)
+                    .value("uncounted", int(uncounted)?)
                     .value("attempts", 0)
                     .value("next_attempt_at_ms", int(now_ms)?)
                     .value("turn_id", DatabaseValue::Null)
                     .value("lease_holder", DatabaseValue::Null)
                     .value("lease_until_ms", DatabaseValue::Null)
+                    .value("last_error", DatabaseValue::Null)
                     .value("notice", DatabaseValue::Null)
                     .execute(&*tx)
                     .await?;

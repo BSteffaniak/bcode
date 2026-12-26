@@ -1,6 +1,6 @@
 use bcode_feedback_models::{Facet, FeedbackId, FeedbackItem, FeedbackStatus, TriageState};
 
-fn item(facets: Vec<Facet>) -> FeedbackItem {
+pub fn item(facets: Vec<Facet>) -> FeedbackItem {
     FeedbackItem {
         id: FeedbackId(7),
         app: "bdata".into(),

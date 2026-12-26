@@ -7,13 +7,15 @@
 //! the intake session deduplicates repeated deliveries of one generation by idempotency key.
 
 use bcode_feedback_models::{
-    Actor, FeedbackChange, FeedbackId, FeedbackItem, IntakeTurnEnding, LeaseDueTriageRequest,
-    LeaseTriageRequest, MAX_FAILED_TRIAGE_TURNS, MAX_TRIAGE_GENERATIONS, RecordForTriageRequest,
-    StartedTriage, StartedTriageQuery, TriageDispatch, TriageDispatchState, TriageFailedRequest,
-    TriageIntent, TriageLease, TriageStartedRequest, TriageState, TriageTurnEndedRequest,
-    bounded_note, validate_batch,
+    Actor, FeedbackChange, FeedbackId, FeedbackItem, FeedbackStatus, IntakeTurnEnding,
+    LeaseDueTriageRequest, LeaseTriageRequest, MAX_FAILED_TRIAGE_TURNS, MAX_TRIAGE_GENERATIONS,
+    RecordForTriageRequest, StartedTriage, StartedTriageQuery, TriageDispatch, TriageDispatchState,
+    TriageFailedRequest, TriageIntent, TriageLease, TriageStartedRequest, TriageState,
+    TriageTurnEndedRequest, bounded_note, validate_batch,
 };
-use switchy_database::query::{FilterableQuery as _, SortDirection};
+use switchy_database::query::{
+    FilterableQuery as _, Or, SortDirection, where_eq, where_lte, where_or,
+};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
 
 use crate::database::block_on;
@@ -38,6 +40,14 @@ pub fn retry_delay_ms(attempts: u32) -> u64 {
         .min(MAX_RETRY_DELAY_MS)
 }
 
+/// Rows whose retry delay has passed, or that have none.
+pub(crate) fn due(now_ms: u64) -> Result<Or, FeedbackStoreError> {
+    Ok(where_or(vec![
+        Box::new(where_eq("next_attempt_at_ms", DatabaseValue::Null)),
+        Box::new(where_lte("next_attempt_at_ms", int(now_ms)?)),
+    ]))
+}
+
 /// One stored request, with the columns models do not expose.
 #[derive(Debug, Clone)]
 struct Request {
@@ -48,6 +58,8 @@ struct Request {
     instructions: Option<String>,
     /// The generation that started the current triage round.
     round_start: u32,
+    /// Generations of the round whose turn never started, which count toward no limit.
+    uncounted: u32,
 }
 
 impl Request {
@@ -114,6 +126,7 @@ impl FeedbackStore {
     /// is delivered.
     ///
     /// # Errors
+    /// [`FeedbackStoreError::Forbidden`] for an item merged into another,
     /// [`FeedbackStoreError::NotFound`] for an unknown id, or a database error.
     pub fn request_triage(
         &self,
@@ -121,6 +134,11 @@ impl FeedbackStore {
         now_ms: u64,
     ) -> Result<FeedbackItem, FeedbackStoreError> {
         let item = self.get(id)?;
+        if item.status == FeedbackStatus::Merged {
+            return Err(FeedbackStoreError::Forbidden(
+                "this item was merged into another; triage that one, or undo the merge",
+            ));
+        }
         block_on(async {
             let tx = self
                 .database
@@ -147,8 +165,8 @@ impl FeedbackStore {
 
     /// Lease one queued item for delivery, whether or not its retry delay has passed.
     ///
-    /// Returns `None` when the item is not queued, is triaged, or another holder's lease is
-    /// still running.
+    /// Returns `None` when the item is not queued, is triaged, is merged into another, or
+    /// another holder's lease is still running.
     ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`], [`FeedbackStoreError::NotFound`], or a database error.
@@ -159,7 +177,7 @@ impl FeedbackStore {
     ) -> Result<Option<TriageLease>, FeedbackStoreError> {
         request.validate()?;
         let item = self.get(request.id)?;
-        if item.triage_state == TriageState::Triaged {
+        if item.triage_state == TriageState::Triaged || item.status == FeedbackStatus::Merged {
             return Ok(None);
         }
         let leased = block_on(async {
@@ -188,6 +206,9 @@ impl FeedbackStore {
     /// Lease queued, untriaged items whose retry delay has passed, oldest first. The request can
     /// ask to ignore the delay.
     ///
+    /// An item merged into another is passed over; its request waits, and is delivered if the
+    /// merge is undone.
+    ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for a bad holder, lease or limit, or a database error.
     pub fn lease_due_triage(
@@ -201,25 +222,29 @@ impl FeedbackStore {
                 .database
                 .begin_transaction_with_mode(TransactionMode::Immediate)
                 .await?;
-            let rows = tx
+            // What cannot be delivered now is left out here, so it never fills the scan.
+            let mut select = tx
                 .select(TABLE)
                 .where_eq("state", state_name(TriageDispatchState::Queued))
+                .where_not_in(
+                    "item_id",
+                    switchy_database::query::select("feedback_items")
+                        .columns(&["id"])
+                        .where_eq("status", FeedbackStatus::Merged.as_str()),
+                )
                 .sort("item_id", SortDirection::Asc)
-                .limit(DUE_SCAN)
-                .execute(&*tx)
-                .await?;
+                .limit(DUE_SCAN);
+            if !request.ignore_retry_delay {
+                select = select.filter(Box::new(due(now_ms)?));
+            }
+            let rows = select.execute(&*tx).await?;
             let mut leased = Vec::new();
             for row in &rows {
                 if leased.len() == request.limit {
                     break;
                 }
                 let stored = from_row(row)?;
-                let due = request.ignore_retry_delay
-                    || stored
-                        .dispatch
-                        .next_attempt_at_ms
-                        .is_none_or(|next| next <= now_ms);
-                if due && !stored.leased_by_other(&request.holder, now_ms) {
+                if !stored.leased_by_other(&request.holder, now_ms) {
                     take_lease(&*tx, &stored, &request.holder, request.lease_ms, now_ms).await?;
                     leased.push(stored);
                 }
@@ -271,6 +296,7 @@ impl FeedbackStore {
                             next_attempt_at_ms: None,
                             last_error: None,
                             blocked_reason: None,
+                            uncounted: stored.uncounted,
                             session: Some((request.session_id.clone(), request.turn_id.clone())),
                         }))
                     }
@@ -313,6 +339,7 @@ impl FeedbackStore {
                         next_attempt_at_ms: Some(now_ms.saturating_add(retry_delay_ms(attempts))),
                         last_error: Some(request.reason.clone()),
                         blocked_reason: None,
+                        uncounted: stored.uncounted,
                         session: None,
                     }
                 } else {
@@ -323,6 +350,7 @@ impl FeedbackStore {
                         next_attempt_at_ms: None,
                         last_error: Some(request.reason.clone()),
                         blocked_reason: Some(request.reason.clone()),
+                        uncounted: stored.uncounted,
                         session: None,
                     }
                 }))
@@ -374,7 +402,9 @@ impl FeedbackStore {
     /// is blocked with the last failure as its reason. A turn that finished without triaging
     /// is delivered again, also after a delay, until the round reaches
     /// [`MAX_TRIAGE_GENERATIONS`] turns, then delivery is blocked. A cancelled turn blocks
-    /// delivery: a person stopped it.
+    /// delivery: a person stopped it. A turn that never started is always delivered again,
+    /// after a delay that grows with how often that happened, and counts as none of the
+    /// round's turns.
     /// Nothing changes when the turn is no longer the item's current one or the item was
     /// triaged meanwhile.
     ///
@@ -402,7 +432,8 @@ impl FeedbackStore {
                 let generation = stored.dispatch.generation;
                 let turns = generation
                     .saturating_sub(stored.round_start)
-                    .saturating_add(1);
+                    .saturating_add(1)
+                    .saturating_sub(stored.uncounted);
                 // Admission resets delivery attempts, so the round's turns measure how often
                 // intake turns ended without triage; they set the backoff.
                 let attempts = turns;
@@ -413,6 +444,7 @@ impl FeedbackStore {
                     next_attempt_at_ms: Some(now_ms.saturating_add(retry_delay_ms(attempts))),
                     last_error: Some(reason),
                     blocked_reason: None,
+                    uncounted: stored.uncounted,
                     session: None,
                 };
                 let block = |reason: String| Change {
@@ -422,6 +454,7 @@ impl FeedbackStore {
                     next_attempt_at_ms: None,
                     last_error: Some(reason.clone()),
                     blocked_reason: Some(reason),
+                    uncounted: stored.uncounted,
                     session: None,
                 };
                 Ok(Some(match request.ending {
@@ -447,6 +480,20 @@ impl FeedbackStore {
                     ))),
                     IntakeTurnEnding::Cancelled => {
                         block(bounded_note("the intake turn was cancelled"))
+                    }
+                    IntakeTurnEnding::NotStarted => {
+                        let uncounted = stored.uncounted.saturating_add(1);
+                        Change {
+                            attempts: uncounted,
+                            next_attempt_at_ms: Some(
+                                now_ms.saturating_add(retry_delay_ms(uncounted)),
+                            ),
+                            uncounted,
+                            ..retry(bounded_note(&format!(
+                                "intake turn never started: {}",
+                                request.detail
+                            )))
+                        }
                     }
                 }))
             },
@@ -491,6 +538,7 @@ impl FeedbackStore {
                     )
                     .value("last_error", optional(change.last_error.as_deref()))
                     .value("blocked_reason", optional(change.blocked_reason.as_deref()))
+                    .value("uncounted", i64::from(change.uncounted))
                     .value("lease_holder", DatabaseValue::Null)
                     .value("lease_until_ms", DatabaseValue::Null);
                 if let Some((session_id, turn_id)) = &change.session {
@@ -524,6 +572,8 @@ struct Change {
     next_attempt_at_ms: Option<u64>,
     last_error: Option<String>,
     blocked_reason: Option<String>,
+    /// Generations of the round that count toward no limit.
+    uncounted: u32,
     /// The admitted turn, when one was.
     session: Option<(String, String)>,
 }
@@ -566,17 +616,19 @@ pub(crate) async fn queue(
                 | TriageDispatchState::Completed => request.dispatch.generation.saturating_add(1),
             };
             // Triaging a triaged item again starts a new round; retries continue the round.
-            let round_start = if request.dispatch.state == TriageDispatchState::Completed {
-                generation
-            } else {
-                request.round_start
-            };
+            let (round_start, uncounted) =
+                if request.dispatch.state == TriageDispatchState::Completed {
+                    (generation, 0)
+                } else {
+                    (request.round_start, request.uncounted)
+                };
             database
                 .update(TABLE)
                 .where_eq("item_id", int(id.0)?)
                 .value("state", state_name(TriageDispatchState::Queued))
                 .value("generation", i64::from(generation))
                 .value("round_start", i64::from(round_start))
+                .value("uncounted", i64::from(uncounted))
                 .value("attempts", 0)
                 .value("updated_at_ms", int(now_ms)?)
                 .value("next_attempt_at_ms", int(now_ms)?)
@@ -669,6 +721,9 @@ fn from_row(row: &Row) -> Result<Request, FeedbackStoreError> {
         round_start: optional_unsigned(row, "round_start")?
             .and_then(|start| u32::try_from(start).ok())
             .unwrap_or(1),
+        uncounted: optional_unsigned(row, "uncounted")?
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(0),
     })
 }
 

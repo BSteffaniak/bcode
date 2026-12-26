@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_feedback_models::{
     Actor, FeedbackChange, FeedbackId, FeedbackItem, FeedbackLink, FeedbackStatus,
-    LinkFeedbackRequest, LinkKind, MergeFeedbackRequest, NoteFeedbackRequest, OccurrenceSummary,
-    StatusChange, UnmergeFeedbackRequest,
+    LeaseTriageRequest, LinkFeedbackRequest, LinkKind, MergeFeedbackRequest, NoteFeedbackRequest,
+    OccurrenceSummary, StatusChange, UnmergeFeedbackRequest,
 };
 
 use super::reports::{filed, report, request};
-use super::{status, store};
-use crate::FeedbackStore;
+use super::{due, record, requested, status, store, submit};
+use crate::{FeedbackStore, FeedbackStoreError};
 
 /// What a merge changes on an item and its undo must bring back.
 #[derive(Debug, Clone, PartialEq)]
@@ -292,6 +292,47 @@ fn any_order_of_merges_and_undos_gives_back_the_state_before() {
             scope.spawn(move || random_orders(seed, 6, 14));
         }
     });
+}
+
+#[test]
+fn a_merged_item_waits_for_triage_until_its_merge_is_undone() {
+    let (_dir, store) = store();
+    let survivor = record(&store, "bmux", "the sidebar flickers", Vec::new());
+    let merged = submit(&store, "sidebar flicker", requested(), 1_000);
+    let other = submit(&store, "the clock is slow", requested(), 1_000);
+    merge(&store, merged, survivor);
+    let leased: Vec<_> = store
+        .lease_due_triage(&due("a", true), 2_000)
+        .unwrap()
+        .into_iter()
+        .map(|lease| lease.item.id)
+        .collect();
+    assert_eq!(leased, [other], "a merged item costs no model turn");
+    assert!(
+        store
+            .lease_triage(
+                &LeaseTriageRequest {
+                    id: merged,
+                    holder: "a".into(),
+                    lease_ms: 60_000,
+                },
+                2_000
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        store.request_triage(merged, 2_000),
+        Err(FeedbackStoreError::Forbidden(_))
+    ));
+    undo(&store, merged);
+    let leased: Vec<_> = store
+        .lease_due_triage(&due("b", false), 5_000)
+        .unwrap()
+        .into_iter()
+        .map(|lease| lease.item.id)
+        .collect();
+    assert_eq!(leased, [merged], "the undone item is triaged after all");
 }
 
 #[test]

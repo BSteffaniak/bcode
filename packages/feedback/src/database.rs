@@ -89,17 +89,20 @@ pub async fn initialize(database: &dyn Database) -> Result<(), FeedbackStoreErro
         // Additive: stores created before item history gain its tables on open.
         create_history_schema(&*tx).await?;
     }
-    if !tx
-        .column_exists(crate::dispatch::TABLE, "round_start")
-        .await?
-    {
+    for name in [
         // Additive: the generation that started the current triage round; absent means 1.
         // Triaging again starts a new round, so the limit on turns that end without triage
         // counts per round.
-        alter_table(crate::dispatch::TABLE)
-            .add_column("round_start".into(), DataType::BigInt, true, None)
-            .execute(&*tx)
-            .await?;
+        "round_start",
+        // Additive: generations of that round whose turn never started; absent means 0.
+        "uncounted",
+    ] {
+        if !tx.column_exists(crate::dispatch::TABLE, name).await? {
+            alter_table(crate::dispatch::TABLE)
+                .add_column(name.into(), DataType::BigInt, true, None)
+                .execute(&*tx)
+                .await?;
+        }
     }
     crate::reports::schema::upgrade(&*tx).await?;
     tx.commit().await?;

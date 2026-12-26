@@ -19,8 +19,8 @@
 //! have no triage request.
 //!
 //! Compatibility: item history (`feedback_events`), the fields a person set
-//! (`feedback_overrides`) and the triage round of a request (`round_start`) were added the same
-//! way; older builds ignore them, and changes they make are absent from history.
+//! (`feedback_overrides`) and the triage round of a request (`round_start`, `uncounted`) were
+//! added the same way; older builds ignore them, and changes they make are absent from history.
 //!
 //! History: every change after recording is an event, so an edited text keeps its previous
 //! wording. Fields a person set win over triage until the person clears them.

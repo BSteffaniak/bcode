@@ -335,14 +335,20 @@ fn owned_elsewhere_failure(lease: &TriageLease, session_id: &str, reason: &str) 
         )
     };
     AttemptFailure {
-        reason: format!(
-            "the intake session {session_id} is open in another Bcode daemon, often a different \
-             Bcode build sharing this state directory ({reason}); {outcome}. Find its owner with \
-             `bcode session diagnose {session_id}` and release it with `bcode session \
-             release-owner {session_id}` run from the owner's own Bcode build"
-        ),
+        reason: owned_elsewhere_reason(session_id, reason, &outcome),
         retry,
     }
+}
+
+/// Why nothing can be delivered while another daemon owns the intake session, what happens
+/// next, and the steps that free it.
+pub(crate) fn owned_elsewhere_reason(session_id: &str, reason: &str, outcome: &str) -> String {
+    format!(
+        "the intake session {session_id} is open in another Bcode daemon, often a different \
+         Bcode build sharing this state directory ({reason}); {outcome}. Find its owner with \
+         `bcode session diagnose {session_id}` and release it with `bcode session \
+         release-owner {session_id}` run from the owner's own Bcode build"
+    )
 }
 
 /// A dispatcher name starting with `kind`, distinct for each call in this process.

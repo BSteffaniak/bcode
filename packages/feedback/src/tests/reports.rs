@@ -798,6 +798,7 @@ fn undecided_batches_are_delivered_again_then_kept_separate() {
             turn_id: format!("t-{generation}"),
             ending: IntakeTurnEnding::Untriaged,
             tokens: Some(100),
+            detail: None,
         };
         store
             .adjudication_turn_ended(&ended, &POLICY, 3_000)
@@ -1050,6 +1051,7 @@ fn a_batch_turn_that_decided_everything_is_still_reconciled_and_counted() {
                 turn_id: "t-1".into(),
                 ending: IntakeTurnEnding::Untriaged,
                 tokens: Some(42),
+                detail: None,
             },
             &POLICY,
             4_000,

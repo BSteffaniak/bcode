@@ -1199,6 +1199,49 @@ pub fn triage_idempotency_key(id: FeedbackId, generation: u32) -> String {
     }
 }
 
+/// What an intake turn was submitted for, as its idempotency key tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntakeWork {
+    /// Triage of an item.
+    Item {
+        /// The item.
+        id: FeedbackId,
+        /// The delivered generation.
+        generation: u32,
+    },
+    /// Decisions on a batch of reports.
+    Batch {
+        /// The batch.
+        key: String,
+        /// The delivered generation.
+        generation: u32,
+    },
+}
+
+impl IntakeWork {
+    /// Read a key made by [`triage_idempotency_key`] or [`AdjudicationBatch::idempotency_key`];
+    /// `None` for any other key.
+    #[must_use]
+    pub fn from_idempotency_key(key: &str) -> Option<Self> {
+        if let Some(batch) = key.strip_prefix(reports::BATCH_KEY_PREFIX) {
+            let (key, generation) = batch.rsplit_once(':')?;
+            return Some(Self::Batch {
+                key: key.to_owned(),
+                generation: generation.parse().ok()?,
+            });
+        }
+        let item = key.strip_prefix("feedback:")?;
+        let (id, generation) = match item.split_once(':') {
+            Some((id, generation)) => (id, generation.parse().ok()?),
+            None => (item, 1),
+        };
+        Some(Self::Item {
+            id: id.parse().ok()?,
+            generation,
+        })
+    }
+}
+
 /// The leased generation's intake turn was admitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriageStartedRequest {
@@ -1284,6 +1327,9 @@ pub enum IntakeTurnEnding {
     Untriaged,
     /// A person cancelled it; delivery is blocked until they ask again.
     Cancelled,
+    /// It never started; deliver a new generation after a growing delay. It counts toward no
+    /// limit on turns.
+    NotStarted,
 }
 
 /// Intake turns of one triage round, failed ones included, after which a turn that finishes
@@ -1474,6 +1520,44 @@ fn is_identifier(value: &str, max_bytes: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idempotency_key_tells_its_work() {
+        for generation in [1, 2, 12] {
+            assert_eq!(
+                IntakeWork::from_idempotency_key(&triage_idempotency_key(
+                    FeedbackId(7),
+                    generation
+                )),
+                Some(IntakeWork::Item {
+                    id: FeedbackId(7),
+                    generation
+                })
+            );
+            let batch = AdjudicationBatch {
+                key: "r-17".into(),
+                generation,
+                holder: "d".into(),
+                cases: Vec::new(),
+            };
+            assert_eq!(
+                IntakeWork::from_idempotency_key(&batch.idempotency_key()),
+                Some(IntakeWork::Batch {
+                    key: "r-17".into(),
+                    generation
+                })
+            );
+        }
+        for other in [
+            "",
+            "feedback:",
+            "feedback:fb-1:x",
+            "feedback-reports:r-1",
+            "work:fb-1",
+        ] {
+            assert_eq!(IntakeWork::from_idempotency_key(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn ids_round_trip_through_their_display_form() {

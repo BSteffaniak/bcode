@@ -41,7 +41,7 @@ use schema::{ALIASES, COUNTERS, DISTINCT, MERGES, OCCURRENCES, REPORTS};
 
 /// One rolling day, in milliseconds.
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-/// Most received and held reports, together, settled in one pass.
+/// Most reports of each state, received and held, settled in one pass.
 pub const MAX_HELD_PER_PASS: usize = 16;
 /// Notice state of a settled report its session has not been told about.
 const NOTICE_PENDING: &str = "pending";
@@ -55,6 +55,20 @@ pub(crate) struct ReportRow {
     pub(crate) shape: String,
     pub(crate) queue: Option<String>,
     pub(crate) shortlist: Vec<Scored>,
+    /// The newest generation it was queued for; absent when it never was.
+    pub(crate) generation: Option<u64>,
+}
+
+impl ReportRow {
+    /// The generation a new review of the report starts with, and how many generations before
+    /// it count toward no limit. Generations only grow: the turn of an earlier one is over, so
+    /// delivering its key again would not start another.
+    pub(crate) const fn new_review(&self) -> (u64, u64) {
+        match self.generation {
+            Some(generation) => (generation + 1, generation),
+            None => (1, 0),
+        }
+    }
 }
 
 impl FeedbackStore {
@@ -94,37 +108,83 @@ impl FeedbackStore {
 
     /// Settle reports a crash left `received`, and held reports a cap may now let through.
     ///
-    /// One call takes only the oldest [`MAX_HELD_PER_PASS`] of both, so reports that stay held
-    /// can keep later ones waiting.
+    /// One call takes at most [`MAX_HELD_PER_PASS`] of each. Successive calls go around all of
+    /// them, oldest first, so reports that stay held never keep later ones waiting. A report
+    /// that cannot be settled does not stop the others of its pass.
     ///
     /// # Errors
-    /// [`FeedbackStoreError::Invalid`] for an invalid policy, or a database error.
+    /// [`FeedbackStoreError::Invalid`] for an invalid policy, the first report's error when a
+    /// report cannot be settled, or a database error.
     pub fn settle_received(
         &self,
         policy: &ReportPolicy,
         now_ms: u64,
     ) -> Result<Vec<ReportReceipt>, FeedbackStoreError> {
         policy.validate()?;
-        let ids = block_on(async {
-            let states: Vec<DatabaseValue> = [ReportState::Received, ReportState::Held]
-                .into_iter()
-                .map(|state| DatabaseValue::from(state.as_str()))
-                .collect();
-            self.database
-                .select(REPORTS)
-                .columns(&["id"])
-                .filter(Box::new(where_in("state", states)))
-                .sort("id", SortDirection::Asc)
+        let mut receipts = Vec::new();
+        let mut failure = None;
+        for (state, cursor) in [
+            (ReportState::Received, CURSOR_RECEIVED),
+            (ReportState::Held, CURSOR_HELD),
+        ] {
+            for id in self.next_to_settle(state, cursor)? {
+                match self.settle(id, policy, now_ms) {
+                    Ok(receipt) => receipts.push(receipt),
+                    // The store itself failed; the other reports would fail too.
+                    Err(error @ FeedbackStoreError::Database(_)) => return Err(error),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(receipts), Err)
+    }
+
+    /// The next reports in `state` to settle, oldest first after the report `cursor` stopped at
+    /// and then around from the oldest. Moves the cursor before any of them is settled, so a
+    /// report that fails or stays held is passed by the next call.
+    fn next_to_settle(
+        &self,
+        state: ReportState,
+        cursor: &str,
+    ) -> Result<Vec<ReportId>, FeedbackStoreError> {
+        block_on(async {
+            let tx = self
+                .database
+                .begin_transaction_with_mode(TransactionMode::Immediate)
+                .await?;
+            let after = counter(&*tx, cursor).await?;
+            let select = || {
+                tx.select(REPORTS)
+                    .columns(&["id"])
+                    .where_eq("state", state.as_str())
+                    .sort("id", SortDirection::Asc)
+            };
+            let mut rows = select()
+                .where_gt("id", int(after)?)
                 .limit(MAX_HELD_PER_PASS)
-                .execute(&*self.database)
-                .await?
+                .execute(&*tx)
+                .await?;
+            if rows.len() < MAX_HELD_PER_PASS {
+                rows.extend(
+                    select()
+                        .where_lte("id", int(after)?)
+                        .limit(MAX_HELD_PER_PASS - rows.len())
+                        .execute(&*tx)
+                        .await?,
+                );
+            }
+            let ids = rows
                 .iter()
                 .map(|row| unsigned(row, "id").map(ReportId))
-                .collect::<Result<Vec<_>, FeedbackStoreError>>()
-        })?;
-        ids.into_iter()
-            .map(|id| self.settle(id, policy, now_ms))
-            .collect()
+                .collect::<Result<Vec<_>, FeedbackStoreError>>()?;
+            if let Some(last) = ids.last() {
+                set_counter(&*tx, cursor, last.0).await?;
+            }
+            tx.commit().await?;
+            Ok(ids)
+        })
     }
 
     /// Settle one received or held report with the deterministic filter.
@@ -164,6 +224,9 @@ impl FeedbackStore {
                 .select(REPORTS)
                 .sort("id", SortDirection::Desc)
                 .limit(query.limit);
+            if let Some(id) = query.id {
+                select = select.where_eq("id", int(id.0)?);
+            }
             if !query.states.is_empty() {
                 let states: Vec<DatabaseValue> = query
                     .states
@@ -363,19 +426,27 @@ async fn count(
 pub(crate) const COUNTER_LLM_TURNS: &str = "llm_turns";
 /// Counter of tokens those turns used.
 pub(crate) const COUNTER_LLM_TOKENS: &str = "llm_tokens";
+/// The received report the last settling pass stopped at.
+const CURSOR_RECEIVED: &str = "settle_cursor_received";
+/// The held report the last settling pass stopped at.
+const CURSOR_HELD: &str = "settle_cursor_held";
 
 /// Add `by` to a counter inside `db`'s transaction.
 pub(crate) async fn bump(db: &dyn Database, name: &str, by: u64) -> Result<(), FeedbackStoreError> {
+    let current = counter(db, name).await?;
+    set_counter(db, name, current.saturating_add(by)).await
+}
+
+async fn set_counter(db: &dyn Database, name: &str, value: u64) -> Result<(), FeedbackStoreError> {
     db.insert(COUNTERS)
         .value("name", name)
         .value("value", 0)
         .or_ignore()
         .execute_count(db)
         .await?;
-    let current = counter(db, name).await?;
     db.update(COUNTERS)
         .where_eq("name", name)
-        .value("value", int(current.saturating_add(by))?)
+        .value("value", int(value)?)
         .execute(db)
         .await?;
     Ok(())
@@ -528,11 +599,13 @@ async fn apply(
             )
             .await?;
             if audit_sampled(row.stored.id, policy) {
+                let (generation, uncounted) = row.new_review();
                 db.update(REPORTS)
                     .where_eq("id", int(row.stored.id.0)?)
                     .value("queue", queue::AUDIT)
                     .value("shortlist_json", json(&[scored_json(&scored)])?)
-                    .value("generation", 1)
+                    .value("generation", int(generation)?)
+                    .value("uncounted", int(uncounted)?)
                     .value("attempts", 0)
                     .value("next_attempt_at_ms", int(now_ms)?)
                     .execute(db)
@@ -551,13 +624,15 @@ async fn apply(
         Settlement::Review(shortlist) => {
             let best = shortlist.first().map_or(0, |scored| scored.score_permille);
             let shortlist: Vec<_> = shortlist.iter().map(scored_json).collect();
+            let (generation, uncounted) = row.new_review();
             db.update(REPORTS)
                 .where_eq("id", int(row.stored.id.0)?)
                 .value("state", ReportState::Pending.as_str())
                 .value("score_permille", i64::from(best))
                 .value("queue", queue::REVIEW)
                 .value("shortlist_json", json(&shortlist)?)
-                .value("generation", 1)
+                .value("generation", int(generation)?)
+                .value("uncounted", int(uncounted)?)
                 .value("attempts", 0)
                 .value("next_attempt_at_ms", int(now_ms)?)
                 .value("held_reason", DatabaseValue::Null)
@@ -1243,10 +1318,12 @@ pub(crate) fn report_from_row(row: &Row) -> Result<ReportRow, FeedbackStoreError
                 .transpose()?
                 .unwrap_or_default(),
             held_reason: optional_text(row, "held_reason")?,
+            last_error: optional_text(row, "last_error")?,
         },
         shape: optional_text(row, "shape")?.unwrap_or_default(),
         queue: optional_text(row, "queue")?,
         shortlist,
+        generation: optional_unsigned(row, "generation")?,
     })
 }
 

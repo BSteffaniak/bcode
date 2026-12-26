@@ -4,7 +4,7 @@
 //! `MAX_ADJUDICATION_BATCH` of them and delivers it as one intake turn, whose idempotency key
 //! derives from the batch key and generation: a retry after a lost acknowledgement finds the
 //! turn already admitted. A turn that ends with reports undecided delivers them again as a new
-//! generation, up to [`MAX_TRIAGE_GENERATIONS`]; after that, or when a person cancels it, the
+//! generation, up to [`MAX_TRIAGE_GENERATIONS`] turns that started; after that, or when a person cancels it, the
 //! remaining reports are filed as new items (or held by a cap), since keeping problems separate
 //! is the safe default.
 //!
@@ -15,11 +15,12 @@ use std::collections::BTreeSet;
 
 use bcode_feedback_models::{
     Actor, AdjudicateReportRequest, AdjudicationBatch, AdjudicationCandidate, AdjudicationCase,
-    AdjudicationDecision, AdjudicationFailedRequest, AdjudicationStartedRequest,
-    AdjudicationTurnEndedRequest, DecidedBy, FeedbackChange, FeedbackId, FeedbackItem,
-    FeedbackStatus, IntakeTurnEnding, LeaseAdjudicationRequest, MAX_ADJUDICATION_CANDIDATES,
-    MAX_SIGNAL_BYTES, MAX_TRIAGE_GENERATIONS, Matcher, ReportPolicy, ReportReceipt, ReportState,
-    StartedAdjudication, clip, validate_batch,
+    AdjudicationDecision, AdjudicationDelivery, AdjudicationDeliveryRequest,
+    AdjudicationFailedRequest, AdjudicationStartedRequest, AdjudicationTurnEndedRequest, DecidedBy,
+    FeedbackChange, FeedbackId, FeedbackItem, FeedbackStatus, IntakeTurnEnding,
+    LeaseAdjudicationRequest, MAX_ADJUDICATION_CANDIDATES, MAX_SIGNAL_BYTES,
+    MAX_TRIAGE_GENERATIONS, Matcher, ReportId, ReportPolicy, ReportReceipt, ReportState,
+    StartedAdjudication, bounded_note, clip, validate_batch,
 };
 use switchy_database::query::{FilterableQuery as _, SortDirection};
 use switchy_database::{Database, DatabaseValue, TransactionMode};
@@ -30,7 +31,7 @@ use super::{
 };
 use crate::database::block_on;
 use crate::dedup::Scored;
-use crate::dispatch::retry_delay_ms;
+use crate::dispatch::{due, retry_delay_ms};
 use crate::{FeedbackStore, FeedbackStoreError, int, log, optional_text, optional_unsigned};
 
 /// Queue of reports the filter could not settle.
@@ -63,29 +64,30 @@ impl FeedbackStore {
                 .database
                 .begin_transaction_with_mode(TransactionMode::Immediate)
                 .await?;
-            let rows = tx
+            let mut select = tx
                 .select(REPORTS)
                 .where_not_eq("queue", DatabaseValue::Null)
                 .where_eq("turn_id", DatabaseValue::Null)
                 .sort("id", SortDirection::Asc)
-                .limit(LEASE_SCAN)
-                .execute(&*tx)
-                .await?;
+                .limit(LEASE_SCAN);
+            if !request.ignore_retry_delay {
+                // Reports waiting out a retry delay must not fill the scan and hide later ones.
+                select = select.filter(Box::new(due(now_ms)?));
+            }
+            let rows = select.execute(&*tx).await?;
             let mut leasable = Vec::new();
             for row in &rows {
                 let holder = optional_text(row, "lease_holder")?;
                 let until = optional_unsigned(row, "lease_until_ms")?.unwrap_or(0);
-                let due = request.ignore_retry_delay
-                    || optional_unsigned(row, "next_attempt_at_ms")?.unwrap_or(0) <= now_ms;
                 let held_by_other = holder
                     .as_deref()
                     .is_some_and(|holder| holder != request.holder)
                     && until > now_ms;
-                if due && !held_by_other {
+                if !held_by_other {
                     leasable.push((
                         report_from_row(row)?,
                         optional_text(row, "batch_key")?,
-                        optional_unsigned(row, "generation")?.unwrap_or(1),
+                        optional_unsigned(row, "uncounted")?.unwrap_or(0),
                     ));
                 }
             }
@@ -95,7 +97,7 @@ impl FeedbackStore {
             };
             let key = first_key
                 .clone()
-                .unwrap_or_else(|| format!("r-{}", first.stored.id.0));
+                .unwrap_or_else(|| first.stored.id.to_string());
             let members: Vec<_> = leasable
                 .iter()
                 .filter(|(_, batch, _)| match (batch, first_key) {
@@ -107,14 +109,17 @@ impl FeedbackStore {
                 .collect();
             let generation = members
                 .iter()
-                .map(|(_, _, generation)| *generation)
+                .filter_map(|(row, _, _)| row.generation)
                 .max()
                 .unwrap_or(1);
-            for (row, _, _) in &members {
+            for (row, _, uncounted) in &members {
+                // Joining a batch of a later generation uses up none of the report's turns.
+                let skipped = generation - row.generation.unwrap_or(1);
                 tx.update(REPORTS)
                     .where_eq("id", int(row.stored.id.0)?)
                     .value("batch_key", key.as_str())
                     .value("generation", int(generation)?)
+                    .value("uncounted", int(uncounted + skipped)?)
                     .value("lease_holder", request.holder.as_str())
                     .value(
                         "lease_until_ms",
@@ -191,6 +196,7 @@ impl FeedbackStore {
                 .value("intake_session_id", request.session_id.as_str())
                 .value("turn_id", request.turn_id.as_str())
                 .value("attempts", 0)
+                .value("last_error", DatabaseValue::Null)
                 .execute(&*self.database)
                 .await?;
             Ok(())
@@ -199,7 +205,7 @@ impl FeedbackStore {
 
     /// Record that a leased batch could not be delivered: retry after a delay, or file its
     /// reports as new items. Without a retry, a cap may hold a report instead, and audits are
-    /// dropped.
+    /// dropped. Either way the reason is recorded on each report.
     ///
     /// Nothing changes, without an error, when `holder` does not hold the batch's lease or its
     /// turn was already admitted.
@@ -213,6 +219,7 @@ impl FeedbackStore {
         now_ms: u64,
     ) -> Result<(), FeedbackStoreError> {
         policy.validate()?;
+        let reason = bounded_note(&request.reason);
         block_on(async {
             let tx = self
                 .database
@@ -228,6 +235,7 @@ impl FeedbackStore {
                 .await?;
             for row in &rows {
                 let report = report_from_row(row)?;
+                failed(&*tx, &report, &reason).await?;
                 if request.retry {
                     let attempts = optional_unsigned(row, "attempts")?.unwrap_or(0) + 1;
                     tx.update(REPORTS)
@@ -297,10 +305,57 @@ impl FeedbackStore {
         })
     }
 
+    /// Whether reports wait for `request`'s generation of a batch: `None` when none does, or
+    /// when they wait for another generation.
+    ///
+    /// # Errors
+    /// A database error.
+    pub fn adjudication_delivery(
+        &self,
+        request: &AdjudicationDeliveryRequest,
+    ) -> Result<Option<AdjudicationDelivery>, FeedbackStoreError> {
+        block_on(async {
+            let mut rows = self
+                .database
+                .select(REPORTS)
+                .where_eq("batch_key", request.key.as_str())
+                .execute(&*self.database)
+                .await?;
+            // A queued report that no batch has taken yet may be delivered under its own key.
+            if let Ok(id) = request.key.parse::<ReportId>() {
+                rows.extend(
+                    self.database
+                        .select(REPORTS)
+                        .where_eq("id", int(id.0)?)
+                        .where_eq("batch_key", DatabaseValue::Null)
+                        .execute(&*self.database)
+                        .await?,
+                );
+            }
+            let mut delivery = None;
+            for row in &rows {
+                let generation = optional_unsigned(row, "generation")?.unwrap_or(1);
+                if generation != u64::from(request.generation) {
+                    continue;
+                }
+                let turn_id = optional_text(row, "turn_id")?;
+                if turn_id.is_some() {
+                    return Ok(Some(AdjudicationDelivery { turn_id }));
+                }
+                if optional_text(row, "queue")?.is_some() {
+                    delivery = Some(AdjudicationDelivery { turn_id: None });
+                }
+            }
+            Ok(delivery)
+        })
+    }
+
     /// Record that a batch's intake turn ended. Reports it did not decide are delivered again
-    /// as a new generation, or filed as new items once generations run out or a person
+    /// as a new generation, or filed as new items once their turns run out or a person
     /// cancelled the turn. In those last cases a cap may hold a report instead, and audits are
-    /// dropped.
+    /// dropped. A turn that never started is always delivered again, after a delay that grows
+    /// with how often that happened, and counts as none of their turns. How the turn ended is
+    /// recorded on each undecided report.
     ///
     /// Ending the same turn twice changes nothing the second time.
     ///
@@ -313,6 +368,7 @@ impl FeedbackStore {
         now_ms: u64,
     ) -> Result<(), FeedbackStoreError> {
         policy.validate()?;
+        let reason = turn_failure(request);
         block_on(async {
             let tx = self
                 .database
@@ -328,7 +384,8 @@ impl FeedbackStore {
                 tx.commit().await?;
                 return Ok(());
             }
-            bump(&*tx, COUNTER_LLM_TURNS, 1).await?;
+            let started = request.ending != IntakeTurnEnding::NotStarted;
+            bump(&*tx, COUNTER_LLM_TURNS, u64::from(started)).await?;
             bump(&*tx, COUNTER_LLM_TOKENS, request.tokens.unwrap_or(0)).await?;
             for row in &rows {
                 let report = report_from_row(row)?;
@@ -344,20 +401,27 @@ impl FeedbackStore {
                 if report.queue.is_none() {
                     continue;
                 }
-                let generation = optional_unsigned(row, "generation")?.unwrap_or(1);
+                failed(&*tx, &report, &reason).await?;
+                let generation = report.generation.unwrap_or(1);
+                let uncounted =
+                    optional_unsigned(row, "uncounted")?.unwrap_or(0) + u64::from(!started);
+                let turns = generation.saturating_sub(uncounted);
                 let exhausted = request.ending == IntakeTurnEnding::Cancelled
-                    || generation >= u64::from(MAX_TRIAGE_GENERATIONS);
+                    || (started && turns >= u64::from(MAX_TRIAGE_GENERATIONS));
                 if exhausted {
                     give_up(&*tx, &report, "review_unresolved", policy, now_ms).await?;
                 } else {
-                    let delay = if request.ending == IntakeTurnEnding::Failed {
-                        retry_delay_ms(1)
-                    } else {
-                        0
+                    let delay = match request.ending {
+                        IntakeTurnEnding::Failed => retry_delay_ms(1),
+                        IntakeTurnEnding::NotStarted => {
+                            retry_delay_ms(u32::try_from(uncounted).unwrap_or(u32::MAX))
+                        }
+                        IntakeTurnEnding::Untriaged | IntakeTurnEnding::Cancelled => 0,
                     };
                     tx.update(REPORTS)
                         .where_eq("id", int(report.stored.id.0)?)
                         .value("generation", int(generation + 1)?)
+                        .value("uncounted", int(uncounted)?)
                         .value("next_attempt_at_ms", int(now_ms.saturating_add(delay))?)
                         .execute(&*tx)
                         .await?;
@@ -420,6 +484,11 @@ impl FeedbackStore {
                 decide(&*tx, &row, request, policy, now_ms).await?;
             }
             clear_queue(&*tx, &row).await?;
+            tx.update(REPORTS)
+                .where_eq("id", int(row.stored.id.0)?)
+                .value("last_error", DatabaseValue::Null)
+                .execute(&*tx)
+                .await?;
             let settled = read_report(&*tx, request.report).await?;
             tx.commit().await?;
             receipt(&*self.database, &settled.stored).await
@@ -558,6 +627,36 @@ async fn audit(
         .await?;
     }
     Ok(())
+}
+
+/// Record why the intake agent did not decide `row`.
+async fn failed(
+    db: &dyn Database,
+    row: &ReportRow,
+    reason: &str,
+) -> Result<(), FeedbackStoreError> {
+    db.update(REPORTS)
+        .where_eq("id", int(row.stored.id.0)?)
+        .value("last_error", reason)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Why a turn that ended left reports undecided.
+fn turn_failure(request: &AdjudicationTurnEndedRequest) -> String {
+    let what = match request.ending {
+        IntakeTurnEnding::Failed => "the intake turn failed",
+        IntakeTurnEnding::Untriaged => "the intake turn finished without deciding it",
+        IntakeTurnEnding::Cancelled => "the intake turn was cancelled",
+        IntakeTurnEnding::NotStarted => "the intake turn never started",
+    };
+    bounded_note(
+        &request
+            .detail
+            .as_ref()
+            .map_or_else(|| what.to_owned(), |detail| format!("{what}: {detail}")),
+    )
 }
 
 /// Stop delivering `row`: file a reviewed report as a new item, or drop an audit.

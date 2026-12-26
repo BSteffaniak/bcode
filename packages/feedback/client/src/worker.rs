@@ -10,22 +10,25 @@
 //! An intake turn queued behind another keeps its submitting client's execution context. When
 //! that client is gone before the turn runs (its application closed, or the daemon restarted),
 //! the session holds the turn, and every turn queued after it, until someone restores or
-//! cancels it. The dispatcher cancels such a held turn of an item, which it owns, and delivers
-//! the item again as a new turn.
+//! cancels it. The dispatcher cancels such a held turn of an item or of a batch of reports,
+//! which it owns, and delivers the item or the reports again as a new turn.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bcode_client::{BcodeClient, ClientError};
 use bcode_feedback_models::FEEDBACK_INTAKE_APP_ID;
 use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
-    IntakeTurnEnding, LeaseDueTriageRequest, StartedTriage, StartedTriageQuery, TriageLease,
-    TriageTurnEndedRequest,
+    AdjudicationDelivery, AdjudicationDeliveryRequest, AdjudicationTurnEndedRequest, FeedbackItem,
+    FeedbackStatus, GetFeedbackRequest, IntakeTurnEnding, IntakeWork, LeaseDueTriageRequest,
+    MAX_DISPATCH_BATCH, StartedAdjudication, StartedTriage, StartedTriageQuery,
+    TriageDispatchState, TriageLease, TriageTurnEndedRequest, bounded_note,
 };
 use bcode_session_models::{
-    MAX_SESSION_HISTORY_READ_EVENTS, ModelTurnOutcome, SessionEventKind, SessionHistoryDirection,
-    SessionHistoryQuery, SessionId, SubmissionQueueBlocker, SubmissionQueueStatus,
-    SubmissionStatus,
+    MAX_SESSION_HISTORY_READ_EVENTS, ModelTurnOutcome, SessionEvent, SessionEventKind,
+    SessionHistoryDirection, SessionHistoryQuery, SessionId, SubmissionQueueBlocker,
+    SubmissionRecord, SubmissionStatus,
 };
 
 use crate::dispatch::{DELIVERY_LEASE, deliver_leased};
@@ -33,8 +36,13 @@ use crate::{FeedbackClientError, call};
 
 /// Queued items delivered per pass.
 const DELIVERIES_PER_PASS: usize = 8;
-/// Started items checked per pass.
-const CHECKS_PER_PASS: usize = 16;
+/// Batches of reports checked per pass.
+const BATCH_CHECKS_PER_PASS: usize = 8;
+/// Held turns released per session and pass.
+const RELEASES_PER_PASS: usize = 32;
+/// Start of the operation id under which this dispatcher cancels a held turn; the submission's
+/// id follows.
+const RELEASE_OPERATION: &str = "feedback-redeliver:";
 
 /// How often the dispatcher looks for work.
 #[derive(Debug, Clone)]
@@ -132,14 +140,14 @@ pub async fn run_pass(
         tracing::warn!(%error, "feedback: queued triage not delivered");
     }
     if check_started && let Err(error) = check_started_turns(client).await {
-        tracing::warn!(%error, "feedback: started triage not checked");
+        tracing::warn!(%error, "feedback: started intake turns not checked");
     }
     report_pass(client, holder, ignore_retry_delay, check_started).await;
     true
 }
 
 /// The report work of one pass: settle interrupted and held reports, deliver a batch of
-/// uncertain reports to the intake agent, reconcile ended batch turns, and post notices.
+/// uncertain reports to the intake agent, and post notices.
 async fn report_pass(
     client: &BcodeClient,
     holder: &str,
@@ -155,9 +163,6 @@ async fn report_pass(
         }
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "feedback: reports not delivered"),
-    }
-    if check_started && let Err(error) = crate::adjudication::check_started_batches(client).await {
-        tracing::warn!(%error, "feedback: report turns not checked");
     }
     if let Err(error) = crate::adjudication::post_notices(client).await {
         tracing::warn!(%error, "feedback: report notices not posted");
@@ -198,42 +203,128 @@ async fn deliver_due(
     Ok(())
 }
 
+/// Work whose intake turn was admitted and has not been reconciled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Started {
+    Item(StartedTriage),
+    Batch(StartedAdjudication),
+}
+
+impl Started {
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Item(item) => &item.session_id,
+            Self::Batch(batch) => &batch.session_id,
+        }
+    }
+
+    fn turn_id(&self) -> &str {
+        match self {
+            Self::Item(item) => &item.turn_id,
+            Self::Batch(batch) => &batch.turn_id,
+        }
+    }
+
+    /// Record that its turn ended.
+    async fn ended(
+        &self,
+        client: &BcodeClient,
+        ending: IntakeTurnEnding,
+        detail: &str,
+        tokens: Option<u64>,
+    ) -> Result<(), FeedbackClientError> {
+        let detail = bounded_note(detail);
+        match self {
+            Self::Item(item) => {
+                let _: bcode_feedback_models::FeedbackItem =
+                    call::<endpoints::TriageTurnEndedEndpoint>(
+                        client,
+                        &TriageTurnEndedRequest {
+                            id: item.id,
+                            generation: item.generation,
+                            turn_id: item.turn_id.clone(),
+                            ending,
+                            detail,
+                        },
+                    )
+                    .await?;
+                Ok(())
+            }
+            Self::Batch(batch) => {
+                call::<endpoints::AdjudicationTurnEndedEndpoint>(
+                    client,
+                    &AdjudicationTurnEndedRequest {
+                        key: batch.key.clone(),
+                        turn_id: batch.turn_id.clone(),
+                        ending,
+                        tokens,
+                        detail: Some(detail),
+                    },
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Reconcile the started turns of items and of batches of reports that have ended, and release
+/// those the intake session holds. One that cannot be reconciled does not stop the others.
 async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientError> {
-    let started: Vec<StartedTriage> = call::<endpoints::StartedTriagesEndpoint>(
+    let items: Vec<StartedTriage> = call::<endpoints::StartedTriagesEndpoint>(
         client,
         &StartedTriageQuery {
-            limit: CHECKS_PER_PASS,
+            limit: MAX_DISPATCH_BATCH,
         },
     )
     .await?;
-    for started in started {
-        let ending = match observed_ending(client, &started.session_id, &started.turn_id).await {
-            ObservedTurn::Ended(ending, detail) => Some((ending, detail)),
-            ObservedTurn::Running => release_held_turn(client, &started).await,
-            ObservedTurn::Unavailable => None,
-        };
-        let Some((ending, detail)) = ending else {
-            continue;
-        };
-        let _: bcode_feedback_models::FeedbackItem = call::<endpoints::TriageTurnEndedEndpoint>(
-            client,
-            &TriageTurnEndedRequest {
-                id: started.id,
-                generation: started.generation,
-                turn_id: started.turn_id.clone(),
-                ending,
-                detail,
-            },
-        )
-        .await?;
+    let batches: Vec<StartedAdjudication> = call::<endpoints::StartedAdjudicationsEndpoint>(
+        client,
+        &StartedTriageQuery {
+            limit: BATCH_CHECKS_PER_PASS,
+        },
+    )
+    .await?;
+    let started = items
+        .into_iter()
+        .map(Started::Item)
+        .chain(batches.into_iter().map(Started::Batch));
+    let mut histories: BTreeMap<String, IntakeHistory> = BTreeMap::new();
+    let mut waiting: BTreeSet<SessionId> = BTreeSet::new();
+    let mut failure = None;
+    for work in started {
+        if !histories.contains_key(work.session_id()) {
+            let history = IntakeHistory::read(client, work.session_id()).await;
+            histories.insert(work.session_id().to_owned(), history);
+        }
+        let history = &histories[work.session_id()];
+        match history.turn(work.turn_id()) {
+            ObservedTurn::Ended(ending, detail) => {
+                let tokens = crate::adjudication::turn_tokens(history.events(), work.turn_id());
+                if let Err(error) = work.ended(client, ending, &detail, tokens).await {
+                    failure.get_or_insert(error);
+                }
+            }
+            ObservedTurn::Running => {
+                if let Ok(session) = work.session_id().parse() {
+                    waiting.insert(session);
+                }
+            }
+            ObservedTurn::Unavailable => {}
+        }
     }
-    Ok(())
+    for session in waiting {
+        if let Err(error) = release_held_turns(client, session).await {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// Non-owning observation of a started intake turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ObservedTurn {
-    /// The turn reached a terminal outcome, or its session is missing or invalid.
+enum ObservedTurn {
+    /// The turn reached a terminal outcome or was cancelled before it ran, or its session is
+    /// missing or invalid.
     Ended(IntakeTurnEnding, String),
     /// History was read and shows no terminal outcome for the turn yet.
     Running,
@@ -241,75 +332,168 @@ pub(crate) enum ObservedTurn {
     Unavailable,
 }
 
-/// Observe how `turn_id` in `session_id` ended without attaching the session or acquiring a
+/// The newest events of an intake session, read without attaching the session or acquiring a
 /// session lease.
 ///
 /// Reading bounded session history non-owningly ensures dispatchers running in daemons of
 /// different builds never steal ownership of the shared intake session while checking started
-/// turns. A missing or malformed session counts as a failed turn.
-pub(crate) async fn observed_ending(
-    client: &BcodeClient,
-    session_id: &str,
-    turn_id: &str,
-) -> ObservedTurn {
-    let Ok(session_id) = session_id.parse::<SessionId>() else {
-        return ObservedTurn::Ended(
-            IntakeTurnEnding::Failed,
-            format!("intake session {session_id} is not a session id"),
-        );
-    };
-    let page = match client
-        .session_history_page(
-            session_id,
-            SessionHistoryQuery {
-                cursor: None,
-                limit: MAX_SESSION_HISTORY_READ_EVENTS,
-                direction: SessionHistoryDirection::Backward,
-            },
-        )
-        .await
-    {
-        Ok(page) => page,
-        Err(ClientError::Server { code, .. }) if code == "session_not_found" => {
-            return ObservedTurn::Ended(
-                IntakeTurnEnding::Failed,
-                "the intake session no longer exists".to_owned(),
-            );
+/// turns.
+#[derive(Debug)]
+enum IntakeHistory {
+    Read(Vec<SessionEvent>),
+    /// The session is missing or malformed; its turns count as failed.
+    Gone(String),
+    Unavailable,
+}
+
+impl IntakeHistory {
+    async fn read(client: &BcodeClient, session_id: &str) -> Self {
+        let Ok(session_id) = session_id.parse::<SessionId>() else {
+            return Self::Gone(format!("intake session {session_id} is not a session id"));
+        };
+        match client
+            .session_history_page(
+                session_id,
+                SessionHistoryQuery {
+                    cursor: None,
+                    limit: MAX_SESSION_HISTORY_READ_EVENTS,
+                    direction: SessionHistoryDirection::Backward,
+                },
+            )
+            .await
+        {
+            Ok(page) if page.session_id == session_id => Self::Read(page.events),
+            Err(ClientError::Server { code, .. }) if code == "session_not_found" => {
+                Self::Gone("the intake session no longer exists".to_owned())
+            }
+            Ok(_) | Err(_) => Self::Unavailable,
         }
-        Err(_) => return ObservedTurn::Unavailable,
-    };
-    if page.session_id != session_id {
-        return ObservedTurn::Unavailable;
     }
-    match page.events.iter().find_map(|event| match &event.kind {
-        SessionEventKind::ModelTurnFinished {
-            turn_id: finished,
-            outcome,
-            ..
-        } if event.session_id == session_id && finished == turn_id => Some(ending(*outcome)),
-        _ => None,
-    }) {
-        Some((ending, detail)) => ObservedTurn::Ended(ending, detail),
-        None => ObservedTurn::Running,
+
+    fn events(&self) -> &[SessionEvent] {
+        match self {
+            Self::Read(events) => events,
+            Self::Gone(_) | Self::Unavailable => &[],
+        }
+    }
+
+    /// How `turn_id` ended, if it did.
+    fn turn(&self, turn_id: &str) -> ObservedTurn {
+        let events = match self {
+            Self::Read(events) => events,
+            Self::Gone(reason) => {
+                return ObservedTurn::Ended(IntakeTurnEnding::Failed, reason.clone());
+            }
+            Self::Unavailable => return ObservedTurn::Unavailable,
+        };
+        let finished = events.iter().find_map(|event| match &event.kind {
+            SessionEventKind::ModelTurnFinished {
+                turn_id: finished,
+                outcome,
+                message,
+            } if finished == turn_id => {
+                let (ending, outcome) = ending(*outcome);
+                Some(ObservedTurn::Ended(
+                    ending,
+                    match message {
+                        Some(message) => format!("{outcome}: {message}"),
+                        None => outcome,
+                    },
+                ))
+            }
+            _ => None,
+        });
+        finished
+            .or_else(|| cancelled_before_start(events, turn_id))
+            .unwrap_or(ObservedTurn::Running)
     }
 }
 
-/// Cancel `started`'s turn when it heads the intake queue but cannot run because its
-/// submitting client's context is gone, so the queue moves again; the item is then delivered
-/// as a new turn. Returns how the turn ended, or `None` when it is not held.
-async fn release_held_turn(
+/// How `turn_id` ended when its input was cancelled before it ran, which leaves no turn
+/// outcome: by a dispatcher that could not record so, or by a person.
+fn cancelled_before_start(events: &[SessionEvent], turn_id: &str) -> Option<ObservedTurn> {
+    let accepted = events.iter().find_map(|event| match &event.kind {
+        SessionEventKind::SubmissionAccepted { submission }
+            if submission.target.turn_id().0 == turn_id =>
+        {
+            Some(&submission.id)
+        }
+        _ => None,
+    })?;
+    events.iter().find_map(|event| match &event.kind {
+        SessionEventKind::SubmissionPendingCancelled {
+            submission_id,
+            operation_id,
+            ..
+        } if submission_id == accepted => Some(if operation_id.starts_with(RELEASE_OPERATION) {
+            ObservedTurn::Ended(IntakeTurnEnding::NotStarted, HELD_TURN.to_owned())
+        } else {
+            ObservedTurn::Ended(
+                IntakeTurnEnding::Cancelled,
+                "cancelled before it started".to_owned(),
+            )
+        }),
+        SessionEventKind::SubmissionCancelled { submission_id } if submission_id == accepted => {
+            Some(ObservedTurn::Ended(
+                IntakeTurnEnding::Cancelled,
+                "cancelled before it started".to_owned(),
+            ))
+        }
+        _ => None,
+    })
+}
+
+/// Why a released turn never ran.
+const HELD_TURN: &str =
+    "the queued intake turn could not run because the context it was submitted with is gone";
+
+/// Cancel this dispatcher's turns at the head of `session_id`'s queue that cannot run because
+/// their submitting client's context is gone, so the queue moves again. Work that waits for
+/// such a turn is recorded as never started and then delivered as a new turn.
+///
+/// A held turn that nothing waits for any more is cancelled too, such as one of an item that a
+/// person triaged or that a newer request replaced: it would hide the held turns behind it.
+async fn release_held_turns(
     client: &BcodeClient,
-    started: &StartedTriage,
-) -> Option<(IntakeTurnEnding, String)> {
-    let session_id = started.session_id.parse::<SessionId>().ok()?;
-    let status: SubmissionQueueStatus = client.queue_status(session_id).await.ok()?;
-    let blocker = status.blocker?;
-    if !matches!(
-        blocker,
-        SubmissionQueueBlocker::MissingContext | SubmissionQueueBlocker::IncompatibleContext
-    ) {
-        return None;
+    session_id: SessionId,
+) -> Result<(), FeedbackClientError> {
+    for _ in 0..RELEASES_PER_PASS {
+        let Some(held) = held_intake_turn(client, session_id).await else {
+            return Ok(());
+        };
+        let turn_id = &held.submission.target.turn_id().0;
+        let work = match awaited(client, session_id, &held).await? {
+            Awaited::Unrecorded => return Ok(()),
+            Awaited::Started(work) => Some(work),
+            Awaited::Nothing => None,
+        };
+        let submission_id = held.submission.id.clone();
+        let operation = format!("{RELEASE_OPERATION}{}", submission_id.0);
+        if let Err(error) = client
+            .cancel_pending_submission(
+                session_id,
+                submission_id,
+                held.receipt.accepted_event_sequence,
+                operation,
+            )
+            .await
+        {
+            tracing::warn!(%error, turn = %turn_id, "feedback: held intake turn not released");
+            return Ok(());
+        }
+        tracing::info!(turn = %turn_id, "feedback: released a held intake turn");
+        if let Some(work) = work {
+            work.ended(client, IntakeTurnEnding::NotStarted, HELD_TURN, None)
+                .await?;
+        }
     }
+    Ok(())
+}
+
+/// The head of the session's queue, when it is a feedback turn that is held for want of its
+/// context.
+async fn held_intake_turn(client: &BcodeClient, session_id: SessionId) -> Option<SubmissionRecord> {
+    let status = client.queue_status(session_id).await.ok()?;
     let held = status.oldest?;
     let ours = held
         .submission
@@ -317,30 +501,102 @@ async fn release_held_turn(
         .origin
         .as_ref()
         .is_some_and(|origin| origin.producer == FEEDBACK_INTAKE_APP_ID);
-    if !ours
-        || held.status != SubmissionStatus::Pending
-        || held.submission.target.turn_id().0 != started.turn_id
-    {
-        return None;
+    (ours
+        && held.status == SubmissionStatus::Pending
+        && matches!(
+            status.blocker,
+            Some(
+                SubmissionQueueBlocker::MissingContext
+                    | SubmissionQueueBlocker::IncompatibleContext
+            )
+        ))
+    .then_some(held)
+}
+
+/// What waits for a held turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Awaited {
+    /// Work whose request records this turn.
+    Started(Started),
+    /// Work that is still queued for this very turn, or the turn does not tell its work. The
+    /// next delivery of queued work finds the turn and records it, so it must stay.
+    Unrecorded,
+    /// Nothing: its item or its reports were decided, or wait for a newer generation.
+    Nothing,
+}
+
+/// What waits for `held`, by the work and generation in its idempotency key.
+async fn awaited(
+    client: &BcodeClient,
+    session_id: SessionId,
+    held: &SubmissionRecord,
+) -> Result<Awaited, FeedbackClientError> {
+    let session_id = session_id.to_string();
+    let turn_id = held.submission.target.turn_id().0.clone();
+    let key = held.submission.admission.idempotency_key.as_deref();
+    match key.and_then(IntakeWork::from_idempotency_key) {
+        None => Ok(Awaited::Unrecorded),
+        Some(IntakeWork::Item { id, generation }) => {
+            let item = crate::get(client, &GetFeedbackRequest { id }).await?;
+            Ok(awaited_by_item(
+                &item,
+                StartedTriage {
+                    id,
+                    generation,
+                    session_id,
+                    turn_id,
+                },
+            ))
+        }
+        Some(IntakeWork::Batch { key, generation }) => {
+            let delivery: Option<AdjudicationDelivery> =
+                call::<endpoints::AdjudicationDeliveryEndpoint>(
+                    client,
+                    &AdjudicationDeliveryRequest {
+                        key: key.clone(),
+                        generation,
+                    },
+                )
+                .await?;
+            Ok(awaited_by_batch(
+                delivery,
+                StartedAdjudication {
+                    key,
+                    session_id,
+                    turn_id,
+                },
+            ))
+        }
     }
-    let submission_id = held.submission.id.clone();
-    let cancelled = client
-        .cancel_pending_submission(
-            session_id,
-            submission_id.clone(),
-            held.receipt.accepted_event_sequence,
-            format!("feedback-redeliver:{}", submission_id.0),
-        )
-        .await;
-    if let Err(error) = cancelled {
-        tracing::warn!(%error, id = %started.id, "feedback: held intake turn not released");
-        return None;
+}
+
+/// Whether `item` waits for the held turn `held`.
+fn awaited_by_item(item: &FeedbackItem, held: StartedTriage) -> Awaited {
+    let Some(dispatch) = &item.triage_dispatch else {
+        return Awaited::Unrecorded;
+    };
+    if dispatch.generation > held.generation {
+        return Awaited::Nothing;
     }
-    tracing::info!(id = %started.id, ?blocker, "feedback: released a held intake turn");
-    Some((
-        IntakeTurnEnding::Failed,
-        format!("the queued intake turn could not run ({blocker:?}); delivering it again"),
-    ))
+    match dispatch.state {
+        // A merged item is not delivered, so nothing would ever record its turn.
+        TriageDispatchState::Queued if item.status != FeedbackStatus::Merged => Awaited::Unrecorded,
+        TriageDispatchState::Started if dispatch.turn_id.as_ref() == Some(&held.turn_id) => {
+            Awaited::Started(Started::Item(held))
+        }
+        _ => Awaited::Nothing,
+    }
+}
+
+/// Whether the reports with `delivery` wait for the held turn `held`.
+fn awaited_by_batch(delivery: Option<AdjudicationDelivery>, held: StartedAdjudication) -> Awaited {
+    match delivery {
+        Some(AdjudicationDelivery { turn_id: None }) => Awaited::Unrecorded,
+        Some(AdjudicationDelivery {
+            turn_id: Some(turn),
+        }) if turn == held.turn_id => Awaited::Started(Started::Batch(held)),
+        _ => Awaited::Nothing,
+    }
 }
 
 /// How a terminal turn outcome counts for delivery.
@@ -356,4 +612,170 @@ pub fn ending(outcome: ModelTurnOutcome) -> (IntakeTurnEnding, String) {
         | ModelTurnOutcome::ProviderUnavailable => IntakeTurnEnding::Failed,
     };
     (ending, format!("{outcome:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use bcode_session_models::{
+        CURRENT_SESSION_EVENT_SCHEMA_VERSION, ClientId, PromptSubmission, SubmissionId,
+        SubmissionPlacement, SubmissionTarget, TurnAdmissionMetadata, TurnId,
+    };
+
+    use super::*;
+
+    fn history(kinds: Vec<SessionEventKind>) -> IntakeHistory {
+        let session_id = SessionId::new();
+        IntakeHistory::Read(
+            (1..)
+                .zip(kinds)
+                .map(|(sequence, kind)| SessionEvent {
+                    schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+                    sequence,
+                    timestamp_ms: sequence,
+                    session_id,
+                    provenance: None,
+                    kind,
+                })
+                .collect(),
+        )
+    }
+
+    fn accepted(turn: &str) -> SessionEventKind {
+        SessionEventKind::SubmissionAccepted {
+            submission: PromptSubmission {
+                id: SubmissionId(format!("submission-{turn}")),
+                client_id: ClientId::new(),
+                text: "decide".into(),
+                admission: TurnAdmissionMetadata::default(),
+                requested_placement: SubmissionPlacement::FollowUp,
+                target: SubmissionTarget::OwnTurn {
+                    turn_id: TurnId(turn.into()),
+                },
+                execution_descriptor: None,
+                redirected_from: None,
+                steering_refusal: None,
+            },
+        }
+    }
+
+    fn cancelled(turn: &str, operation_id: &str) -> SessionEventKind {
+        SessionEventKind::SubmissionPendingCancelled {
+            submission_id: SubmissionId(format!("submission-{turn}")),
+            expected_accepted_sequence: 1,
+            operation_id: operation_id.into(),
+        }
+    }
+
+    #[test]
+    fn a_failed_turn_keeps_the_reason_its_session_recorded() {
+        let history = history(vec![
+            accepted("t-1"),
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "t-1".into(),
+                outcome: ModelTurnOutcome::Error,
+                message: Some("the provider refused the request".into()),
+            },
+        ]);
+        assert_eq!(
+            history.turn("t-1"),
+            ObservedTurn::Ended(
+                IntakeTurnEnding::Failed,
+                "Error: the provider refused the request".into()
+            )
+        );
+        assert_eq!(history.turn("t-2"), ObservedTurn::Running);
+    }
+
+    /// The release may be the last thing a dispatcher did: the next one still learns of it.
+    #[test]
+    fn a_turn_cancelled_before_it_ran_has_ended() {
+        let history = history(vec![
+            accepted("released"),
+            accepted("stopped"),
+            accepted("waiting"),
+            cancelled("released", "feedback-redeliver:submission-released"),
+            cancelled("stopped", "by-a-person"),
+        ]);
+        assert!(matches!(
+            history.turn("released"),
+            ObservedTurn::Ended(IntakeTurnEnding::NotStarted, _)
+        ));
+        assert!(matches!(
+            history.turn("stopped"),
+            ObservedTurn::Ended(IntakeTurnEnding::Cancelled, _)
+        ));
+        assert_eq!(history.turn("waiting"), ObservedTurn::Running);
+    }
+
+    fn held_item(generation: u32) -> StartedTriage {
+        StartedTriage {
+            id: bcode_feedback_models::FeedbackId(1),
+            generation,
+            session_id: "s".into(),
+            turn_id: "held".into(),
+        }
+    }
+
+    #[test]
+    fn a_held_turn_is_kept_only_while_its_own_generation_waits() {
+        use TriageDispatchState::{Blocked, Completed, Queued, Skipped, Started as Admitted};
+
+        let mut item = crate::tests::item(Vec::new());
+        let mut decide = |state, generation, turn: Option<&str>, status| {
+            item.status = status;
+            item.triage_dispatch = Some(bcode_feedback_models::TriageDispatch {
+                state,
+                generation,
+                attempts: 0,
+                requested_at_ms: 1,
+                updated_at_ms: 1,
+                next_attempt_at_ms: None,
+                last_error: None,
+                blocked_reason: None,
+                session_id: None,
+                turn_id: turn.map(str::to_owned),
+            });
+            awaited_by_item(&item, held_item(2))
+        };
+        let open = FeedbackStatus::Open;
+        assert_eq!(decide(Queued, 2, None, open), Awaited::Unrecorded);
+        assert_eq!(
+            decide(Admitted, 2, Some("held"), open),
+            Awaited::Started(Started::Item(held_item(2)))
+        );
+        // A newer request: queued, or already admitted behind the held turn.
+        assert_eq!(decide(Queued, 3, Some("held"), open), Awaited::Nothing);
+        assert_eq!(decide(Admitted, 3, Some("newer"), open), Awaited::Nothing);
+        for state in [Blocked, Skipped, Completed] {
+            assert_eq!(decide(state, 2, Some("held"), open), Awaited::Nothing);
+        }
+        assert_eq!(
+            decide(Queued, 2, None, FeedbackStatus::Merged),
+            Awaited::Nothing
+        );
+    }
+
+    #[test]
+    fn a_held_batch_is_kept_only_while_reports_wait_for_it() {
+        let held = StartedAdjudication {
+            key: "r-17".into(),
+            session_id: "s".into(),
+            turn_id: "held".into(),
+        };
+        let decide = |delivery: Option<Option<&str>>| {
+            awaited_by_batch(
+                delivery.map(|turn| AdjudicationDelivery {
+                    turn_id: turn.map(str::to_owned),
+                }),
+                held.clone(),
+            )
+        };
+        assert_eq!(decide(None), Awaited::Nothing);
+        assert_eq!(decide(Some(None)), Awaited::Unrecorded);
+        assert_eq!(decide(Some(Some("newer"))), Awaited::Nothing);
+        assert_eq!(
+            decide(Some(Some("held"))),
+            Awaited::Started(Started::Batch(held.clone()))
+        );
+    }
 }

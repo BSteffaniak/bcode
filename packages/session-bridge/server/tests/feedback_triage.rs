@@ -763,3 +763,249 @@ async fn started_turn_checks_are_non_owning_and_do_not_steal_intake_leases() {
 
     daemon.stop().await;
 }
+
+/// Input for the intake session about `work`, submitted under `key`, whose submitting client's
+/// context is gone.
+fn held_submission(work: &str, key: String, turn: &str) -> bcode_session_models::PromptSubmission {
+    bcode_session_models::PromptSubmission {
+        id: bcode_session_models::SubmissionId(format!("submission-{turn}")),
+        client_id: bcode_session_models::ClientId::new(),
+        text: "decide".into(),
+        admission: bcode_session_models::TurnAdmissionMetadata {
+            origin: Some(bcode_session_models::TurnOrigin {
+                producer: bcode_feedback_models::FEEDBACK_INTAKE_APP_ID.into(),
+                correlation_id: Some(work.into()),
+                display_label: None,
+            }),
+            idempotency_key: Some(key),
+            ..bcode_session_models::TurnAdmissionMetadata::default()
+        },
+        requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+        target: bcode_session_models::SubmissionTarget::OwnTurn {
+            turn_id: bcode_session_models::TurnId(turn.into()),
+        },
+        execution_descriptor: None,
+        redirected_from: None,
+        steering_refusal: None,
+    }
+}
+
+/// Report `what` about `page_list`'s output from `session`, as an agent.
+fn report(
+    store: &bcode_feedback::FeedbackStore,
+    session: &str,
+    what: &str,
+) -> bcode_feedback_models::ReportReceipt {
+    store
+        .report(
+            &bcode_feedback_models::ReportFeedbackRequest {
+                report: bcode_feedback_models::AgentReport {
+                    app: "bcode".into(),
+                    title: "page_list output is confusing".into(),
+                    what_happened: what.into(),
+                    expected: None,
+                    impact: None,
+                    evidence: None,
+                    area: None,
+                    fingerprint: Some("confusing_output:page_list".into()),
+                },
+                reporter: bcode_feedback_models::Reporter {
+                    session_id: Some(session.into()),
+                    ..bcode_feedback_models::Reporter::new(
+                        bcode_feedback_models::ReporterKind::Agent,
+                    )
+                },
+            },
+            &bcode_feedback_models::ReportPolicy::default(),
+            1_000,
+        )
+        .expect("report")
+}
+
+/// A batch's turn that is held, as a stopped daemon can leave it, behind held turns nothing
+/// waits for any more: of an item triaged meanwhile, of an item with a newer request, and of a
+/// batch without reports. The next daemon releases them all and has the report decided.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_turn_for_a_batch_of_reports_is_released_and_the_reports_are_decided() {
+    let _serial = SERIAL.lock().await;
+    let root = root();
+    let sessions_root = state_location(root.path()).sessions_root().to_path_buf();
+    let sessions =
+        bcode_session::SessionManager::persistent(&sessions_root).expect("session store");
+    let intake = sessions
+        .create_session(None, root.path().to_owned())
+        .await
+        .expect("intake session")
+        .id;
+
+    let store_root = bcode_config::default_state_dir();
+    let (triaged, asked_again, pending) = tokio::task::spawn_blocking(move || {
+        let store = bcode_feedback::FeedbackStore::open_in_state_dir(&store_root).expect("store");
+        let triaged = store
+            .record(&triaging(1, "Triaged"), 1_000)
+            .expect("record")
+            .id;
+        store.request_triage(triaged, 1_000).expect("request");
+        store
+            .triage(
+                &bcode_feedback_models::TriageFeedbackRequest {
+                    id: triaged,
+                    triage: bcode_feedback_models::Triage {
+                        title: "Triaged by hand".into(),
+                        ..bcode_feedback_models::Triage::default()
+                    },
+                },
+                1_000,
+            )
+            .expect("triage");
+        let asked_again = store
+            .record(&triaging(2, "Asked again"), 1_000)
+            .expect("record")
+            .id;
+        store.request_triage(asked_again, 1_000).expect("request");
+        store
+            .triage(
+                &bcode_feedback_models::TriageFeedbackRequest {
+                    id: asked_again,
+                    triage: bcode_feedback_models::Triage {
+                        title: "Triaged by hand".into(),
+                        ..bcode_feedback_models::Triage::default()
+                    },
+                },
+                1_000,
+            )
+            .expect("triage");
+        let newer = store
+            .request_triage(asked_again, 1_000)
+            .expect("request again")
+            .triage_dispatch
+            .expect("request");
+        assert_eq!(
+            (newer.state, newer.generation),
+            (TriageDispatchState::Queued, 2)
+        );
+        let known = report(
+            &store,
+            "s-1",
+            "The page_list output is ordered strangely and hard to read.",
+        )
+        .item
+        .expect("filed");
+        // The fake model runs the last line when it gets to see the report.
+        let pending = report(
+            &store,
+            "s-2",
+            &format!(
+                "Results from page_list come back in a strange order.\n\
+                 tool-call feedback.adjudicate {{\"report\":\"r-2\",\"decision\":\"attach\",\
+                 \"item\":\"{known}\",\"reasoning\":\"The same order.\"}}"
+            ),
+        );
+        assert_eq!(
+            pending.state,
+            bcode_feedback_models::ReportState::Pending,
+            "{pending:?}"
+        );
+        assert_eq!(pending.report.to_string(), "r-2");
+        let batch = store
+            .lease_adjudication(
+                &bcode_feedback_models::LeaseAdjudicationRequest {
+                    holder: "stopped".into(),
+                    lease_ms: 1,
+                    limit: 8,
+                    ignore_retry_delay: true,
+                },
+                1_000,
+            )
+            .expect("lease")
+            .expect("batch");
+        store
+            .adjudication_started(&bcode_feedback_models::AdjudicationStartedRequest {
+                key: batch.key,
+                holder: batch.holder,
+                session_id: intake.to_string(),
+                turn_id: "held-batch".into(),
+            })
+            .expect("started");
+        store
+            .claim_intake_session(&bcode_feedback_models::ClaimIntakeSessionRequest {
+                session_id: intake.to_string(),
+                expected: None,
+            })
+            .expect("claim");
+        (triaged, asked_again, pending.report)
+    })
+    .await
+    .expect("prepare the store");
+    let batch = |key: &str| format!("feedback-reports:{key}:1");
+    for (work, key, turn) in [
+        (
+            triaged.to_string(),
+            bcode_feedback_models::triage_idempotency_key(triaged, 1),
+            "held-item",
+        ),
+        (
+            asked_again.to_string(),
+            bcode_feedback_models::triage_idempotency_key(asked_again, 1),
+            "held-older",
+        ),
+        ("r-99".to_owned(), batch("r-99"), "held-orphan"),
+        (
+            pending.to_string(),
+            batch(&pending.to_string()),
+            "held-batch",
+        ),
+    ] {
+        sessions
+            .accept_submission(intake, held_submission(&work, key, turn))
+            .await
+            .expect("accept");
+    }
+    sessions
+        .release_idle_session_resources(intake)
+        .await
+        .expect("release");
+    drop(sessions);
+
+    let daemon = root.daemon(true).await;
+    let deadline = tokio::time::Instant::now() + RECOVERY;
+    let decided = loop {
+        let reports = bcode_feedback_client::reports(
+            &daemon.client,
+            &bcode_feedback_models::ReportQuery {
+                id: Some(pending),
+                ..bcode_feedback_models::ReportQuery::default()
+            },
+        )
+        .await
+        .expect("reports");
+        let [report] = reports.as_slice() else {
+            panic!("one report: {reports:?}");
+        };
+        if report.decided_by.is_some() {
+            break report.clone();
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!(
+                "not decided: {report:#?}\n{:#?}",
+                history(&daemon.client).await
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        (decided.state, decided.decided_by),
+        (
+            bcode_feedback_models::ReportState::Attached,
+            Some(bcode_feedback_models::DecidedBy::Llm)
+        ),
+        "{decided:#?}"
+    );
+    let released = history(&daemon.client)
+        .await
+        .into_iter()
+        .filter(|kind| matches!(kind, SessionEventKind::SubmissionPendingCancelled { .. }))
+        .count();
+    assert_eq!(released, 4, "all held turns are released, once");
+    daemon.stop().await;
+}

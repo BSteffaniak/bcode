@@ -1,5 +1,5 @@
-//! Delivering uncertain reports to the intake agent, reconciling the turns that decide them,
-//! and telling reporting sessions what became of their reports.
+//! Delivering uncertain reports to the intake agent and telling reporting sessions what became
+//! of their reports.
 //!
 //! The intake agent receives a batch of reports in one turn, each with its shortlisted items
 //! (their summaries, notes, history and occurrences), and settles each with
@@ -13,13 +13,13 @@ use bcode_client::{BcodeClient, ClientError};
 use bcode_feedback_models::contract::client as endpoints;
 use bcode_feedback_models::{
     AdjudicationBatch, AdjudicationCase, AdjudicationFailedRequest, AdjudicationStartedRequest,
-    AdjudicationTurnEndedRequest, FEEDBACK_INTAKE_APP_ID, FeedbackChange, FeedbackItem,
-    LeaseAdjudicationRequest, MAX_ADJUDICATION_BATCH, NoticeQuery, NoticesShownRequest,
-    ReportNotice, ReportReceipt, StartedAdjudication, StartedTriageQuery, bounded_note, clip,
+    FEEDBACK_INTAKE_APP_ID, FeedbackChange, FeedbackItem, LeaseAdjudicationRequest,
+    MAX_ADJUDICATION_BATCH, NoticeQuery, NoticesShownRequest, ReportNotice, ReportReceipt,
+    bounded_note, clip,
 };
 use bcode_session_models::{
-    SessionEventKind, SessionHistoryDirection, SessionHistoryQuery, SessionId, TurnAdmission,
-    TurnAdmissionMetadata, TurnContext, TurnContextBlock, TurnOrigin, TurnRejectionReason,
+    SessionEvent, SessionEventKind, SessionId, TurnAdmission, TurnAdmissionMetadata, TurnContext,
+    TurnContextBlock, TurnOrigin, TurnRejectionReason,
 };
 
 use crate::dispatch::DELIVERY_LEASE;
@@ -30,14 +30,10 @@ use crate::{FeedbackClientError, call};
 pub const NOTICE_SOURCE: &str = bcode_feedback_models::FEEDBACK_PLUGIN_ID;
 /// Notices posted per pass.
 const NOTICES_PER_PASS: usize = 16;
-/// Started batches checked per pass.
-const CHECKS_PER_PASS: usize = 8;
 /// Most bytes of one batch's turn text.
 const MAX_BATCH_TEXT_BYTES: usize = 48 * 1024;
 /// Most bytes of one quoted field in a batch.
 const MAX_FIELD_BYTES: usize = 1024;
-/// Session events read to total a turn's tokens.
-const USAGE_SCAN: usize = 256;
 
 /// Standing instructions for a batch of reports.
 const INSTRUCTIONS: &str = "\
@@ -91,8 +87,14 @@ pub async fn deliver_reports(
         return Ok(None);
     };
     let outcome = match ensure_intake_session(client).await {
-        Ok(session_id) => submit_batch(client, session_id, &batch).await,
-        Err(error) => Err(SubmitFailure::Transient(error.to_string())),
+        Ok(session_id) => submit_batch(client, session_id, &batch)
+            .await
+            .map_err(|failure| (Some(session_id.to_string()), failure)),
+        Err(FeedbackClientError::IntakeOwnedElsewhere {
+            session_id,
+            message,
+        }) => Err((Some(session_id), SubmitFailure::OwnedElsewhere(message))),
+        Err(error) => Err((None, SubmitFailure::Transient(error.to_string()))),
     };
     match outcome {
         Ok(receipt) => {
@@ -108,13 +110,9 @@ pub async fn deliver_reports(
             .await?;
             Ok(Some(receipt))
         }
-        Err(failure) => {
-            let (reason, retry) = match failure {
-                SubmitFailure::Transient(reason)
-                | SubmitFailure::Unwritable(reason)
-                | SubmitFailure::OwnedElsewhere(reason) => (reason, true),
-                SubmitFailure::Invalid(reason) | SubmitFailure::Refused(reason) => (reason, false),
-            };
+        Err((session_id, failure)) => {
+            let (reason, retry) = delivery_failure(session_id.as_deref(), failure);
+            tracing::warn!(batch = %batch.key, %reason, "feedback: reports not delivered");
             let () = call::<endpoints::AdjudicationFailedEndpoint>(
                 client,
                 &AdjudicationFailedRequest {
@@ -127,6 +125,25 @@ pub async fn deliver_reports(
             .await?;
             Ok(None)
         }
+    }
+}
+
+/// The reason recorded on a batch's reports for `failure`, and whether to deliver it again.
+///
+/// While another daemon owns the intake session, the reports keep waiting: they are not filed
+/// as new items unread, and the reason says how to free the session.
+fn delivery_failure(session_id: Option<&str>, failure: SubmitFailure) -> (String, bool) {
+    match failure {
+        SubmitFailure::OwnedElsewhere(reason) => (
+            crate::dispatch::owned_elsewhere_reason(
+                session_id.unwrap_or("of feedback"),
+                &reason,
+                "the reports wait and are tried again, less often each time",
+            ),
+            true,
+        ),
+        SubmitFailure::Transient(reason) | SubmitFailure::Unwritable(reason) => (reason, true),
+        SubmitFailure::Invalid(reason) | SubmitFailure::Refused(reason) => (reason, false),
     }
 }
 
@@ -161,6 +178,11 @@ pub async fn submit_batch(
         .map_err(|error| match error {
             ClientError::Server { code, message } if crate::is_unwritable_session_code(&code) => {
                 SubmitFailure::Unwritable(message)
+            }
+            ClientError::Server { code, message }
+                if crate::is_owned_elsewhere_session_code(&code) =>
+            {
+                SubmitFailure::OwnedElsewhere(message)
             }
             error => SubmitFailure::Transient(format!("submitting to the intake session: {error}")),
         })? {
@@ -297,58 +319,11 @@ fn candidate_details(out: &mut String, item: &FeedbackItem) {
     }
 }
 
-/// Reconcile started batch turns that have ended.
-///
-/// One call checks at most 8 batches.
-///
-/// # Errors
-/// [`call`]'s errors.
-pub async fn check_started_batches(client: &BcodeClient) -> Result<(), FeedbackClientError> {
-    let started: Vec<StartedAdjudication> = call::<endpoints::StartedAdjudicationsEndpoint>(
-        client,
-        &StartedTriageQuery {
-            limit: CHECKS_PER_PASS,
-        },
-    )
-    .await?;
-    for batch in started {
-        let crate::worker::ObservedTurn::Ended(ending, _) =
-            crate::worker::observed_ending(client, &batch.session_id, &batch.turn_id).await
-        else {
-            continue;
-        };
-        let tokens = turn_tokens(client, &batch.session_id, &batch.turn_id).await;
-        let () = call::<endpoints::AdjudicationTurnEndedEndpoint>(
-            client,
-            &AdjudicationTurnEndedRequest {
-                key: batch.key,
-                turn_id: batch.turn_id,
-                ending,
-                tokens,
-            },
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-/// Tokens a turn used, from its usage observations: the largest cumulative observation of each
-/// provider request, summed. `None` when it cannot be read.
-async fn turn_tokens(client: &BcodeClient, session_id: &str, turn_id: &str) -> Option<u64> {
-    let session_id = session_id.parse::<SessionId>().ok()?;
-    let page = client
-        .session_history_page(
-            session_id,
-            SessionHistoryQuery {
-                cursor: None,
-                limit: USAGE_SCAN,
-                direction: SessionHistoryDirection::Backward,
-            },
-        )
-        .await
-        .ok()?;
+/// Tokens a turn used, from its usage observations in `events`: the largest cumulative
+/// observation of each provider request, summed. `None` when there are none.
+pub(crate) fn turn_tokens(events: &[SessionEvent], turn_id: &str) -> Option<u64> {
     let mut requests: BTreeMap<String, u64> = BTreeMap::new();
-    for (index, event) in page.events.iter().enumerate() {
+    for (index, event) in events.iter().enumerate() {
         if let SessionEventKind::ModelUsage {
             turn_id: turn,
             usage,
@@ -421,4 +396,29 @@ pub async fn post_notices(client: &BcodeClient) -> Result<usize, FeedbackClientE
                 .await?;
     }
     Ok(posted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_owned_elsewhere_keeps_reports_waiting_and_says_how_to_free_it() {
+        let (reason, retry) = delivery_failure(
+            Some("5508658a"),
+            SubmitFailure::OwnedElsewhere("owned by another daemon".into()),
+        );
+        assert!(retry, "reports are not filed as new items unread");
+        for part in [
+            "owned by another daemon",
+            "bcode session diagnose 5508658a",
+            "bcode session release-owner 5508658a",
+        ] {
+            assert!(reason.contains(part), "{part} missing: {reason}");
+        }
+        assert_eq!(
+            delivery_failure(None, SubmitFailure::Refused("no".into())),
+            ("no".to_owned(), false)
+        );
+    }
 }

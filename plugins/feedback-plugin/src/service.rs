@@ -102,6 +102,7 @@ stored! {
         store.adjudication_failed(&request, policy, now)
     };
     StartedAdjudicationsEndpoint => |store, query, _, _| store.started_adjudications(query.limit);
+    AdjudicationDeliveryEndpoint => |store, request, _, _| store.adjudication_delivery(&request);
     AdjudicationTurnEndedEndpoint => |store, request, policy, now| {
         store.adjudication_turn_ended(&request, policy, now)
     };
@@ -579,6 +580,18 @@ impl contract::v1::Feedback for FeedbackPlugin {
         self.serve::<client::StartedAdjudicationsEndpoint>(
             cx,
             client::StartedAdjudicationsRequest { request },
+        )
+        .await
+    }
+
+    async fn adjudication_delivery(
+        &self,
+        cx: &Call,
+        request: contract::AdjudicationDeliveryRequest,
+    ) -> author::Result<Option<contract::AdjudicationDelivery>> {
+        self.serve::<client::AdjudicationDeliveryEndpoint>(
+            cx,
+            client::AdjudicationDeliveryRequest { request },
         )
         .await
     }

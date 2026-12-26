@@ -179,6 +179,7 @@ impl From<AdjudicationTurnEndedRequest> for wire::AdjudicationTurnEndedRequest {
             key: value.key,
             turn_id: value.turn_id,
             ending: value.ending.into(),
+            detail: value.detail,
             tokens: value.tokens,
         }
     }
@@ -191,6 +192,7 @@ impl TryFrom<wire::AdjudicationTurnEndedRequest> for AdjudicationTurnEndedReques
             key: value.key,
             turn_id: value.turn_id,
             ending: value.ending.try_into()?,
+            detail: value.detail,
             tokens: value.tokens,
         })
     }
@@ -202,6 +204,7 @@ impl From<IntakeTurnEnding> for wire::IntakeTurnEnding {
             IntakeTurnEnding::Failed => Self::Failed,
             IntakeTurnEnding::Untriaged => Self::Untriaged,
             IntakeTurnEnding::Cancelled => Self::Cancelled,
+            IntakeTurnEnding::NotStarted => Self::NotStarted,
         }
     }
 }
@@ -213,6 +216,7 @@ impl TryFrom<wire::IntakeTurnEnding> for IntakeTurnEnding {
             wire::IntakeTurnEnding::Failed => Self::Failed,
             wire::IntakeTurnEnding::Untriaged => Self::Untriaged,
             wire::IntakeTurnEnding::Cancelled => Self::Cancelled,
+            wire::IntakeTurnEnding::NotStarted => Self::NotStarted,
         })
     }
 }
@@ -233,6 +237,42 @@ impl TryFrom<wire::StartedAdjudication> for StartedAdjudication {
         Ok(Self {
             key: value.key,
             session_id: value.session_id,
+            turn_id: value.turn_id,
+        })
+    }
+}
+
+impl From<AdjudicationDeliveryRequest> for wire::AdjudicationDeliveryRequest {
+    fn from(value: AdjudicationDeliveryRequest) -> Self {
+        Self {
+            key: value.key,
+            generation: value.generation,
+        }
+    }
+}
+
+impl TryFrom<wire::AdjudicationDeliveryRequest> for AdjudicationDeliveryRequest {
+    type Error = WireError;
+    fn try_from(value: wire::AdjudicationDeliveryRequest) -> Result<Self, WireError> {
+        Ok(Self {
+            key: value.key,
+            generation: value.generation,
+        })
+    }
+}
+
+impl From<AdjudicationDelivery> for wire::AdjudicationDelivery {
+    fn from(value: AdjudicationDelivery) -> Self {
+        Self {
+            turn_id: value.turn_id,
+        }
+    }
+}
+
+impl TryFrom<wire::AdjudicationDelivery> for AdjudicationDelivery {
+    type Error = WireError;
+    fn try_from(value: wire::AdjudicationDelivery) -> Result<Self, WireError> {
+        Ok(Self {
             turn_id: value.turn_id,
         })
     }
@@ -1239,6 +1279,7 @@ impl From<StoredReport> for wire::StoredReport {
             score_permille: value.score_permille,
             signals: value.signals,
             held_reason: value.held_reason,
+            last_error: value.last_error,
         }
     }
 }
@@ -1258,6 +1299,7 @@ impl TryFrom<wire::StoredReport> for StoredReport {
             score_permille: value.score_permille,
             signals: value.signals,
             held_reason: value.held_reason,
+            last_error: value.last_error,
         })
     }
 }
@@ -1443,6 +1485,7 @@ impl TryFrom<wire::MergeFeedbackRequest> for MergeFeedbackRequest {
 impl From<ReportQuery> for wire::ReportQuery {
     fn from(value: ReportQuery) -> Self {
         Self {
+            id: value.id.map(Into::into),
             states: value.states.into_iter().map(Into::into).collect(),
             session_id: value.session_id,
             limit: u64::try_from(value.limit).unwrap_or(u64::MAX),
@@ -1454,6 +1497,7 @@ impl TryFrom<wire::ReportQuery> for ReportQuery {
     type Error = WireError;
     fn try_from(value: wire::ReportQuery) -> Result<Self, WireError> {
         Ok(Self {
+            id: value.id.map(TryInto::try_into).transpose()?,
             states: value
                 .states
                 .into_iter()
@@ -2336,6 +2380,8 @@ wire_types!(
     AdjudicationStartedRequest,
     AdjudicationFailedRequest,
     StartedAdjudication,
+    AdjudicationDeliveryRequest,
+    AdjudicationDelivery,
     AdjudicationTurnEndedRequest,
     NoticeQuery,
     ReportNotice,
@@ -2436,6 +2482,7 @@ operations! {
     AdjudicationStartedEndpoint(AdjudicationStartedRequest: AdjudicationStartedRequest) -> ();
     AdjudicationFailedEndpoint(AdjudicationFailedRequest: AdjudicationFailedRequest) -> ();
     StartedAdjudicationsEndpoint(StartedAdjudicationsRequest: StartedTriageQuery) -> Vec<StartedAdjudication>;
+    AdjudicationDeliveryEndpoint(AdjudicationDeliveryRequest: AdjudicationDeliveryRequest) -> Option<AdjudicationDelivery>;
     AdjudicationTurnEndedEndpoint(AdjudicationTurnEndedRequest: AdjudicationTurnEndedRequest) -> ();
     PendingNoticesEndpoint(PendingNoticesRequest: NoticeQuery) -> Vec<ReportNotice>;
     NoticesShownEndpoint(NoticesShownRequest: NoticesShownRequest) -> ();
