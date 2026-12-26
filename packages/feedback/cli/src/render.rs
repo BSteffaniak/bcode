@@ -935,7 +935,7 @@ fn size(bytes: u64) -> String {
     format!("{value} {}", UNITS[unit])
 }
 
-/// `at_ms` as UTC `YYYY-MM-DD HH:MM`.
+/// `at_ms` as UTC `YYYY-MM-DD HH:MMZ`.
 pub fn timestamp(at_ms: u64) -> String {
     let seconds = at_ms / 1000;
     let days = i64::try_from(seconds / 86_400).unwrap_or(0);

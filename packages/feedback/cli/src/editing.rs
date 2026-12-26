@@ -139,6 +139,8 @@ pub struct SetArgs {
     #[arg(long = "tag", value_name = "[+|-]TAG", allow_hyphen_values = true)]
     pub tags: Vec<String>,
     /// Add or replace context as KEY=VALUE (repeatable).
+    ///
+    /// Models can read the value, even when it replaces a sensitive one.
     #[arg(long = "facet", value_name = "KEY=VALUE", value_parser = parse_facet)]
     pub facets: Vec<(String, String)>,
     /// Add or replace context the model must not read, as KEY=VALUE (repeatable).

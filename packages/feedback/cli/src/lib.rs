@@ -186,7 +186,7 @@ pub enum FeedbackCommand {
     Unmerge {
         /// The merged item.
         id: FeedbackId,
-        /// Why.
+        /// Why; not recorded.
         #[arg(long)]
         reason: Option<String>,
         /// Print JSON.
@@ -515,8 +515,8 @@ pub struct RunOutcome {
 /// Returns a printable message when the input is unusable (such as invalid request JSON, a
 /// missing attachment path or no repository to work in), or when the daemon, the feedback
 /// service, the intake session, a worktree or a started agent session cannot complete the
-/// command. After `submit` has recorded an item, a failed attachment or delivery is only
-/// reported on stderr.
+/// command. After `submit` has recorded an item, a failed attachment is only reported on
+/// stderr, and a failed delivery only on stderr or in the printed item's triage status.
 pub async fn run(cli: FeedbackCli, client: &BcodeClient) -> Result<RunOutcome, String> {
     run_with_execution(cli, client, Execution::default()).await
 }
