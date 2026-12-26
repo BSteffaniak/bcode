@@ -939,8 +939,10 @@ pub struct ProviderControlsConfig {
     /// Anthropic providers.
     #[serde(default)]
     pub attribute_mappings: BTreeMap<String, BTreeMap<String, AttributeRequestMapping>>,
-    /// Fields removed from OpenAI-compatible chat completion requests. When none are configured,
-    /// configuration loading adds `reasoning_effort` and `thinking` for `DeepSeek` base URLs.
+    /// Fields removed from chat completion requests, for providers of every kind. For `anthropic`
+    /// and `openai-codex` they are removed before the translation, so they cannot make a request
+    /// unsupported. When none are configured, configuration loading adds `reasoning_effort` and
+    /// `thinking` for `DeepSeek` base URLs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_request_fields: Vec<String>,
 }
