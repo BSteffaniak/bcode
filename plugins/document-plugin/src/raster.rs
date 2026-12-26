@@ -12,8 +12,10 @@ use std::{
 /// and image files are removed when the operation finishes. Callers must obtain
 /// authorization before transmitting the returned private image to a provider.
 ///
-/// `page` counts from 1. The result is a PNG scaled so that its longer side is
-/// 1600 pixels. The call blocks, and polls `cancelled` while the rasterizer runs.
+/// `page` counts from 1 up to at most 20, and `pdf` must start with `%PDF-` and be
+/// at most 16 MiB, as must the result. The result is a PNG scaled so that its
+/// longer side is 1600 pixels. The call blocks for up to 30 seconds of
+/// rasterizing, and polls `cancelled` while the rasterizer runs.
 ///
 /// # Errors
 /// Returns an error for invalid limits, missing Poppler, cancellation, timeout,

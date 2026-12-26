@@ -442,8 +442,8 @@ enum DocumentError {
 ///
 /// Returns an error when the runtime or scratch directory cannot be created, the path is empty or
 /// lacks a `.pdf` extension, `pdftotext` is installed but fails (even if native extraction
-/// succeeded), or native extraction fails and `pdftotext` is not available. Text over 20 MiB is
-/// truncated, not an error.
+/// succeeded), native extraction fails and `pdftotext` is not available, or the native extractor
+/// panics on a malformed PDF. Text over 20 MiB is truncated, not an error.
 pub fn extract_document_path(path: &Path) -> Result<ExtractResponse, String> {
     let runtime = ProviderRuntime::new().map_err(|error| error.to_string())?;
     runtime
@@ -462,6 +462,8 @@ pub fn extract_document_path(path: &Path) -> Result<ExtractResponse, String> {
 
 /// Extract a PDF from the request's local path or URL.
 ///
+/// PDF parsing and `pdftotext` run synchronously, blocking the polling thread.
+///
 /// # Errors
 ///
 /// Returns an error for an invalid source, download failure or timeout, I/O failure, input without
@@ -472,6 +474,7 @@ pub fn extract_document_path(path: &Path) -> Result<ExtractResponse, String> {
 /// # Panics
 ///
 /// For a URL source, panics if not polled within a Tokio runtime that has I/O and time enabled.
+/// The native extractor can also panic on a malformed PDF.
 pub async fn extract_document(request: ExtractRequest) -> Result<ExtractResponse, String> {
     extract_async(request, None)
         .await
