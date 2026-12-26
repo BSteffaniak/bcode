@@ -745,6 +745,9 @@ pub struct OperationFailRequest {
 }
 
 /// Request to run a claimed operation.
+///
+/// Only scheduled company ticks, agent planning and task work are run. An operation of another
+/// kind is marked completed without its command being carried out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRunClaimedRequest {
     /// Workspace or repository directory.
@@ -754,6 +757,9 @@ pub struct OperationRunClaimedRequest {
 }
 
 /// Request to let the scheduler claim and run a bounded batch of work.
+///
+/// Each operation is run as [`OperationRunClaimedRequest`] describes, so not every kind is
+/// carried out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerTickRequest {
     /// Workspace or repository directory.
@@ -784,7 +790,8 @@ pub struct SchedulerTickReport {
 pub struct PreparedAiWorkItem {
     /// Stable prepared work id.
     pub id: String,
-    /// Related operation id.
+    /// Meant for the related operation's id, but work prepared while submitting a command holds
+    /// the command's session id, or its command id if it names no session.
     pub operation_id: String,
     /// Work kind.
     pub kind: String,
