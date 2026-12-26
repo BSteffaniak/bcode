@@ -10,7 +10,7 @@
 //! lost when triage cannot run now, then delivers it to the single intake session as a
 //! follow-up turn whose context blocks carry the item id, application and facets. What cannot
 //! be delivered now stays queued and the daemon delivers it later, unless the failure blocks
-//! it; `show` and `inbox` say where each item's triage stands, and `triage` asks again for a
+//! it; `show` and `list` say where each item's triage stands, and `triage` asks again for a
 //! blocked one.
 //!
 //! After recording, `edit`, `note`, `answer`, `set`, `attach` and `detach` change an item; each
@@ -508,8 +508,11 @@ pub struct RunOutcome {
 
 /// Run one command through `client` with the default execution policy.
 ///
-/// `bcode feedback` passes the client of its own daemon; `bcode-feedback` passes the
-/// installed Bcode's ([`BcodeClient::for_installed_bcode`]).
+/// If [`FeedbackCommand::submits_model_work`] returns true, `client` needs a runtime context for
+/// the work to run with the caller's account selection; [`BcodeClient::for_installed_bcode`]
+/// gives one to applications other than Bcode. Other commands need none, and without one
+/// ([`BcodeClient::for_installed_bcode_without_runtime_context`]) they work whatever that
+/// selection is.
 ///
 /// # Errors
 /// Returns a printable message when the input is unusable (such as invalid request JSON, a
