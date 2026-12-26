@@ -260,13 +260,15 @@ pub enum SessionStorageCompatibility {
 }
 
 impl SessionDbError {
-    /// Return whether this error indicates transient ownership of the database lock, or of the
-    /// session lock taken around it.
+    /// Return whether this error indicates transient ownership of the database lock, of the
+    /// session lock taken around it, or of the storage gate that maintenance also takes (an I/O
+    /// error saying the operation would block).
     #[must_use]
     pub fn is_lock_error(&self) -> bool {
         matches!(self, Self::Connection(error) if is_database_lock_error(error))
             || matches!(self, Self::Database(error) if is_database_lock_error_message(&error.to_string()))
             || matches!(self, Self::Lease(error) if error.is_lock_error())
+            || matches!(self, Self::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     }
 }
 

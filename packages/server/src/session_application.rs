@@ -2857,6 +2857,10 @@ mod tests {
         for error in [
             bcode_session::SessionError::Lease(timed_out()),
             bcode_session::SessionError::Db(bcode_session::db::SessionDbError::Lease(timed_out())),
+            // The storage gate stayed held, as `RegisteredStorageRead::for_session` reports it.
+            bcode_session::SessionError::Db(bcode_session::db::SessionDbError::Io(
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, "/private/gate is held"),
+            )),
         ] {
             let failure = session_failure(&error);
             assert_eq!(failure.code, "session_database_locked", "{error:?}");
