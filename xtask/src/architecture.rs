@@ -272,10 +272,11 @@ fn transcript_engine_forbidden(dependency: &str) -> bool {
     )
 }
 
-/// Packages whose own dependencies the transcript engine boundary does not inspect.
+/// Packages whose own dependencies the transcript engine boundary inspects.
 ///
-/// `bcode_session_view` is the shared semantic transcript reducer; its client-backed actions use
-/// `bcode_client`, and its renderer neutrality is checked by the portable presentation profile.
+/// `bcode_session_view`, the shared semantic transcript reducer, is exempt: its client-backed
+/// actions use `bcode_client`, and its renderer neutrality is checked by the portable presentation
+/// profile.
 fn transcript_engine_transit(dependency: &str) -> bool {
     dependency != "bcode_session_view"
 }
