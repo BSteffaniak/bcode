@@ -4,7 +4,7 @@ One sign-in, used by many machines. The broker serves two independent things:
 
 * **Machine relay**: the owner's machines send ordinary API requests to the broker, which adds the
   real credential and forwards them. Tools such as Claude Code and Codex work unchanged.
-* **Model gateway** (Linux): normalized text-and-tools model turns for admitted GitHub workflows.
+* **Model gateway** (a subscription needs Linux): normalized text-and-tools model turns for admitted GitHub workflows.
 
 It stores no provider credential. Bcode's host keeps custody and gives the relay only the
 credentials the owner's configuration grants it, which the relay holds in memory.
@@ -120,7 +120,8 @@ under its provider's identifier.
 * **The machine list** holds names, public keys and grants, no secret. It is kept at
   `auth-broker/machines.json` in the state directory unless `relay.registry_file` names another
   absolute path. A damaged list stops the relay from starting and is left unchanged.
-* **Credentials.** A key is read again every 30 minutes and as soon as the API refuses it. A
+* **Credentials.** A key from the environment changes only when the broker's Bcode restarts. A key
+  saved in an auth profile is read again after 20 minutes and as soon as the API refuses it. A
   sign-in that expires is renewed ahead of time by the host, once for everyone, and stored before
   it is used. Clients meeting an expired or refused credential share that renewal. A sign-in that
   needs the owner is checked again every minute, so fixing it needs no restart.
@@ -194,6 +195,7 @@ bcode --request-timeout-secs 2592000 plugin call auth-broker/v1 serve --daemon
 ```
 
 Missing/malformed admission disables the gateway rather than breaking unrelated daemon startup.
+So does a second `model_host` table under another plugin, such as `bcode.recap`: only one may exist.
 The fixed model profile must name an explicit provider/model/auth profile. Native materialization
 continues for non-refresh API-key use when `custody` is omitted. Subscription remote rotation
 requires retained custody: begin/commit callbacks bind the actual provider owner and the same
@@ -284,6 +286,7 @@ ambiguous cleanup remains capacity-accounted until restart.
 * `POST /v1/turns`: `{ "request_id": "stable-id", "messages": [{"role":"user","content":[{"type":"text","text":"hello"}]}],
   "tools": [], "tool_call_policy": {"choice":{"mode":"auto"}},
   "tool_schema_mode": null, "max_output_tokens": 1024 }` returns `{ "turn_id": "opaque-host-id" }`.
+  `max_output_tokens` can be at most 16384 and is 4096 when omitted, or the model's limit if lower.
 * `POST /v1/turns/{id}/poll`: `{ "after_sequence": 0 }` returns a bounded page of sequenced
   normalized events, `next_sequence`, and `terminal`.
 * `POST /v1/turns/{id}/cancel` and `/finish`: no body; acknowledgement `{}`. Finish returns
