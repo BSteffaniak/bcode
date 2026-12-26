@@ -106,7 +106,7 @@ pub struct ChildSpec {
     pub upstream: Vec<OutputRef>,
     /// Overrides the kind's effect class.
     pub effect: Option<EffectClass>,
-    /// Retry policy.
+    /// Retry policy; when absent the child is not retried, whatever the run's default.
     pub retry: Option<RetryPolicy>,
     /// Schema a `completed` result must match.
     pub output_schema: Option<Schema>,

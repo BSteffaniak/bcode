@@ -3,10 +3,13 @@
 //! The listener is off unless configured. When on, it accepts `POST /webhooks/<target>` on a
 //! loopback address, where `<target>` is a signal name or a binding identity
 //! (`<workflow>#<binding>`, with `#` written `%23`). Every request must carry the configured
-//! token, as `Authorization: Bearer <token>` or `X-Bcode-Webhook-Token: <token>`; a request
-//! without it is refused before it reaches the engine. An accepted request becomes a
-//! [`WebhookDelivery`] for [`Engine::emit_webhook`], so a binding admits it as it would any
-//! event: once per delivery identity, with the cursor and the run in one commit.
+//! token, as `Authorization: Bearer <token>` or `X-Bcode-Webhook-Token: <token>` (ignored when
+//! there is an `Authorization` header); a request without it is refused before it reaches the
+//! engine. An accepted request becomes a [`WebhookDelivery`] for [`Engine::emit_webhook`], so a
+//! binding admits it as it would any event: once per delivery identity, with the cursor and the
+//! run in one commit. The identity is taken from the first of the `X-GitHub-Delivery`,
+//! `X-Delivery-Id`, `Idempotency-Key` and `X-Request-Id` headers, and otherwise from the
+//! delivery's content.
 //!
 //! The listener never binds a non-loopback address. Exposing it (a tunnel or a reverse proxy)
 //! is up to the user.
@@ -105,7 +108,7 @@ pub enum WebhookError {
     },
 }
 
-/// A running webhook listener.
+/// A running webhook listener. Dropping it shuts it down.
 #[derive(Debug)]
 pub struct WebhookListener {
     addr: SocketAddr,

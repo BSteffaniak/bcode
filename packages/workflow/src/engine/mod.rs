@@ -335,9 +335,9 @@ impl Engine {
     }
 
     /// Admit `submission` as a child run of the live task `parent` of `run`. The child inherits
-    /// the parent run's pinned policy (its own definition's retry default aside, and whatever
-    /// policy the submission carries), so the parent's depth and descendant limits govern
-    /// recursion. A submission whose idempotency key names an existing run returns it.
+    /// the parent run's pinned policy (its own definition's retry default aside), so the
+    /// parent's depth and descendant limits govern recursion; a policy the submission carries
+    /// is ignored. A submission whose idempotency key names an existing run returns it.
     ///
     /// The child run is owned work of `parent`: the parent's `completing` hold waits for it to
     /// end, and aborting the parent (or its run) aborts the child run first, through an abort
@@ -388,6 +388,9 @@ impl Engine {
     }
 
     /// Drive owned and adoptable runs until `shutdown` resolves, then release every run lease.
+    ///
+    /// `shutdown` is polled only after a pass that makes no progress, so long phases and busy
+    /// runs delay it.
     ///
     /// While driving, a heartbeat renews owned leases on its own schedule, so a phase that
     /// runs longer than a lease's lifetime does not lose its run. Work that waits on the

@@ -122,7 +122,8 @@ fn wrong_version(plugin: &str, interface: &str, version: u32) -> Diagnostic {
 ///
 /// Templates are read from every enabled provider of `workflow-template/v1`; a template
 /// whose source does not parse is skipped with a warning. Validation is left to discovery,
-/// which reports a template's problems on its catalog entry.
+/// which reports a template's problems on its catalog entry. Findings from reading a source
+/// that parses, such as unknown fields, are dropped.
 pub async fn collect_contributions(
     services: &Arc<dyn PluginServices>,
     linked: &[LinkedRuntime],

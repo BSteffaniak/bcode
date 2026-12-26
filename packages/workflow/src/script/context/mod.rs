@@ -507,6 +507,7 @@ impl ScriptContext {
     }
 
     /// [`Self::spawn`] with the request as JSON, the shape runtimes receive from scripts.
+    /// Unknown fields, including those in a `wf.map` body, are ignored.
     ///
     /// # Errors
     ///

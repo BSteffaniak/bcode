@@ -1,10 +1,11 @@
 //! Work added to a running task from outside its phases: dynamic child tasks and child runs.
 //!
 //! An agent step's session runs while its task sleeps, so the work it adds cannot come from the
-//! task's own phase. These operations commit it on the task's behalf, under the run's lease:
+//! task's own phase. These operations commit it on the task's behalf:
 //!
-//! * [`spawn_tasks`] adds owned child tasks under a live task, with a join policy committed
-//!   beside them ([`JoinGroup`]). They run like any other task; the scheduler applies the join
+//! * [`spawn_tasks`] adds owned child tasks under a live task, under the run's lease, with a
+//!   join policy committed beside them ([`JoinGroup`]). They run like any other task; the
+//!   scheduler applies the join
 //!   policy (a failure under `fail_fast`, or a completion under `any`, aborts the rest), when the
 //!   parent finishes its `completing` hold waits for them to drain, and aborting the parent
 //!   aborts them bottom-up.

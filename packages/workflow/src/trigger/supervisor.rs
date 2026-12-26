@@ -30,7 +30,7 @@ use crate::engine::core::Core;
 use crate::error::{EngineError, Refusal};
 use crate::storage::LeaseOutcome;
 
-/// How long a stopping trigger may take before its task is aborted.
+/// How long to wait for a stopping trigger; past it, its task is left running.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Restart backoff for failed triggers.

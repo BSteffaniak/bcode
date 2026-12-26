@@ -89,7 +89,8 @@ impl TriggerHandle {
         }
     }
 
-    /// Ask the trigger to stop and wait for it.
+    /// Ask the trigger to stop and wait for it. Dropping this future once it has started
+    /// waiting leaves the task running rather than aborting it.
     ///
     /// # Errors
     ///

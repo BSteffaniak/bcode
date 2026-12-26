@@ -341,6 +341,8 @@ pub fn to_string(workflow: &Workflow, format: Format) -> Result<String, Represen
 
 /// Read a package manifest from `text` in `format`.
 ///
+/// Unlike in definitions, unknown fields are ignored without a diagnostic.
+///
 /// # Errors
 ///
 /// * Diagnostics for a syntax error, a document that is too large or too deep, or a field of

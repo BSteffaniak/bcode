@@ -68,7 +68,7 @@ pub enum ScriptCall {
     },
     /// `wf.wait(signal, options)`: a gate on a typed signal.
     Wait {
-        /// The signal's name.
+        /// The signal's name. A signal whose name contains `/` cannot be delivered.
         signal: String,
         /// The wait's key within the signal; the child's key when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]

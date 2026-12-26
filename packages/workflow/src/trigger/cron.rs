@@ -10,7 +10,8 @@
 //!   * `skip`: they are dropped;
 //!   * `latest` (default): the newest of them fires once;
 //!   * `all`: each fires, oldest first, up to `max_catch_up`.
-//! * `max_catch_up`: the most missed ticks `all` fires (default 10); older ones are dropped.
+//! * `max_catch_up`: the most missed ticks `all` fires (default 10, at most 1000); older ones
+//!   are dropped.
 //! * `grace_ms`: how late a tick may fire and still count as on time (default 60 000).
 //!
 //! The cursor is the last tick handled, as `{"last_tick_ms": <epoch ms>}`. A binding's first

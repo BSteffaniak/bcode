@@ -39,6 +39,10 @@ const EFFECT_NAME: &str = "plugin_step";
 /// handle ([`HANDLE_UNKNOWN_CODE`]), a `pure` or `idempotent` step starts again and any other
 /// fails as `interrupted`.
 ///
+/// A call that times out, or otherwise fails without a [`StepRunResponse`], is a transient
+/// failure that the retry policy applies to whatever the effect class. Only a service error
+/// with [`INVALID_CONFIG_CODE`] is terminal.
+///
 /// The run's working directory travels with every call. A call in flight when an abort
 /// reaching the task is requested is left behind at once, and the abort handler sends
 /// `abort` so the plugin stops the task's work.
