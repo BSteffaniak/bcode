@@ -22,7 +22,20 @@ Entry type: `bcode_claude_code_plugin::ClaudeCodePlugin`, exposed through the sh
 `plugin_definition()`. Dynamic packaging uses BMUX's shared packager around that same
 definition; the implementation exports no ABI symbols.
 
-Resolved plugin configuration is a typed `instances` map. Each instance has:
+Resolved plugin configuration is a typed `instances` map. Setup supplies the entry of an
+installation it registers. An instance configured by hand must also be declared, with the same ID
+and paths, under
+[`plugins.config."bcode.harness"`](../harness-plugin/README.md#external-instance-configuration):
+
+```toml
+[plugins.config."bcode.claude-code".instances.claude]
+executable = "/path/to/claude"
+config_directory = "/path/to/claude-config"
+exact_version = "2.1.308 (Claude Code)"
+verified_native_auth_status = true
+```
+
+Each instance has:
 
 * `executable`: explicit absolute executable path.
 * `config_directory`: explicit absolute `CLAUDE_CONFIG_DIR`; the incoming config
@@ -39,9 +52,10 @@ Resolved plugin configuration is a typed `instances` map. Each instance has:
   evidence; unverified mode reports unknown activity, never settlement. These
   enforced producer guarantees are not free-text host admission constraints.
 * `verified_native_auth_status`: defaults false; only enable after testing the exact
-  executable's local `auth status` contract, namespace output, exit status, and
-  native-account billing classification. Allows status preflight and runtime launch
-  for an already logged-in account, but never login handoff. Authentication capability
+  executable's local `auth status` contract, namespace output, and exit status.
+  Allows status preflight and runtime launch
+  for an already logged-in account, but never login handoff. With native billing, nothing
+  launches unless this or `verified_native_auth` is true. Authentication capability
   is `Constrained` with an explicit status-only constraint; local status is
   available, not remote credential verification. This does not verify settlement.
 * `verified_native_auth`: defaults false; only enable after testing the exact
@@ -80,8 +94,9 @@ exact instance/target/generation independently of native process liveness: EOF
 invalidates live callbacks but does not erase queued confirmation or interaction
 evidence. Post-EOF pages report disconnected/unknown status and a gap; they do not
 authorize responding, submitting, replaying, or reviving the transport. Native pipes are drained on a persistent
-Tokio runtime independently of service polling. Queue overflow stops the process
-and exposes a gap; unread history is never silently dropped.
+Tokio runtime independently of service polling. When the host falls too far behind,
+observations are dropped and a gap is reported, but the process continues; only a backlog
+in the transport's own event queue stops it. Unread history is never silently dropped.
 
 `observe` honors `wait_millis`: when nothing is ready to offer, the plugin applies the
 request's acknowledgement, absorbs native records that produce no observations, and holds
@@ -108,7 +123,7 @@ interrupts and tool-queue drains are never queued behind it.
 * Results remain nonterminal. Only verified native settlement is classified as
   settled. No quiet timeout becomes a successful execution result.
 * Assistant text, reasoning, native tool/subagent observations with bounded inputs,
-  native tool results, usage, single-question single-select clarification, native
+  native tool results, usage, clarification questions, native
   approval with a bounded input preview, callback cancellation and scoped MCP
   assistance normalization. Raw protocol frames remain transient; tool inputs and
   outputs leave only bounded, as untrusted display text (see "Native parity").
@@ -279,9 +294,9 @@ tools, and nothing here authorizes a native action.
   waiting `observe` returns when live text is pending, after a 10 ms coalescing window.
 * **Approvals.** `can_use_tool` approvals carry `tool_name` and a pretty-printed,
   8 KiB-bounded `input_preview`. Questions keep their shape and no tool metadata.
-  `AskUserQuestion` with `multiSelect` (and multi-question forms) stay fail-closed: the
-  portable `Answer { choice_id, text }` response names a single choice, so a selection set
-  cannot be represented without lossy free-text guessing.
+  The portable `Answer { choice_id, text }` response names a single choice, so several
+  selections of a `multiSelect` question are typed as text. A form with several questions
+  becomes one prompt without choices, and its one typed reply is sent as the answer to each.
 * **Configure.** `HarnessRequestKind::Configure` is implemented and advertised as
   `Supported` (with constraints) for both `model_switch` and `permission_mode`.
   `Model` sends native `set_model` only between foreground turns (before the first prompt
