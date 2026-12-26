@@ -3482,6 +3482,83 @@ fn plugin_check_rejects_future_abi_before_native_loading() {
     }
 }
 
+/// From `root`, whose daemon runs the worktree plugin, list the worktrees of another workspace.
+fn assert_plugin_command_runs_in_the_given_workspace(root: &std::path::Path) {
+    let other = tempfile::tempdir().unwrap();
+    let other = other.path().canonicalize().unwrap();
+    // A branch is listed by its name once it has a commit.
+    for arguments in [
+        "init --quiet --initial-branch other-workspace",
+        "-c user.name=test -c user.email=test@example.com -c commit.gpgsign=false commit --quiet --allow-empty --message first",
+    ] {
+        let git = Command::new("git")
+            .args(arguments.split(' '))
+            .current_dir(&other)
+            .status()
+            .unwrap();
+        assert!(git.success());
+    }
+    let run_with = |directory: &std::path::Path, config: Option<&str>, options: &[&str]| {
+        std::fs::write(
+            root.join("other.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "command_id": "command.work-tree.list",
+                "context": { "working_directory": directory },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let command = [
+            "plugin",
+            "command",
+            "bcode.worktree",
+            "command.work-tree.list",
+            "--request",
+            "other.json",
+        ];
+        let mut cli = isolated_cli(root);
+        if let Some(config) = config {
+            cli.env("BCODE_CONFIG", config);
+        }
+        run_cli_command(
+            cli,
+            &[options, &command[..]].concat(),
+            Stdio::piped(),
+            Stdio::null(),
+        )
+    };
+    let run = |directory: &std::path::Path| run_with(directory, None, &[]);
+    // The command uses that workspace's configuration; the same one keeps the daemon in place.
+    std::fs::copy(root.join("bcode.toml"), other.join("bcode.toml")).unwrap();
+    let output = run(&other);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout} {stderr}");
+    assert!(stdout.contains("other-workspace"), "{stdout}");
+
+    // A relative configuration file is the one where the command was typed, not its namesake in
+    // the other workspace.
+    std::fs::copy(root.join("bcode.toml"), root.join("named.toml")).unwrap();
+    std::fs::write(other.join("named.toml"), "not = [valid").unwrap();
+    for output in [
+        run_with(&other, None, &["--config-only", "named.toml"]),
+        run_with(&other, Some("named.toml"), &[]),
+    ] {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout} {stderr}");
+        assert!(stdout.contains("other-workspace"), "{stdout}");
+    }
+
+    let missing = other.join("missing");
+    let output = run(&missing);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert!(stderr.contains("the command did not run"), "{stderr}");
+    assert!(stderr.contains(&missing.display().to_string()), "{stderr}");
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // One ordered journey; splitting it would hide the sequence.
 fn plugin_command_consumes_live_worktree_append_effect() {
@@ -3574,6 +3651,7 @@ fn plugin_command_consumes_live_worktree_append_effect() {
         result["effect_outcomes"][0]["text"],
         result["outcome"]["result"]["effects"][0]["text"]
     );
+    assert_plugin_command_runs_in_the_given_workspace(root.path());
     // Native presentation is unsupported, but opaque plugin semantic options remain
     // available for renderer-neutral inspection with exact owner and surface identity.
     std::fs::write(

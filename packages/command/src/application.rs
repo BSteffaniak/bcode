@@ -32,17 +32,20 @@ pub struct CommandInvocationRequest {
     /// Optional enabled-agent hint; not permission authority. With a session, it must name
     /// the session's selected agent.
     pub agent_id: Option<String>,
-    /// Optional workspace hint. The daemon does not act on it: it takes the directory from the
-    /// session, or without one from the client's runtime context.
+    /// The directory to run in, for an invocation without a session. It must be the client's
+    /// own working directory; otherwise the daemon refuses the command rather than run it
+    /// elsewhere. With a session the command runs in the session's directory.
     pub launch_root: Option<PathBuf>,
     /// Total execution deadline in milliseconds, between 1 and 900,000.
     /// Clients default to 30,000 and must explicitly opt in to longer operations.
     pub deadline_ms: u64,
     /// Existing command-owned input, including optional canonical session context.
     ///
-    /// Of `context`, the daemon keeps only the session. `args` must match the arguments the
-    /// command declares; see [`crate::arguments`]. The daemon rejects a `command_id` over
-    /// 256 bytes, more than 1,024 `args`, or over 128 KiB of argument keys and values.
+    /// Of `context`, the daemon keeps only the session. Without one, a nonempty
+    /// `working_directory` is held to the same rule as `launch_root`. `args` must match the
+    /// arguments the command declares; see [`crate::arguments`]. The daemon rejects a
+    /// `command_id` over 256 bytes, more than 1,024 `args`, or over 128 KiB of argument keys
+    /// and values.
     pub command: InvokeCommandRequest,
 }
 

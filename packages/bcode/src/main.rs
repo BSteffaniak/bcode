@@ -76,6 +76,8 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // SAFETY: the async runtime does not exist yet, and nothing before it starts a thread.
+    unsafe { bcode_cli::anchor_config_environment() };
     // Delegated tool calls nest the tool plugin, managed-session dispatch and the native harness
     // plugin call on one blocking thread; the 2 MiB default overflows in unoptimized builds.
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -4189,6 +4189,13 @@ impl TuiEffect {
                         arguments,
                     );
                 }
+                // Without a session the command acts in the draft's directory, which can
+                // differ from the one Bcode was started in.
+                let client = if session_id.is_none() {
+                    client.with_working_directory(working_directory.clone())
+                } else {
+                    client
+                };
                 let result = invoke_plugin_command(
                     &client,
                     plugin_id.clone(),
@@ -5460,6 +5467,87 @@ mod projection_paging_tests {
             },
         }
     }
+    #[tokio::test]
+    async fn a_command_without_a_session_runs_as_a_client_of_the_drafts_directory() {
+        use bcode_command::application::{CommandInvocationOutcome, CommandInvocationResult};
+        let digest = bcode_daemon_lifecycle::current_executable_identity()
+            .expect("test executable identity")
+            .1;
+        let socket_dir = tempfile::tempdir().unwrap();
+        let endpoint =
+            bcode_ipc::IpcEndpoint::unix_socket(socket_dir.path().join("ipc/command.sock"));
+        let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+        // Answers one command, and returns the directory of its client and the one it asks for.
+        let daemon = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            let mut client_directory = None;
+            loop {
+                let envelope = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
+                let (response, requested) =
+                    match bcode_ipc::decode_request(&envelope.payload).unwrap() {
+                        bcode_ipc::Request::Hello {
+                            runtime_context, ..
+                        } => {
+                            client_directory =
+                                runtime_context.and_then(|context| context.working_directory);
+                            (queue_test_hello(&digest), None)
+                        }
+                        bcode_ipc::Request::InvokeApplicationCommand { request } => {
+                            let result = CommandInvocationResult {
+                                invocation_id: request.invocation_id.clone(),
+                                outcome: CommandInvocationOutcome::Completed(
+                                    bcode_command::InvokeCommandResponse::new(
+                                        true,
+                                        Some("done".to_owned()),
+                                    ),
+                                ),
+                            };
+                            (
+                                bcode_ipc::ResponsePayload::ApplicationCommandInvoked {
+                                    result: Box::new(result),
+                                },
+                                request.launch_root,
+                            )
+                        }
+                        other => panic!("unexpected request {other:?}"),
+                    };
+                let reply = bcode_ipc::response_envelope(
+                    envelope.request_id,
+                    &bcode_ipc::Response::Ok(response),
+                )
+                .unwrap();
+                bcode_ipc::send_envelope(&mut stream, &reply).await.unwrap();
+                if requested.is_some() {
+                    return (client_directory, requested);
+                }
+            }
+        });
+        let client = BcodeClient::new(endpoint).with_runtime_context(Some(
+            bcode_ipc::ClientRuntimeContext {
+                working_directory: Some("/started-here".into()),
+                ..Default::default()
+            },
+        ));
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let result = Box::pin(
+            TuiEffect::InvokePluginCommand {
+                plugin_id: "test.command".to_owned(),
+                command_id: "effect".to_owned(),
+                arguments: None,
+                working_directory: "/draft".into(),
+                session_id: None,
+            }
+            .run(client, sender),
+        )
+        .await;
+        let TuiEffectResult::PluginCommandInvoked { result, .. } = result else {
+            panic!("expected a command result");
+        };
+        assert_eq!(result.unwrap().message.as_deref(), Some("done"));
+        let draft = Some(std::path::PathBuf::from("/draft"));
+        assert_eq!(daemon.await.unwrap(), (draft.clone(), draft));
+    }
+
     async fn respond_to_prepare(
         listener: bcode_ipc::LocalIpcListener,
         session_id: SessionId,

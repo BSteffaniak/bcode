@@ -340,6 +340,25 @@ pub fn record_process_entry() {
     let _ = PROCESS_ENTRY.set(Instant::now());
 }
 
+/// Make a relative `BCODE_CONFIG` absolute.
+///
+/// Some commands change directory before they load the configuration or start a daemon, and
+/// must still use the file the user named.
+///
+/// # Safety
+///
+/// No other thread may run: this can change the process environment.
+pub unsafe fn anchor_config_environment() {
+    let name = bcode_config::BCODE_CONFIG_ENV;
+    let relative = std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_relative());
+    if let Some(Ok(path)) = relative.map(std::path::absolute) {
+        // SAFETY: the caller guarantees that no other thread runs.
+        unsafe { std::env::set_var(name, path) };
+    }
+}
+
 /// Capture runtime readiness before constructing bundled plugin metadata.
 pub fn record_runtime_ready() {
     let _ = RUNTIME_READY.set(Instant::now());
@@ -817,7 +836,10 @@ fn config_override_from_matches(
     }
     let mut overrides =
         bcode_config::ConfigLoadOverrides::from_env_with_cli(None, Some(override_toml));
-    overrides.exclusive_config_path = config_only.cloned();
+    // Some commands change directory before they load the configuration. An empty path has no
+    // absolute form; it stays as it is and is refused on loading.
+    overrides.exclusive_config_path =
+        config_only.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()));
     Some(bcode_config::push_process_config_overrides(overrides))
 }
 
@@ -12279,7 +12301,7 @@ async fn execute_plugin_command(
     deadline_ms: u64,
 ) -> Result<(), CliError> {
     use bcode_command::application::{CommandApplication as _, CommandInvocationRequest};
-    let request: bcode_command::InvokeCommandRequest = serde_json::from_value(
+    let mut request: bcode_command::InvokeCommandRequest = serde_json::from_value(
         read_json_with_limit(path, MAX_CLI_PLUGIN_PAYLOAD_BYTES, "plugin command request")?,
     )
     .map_err(|_| CliError::InvalidArguments("invalid plugin command request".to_owned()))?;
@@ -12293,6 +12315,11 @@ async fn execute_plugin_command(
         bcode_command::contract::INTERFACE_ID_STR,
         bcode_command::contract::OP_INVOKE.as_str(),
     )?;
+    if let Some(context) = &mut request.context
+        && context.session_id.is_none()
+    {
+        *context = enter_command_directory(&context.working_directory())?;
+    }
     let client = BcodeClient::default_endpoint();
     // The owning application resolves canonical session/workspace facts. CLI context
     // is selection only and never grants attachment, permissions or command authority.
@@ -12318,6 +12345,30 @@ async fn execute_plugin_command(
         return Err(CliError::PluginCommandNotApplied);
     }
     Ok(())
+}
+
+/// Go to the directory a command without a session is to run in, so that this process is a
+/// client of that workspace, with its configuration, as if it had been started there. An empty
+/// `directory` is the current one.
+fn enter_command_directory(
+    directory: &Path,
+) -> Result<bcode_command::CommandInvocationContext, CliError> {
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    let refused = |error: std::io::Error| {
+        CliError::InvalidArguments(format!(
+            "the command did not run: its working directory {} cannot be used: {error}",
+            directory.display()
+        ))
+    };
+    let canonical = fs::canonicalize(directory).map_err(refused)?;
+    std::env::set_current_dir(&canonical).map_err(refused)?;
+    Ok(bcode_command::CommandInvocationContext::new(
+        None, &canonical,
+    ))
 }
 
 async fn execute_session_spawn(path: &Path) -> Result<(), CliError> {

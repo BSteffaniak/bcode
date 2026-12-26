@@ -57,7 +57,8 @@ impl<'a> CommandApplicationHandle<'a> {
             .context
             .as_ref()
             .and_then(bcode_command::CommandInvocationContext::session);
-        // Never trust the command payload's claim that its directory is canonical.
+        // Never trust the command payload's claim that its directory is canonical: without a
+        // session it must name the client's own directory, or the command is refused.
         // The contextual plugin owner subsequently verifies attachment/ownership, hint
         // agreement, agent, policy, lifetime and invocation identity before dispatch.
         // A command that declared it needs no workspace still runs when the workspace is gone,
@@ -67,6 +68,22 @@ impl<'a> CommandApplicationHandle<'a> {
             .client_runtime_context(self.client_id)
             .await
             .and_then(|context| context.working_directory);
+        if session_id.is_none() {
+            let requested = request
+                .command
+                .context
+                .as_ref()
+                .map(bcode_command::CommandInvocationContext::working_directory)
+                .filter(|directory| !directory.as_os_str().is_empty());
+            for directory in request.launch_root.iter().chain(&requested) {
+                crate::plugin_context::check_requested_directory(
+                    client_directory.as_deref(),
+                    directory,
+                )
+                .await
+                .map_err(|unavailable| root_unavailable(&unavailable))?;
+            }
+        }
         let directory = crate::plugin_context::resolve_invocation_root(
             self.state,
             client_directory.as_deref(),
@@ -203,9 +220,32 @@ fn root_unavailable(
                 "command_launch_directory_unavailable"
             },
             format!(
-                "the directory bcode was started from, {}, {}; open a session, or restart bcode from an existing directory",
+                "this client's working directory {} {}; open a session, or restart bcode from an existing directory",
                 path.display(),
                 problem(kind),
+            ),
+        ),
+        InvocationRootUnavailable::RequestedDirectory { path, problem: kind } => (
+            if *kind == DirectoryProblem::Missing {
+                "command_requested_directory_missing"
+            } else {
+                "command_requested_directory_unavailable"
+            },
+            format!(
+                "the command did not run: the requested working directory {} {}",
+                path.display(),
+                match kind {
+                    DirectoryProblem::Missing => "does not exist",
+                    kind => problem(kind),
+                },
+            ),
+        ),
+        InvocationRootUnavailable::RequestedDirectoryNotAllowed { path, client } => (
+            "command_requested_directory_not_allowed",
+            format!(
+                "the command did not run: this client works in {} and may not run commands in {}; run it from a client started there, or from a session there",
+                client.display(),
+                path.display(),
             ),
         ),
     };
