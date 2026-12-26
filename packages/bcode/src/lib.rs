@@ -2058,8 +2058,9 @@ impl<T> StreamObjectBuilder<T> {
 
     /// Configure structured-output options.
     ///
-    /// Currently has no effect: neither [`Self::run`] nor [`Self::run_with_options`] reads them.
-    /// Pass options to [`Self::run_with_options`] instead.
+    /// [`Self::run`] uses them instead of the schema derived from `T`. Streaming cannot repair
+    /// output, so nonzero `max_repairs` ends the stream with
+    /// [`BcodeError::StructuredStreamingRepairsUnsupported`].
     #[must_use]
     pub fn options(mut self, options: StructuredOutputOptions) -> Self {
         self.options = Some(options);
@@ -2107,7 +2108,9 @@ impl<T> StreamObjectBuilder<T> {
         self
     }
 
-    /// Run the request with a caller-supplied provider and schema derived from `T`.
+    /// Run the request with a caller-supplied provider.
+    ///
+    /// Uses the options set with [`Self::options`], otherwise a strict schema derived from `T`.
     ///
     /// # Panics
     ///
@@ -2118,10 +2121,16 @@ impl<T> StreamObjectBuilder<T> {
         T: DeserializeOwned + schemars::JsonSchema,
         P: ModelProviderInvoker + 'static,
     {
-        self.run_with_options(provider, StructuredOutputOptions::for_type::<T>())
+        let options = self
+            .options
+            .clone()
+            .unwrap_or_else(StructuredOutputOptions::for_type::<T>);
+        self.run_with_options(provider, options)
     }
 
     /// Run the request with explicit structured-output options.
+    ///
+    /// `options` replaces any set with [`Self::options`].
     ///
     /// Failures arrive as [`ObjectStreamItem::Error`]. Nonzero `max_repairs` is rejected with
     /// [`BcodeError::StructuredStreamingRepairsUnsupported`].
