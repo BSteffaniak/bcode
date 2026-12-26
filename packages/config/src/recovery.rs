@@ -1259,8 +1259,8 @@ pub fn capture(
 
 /// Resolve using the current process working directory as independent authority.
 ///
-/// Servers must instead use `resolve_with_roots` with the session directory
-/// obtained from canonical session state, never `reference.sources.cwd`.
+/// Servers must instead use [`resolve_within`] with [`RecoveryRoots::for_policy`] for the
+/// session directory obtained from canonical session state, never `reference.sources.cwd`.
 ///
 /// # Errors
 /// Returns a secret-safe version, source, bounds, or fingerprint failure.

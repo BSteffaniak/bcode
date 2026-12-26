@@ -57,7 +57,6 @@ pub use milestones::MilestonesConfig;
 pub use notifications::NotificationsConfig;
 pub use page::PageConfig;
 pub use permissions::PermissionsConfig;
-/// Versioned remembered startup choices and optional fallback support.
 pub mod preferences;
 pub mod startup;
 pub use judgement::{JudgementConfig, JudgementMode};
@@ -1658,7 +1657,7 @@ pub struct SkillsConfig {
     /// Whether skill discovery and activation are enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Skill auto-activation behavior.
+    /// Intended skill auto-activation behavior. Currently has no effect.
     #[serde(default)]
     pub auto_activate: SkillAutoActivateMode,
     /// Whether repository-local skills are discovered.
@@ -2070,7 +2069,7 @@ pub struct SessionImportConfig {
     /// Whether session import plugins are enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Whether import sources are discovered when the server starts.
+    /// Intended to discover import sources when the server starts. Currently has no effect.
     #[serde(default = "default_true")]
     pub auto_discover_on_startup: bool,
     /// Whether already-imported external sessions are hidden from import candidates.
@@ -2108,8 +2107,8 @@ impl SessionImportConfig {
     ///
     /// Callers must additionally verify provider compatibility and remote ownership. This
     /// policy does not authorize arbitrary profiles, resolve credentials, or perform I/O.
-    /// Startup discovery controls timing, not authorization; manual synchronization uses
-    /// the same exclusion policy. Disabling never requests deletion of existing imports.
+    /// Manual synchronization uses the same exclusion policy. Disabling never requests deletion
+    /// of existing imports.
     #[must_use]
     pub fn chatgpt_sync_enabled(&self, profile: &str) -> bool {
         self.enabled
@@ -3718,10 +3717,11 @@ pub struct ShellToolConfig {
     #[config_doc(nested)]
     #[serde(default)]
     pub output: ShellToolOutputConfig,
-    /// Maximum bytes retained per stdout/stderr stream from non-terminal shell commands.
+    /// Intended limit of bytes retained per stdout/stderr stream. Currently has no effect.
     #[serde(default = "default_shell_max_output_bytes")]
     pub max_output_bytes: usize,
-    /// Maximum bytes included inline per stdout/stderr stream in model-visible shell results.
+    /// Intended limit of bytes included inline in model-visible shell results. Currently has no
+    /// effect; `model.tool_output.context_chars` can lower the built-in limit.
     #[serde(default = "default_shell_inline_output_bytes")]
     pub inline_output_bytes: usize,
     /// Environment variables removed from shell commands' environment, such as
@@ -4065,16 +4065,17 @@ pub struct TuiMouseConfig {
     /// Terminal rows to scroll for each terminal mouse-wheel event. Zero scrolls one row.
     #[serde(default = "default_tui_mouse_scroll_rows")]
     pub scroll_rows: usize,
-    /// Maximum milliseconds between clicks in the same sequence.
+    /// Intended maximum milliseconds between clicks in the same sequence. Currently has no effect.
     #[serde(default = "default_mouse_multi_click_ms")]
     pub multi_click_ms: u64,
-    /// Maximum terminal-cell distance between clicks in the same sequence.
+    /// Intended maximum terminal-cell distance between clicks in the same sequence. Currently has
+    /// no effect.
     #[serde(default)]
     pub multi_click_max_distance: u16,
-    /// Double-click selection behavior.
+    /// Intended double-click selection behavior. Currently has no effect.
     #[serde(default)]
     pub double_click_select: TuiMouseClickSelection,
-    /// Triple-click selection behavior.
+    /// Intended triple-click selection behavior. Currently has no effect.
     #[serde(default = "default_triple_click_select")]
     pub triple_click_select: TuiMouseClickSelection,
 }
@@ -4160,7 +4161,7 @@ pub struct TuiKeyBindingConfig {
     /// Empty action IDs disable a binding. Unknown action IDs remain pending until registration.
     #[serde(default)]
     pub scopes: BTreeMap<String, BTreeMap<String, String>>,
-    /// Legacy `[tui.keybindings]` action-to-keys entries loaded for compatibility.
+    /// Legacy `[tui.keybindings]` action-to-keys entries, accepted but currently not applied.
     #[config_doc(skip)]
     #[serde(skip)]
     pub legacy_actions: BTreeMap<String, Vec<String>>,
@@ -4409,13 +4410,13 @@ fn default_priming_fallback_reprime_after() -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "quota")]
 pub struct AuthPoolQuotaConfig {
-    /// Cooldown for unknown quota failures.
+    /// Intended cooldown for unknown quota failures. Currently has no effect.
     #[serde(default)]
     pub unknown_cooldown: Option<String>,
-    /// Cooldown for rate-limit failures.
+    /// Intended cooldown for rate-limit failures. Currently has no effect.
     #[serde(default)]
     pub rate_limit_cooldown: Option<String>,
-    /// Cooldown for weekly quota failures.
+    /// Intended cooldown for weekly quota failures. Currently has no effect.
     #[serde(default)]
     pub weekly_cooldown: Option<String>,
 }
@@ -4523,7 +4524,8 @@ pub struct ModelConfig {
     /// Holds a connection binding digest, never a credential. See `bcode auth connections`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_auth_binding: Option<String>,
-    /// Default provider reasoning effort/thinking level.
+    /// Reasoning effort shown in the model status. Does not affect requests; set
+    /// `model.reasoning.effort` instead.
     #[config_doc(values("low", "medium", "high"))]
     #[serde(default)]
     pub default_thinking_level: Option<bcode_model::ReasoningEffort>,
@@ -4788,7 +4790,8 @@ pub struct StreamingConfig {
     /// Seconds without meaningful provider progress before Bcode shows a warning.
     #[serde(default = "default_streaming_no_progress_warning_secs")]
     pub no_progress_warning_secs: u64,
-    /// Seconds without meaningful provider progress before Bcode times out the turn.
+    /// Seconds without meaningful provider progress before Bcode times out the turn. Zero does not
+    /// disable the timeout but makes it immediate.
     #[serde(default = "default_streaming_no_progress_timeout_secs")]
     pub no_progress_timeout_secs: u64,
     /// Trailing bytes of a streamed tool call's arguments that, when they are one short fragment
@@ -5034,8 +5037,7 @@ pub struct CompactionConfig {
     /// Compaction implementation preference. Defaults to provider-native with local fallback.
     #[serde(default)]
     pub backend: CompactionBackend,
-    /// Experimental adaptive packing for local compaction. Disabled by default pending quality evaluation;
-    /// this does not change the recent-context retention policy.
+    /// Legacy switch for adaptive packing in local compaction. Currently has no effect.
     #[serde(default)]
     pub experimental_adaptive_packing: bool,
     /// Percentage of the selected model's context window that triggers proactive compaction.
@@ -5080,7 +5082,7 @@ pub struct ModelCompactionOverrideConfig {
     /// Model-specific compaction implementation preference.
     #[serde(default)]
     pub backend: Option<CompactionBackend>,
-    /// Model-specific experimental adaptive packing opt-in. Omission inherits the global setting.
+    /// Model-specific value of the legacy adaptive packing switch. Currently has no effect.
     #[serde(default)]
     pub experimental_adaptive_packing: Option<bool>,
     /// Absolute candidate input-token count that triggers proactive compaction.
