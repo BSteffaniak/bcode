@@ -452,9 +452,11 @@ impl BridgeClient {
         .await
     }
 
-    /// Submit `text` as a new turn with optional context blocks and agent; returns the turn id
-    /// and whether it waits behind another turn. Do not retry blindly after a transport error:
-    /// the turn may already be admitted.
+    /// Submit `text` as a new turn with optional context blocks and agent.
+    ///
+    /// Returns the turn id and a queued flag, which is currently always `false`, even when the
+    /// turn waits behind another one. Do not retry blindly after a transport error: the turn may
+    /// already be admitted.
     ///
     /// # Errors
     ///
@@ -545,7 +547,10 @@ impl BridgeClient {
         }
     }
 
-    /// Answer a permission request; `remember` stores the answer as a rule.
+    /// Answer a permission request.
+    ///
+    /// `remember` stores the answer for later calls only when an active skill's policy caused the
+    /// request; for other requests it has no effect and is not reported.
     ///
     /// # Errors
     ///
@@ -785,8 +790,8 @@ impl BridgeClient {
         self.feedback_item(BridgeRequest::FeedbackGet { id }).await
     }
 
-    /// List feedback items, newest first (bridge protocol 2). Below protocol 5, pages leave out
-    /// items with newer statuses, such as `merged`.
+    /// List feedback items, by default newest first (bridge protocol 2). Below protocol 5, pages
+    /// leave out items with newer statuses, such as `merged`.
     ///
     /// # Errors
     ///
