@@ -78,6 +78,7 @@ pub fn relocate_session(
     }
     fs::create_dir_all(destination_root)?;
     fs::rename(source, destination)?;
+    crate::lease::move_dead_owner_records(source_root, destination_root, session_id);
     drop(destination_maintenance);
     drop(source_maintenance);
     Ok(SessionStorageRelocation::Relocated)

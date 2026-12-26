@@ -410,7 +410,9 @@ pub fn session_maintenance_is_active(
 /// Acquire exclusive maintenance access, refusing every live session owner.
 ///
 /// The coordinator lock remains held for the guard lifetime, preventing new owners from
-/// registering while an offline migration is active.
+/// registering while an offline migration is active. The record of an owner that ended without
+/// releasing the session stays: only a lease takes the session over, and may then recover the work
+/// that owner was running.
 ///
 /// # Errors
 ///
@@ -430,7 +432,6 @@ pub fn acquire_session_maintenance_guard(
             source,
         }
     })?;
-    prune_dead_owner_records(&access_dir)?;
     if let Some(owner) = first_owner(&access_dir)? {
         return Err(SessionLeaseError::OwnedByOtherDaemon {
             session_id,
@@ -495,22 +496,60 @@ pub fn transition_session_maintenance_to_lease(
     })
 }
 
+/// An owner that is live or cannot be classified.
 fn first_owner(access_dir: &Path) -> Result<Option<SessionLeaseOwner>, SessionLeaseError> {
-    for entry in fs::read_dir(access_dir).map_err(|source| SessionLeaseError::Io {
-        path: access_dir.to_path_buf(),
-        source,
-    })? {
-        let entry = entry.map_err(|source| SessionLeaseError::Io {
-            path: access_dir.to_path_buf(),
-            source,
-        })?;
-        if entry.path().extension().and_then(|value| value.to_str()) == Some("json")
-            && let Some(owner) = read_owner_metadata(&entry.path())
-        {
+    for path in owner_record_paths(access_dir)? {
+        let Some(owner) = read_owner_metadata(&path) else {
+            return Err(SessionLeaseError::UnverifiableOwnerMetadata { path });
+        };
+        if classify_owner_liveness(&path, &owner) != SessionOwnerLiveness::Stale {
             return Ok(Some(owner));
         }
     }
     Ok(None)
+}
+
+fn owner_record_paths(access_dir: &Path) -> Result<Vec<PathBuf>, SessionLeaseError> {
+    let error = |source| SessionLeaseError::Io {
+        path: access_dir.to_path_buf(),
+        source,
+    };
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(access_dir).map_err(error)? {
+        let path = entry.map_err(error)?.path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// Let the records of owners that ended without releasing a session follow it to another root,
+/// once its directory was moved there. Both roots are under maintenance.
+///
+/// This is best-effort: the session was moved already.
+pub fn move_dead_owner_records(source_root: &Path, destination_root: &Path, session_id: SessionId) {
+    if crate::db::session_dir_path(source_root, session_id).exists()
+        || !crate::db::session_dir_path(destination_root, session_id).exists()
+    {
+        return;
+    }
+    let destination = session_owner_dir(destination_root, session_id);
+    for path in owner_record_paths(&session_owner_dir(source_root, session_id)).unwrap_or_default()
+    {
+        let dead = read_owner_metadata(&path).is_some_and(|owner| {
+            classify_owner_liveness(&path, &owner) == SessionOwnerLiveness::Stale
+        });
+        let Some(name) = path.file_name().filter(|_| dead) else {
+            continue;
+        };
+        // Copied, since the roots may be on different file systems.
+        if let Err(error) =
+            fs::copy(&path, destination.join(name)).and_then(|_| fs::remove_file(&path))
+        {
+            tracing::warn!(%session_id, %error, "the record of a stopped owner did not follow its session");
+        }
+    }
 }
 
 /// Acquire exclusive short-lived access to one session write critical section.
@@ -703,18 +742,7 @@ fn remove_owner_metadata_if_token_matches(path: &Path, token: &str) {
 /// Remove records of owners that ended without releasing; returns whether any was removed.
 fn prune_dead_owner_records(access_dir: &Path) -> Result<bool, SessionLeaseError> {
     let mut pruned = false;
-    for entry in fs::read_dir(access_dir).map_err(|source| SessionLeaseError::Io {
-        path: access_dir.to_path_buf(),
-        source,
-    })? {
-        let entry = entry.map_err(|source| SessionLeaseError::Io {
-            path: access_dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
-        }
+    for path in owner_record_paths(access_dir)? {
         let Some(owner) = read_owner_metadata(&path) else {
             return Err(SessionLeaseError::UnverifiableOwnerMetadata { path });
         };
@@ -724,6 +752,24 @@ fn prune_dead_owner_records(access_dir: &Path) -> Result<bool, SessionLeaseError
         }
     }
     Ok(pruned)
+}
+
+/// Whether `session_id` holds the record of an owner that ended without releasing it. This only
+/// reads.
+#[must_use]
+pub fn session_has_dead_owner(root: &Path, session_id: SessionId) -> bool {
+    has_dead_owner(&session_owner_dir(root, session_id))
+}
+
+fn has_dead_owner(access_dir: &Path) -> bool {
+    owner_record_paths(access_dir)
+        .unwrap_or_default()
+        .iter()
+        .any(|path| {
+            read_owner_metadata(path).is_some_and(|owner| {
+                classify_owner_liveness(path, &owner) == SessionOwnerLiveness::Stale
+            })
+        })
 }
 
 /// Sessions under `root` holding the record of an owner that ended without releasing them,
@@ -762,17 +808,7 @@ pub fn sessions_with_dead_owners(
         else {
             continue;
         };
-        let Ok(records) = fs::read_dir(entry.path()) else {
-            continue;
-        };
-        let dead = records.flatten().any(|record| {
-            let path = record.path();
-            path.extension().and_then(|extension| extension.to_str()) == Some("json")
-                && read_owner_metadata(&path).is_some_and(|owner| {
-                    classify_owner_liveness(&path, &owner) == SessionOwnerLiveness::Stale
-                })
-        });
-        if dead {
+        if has_dead_owner(&entry.path()) {
             sessions.push(session_id);
         }
     }
@@ -1037,6 +1073,48 @@ mod tests {
         assert_eq!(
             sessions_with_dead_owners(&root.join("missing"), 16).expect("scan"),
             []
+        );
+    }
+
+    #[test]
+    fn maintenance_leaves_a_dead_owner_to_be_taken_over_by_the_next_lease() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let root = temp_dir.path();
+        for orphaned in [true, false] {
+            let session_id = SessionId::new();
+            if orphaned {
+                leave_dead_owner(root, session_id);
+            }
+            // As when a migration fails, or nothing opens the session after it.
+            drop(acquire_session_maintenance_guard(root, session_id).expect("maintenance"));
+            assert_eq!(session_has_dead_owner(root, session_id), orphaned);
+            let maintenance =
+                acquire_session_maintenance_guard(root, session_id).expect("maintenance");
+            let lease = transition_session_maintenance_to_lease(
+                maintenance,
+                root,
+                session_id,
+                &context("next", 5),
+            )
+            .expect("lease");
+            assert_eq!(lease.took_over(), orphaned);
+            assert!(!session_has_dead_owner(root, session_id));
+        }
+    }
+
+    #[test]
+    fn a_dead_owner_follows_its_session_to_another_root() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let (from, to) = (temp_dir.path().join("from"), temp_dir.path().join("to"));
+        let session_id = SessionId::new();
+        fs::create_dir_all(crate::db::session_dir_path(&from, session_id)).expect("session");
+        leave_dead_owner(&from, session_id);
+        crate::ownership::relocate_session(session_id, &from, &to).expect("relocate");
+        assert!(!session_has_dead_owner(&from, session_id));
+        assert!(
+            acquire_session_lease(&to, session_id, &context("next", 5))
+                .expect("lease")
+                .took_over()
         );
     }
 

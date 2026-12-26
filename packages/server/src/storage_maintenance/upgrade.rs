@@ -181,11 +181,19 @@ async fn await_upgrade(
             state
                 .storage_worker
                 .record_terminal(id, admission.operation.snapshot());
+            // Recovery of the work a stopped daemon left here could not open the session before. It
+            // comes first now; a later pass compresses.
+            let to_recover = matches!(outcome, SessionOpenTerminalOutcome::Ready)
+                && state.sessions.announce_dead_owner(id);
             return match outcome {
                 SessionOpenTerminalOutcome::Ready if !cancelling => {
                     state
                         .metrics
                         .increment_counter("storage.maintenance.upgraded");
+                    if to_recover {
+                        skipped(state, id, now, "recovery_pending");
+                        return Ok(false);
+                    }
                     state
                         .storage_worker
                         .record_attempt(id, now, "running", "compression", None);

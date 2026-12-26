@@ -263,3 +263,72 @@ async fn precancelled_maintenance_does_not_initialize_or_take_ownership() {
     assert!(!db::session_db_path(root.path(), id).exists());
     assert!(!lease::session_maintenance_is_active(root.path(), id).expect("no ownership"));
 }
+
+#[tokio::test]
+async fn a_failed_migration_leaves_the_dead_owner_for_the_retry_to_take_over() {
+    let (root, _state, id, _, _) =
+        Box::pin(crate::storage_maintenance::historical_tests::historical_fixture()).await;
+    leave_dead_owner(root.path(), id);
+    let migrate = || {
+        let path = root.path().to_path_buf();
+        let (result, migrated) = tokio::sync::oneshot::channel();
+        async move {
+            // Another try, not the outcome of the one before.
+            let operations = bcode_session_migration::SessionMigrationOperations::default();
+            let operation = operations
+                .start_or_join(
+                    super::super::migrating_session_open_snapshot(id, 2),
+                    move |operation| async move {
+                        let lease = migrate_owned_session_storage(
+                            id,
+                            &path,
+                            2,
+                            &MigrationExecutionProgress::new(operation),
+                            &MetricsRegistry::disabled(),
+                            &lease::SessionLeaseOwnerContext::default(),
+                        )
+                        .await;
+                        let outcome = match &lease {
+                            Ok(_) => bcode_session_models::SessionOpenTerminalOutcome::Ready,
+                            Err(error) => super::super::session_migration_failure_outcome(error),
+                        };
+                        let _ = result.send(lease);
+                        outcome
+                    },
+                )
+                .await;
+            let lease = migrated.await.expect("migrated");
+            operation
+                .subscribe()
+                .wait_for(|snapshot| snapshot.outcome.is_some())
+                .await
+                .expect("settled");
+            lease
+        }
+    };
+    // No backup can be written while a file is in the place of the backups.
+    let state_dir = root.path().parent().expect("state directory");
+    let backups = state_dir.join("session-migration-backups");
+    std::fs::write(&backups, b"").expect("obstacle");
+    migrate().await.expect_err("no backup, no migration");
+    assert!(lease::session_has_dead_owner(root.path(), id));
+    std::fs::remove_file(&backups).expect("remove obstacle");
+    assert!(migrate().await.expect("migrated").took_over());
+    assert!(!lease::session_has_dead_owner(root.path(), id));
+}
+
+/// Leave the record of an owner that ended without releasing the session.
+pub fn leave_dead_owner(root: &std::path::Path, id: SessionId) {
+    let lease = lease::acquire_session_lease(
+        root,
+        id,
+        &lease::SessionLeaseOwnerContext {
+            daemon_instance_id: Some("dead".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("lease");
+    let records = root.join("leases").join(id.to_string());
+    let record = records.join(format!("{}.json", lease.owner().lease_token));
+    std::fs::copy(record, records.join("left-behind.json")).expect("copy the record");
+}

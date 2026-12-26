@@ -7448,6 +7448,11 @@ fn relocate_sessions_command(
                 }
             }
             apply();
+            bcode_session::lease::move_dead_owner_records(
+                &source_root,
+                &destination_root,
+                session_id,
+            );
             drop(guards);
             Ok(bcode_session_migration::SessionRelocationOwnership::Available)
         },

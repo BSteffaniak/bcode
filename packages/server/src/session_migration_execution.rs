@@ -364,7 +364,7 @@ pub mod backup_copy_hold {
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-mod tests;
+pub mod tests;
 
 async fn migration_source_evidence(
     db: &db::SessionDb,
@@ -648,15 +648,20 @@ pub async fn migrate_owned_session_storage(
         )
         .await?;
     }
-    drop(write);
-    let lease =
-        lease::transition_session_maintenance_to_lease(maintenance, root, session_id, lease_owner)?;
+    // Validated before the lease removes the record of a dead owner: if this fails, the next try
+    // must still find it.
     let current = db::SessionDb::open_existing_turso_in_root(session_id, root).await?;
     let validated = current.validate_write_readiness().await;
     let closed = current.close().await;
     validated?;
     closed?;
-    Ok(lease)
+    drop(write);
+    Ok(lease::transition_session_maintenance_to_lease(
+        maintenance,
+        root,
+        session_id,
+        lease_owner,
+    )?)
 }
 
 /// Execute one exclusively owned historical migration through the current target API.

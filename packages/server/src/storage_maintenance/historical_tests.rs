@@ -219,6 +219,40 @@ async fn historical_unknown_age_upgrades_before_current_only_initialization_and_
     assert_eq!(std::fs::read(&access).expect("age preserved"), initialized);
 }
 
+#[tokio::test]
+async fn an_upgrade_announces_the_dead_owner_before_it_compresses() {
+    let (root, state, id, artifacts, _) = Box::pin(historical_fixture()).await;
+    crate::session_migration_execution::tests::leave_dead_owner(root.path(), id);
+    let mut takeovers = state
+        .sessions
+        .subscribe_ownership_takeovers()
+        .expect("persistent");
+    let now = crate::current_time_ms() + 31 * 86_400_000;
+    maintain_session_at(&state, root.path(), id, None, now)
+        .await
+        .expect("upgrade");
+    assert_eq!(takeovers.try_recv(), Ok(id));
+    assert!(artifacts.join("recording-000").is_file());
+    state
+        .sessions
+        .load_current_session(id)
+        .await
+        .expect("recovery can open it");
+    assert!(!bcode_session::lease::session_has_dead_owner(
+        root.path(),
+        id
+    ));
+    state
+        .sessions
+        .release_session_ownership(id)
+        .await
+        .expect("release");
+    maintain_session_at(&state, root.path(), id, None, now)
+        .await
+        .expect("a later pass");
+    assert!(artifacts.join("recording-000").is_dir());
+}
+
 /// Rewrite only Bcode session identity fields, never native turn/frame/task identities.
 fn rebind_harness_fixture_session(value: &mut serde_json::Value, source: &str, target: &str) {
     match value {

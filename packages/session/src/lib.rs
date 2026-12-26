@@ -1102,9 +1102,6 @@ impl SessionManager {
     /// previous owner ended without releasing it, as a killed daemon does, the session's id
     /// is announced. Work that owner was running is abandoned and needs recovery. `None` for
     /// a manager without persistent storage.
-    ///
-    /// Loading a session this manager did not yet know, as [`Self::load_current_session`] can,
-    /// takes it over without announcing it.
     #[must_use]
     pub fn subscribe_ownership_takeovers(
         &self,
@@ -1112,6 +1109,20 @@ impl SessionManager {
         self.store
             .as_ref()
             .map(SessionStoreExecutor::subscribe_takeovers)
+    }
+
+    /// Announce a session that still holds the record of an owner that ended without releasing it,
+    /// as [`Self::subscribe_ownership_takeovers`] does a session that is taken over. Returns
+    /// whether it holds one.
+    #[must_use]
+    pub fn announce_dead_owner(&self, session_id: SessionId) -> bool {
+        self.store.as_ref().is_some_and(|store| {
+            let dead = crate::lease::session_has_dead_owner(&store.root_path(), session_id);
+            if dead {
+                store.announce_takeover(session_id);
+            }
+            dead
+        })
     }
 
     /// Sessions in persistent storage still holding the record of an owner that ended without
@@ -1427,6 +1438,11 @@ impl SessionManager {
         use db::SessionStorageCompatibility::{Current, KnownLegacy};
 
         let lease = lease::acquire_session_lease(root, session_id, store.lease_owner())?;
+        // Announced even if the load fails from here on: the dead owner's record is gone, so no
+        // later load would notice the takeover.
+        if lease.took_over() {
+            store.announce_takeover(session_id);
+        }
         // Re-read through the same connection: a migration that completed between the first
         // check and lease acquisition is visible via the shared WAL without reopening the file.
         let rechecked = db.storage_compatibility().await?;
@@ -3738,8 +3754,16 @@ impl SessionManager {
         session_id: SessionId,
         lease: SessionLeaseGuard,
     ) -> Result<(), SessionError> {
-        let handle = self.session_handle(session_id).await?;
-        handle.adopt_lease(lease).await
+        let took_over = lease.took_over();
+        let adopted = match self.session_handle(session_id).await {
+            Ok(handle) => handle.adopt_lease(lease).await,
+            Err(error) => Err(error),
+        };
+        // Announced even if it was not adopted: the dead owner's record is gone.
+        if took_over && let Some(store) = &self.store {
+            store.announce_takeover(session_id);
+        }
+        adopted
     }
 
     /// Acquire a long-lived ownership guard for server work.
