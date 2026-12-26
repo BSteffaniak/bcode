@@ -54,7 +54,7 @@ the provider id: `openrouter`, `openai`, `anthropic`, `ollama` or `deepseek`. A 
 
 ## Credentials
 
-For `openai-compatible` and `anthropic` providers, `api_key_env` names the API key. If it is
+For `open-ai-compatible` and `anthropic` providers, `api_key_env` names the API key. If it is
 unset, no key is sent. Otherwise the environment variable of that name is used first. If it is not
 set and `auth_backend` is `sshenv` or unset, the key is read from the `auth_profile` sshenv
 profile, as `BROUTER_<name>` or `<name>`.
