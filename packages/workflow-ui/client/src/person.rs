@@ -28,11 +28,12 @@ pub trait PersonRequests: Send + Sync + 'static {
 
     /// Approve or deny `permission_id` through its owner. `remember` asks it to remember either
     /// decision, which only a request with [`PersonRequest::can_remember`] allows. Returns
-    /// whether this call resolved it.
+    /// whether this call resolved it. When `false`, it may still be pending: the owner also
+    /// answers so when it refuses or cannot record the decision.
     ///
     /// # Errors
     ///
-    /// * [`HostError`] when the owner cannot be reached or rejects the decision.
+    /// * [`HostError`] when the owner cannot be reached or answers with an error.
     async fn resolve_permission(
         &self,
         permission_id: &str,
