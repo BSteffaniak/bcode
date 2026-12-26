@@ -38,6 +38,8 @@ pub enum ToolContributionOperation {
     /// Replace or create the identified contribution.
     Upsert,
     /// Append opaque payload data according to the owner schema.
+    ///
+    /// Hosts retain only the latest payload and do not merge it with earlier ones.
     Append,
     /// Remove the identified contribution.
     Remove,
@@ -254,7 +256,7 @@ impl ToolPresentationUpdateScope {
     /// # Errors
     ///
     /// Returns an error for invalid identity/schema, closed scope, stale or skipped generation,
-    /// stale revision, serialization failure, or encoded payload larger than `max_encoded_bytes`.
+    /// stale revision, serialization failure, or encoded update larger than `max_encoded_bytes`.
     pub fn accept(
         &mut self,
         update: &ToolPresentationUpdate,
@@ -392,6 +394,8 @@ pub enum ToolContributionPlacement {
     /// Primary request presentation for the invocation.
     Request,
     /// Current progress presentation for the invocation.
+    ///
+    /// The daemon discards it unless its persistence is [`ToolContributionPersistence::Transient`].
     Progress,
     /// Primary final result presentation for the invocation.
     Result,
@@ -457,6 +461,8 @@ pub struct ToolContributionArtifact {
     /// Byte prefix committed and safe for bounded range reads.
     pub committed_bytes: u64,
     /// Monotonic artifact revision.
+    ///
+    /// Start at 1; the daemon rejects live artifacts with revision 0.
     pub revision: u64,
     /// Whether no later bytes will be appended.
     #[serde(default)]
@@ -474,6 +480,8 @@ pub struct ToolContributionEvent {
     /// Stable identity of the contribution within the invocation.
     pub contribution_id: String,
     /// Monotonic sequence assigned by the producer for this contribution.
+    ///
+    /// Start at 1; the daemon discards transient contributions with sequence 0.
     pub sequence: u64,
     /// Plugin, direct tool, or adapter identity that owns the payload schema.
     pub producer_id: String,
