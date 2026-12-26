@@ -650,7 +650,7 @@ pub async fn discover_visual_candidates(
 /// publication choice. Renderers/exporters should read only assets referenced by blocks.
 #[derive(Debug)]
 pub struct InspectionFrames {
-    /// Private analysis images; do not automatically register these in a document.
+    /// Analysis images; registering them as document assets does not publish them.
     pub visuals: VisualAssets,
 }
 /// Extract bounded candidate JPEGs using a caller-selected inspection media budget.

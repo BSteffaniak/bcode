@@ -234,7 +234,8 @@ pub trait ModelExecutor: Send + Sync {
     /// Execute one typed analysis stage with the stage-specific strict schema.
     ///
     /// Existing Standard-only adapters remain source compatible and return
-    /// [`ModelError::Unavailable`] for unsupported analysis. Implementations must
+    /// [`ModelError::Unavailable`] for unsupported analysis, which also fails Standard
+    /// generation from a source with a description. Implementations must
     /// preserve source/instruction separation, enforce request/response bounds,
     /// honor cancellation, and return a result matching `request.stage`.
     fn execute_analysis<'a>(
