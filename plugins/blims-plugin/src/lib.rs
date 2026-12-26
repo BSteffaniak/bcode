@@ -3,6 +3,9 @@
 #![allow(clippy::multiple_crate_versions)]
 
 //! Blims AI company simulator plugin.
+//!
+//! State is kept in `.bcode/blims` under each workspace, unless `BCODE_BLIMS_STATE_DIR` names a
+//! directory, which all workspaces then share.
 
 pub mod memory;
 
@@ -230,7 +233,8 @@ pub struct AgentPermissionUpdateRequest {
     pub expected_latest_event_id: Option<i64>,
 }
 
-/// Request to ask CEO for a permission escalation.
+/// Request to ask CEO for a permission escalation. It replaces an earlier one by the same agent
+/// for the same category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionEscalationRequest {
     /// Workspace or repository directory.
@@ -351,7 +355,8 @@ pub struct AgentReportRequest {
 pub struct InitiativeCreateRequest {
     /// Workspace or repository directory.
     pub working_directory: PathBuf,
-    /// Initiative title.
+    /// Initiative title. The id is a slug of it, and an initiative already stored under that id
+    /// is replaced.
     pub title: String,
     /// Optional initiative description.
     #[serde(default)]
@@ -510,7 +515,8 @@ pub enum BlimsCommand {
         /// Destination room id.
         room_id: String,
     },
-    /// Advance lightweight company/world simulation.
+    /// Advance lightweight company/world simulation. Nothing advances unless the company is
+    /// running.
     TickWorld {
         /// Caller tick id for deterministic event correlation.
         #[serde(default)]
@@ -620,7 +626,8 @@ impl BlimsCommand {
     }
 }
 
-/// Request to submit a frontend-neutral Blims command.
+/// Request to submit a frontend-neutral Blims command. A command that fails while running leaves
+/// its operation `running`, not `failed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSubmitRequest {
     /// Workspace or repository directory.
@@ -899,7 +906,8 @@ pub struct WorldMovePlayerRequest {
     pub expected_latest_event_id: Option<i64>,
 }
 
-/// Request to advance lightweight world simulation.
+/// Request to advance lightweight world simulation. Nothing advances unless the company is
+/// running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldTickRequest {
     /// Workspace or repository directory.
@@ -924,6 +932,9 @@ pub struct WorldTickRequest {
 }
 
 /// Request to switch starter office template.
+///
+/// The new rooms do not last: the next database access restores the Cozy Startup Loft's rooms,
+/// but keeps the new theme and player room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldTemplateSelectRequest {
     /// Workspace or repository directory.
@@ -960,6 +971,8 @@ pub struct TaskInspectRequest {
 }
 
 /// Request to record a completed task outcome.
+///
+/// Recording currently always fails with [`BlimsStateError::MissingColumn`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutcomeRequest {
     /// Workspace or repository directory.
@@ -981,7 +994,8 @@ pub struct TaskOutcomeRequest {
     pub expected_latest_event_id: Option<i64>,
 }
 
-/// Request to create a Blims artifact.
+/// Request to create a Blims artifact. Its id joins slugs of the kind and title, and an artifact
+/// already stored under it is replaced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactCreateRequest {
     /// Workspace or repository directory.
@@ -1035,6 +1049,8 @@ pub struct TaskWorkPrompt {
 }
 
 /// Request to register a task work proposal.
+///
+/// Registering currently always fails with [`BlimsStateError::MissingColumn`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalRegisterRequest {
     /// Workspace or repository directory.
@@ -1140,6 +1156,8 @@ pub struct InitiativeInspectRequest {
 }
 
 /// Request to import an AI-generated plan for an initiative.
+///
+/// The initiative is not checked to exist. It takes one plan: a second import fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitiativeImportPlanRequest {
     /// Workspace or repository directory.
