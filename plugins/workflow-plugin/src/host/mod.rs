@@ -1,9 +1,9 @@
 //! The engine as the daemon hosts it.
 //!
-//! [`WorkflowHost::start`] spawns one thread with its own Tokio runtime. After the start delay
-//! (or as soon as a service call needs it) the thread opens the store, builds the engine from
-//! the [`Registrations`](crate::registration::Registrations), and then until
-//! [`WorkflowHost::stop`]:
+//! [`WorkflowHost::start`] spawns one thread with its own Tokio runtime. After the start delay,
+//! where [`Autostart`] allows it (or as soon as a service call needs it), the thread opens the
+//! store, builds the engine from the [`Registrations`](crate::registration::Registrations), and
+//! then until [`WorkflowHost::stop`]:
 //!
 //! * drives runs with [`Engine::drive`], whose heartbeat renews every held run lease on its
 //!   own schedule, independently of scheduling passes;
@@ -249,9 +249,9 @@ impl Hosted {
 
 /// An external event source's way into the hosted engine: signals and webhooks.
 ///
-/// The opt-in loopback webhook listener holds one of these. It verifies a delivery's token
-/// itself and passes the result as [`WebhookDelivery::token_verified`]; the engine admits
-/// each event exactly once per binding.
+/// A webhook source verifies a delivery's token itself and passes the result as
+/// [`WebhookDelivery::token_verified`]; the engine admits each event exactly once per binding.
+/// The opt-in loopback webhook listener does not go through this type: it holds the engine.
 #[derive(Clone)]
 pub struct Ingress {
     engine: Engine,
@@ -344,8 +344,8 @@ impl std::fmt::Debug for WorkflowHost {
 }
 
 impl WorkflowHost {
-    /// Start the host thread. The engine comes up after the configured start delay, or at
-    /// once when a call needs it.
+    /// Start the host thread. The engine comes up after the configured start delay as
+    /// [`HostOptions::autostart`] allows, or at once when a call needs it.
     ///
     /// # Errors
     ///
@@ -693,6 +693,9 @@ async fn pause_or_stop(shared: &Shared) -> bool {
 /// The workflow service answered in this process, for embedding the host without a daemon
 /// and for tests: a [`WorkflowService`](bcode_workflow_ui_client::WorkflowService) over a
 /// [`WorkflowHost`].
+///
+/// It answers the engine's operations only: a session glance, which is read through a daemon
+/// client, is refused as an unsupported operation.
 #[derive(Debug, Clone)]
 pub struct InProcessService {
     host: Arc<WorkflowHost>,

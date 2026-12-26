@@ -23,8 +23,9 @@ use bcode_workflow_plugin_models::approvals::{
 /// Longest one policy-owner call may take.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The agents `workflow`'s steps use, each once with the steps using it, and whether scripts
-/// start agents too. Called workflows are not walked: their runs are not pre-approved.
+/// The agents `workflow`'s steps use, each once with the steps using it; then whether it has
+/// script steps, which may start agents too (the default agent is then listed), and whether it
+/// has `call` steps. Called workflows are not walked: their runs are not pre-approved.
 #[must_use]
 pub fn agent_uses(workflow: &Workflow) -> (Vec<AgentApprovals>, bool, bool) {
     let mut agents = Vec::new();

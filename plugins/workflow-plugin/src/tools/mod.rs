@@ -11,11 +11,11 @@
 //! # Who is calling
 //!
 //! The host names the calling session in the tool's workspace context. A session an `agent`
-//! step started is found through the step's task, which commits the session's id before the
-//! session exists ([`caller`]); such a caller knows its run and step, `workflow.run` starts
-//! child runs of its task (so the run's depth and descendant limits govern recursion), and
-//! `workflow.spawn` adds tasks under it. Any other session starts top-level runs associated
-//! with itself.
+//! step started is found through the step's task, which commits the session's id before
+//! admitting a turn in it ([`caller`]); such a caller knows its run and step, `workflow.run`
+//! starts child runs of its task (so the run's depth and descendant limits govern recursion),
+//! and `workflow.spawn` adds tasks under it. Any other session starts top-level runs
+//! associated with itself.
 //!
 //! # Addressing
 //!
@@ -63,7 +63,8 @@ pub const CATEGORY: &str = "workflow";
 /// Schema of the visual artifact a run result carries.
 pub const RUN_ARTIFACT_SCHEMA: &str = "bcode.workflow.run";
 
-/// Bytes of tool output returned at most.
+/// Bytes of a successful result's JSON returned at most; a longer one is cut and followed by a
+/// note saying so.
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Every tool's name.

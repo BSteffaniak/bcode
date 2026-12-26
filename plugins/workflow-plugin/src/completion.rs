@@ -56,7 +56,11 @@ impl PluginComposerContributor for TargetContributor {
 }
 
 /// The argument of `/workflows` under `cursor` in `text`: the command must start the text and
-/// be followed by whitespace, and the cursor must be in its first argument.
+/// be followed by a space or tab, and the cursor, a byte offset, must be in its first argument.
+///
+/// # Panics
+///
+/// * When `cursor` falls inside a character of that argument.
 #[must_use]
 pub fn activate(text: &str, cursor: usize) -> Option<ComposerActivation> {
     let rest = text.strip_prefix(COMMAND)?;

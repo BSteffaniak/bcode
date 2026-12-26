@@ -35,7 +35,8 @@ fn activity(states: &[SessionActivityState]) -> SessionActivity {
 }
 
 /// A glance at `session` from `events` (oldest first) and its activity `states`. Streamed
-/// text after the last finished message shows as a message still being written.
+/// text after the last finished message shows as a message still being written, unless the
+/// session is idle.
 #[must_use]
 pub fn glance(
     session: &str,

@@ -17,8 +17,9 @@
 //!    * `fork`: the run's session is forked as it is when the step starts. The fork's source
 //!      is committed before forking, so a repeated fork presents the identical request and
 //!      finds the same session;
-//!    * `shared`: the turn runs in the run's session itself. Aborting the step cancels only
-//!      its own turn, never the session's other queued work.
+//!    * `shared`: the turn runs in the run's session itself. Aborting the step cancels its
+//!      own turn, never the session's other queued work; if the turn's id was not yet
+//!      committed, whatever is running in the session is cancelled.
 //!
 //!    Every turn is admitted under an idempotency key derived from the task, so it never
 //!    runs twice;
@@ -83,8 +84,10 @@
 //! | `schema` | the structured value the turn produced |
 //! | `contribute` | the step input object with `field` set to the value the agent produced |
 //!
-//! A turn that ends in error, or whose structured answer cannot be read, fails the step
-//! (`agent_failed`, `agent_output_invalid`); the error detail names the session and turn.
+//! A turn that ends in error (other than a lost one, see above), or whose structured answer
+//! cannot be read, fails the step (`agent_failed`, or `agent_provider_unavailable` and
+//! `agent_idle_timeout` for the transient failures; `agent_output_invalid`); the error detail
+//! names the session and turn.
 
 pub mod sessions;
 

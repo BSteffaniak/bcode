@@ -1,7 +1,7 @@
 //! Which workflow step a calling session belongs to.
 //!
-//! An `agent` step commits its session's id as a memo on its task before the session exists,
-//! so the live agent task whose memo names a session is the step that session works for.
+//! An `agent` step commits its session's id as a memo on its task before admitting a turn in
+//! it, so the live agent task whose memo names a session is the step that session works for.
 //! Only active runs are searched, and only their live agent tasks.
 
 use bcode_workflow::Engine;

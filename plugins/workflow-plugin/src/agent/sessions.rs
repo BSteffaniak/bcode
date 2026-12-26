@@ -38,7 +38,7 @@ const HISTORY_PAGE: usize = 128;
 /// A failed session operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionError {
-    /// Stable code from the session application.
+    /// Stable code: the session application's, or one this module gives.
     pub code: String,
     /// What went wrong.
     pub message: String,
@@ -143,6 +143,8 @@ pub enum TurnEnd {
 ///
 /// Every admission is idempotent: repeating a call with the same identities returns the
 /// first one's session and turn, so a step that crashed mid-admission reattaches.
+/// [`Self::create_session`] admits no turn and takes no such identity: each call creates a
+/// session.
 #[async_trait]
 pub trait AgentSessions: Send + Sync {
     /// Create child `child` of `parent` and admit its first turn, or return the turn of an

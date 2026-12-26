@@ -202,7 +202,7 @@ fn project(value: &Value, pointer: Option<&str>) -> Value {
     }
 }
 
-/// Whether `outcome` ends a join.
+/// Whether `tasks` settle a join under `policy`.
 fn join_done(policy: JoinPolicy, tasks: &[TaskRecord]) -> bool {
     let ended = |task: &&TaskRecord| !task.is_live();
     match policy {

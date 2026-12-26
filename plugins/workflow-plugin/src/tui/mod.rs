@@ -42,7 +42,8 @@ pub use crate::{SURFACE_KIND, TARGET_OPTION};
 /// Option naming a run to open at once.
 pub const RUN_OPTION: &str = "run";
 
-/// Register the workflow surface, its keymap actions and the run card.
+/// Register the workflow surface, its keymap actions, the `/workflows` composer grammar and
+/// the run card.
 #[must_use]
 pub fn tui_registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();
@@ -332,7 +333,8 @@ pub struct WorkflowSurface {
 }
 
 impl WorkflowSurface {
-    /// The UI over `host`, opening `run` in the run view when given.
+    /// The UI over `host`, opening `target` when given: a catalog entry's launch form or a
+    /// run.
     #[must_use]
     pub fn new(host: Arc<SurfaceHost>, target: Option<&str>) -> Self {
         let mut ui = WorkflowUi::new(
