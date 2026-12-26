@@ -1,7 +1,8 @@
 //! Decides the route of a chat request.
 //!
 //! The server and every way to explain a route use this same code. Deciding changes
-//! no session and records nothing but the attempts of the judge.
+//! nothing of a session but its budget, which pays for the judge, and records nothing
+//! but the attempts of the judge.
 
 use std::sync::Arc;
 
