@@ -14,6 +14,9 @@ include!(concat!(env!("OUT_DIR"), "/shared_definitions.rs"));
 mod registry_generation;
 
 /// Return a native TUI registry for one enabled statically bundled plugin.
+///
+/// Here "enabled" means compiled in by this crate's features; runtime plugin selection is not
+/// consulted. Returns `None` for any other ID and for plugins without a TUI registry.
 #[must_use]
 #[allow(clippy::missing_const_for_fn)]
 pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiRegistry> {
@@ -71,6 +74,8 @@ pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiR
 }
 
 /// Return all renderer interaction adapters enabled in this static bundle.
+///
+/// `platform_id` does not filter the list: each adapter is built for the platform it names.
 #[must_use]
 #[allow(clippy::missing_const_for_fn)]
 pub fn interaction_adapters(
@@ -589,6 +594,9 @@ fn question_plugin() -> bcode_plugin::StaticBundledPlugin {
     )
 }
 
+/// Return the static registration of the bundled `bcode.loop` plugin, with its CLI command.
+///
+/// [`static_bundled_plugins`] already includes this registration.
 #[cfg(feature = "static-bundled-loop-plugin")]
 #[must_use]
 pub fn static_loop_plugin() -> bcode_plugin::StaticBundledPlugin {
