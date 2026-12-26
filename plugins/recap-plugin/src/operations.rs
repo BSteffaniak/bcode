@@ -87,7 +87,7 @@ pub fn validate(
     if args.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "id" | "source" | "focus" | "transcript" | "retry_uncertain"
+            "id" | "source" | "focus" | "transcript" | "retry_uncertain" | "restart"
         )
     }) {
         return Err("unknown recap argument".into());
@@ -100,6 +100,12 @@ pub fn validate(
         .is_some_and(|value| value != "true" && value != "false")
     {
         return Err("invalid uncertain-call approval".into());
+    }
+    if args
+        .get("restart")
+        .is_some_and(|value| value != "true" && value != "false")
+    {
+        return Err("restart must be true or false".into());
     }
     if operation == "recap.refine"
         && args
@@ -354,10 +360,14 @@ async fn run_engine(
                 serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
             }
             "recap.refine" => {
-                let document = engine
-                    .refine(id, intent, cancel, &mut progress)
-                    .await
-                    .map_err(diagnose)?;
+                let refined = if args.get("restart").is_some_and(|value| value == "true") {
+                    engine
+                        .restart_refinement(id, intent, cancel, &mut progress)
+                        .await
+                } else {
+                    engine.refine(id, intent, cancel, &mut progress).await
+                };
+                let document = refined.map_err(diagnose)?;
                 serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
             }
             "recap.export" => {

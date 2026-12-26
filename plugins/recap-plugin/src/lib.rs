@@ -45,14 +45,14 @@ pub fn commands() -> Vec<CommandContribution> {
             }];
             for name in match operation {
                 "create" => vec!["source", "focus", "transcript"],
-                "refine" => vec!["focus"],
+                "refine" => vec!["focus", "restart"],
                 "resume" => vec!["retry_uncertain"],
                 _ => vec![],
             } {
                 arguments.push(CommandArgumentContribution {
                     name: name.into(),
                     kind: CommandArgumentKind::String,
-                    required: name == "source" || operation == "refine",
+                    required: name == "source" || (operation == "refine" && name == "focus"),
                     description: None,
                 });
             }
@@ -90,7 +90,7 @@ fn definitions() -> Vec<ToolDefinition> {
         let mut required = vec!["id"];
         if operation == "create" { properties["source"] = json!({"type":"string","description":"Local video within the canonical workspace, or a YouTube URL"}); properties["transcript"] = json!({"type":"string","description":"Optional workspace-confined VTT/SRT file"}); required.push("source"); }
         if matches!(operation, "create" | "refine") { properties["focus"] = json!({"type":"string"}); }
-        if operation == "refine" { required.push("focus"); }
+        if operation == "refine" { required.push("focus"); properties["restart"]=json!({"type":"string","enum":["true","false"],"description":"Start again instead of continuing an interrupted refinement with this focus; repeats its model calls"}); }
         if operation == "resume" { properties["retry_uncertain"]=json!({"type":"string","enum":["true","false"],"description":"Explicit approval to repeat unresolved provider calls"}); }
         ToolDefinition { name: format!("recap.{operation}"), description: format!("{operation} a grounded visual recap using direct Rust library execution. Create/refine require explicitly admitted model-host inference. Local files stay within the canonical workspace; recap data lives in .recap."), input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}) }
     }).collect()

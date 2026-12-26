@@ -230,6 +230,10 @@ pub struct Refine {
     /// Required editorial instruction for the next revision.
     #[arg(long, value_parser = nonempty)]
     pub focus: String,
+    /// Start again instead of continuing an interrupted refinement with this focus and model.
+    /// Repeats its model calls; it stays saved under its own ID.
+    #[arg(long)]
+    pub restart: bool,
     #[command(flatten)]
     pub model: ModelOptions,
     #[command(flatten)]

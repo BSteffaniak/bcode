@@ -219,8 +219,8 @@ async fn mismatched_recap_arguments_answer_with_the_usage_and_run_nothing() {
             "missing argument `source`; usage: /recap-create <id> <source> [focus] [transcript]",
         ),
         (
-            "/recap-refine lesson make it",
-            "unexpected value `it`; put quotes around a value with spaces; usage: /recap-refine <id> <focus>",
+            "/recap-refine lesson make true it",
+            "unexpected value `it`; put quotes around a value with spaces; usage: /recap-refine <id> <focus> [restart]",
         ),
         (
             "/recap-export",

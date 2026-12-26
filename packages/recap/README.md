@@ -80,11 +80,18 @@ Resume with `recap --store /path/to/store resume GENERATION_ID`, the TUI Resume
 control (to choose a generation, first enter `resume:GENERATION_ID` in the source field;
 `Enter` there starts a new generation instead), or `recap.resume` in Bcode.
 Saved model settings are restored; pass model options only to override them. Refinement generation IDs are
-`DOCUMENT_ID-rNEXT_REVISION`. Refining again with the same focus and model continues an
-interrupted refinement. With another focus or model it starts a further attempt, whose ID ends
+`DOCUMENT_ID-rNEXT_REVISION`. Refining again with the same focus and model settings continues the
+newest interrupted attempt. With another focus, other settings (model, provider, endpoint, request
+settings or account rules) or a changed `--model-config` file it starts a further attempt, whose ID ends
 in `.2`, `.3` and so on; the interrupted one stays resumable until a refinement is committed.
-A failed `recap refine` prints the ID to resume. Recovery rejects incompatible model identities,
-changed requests/policies, damaged checkpoints and concurrent owners. Completed
+A failed `recap refine` prints the ID to resume. If resuming cannot succeed, `recap refine --restart`
+starts another attempt with the same focus and model, and pays for its calls again. Recovery rejects
+another model, provider, model settings or account rules, and names what changed; other
+configuration changes do not matter. Creating again with the ID of an interrupted generation follows
+the same rule. A generation that an older version of the standalone `recap` saved can be resumed only
+while its whole configuration is unchanged; one that the plugin of version 0.0.1-alpha.1 saved cannot
+be resumed by a newer daemon. Recovery also rejects changed requests/policies,
+damaged checkpoints and concurrent owners. Completed
 exact requests are reused; unfinished requests are not assumed to have failed.
 `--retry-uncertain` explicitly permits repeating such requests and may incur
 additional provider usage. The TUI exposes a separate approval action.

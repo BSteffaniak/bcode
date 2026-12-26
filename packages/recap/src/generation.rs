@@ -355,23 +355,27 @@ impl Journal {
             writes: Mutex::new(()),
         })
     }
-    /// Give a refinement into `revision` its ID, and tell whether that generation is a new one.
+    /// Give a refinement of `current` its ID, and tell whether that generation is a new one.
     ///
-    /// An attempt saved with the same request, policy and model continues. An attempt with others
-    /// stays resumable under its own ID, and `request` gets the next free one.
+    /// The newest attempt saved with the same request, policy, model and base continues, unless
+    /// `restart` is set. Any other attempt, also one that cannot be read, stays under its own ID,
+    /// and `request` gets the first free one.
     /// # Errors
-    /// Rejects damaged headers, and another attempt that still runs.
+    /// Rejects unsafe paths, and any attempt that still runs.
     pub(crate) fn assign_refinement_id(
         store: &Path,
         request: &mut GenerateRequest,
-        revision: u64,
+        current: &crate::contracts::RecapDocument,
         executor: &dyn ModelExecutor,
         preparation: &str,
+        restart: bool,
     ) -> Result<bool> {
         let identity = executor.recovery_identity();
         let identity = identity
             .as_deref()
             .map(|identity| split_identity(identity).0);
+        let revision = current.revision.saturating_add(1);
+        let mut newest = None;
         let mut attempt = 1;
         loop {
             request.id = refinement_attempt_id(&request.source_id, revision, attempt);
@@ -382,27 +386,43 @@ impl Journal {
             {
                 return Err(Error::Invalid("unsafe checkpoint directory"));
             }
-            let Some(status) = record::<Status>(&root, "status.json")? else {
-                return Ok(true);
+            let status = match record::<Status>(&root, "status.json") {
+                Ok(None) => break,
+                Ok(Some(status)) => Some(status).filter(|status| status.version == 1),
+                // Damaged, or saved by a newer version.
+                Err(Error::Json(_) | Error::Invalid(_)) => None,
+                Err(error) => return Err(error),
             };
-            if status.version != 1 {
-                return Err(Error::Invalid("unsupported checkpoint version"));
-            }
-            if status.kind == Kind::Refine {
-                if identity.is_some()
+            if let Some(status) = status.filter(|status| status.kind == Kind::Refine) {
+                let lease = OpenOptions::new().write(true).open(root.join("owner"))?;
+                lease.try_lock().map_err(|_| Error::Busy)?;
+                if !restart
+                    && identity.is_some()
                     && status.executor.as_deref() == identity
                     && status.preparation == preparation
                     && digest(&status.request)? == digest(request)?
                     && Self::keeps_settings(&root, executor)?
+                    && Self::refines(&root, current)?
                 {
-                    return Ok(false);
+                    newest = Some(attempt);
                 }
-                let lease = OpenOptions::new().write(true).open(root.join("owner"))?;
-                lease.try_lock().map_err(|_| Error::Busy)?;
             }
             attempt = attempt
                 .checked_add(1)
                 .ok_or(Error::Invalid("too many refinement attempts"))?;
+        }
+        if let Some(newest) = newest {
+            request.id = refinement_attempt_id(&request.source_id, revision, newest);
+        }
+        Ok(newest.is_none())
+    }
+    /// Whether the attempt in `root` started from `current`, or has not saved where it starts.
+    /// Another document may have had the same ID and revision.
+    fn refines(root: &Path, current: &crate::contracts::RecapDocument) -> Result<bool> {
+        match record::<crate::contracts::RecapDocument>(root, "previous.json") {
+            Ok(previous) => Ok(previous.is_none_or(|previous| previous == *current)),
+            Err(Error::Json(_) | Error::Invalid(_)) => Ok(false),
+            Err(error) => Err(error),
         }
     }
     /// Whether `executor` uses the model settings saved in `root`, if any are.

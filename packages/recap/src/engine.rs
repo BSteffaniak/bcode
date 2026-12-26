@@ -540,10 +540,11 @@ impl Engine<'_> {
     /// Progress is checkpointed as generation `{id}-r{next revision}`. Until that revision
     /// commits, calling again with the same `intent`, options,
     /// [`ModelExecutor::recovery_identity`] and model settings (see
-    /// [`ModelExecutor::changed_configuration`]) continues that attempt. If any of them differs, a
-    /// further attempt starts, whose ID ends in `.2`, `.3` and so on; the earlier ones stay
+    /// [`ModelExecutor::changed_configuration`]) continues the newest such attempt. If any of them
+    /// differs, a further attempt starts, whose ID ends in `.2`, `.3` and so on; the earlier ones stay
     /// resumable until a refinement is committed. The identity must not be `None`. Repeating
-    /// an unresolved model call requires [`Self::resume_generation`] with approval.
+    /// an unresolved model call requires [`Self::resume_generation`] with approval, and
+    /// [`Self::restart_refinement`] gives up an attempt that cannot succeed.
     ///
     /// Supporting illustrations are shown to the model as far as the image byte budget allows.
     /// The successor keeps those that it names, with their recorded origin, and drops the
@@ -559,6 +560,35 @@ impl Engine<'_> {
         cancel: &Cancellation,
         progress: &mut (dyn FnMut(Stage) + Send),
     ) -> Result<RecapDocument, EngineError> {
+        self.refine_attempt(id, intent, cancel, progress, false)
+            .await
+    }
+
+    /// Refine like [`Self::refine`], but always in a new attempt, never continuing one that is
+    /// saved with the same `intent`. This repeats its model calls. The saved attempt stays
+    /// resumable under its own ID until a refinement is committed.
+    ///
+    /// # Errors
+    /// As [`Self::refine`].
+    pub async fn restart_refinement(
+        &self,
+        id: &str,
+        intent: GenerationIntent,
+        cancel: &Cancellation,
+        progress: &mut (dyn FnMut(Stage) + Send),
+    ) -> Result<RecapDocument, EngineError> {
+        self.refine_attempt(id, intent, cancel, progress, true)
+            .await
+    }
+
+    async fn refine_attempt(
+        &self,
+        id: &str,
+        intent: GenerationIntent,
+        cancel: &Cancellation,
+        progress: &mut (dyn FnMut(Stage) + Send),
+        restart: bool,
+    ) -> Result<RecapDocument, EngineError> {
         check_cancelled(cancel)?;
         let previous = self.store.load(id)?;
         let mut request = GenerateRequest {
@@ -572,9 +602,10 @@ impl Engine<'_> {
         let new = crate::generation::Journal::assign_refinement_id(
             self.store.generation_root(),
             &mut request,
-            previous.revision.saturating_add(1),
+            &previous,
             self.executor,
             &self.preparation()?,
+            restart,
         )?;
         // Check the pictures before anything is saved.
         if new {

@@ -1617,13 +1617,20 @@ pub async fn refine(
     };
     let mut intent = previous.intent;
     intent.focus = Some(options.focus.clone());
-    let document = engine
-        .refine(&options.id, intent, cancel, &mut |stage| {
-            progress
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)(stage.into());
-        })
-        .await?;
+    let mut progress = |stage: bcode_recap::engine::Stage| {
+        progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)(stage.into());
+    };
+    let document = if options.restart {
+        engine
+            .restart_refinement(&options.id, intent, cancel, &mut progress)
+            .await?
+    } else {
+        engine
+            .refine(&options.id, intent, cancel, &mut progress)
+            .await?
+    };
     Ok(document)
 }
 

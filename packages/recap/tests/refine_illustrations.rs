@@ -488,6 +488,129 @@ async fn work_saved_with_other_model_settings_is_not_continued() {
 }
 
 #[tokio::test]
+async fn a_refinement_that_cannot_be_resumed_does_not_block_the_recap() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = illustrated(root.path(), "recap");
+    let provider = FakeProvider::keeping(&["kept"]);
+    let engine = engine(&provider, store.clone(), options(root.path()));
+    let cancel = Cancellation::default();
+    let one = || intent(Depth::Standard, "One");
+    let generations = store.generation_root().join("generations");
+    let header = |attempt| {
+        generations
+            .join(refinement_attempt_id("recap", 2, attempt))
+            .join("status.json")
+    };
+
+    // The first attempt does not finish, and its header is damaged.
+    provider.fail.store(true, Ordering::SeqCst);
+    engine
+        .refine("recap", one(), &cancel, &mut |_| {})
+        .await
+        .unwrap_err();
+    fs::write(header(1), b"damaged").unwrap();
+
+    // The same focus starts a second one, which stops at an unresolved call.
+    provider.fail.store(true, Ordering::SeqCst);
+    engine
+        .refine("recap", one(), &cancel, &mut |_| {})
+        .await
+        .unwrap_err();
+    let calls = provider.calls();
+    let unresolved = engine
+        .refine("recap", one(), &cancel, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(unresolved.to_string().contains("unresolved"));
+    assert_eq!(provider.calls(), calls);
+
+    // Starting again leaves both as they are.
+    let second = fs::read(header(2)).unwrap();
+    let refined = engine
+        .restart_refinement("recap", one(), &cancel, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(refined.revision, 2);
+    assert_eq!(store.load("recap").unwrap(), refined);
+    assert!(header(3).exists());
+    assert_eq!(fs::read(header(1)).unwrap(), b"damaged");
+    assert_eq!(fs::read(header(2)).unwrap(), second);
+}
+
+#[tokio::test]
+async fn an_attempt_for_another_recap_of_the_same_id_is_not_continued() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, first) = illustrated(root.path(), "recap");
+    let provider = FakeProvider::keeping(&["kept"]);
+    let engine = engine(&provider, store.clone(), options(root.path()));
+    let cancel = Cancellation::default();
+    let one = || intent(Depth::Standard, "One");
+    engine
+        .refine("recap", one(), &cancel, &mut |_| {})
+        .await
+        .unwrap();
+
+    fs::remove_file(root.path().join("store/recap.json")).unwrap();
+    let mut other = first;
+    other.title = "Another recap".into();
+    store.save(&other, None).unwrap();
+    let refined = engine
+        .refine("recap", one(), &cancel, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(refined.revision, 2);
+}
+
+#[tokio::test]
+async fn refining_again_continues_the_newest_attempt_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = illustrated(root.path(), "recap");
+    let provider = FakeProvider::keeping(&["kept"]);
+    let engine = engine(&provider, store.clone(), options(root.path()));
+    let cancel = Cancellation::default();
+    let one = || intent(Depth::Standard, "One");
+
+    // The first attempt stops at an unresolved call.
+    provider.fail.store(true, Ordering::SeqCst);
+    engine
+        .refine("recap", one(), &cancel, &mut |_| {})
+        .await
+        .unwrap_err();
+
+    // The restarted one stops after its finished call. While it runs, no other may start.
+    let stop = Cancellation::default();
+    let mut busy = None;
+    engine
+        .restart_refinement("recap", one(), &stop, &mut |stage| {
+            if stage == Stage::Storage {
+                let mut ignored = |_| {};
+                let mut nested =
+                    std::pin::pin!(engine.refine("recap", one(), &cancel, &mut ignored));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                busy = Some(nested.as_mut().poll(&mut context));
+                stop.cancel();
+            }
+        })
+        .await
+        .unwrap_err();
+    let Some(std::task::Poll::Ready(Err(busy))) = busy else {
+        panic!("a second refinement started: {busy:?}");
+    };
+    assert!(busy.to_string().contains("already running"), "{busy}");
+    let calls = provider.calls();
+    assert_eq!(calls, 2);
+
+    let refined = engine
+        .refine("recap", one(), &cancel, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(provider.calls(), calls, "the finished call is reused");
+    assert_eq!(store.load("recap").unwrap(), refined);
+    let attempts = store.generation_root().join("generations");
+    assert!(!attempts.join(refinement_attempt_id("recap", 2, 3)).exists());
+}
+
+#[tokio::test]
 async fn missing_picture_is_named_before_any_model_call_or_checkpoint() {
     for missing in ["frame", "kept"] {
         let root = tempfile::tempdir().unwrap();
