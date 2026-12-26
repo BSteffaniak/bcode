@@ -39,9 +39,11 @@ impl Launch {
 /// How a client reaches the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientOptions {
-    /// The daemon's socket (see [`crate::socket_path`]).
+    /// The daemon's socket (see [`crate::socket_path`]). Connecting makes its directory
+    /// private to the user (mode `0700`).
     pub socket: PathBuf,
-    /// How to start the daemon when none answers; `None` only connects.
+    /// How to start the daemon when none answers; `None` only connects. A started daemon's
+    /// standard error overwrites the socket path with extension `log`.
     pub launch: Option<Launch>,
     /// Longest wait for a started daemon to answer.
     pub start_timeout: Duration,
@@ -141,6 +143,9 @@ mod unix {
     /// Live state for one client, served by the daemon. Should the daemon go away, the
     /// session serves itself in-process from then on (starting with a full scan), so the
     /// client never stops updating.
+    ///
+    /// It then serves what [`Self::connect`] was asked for: a later [`Request::Counts`] is
+    /// forgotten. [`LiveSession::watching`] keeps giving the daemon's answer.
     pub struct DaemonSession {
         link: Arc<Mutex<Link>>,
         watching: bool,

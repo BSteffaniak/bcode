@@ -18,7 +18,8 @@ use crate::protocol::{self, ClientMessage, PROTOCOL, ServerMessage};
 /// How a daemon runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeOptions {
-    /// Socket to listen on.
+    /// Socket to listen on. Its directory is made private to the user (mode `0700`), and a
+    /// file at this path that nothing answers on is replaced.
     pub socket: PathBuf,
     /// Exit after this long without clients.
     pub idle: Duration,

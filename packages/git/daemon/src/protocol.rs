@@ -99,8 +99,8 @@ pub fn write<T: Serialize>(writer: &mut impl Write, message: &T) -> std::io::Res
 /// Read one message; `None` at the end of the stream.
 ///
 /// # Errors
-/// * [`std::io::Error`] when reading fails, or the message is malformed, too long or cut off
-///   by the end of the stream.
+/// * [`std::io::Error`] when reading fails, or the message is malformed, longer than 256 MiB
+///   or cut off by the end of the stream.
 pub fn read<T: DeserializeOwned>(reader: &mut impl BufRead) -> std::io::Result<Option<T>> {
     let mut line = Vec::new();
     let read = reader.take(MESSAGE_LIMIT).read_until(b'\n', &mut line)?;
