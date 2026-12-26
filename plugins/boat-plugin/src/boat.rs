@@ -166,12 +166,49 @@ impl Boat {
         if let Some(size) = &request.size {
             args.extend(["--type", size]);
         }
-        let id = created(&self.run(&args)?).ok_or_else(Failure::unexpected)?;
-        if request.copy_of.is_some() {
-            // A copy cannot be named as it is made.
-            self.run(&["rename", &id, &request.name])?;
+        let (output, failure) = self.attempt(&args)?;
+        // Of one that failed, only its own word for a new sandbox counts: another identifier may
+        // be that of a sandbox that was there before.
+        let id = if failure.is_some() {
+            announced(&output)
+        } else {
+            created(&output)
         }
-        self.get(&id)
+        .filter(|id| request.copy_of.as_ref() != Some(id));
+        let Some(id) = id else {
+            return Err(failure.unwrap_or_else(|| {
+                Failure::new(
+                    "boat_failed",
+                    "boat did not say which sandbox it made. Look for a new one with `boat list`, \
+                     and remove it with `boat delete ID --yes`",
+                )
+            }));
+        };
+        let finish = || {
+            if request.copy_of.is_some() {
+                // A copy cannot be named as it is made.
+                self.run(&["rename", &id, &request.name])?;
+            }
+            self.get(&id)
+        };
+        failure
+            .map_or_else(finish, Err)
+            .map_err(|failure| self.undo(&id, failure))
+    }
+
+    /// Remove a sandbox whose creation failed, which would cost money unseen.
+    fn undo(&self, id: &str, failure: Failure) -> Failure {
+        match self.run(&["delete", id, "--yes"]) {
+            Err(left) if left.code != NOT_FOUND => Failure::new(
+                failure.code,
+                format!(
+                    "{}. The new sandbox {id} is still there, because it could not be removed \
+                     either: {}. Remove it with `boat delete {id} --yes`",
+                    failure.message, left.message
+                ),
+            ),
+            _ => failure,
+        }
     }
 
     pub fn extend(&self, id: &str, seconds: u64) -> Result<Machine, Failure> {
@@ -215,6 +252,12 @@ impl Boat {
 
     /// Run one operation and return what it prints.
     fn run(&self, args: &[&str]) -> Result<String, Failure> {
+        let (output, failure) = self.attempt(args)?;
+        failure.map_or(Ok(output), Err)
+    }
+
+    /// As `run`, but what a failed operation printed is returned beside its failure.
+    fn attempt(&self, args: &[&str]) -> Result<(String, Option<Failure>), Failure> {
         let output = Command::new(&self.program)
             .args(args)
             .arg("--json")
@@ -222,28 +265,33 @@ impl Boat {
             .env("BOAT_NO_UPDATE", "1")
             .stdin(Stdio::null())
             .output()
-            .map_err(|_| {
-                Failure::new(
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => Failure::new(
                     "boat_missing",
                     "install the boat command and sign in with `boat login`",
-                )
+                ),
+                _ => Failure::new(
+                    "boat_failed",
+                    format!("could not run {}: {error}", self.program.display()),
+                ),
             })?;
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         if output.status.success() {
-            return Ok(text);
+            return Ok((text, None));
         }
         let error = text
             .lines()
             .rev()
             .chain(String::from_utf8_lossy(&output.stderr).lines().rev())
             .find_map(|line| serde_json::from_str::<Refusal>(line).ok());
-        Err(match error {
+        let failure = match error {
             Some(refusal) if refusal.code.as_deref() == Some("not_found") => {
                 Failure::new(NOT_FOUND, "that machine no longer exists")
             }
             Some(refusal) => Failure::new("boat_failed", refusal.error),
             None => Failure::new("boat_failed", format!("boat {} failed", args[0])),
-        })
+        };
+        Ok((text, Some(failure)))
     }
 }
 
@@ -266,6 +314,16 @@ fn checked(id: &str) -> Result<&str, Failure> {
     valid
         .then_some(id)
         .ok_or_else(|| Failure::new(NOT_FOUND, "that is not a boat.dev machine"))
+}
+
+/// The identifier in the event that tells of a new sandbox.
+fn announced(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "created")
+        .and_then(|event| event["id"].as_str().map(str::to_owned))
+        .filter(|id| checked(id).is_ok())
 }
 
 /// The new sandbox's identifier, from event lines or one object.
@@ -388,6 +446,53 @@ esac"#;
     }
 
     #[test]
+    fn a_sandbox_whose_creation_failed_is_removed_or_named() {
+        let fails = r#"echo '{"error":"too busy"}'; exit 1"#;
+        let with =
+            |case: &str| fake(&INFO.replace("case \"$1\" in", &format!("case \"$1\" in\n{case}")));
+
+        // The copy cannot be named.
+        let (boat, directory) = with(&format!("rename) {fails};;"));
+        let copy = request(Some("bx_mine"));
+        let failure = boat.create(&copy).expect_err("not named");
+        assert_eq!(failure.message, "too busy");
+        let last = calls(&directory).pop();
+        assert_eq!(last.as_deref(), Some("delete bx_copy --yes --json"));
+
+        // Nor can it be removed.
+        let (boat, _directory) = with(&format!("rename|delete) {fails};;"));
+        let failure = boat.create(&copy).expect_err("not named");
+        assert!(failure.message.contains("`boat delete bx_copy --yes`"));
+
+        // A new one cannot be read.
+        let (boat, directory) = with(&format!("info) {fails};;"));
+        boat.create(&request(None)).expect_err("not read");
+        let last = calls(&directory).pop();
+        assert_eq!(last.as_deref(), Some("delete bx_mine --yes --json"));
+
+        // It was made, but did not start.
+        let (boat, directory) = with(&format!(
+            r#"new) echo '{{"event":"created","id":"bx_new"}}'; {fails};;"#
+        ));
+        let failure = boat.create(&request(None)).expect_err("not started");
+        assert_eq!(failure.message, "too busy");
+        let last = calls(&directory).pop();
+        assert_eq!(last.as_deref(), Some("delete bx_new --yes --json"));
+
+        // Neither the original nor one that is only mentioned is touched.
+        for answer in [
+            r#"{"id":"bx_mine","error":"full"}"#,
+            r#"{"id":"bx_old","error":"that name is taken"}"#,
+        ] {
+            let (boat, directory) = with(&format!("fork|new) echo '{answer}'; exit 1;;"));
+            boat.create(&copy).expect_err("refused");
+            boat.create(&request(None)).expect_err("refused");
+            let calls = calls(&directory);
+            assert!(!calls.iter().any(|call| call.starts_with("delete")));
+        }
+    }
+
+    #[test]
     fn sandboxes_made_elsewhere_are_never_touched() {
         let (boat, directory) = fake(INFO);
         for id in ["bx_other", "self", "--all", "bx_"] {
@@ -428,6 +533,14 @@ esac"#;
         };
         let problem = missing.describe().problem.expect("problem");
         assert!(problem.contains("boat login"));
+        // It is there, but is no program.
+        let directory = tempfile::tempdir().expect("directory");
+        let broken = Boat {
+            program: directory.path().to_owned(),
+        };
+        let info = broken.describe();
+        assert!(!info.not_set_up);
+        assert!(info.problem.expect("problem").contains("could not run"));
         let (signed_out, _directory) =
             fake(r#"echo '{"error":"not signed in. run `boat login`","event":"error"}'; exit 1"#);
         assert_eq!(
