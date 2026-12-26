@@ -6,12 +6,13 @@
 //!   `src/lib.rs`.
 //! * A pattern with a slash matches the whole path relative to the search root. `src/*.rs`
 //!   matches `src/lib.rs`, but neither `src/a/b.rs` nor `x/src/lib.rs`; `**/src/**/*.rs`
-//!   matches all of them. A leading `./` changes nothing, and an absolute pattern is accepted
-//!   when it lies below the search root.
+//!   matches all of them. A leading `./` counts as a slash but is otherwise ignored, and an
+//!   absolute pattern is accepted when it lies below the search root.
 //! * `*` and `?` stay within one path component, `**` spans components, `[…]` and `{a,b}`
 //!   work as usual. Matching is case-sensitive. An entry spelled exactly like the pattern
 //!   also matches, so `app/[id]/page.tsx` finds that file.
-//! * A pattern that ends with a slash matches directories only.
+//! * A pattern that ends with a slash matches directories only. That slash alone does not
+//!   anchor it to the search root: `src/` matches at any depth.
 //! * Hidden entries are searched like all others.
 //! * Entries that Git ignores in a repository, or that an `.ignore` file names, are left out,
 //!   and `.git` directories are not entered. `include_ignored` searches both. The result says
