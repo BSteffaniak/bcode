@@ -28,7 +28,8 @@ pub struct ModelEvidenceContext<'a> {
 impl crate::ModelCatalogResolver {
     /// Resolve a selected/configured view using catalog plus scoped actual observations.
     /// All visibility filtering happens after union so working undeclared models survive.
-    /// Apply local ignore policy at the caller after this method.
+    /// Apply local ignore policy at the caller after this method. `in_use` has the meaning it has
+    /// for [`Self::resolve_view`].
     ///
     /// # Errors
     /// Returns evidence validation/scope failures without modifying the catalog.
@@ -37,11 +38,13 @@ impl crate::ModelCatalogResolver {
         list: bcode_model::ModelList,
         selected_model_id: Option<&str>,
         configured_model_id: Option<&str>,
+        in_use: &BTreeSet<String>,
         view: crate::ModelListView,
         evidence: ModelEvidenceContext<'_>,
     ) -> Result<bcode_model::ModelList, EvidenceError> {
+        let kept = crate::kept_model_ids(&list, selected_model_id, configured_model_id, in_use);
         let mut resolved = self
-            .resolve_selection(list, selected_model_id, configured_model_id)
+            .resolve_keeping(list, selected_model_id, configured_model_id, &kept)
             .await;
         let catalog = self.catalog_snapshot().await;
         let (models, availability) = catalog.merge_provider_models_with_evidence(
@@ -53,19 +56,22 @@ impl crate::ModelCatalogResolver {
             evidence.now_ms,
         )?;
         resolved.models = models;
+        // The union enriches every model once more, which hides the deprecated ones again.
+        catalog.keep_deprecated_models(
+            &evidence.scope.target.provider,
+            &mut resolved.models,
+            &kept,
+        );
         resolved.catalog.availability = availability;
         if view == crate::ModelListView::UserVisible {
             resolved
                 .models
                 .retain(|model| model.visibility == ModelVisibility::Visible);
         }
-        let preferred = configured_model_id.or(selected_model_id);
-        let default = preferred
-            .filter(|id| {
-                resolved.models.iter().any(|model| {
-                    model.model_id == *id && model.visibility == ModelVisibility::Visible
-                })
-            })
+        // The preferred model stays the default even when it is hidden: whoever sends a request to
+        // the default must not send it to a model that nobody chose.
+        let default = crate::preferred_model_id(selected_model_id, configured_model_id)
+            .filter(|id| resolved.models.iter().any(|model| model.model_id == *id))
             .map(str::to_owned)
             .or_else(|| {
                 resolved
@@ -90,8 +96,9 @@ impl crate::ModelCatalogResolver {
 
 impl ModelCatalog {
     /// Union discovered/catalog/evidence models without treating missing declarations
-    /// as unsupported. Successful evidence overrides only catalog support filtering;
-    /// local ignore policy must be applied afterwards. No new capability is inferred.
+    /// as unsupported. Successful evidence overrides only catalog support filtering: a model
+    /// that the catalog calls deprecated or unavailable stays hidden. Local ignore policy must
+    /// be applied afterwards. No new capability is inferred.
     ///
     /// # Errors
     /// Rejects invalid, oversized or version-incompatible evidence snapshots, and a
@@ -146,12 +153,14 @@ impl ModelCatalog {
                 EvidenceCapability::TextGeneration,
                 now_ms,
             );
-            let declared = self
-                .model(provider_id, &model.model_id)
-                .is_some_and(|entry| {
-                    crate::model_matches_support_target(entry, &scope.target, false)
-                });
-            let (status, reason) = apply_resolution(model, resolution, declared);
+            let entry = self.model(provider_id, &model.model_id);
+            let declared = entry.is_some_and(|entry| {
+                crate::model_matches_support_target(entry, &scope.target, false)
+            });
+            let supported = entry
+                .and_then(|entry| crate::status_visibility(entry.status))
+                .unwrap_or(ModelVisibility::Visible);
+            let (status, reason) = apply_resolution(model, resolution, declared, supported);
             let latest = document
                 .observations
                 .iter()
@@ -188,15 +197,17 @@ impl ModelCatalog {
     }
 }
 
+/// Apply observed support to `model`, which becomes `supported` when a check succeeded.
 fn apply_resolution(
     model: &mut ModelInfo,
     resolution: EvidenceResolution,
     declared: bool,
+    supported: ModelVisibility,
 ) -> (ModelAvailabilityStatus, ModelAvailabilityReason) {
     match resolution {
         EvidenceResolution::Supported => {
             if matches!(model.visibility, ModelVisibility::Unsupported { .. }) {
-                model.visibility = ModelVisibility::Visible;
+                model.visibility = supported;
             }
             (
                 ModelAvailabilityStatus::Verified,

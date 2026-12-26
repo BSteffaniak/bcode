@@ -16194,10 +16194,99 @@ async fn provider_models(
     .await
 }
 
+/// Models of `provider_plugin_id` that the user configured or that a session uses, by ID.
+///
+/// A picker keeps these, with a mark, when the catalog calls them deprecated. The configuration is
+/// the daemon's own, and the caller's: `caller_config`, or else the one that `context` carries.
+async fn models_in_use(
+    state: &ServerState,
+    provider_plugin_id: Option<&str>,
+    context: Option<&bcode_ipc::ClientRuntimeContext>,
+    caller_config: Option<&bcode_config::BcodeConfig>,
+) -> BTreeSet<String> {
+    fn configured(
+        config: &bcode_config::BcodeConfig,
+    ) -> impl Iterator<Item = (Option<&str>, Option<&str>)> {
+        let model = &config.model;
+        std::iter::once((
+            model.provider_plugin_id.as_deref(),
+            model.model_id.as_deref(),
+        ))
+        .chain(model.profiles.values().map(|profile| {
+            (
+                Some(profile.provider_plugin_id.as_str()),
+                profile.model_id.as_deref(),
+            )
+        }))
+    }
+    fn collect<'a>(
+        in_use: &mut BTreeSet<String>,
+        provider: Option<&str>,
+        selected_provider: Option<&str>,
+        selections: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)>,
+    ) {
+        for (candidate, model) in selections {
+            if candidate.or(selected_provider) == provider
+                && let Some(model) = model
+            {
+                in_use.insert(model.to_owned());
+            }
+        }
+    }
+    let selected_provider = state.selected_provider_plugin_id.as_deref();
+    let provider = provider_plugin_id.or(selected_provider);
+    let mut in_use = BTreeSet::new();
+    collect(
+        &mut in_use,
+        provider,
+        selected_provider,
+        configured(&state.startup_config).chain([(None, state.selected_model_id.as_deref())]),
+    );
+    let context_provider =
+        context.and_then(|context| context.selected_provider_plugin_id.as_deref());
+    let context_model = context.and_then(|context| context.selected_model_id.as_deref());
+    collect(
+        &mut in_use,
+        provider,
+        selected_provider,
+        [(context_provider, context_model)].into_iter(),
+    );
+    let context_config = context
+        .filter(|_| caller_config.is_none())
+        .and_then(|context| context.effective_config_toml.as_deref())
+        .and_then(|contents| bcode_config::decode_effective_config(contents).ok());
+    if let Some(config) = caller_config.or(context_config.as_ref()) {
+        collect(
+            &mut in_use,
+            provider,
+            context_provider.or(selected_provider),
+            configured(config),
+        );
+    }
+    collect(
+        &mut in_use,
+        provider,
+        selected_provider,
+        state
+            .session_model_selections
+            .lock()
+            .await
+            .values()
+            .map(|selection| {
+                (
+                    selection.provider_plugin_id.as_deref(),
+                    selection.model_id.as_deref(),
+                )
+            }),
+    );
+    in_use
+}
+
 async fn resolved_provider_models_view(
     state: &ServerState,
     provider_plugin_id: Option<String>,
     request: bcode_model::ModelListRequest,
+    in_use: &BTreeSet<String>,
     view: bcode_model_catalog::ModelListView,
 ) -> Result<ModelList, String> {
     let selected_model_id = request.selected_model_id.clone();
@@ -16224,6 +16313,7 @@ async fn resolved_provider_models_view(
                 models,
                 selected_model_id.as_deref(),
                 None,
+                in_use,
                 view,
                 bcode_model_catalog::ModelEvidenceContext {
                     scope: &evidence_scope,
@@ -16236,7 +16326,7 @@ async fn resolved_provider_models_view(
     }
     Ok(state
         .model_catalog
-        .resolve_view(models, selected_model_id.as_deref(), None, view)
+        .resolve_view(models, selected_model_id.as_deref(), None, in_use, view)
         .await)
 }
 
@@ -16249,6 +16339,7 @@ async fn resolved_provider_models(
         state,
         provider_plugin_id,
         request,
+        &BTreeSet::new(),
         bcode_model_catalog::ModelListView::Complete,
     )
     .await
@@ -49933,7 +50024,7 @@ library = "test"
             SessionModelSelection {
                 provider_plugin_id: Some("bcode.fake-provider".to_string()),
                 requested_model_id: None,
-                model_id: Some("fake-model".to_string()),
+                model_id: Some("fake-echo".to_string()),
                 ..SessionModelSelection::default()
             },
         ))
@@ -72782,7 +72873,7 @@ library = "libbcode_shell_plugin.dylib"
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".to_string()),
             requested_model_id: None,
-            model_id: Some("fake-model".to_string()),
+            model_id: Some("fake-echo".to_string()),
             provider_context: bcode_model::ProviderRequestContext {
                 settings: BTreeMap::from([
                     ("fake_native_compaction".to_string(), "true".to_string()),
@@ -72868,7 +72959,7 @@ library = "libbcode_shell_plugin.dylib"
                     request_fingerprint: Some("request-fingerprint".to_string()),
                     request_id: Some("request-id".to_string()),
                     provider_plugin_id: "bcode.fake-provider".to_string(),
-                    model_id: "fake-model".to_string(),
+                    model_id: "fake-echo".to_string(),
                     compatibility_key: "bcode.fake-provider/context-v1".to_string(),
                     auth_profile: None,
                     origin: bcode_session_models::ProviderContextSnapshotOrigin::Explicit,
@@ -72888,7 +72979,7 @@ library = "libbcode_shell_plugin.dylib"
             &history,
             1_000,
             Some("bcode.fake-provider"),
-            Some("fake-model"),
+            Some("fake-echo"),
             None,
             Some(1),
             Some("bcode.fake-provider/context-v1"),
@@ -72947,7 +73038,7 @@ library = "libbcode_shell_plugin.dylib"
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".to_string()),
             requested_model_id: None,
-            model_id: Some("fake-model".to_string()),
+            model_id: Some("fake-echo".to_string()),
             provider_context: bcode_model::ProviderRequestContext {
                 settings: BTreeMap::from([
                     ("fake_native_compaction".to_string(), "true".to_string()),
@@ -73046,7 +73137,7 @@ library = "libbcode_shell_plugin.dylib"
         isolate_compaction_request_fixture(&mut state);
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".to_string()),
-            model_id: Some("fake-model".to_string()),
+            model_id: Some("fake-echo".to_string()),
             provider_context: bcode_model::ProviderRequestContext {
                 settings: BTreeMap::from([
                     ("fake_native_compaction".to_string(), "true".to_string()),
@@ -73597,7 +73688,7 @@ library = "libbcode_shell_plugin.dylib"
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".to_string()),
             requested_model_id: None,
-            model_id: Some("fake-model".to_string()),
+            model_id: Some("fake-echo".to_string()),
             ..SessionModelSelection::default()
         };
 
@@ -73680,7 +73771,7 @@ library = "libbcode_shell_plugin.dylib"
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".to_string()),
             requested_model_id: None,
-            model_id: Some("fake-model".to_string()),
+            model_id: Some("fake-echo".to_string()),
             provider_context: bcode_model::ProviderRequestContext {
                 settings: BTreeMap::from([
                     ("fake_native_compaction".to_string(), "true".to_string()),
@@ -73772,7 +73863,7 @@ library = "libbcode_shell_plugin.dylib"
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".to_string()),
             requested_model_id: None,
-            model_id: Some("fake-model".to_string()),
+            model_id: Some("fake-echo".to_string()),
             provider_context: bcode_model::ProviderRequestContext {
                 auth_profile: Some("profile-a".to_string()),
                 settings: BTreeMap::from([(
@@ -73807,7 +73898,7 @@ library = "libbcode_shell_plugin.dylib"
         });
         let snapshot = snapshot.expect("provider snapshot should persist");
         assert_eq!(snapshot.provider_plugin_id, "bcode.fake-provider");
-        assert_eq!(snapshot.model_id, "fake-model");
+        assert_eq!(snapshot.model_id, "fake-echo");
         assert_eq!(snapshot.auth_profile.as_deref(), Some("profile-a"));
         assert_eq!(snapshot.format_version, 1);
         assert_eq!(snapshot.compatibility_key, "bcode.fake-provider/context-v1");
@@ -73830,7 +73921,7 @@ library = "libbcode_shell_plugin.dylib"
             &history,
             state.startup_config.model.tool_output.context_chars,
             Some("bcode.fake-provider"),
-            Some("fake-model"),
+            Some("fake-echo"),
             Some("profile-b"),
             Some(1),
             Some("bcode.fake-provider/context-v1"),
@@ -73849,7 +73940,7 @@ library = "libbcode_shell_plugin.dylib"
             &history,
             state.startup_config.model.tool_output.context_chars,
             Some("bcode.fake-provider"),
-            Some("fake-model"),
+            Some("fake-echo"),
             Some("profile-a"),
             Some(2),
             Some("bcode.fake-provider/context-v2"),
@@ -73916,7 +74007,7 @@ library = "libbcode_shell_plugin.dylib"
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".to_string()),
             requested_model_id: None,
-            model_id: Some("fake-model".to_string()),
+            model_id: Some("fake-echo".to_string()),
             provider_context: bcode_model::ProviderRequestContext {
                 settings: BTreeMap::from([(
                     "fake_native_compaction".to_string(),

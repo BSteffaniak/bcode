@@ -305,7 +305,7 @@ mod tests {
         let state = crate::tests::test_server_state_with_fake_provider(sessions);
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".into()),
-            model_id: Some("fake-model".into()),
+            model_id: Some("fake-echo".into()),
             ..SessionModelSelection::default()
         };
         let phase = Arc::new(crate::activity_changes::ActivityMutex::new(

@@ -50,6 +50,9 @@ pub enum ModelRequestTargetError {
     /// The provider model view could not be resolved.
     #[error("failed to resolve provider models: {0}")]
     ModelList(String),
+    /// The provider does not offer the model that the caller selected. No other model replaces it.
+    #[error("the selected model `{0}` is unavailable: the provider does not offer it")]
+    SelectedModelUnavailable(String),
     /// The resolved provider model view contained no usable model.
     #[error("model provider has no usable models")]
     NoUsableModel,
@@ -132,19 +135,7 @@ pub async fn resolve_model_request_target_inner(
         .await
         .map_err(ModelRequestTargetError::ModelList)?
     };
-    let model = if explicit_account.is_some() {
-        models
-            .models
-            .iter()
-            .find(|model| Some(model.model_id.as_str()) == input.selected_model_id)
-    } else {
-        models
-            .models
-            .iter()
-            .find(|model| model.is_default)
-            .or_else(|| models.models.first())
-    }
-    .ok_or(ModelRequestTargetError::NoUsableModel)?;
+    let model = requested_model(&models.models, input.selected_model_id)?;
     let model_id = model.model_id.clone();
     let cache = model.cache.clone();
     let catalog_provider_id = catalog_provider_id_for_policy(&models.catalog.policy);
@@ -187,6 +178,26 @@ pub async fn resolve_model_request_target_inner(
         catalog_provider_id,
         catalog_identity,
     })
+}
+
+/// The model that a request goes to: exactly the selected one, or the default without a selection.
+///
+/// A selected model is used even when the list hides it.
+fn requested_model<'a>(
+    models: &'a [bcode_model::ModelInfo],
+    selected_model_id: Option<&str>,
+) -> Result<&'a bcode_model::ModelInfo, ModelRequestTargetError> {
+    if let Some(selected) = selected_model_id.filter(|id| !id.trim().is_empty()) {
+        return models
+            .iter()
+            .find(|model| model.model_id == selected)
+            .ok_or_else(|| ModelRequestTargetError::SelectedModelUnavailable(selected.to_owned()));
+    }
+    models
+        .iter()
+        .find(|model| model.is_default)
+        .or_else(|| models.first())
+        .ok_or(ModelRequestTargetError::NoUsableModel)
 }
 
 async fn resolve_request_max_output_tokens(
@@ -280,6 +291,73 @@ fn model_pricing_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_selected_model_is_used_or_named_in_the_error_but_never_replaced() {
+        let state = crate::tests::test_server_state_with_fake_provider(SessionManager::default());
+        let context = bcode_model::ProviderRequestContext::default();
+        let resolve = async |selected_model_id| {
+            resolve_model_request_target(
+                &state,
+                ModelRequestTargetInput {
+                    session_id: None,
+                    provider_plugin_id: Some("bcode.fake-provider"),
+                    selected_model_id,
+                    provider_context: &context,
+                    native_default: false,
+                },
+            )
+            .await
+            .map(|target| target.model_id)
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            resolve(Some("fake-cache-prefix")).await.as_deref(),
+            Ok("fake-cache-prefix")
+        );
+        let default = resolve(None).await.expect("default model");
+        assert_eq!(resolve(Some(" ")).await, Ok(default));
+        let error = resolve(Some("retired-model"))
+            .await
+            .expect_err("not offered");
+        assert!(error.contains("`retired-model`"), "{error}");
+        drop(state);
+    }
+
+    #[test]
+    fn a_hidden_selected_model_is_requested_instead_of_the_default() {
+        let model = |id: &str, is_default, visibility| bcode_model::ModelInfo {
+            model_id: id.to_owned(),
+            display_name: id.to_owned(),
+            is_default,
+            context_window: None,
+            max_output_tokens: None,
+            max_image_input_base64_bytes: None,
+            capabilities: Vec::new(),
+            feature_support: bcode_model::ModelFeatureSupport::default(),
+            reasoning: None,
+            cache: bcode_model::ModelCacheInfo::default(),
+            metadata_source: None,
+            pricing: None,
+            api_surface: None,
+            visibility,
+        };
+        let hidden = bcode_model::ModelVisibility::Unsupported {
+            reason: "unavailable".to_owned(),
+        };
+        let models = [
+            model("offered", true, bcode_model::ModelVisibility::Visible),
+            model("hidden", false, hidden),
+        ];
+        let requested = |selected| {
+            requested_model(&models, selected)
+                .expect("model")
+                .model_id
+                .as_str()
+        };
+        assert_eq!(requested(Some("hidden")), "hidden");
+        assert_eq!(requested(None), "offered");
+    }
 
     #[tokio::test]
     async fn request_limit_falls_back_to_canonical_fable_catalog_alias() {

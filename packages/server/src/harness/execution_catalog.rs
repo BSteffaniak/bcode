@@ -95,10 +95,17 @@ async fn discover_provider_catalog(
         return (Vec::new(), Vec::new());
     };
     match crate::session_operations::list_models(state, client_id, Some(provider.clone())).await {
+        // The list is resolved and filtered. Its policy would add the hidden models again.
         Ok((_, list)) => (
             vec![ProviderExecutionCatalog {
                 provider_plugin_id: provider,
-                list,
+                list: bcode_model::ModelList {
+                    catalog: bcode_model::ModelCatalogHints {
+                        policy: bcode_model::ModelCatalogPolicy::Unmapped,
+                        ..list.catalog
+                    },
+                    models: list.models,
+                },
                 selected_model_id: None,
                 configured_model_id: None,
                 account_reference: None,

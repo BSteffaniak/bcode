@@ -249,6 +249,7 @@ fn discovery_from_snapshot(
     let mut models: Vec<Model> = snapshot
         .models
         .into_iter()
+        .filter(|model| model.visibility == bcode_model::ModelVisibility::Visible)
         .map(|model| Model {
             images: model
                 .capabilities

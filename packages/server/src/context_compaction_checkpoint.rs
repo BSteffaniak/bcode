@@ -4333,7 +4333,7 @@ mod tests {
         state.startup_config.model.compaction.backend = bcode_config::CompactionBackend::Local;
         let selection = SessionModelSelection {
             provider_plugin_id: Some("bcode.fake-provider".into()),
-            model_id: Some("fake-basic".into()),
+            model_id: Some("fake-echo".into()),
             ..Default::default()
         };
         let history = state

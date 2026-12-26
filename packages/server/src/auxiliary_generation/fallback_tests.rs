@@ -17,7 +17,7 @@ use std::sync::Mutex;
 
 const PROVIDER: &str = "bcode.fake-provider";
 const PROVIDER_MANIFEST: &str = "id='bcode.fake-provider'\nname='Auxiliary fallback fixture'\nversion='0.0.1'\n[[services]]\ninterface_id='model-provider/v1'\nname='Fixture model provider'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-// The fake provider advertises exactly these models; unadvertised IDs resolve to its default.
+// The fake provider advertises exactly these models; a request for another ID is refused.
 /// Served normally.
 const WORKING_MODEL: &str = "fake-echo";
 /// Rejected with a definitive unsupported-surface classification.
@@ -235,6 +235,44 @@ async fn auxiliary_requests_carry_the_configured_cache_mode() {
             crate::test_model_provider::assert_caching_is_off(&requests[0]);
         }
     }
+    drop(guard);
+}
+
+#[tokio::test]
+async fn a_picker_keeps_configured_selected_and_session_models_of_its_provider() {
+    let guard = TEST_LOCK.lock().await;
+    let fixture = fixture("configured", "selected").await;
+    for (provider, model) in [
+        (None, "session-default-provider"),
+        (Some(PROVIDER), "session"),
+        (Some("other.provider"), "other"),
+    ] {
+        fixture.state.session_model_selections.lock().await.insert(
+            SessionId::new(),
+            crate::SessionModelSelection {
+                provider_plugin_id: provider.map(str::to_owned),
+                model_id: Some(model.to_owned()),
+                ..crate::SessionModelSelection::default()
+            },
+        );
+    }
+    for provider in [None, Some(PROVIDER)] {
+        assert_eq!(
+            crate::models_in_use(&fixture.state, provider, None, None).await,
+            [
+                "configured",
+                "selected",
+                "session",
+                "session-default-provider"
+            ]
+            .map(str::to_owned)
+            .into()
+        );
+    }
+    assert_eq!(
+        crate::models_in_use(&fixture.state, Some("other.provider"), None, None).await,
+        ["other".to_owned()].into()
+    );
     drop(guard);
 }
 

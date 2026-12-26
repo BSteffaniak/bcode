@@ -369,7 +369,18 @@ impl ConfiguredModelOptions {
             .or(configured_catalog_provider.as_deref())
             .or(resolved.provider_plugin_id.as_deref());
         let mut models = catalog_provider.map_or_else(Vec::new, |provider| {
-            catalog.provider_models_as_model_info(provider)
+            let configured = config
+                .model
+                .profiles
+                .keys()
+                .filter_map(|profile| config.resolved_model_profile(profile))
+                .filter(|profile| profile.provider_plugin_id == resolved.provider_plugin_id)
+                .filter_map(|profile| profile.model_id)
+                .chain(resolved.model_id.clone())
+                .collect();
+            let mut models = catalog.provider_models_as_model_info(provider);
+            catalog.keep_deprecated_models(provider, &mut models, &configured);
+            models
         });
         // Configured profiles are additional centrally resolved local choices, not inferred
         // from provider config filenames. Unknown capability claims remain unknown.

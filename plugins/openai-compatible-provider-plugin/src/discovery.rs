@@ -46,7 +46,8 @@ fn recommended_model(
         dialect.metadata_value(),
         Some("bcode"),
     );
-    let models = catalog.provider_models_for_support_target(provider_id, &target, false);
+    let mut models = catalog.provider_models_for_support_target(provider_id, &target, false);
+    models.retain(|model| model.visibility == bcode_model::ModelVisibility::Visible);
     provider
         .default_model_id
         .iter()

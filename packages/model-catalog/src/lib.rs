@@ -13,7 +13,7 @@ use bcode_model::{
     CapabilitySource, CapabilitySupport, MediaInputFeature, ModelCacheCapability, ModelCacheInfo,
     ModelCapability, ModelInfo, ModelMetadataSource, ModelPricingInfo, ModelPricingSource,
     ModelPricingUnit, ModelReasoningCapabilitySource, ModelReasoningInfo, ModelTokenPrice,
-    StructuredOutputMode, ToolChoiceMode, ToolSchemaMode,
+    ModelVisibility, StructuredOutputMode, ToolChoiceMode, ToolSchemaMode,
 };
 use bcode_model_catalog_models::{
     BcodeSupportStatus, CatalogCapabilities, CatalogDocument, CatalogModelStatus, CatalogPricing,
@@ -554,6 +554,9 @@ impl ModelCatalogResolver {
 
     /// Resolve like [`Self::resolve_selection`], then apply the requested view.
     ///
+    /// `in_use` names further models that the user configured or works with. They stay visible,
+    /// with a mark, although the catalog calls them deprecated; see [`Self::resolve_selection`].
+    ///
     /// [`ModelListView::UserVisible`] drops every model that is not visible, which can include
     /// the selected, configured or default model.
     pub async fn resolve_view(
@@ -561,10 +564,12 @@ impl ModelCatalogResolver {
         list: bcode_model::ModelList,
         selected_model_id: Option<&str>,
         configured_model_id: Option<&str>,
+        in_use: &BTreeSet<String>,
         view: ModelListView,
     ) -> bcode_model::ModelList {
+        let kept = kept_model_ids(&list, selected_model_id, configured_model_id, in_use);
         let mut resolved = self
-            .resolve_selection(list, selected_model_id, configured_model_id)
+            .resolve_keeping(list, selected_model_id, configured_model_id, &kept)
             .await;
         if view == ModelListView::UserVisible {
             resolved
@@ -584,11 +589,32 @@ impl ModelCatalogResolver {
     /// The preferred model is the configured one, or the selected one when no configured ID is
     /// given; blank IDs are ignored. An empty result has no default. A list with the `Unmapped`
     /// catalog policy is returned unchanged.
+    ///
+    /// Models that the catalog calls deprecated or unavailable are not visible. A deprecated one
+    /// stays visible, with a mark in its display name, when it is the selected, the configured or
+    /// the provider's default model, or when the user's configuration controls the membership.
     pub async fn resolve_selection(
         &self,
         list: bcode_model::ModelList,
         selected_model_id: Option<&str>,
         configured_model_id: Option<&str>,
+    ) -> bcode_model::ModelList {
+        let kept = kept_model_ids(
+            &list,
+            selected_model_id,
+            configured_model_id,
+            &BTreeSet::new(),
+        );
+        self.resolve_keeping(list, selected_model_id, configured_model_id, &kept)
+            .await
+    }
+
+    async fn resolve_keeping(
+        &self,
+        list: bcode_model::ModelList,
+        selected_model_id: Option<&str>,
+        configured_model_id: Option<&str>,
+        kept: &BTreeSet<String>,
     ) -> bcode_model::ModelList {
         let catalog = self.catalog.read().await.clone();
         let mut models = match &list.catalog.policy {
@@ -634,9 +660,7 @@ impl ModelCatalogResolver {
                 resolved
             }
         };
-        let preferred = configured_model_id
-            .filter(|model_id| !model_id.trim().is_empty())
-            .or_else(|| selected_model_id.filter(|model_id| !model_id.trim().is_empty()));
+        let preferred = preferred_model_id(selected_model_id, configured_model_id);
         if let Some(model_id) = preferred
             && !models.iter().any(|model| model.model_id == model_id)
         {
@@ -662,15 +686,23 @@ impl ModelCatalogResolver {
                 model,
             ));
         }
-        let provider_default = models
-            .iter()
-            .find(|model| model.is_default)
-            .map(|model| model.model_id.clone());
+        if let Some(provider_id) = policy_provider_id(&list.catalog.policy) {
+            catalog.keep_deprecated_models(provider_id, &mut models, kept);
+        }
+        let visible = |model: &&ModelInfo| model.visibility == ModelVisibility::Visible;
         let effective_default = preferred
             .filter(|model_id| models.iter().any(|model| model.model_id == *model_id))
             .map(str::to_string)
-            .or(provider_default)
-            .or_else(|| models.first().map(|model| model.model_id.clone()));
+            .or_else(|| {
+                models
+                    .iter()
+                    .filter(visible)
+                    .find(|model| model.is_default)
+                    .or_else(|| models.iter().find(visible))
+                    .or_else(|| models.iter().find(|model| model.is_default))
+                    .or_else(|| models.first())
+                    .map(|model| model.model_id.clone())
+            });
         for model in &mut models {
             model.is_default = effective_default.as_deref() == Some(model.model_id.as_str());
         }
@@ -679,6 +711,58 @@ impl ModelCatalogResolver {
             catalog: list.catalog,
         }
     }
+}
+
+/// The configured model, or the selected one when no configured ID is given; blank IDs do not count.
+fn preferred_model_id<'a>(
+    selected_model_id: Option<&'a str>,
+    configured_model_id: Option<&'a str>,
+) -> Option<&'a str> {
+    [configured_model_id, selected_model_id]
+        .into_iter()
+        .flatten()
+        .find(|model_id| !model_id.trim().is_empty())
+}
+
+/// The catalog provider that a policy maps a model list to.
+fn policy_provider_id(policy: &bcode_model::ModelCatalogPolicy) -> Option<&str> {
+    match policy {
+        bcode_model::ModelCatalogPolicy::Unmapped => None,
+        bcode_model::ModelCatalogPolicy::EnrichOnly { provider_id, .. }
+        | bcode_model::ModelCatalogPolicy::ExpandSupported { provider_id, .. }
+        | bcode_model::ModelCatalogPolicy::ExpandAll { provider_id } => Some(provider_id),
+    }
+}
+
+/// Models of a provider's `list` that the user configured or uses, by ID.
+fn kept_model_ids(
+    list: &bcode_model::ModelList,
+    selected_model_id: Option<&str>,
+    configured_model_id: Option<&str>,
+    in_use: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let user_controls_membership = matches!(
+        &list.catalog.policy,
+        bcode_model::ModelCatalogPolicy::EnrichOnly {
+            authority: bcode_model::ModelListAuthority::Explicit,
+            ..
+        } | bcode_model::ModelCatalogPolicy::ExpandSupported {
+            authority: bcode_model::ModelListAuthority::Explicit,
+            ..
+        }
+    );
+    list.models
+        .iter()
+        .filter(|model| user_controls_membership || model.is_default)
+        .map(|model| model.model_id.clone())
+        .chain(
+            [selected_model_id, configured_model_id]
+                .into_iter()
+                .flatten()
+                .map(str::to_owned),
+        )
+        .chain(in_use.iter().cloned())
+        .collect()
 }
 
 fn enrich_preserved_model(
@@ -854,7 +938,37 @@ impl ModelCatalog {
         model
     }
 
+    /// Keep the deprecated models in `kept` visible, and mark every visible deprecated model.
+    ///
+    /// Models that are hidden for another reason stay hidden. The mark is a suffix of the display
+    /// name, so that every frontend shows it.
+    pub fn keep_deprecated_models(
+        &self,
+        provider_id: &str,
+        models: &mut [ModelInfo],
+        kept: &BTreeSet<String>,
+    ) {
+        for model in models {
+            if self
+                .model(provider_id, &model.model_id)
+                .is_none_or(|entry| entry.status != CatalogModelStatus::Deprecated)
+            {
+                continue;
+            }
+            if model.visibility == deprecated_visibility() && kept.contains(&model.model_id) {
+                model.visibility = ModelVisibility::Visible;
+            }
+            if model.visibility == ModelVisibility::Visible
+                && !model.display_name.ends_with(DEPRECATED_MARK)
+            {
+                model.display_name.push_str(DEPRECATED_MARK);
+            }
+        }
+    }
+
     /// Convert all catalog entries for a provider into `ModelInfo` values.
+    ///
+    /// Entries that cannot be used, or are deprecated, are included with that visibility.
     #[must_use]
     pub fn provider_models_as_model_info(&self, provider_id: &str) -> Vec<ModelInfo> {
         self.provider(provider_id).map_or_default(|provider| {
@@ -1191,28 +1305,53 @@ fn enrich_from_entry_for_target(
     model
 }
 
+/// Suffix of the display name of a deprecated model that is still listed.
+const DEPRECATED_MARK: &str = " (deprecated)";
+
+fn deprecated_visibility() -> ModelVisibility {
+    ModelVisibility::Unsupported {
+        reason: "model is deprecated in catalog".to_string(),
+    }
+}
+
+/// How a catalog status hides a model, if it does.
+fn status_visibility(status: CatalogModelStatus) -> Option<ModelVisibility> {
+    match status {
+        CatalogModelStatus::Deprecated => Some(deprecated_visibility()),
+        CatalogModelStatus::Unavailable => Some(ModelVisibility::Unsupported {
+            reason: "model is unavailable according to the catalog".to_string(),
+        }),
+        CatalogModelStatus::Stable | CatalogModelStatus::Preview | CatalogModelStatus::Unknown => {
+            None
+        }
+    }
+}
+
+/// Hide a model that its catalog entry calls deprecated, unavailable or unsupported by Bcode.
+fn apply_entry_visibility(model: &mut ModelInfo, entry: &ModelCatalogEntry) {
+    if let Some(visibility) = status_visibility(entry.status) {
+        model.visibility = visibility;
+    }
+    if entry.bcode_support == BcodeSupportStatus::Unsupported {
+        model.visibility = ModelVisibility::Unsupported {
+            reason: "model is marked unsupported by Bcode catalog".to_string(),
+        };
+    }
+}
+
 fn apply_catalog_visibility(
     model: &mut ModelInfo,
     entry: &ModelCatalogEntry,
     target: &ModelSupportTarget,
 ) {
-    if entry.status == CatalogModelStatus::Deprecated {
-        model.visibility = bcode_model::ModelVisibility::Unsupported {
-            reason: "model is deprecated in catalog".to_string(),
-        };
-    }
-    if entry.bcode_support == BcodeSupportStatus::Unsupported {
-        model.visibility = bcode_model::ModelVisibility::Unsupported {
-            reason: "model is marked unsupported by Bcode catalog".to_string(),
-        };
-    }
+    apply_entry_visibility(model, entry);
     apply_api_surface_visibility(model, entry);
     if entry
         .unsupported_by
         .iter()
         .any(|unsupported| unsupported.matches(target))
     {
-        model.visibility = bcode_model::ModelVisibility::Unsupported {
+        model.visibility = ModelVisibility::Unsupported {
             reason: "catalog declares this serving deployment unsupported".to_owned(),
         };
     }
@@ -1285,16 +1424,7 @@ fn enrich_from_entry(mut model: ModelInfo, entry: &ModelCatalogEntry) -> ModelIn
     }
     let catalog_reasoning = reasoning_from_catalog(entry);
     model.reasoning = merge_model_reasoning(model.reasoning.take(), catalog_reasoning);
-    if entry.status == CatalogModelStatus::Deprecated {
-        model.visibility = bcode_model::ModelVisibility::Unsupported {
-            reason: "model is deprecated in catalog".to_string(),
-        };
-    }
-    if entry.bcode_support == BcodeSupportStatus::Unsupported {
-        model.visibility = bcode_model::ModelVisibility::Unsupported {
-            reason: "model is marked unsupported by Bcode catalog".to_string(),
-        };
-    }
+    apply_entry_visibility(&mut model, entry);
     apply_api_surface_visibility(&mut model, entry);
     model
 }
@@ -1359,11 +1489,7 @@ fn model_info_from_catalog_entry(entry: &ModelCatalogEntry) -> ModelInfo {
         api_surface: None,
         visibility: bcode_model::ModelVisibility::Visible,
     };
-    if entry.bcode_support == BcodeSupportStatus::Unsupported {
-        model.visibility = bcode_model::ModelVisibility::Unsupported {
-            reason: "model is marked unsupported by Bcode catalog".to_string(),
-        };
-    }
+    apply_entry_visibility(&mut model, entry);
     apply_api_surface_visibility(&mut model, entry);
     model
 }
@@ -5310,5 +5436,236 @@ status = "stable"
         let merged = catalog.merge_provider_models("openai", Vec::new(), true);
 
         assert!(merged.iter().any(|model| model.model_id == "gpt-4o"));
+    }
+
+    fn listed_model(id: &str, is_default: bool) -> ModelInfo {
+        ModelInfo {
+            model_id: id.to_string(),
+            display_name: id.to_string(),
+            is_default,
+            context_window: None,
+            max_output_tokens: None,
+            max_image_input_base64_bytes: None,
+            capabilities: Vec::new(),
+            feature_support: bcode_model::ModelFeatureSupport::default(),
+            reasoning: None,
+            cache: ModelCacheInfo::default(),
+            metadata_source: None,
+            pricing: None,
+            api_surface: None,
+            visibility: ModelVisibility::Visible,
+        }
+    }
+
+    fn model_list(
+        models: Vec<ModelInfo>,
+        policy: bcode_model::ModelCatalogPolicy,
+    ) -> bcode_model::ModelList {
+        bcode_model::ModelList {
+            models,
+            catalog: bcode_model::ModelCatalogHints {
+                policy,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A resolver whose `openai` provider has one model per status, named after the status.
+    fn status_resolver() -> ModelCatalogResolver {
+        let mut document = load_embedded_catalog().expect("catalog");
+        let provider = document.providers.get_mut("openai").expect("openai");
+        provider.models = ["stable", "preview", "deprecated", "unavailable"]
+            .into_iter()
+            .map(|status| {
+                let entry = serde_json::from_value(json!({
+                    "model_id": status, "display_name": status, "status": status,
+                }))
+                .expect("entry");
+                (status.to_string(), entry)
+            })
+            .collect();
+        ModelCatalogResolver {
+            catalog: std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(
+                ModelCatalog::new(document),
+            ))),
+            ..ModelCatalogResolver::embedded()
+        }
+    }
+
+    fn names(list: &bcode_model::ModelList) -> Vec<(&str, &str)> {
+        list.models
+            .iter()
+            .map(|model| (model.model_id.as_str(), model.display_name.as_str()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_picker_offers_no_deprecated_or_unavailable_model_by_itself() {
+        let resolver = status_resolver();
+        let expand = bcode_model::ModelCatalogPolicy::ExpandAll {
+            provider_id: "openai".to_string(),
+        };
+        let discovered = ["deprecated", "unavailable", "stable"].map(|id| listed_model(id, false));
+        for models in [Vec::new(), discovered.to_vec()] {
+            let list = resolver
+                .resolve_view(
+                    model_list(models, expand.clone()),
+                    None,
+                    None,
+                    &BTreeSet::new(),
+                    ModelListView::UserVisible,
+                )
+                .await;
+            let mut listed = names(&list);
+            listed.sort_unstable();
+            assert_eq!(listed, [("preview", "preview"), ("stable", "stable")]);
+            assert!(list.models.iter().any(|model| model.is_default));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_or_used_deprecated_model_stays_with_a_mark() {
+        let resolver = status_resolver();
+        let policy = |authority| bcode_model::ModelCatalogPolicy::EnrichOnly {
+            provider_id: "openai".to_string(),
+            target: None,
+            authority,
+        };
+        let authoritative = policy(bcode_model::ModelListAuthority::Authoritative);
+        let explicit = policy(bcode_model::ModelListAuthority::Explicit);
+        let used = BTreeSet::from(["deprecated".to_string(), "unavailable".to_string()]);
+        let nothing = BTreeSet::new();
+        let id = Some("deprecated");
+        for (policy, provider_default, selected, configured, in_use) in [
+            (&authoritative, false, id, None, &nothing),
+            (&authoritative, false, None, id, &nothing),
+            (&authoritative, false, None, None, &used),
+            (&authoritative, true, None, None, &nothing),
+            (&explicit, false, None, None, &nothing),
+        ] {
+            let models = vec![
+                listed_model("stable", false),
+                listed_model("deprecated", provider_default),
+                listed_model("unavailable", false),
+            ];
+            let list = resolver
+                .resolve_view(
+                    model_list(models, policy.clone()),
+                    selected,
+                    configured,
+                    in_use,
+                    ModelListView::UserVisible,
+                )
+                .await;
+            assert_eq!(
+                names(&list),
+                [
+                    ("stable", "stable"),
+                    ("deprecated", "deprecated (deprecated)")
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_evidence_keeps_the_mark_of_a_used_deprecated_model() {
+        let scope = EvidenceScope {
+            target: ModelSupportTarget::new("openai", "api_key", "responses_api", Some("bcode")),
+            endpoint_fingerprint: "a".repeat(64),
+            account_fingerprint: "b".repeat(64),
+        };
+        let document: EvidenceDocument = serde_json::from_value(json!({
+            "schema_version": EVIDENCE_SCHEMA_VERSION, "observations": [],
+        }))
+        .expect("document");
+        let policy = bcode_model::ModelCatalogPolicy::EnrichOnly {
+            provider_id: "openai".to_string(),
+            target: None,
+            authority: bcode_model::ModelListAuthority::Authoritative,
+        };
+        for (in_use, listed) in [
+            (BTreeSet::new(), Vec::new()),
+            (
+                BTreeSet::from(["deprecated".to_string()]),
+                vec![("deprecated", "deprecated (deprecated)")],
+            ),
+        ] {
+            let list = status_resolver()
+                .resolve_view_with_evidence(
+                    model_list(vec![listed_model("deprecated", false)], policy.clone()),
+                    None,
+                    None,
+                    &in_use,
+                    ModelListView::UserVisible,
+                    ModelEvidenceContext {
+                        scope: &scope,
+                        document: &document,
+                        now_ms: 1,
+                    },
+                )
+                .await
+                .expect("evidence resolves");
+            assert_eq!(names(&list), listed);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_evidence_neither_replaces_a_hidden_selection_nor_offers_it() {
+        let scope = EvidenceScope {
+            target: ModelSupportTarget::new("openai", "api_key", "responses_api", Some("bcode")),
+            endpoint_fingerprint: "a".repeat(64),
+            account_fingerprint: "b".repeat(64),
+        };
+        let policy = bcode_model::ModelCatalogPolicy::EnrichOnly {
+            provider_id: "openai".to_string(),
+            target: None,
+            authority: bcode_model::ModelListAuthority::Authoritative,
+        };
+        for hidden in ["unavailable", "deprecated"] {
+            // The second document holds a successful check of the hidden model.
+            for observations in [
+                Vec::new(),
+                vec![ModelSupportEvidence {
+                    scope: scope.clone(),
+                    model_id: hidden.to_string(),
+                    outcome: EvidenceOutcome::Success,
+                    capabilities: BTreeSet::from([EvidenceCapability::TextGeneration]),
+                    attempt_started_at_ms: 1,
+                    attempt_ordinal: 1,
+                    observed_at_ms: 2,
+                    expires_at_ms: 1000,
+                }],
+            ] {
+                let document = EvidenceDocument {
+                    schema_version: EVIDENCE_SCHEMA_VERSION,
+                    observations,
+                };
+                let resolve = async |selected, view| {
+                    status_resolver()
+                        .resolve_view_with_evidence(
+                            model_list(
+                                vec![listed_model("stable", true), listed_model(hidden, false)],
+                                policy.clone(),
+                            ),
+                            selected,
+                            None,
+                            &BTreeSet::new(),
+                            view,
+                            ModelEvidenceContext {
+                                scope: &scope,
+                                document: &document,
+                                now_ms: 3,
+                            },
+                        )
+                        .await
+                        .expect("evidence resolves")
+                };
+                let requested = resolve(Some(hidden), ModelListView::Complete).await;
+                let default = requested.models.iter().find(|model| model.is_default);
+                assert_eq!(default.map(|model| model.model_id.as_str()), Some(hidden));
+                let offered = resolve(None, ModelListView::UserVisible).await;
+                assert_eq!(names(&offered), [("stable", "stable")]);
+            }
+        }
     }
 }

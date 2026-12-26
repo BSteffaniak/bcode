@@ -762,13 +762,16 @@ pub async fn list_models_for_session(
     bcode_model_catalog::application::ApplicationModelList,
     bcode_model_catalog::application::ModelApplicationFailure,
 > {
+    let runtime_context = state.client_runtime_context(client_id).await;
     let selection = super::session_model_selection_with_runtime_context(
         state,
         session_id,
-        state.client_runtime_context(client_id).await,
+        runtime_context.clone(),
     )
     .await;
     let provider = provider_plugin_id.or(selection.provider_plugin_id);
+    let in_use =
+        super::models_in_use(state, provider.as_deref(), runtime_context.as_ref(), None).await;
     let mut models = super::resolved_provider_models_view(
         state,
         provider.clone(),
@@ -776,6 +779,7 @@ pub async fn list_models_for_session(
             provider_context: selection.provider_context,
             selected_model_id: selection.model_id,
         },
+        &in_use,
         bcode_model_catalog::ModelListView::UserVisible,
     )
     .await
@@ -856,6 +860,13 @@ pub async fn list_models(
             .as_ref()
             .and_then(|context| context.selected_provider_plugin_id.clone())
     });
+    let in_use = super::models_in_use(
+        state,
+        selected_provider_plugin_id.as_deref(),
+        runtime_context.as_ref(),
+        None,
+    )
+    .await;
     let mut models = super::resolved_provider_models_view(
         state,
         selected_provider_plugin_id.clone(),
@@ -866,6 +877,7 @@ pub async fn list_models(
                 }),
             selected_model_id: None,
         },
+        &in_use,
         bcode_model_catalog::ModelListView::UserVisible,
     )
     .await

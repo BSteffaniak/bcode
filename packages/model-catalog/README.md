@@ -28,6 +28,16 @@ account scoped; definitive provider-surface rejection can reconcile other accoun
 on the same endpoint, while account denial cannot. Apply local ignore/visibility
 policy after this union.
 
+## Visibility of deprecated and unavailable models
+
+Entries with the status `deprecated` or `unavailable` are not offered. A deprecated model that is
+selected, configured, the provider's default or used by a session stays visible, and its display
+name ends with `(deprecated)`. An unavailable model stays hidden. A successful model check does not
+change this: it only shows that the serving target accepts the model.
+
+This is about what is offered. A model that is selected is requested even when it is hidden; the
+host never replaces it with another one.
+
 ## Offline trusted support publication
 
 Shared publication is an explicit local operation, with no automatic upload or

@@ -253,6 +253,7 @@ async fn resolver_user_view_unions_missing_working_models_and_defaults() {
             list,
             None,
             None,
+            &BTreeSet::new(),
             bcode_model_catalog::ModelListView::UserVisible,
             bcode_model_catalog::ModelEvidenceContext {
                 scope: &active,

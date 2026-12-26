@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use bcode_model::{
-    ModelCapability, StartupModelChoicesResponse, StartupModelReadiness, StartupReadinessRequest,
-    StartupReadinessResponse, StartupRecommendation, StartupRecommendationRequest,
-    StartupRecommendationResponse,
+    ModelCapability, ModelVisibility, StartupModelChoicesResponse, StartupModelReadiness,
+    StartupReadinessRequest, StartupReadinessResponse, StartupRecommendation,
+    StartupRecommendationRequest, StartupRecommendationResponse,
 };
 use bcode_model_catalog::ModelCatalog;
 use bcode_model_catalog_models::{BcodeSupportStatus, CatalogModelStatus, ModelSupportTarget};
@@ -95,7 +95,8 @@ pub fn choices_response(request: &StartupRecommendationRequest) -> StartupModelC
                 &target,
                 false,
             ) {
-                if model.model_id != recommendation.model_id
+                if model.visibility == ModelVisibility::Visible
+                    && model.model_id != recommendation.model_id
                     && model.capabilities.contains(&ModelCapability::ToolCalls)
                 {
                     choices.push(StartupRecommendation {
@@ -238,7 +239,10 @@ fn recommend(
             models.iter().find(|model| model.model_id == entry.model_id)
         })
         .chain(models.iter())
-        .find(|model| model.capabilities.contains(&ModelCapability::ToolCalls))?;
+        .find(|model| {
+            model.visibility == ModelVisibility::Visible
+                && model.capabilities.contains(&ModelCapability::ToolCalls)
+        })?;
     Some(StartupRecommendation {
         provider_plugin_id: PROVIDER_ID.to_owned(),
         model_id: model.model_id.clone(),

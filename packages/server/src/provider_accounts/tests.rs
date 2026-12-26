@@ -44,7 +44,7 @@ fn method() -> AuthMethodContribution {
 }
 
 #[derive(Default)]
-struct Provider;
+struct Provider<const MAPPED: bool>;
 
 fn declarations() -> [AuthProviderContribution; 2] {
     [("openai", "Sol/OpenAI"), ("opencode-go", "OpenCode Go")].map(|(id, name)| {
@@ -58,14 +58,14 @@ fn declarations() -> [AuthProviderContribution; 2] {
     })
 }
 
-impl Plugin for Provider {
+impl<const MAPPED: bool> Plugin for Provider<MAPPED> {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn ModelProvider>()
             .extend::<activation::point::Point>();
     }
 }
 
-impl activation::point::Behavior for Provider {
+impl<const MAPPED: bool> activation::point::Behavior for Provider<MAPPED> {
     fn contributions(
         &self,
         _cx: &Call,
@@ -74,7 +74,7 @@ impl activation::point::Behavior for Provider {
     }
 }
 
-impl ModelProvider for Provider {
+impl<const MAPPED: bool> ModelProvider for Provider<MAPPED> {
     fn capabilities(
         &self,
         _cx: &Call,
@@ -140,7 +140,18 @@ impl ModelProvider for Provider {
                     visibility: bcode_model::ModelVisibility::default(),
                 })
                 .collect(),
-            catalog: bcode_model::ModelCatalogHints::default(),
+            catalog: bcode_model::ModelCatalogHints {
+                policy: if MAPPED {
+                    bcode_model::ModelCatalogPolicy::EnrichOnly {
+                        provider_id: catalog_provider,
+                        target: None,
+                        authority: bcode_model::ModelListAuthority::Authoritative,
+                    }
+                } else {
+                    bcode_model::ModelCatalogPolicy::Unmapped
+                },
+                ..bcode_model::ModelCatalogHints::default()
+            },
         }))
     }
 
@@ -289,8 +300,16 @@ fn fixture_state(
     sessions: bcode_session::SessionManager,
     config: bcode_config::BcodeConfig,
 ) -> ServerState {
+    provider_state::<false>(sessions, config)
+}
+
+/// A daemon on the fixture provider, whose model lists the catalog enriches if `MAPPED`.
+fn provider_state<const MAPPED: bool>(
+    sessions: bcode_session::SessionManager,
+    config: bcode_config::BcodeConfig,
+) -> ServerState {
     let fixture = bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-        crate::test_model_provider::declared::<Provider>(MANIFEST)
+        crate::test_model_provider::declared::<Provider<MAPPED>>(MANIFEST)
     });
     let plugins = crate::tests::load_test_plugins(
         &bcode_plugin::PluginSelection {
@@ -415,6 +434,83 @@ async fn independent_accounts_validate_materialize_and_resume_without_transient_
     );
     restored.sessions.shutdown_catalog_updates().await;
     drop(restored);
+}
+
+/// The daemon's catalog, in which a downloaded catalog calls one model deprecated.
+fn catalog_deprecating(
+    cache: &std::path::Path,
+    provider: &str,
+    model: &str,
+) -> bcode_model_catalog::ModelCatalogResolver {
+    let mut document = bcode_model_catalog::load_embedded_catalog().unwrap();
+    let entry = serde_json::from_value(serde_json::json!({
+        "model_id": model, "display_name": model, "status": "deprecated",
+    }))
+    .unwrap();
+    let provider = document.providers.get_mut(provider).unwrap();
+    provider.models.insert(model.into(), entry);
+    std::fs::write(
+        cache.join("catalog.json"),
+        serde_json::to_vec(&document).unwrap(),
+    )
+    .unwrap();
+    bcode_model_catalog::ModelCatalogResolver::new(bcode_model_catalog::RemoteCatalogOptions {
+        base_url: "https://catalog.invalid/v1/catalog.json".into(),
+        cache_dir: cache.to_owned(),
+        disabled: false,
+        ..bcode_model_catalog::RemoteCatalogOptions::disabled()
+    })
+    .unwrap()
+}
+
+/// A daemon that enriches the fixture provider's model lists from `catalog`.
+fn catalog_state(
+    catalog: bcode_model_catalog::ModelCatalogResolver,
+    config: bcode_config::BcodeConfig,
+) -> std::sync::Arc<ServerState> {
+    let mut state = provider_state::<true>(bcode_session::SessionManager::default(), config);
+    state.model_catalog = catalog;
+    std::sync::Arc::new(state)
+}
+
+#[tokio::test]
+async fn an_account_lists_the_deprecated_model_that_only_its_caller_configures() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    let state = catalog_state(
+        catalog_deprecating(cache.path(), "opencode-go", "grok-4.7"),
+        config.clone(),
+    );
+    let client = ClientId::new();
+    for (configured, expected) in [(false, None), (true, Some("(deprecated)"))] {
+        if configured {
+            config.model.profiles.insert(
+                "old".into(),
+                bcode_config::ModelProfileConfig {
+                    provider_plugin_id: PROVIDER.into(),
+                    model_id: Some("grok-4.7".into()),
+                    ..bcode_config::ModelProfileConfig::default()
+                },
+            );
+        }
+        state
+            .set_client_runtime_context(client, Some(caller(&config)))
+            .await;
+        let accounts = discover(&state, client).await.unwrap();
+        let account = accounts
+            .iter()
+            .find(|account| account.account_reference == "go")
+            .unwrap();
+        let listed = account
+            .models
+            .models
+            .iter()
+            .find(|model| model.model_id == "grok-4.7")
+            .map(|model| model.display_name.rsplit(' ').next().unwrap());
+        assert_eq!(listed, expected);
+    }
+    drop(state);
 }
 
 /// The account's live list supplements the offline choices: live-only models appear in the

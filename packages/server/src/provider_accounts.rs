@@ -510,7 +510,13 @@ async fn route_inner(
     let list = live.unwrap_or_else(|| offline_choice_list(&choices, &catalog_provider));
     let list = state
         .model_catalog
-        .resolve_selection(list, selected_model, None)
+        .resolve_view(
+            list,
+            selected_model,
+            None,
+            &crate::models_in_use(state, Some(provider), None, Some(config)).await,
+            bcode_model_catalog::ModelListView::Complete,
+        )
         .await;
     Ok((context, list))
 }
@@ -641,7 +647,12 @@ pub async fn discover(
             )
             .await;
             let (models, unavailable) = match resolved_models {
-                Ok(Ok((_, models))) => (models, false),
+                Ok(Ok((_, mut models))) => {
+                    models
+                        .models
+                        .retain(|model| model.visibility == bcode_model::ModelVisibility::Visible);
+                    (models, false)
+                }
                 _ => (
                     ModelList {
                         models: Vec::new(),
