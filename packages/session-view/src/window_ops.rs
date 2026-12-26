@@ -89,7 +89,10 @@ impl std::fmt::Display for WindowOpError {
 
 impl std::error::Error for WindowOpError {}
 
-/// Work performed by window operations since the view was created.
+/// Work performed by window operations since the view was created or last cleared.
+///
+/// [`SessionView::clear_history_window`] and [`SessionView::rebuild_history_window`] reset the
+/// counters.
 ///
 /// `events_reduced` counts every durable event the window operations handed to the reducer, so
 /// a caller can verify that paging reduces only the page (no resident replay) and that only
@@ -132,7 +135,7 @@ pub(crate) struct WindowTracking {
 }
 
 impl SessionView {
-    /// Work performed by window operations since the view was created.
+    /// Work performed by window operations since the view was created or last cleared.
     #[must_use]
     pub const fn window_op_counters(&self) -> WindowOpCounters {
         self.window.counters
