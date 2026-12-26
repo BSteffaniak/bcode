@@ -1983,6 +1983,7 @@ dependencies = [
  "bcode_harness_models",
  "bcode_hello_plugin",
  "bcode_hyperchad",
+ "bcode_inbox_plugin_models",
  "bcode_ipc",
  "bcode_metrics",
  "bcode_model",
