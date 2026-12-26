@@ -342,7 +342,7 @@ Proof uses bounded state exploration, not concrete expansion enumeration. A proo
 
 Legacy `command` entries remain source globs, not a second argv DSL. They match original/effective command-source candidates. Dynamic argv no longer universally downgrades their allows. A conservative literal-prefix check also retains potentially applicable legacy ask/deny restrictions (including exact restrictions whose expanded values are unknown); complex glob intersections may overrestrict and should be expressed with the argv DSL for precision. Source-glob allows never serve as proof of an unknown expanded literal value. This is a permission matcher, not a shell sandbox.
 
-Preview and enforcement share the evaluator. Preview matches mark unresolved applicability with `uncertain`, including non-granting possible allows. Word previews expose `one`/`many` cardinality without variable values. Shell diagnostics report configured action, match certainty, and final action separately.
+Preview and enforcement share the evaluator. Preview matches mark unresolved applicability with `uncertain`, including non-granting possible allows. Word previews expose `one`/`many` cardinality without variable values. Shell diagnostics report configured action, match certainty, and final action separately, and name the command policy layer of the rule and whether it matched the command without prefix and path.
 
 #### Opt-in ordered command policy
 
