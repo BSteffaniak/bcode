@@ -1,4 +1,4 @@
-//! Provider-owned JSON DTO projections for aws-sdk-bedrockruntime 1.148.0.
+//! Provider-owned JSON DTO projections for the locked aws-sdk-bedrockruntime release.
 //!
 //! These project the final SDK input and decoded stream unions, not HTTP bytes,
 //! signing headers, SDK configuration, HTTP chunk boundaries, or SDK retry attempts.

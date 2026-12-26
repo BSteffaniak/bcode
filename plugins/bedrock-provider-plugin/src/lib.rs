@@ -457,13 +457,13 @@ fn invalid_structured_output_schema(error: &impl std::fmt::Display) -> ProviderE
 ///
 /// Several restrictions below are properties of Bedrock Converse and the Anthropic Messages
 /// surface, not of Bedrock as a whole. The Mantle `OpenAI` Responses surface natively supports
-/// reasoning summaries, structured outputs, and parallel tool calls, so those checks are scoped to
-/// the surfaces that actually reject them. Keeping this in one place avoids advertising a
-/// capability in the model catalog that the adapter then refuses.
+/// reasoning summaries and parallel tool calls, so those checks are scoped to the surfaces that
+/// actually reject them. Keeping this in one place avoids advertising a capability in the model
+/// catalog that the adapter then refuses.
 ///
-/// `responses_surface` is resolved from the selected model's declared API surface (see
-/// [`uses_mantle_openai_surface`]), not from configuration, so a Responses-only model validates
-/// correctly on the default transport.
+/// `responses_surface` follows the route chosen by [`resolve_bedrock_route`]: an explicitly
+/// configured transport decides it, and otherwise the selected model's declared API surface does,
+/// so a Responses-only model validates correctly on the default transport.
 fn validate_bedrock_request(
     request: &ModelTurnRequest,
     responses_surface: bool,
@@ -960,12 +960,6 @@ fn mantle_anthropic_support_hint() -> bcode_model::ModelCatalogSupportHint {
     }
 }
 
-/// Build the Mantle `OpenAI` Responses request body for one model.
-///
-/// Reuses the shared Responses projection so tool-protocol repair, instruction bundling, and
-/// content mapping behave identically to every other Responses deployment. Bedrock-specific
-/// concerns stay here: tool naming, and the fact that Mantle rejects `store` and
-/// `previous_response_id` because this adapter does not use server-side conversation reuse.
 /// Structured-output text options for the Mantle `OpenAI` Responses surface; strict schemas use
 /// the `OpenAI` strict dialect.
 fn mantle_openai_text_options(
@@ -991,6 +985,12 @@ fn mantle_openai_text_options(
     }))
 }
 
+/// Build the Mantle `OpenAI` Responses request body for one model.
+///
+/// Reuses the shared Responses projection so tool-protocol repair, instruction bundling, and
+/// content mapping behave identically to every other Responses deployment. Bedrock-specific
+/// concerns stay here: tool naming, and the fact that this adapter does not use server-side
+/// conversation reuse, so `store` is false and `previous_response_id` is never set.
 fn build_mantle_openai_request(
     request: &ModelTurnRequest,
     model_id: &str,
@@ -1644,7 +1644,7 @@ enum MantleFlavor {
 }
 
 impl MantleFlavor {
-    /// Default base-URL path suffix for this flavor.
+    /// Domain and path that follow the region in this flavor's default base URL.
     const fn base_url_suffix(self) -> &'static str {
         match self {
             Self::Anthropic => ".api.aws/anthropic",
@@ -1652,7 +1652,7 @@ impl MantleFlavor {
         }
     }
 
-    /// Request path appended to both AWS-native and adapter-style gateway base URLs.
+    /// Request path appended to the default AWS-native base URL.
     ///
     /// AWS-native Mantle bases already include the service prefix. Unified gateways expose
     /// provider-neutral client paths and translate them to AWS's native upstream path.
@@ -1677,7 +1677,7 @@ impl MantleFlavor {
 /// # Errors
 ///
 /// Returns an error when the configured base URL cannot be parsed, or when it uses a
-/// non-HTTPS scheme for a non-loopback host.
+/// non-HTTPS scheme for a host other than `localhost` or `127.0.0.1`.
 fn mantle_endpoint(settings: &Settings, flavor: MantleFlavor) -> Result<String, ProviderError> {
     let region = settings.region.as_deref().unwrap_or(DEFAULT_REGION);
     let base_url = settings.mantle_base_url.clone().unwrap_or_else(|| {
@@ -1847,8 +1847,7 @@ impl MantleSseDecoder {
 /// A stream that stops mid-response must never be reported as a clean `EndTurn`: the host would
 /// terminalize the turn and present a partial answer as complete. Categorizing this as a
 /// retryable network fault lets the host's transient-retry path recover the turn instead, matching
-/// how the Mantle `OpenAI` reader and the `OpenAI`-compatible provider already treat an
-/// unexpected end of stream.
+/// how the `OpenAI`-compatible provider already treats an unexpected end of stream.
 fn bedrock_incomplete_stream_error(surface: &str, saw_output: bool) -> ProviderError {
     let mut error = provider_error(
         format!("bedrock_{surface}_stream_incomplete"),
@@ -2706,7 +2705,8 @@ impl AnthropicMessagesAccumulator {
         self.stop_reason.is_some()
     }
 
-    /// Return true once any assistant-visible output was observed on this stream.
+    /// Return true once a tool call started or synthetic structured output was emitted on this
+    /// stream. Text and reasoning deltas are not counted.
     const fn saw_output(&self) -> bool {
         self.saw_tool_call || self.synthetic_output_emitted
     }
@@ -3060,7 +3060,8 @@ impl StreamAccumulator {
         self.saw_message_stop
     }
 
-    /// Return true once any assistant-visible output was observed on this stream.
+    /// Return true once a tool call started on this stream. Text and reasoning deltas are not
+    /// counted.
     const fn saw_output(&self) -> bool {
         self.saw_tool_call
     }
@@ -3711,16 +3712,17 @@ fn resolve_reasoning_budget_tokens(params: &bcode_model::ModelParameters) -> Opt
 }
 
 /// Build the Bedrock `additionalModelRequestFields` document that enables Anthropic extended
-/// thinking, or `None` when reasoning was not requested.
+/// thinking. Adaptive control always yields a document; otherwise returns `None` when no
+/// thinking budget can be resolved.
 ///
 /// The Converse API forwards these fields to the model verbatim. The shape depends on the
 /// normalized reasoning control resolved by the host:
 ///
-/// * [`ReasoningControl::Budget`] (and unspecified, the historical default) sends
+/// * [`bcode_model::ReasoningControl::Budget`] (and unspecified, the historical default) sends
 ///   `{"thinking": {"type": "enabled", "budget_tokens": N}}`.
-/// * [`ReasoningControl::Adaptive`] sends `{"thinking": {"type": "adaptive"}}` plus a sibling
-///   `{"output_config": {"effort": "..."}}` object. Newer Claude models reject the budget shape,
-///   and `effort` must not be nested inside `thinking`.
+/// * [`bcode_model::ReasoningControl::Adaptive`] sends `{"thinking": {"type": "adaptive"}}` plus,
+///   when an effort is named, a sibling `{"output_config": {"effort": "..."}}` object. Newer
+///   Claude models reject the budget shape, and `effort` must not be nested inside `thinking`.
 ///
 /// `display` carries the requested thinking-content visibility for the adaptive shape only.
 /// Budget-thinking models reject `thinking.enabled.display`, so it is never sent there. See
@@ -4454,10 +4456,10 @@ impl BedrockSurfaceCapabilities {
 /// Declared feature support for one Bedrock surface.
 ///
 /// Several capabilities differ by surface: the Mantle `OpenAI` Responses surface supports reasoning
-/// summaries, JSON-schema structured output, and parallel tool calls, none of which Converse or the
-/// Anthropic Messages surface provide. Reporting one surface-independent matrix would either
-/// advertise capabilities Converse cannot serve or deny capabilities the catalog advertises for the
-/// `OpenAI` models.
+/// summaries and parallel tool calls, neither of which Converse or the Anthropic Messages surface
+/// provide, and offers JSON-schema structured output without the reduced fidelity reported for
+/// those two. Reporting one surface-independent matrix would either advertise capabilities Converse
+/// cannot serve or deny capabilities the catalog advertises for the `OpenAI` models.
 fn bedrock_feature_support_for(responses_surface: bool) -> bcode_model::ModelFeatureSupport {
     bedrock_feature_support_for_surface(responses_surface, false, false)
 }
@@ -4780,8 +4782,8 @@ impl BedrockProviderPlugin {
     ///
     /// The picker path is bounded and must not block on AWS, so it cannot surface the discovery
     /// error itself. When a failure has been recorded for this configuration it is logged at
-    /// `warn` so an unexpectedly small picker is diagnosable; a still-pending discovery is logged
-    /// at `info`.
+    /// `warn` so an unexpectedly small picker is diagnosable; otherwise discovery is reported at
+    /// `info` as not yet completed.
     async fn report_empty_picker_discovery(&self, runtime: &ProviderRuntime, settings: &Settings) {
         let settings = settings.clone();
         let key = runtime.execute(async move { discovery_cache_key(&settings).await });
@@ -5229,8 +5231,8 @@ const PICKER_DISCOVERY_WAIT: Duration = Duration::from_millis(1500);
 /// Every model request build lists models several times. When live discovery fails (for example
 /// a Bedrock API key without control-plane access, or an offline host), re-running the paginated
 /// discovery calls on each list would add a full network round trip per call while the host still
-/// expands membership from the bundled catalog. A failure is therefore retried at most once per
-/// cooldown; `validate_config` and diagnostics continue to surface the recorded failure.
+/// expands membership from the bundled catalog. The picker therefore retries a failure at most
+/// once per cooldown; `validate_config` is not suppressed and runs discovery again.
 const DISCOVERY_FAILURE_RETRY_COOLDOWN: Duration = Duration::from_mins(1);
 
 /// Return the discovered model list for the interactive picker with bounded waiting.
@@ -5299,8 +5301,8 @@ fn spawn_discovery_refresh(
 /// Run discovery for one cache key, sharing a single in-flight task between concurrent callers.
 ///
 /// Records the outcome in the cache: successes store the model list, failures store a
-/// [`DiscoveryFailure`] so `validate_config` and the picker diagnostics can explain an empty
-/// live list without re-running the control-plane calls.
+/// [`DiscoveryFailure`] so the picker diagnostics can explain an empty live list without
+/// re-running the control-plane calls.
 async fn refresh_discovery_shared(
     cache: &Arc<Mutex<DiscoveryCache>>,
     settings: &Settings,
@@ -5563,8 +5565,8 @@ fn streaming_tool_use_unsupported(error: &ProviderError) -> bool {
 ///
 /// The newest Anthropic models (for example the `global.` inference tier) are served through the
 /// Bedrock Anthropic Messages API and reject Converse requests with a data-retention
-/// `ValidationException`. Treat these as structurally unusable so they are pruned from discovery
-/// like other adapter-incompatible models.
+/// `ValidationException`. A turn that hits this rejection is retried through the Anthropic
+/// Messages adapter.
 fn model_unusable_via_converse(error: &ProviderError) -> bool {
     error.category == ProviderErrorCategory::InvalidRequest
         && error
@@ -5993,7 +5995,7 @@ async fn discover_foundation_models(
 /// Streaming support is only used to exclude models AWS explicitly reports as non-streaming; an
 /// unreported value stays listed and the runtime compatibility probe prunes real failures.
 ///
-/// Bare model IDs whose supported inference types include neither `ON_DEMAND` nor `PROVISIONED`
+/// Bare model IDs that list inference types but include neither `ON_DEMAND` nor `PROVISIONED`
 /// (the newer Claude generations are inference-profile only) cannot be invoked directly; they are
 /// kept but marked unsupported so the `us.`/`global.` profile entries surface in the picker
 /// instead of duplicates that fail on send.
@@ -6295,13 +6297,6 @@ fn converse_pricing_details(
     .collect::<Vec<_>>()
 }
 
-/// Combine Bedrock input-token fields into the complete request input context.
-///
-/// Bedrock reports `inputTokens` as *non-cached* input whenever prompt caching participates in a
-/// request, so the complete model-visible request is
-/// `inputTokens + cacheReadInputTokens + cacheWriteInputTokens`. Callers must only supply an
-/// `input_tokens` value the provider actually reported, because a cache-only sum would understate
-/// context occupancy.
 fn anthropic_messages_pricing_details(
     input: Option<u32>,
     output: Option<u32>,
@@ -6345,6 +6340,13 @@ fn anthropic_messages_pricing_details(
     .collect::<Vec<_>>()
 }
 
+/// Combine Bedrock input-token fields into the complete request input context.
+///
+/// Bedrock reports `inputTokens` as *non-cached* input whenever prompt caching participates in a
+/// request, so the complete model-visible request is
+/// `inputTokens + cacheReadInputTokens + cacheWriteInputTokens`. Callers must only supply an
+/// `input_tokens` value the provider actually reported, because a cache-only sum would understate
+/// context occupancy.
 fn complete_request_input_tokens(
     input_tokens: u32,
     cache_read_input_tokens: Option<u32>,
