@@ -570,7 +570,11 @@ impl SessionStore {
                 "invalid catalog page limit".into(),
             ));
         }
-        let root = self.root.canonicalize()?;
+        let root = match self.root.canonicalize() {
+            // Nobody began a session yet, which is no damage.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            root => root?,
+        };
         let path = db::global_catalog_db_path(&root);
         if fs::symlink_metadata(&path)?.file_type().is_symlink()
             || path.canonicalize()?.parent() != Some(root.as_path())
@@ -723,6 +727,13 @@ mod tests {
     #[tokio::test]
     async fn discovery_activity_pages_order_ties_and_resume() {
         let root = tempfile::tempdir().unwrap();
+        let nowhere = SessionStore::new(root.path().join("not yet"));
+        let none = nowhere.discovery_activity_page(None, false, 10).await;
+        assert_eq!(none.unwrap().len(), 0);
+        // A directory without its catalog is damaged.
+        let damaged = SessionStore::new(root.path());
+        let error = damaged.discovery_activity_page(None, false, 10).await;
+        assert!(error.is_err());
         let store = SessionStore::new(root.path());
         let mut expected = Vec::new();
         for (updated, created) in [(10, 1), (30, 2), (30, 5), (30, 5), (20, 4)] {
