@@ -10,9 +10,24 @@ activity() {
     bcode session activity "$1" 2>/dev/null </dev/null | head -n 1
 }
 
+# Prints "ID SECONDS" for each session that goes on by itself when its usage limit is reset, with the
+# time at which it does. A session whose reset is not known is left out.
+limits() {
+    bcode session limits --json 2>/dev/null </dev/null | tr '{}' '\n\n' |
+        sed -n 's/.*"continues_at_ms":\([0-9]*\)[0-9]\{3\},.*"resets_at_ms":[0-9][0-9]*,"session_id":"\([0-9a-f-]*\)".*/\2 \1/p'
+}
+
+# Says "terminal" when somebody has one open there.
+terminals() {
+    # Programs without one show "?", "??" or "-".
+    [ -z "$(ps -u "$(id -u)" -o tty= | tr -d ' ?\n-')" ] || echo terminal
+}
+
 # Prints the sessions that are in use, as "STATE SHOWN ID": an agent is "working", or they are
-# just "shown", in as many terminals as the number says. A session's children go on with it.
+# just "shown", in as many terminals as the number says. One that waits for a usage limit is
+# "limited", with the time from `limits` at the end, or 0. A session's children go on with it.
 in_use() {
+    limited=$(limits)
     # Bcode does not tell who looks at a session, but its programs in terminals do. One that was
     # started without a session most likely shows the newest.
     terminals=$(ps -u "$(id -u)" -o tty= -o args= | grep -v '^ *?' | sed -n 's/^ *[^ ]* *\([^ ]*\/\)*bcode\( tui \(.*\)\)*$/:\3/p')
@@ -24,7 +39,11 @@ in_use() {
                 terminals=
             fi
             case $(activity "$id") in
-            *'"running"'* | *'"queued"'* | *'_wait"'*) echo "working $shown $id" ;;
+            *'"running"'* | *'"queued"'* | *'"permission_wait"'* | *'"input_wait"'*) echo "working $shown $id" ;;
+            *'"limit_wait"'*)
+                at=$(printf '%s\n' "$limited" | sed -n "s/^$id //p")
+                echo "limited $shown $id ${at:-0}"
+                ;;
             *) [ "$shown" = 0 ] || echo "shown $shown $id" ;;
             esac
         done

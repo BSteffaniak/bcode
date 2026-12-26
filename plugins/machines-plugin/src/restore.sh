@@ -87,6 +87,8 @@ if [ -d "$d/work/sessions" ]; then
     # It lists the sessions that were there when it started.
     bcode server stop </dev/null >/dev/null 2>&1
     add "$d/work/sessions" "$sessions"
+    # Which of them wait for a usage limit. There may be others here.
+    add "$d/work/sessions/usage-limits" "$sessions/usage-limits"
     add "$d/work/daemons" "$state/daemon-execution-lifetimes"
 fi
 for other in .claude/projects .codex/sessions; do

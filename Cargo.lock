@@ -3134,6 +3134,7 @@ dependencies = [
  "bcode_project_instructions",
  "bcode_session_models",
  "bmux_plugin_sdk",
+ "chrono",
  "clap",
  "futures-util",
  "rpassword",

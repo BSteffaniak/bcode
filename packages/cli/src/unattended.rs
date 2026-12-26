@@ -584,11 +584,12 @@ pub async fn limits(json: bool) -> Result<(), CliError> {
         let sessions = waits
             .iter()
             .map(|wait| {
+                // In the order in which the machines plugin reads them.
                 serde_json::json!({
-                    "session_id": wait.session_id,
+                    "continues_at_ms": wait.continues_at_ms,
                     "limit": wait.window,
                     "resets_at_ms": wait.resets_at_ms,
-                    "continues_at_ms": wait.continues_at_ms,
+                    "session_id": wait.session_id,
                 })
             })
             .collect::<Vec<_>>();
