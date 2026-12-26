@@ -7,6 +7,15 @@ async function that takes a `brouter_config_models::BrouterConfig`, must run on 
 Tokio runtime, and listens on `server.host` and `server.port`. To run the server
 from the command line, use `brouter serve` from the `brouter_cli` package.
 
+`server.host` must be an IP address, such as `127.0.0.1` or `[::1]`, not a host
+name such as `localhost`.
+
+`serve` validates the configuration but does not fill in defaults. Load it with
+`brouter_config::load_config`, or call `brouter_config::apply_default_config` on
+a configuration built in code. Otherwise provider presets and environment
+auto-detection are not applied, and without `telemetry.database_path` telemetry
+is kept only in memory.
+
 When `server.api_key_env` is set, that environment variable must be set at
 startup. Every endpoint except `GET /health` then requires its value as
 `Authorization: Bearer <key>` or `x-api-key: <key>`.
