@@ -56,6 +56,9 @@ pub struct SearchProjectionPolicy {
     /// Copy allowlisted trace summaries without trace blobs or storage paths.
     pub trace_metadata: ProjectionContentPolicy,
     /// Copy allowlisted tool artifact identity/schema metadata without opaque metadata or URIs.
+    ///
+    /// When included, an artifact result produces only this metadata record, not its shell or tool
+    /// output, even if that output is also included.
     pub artifact_metadata: ProjectionContentPolicy,
 }
 
@@ -134,7 +137,8 @@ pub enum PersistedEventClassification {
     NonFinal,
     /// The event is durable metadata but has no text record in the current policy version.
     MetadataOnly,
-    /// The event owns opaque, renderer, trace, or inert content intentionally excluded from search.
+    /// The event owns opaque, renderer, native-harness, or inert content intentionally excluded
+    /// from search.
     Excluded,
 }
 
@@ -142,6 +146,10 @@ pub enum PersistedEventClassification {
 ///
 /// This exhaustive match intentionally has no wildcard so adding a persisted event variant requires
 /// an explicit search projection decision.
+///
+/// The classification does not consider policy or record validity: [`project_event`] may still
+/// exclude a `Searchable` event, such as a failed shell result while shell output is disabled or an
+/// external record that fails validation.
 #[must_use]
 // One arm per persisted event variant, so the match grows with the event set.
 #[allow(clippy::unnested_or_patterns, clippy::too_many_lines)]
@@ -311,11 +319,12 @@ pub struct NormalizedTerminalText {
     pub text: String,
     /// Source bytes inspected by the normalizer.
     pub source_bytes_consumed: usize,
-    /// UTF-8 bytes produced from the inspected source before final indexing truncation.
+    /// UTF-8 length of `text`.
     pub normalized_bytes: usize,
     /// Whether source bytes were omitted because the source inspection bound was reached.
     pub source_truncated: bool,
-    /// Whether malformed UTF-8 was replaced with U+FFFD.
+    /// Whether malformed UTF-8, including a character split by the inspection bound, was
+    /// encountered; it is replaced with U+FFFD where the output bound allows.
     pub invalid_utf8_replaced: bool,
 }
 
@@ -323,9 +332,10 @@ pub struct NormalizedTerminalText {
 ///
 /// The source inspection and retained output are both bounded by `maximum_bytes`. ANSI CSI and OSC
 /// controls are removed, CRLF and standalone carriage returns become line feeds, backspaces remove
-/// preceding retained characters, tabs and line feeds are preserved, and other controls are
-/// removed. Malformed UTF-8 is replaced with U+FFFD. This is a sanitized stream transcript, not a
-/// terminal-screen emulator.
+/// preceding retained characters on the same line, tabs and line feeds are preserved, and other
+/// controls are removed. Adjacent identical non-empty lines are then collapsed into one, and
+/// leading empty lines are dropped. Malformed UTF-8 is replaced with U+FFFD. This is a sanitized
+/// stream transcript, not a terminal-screen emulator.
 #[must_use]
 pub fn normalize_terminal_bytes(source: &[u8], maximum_bytes: usize) -> NormalizedTerminalText {
     let source_limit = source.len().min(maximum_bytes);

@@ -3,9 +3,9 @@
 //!
 //! Providers and the daemon keep the domain types: their sets, bounds and validation, and the
 //! request digests providers retain for duplicate detection. The provider contract carries the
-//! generated types; each side converts at the boundary. Reading a wire value back is fallible:
-//! a `not` clause without its clause, or a count beyond this platform's `usize`, is refused
-//! with a [`WireError`].
+//! generated types; each side converts at the boundary. Reading some wire values back is
+//! fallible: a `not` clause without its clause, or a count beyond this platform's `usize`, is
+//! refused with a [`WireError`].
 
 use std::path::PathBuf;
 
@@ -236,6 +236,9 @@ impl From<SessionSearchQuery> for wire::SessionSearchQuery {
 impl TryFrom<wire::SessionSearchQuery> for SessionSearchQuery {
     type Error = WireError;
 
+    /// # Errors
+    ///
+    /// Returns [`WireError::MissingNotClause`] when any `not` node lacks its clause.
     fn try_from(query: wire::SessionSearchQuery) -> Result<Self, WireError> {
         let clauses = |clauses: Vec<wire::SessionSearchQuery>| {
             clauses
@@ -340,6 +343,9 @@ impl From<SessionSearchRequest> for wire::SessionSearchRequest {
 impl TryFrom<wire::SessionSearchRequest> for SessionSearchRequest {
     type Error = WireError;
 
+    /// # Errors
+    ///
+    /// Returns an error when a `not` query node lacks its clause or `limit` does not fit `usize`.
     fn try_from(request: wire::SessionSearchRequest) -> Result<Self, WireError> {
         Ok(Self {
             query: request.query.try_into()?,
@@ -451,6 +457,9 @@ impl From<SessionSearchCapabilities> for wire::SessionSearchCapabilities {
 impl TryFrom<wire::SessionSearchCapabilities> for SessionSearchCapabilities {
     type Error = WireError;
 
+    /// # Errors
+    ///
+    /// Returns [`WireError::CountOutOfRange`] when an advertised limit does not fit `usize`.
     fn try_from(capabilities: wire::SessionSearchCapabilities) -> Result<Self, WireError> {
         Ok(Self {
             provider_id: capabilities.provider_id,
@@ -642,6 +651,9 @@ impl From<ApplySearchRecordsResponse> for wire::ApplySearchRecordsResponse {
 impl TryFrom<wire::ApplySearchRecordsResponse> for ApplySearchRecordsResponse {
     type Error = WireError;
 
+    /// # Errors
+    ///
+    /// Returns [`WireError::CountOutOfRange`] when `applied_records` does not fit `usize`.
     fn try_from(response: wire::ApplySearchRecordsResponse) -> Result<Self, WireError> {
         Ok(Self {
             batch_id: response.batch_id,

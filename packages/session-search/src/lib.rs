@@ -53,7 +53,8 @@ pub const MAX_BACKFILL_DEADLINE_MS: u64 = 300_000;
 pub const CURRENT_NORMALIZATION_VERSION: u16 = 1;
 /// Current allowlisted search projection policy version.
 pub const CURRENT_SEARCH_POLICY_VERSION: u16 = 1;
-/// Default maximum normalized text bytes projected from one canonical event.
+/// Default maximum normalized text bytes in one projected record. One canonical event may produce
+/// several records.
 pub const DEFAULT_MAX_TEXT_BYTES_PER_RECORD: usize = 64 * 1024;
 /// Current search-record projection contract version.
 pub const CURRENT_SEARCH_RECORD_VERSION: u16 = 1;
@@ -80,26 +81,27 @@ pub const MAX_FILTER_VALUE_BYTES: usize = 2 * 1024;
 /// Maximum UTF-8 bytes in one opaque cursor.
 pub const MAX_CURSOR_BYTES: usize = 2 * 1024;
 
-/// Errors produced while validating portable search requests and batches.
+/// Errors produced while validating portable search contracts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractValidationError {
-    /// Text or cursor field is empty when content is required.
+    /// A required field or collection is empty or blank.
     EmptyField(&'static str),
-    /// One bounded collection or string exceeds its portable maximum.
+    /// One bounded value exceeds its portable maximum, or is zero where it must be positive.
     LimitExceeded {
         field: &'static str,
         actual: usize,
         maximum: usize,
     },
-    /// A query tree contains no effective text predicate.
+    /// An `and` or `or` query node has no clauses.
     EmptyQuery,
     /// A query tree exceeds the maximum nesting depth.
     QueryDepthExceeded { maximum: usize },
-    /// Search projection policy is internally inconsistent or unsupported.
+    /// A projection policy or version, provider capability, status, route, or cursor is
+    /// inconsistent or unsupported.
     InvalidProjection(&'static str),
-    /// Structured search filters are internally inconsistent.
+    /// Search filters, backfill selections, or backfill aggregates are internally inconsistent.
     InvalidFilter(&'static str),
-    /// Batch identities or checkpoints do not agree.
+    /// An ingestion batch or one of its records is inconsistent or unsupported.
     InvalidBatch(&'static str),
 }
 
@@ -380,8 +382,9 @@ impl SessionSearchRequest {
     ///
     /// # Errors
     ///
-    /// Returns an error for empty queries, excessive query trees/text, excessive hit limits, or
-    /// oversized cursors.
+    /// Returns an error for empty queries or query text, excessive query trees/text, a zero or
+    /// excessive hit limit, blank, oversized, or too numerous filter values, a reversed timestamp
+    /// range, or blank or oversized cursor fields.
     pub fn validate(&self) -> Result<(), ContractValidationError> {
         let mut clauses = 0;
         self.query.validate(0, &mut clauses)?;
@@ -457,6 +460,7 @@ pub struct SessionSearchHit {
     pub content_kind: SearchContentKind,
     pub matched_field: SearchField,
     pub provider_id: String,
+    /// One-based position in the provider's ranking; lower ranks come first.
     pub provider_rank: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_score: Option<String>,
@@ -573,8 +577,9 @@ impl SessionSearchCapabilities {
     ///
     /// # Errors
     ///
-    /// Returns an error when a query feature, content kind, cursor identity, or requested limit is
-    /// unsupported by this provider.
+    /// Returns an error when these capabilities or the request fail their own validation, or when
+    /// a required feature (including structured filters and relevance sorting), content kind,
+    /// cursor identity, or requested limit is unsupported by this provider.
     pub fn supports_request(
         &self,
         request: &SessionSearchRequest,
@@ -645,7 +650,9 @@ pub enum SearchProviderState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchCanonicalGeneration {
     pub session_id: SessionId,
+    /// Opaque identity of the canonical generation.
     pub fingerprint: String,
+    /// Canonical tail sequence, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sequence: Option<u64>,
 }
@@ -694,8 +701,9 @@ impl SessionSearchStatus {
     ///
     /// # Errors
     ///
-    /// Returns an error for empty identity, unsupported shared versions, invalid quota accounting,
-    /// or incomplete/degraded states without an explanatory reason.
+    /// Returns an error for empty or oversized identity, unsupported shared versions, invalid quota
+    /// accounting, or a stale, degraded, quota-exceeded, corrupt, or unavailable state without an
+    /// explanatory reason.
     pub fn validate(&self) -> Result<(), ContractValidationError> {
         validate_nonempty_bounded("provider_id", &self.provider_id, MAX_CURSOR_BYTES)?;
         if self.record_schema_version != CURRENT_SEARCH_RECORD_VERSION
@@ -747,6 +755,7 @@ pub struct SessionSearchProviderFailure {
     pub stage: SessionSearchProviderStage,
     #[serde(default)]
     pub elapsed_ms: u64,
+    /// Content kinds affected by the failure; empty when none are singled out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<SearchContentKind>,
 }
@@ -776,7 +785,8 @@ pub struct ListSessionSearchProvidersResponse {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSearchExecutionClass {
-    /// Latency-sensitive search that excludes cold scan providers.
+    /// Latency-sensitive search that limits scan providers to milestone content and rejects
+    /// filters naming shell or tool output.
     #[default]
     Ordinary,
     /// Explicit search that may invoke scan providers for large/cold content.
@@ -819,7 +829,8 @@ impl SessionSearchPlanPolicy {
     ///
     /// # Errors
     ///
-    /// Returns an error when the per-provider deadline is zero or exceeds the request deadline.
+    /// Returns an error when the per-provider deadline is zero or exceeds the request deadline
+    /// (5,000 ms when the request sets none).
     pub fn validate(&self, request: &SessionSearchRequest) -> Result<(), ContractValidationError> {
         let overall = request.deadline_ms.unwrap_or(5_000).max(1);
         if self.per_provider_deadline_ms == 0 || self.per_provider_deadline_ms > overall {
@@ -861,7 +872,8 @@ impl SessionSearchContentRoute {
     ///
     /// # Errors
     ///
-    /// Returns an error for empty content/provider sets, duplicate provider IDs, or oversized IDs.
+    /// Returns an error for empty content/provider sets, duplicate provider IDs, or blank or
+    /// oversized IDs.
     pub fn validate(&self) -> Result<(), ContractValidationError> {
         if self.content_kinds.is_empty() {
             return Err(ContractValidationError::EmptyField("route_content_kinds"));
@@ -889,7 +901,8 @@ pub struct SessionSearchPlan {
     pub providers: Vec<SessionSearchProviderInfo>,
     /// Discovery, state, or capability failures excluded from execution.
     pub failures: Vec<SessionSearchProviderFailure>,
-    /// Validated per-provider deadline applied by the coordinator.
+    /// Per-provider deadline from the policy, applied by the coordinator. It is unvalidated when
+    /// policy validation failed, in which case no providers are selected.
     pub per_provider_deadline_ms: u64,
 }
 
@@ -927,6 +940,8 @@ pub fn plan_session_search_with_routes(
 }
 
 /// Build a deterministic query plan using explicit execution/freshness policy and content routes.
+///
+/// A request with a cursor can select only the cursor's provider and ignores `routes`.
 #[must_use]
 pub fn plan_session_search_with_policy_and_routes(
     request: &SessionSearchRequest,
@@ -1428,7 +1443,11 @@ pub struct HydratedSessionSearchHit {
 pub struct FederatedSessionSearchResponse {
     /// Deduplicated hits grouped in stable provider-ID/rank order.
     pub hits: Vec<SessionSearchHit>,
+    /// True only when there are no failures, at least one provider contributed, and every
+    /// contributor completed its query.
     pub query_complete: bool,
+    /// True only when `query_complete` holds and every contributor reports complete coverage with
+    /// a complete outcome.
     pub coverage_complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<FederatedProviderReport>,
@@ -1440,6 +1459,7 @@ pub struct FederatedSessionSearchResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSearchRecord {
     pub schema_version: u16,
+    /// Record identity; validation requires `locator.record_id` to match it.
     pub record_id: String,
     pub locator: SessionSearchLocator,
     pub timestamp_ms: u64,
@@ -1450,12 +1470,18 @@ pub struct SessionSearchRecord {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
+    /// Size of the source text in bytes, including any not inspected or retained.
     pub source_bytes: u64,
+    /// Bytes of normalized text, before any further truncation for indexing.
     pub normalized_bytes: u64,
+    /// UTF-8 length of `text`.
     pub indexed_bytes: u64,
+    /// Whether content was omitted from this record.
     pub truncated: bool,
+    /// Start of the inspected source byte range; set together with `source_range_end`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_range_start: Option<u64>,
+    /// End (exclusive) of the inspected source byte range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_range_end: Option<u64>,
     /// Zero-based ordinal when one canonical invocation is split into bounded search chunks.
@@ -1474,6 +1500,8 @@ pub struct ApplySearchRecordsRequest {
     pub provider_id: String,
     pub batch_id: String,
     pub generation: SearchCanonicalGeneration,
+    /// Provider checkpoint the sender expects before this batch; record sequences must not precede
+    /// it. Absent for a session's first batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_previous_sequence: Option<u64>,
     /// Normalized text bytes accepted for this session before this batch.
@@ -1508,9 +1536,12 @@ impl ApplySearchRecordsRequest {
     ///
     /// # Errors
     ///
-    /// Returns an error when the batch is empty/oversized, identities conflict, text or serialized
-    /// payload exceeds its aggregate bound, cumulative session text exceeds its bound, or record
-    /// sequences are not monotonic and within the declared generation.
+    /// Returns an error when the batch is oversized, or empty without an indexed-through sequence;
+    /// identities are blank, oversized, or conflicting; record versions are unsupported; record
+    /// byte accounting, source range, or chunk identity is inconsistent; text or serialized
+    /// payload exceeds its aggregate bound; cumulative session text exceeds its bound; record
+    /// sequences are not monotonic and within the declared generation; or the indexed-through
+    /// sequence precedes the final record or exceeds the generation tail.
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), ContractValidationError> {
         validate_nonempty_bounded("provider_id", &self.provider_id, MAX_CURSOR_BYTES)?;
@@ -1699,7 +1730,8 @@ pub struct RebuildSessionSearchRequest {
 /// Explicit complete historical-backfill selection.
 ///
 /// The optional provider scopes the operation to one enabled provider. When absent, the daemon
-/// snapshots every enabled provider and processes each through bounded catalog and ingestion pages.
+/// snapshots every enabled provider that supports historical backfill and processes each through
+/// bounded catalog and ingestion pages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteSessionSearchBackfillRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1834,6 +1866,8 @@ pub enum SessionSearchBackfillOutcome {
 pub struct SessionSearchBackfillSessionResult {
     pub session_id: SessionId,
     pub outcome: SessionSearchBackfillOutcome,
+    /// Batches applied by this request. When the deadline interrupts ingestion, this is only 1 if
+    /// the provider checkpoint advanced and 0 otherwise.
     pub batches_applied: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed_through_sequence: Option<u64>,
@@ -1874,7 +1908,8 @@ impl CompleteSessionSearchBackfillProgress {
     ///
     /// # Errors
     ///
-    /// Returns an error when provider identity/count or progress counters violate portable bounds.
+    /// Returns an error when provider identity/count or progress counters violate portable bounds,
+    /// counters or totals are inconsistent, or a provider summary is invalid.
     pub fn validate(&self) -> Result<(), ContractValidationError> {
         validate_complete_provider_ids(&self.provider_ids)?;
         if let Some(current) = &self.current_provider_id {
@@ -1941,13 +1976,15 @@ impl CompleteSessionSearchBackfillProgress {
     }
 }
 
-/// Maximum categorized issue samples retained by complete backfill aggregates.
+/// Maximum issue summaries per provider, and sample session IDs per summary, in complete backfill
+/// aggregates.
 pub const MAX_COMPLETE_BACKFILL_ISSUE_SAMPLES: usize = 8;
 
 /// Stable categorized issue summary retained by aggregate backfill state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteSessionSearchBackfillIssueSummary {
     pub code: SearchErrorCode,
+    /// Number of session failures recorded with this code.
     pub count: usize,
     pub retryable: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1956,7 +1993,7 @@ pub struct CompleteSessionSearchBackfillIssueSummary {
     pub sample_message: Option<String>,
 }
 
-/// Terminal aggregate for one provider in complete historical backfill.
+/// Aggregate for one provider in complete historical backfill; partial when reported as progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteSessionSearchBackfillProviderResult {
     pub provider_id: String,
@@ -1964,9 +2001,11 @@ pub struct CompleteSessionSearchBackfillProviderResult {
     pub completed_sessions: usize,
     pub incomplete_sessions: usize,
     pub failed_sessions: usize,
+    /// Number of bounded backfill slices that returned a response.
     pub catalog_pages: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<CompleteSessionSearchBackfillIssueSummary>,
+    /// Provider-level failure, as opposed to the per-session failures summarized in `issues`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<SessionSearchServiceError>,
 }
@@ -1976,7 +2015,8 @@ impl CompleteSessionSearchBackfillProviderResult {
     ///
     /// # Errors
     ///
-    /// Returns an error when counts are inconsistent or public text exceeds portable bounds.
+    /// Returns an error when the provider identity is blank or oversized, counts are inconsistent,
+    /// there are too many issue summaries or sample IDs, or public text exceeds portable bounds.
     pub fn validate(&self) -> Result<(), ContractValidationError> {
         validate_nonempty_bounded("provider_id", &self.provider_id, MAX_FILTER_VALUE_BYTES)?;
         if self
@@ -2092,12 +2132,17 @@ pub struct SessionSearchBackfillResponse {
     pub selected_sessions: usize,
     /// Whether additional matching catalog sessions were omitted by the portable selection bound.
     pub selection_truncated: bool,
-    /// Stable cursor for the next catalog selection slice, when more matches remain.
+    /// Stable cursor for a follow-up request. Normally set when more matches remain. When
+    /// `deadline_reached`, it instead marks the last completed session of this slice, or repeats
+    /// the request's cursor, so it can be absent while work remains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<SessionSearchBackfillCursor>,
     pub completed_sessions: usize,
+    /// Incomplete sessions, including selected sessions that were never visited.
     pub incomplete_sessions: usize,
     pub failed_sessions: usize,
+    /// Whether the deadline passed, or the slice otherwise stopped before visiting every selected
+    /// session (after cancellation or an incomplete session).
     pub deadline_reached: bool,
     pub elapsed_ms: u64,
     pub sessions: Vec<SessionSearchBackfillSessionResult>,
@@ -2111,6 +2156,7 @@ pub enum SessionSearchBackfillOperationState {
     Running,
     CancellationRequested,
     Completed,
+    /// A complete backfill finished with provider errors or failed or incomplete sessions.
     NeedsAttention,
     Cancelled,
     Failed,
@@ -2120,6 +2166,7 @@ pub enum SessionSearchBackfillOperationState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSearchBackfillOperationStatus {
     pub operation_id: String,
+    /// Selected provider, or `all-enabled-providers` for an unscoped complete backfill.
     pub provider_id: String,
     /// Monotonic in-process revision for race-free bounded waiting.
     ///
@@ -2140,6 +2187,7 @@ pub struct SessionSearchBackfillOperationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartSessionSearchBackfillResponse {
     pub operation_id: String,
+    /// Selected provider, or `all-enabled-providers` for an unscoped complete backfill.
     pub provider_id: String,
 }
 
@@ -2160,7 +2208,7 @@ pub struct RebuildSessionSearchResponse {
     pub policy_version: u16,
 }
 
-/// Typed provider-owned service error returned inside a successful plugin transport response.
+/// Typed session-search error carried in failure reports, backfill results, and operation status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSearchServiceError {
     pub code: SearchErrorCode,
