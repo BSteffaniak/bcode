@@ -182,6 +182,9 @@ pub struct DaemonRecord {
 impl DaemonRecord {
     /// Build a daemon record for the current process and build.
     ///
+    /// `storage_writer_epoch` is `None`. Set it to the epoch the daemon advertises before writing
+    /// the record, or the running daemon will not match it.
+    ///
     /// # Errors
     ///
     /// Returns an error when `executable_path` cannot be opened or read, or the system clock
@@ -206,6 +209,8 @@ impl DaemonRecord {
     }
 
     /// Build a daemon record from already-verified executable digest evidence.
+    ///
+    /// As with [`Self::current`], set `storage_writer_epoch` before writing the record.
     ///
     /// # Errors
     ///
@@ -251,7 +256,9 @@ pub fn registry_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("daemons")
 }
 
-/// Return the registry path for a daemon namespace.
+/// Return the registry path for a record without a runtime scope.
+///
+/// Current daemons have a scope, so their records are at [`scoped_record_path`] instead.
 #[must_use]
 pub fn record_path(state_dir: &Path, namespace: &str) -> PathBuf {
     registry_dir(state_dir).join(format!("{namespace}.json"))
