@@ -11,6 +11,9 @@ use serde_json::Value;
 /// Telemetry for one provider attempt made after a routing decision.
 ///
 /// A request that falls back to other models can produce several of these.
+///
+/// For successful non-streaming `OpenAI` Codex attempts, the server records
+/// zero prompt, completion and total tokens, whatever was actually used.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageEvent {
     pub timestamp_ms: u64,
