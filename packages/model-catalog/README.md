@@ -82,8 +82,12 @@ Run from the repository root with `cargo run -p bcode_model_catalog -- <command>
 
 For `openai`, `--auth-mode auto` (the default) uses `BCODE_OPENAI_CODEX_ACCESS_TOKEN` or
 `OPENAI_CODEX_ACCESS_TOKEN` if set, otherwise `BCODE_OPENAI_API_KEY` or `OPENAI_API_KEY`.
+API-key requests go to `--base-url`, else `BCODE_OPENAI_BASE_URL` or `OPENAI_BASE_URL`;
+subscription requests ignore these and use `BCODE_OPENAI_CODEX_ENDPOINT` or
+`OPENAI_CODEX_ENDPOINT` if set.
 `bedrock` requires `AWS_BEARER_TOKEN_BEDROCK` and takes its region from `BCODE_BEDROCK_REGION`
-or `AWS_REGION` (default `us-east-1`).
+or `AWS_REGION` (default `us-east-1`). It reaches only OpenAI models on the Mantle endpoint, but
+candidates include every Bedrock catalog model, so narrow the run with `--id-pattern '*openai.*'`.
 
 ## Offline xAI inventory
 
