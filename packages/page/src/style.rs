@@ -490,9 +490,6 @@ pub fn has_own_css(html: &str) -> bool {
 /// A whole document gets them at the start of its `<head>` (or right after `<html>` or the
 /// doctype); a fragment gets them in front. A document that has them already is returned
 /// unchanged.
-///
-/// The tags are found by their prefix, so `<header>` also counts as `<head>`: a fragment with
-/// one gets the additions right after that tag.
 #[must_use]
 pub fn apply(html: &str, palette: &PagePalette) -> String {
     if html.contains(BASE_STYLE_MARK) {
@@ -506,7 +503,13 @@ pub fn apply(html: &str, palette: &PagePalette) -> String {
     let lower = html.to_ascii_lowercase();
     let after = |tag: &str| {
         lower
-            .find(tag)
+            .match_indices(tag)
+            .map(|(start, _)| start)
+            // The name ends there: `<header>` is not `<head>`.
+            .find(|start| {
+                lower[start + tag.len()..]
+                    .starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+            })
             .and_then(|start| lower[start..].find('>').map(|end| start + end + 1))
     };
     let at = after("<head").or_else(|| after("<html")).or_else(|| {
@@ -562,6 +565,13 @@ mod tests {
         assert!(base < author, "the author's sheet comes later: {document}");
         assert!(document.starts_with("<!doctype html><html><head><meta"));
         assert_eq!(apply(&document, &palette), document, "applied once");
+        let header = apply("<p>a</p><header>b</header>", &palette);
+        assert!(
+            header.ends_with("</style><p>a</p><header>b</header>"),
+            "`<header>` is not `<head>`: {header}"
+        );
+        let both = apply("<html><body><header>b</header></body></html>", &palette);
+        assert!(both.starts_with("<html><meta"), "{both}");
     }
 
     #[test]
