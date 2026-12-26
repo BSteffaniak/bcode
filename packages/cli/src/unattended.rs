@@ -33,6 +33,10 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 /// How often the process that stays with an agent looks whether it is done.
 const LOOK: Duration = Duration::from_secs(5);
 
+/// After how many looks the daemon is asked again to supply the agent. It keeps on if it still does,
+/// and begins again if it had to stop, so that the agent never waits for an answer that nobody gives.
+const LOOKS_PER_WATCH: u32 = 6;
+
 /// How often a lost connection to the daemon is tried again, a second apart.
 const TRIES: u32 = 5;
 
@@ -673,11 +677,17 @@ async fn attach(session_id: SessionId) -> Result<Attached, bcode_client::ClientE
         .attach_session_recent(session_id, 1)
         .await?;
     let commands = connection.command_handle();
+    watch(&commands).await?;
+    Ok((connection, commands))
+}
+
+/// Ask the daemon to keep the agent supplied while this process is attached.
+async fn watch(commands: &ManagedSessionCommandHandle) -> Result<(), bcode_client::ClientError> {
     let binding = commands.binding().await?;
     commands
         .watch_native_observations(&binding.instance.instance_id, binding.target.generation())
         .await?;
-    Ok((connection, commands))
+    Ok(())
 }
 
 /// Attach to a session and, when its agent was let go or ended with an earlier daemon, bring the
@@ -802,10 +812,13 @@ async fn stay(session_id: SessionId, attached: Attached) {
         // Between a finished turn and the queued message after it there is nothing to see for a
         // moment, so the agent is done when it has nothing to do twice.
         let mut rested = false;
-        loop {
+        for look in 1_u32.. {
             tokio::select! {
                 _ = &mut events => break,
                 () = tokio::time::sleep(LOOK) => {}
+            }
+            if look.is_multiple_of(LOOKS_PER_WATCH) && watch(&commands).await.is_err() {
+                break;
             }
             match is_working(&commands).await {
                 Ok(true) => (rested, tries) = (false, 0),
