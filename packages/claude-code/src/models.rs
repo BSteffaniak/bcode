@@ -1,5 +1,5 @@
-//! Bounded native initialize metadata, exact pre-prompt model selection, and mid-session
-//! model/permission-mode control between foreground turns.
+//! Bounded native initialize metadata, exact pre-prompt model selection, mid-session model
+//! control between foreground turns, and permission-mode control also during them.
 use crate::{ClaudeClient, ControlRequest, Error, PermissionMode, Refusal};
 use serde_json::Value;
 use std::collections::BTreeSet;
