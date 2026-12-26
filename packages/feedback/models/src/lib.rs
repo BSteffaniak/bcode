@@ -58,7 +58,8 @@ pub const FEEDBACK_INTAKE_APP_ID: &str = "bcode.feedback";
 /// `[plugins.config."bcode.feedback".repos] bmux = "~/src/bmux"`.
 pub const REPOS_CONFIG_KEY: &str = "repos";
 /// Plugin configuration key choosing [`IncompatibleIntake`], such as
-/// `[plugins.config."bcode.feedback"] incompatible_intake = "block"`.
+/// `[plugins.config."bcode.feedback"] incompatible_intake = "block"`. An unrecognized value
+/// keeps the default.
 pub const INCOMPATIBLE_INTAKE_CONFIG_KEY: &str = "incompatible_intake";
 /// Most items one agent session works on.
 pub const MAX_WORK_ITEMS: usize = 8;
@@ -113,7 +114,7 @@ pub const MAX_APP_INSTRUCTIONS_BYTES: usize = 4 * 1024;
 /// Reason a feedback value or request is rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FeedbackValidationError {
-    /// Feedback text is empty or longer than [`MAX_TEXT_BYTES`].
+    /// Feedback text is blank or longer than [`MAX_TEXT_BYTES`].
     #[error("feedback text must be 1-{MAX_TEXT_BYTES} bytes")]
     InvalidText,
     /// The application id is empty, too long, or outside `[a-z0-9._-]`.
@@ -128,12 +129,12 @@ pub enum FeedbackValidationError {
     /// A facet key appears twice.
     #[error("facet key {0:?} appears more than once")]
     DuplicateFacetKey(String),
-    /// A facet value is empty, too long, or contains control characters.
+    /// A facet value is blank, too long, or contains control characters.
     #[error(
         "facet value for {0:?} must be 1-{MAX_FACET_VALUE_BYTES} bytes without control characters"
     )]
     InvalidFacetValue(String),
-    /// A triage title is empty, too long, or spans lines.
+    /// A triage title is blank, too long, or spans lines.
     #[error("title must be 1-{MAX_TITLE_BYTES} bytes on one line")]
     InvalidTitle,
     /// A summary, note, reason or other report text is blank or longer than [`MAX_NOTE_BYTES`],
@@ -146,7 +147,7 @@ pub enum FeedbackValidationError {
     /// More than [`MAX_TAGS`] tags.
     #[error("at most {MAX_TAGS} tags")]
     TooManyTags,
-    /// More than [`MAX_OPEN_QUESTIONS`] questions, or one is empty or too long.
+    /// More than [`MAX_OPEN_QUESTIONS`] questions, or one is blank or too long.
     #[error("at most {MAX_OPEN_QUESTIONS} open questions of 1-{MAX_QUESTION_BYTES} bytes")]
     InvalidOpenQuestions,
     /// More than [`MAX_COMMITS`] commits, or a commit or session reference is malformed.
@@ -175,7 +176,7 @@ pub enum FeedbackValidationError {
     /// A feedback id does not parse.
     #[error("feedback ids look like fb-12")]
     InvalidId,
-    /// Application triage instructions are empty or longer than
+    /// Application triage instructions are blank or longer than
     /// [`MAX_APP_INSTRUCTIONS_BYTES`].
     #[error("application instructions must be 1-{MAX_APP_INSTRUCTIONS_BYTES} bytes")]
     InvalidInstructions,
@@ -484,6 +485,7 @@ pub struct FeedbackItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_into: Option<FeedbackId>,
     /// A person verified it fixed, and it was reported again since; awaiting their decision.
+    /// A status change does not clear it; [`ClearRegressionRequest`] does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suspected_regression: bool,
     /// Latest occurrences, newest first, at most [`MAX_ITEM_OCCURRENCES`]. Filled when one
@@ -533,6 +535,8 @@ impl FeedbackItem {
     }
 
     /// Return the triage title, or the first line of the text.
+    ///
+    /// The result is empty when an untriaged item has fields the person set, but no title.
     #[must_use]
     pub fn headline(&self) -> &str {
         self.triage.as_ref().map_or_else(
@@ -555,7 +559,7 @@ pub enum AttachmentKind {
 /// A file or directory copied into the feedback store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackAttachment {
-    /// Position on the item, from 1.
+    /// Number on the item, from 1. Removals can leave gaps, so it is not a list index.
     pub ordinal: u32,
     /// Plain name, such as `recording.gif`.
     pub name: String,
@@ -714,6 +718,9 @@ pub struct FeedbackQuery {
 }
 
 /// Order of a listed page.
+///
+/// Orders other than newest consider a bounded number of rows, so their pages can end before
+/// every match was listed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListOrder {
@@ -773,7 +780,8 @@ pub struct FeedbackPage {
     /// Matching items.
     pub items: Vec<FeedbackItem>,
     /// For newest order: pass as [`FeedbackQuery::before`] to continue; absent once the end was
-    /// reached. It may be present when no older item matches.
+    /// reached. It may be present when no older item matches, and a page that has it may hold
+    /// fewer items than the limit, even none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_before: Option<FeedbackId>,
     /// For orders other than newest: pass as [`FeedbackQuery::offset`] to continue.
@@ -829,7 +837,8 @@ pub struct SetFeedbackStatusRequest {
     pub id: FeedbackId,
     /// New status.
     pub status: FeedbackStatus,
-    /// Who is changing it.
+    /// Who is changing it. The `set-status` service operation ignores this and uses
+    /// [`Actor::User`].
     pub actor: Actor,
     /// Explanation, such as how it was fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1276,10 +1285,12 @@ pub enum IntakeTurnEnding {
     Cancelled,
 }
 
-/// Turns that may finish without triaging before delivery is blocked.
+/// Intake turns of one triage round, failed ones included, after which a turn that finishes
+/// without triaging blocks delivery.
 pub const MAX_TRIAGE_GENERATIONS: u32 = 3;
 
-/// Intake turns of one triage round that may end in failure before delivery is blocked.
+/// Intake turns of one triage round, untriaged ones included, after which a failed turn blocks
+/// delivery.
 ///
 /// A failure is usually transient, such as an unavailable provider, so it is retried more
 /// often than a turn that finished without triaging; a failure that persists blocks delivery

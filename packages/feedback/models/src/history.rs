@@ -381,7 +381,7 @@ pub struct FeedbackAnswer {
 pub struct EditFeedbackRequest {
     /// The item.
     pub id: FeedbackId,
-    /// The new text.
+    /// The new text. When unchanged, nothing happens, whatever [`Self::retriage`] says.
     pub text: String,
     /// Triage again: `None` re-triages an item that was triaged, or whose triage was asked for
     /// and not skipped.
@@ -404,7 +404,8 @@ impl EditFeedbackRequest {
 pub struct NoteFeedbackRequest {
     /// The item.
     pub id: FeedbackId,
-    /// Who writes it.
+    /// Who writes it. The `note` and `agent-note` service operations ignore this and use
+    /// [`Actor::User`] and [`Actor::Agent`].
     pub actor: Actor,
     /// The note.
     pub text: String,
@@ -536,7 +537,8 @@ pub struct DetachFeedbackRequest {
     pub id: FeedbackId,
     /// The attachment's position on the item.
     pub ordinal: u32,
-    /// Who removes it.
+    /// Who removes it; only a person may. The `detach` service operation ignores this and uses
+    /// [`Actor::User`].
     pub actor: Actor,
 }
 

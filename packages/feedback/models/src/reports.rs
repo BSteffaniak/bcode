@@ -258,7 +258,7 @@ impl FingerprintKind {
 pub struct Fingerprint {
     /// What kind of problem.
     pub kind: FingerprintKind,
-    /// What it is about: `[a-z0-9._:/-]`, such as `page_create` or `tool_error:shell.run:panic`.
+    /// What it is about: `[a-z0-9._:/-]`, such as `page_create` or `shell.run:panic`.
     pub subject: String,
 }
 
@@ -341,11 +341,12 @@ pub struct AgentReport {
     /// Supporting evidence, such as an error message or a minimal snippet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
-    /// Area of the application, such as `tools` or `permissions`.
+    /// Area of the application, such as `tools` or `permissions`. One line of at most
+    /// [`MAX_REPORTER_FIELD_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
     /// Free-form fingerprint hint, such as `tool_unavailable:page_create`; canonicalized on
-    /// receipt.
+    /// receipt, and ignored if it maps to no [`Fingerprint`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
 }
@@ -772,7 +773,8 @@ pub struct UnmergeFeedbackRequest {
 }
 
 /// Detach an occurrence: its report goes back to the intake agent, and the filter stops
-/// matching that report's fingerprint and entities to the item.
+/// matching that report's fingerprint and entities to the item. The occurrence that created
+/// the item cannot be detached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachOccurrenceRequest {
     /// The item.
@@ -794,7 +796,7 @@ pub struct ClearRegressionRequest {
 /// One candidate item shown to the intake agent beside a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdjudicationCandidate {
-    /// The item, redacted, with its history and latest occurrences.
+    /// The item, redacted, with its latest history and occurrences.
     pub item: FeedbackItem,
     /// The filter's score against the report, in thousandths.
     pub score_permille: u16,
@@ -898,7 +900,7 @@ pub struct AdjudicationFailedRequest {
     pub key: String,
     /// The lease holder.
     pub holder: String,
-    /// What went wrong.
+    /// What went wrong. The store does not record it.
     pub reason: String,
     /// Retry after a delay; otherwise its undecided reports are filed as new items, subject to
     /// the caps, and its audits are dropped.
@@ -924,7 +926,8 @@ pub struct AdjudicationTurnEndedRequest {
     /// The turn that ended.
     pub turn_id: String,
     /// How it ended. For a batch, undecided reports are delivered again after a failed or
-    /// finished turn, up to [`crate::MAX_TRIAGE_GENERATIONS`] generations.
+    /// finished turn, up to [`crate::MAX_TRIAGE_GENERATIONS`] generations. After that, or when
+    /// cancelled, they are filed as new items, subject to the caps, and audits are dropped.
     pub ending: IntakeTurnEnding,
     /// Tokens the turn used, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -963,7 +966,7 @@ pub struct FeedbackStats {
     pub reports: u64,
     /// Attached by the filter without a model.
     pub filter_attached: u64,
-    /// Filed as new by the filter without a model.
+    /// Filed as new by the filter, including reports the intake agent never decided.
     pub filter_filed: u64,
     /// Settled by the intake agent.
     pub llm_decided: u64,
