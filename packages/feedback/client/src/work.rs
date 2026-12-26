@@ -3,7 +3,7 @@
 //! [`create_work_worktree`] optionally creates a worktree through Bcode's worktree application
 //! operation, honoring its configuration and the repository's setup. [`create_work_session`]
 //! and [`submit_work`] then create an ordinary session there, submit one turn whose message
-//! carries everything recorded about the items, and note the session on each item, as the
+//! describes the items ([`work_prompt`]), and note the session on each item, as the
 //! agent, so `feedback show` and `feedback history` lead to it. The agent records its outcome
 //! with the `feedback.*` tools, or `bcode feedback note --as-agent` and `bcode feedback
 //! resolve` outside Bcode. A fix is recorded as a note, then `agent_resolved`, which puts the
@@ -345,7 +345,9 @@ fn check_count(items: &[WorkItem]) -> Result<(), FeedbackClientError> {
 }
 
 /// The first message of a session working on `items`: what to do, how to record the
-/// outcome, and everything recorded about each item. Sensitive values are withheld.
+/// outcome, and a description of each item. Sensitive values are withheld.
+///
+/// The evidence of an item's occurrences and the oldest changes of a long history are left out.
 ///
 /// `session_id` is the session the message is for, absent when the prompt is printed for
 /// use elsewhere.
