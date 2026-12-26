@@ -203,6 +203,8 @@ pub fn decode_artifact_part(
 
 /// Read a bridge call of `operation` carrying `payload`; `None` when `operation` is not a
 /// bridge operation of the contract or `payload` is not its request frame.
+///
+/// A part of an artifact write reads as a whole write, so try [`decode_artifact_part`] first.
 #[must_use]
 pub fn decode_bridge_call(operation: &str, payload: &[u8]) -> Option<ServiceBridgeRequest> {
     if operation == contract::OP_EXCHANGE.as_str() {

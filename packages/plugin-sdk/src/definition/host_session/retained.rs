@@ -56,8 +56,9 @@ impl ProductAuthorContext {
     /// Open the independent capability synchronously while this call is valid.
     ///
     /// # Errors
-    /// Returns unsupported when no exact retained opener is bound. No request-local
-    /// service port is retained or resurrected after this function returns.
+    /// Returns unsupported when no exact retained opener is bound, and uncertainty when
+    /// opening is denied or fails. No request-local service port is retained or
+    /// resurrected after this function returns.
     pub fn capture(
         scope: PluginCreateContext,
         call: &PluginCallContext,
@@ -172,8 +173,10 @@ struct State {
 /// One explicitly retained transport adapter, not a second product execution ledger.
 ///
 /// Transport IDs are monotonic u64s; full product UUIDs stay in the encoded payload.
-/// Records persist through uncertain reads and observer drops until explicit ack;
-/// identity tombstones remain until the transport owner is released.
+/// Records persist through uncertain reads, observer drops and acknowledgement. Each
+/// request, repeated observations included, holds one of
+/// [`SessionBudget::max_operations`] slots and its bytes until
+/// [`Self::release_transport`]; only an identical `BeginJob` or `Start` retry reuses one.
 pub struct RetainedProductHostSession {
     port: RetainedHostPort,
     scope: PluginCreateContext,
@@ -454,7 +457,8 @@ impl RetainedProductHostSession {
     /// published identity; never issue a replacement effect with a fresh ID.
     ///
     /// # Errors
-    /// Returns pre-admission bounds errors or uncertainty, retaining all records.
+    /// Returns pre-admission bounds errors or uncertainty, retaining all records, and
+    /// `Unsupported` before negotiation has succeeded.
     pub fn begin_transport_request(
         &self,
         request: HostSessionRequest,
@@ -503,7 +507,8 @@ impl RetainedProductHostSession {
             .collect())
     }
     /// Exact request/identity retained for one transport ID. Observation never
-    /// allocates a new transport ID or calls begin again.
+    /// allocates a new transport ID or calls begin again. `None` marks the negotiation,
+    /// which [`Self::recover`] cannot read.
     ///
     /// # Errors
     /// Returns uncertainty for unknown IDs; payloads remain bounded/private.

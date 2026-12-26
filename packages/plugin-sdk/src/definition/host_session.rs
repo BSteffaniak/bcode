@@ -41,8 +41,8 @@ pub const CAPABILITY: &str = "bcode.product.host-session";
 /// attach that client through `ProductExtensions::with_product_host_session`.
 ///
 /// # Errors
-/// Returns unsupported for missing negotiated openers; never captures an expired
-/// invocation port as the deferred transport.
+/// Returns unsupported for missing negotiated openers, and uncertainty when opening is
+/// denied or fails; never captures an expired invocation port as the deferred transport.
 pub fn open_retained_session(
     scope: crate::definition::PluginCreateContext,
     call: &crate::definition::PluginCallContext,
@@ -184,7 +184,8 @@ impl ProductHostSessionClient {
     ///
     /// # Errors
     /// Same validation/uncertainty behavior as `request`; conflicts are returned
-    /// as typed rejected responses, never retried with a fresh request ID.
+    /// as typed rejected responses, or as `Invalid` when the port detects them
+    /// itself, never retried with a fresh request ID.
     pub async fn begin_job(
         &self,
         request_id: Uuid,

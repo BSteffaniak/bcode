@@ -384,7 +384,7 @@ impl ManagedSessionPollRequest {
     ///
     /// # Errors
     ///
-    /// Rejects an invalid identity, a zero generation or an excessive page size.
+    /// Rejects an invalid identity, a zero generation or a zero or excessive page size.
     pub fn validate(&self) -> Result<(), &'static str> {
         if !bounded_identity(&self.instance_id)
             || self.generation == 0
@@ -420,7 +420,7 @@ impl ManagedSessionHistoryRequest {
     ///
     /// # Errors
     ///
-    /// Rejects excessive page sizes and unbounded cursors.
+    /// Rejects zero or excessive page sizes and unbounded cursors.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.limit == 0
             || usize::from(self.limit) > MAX_HARNESS_OBSERVATIONS
@@ -486,7 +486,7 @@ impl ManagedExecutionCatalogRequest {
     ///
     /// # Errors
     ///
-    /// Rejects malformed identities, duplicate instances and excessive fanout.
+    /// Rejects malformed identities, duplicate instances and more than 16 instances.
     pub fn validate(&self) -> Result<(), &'static str> {
         if !bounded_identity(&self.request_id)
             || self.instances.len() > 16

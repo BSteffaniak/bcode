@@ -36,7 +36,8 @@ pub const INTERACTION_RESOURCE_CONTRACT: &str = contract::INTERFACE_ID_STR;
 /// Per-instance resource policy, not a global controller count or lifetime limit.
 #[derive(Debug, Clone, Copy)]
 pub struct InteractionResourcePolicy {
-    /// Simultaneously open controllers in this frontend instance.
+    /// Simultaneous controllers in this frontend instance, counting submitted and cancelled
+    /// ones until they are destroyed.
     pub max_open: usize,
 }
 impl Default for InteractionResourcePolicy {

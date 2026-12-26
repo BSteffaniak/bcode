@@ -331,7 +331,8 @@ impl ProductExtensions {
     /// (`cli-describe/v1`).
     ///
     /// # Errors
-    /// Returns admission, compatibility or decoding failure.
+    /// Returns admission, compatibility or decoding failure, including for a component
+    /// without a CLI registration.
     pub async fn cli_descriptor(&self) -> PluginResult<Option<bcode_command::cli::CliDescriptor>> {
         use crate::cli_extension::describe_contract::client::DescribeEndpoint;
         let request = crate::cli_extension::request_frame::<DescribeEndpoint>(&())

@@ -341,6 +341,9 @@ impl crate::ProductHostBridge for SharedProductHostBridge {
 
 /// Structured-output CLI author entrypoint. Parsing stays at the author-local
 /// boundary; only argv and product result data cross the extension contract.
+///
+/// An outcome that has a host action must have no output and a zero exit code, or it is
+/// rejected.
 pub type PortableCliInvoke = fn(
     clap::ArgMatches,
 ) -> std::pin::Pin<
@@ -445,6 +448,8 @@ impl ProductRegistrations {
         self
     }
     /// Attach the handler that returns output instead of printing to the process.
+    ///
+    /// It is ignored unless [`Self::with_cli`] also supplies the grammar.
     #[must_use]
     pub const fn with_portable_cli(mut self, invoke: PortableCliInvoke) -> Self {
         self.portable_cli = Some(invoke);

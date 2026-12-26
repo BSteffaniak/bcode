@@ -39,7 +39,8 @@ pub use bpdl::workspace_access::WorkspaceResourceRequest;
 /// returns the authorized parent root and basename only after evaluating read policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalResourceRequest {
-    /// Exact absolute resource path; traversal and ambiguous components are rejected.
+    /// Exact absolute resource path; traversal is rejected, but interior `.` components and
+    /// repeated or trailing separators are not detected.
     pub path: PathBuf,
 }
 

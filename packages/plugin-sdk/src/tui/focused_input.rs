@@ -129,7 +129,8 @@ fn next_lifetime() -> Option<u64> {
 }
 
 impl FocusedTextFieldAdapter {
-    /// Create an independently fenced field lifetime. Counter exhaustion disables it.
+    /// Create an independently fenced field lifetime. A blank ID or counter exhaustion
+    /// disables it.
     #[must_use]
     pub fn new(owner_id: impl Into<String>, field_id: impl Into<String>) -> Self {
         let lifetime = next_lifetime();
@@ -196,6 +197,8 @@ impl FocusedTextFieldAdapter {
 
     /// Record measured, visibly presented geometry for the exact observed buffer.
     /// This never grants eligibility; call `observe` for current owner policy first.
+    /// Snapshots stay disabled unless both rectangles are nonempty and `anchor` lies within
+    /// `content_rect`.
     pub fn painted(&mut self, buffer: &TextEditBuffer, content_rect: Rect, anchor: Rect) {
         self.observe(buffer, self.eligible);
         self.content_rect = content_rect;

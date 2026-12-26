@@ -99,6 +99,9 @@ impl NotificationFeed {
     }
 
     /// Record that the named scopes changed, in the interface's own scope vocabulary.
+    ///
+    /// An invalid scope, or more than [`MAX_NOTIFICATION_SCOPES`] distinct ones, records that
+    /// anything may have changed.
     pub fn notify<I, S>(&self, scopes: I)
     where
         I: IntoIterator<Item = S>,

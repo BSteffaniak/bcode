@@ -271,6 +271,8 @@ impl PluginInteractionRegistry {
     }
 
     /// Register a typed interaction with the default JSON adapter.
+    ///
+    /// Like [`Self::register_factory`], this does not report a blank or duplicate kind.
     pub fn register_interaction<T>(&mut self)
     where
         T: PluginInteraction,

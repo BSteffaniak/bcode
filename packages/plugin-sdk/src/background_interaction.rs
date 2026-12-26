@@ -29,7 +29,7 @@ pub use bpdl::background_interaction_host::{
     Interaction, OpenInteractions, OpenRequest, Withdrawal,
 };
 
-/// Largest interaction identifier, in bytes.
+/// Largest interaction identifier or schema name, in bytes.
 pub const MAX_ID_BYTES: usize = 256;
 /// Largest title, in bytes.
 pub const MAX_TITLE_BYTES: usize = 1024;
@@ -41,7 +41,8 @@ pub const UNSUPPORTED: &str = "unsupported";
 pub const NO_COMPATIBLE_CONSUMER: &str = "no_compatible_consumer";
 
 impl OpenRequest {
-    /// Whether every field is nonempty and within its bounds.
+    /// Whether `id`, `schema` and `title` are nonblank and within their bounds and
+    /// `schema_version` is nonzero. `payload` is not checked.
     #[must_use]
     pub fn is_bounded(&self) -> bool {
         let text = |value: &str, limit: usize| !value.trim().is_empty() && value.len() <= limit;

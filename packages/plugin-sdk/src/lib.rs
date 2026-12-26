@@ -162,6 +162,8 @@ impl Default for ServiceCancellation {
 
 impl ServiceCancellation {
     /// Create cancellation state from a shared flag.
+    ///
+    /// Storing into the flag directly wakes no waiter; use [`Self::cancel`] for that.
     #[must_use]
     pub fn new(cancelled: Arc<AtomicBool>) -> Self {
         Self {
@@ -504,6 +506,8 @@ impl ServiceEventEmitter {
     /// This is the low-level escape hatch for advanced service event schemas. Tool execution
     /// progress should normally use [`TransientProgressPublisher`], which fixes transient
     /// persistence and progress placement while enforcing host limits.
+    ///
+    /// Failures are discarded; use [`Self::try_emit`] to learn of them.
     pub fn emit(&self, payload: &[u8]) {
         // Compatibility entrypoint cannot expose sink rejection. New callers
         // and publishers use try_emit so rejected commits do not advance state.
@@ -1297,6 +1301,7 @@ pub enum ServiceBridgeRequest {
     /// Wait for the next unsolicited invocation input.
     ReceiveInput {
         invocation_id: String,
+        /// `None` waits without a timeout.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
@@ -2621,7 +2626,8 @@ pub struct StaticCliRegistration {
     /// defers daemon startup; it does not grant execution authority or promise that a
     /// returned host action will never need a daemon later.
     pub requires_daemon: fn(&clap::ArgMatches) -> bool,
-    /// Invoke the plugin command using matches from the composed root parser.
+    /// Invoke the plugin command with the matches of its top-level command, as parsed by the
+    /// composed root parser.
     pub invoke: fn(clap::ArgMatches) -> StaticCliFuture,
     /// Invoke the plugin command under the launch's execution mode
     /// (`--dangerously-bypass-all-permissions` or `--disable-all-tools`), for commands that
