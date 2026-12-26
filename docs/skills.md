@@ -342,8 +342,9 @@ Flow:
 2. Inject a bounded metadata catalog into dynamic system context when enabled.
 3. Match or list summaries without reading large bodies.
 4. Lazy-load full instructions only when a skill is activated or described.
-5. Inject only active/invoked skill contexts into model turns.
-6. Enforce `max_context_bytes` for active skill context when explicitly configured.
+5. Inject only the context of the skill a turn invokes. The instructions of a skill that is merely
+   active reach clients, not the model.
+6. Enforce `max_context_bytes` for skill context when explicitly configured.
 7. Include provenance in injected context and session events.
 
 * Invoked skill turns capture provider-neutral execution options at admission time. A model-only
@@ -351,6 +352,36 @@ Flow:
   `thinking_effort` overrides the invocation effort for that turn. Preferred-model eligibility is
   based on model-selection provenance; changing only reasoning settings does not make the model an
   explicit user selection.
+
+## Active skills and tool rules
+
+A skill activated in a session stays active until it is deactivated, for every client and across
+daemon restarts. See [Session persistence](session-persistence-architecture.md#active-skills).
+
+Repository skills are discovered in the session's working directory, whichever client prompts and
+wherever the daemon runs.
+
+While a skill with tool rules is active, each tool call is judged against them. The tools a skill
+names resolve through the aliases and capabilities the owning plugins report, which are loaded once
+per tool catalog revision. Rules fail closed:
+
+* A call is denied when the active skills cannot be read, or when one of them cannot be loaded, for
+  example because its file is missing or malformed. The reason names the skill. Restore it or
+  deactivate it to go on.
+* When a skill names tools and a plugin does not list or identify its tools in time, a call that the
+  rules do not deny asks, and the question names the plugin. The answer applies to that call only: it
+  is not remembered, and remembered decisions do not apply. The plugin is asked again after 30
+  seconds.
+
+Disabling a skill in the configuration, or turning skills off, keeps it from being activated anew. A
+session where it is already active keeps its tool rules and required model until it is deactivated
+there, and the reason of a denial says so. The active-skills list shows such a skill, and one that
+cannot be loaded, as unavailable.
+
+While an active skill requires a model, or cannot be loaded, the session's model cannot be changed
+unless `required_override` allows it. The model to return to is held in memory: when the daemon
+restarts before the skill is deactivated, the session stays on the required model, at its price,
+until another one is selected.
 
 ## Session events and TUI visibility
 
@@ -370,7 +401,7 @@ Skills are prompt/context packs by default, not privileged executables.
 
 Rules:
 
-* Skill permission metadata is advisory only.
+* The permission metadata of an active skill restricts tool calls (see [Active skills and tool rules](#active-skills-and-tool-rules)). It never grants a call that agent policy does not.
 * Filesystem and shell actions still go through existing tools and agent policy.
 * Skill scripts are inert resources until explicitly invoked.
 * Script execution, if added, must use a dedicated permission category such as `skill.script.execute` and should ask by default.

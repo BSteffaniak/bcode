@@ -326,7 +326,7 @@ pub struct SkillContextRequest {
     pub max_bytes: Option<usize>,
 }
 
-/// Skill context for model prompt injection.
+/// Skill context for model prompt injection, or an active skill whose context is unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillContextResponse {
     pub skill_id: SkillId,
@@ -338,6 +338,10 @@ pub struct SkillContextResponse {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_policy: Option<SkillModelPolicy>,
+    /// Why an active skill has no `context`: it cannot be loaded, or the configuration disables
+    /// it. It still applies to the session until it is deactivated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 /// Skill activation mode.

@@ -200,7 +200,6 @@ pub async fn attach(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     record_history_access(state, session_id).await;
     state.complete_session_namespace_attach(session_id).await;
-    super::restore_active_skills_from_history(&attachment.history, state, session_id).await;
     Ok(attachment)
 }
 
@@ -1869,13 +1868,6 @@ pub async fn activate_skill(
         code: error.code,
         message: error.message,
     })?;
-    state
-        .active_skills
-        .lock()
-        .await
-        .entry(session_id)
-        .or_default()
-        .insert(skill_id.clone());
     let event = state
         .sessions
         .append_event(
@@ -1896,7 +1888,7 @@ pub async fn activate_skill(
 pub async fn active_skills(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
-) -> Vec<bcode_skill_models::SkillContextResponse> {
+) -> Result<Vec<bcode_skill_models::SkillContextResponse>, bcode_session::SessionError> {
     super::active_skill_contexts(state, session_id).await
 }
 
@@ -1906,9 +1898,6 @@ pub async fn deactivate_skill(
     session_id: bcode_session_models::SessionId,
     skill_id: bcode_skill_models::SkillId,
 ) -> Result<(), super::ServerError> {
-    if let Some(skills) = state.active_skills.lock().await.get_mut(&session_id) {
-        skills.remove(&skill_id);
-    }
     super::restore_skill_model_override(state, session_id, &skill_id).await?;
     let event = state
         .sessions
@@ -1949,8 +1938,20 @@ pub enum SetModelError {
     #[error("{0}")]
     AccountBusy(String),
     /// An active skill requires retaining its model selection.
-    #[error("skill {0} declares a required model; deactivate it before changing the session model")]
-    SkillRequiredModelActive(String),
+    #[error(
+        "skill {skill} declares a required model; deactivate it before changing the session model"
+    )]
+    SkillRequiredModelActive {
+        /// The active skill.
+        skill: String,
+        /// Whether the configuration disables it, which does not end it in this session.
+        disabled: bool,
+    },
+    /// An active skill cannot be loaded, so whether it requires a model is unknown.
+    #[error(
+        "active skill {0} could not be loaded; restore it or deactivate it before changing the session model"
+    )]
+    ActiveSkillUnavailable(String),
     /// The selection names no provider and none can be resolved for it.
     #[error("no model provider could be resolved for this model; select a provider explicitly")]
     ProviderUnresolved,
@@ -2003,13 +2004,25 @@ async fn check_model_override(
     session_id: bcode_session_models::SessionId,
     config: &bcode_config::BcodeConfig,
 ) -> Result<(), SetModelError> {
-    if let Some(blocking_skill_id) = super::required_model_active_skill(state, session_id).await
-        && super::required_model_override_behavior(&config.skills.model_policy, &blocking_skill_id)
-            == bcode_config::SkillRequiredModelOverride::Deny
-    {
-        return Err(SetModelError::SkillRequiredModelActive(
-            blocking_skill_id.to_string(),
-        ));
+    for skill in super::session_skills::active_skills(state, session_id).await? {
+        if super::required_model_override_behavior(&config.skills.model_policy, &skill.id)
+            != bcode_config::SkillRequiredModelOverride::Deny
+        {
+            continue;
+        }
+        match skill.definition {
+            Err(error) => {
+                tracing::warn!(%session_id, skill = %skill.id, %error, "active skill is unavailable");
+                return Err(SetModelError::ActiveSkillUnavailable(skill.id.to_string()));
+            }
+            Ok(definition) if definition.manifest.model_policy.required.is_some() => {
+                return Err(SetModelError::SkillRequiredModelActive {
+                    skill: skill.id.to_string(),
+                    disabled: skill.disabled,
+                });
+            }
+            Ok(_) => {}
+        }
     }
     Ok(())
 }

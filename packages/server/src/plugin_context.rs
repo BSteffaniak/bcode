@@ -1067,24 +1067,15 @@ async fn authorize_resource_path(
 }
 
 async fn recursive_skills_unrestricted(state: &ServerState, session: SessionId) -> bool {
-    let ids = state
-        .active_skills
-        .lock()
+    super::session_skills::active_skills(state, session)
         .await
-        .get(&session)
-        .cloned()
-        .unwrap_or_default();
-    if ids.is_empty() {
-        return true;
-    }
-    let Some(registry) = state.session_skills(session).await else {
-        return false;
-    };
-    ids.iter().all(|id| {
-        registry
-            .describe(id)
-            .is_ok_and(|manifest| skill_has_no_resource_restrictions(&manifest.permission_policy))
-    })
+        .is_ok_and(|skills| {
+            skills.iter().all(|skill| {
+                skill.definition.as_ref().is_ok_and(|definition| {
+                    skill_has_no_resource_restrictions(&definition.manifest.permission_policy)
+                })
+            })
+        })
 }
 
 fn skill_has_no_resource_restrictions(policy: &bcode_skill_models::SkillPermissionPolicy) -> bool {

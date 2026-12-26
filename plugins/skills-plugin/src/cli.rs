@@ -355,6 +355,13 @@ async fn active_skills(session_id: SessionId, json: bool) -> Result<(), CliError
         return Ok(());
     }
     for skill in skills {
+        if let Some(reason) = skill.unavailable {
+            println!(
+                "{}\t{}\tunavailable: {reason}",
+                skill.skill_id, skill.source.label
+            );
+            continue;
+        }
         let policy = skill_model_policy_summary(
             skill
                 .model_policy

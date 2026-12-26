@@ -63,6 +63,11 @@ impl Snapshot {
         snapshot
     }
 
+    /// Whether both snapshots list the tools of the same loaded plugins.
+    pub(super) fn same_runtime(&self, other: &Self) -> bool {
+        self.runtime == other.runtime
+    }
+
     pub(super) fn failure(&self) -> Option<PreparationFailure> {
         if self
             .failures
@@ -222,8 +227,7 @@ impl ToolCatalogCache {
             .map(|generation| (generation.revision, Arc::clone(&generation.snapshot)))
     }
 
-    /// Presentation must never start plugin work or wait behind discovery.
-    #[cfg(test)]
+    /// The published snapshot, without starting plugin work or waiting behind discovery.
     pub(super) fn peek(&self, runtime: &bcode_plugin::PluginRuntimeHost) -> Option<Arc<Snapshot>> {
         self.current(runtime).map(|(_, snapshot)| snapshot)
     }

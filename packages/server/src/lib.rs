@@ -18,6 +18,8 @@ mod atlas_permission_tests;
 
 mod account_lifecycle;
 pub(crate) mod account_routing;
+#[cfg(all(test, unix))]
+mod active_skills_tests;
 pub(crate) mod artifact_operations;
 mod auxiliary_generation;
 mod background_interactions;
@@ -146,7 +148,9 @@ mod prompt_contributions;
 mod session_notifications;
 mod session_operations;
 mod session_search_operations;
+mod session_skills;
 mod settled_turn_observers;
+mod skill_tool_policy;
 #[cfg(test)]
 mod steering_compatibility_tests;
 pub mod storage_maintenance;
@@ -179,6 +183,12 @@ use bcode_skill_models::application::SkillApplication as _;
 use bcode_worktree_models::application::WorktreeApplication as _;
 
 use judgement::invoke_judgement_model;
+use skill_tool_policy::{
+    evaluate_active_skill_tool_policy_with_metadata, judge_active_skill_tool_call,
+    skill_tool_decision_key,
+};
+#[cfg(test)]
+use skill_tool_policy::{skill_tool_decision_key_for_working_directory, skill_tool_policy_target};
 mod credential_grants;
 mod model_host_operations;
 use model_request_target::{ModelRequestTargetInput, resolve_model_request_target};
@@ -255,13 +265,11 @@ use bcode_session_models::{ExecutionSessionProvenance, PermissionSummary};
 use bcode_session_models::{SessionCatalogSourceStatus, SessionCatalogStatus};
 use bcode_skill::{
     SkillPromptCatalogMode, SkillPromptCatalogOptions, SkillRegistry, SkillRegistryOptions,
-    anchor_skill_source_roots, evaluate_skill_tool_call, format_skill_catalog_for_prompt,
-    resolve_skill_permission_policy, skill_source_roots_from_config,
+    anchor_skill_source_roots, format_skill_catalog_for_prompt, skill_source_roots_from_config,
 };
 use bcode_skill_models::{
     SkillContextResponse, SkillDiagnosticSeverity, SkillId, SkillModelRequest, SkillSource,
-    SkillToolDecision, SkillToolDecisionKey, SkillToolDecisionScope, SkillToolPolicyOutcome,
-    SkillToolPolicyRequest, SkillToolPolicyTarget,
+    SkillToolDecision, SkillToolDecisionKey, SkillToolPolicyOutcome,
 };
 use bcode_tool::{
     PreparedToolInvocation, ToolArtifactWriteRequest, ToolArtifactWriteResolution,
@@ -457,6 +465,7 @@ pub struct ServerState {
         StdMutex<BTreeMap<SessionId, bcode_session_models::SessionCategorization>>,
     contextual_plugin_invocations: StdMutex<plugin_context::InvocationRegistry>,
     tool_catalog: tool_catalog::ToolCatalogCache,
+    skill_tool_targets: skill_tool_policy::ToolTargetCache,
     host_failures: host_failure_observers::HostFailureObservers,
     client_tools: client_tools::ClientToolRegistry,
     request_only_contexts: turn_context::RequestOnlyContexts,
@@ -508,7 +517,6 @@ pub struct ServerState {
     catalog_refresh_tasks: Mutex<JoinSet<()>>,
     search_status_tasks: Mutex<JoinSet<()>>,
     skills: Option<SkillRegistry>,
-    active_skills: Mutex<BTreeMap<SessionId, BTreeSet<SkillId>>>,
     turn_skills: Mutex<BTreeMap<(SessionId, u64), SkillTurnInvocation>>,
     session_runtimes: ActivityMutex<BTreeMap<SessionId, SessionRuntimeHandle>>,
     /// Retry times of queued input without a runnable context (see [`stalled_submissions`]).
@@ -1998,6 +2006,7 @@ impl ServerState {
             optional_context: StdMutex::new(BTreeMap::new()),
             advisory_categorizations: StdMutex::new(BTreeMap::new()),
             tool_catalog: tool_catalog::ToolCatalogCache::default(),
+            skill_tool_targets: skill_tool_policy::ToolTargetCache::default(),
             host_failures: host_failure_observers::HostFailureObservers::default(),
             client_tools: client_tools::ClientToolRegistry::default(),
             request_only_contexts: turn_context::RequestOnlyContexts::default(),
@@ -2047,7 +2056,6 @@ impl ServerState {
             catalog_refresh_tasks: Mutex::new(JoinSet::new()),
             search_status_tasks: Mutex::new(JoinSet::new()),
             skills: init.skills,
-            active_skills: Mutex::default(),
             turn_skills: Mutex::default(),
             session_runtimes: ActivityMutex::observed(BTreeMap::new(), activity_changes.clone()),
             stalled_submissions: stalled_submissions::StalledSubmissions::default(),
@@ -2547,16 +2555,14 @@ impl ServerState {
             .and_then(|context| context.effective_config_toml.as_deref())
             .and_then(|contents| bcode_config::decode_effective_config(contents).ok())
             .unwrap_or_else(|| self.startup_config.clone());
-        let workspace = if let Some(workspace) =
-            context.and_then(|context| context.working_directory.clone())
-        {
-            workspace
-        } else {
-            self.sessions
-                .session_working_directory(session_id)
-                .await
-                .unwrap_or_else(|_| PathBuf::from("."))
-        };
+        // The client's own directory says nothing about the session's repository.
+        let workspace = self
+            .sessions
+            .session_working_directory(session_id)
+            .await
+            .ok()
+            .or_else(|| context.and_then(|context| context.working_directory.clone()))
+            .unwrap_or_else(|| PathBuf::from("."));
         let skills = build_skill_registry(&config, &workspace);
         self.optional_judgement.invalidate();
         let mut external = self.session_external_configs.lock().await;
@@ -2588,14 +2594,29 @@ impl ServerState {
         config
     }
 
+    /// The skills offered in the session, or `None` when its configuration turns skills off.
+    ///
+    /// They are discovered on first use, so they do not depend on a prompt or on the directory
+    /// the daemon runs in.
     async fn session_skills(&self, session_id: SessionId) -> Option<SkillRegistry> {
+        let known = self.session_skills.lock().await.get(&session_id).cloned();
+        if let Some(skills) = known {
+            return skills;
+        }
+        let Ok(working_directory) = self.sessions.session_working_directory(session_id).await
+        else {
+            return self.skills.clone();
+        };
+        let skills =
+            session_skills::discover(self.session_config(session_id).await, working_directory)
+                .await;
+        // A prompt that set the session's configuration meanwhile has the newer skills.
         self.session_skills
             .lock()
             .await
-            .get(&session_id)
-            .cloned()
-            .flatten()
-            .or_else(|| self.skills.clone())
+            .entry(session_id)
+            .or_insert(skills)
+            .clone()
     }
 
     async fn session_config(&self, session_id: SessionId) -> bcode_config::BcodeConfig {
@@ -12285,12 +12306,6 @@ async fn finish_attach_session_projection_window_success(
     state
         .attach_client_session(context.client_id, session_id)
         .await;
-    let restore_started_at = Instant::now();
-    restore_active_skills_from_history(&attachment.history, state, session_id).await;
-    state.metrics.record_histogram(
-        "server.attach_projection_window.restore_active_skills_duration_ms",
-        elapsed_ms(restore_started_at),
-    );
     let compact_started_at = Instant::now();
     let compacted_history = compact_attach_history(attachment.history);
     state.metrics.record_histogram(
@@ -12389,12 +12404,6 @@ async fn finish_attach_session_recent_success(
     state
         .attach_client_session(context.client_id, session_id)
         .await;
-    let restore_started_at = Instant::now();
-    restore_active_skills_from_history(&attachment.history, state, session_id).await;
-    state.metrics.record_histogram(
-        "server.attach_recent.restore_active_skills_duration_ms",
-        elapsed_ms(restore_started_at),
-    );
     let compact_started_at = Instant::now();
     let compacted_history = compact_attach_history(attachment.history);
     state.metrics.record_histogram(
@@ -15399,7 +15408,21 @@ async fn process_skill_invocation_command(
         }
     }
 
-    let skill_model_policy_applied = !is_skill_active(state, permit.session_id(), &skill_id).await;
+    let active_skills = match state.sessions.active_skills(permit.session_id()).await {
+        Ok(active_skills) => active_skills,
+        Err(error) => {
+            append_skill_invocation_failed_event(
+                state,
+                permit.session_id(),
+                skill_id,
+                format!("failed to read active skills: {error}"),
+            )
+            .await;
+            set_runtime_phase(&phase, SessionRuntimePhase::Idle).await;
+            return;
+        }
+    };
+    let skill_model_policy_applied = !active_skills.contains(&skill_id);
     let skill_effort = if skill_model_policy_applied {
         match Box::pin(apply_skill_model_policy(
             state,
@@ -16627,15 +16650,6 @@ fn select_model_info(
         .cloned()
 }
 
-async fn is_skill_active(state: &ServerState, session_id: SessionId, skill_id: &SkillId) -> bool {
-    state
-        .active_skills
-        .lock()
-        .await
-        .get(&session_id)
-        .is_some_and(|skills| skills.contains(skill_id))
-}
-
 async fn append_skill_invocation_failed_event(
     state: &ServerState,
     session_id: SessionId,
@@ -16656,23 +16670,6 @@ async fn append_skill_invocation_failed_event(
     {
         publish_session_event(state, &event).await;
     }
-}
-
-async fn required_model_active_skill(
-    state: &ServerState,
-    session_id: SessionId,
-) -> Option<SkillId> {
-    let registry = state.skills.as_ref()?;
-    let active_skill_ids = state.active_skills.lock().await.get(&session_id)?.clone();
-    for skill_id in active_skill_ids {
-        if registry
-            .describe(&skill_id)
-            .is_ok_and(|manifest| manifest.model_policy.required.is_some())
-        {
-            return Some(skill_id);
-        }
-    }
-    None
 }
 
 async fn apply_skill_model_policy(
@@ -30944,21 +30941,21 @@ fn pinned_tool_producer(
         .producer_for_runtime(&state.plugins, name)
 }
 
+fn tool_preparation_timeout(state: &ServerState) -> Duration {
+    Duration::from_millis(
+        state
+            .startup_config
+            .tools
+            .execution
+            .preparation_timeout_ms
+            .max(1),
+    )
+}
+
 async fn collect_server_tool_catalog(state: &ServerState) -> Result<UnifiedToolCatalog, String> {
     let snapshot = state
         .tool_catalog
-        .get(
-            &state.plugins,
-            false,
-            Duration::from_millis(
-                state
-                    .startup_config
-                    .tools
-                    .execution
-                    .preparation_timeout_ms
-                    .max(1),
-            ),
-        )
+        .get(&state.plugins, false, tool_preparation_timeout(state))
         .await;
     if !snapshot.failures.is_empty() {
         return Err("tool catalog discovery incomplete".to_owned());
@@ -30976,6 +30973,7 @@ async fn registered_server_tool(
         .ok_or_else(|| format!("tool not found: {tool_name}"))
 }
 
+#[cfg(test)]
 async fn prepare_registered_server_tool(
     state: &ServerState,
     session_id: SessionId,
@@ -31219,13 +31217,14 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             },
         )
         .await;
-        let skill_decision = evaluate_active_skill_tool_policy_with_metadata(
+        let skill_judgement = judge_active_skill_tool_call(
             self.state,
             self.session_id,
             &request.call.name,
             &policy_metadata,
         )
         .await;
+        let skill_decision = skill_judgement.outcome;
         append_trace_event(
             self.state,
             self.session_id,
@@ -31292,8 +31291,12 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         let should_ask = if agent_decision.decision == AgentDecision::Ask || always_ask {
             true
         } else if skill_requests_permission {
-            let key =
-                skill_tool_decision_key(self.state, self.session_id, &request.call.name).await;
+            // Without a key, no remembered decision applies and the answer is not remembered.
+            let key = if skill_judgement.rememberable {
+                skill_tool_decision_key(self.state, self.session_id, &request.call.name).await
+            } else {
+                None
+            };
             match key
                 .as_ref()
                 .and_then(interaction_operations::remembered_skill_tool_decision)
@@ -33223,10 +33226,10 @@ async fn admit_plugin_process(
                 state, session_id, &call.name, &metadata,
             )
             .await;
-            if matches!(skill, SkillToolPolicyOutcome::Deny { .. }) {
+            if let SkillToolPolicyOutcome::Deny { reason } = &skill {
                 return Ok(ToolInvocationServiceResolution::Failed {
                     code: "process_denied".into(),
-                    message: "active skill policy denied process execution".into(),
+                    message: format!("active skill policy denied process execution: {reason}"),
                 });
             }
             let must_ask = matches!(skill, SkillToolPolicyOutcome::Ask { .. });
@@ -34762,155 +34765,6 @@ async fn evaluate_agent_tool_policy_in(
 
 /// Why a call is refused when no agent policy could judge it and nobody can be asked.
 pub(crate) const POLICY_UNAVAILABLE: &str = "the agent's permission rules could not be evaluated";
-
-async fn skill_tool_decision_key(
-    state: &ServerState,
-    session_id: SessionId,
-    tool_name: &str,
-) -> Option<SkillToolDecisionKey> {
-    let skill_ids = state
-        .active_skills
-        .lock()
-        .await
-        .get(&session_id)
-        .cloned()
-        .unwrap_or_default();
-    if skill_ids.is_empty() {
-        return None;
-    }
-    let working_directory = state
-        .sessions
-        .session_working_directory(session_id)
-        .await
-        .ok()?;
-    Some(skill_tool_decision_key_for_working_directory(
-        skill_ids,
-        tool_name,
-        &working_directory,
-    ))
-}
-
-fn skill_tool_decision_key_for_working_directory(
-    skill_ids: BTreeSet<SkillId>,
-    tool_name: &str,
-    working_directory: &Path,
-) -> SkillToolDecisionKey {
-    SkillToolDecisionKey {
-        skill_ids,
-        tool_name: tool_name.to_string(),
-        scope: SkillToolDecisionScope::Workspace {
-            workspace_id: workspace_identity(working_directory),
-        },
-    }
-}
-
-fn workspace_identity(working_directory: &Path) -> String {
-    git_root_for_path(working_directory)
-        .or_else(|| working_directory.canonicalize().ok())
-        .unwrap_or_else(|| working_directory.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn git_root_for_path(path: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    let root = stdout.trim();
-    if root.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(root))
-    }
-}
-
-fn skill_tool_policy_target(
-    tool_name: impl Into<String>,
-    metadata: ToolPolicyAuthorizationMetadata,
-) -> SkillToolPolicyTarget {
-    SkillToolPolicyTarget {
-        name: tool_name.into(),
-        aliases: metadata.aliases,
-        compatibility_aliases: metadata.compatibility_aliases,
-        capabilities: metadata.capabilities,
-        permission_category: metadata.permission_category,
-    }
-}
-
-async fn owner_prepared_skill_tool_targets(
-    state: &ServerState,
-    session_id: SessionId,
-) -> Vec<SkillToolPolicyTarget> {
-    let Ok(catalog) = collect_server_tool_catalog(state).await else {
-        return Vec::new();
-    };
-    let cancel_state = TurnCancelState::default();
-    let mut targets = Vec::new();
-    for tool in catalog.tools() {
-        let tool_name = tool.definition.name.clone();
-        let call = bcode_model::ToolCall {
-            id: format!("skill-catalog-{tool_name}"),
-            name: tool_name.clone(),
-            arguments: serde_json::Value::Null,
-        };
-        let preparation =
-            prepare_registered_server_tool(state, session_id, tool, &call, &cancel_state).await;
-        let metadata = preparation.and_then(|preparation| {
-            tool_policy_authorization_metadata(&preparation.authorization, &tool_name)
-        });
-        match metadata {
-            Ok(metadata) => targets.push(skill_tool_policy_target(tool_name, metadata)),
-            Err(error) => tracing::warn!(
-                tool_name,
-                %error,
-                "failed to prepare owner policy identity for skill catalog"
-            ),
-        }
-    }
-    targets
-}
-
-async fn evaluate_active_skill_tool_policy_with_metadata(
-    state: &ServerState,
-    session_id: SessionId,
-    tool_name: &str,
-    metadata: &ToolPolicyAuthorizationMetadata,
-) -> SkillToolPolicyOutcome {
-    let Some(registry) = &state.skills else {
-        return SkillToolPolicyOutcome::NoOpinion;
-    };
-    let skill_ids = state
-        .active_skills
-        .lock()
-        .await
-        .get(&session_id)
-        .cloned()
-        .unwrap_or_default();
-    if skill_ids.is_empty() {
-        return SkillToolPolicyOutcome::NoOpinion;
-    }
-    let available_tools = owner_prepared_skill_tool_targets(state, session_id).await;
-    let active_policies = skill_ids
-        .into_iter()
-        .filter_map(|skill_id| registry.describe(&skill_id).ok())
-        .map(|manifest| {
-            resolve_skill_permission_policy(&manifest.permission_policy, &available_tools)
-        })
-        .collect();
-    let target = skill_tool_policy_target(tool_name, metadata.clone());
-    evaluate_skill_tool_call(&SkillToolPolicyRequest {
-        tool: target,
-        active_policies,
-    })
-}
 
 const fn skill_tool_policy_decision_name(outcome: &SkillToolPolicyOutcome) -> &'static str {
     match outcome {
@@ -38592,35 +38446,6 @@ fn skill_prompt_options_from_config(
     }
 }
 
-fn rebuild_active_skills_from_history(
-    events: &[bcode_session_models::SessionEvent],
-) -> BTreeSet<SkillId> {
-    let mut active = BTreeSet::new();
-    for event in events {
-        match &event.kind {
-            SessionEventKind::SkillActivated { skill_id, .. } => {
-                active.insert(skill_id.clone());
-            }
-            SessionEventKind::SkillDeactivated { skill_id, .. } => {
-                active.remove(skill_id);
-            }
-            _ => {}
-        }
-    }
-    active
-}
-
-async fn restore_active_skills_from_history(
-    events: &[bcode_session_models::SessionEvent],
-    state: &ServerState,
-    session_id: SessionId,
-) {
-    let active = rebuild_active_skills_from_history(events);
-    if !active.is_empty() {
-        state.active_skills.lock().await.insert(session_id, active);
-    }
-}
-
 const fn add_plugin_skills(_registry: &mut SkillRegistry) {
     // Plugin-provided skills use the same `bcode.skill/v1` contract types as folder skills.
     // Provider invocation routing is intentionally kept out of the folder registry; once a
@@ -38640,13 +38465,9 @@ async fn suggest_skills_for_prompt(
         return;
     };
     let lower_text = text.to_lowercase();
-    let active = state
-        .active_skills
-        .lock()
-        .await
-        .get(&session_id)
-        .cloned()
-        .unwrap_or_default();
+    let Ok(active) = state.sessions.active_skills(session_id).await else {
+        return;
+    };
     for skill in registry.list().skills {
         if active.contains(&skill.id) {
             continue;
@@ -38743,68 +38564,78 @@ async fn turn_skill_contexts(
         bytes_loaded,
         truncated,
         model_policy,
+        unavailable: None,
     }]
 }
 
 async fn active_skill_contexts(
     state: &ServerState,
     session_id: SessionId,
-) -> Vec<SkillContextResponse> {
-    let Some(registry) = state.session_skills(session_id).await else {
-        return Vec::new();
-    };
-    let skill_ids = state
-        .active_skills
-        .lock()
-        .await
-        .get(&session_id)
-        .cloned()
-        .unwrap_or_default();
+) -> Result<Vec<SkillContextResponse>, bcode_session::SessionError> {
+    let skills = session_skills::active_skills(state, session_id).await?;
     let per_skill_budget = state
         .session_config(session_id)
         .await
         .skills
         .max_context_bytes
         .map(std::num::NonZeroUsize::get)
-        .and_then(|budget| budget.checked_div(skill_ids.len().max(1)));
-    let mut contexts = Vec::new();
-    for skill_id in skill_ids {
-        let Some(summary) = registry.summary(&skill_id) else {
-            continue;
-        };
-        let context = match registry.context(&skill_id, per_skill_budget) {
-            Ok(context) => context,
-            Err(error) => {
-                let _ = state
-                    .sessions
-                    .append_event(
-                        session_id,
-                        SessionEventKind::SkillInvocationFailed {
-                            skill_id,
-                            error: error.to_string(),
-                            failed_at_ms: current_time_ms(),
-                        },
-                    )
-                    .await;
-                continue;
-            }
-        };
-        let bytes_loaded = context.len();
-        let truncated = per_skill_budget.is_some_and(|budget| bytes_loaded >= budget);
-        let model_policy = registry
-            .describe(&skill_id)
-            .ok()
-            .map(|manifest| manifest.model_policy);
-        contexts.push(SkillContextResponse {
-            skill_id,
-            context,
-            source: summary.source.clone(),
-            bytes_loaded,
-            truncated,
-            model_policy,
-        });
+        .and_then(|budget| budget.checked_div(skills.len().max(1)));
+    Ok(skills
+        .into_iter()
+        .map(|skill| active_skill_context(skill, per_skill_budget))
+        .collect())
+}
+
+fn active_skill_context(
+    skill: session_skills::ActiveSkill,
+    budget: Option<usize>,
+) -> SkillContextResponse {
+    let skill_id = skill.id;
+    let (source, model_policy, context) = match skill.definition {
+        Ok(definition) => {
+            let context = if skill.disabled {
+                Err(
+                    "the configuration disables it; its rules apply until it is deactivated"
+                        .to_owned(),
+                )
+            } else {
+                definition
+                    .registry
+                    .context(&skill_id, budget)
+                    .map_err(|error| error.to_string())
+            };
+            let manifest = definition.manifest;
+            (
+                manifest.summary.source,
+                Some(manifest.model_policy),
+                context,
+            )
+        }
+        Err(error) => (
+            SkillSource {
+                kind: bcode_skill_models::SkillSourceKind::Configured,
+                label: "unknown".to_owned(),
+                path: None,
+                precedence: u16::MAX,
+            },
+            None,
+            Err(error),
+        ),
+    };
+    let (context, unavailable) = match context {
+        Ok(context) => (context, None),
+        Err(reason) => (String::new(), Some(reason)),
+    };
+    let bytes_loaded = context.len();
+    SkillContextResponse {
+        skill_id,
+        truncated: budget.is_some_and(|budget| bytes_loaded >= budget),
+        context,
+        source,
+        bytes_loaded,
+        model_policy,
+        unavailable,
     }
-    contexts
 }
 
 fn provider_state_path(state_root: &Path) -> PathBuf {
@@ -46495,8 +46326,8 @@ library = "test"
         );
     }
 
-    #[test]
-    fn skill_tool_decision_key_uses_sorted_skills_and_git_root_workspace() {
+    #[tokio::test]
+    async fn skill_tool_decision_key_uses_sorted_skills_and_git_root_workspace() {
         let temp = tempfile::tempdir().expect("temp dir");
         shell_git(&["init"], temp.path());
         let nested = temp.path().join("src");
@@ -46506,12 +46337,14 @@ library = "test"
         let key = skill_tool_decision_key_for_working_directory(
             skill_ids.clone(),
             "filesystem_read",
-            &nested,
-        );
+            nested,
+        )
+        .await;
 
         assert_eq!(key.skill_ids, skill_ids);
         assert_eq!(key.tool_name, "filesystem_read");
-        let SkillToolDecisionScope::Workspace { workspace_id } = key.scope else {
+        let bcode_skill_models::SkillToolDecisionScope::Workspace { workspace_id } = key.scope
+        else {
             panic!("expected workspace-scoped decision");
         };
         assert_eq!(
@@ -54536,7 +54369,9 @@ library = "test"
             Err(session_operations::DescribeSkillError::Disabled)
         ));
         assert_eq!(
-            session_operations::active_skills(&state, session.id).await,
+            session_operations::active_skills(&state, session.id)
+                .await
+                .expect("active skills"),
             [] as [bcode_skill_models::SkillContextResponse; 0]
         );
         assert!(matches!(
@@ -74746,6 +74581,7 @@ library = "libbcode_shell_plugin.dylib"
                 },
                 truncated: false,
                 model_policy: None,
+                unavailable: None,
             }],
             ..bcode_session_models::TurnExecutionOptions::default()
         };

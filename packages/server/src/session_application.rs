@@ -150,7 +150,14 @@ impl<'a> SessionApplicationHandle<'a> {
                 session_operations::SetModelError::ExternalConnection(error) => {
                     failure("external_connection_unavailable", &error.to_string())
                 }
-                session_operations::SetModelError::SkillRequiredModelActive(_) => failure(
+                error @ session_operations::SetModelError::ActiveSkillUnavailable(_) => {
+                    failure("active_skill_unavailable", &error.to_string())
+                }
+                session_operations::SetModelError::SkillRequiredModelActive { disabled: true, .. } => failure(
+                    "skill_required_model_active",
+                    "an active skill declares a required model; the configuration disables the skill, but it applies until you deactivate it in this session",
+                ),
+                session_operations::SetModelError::SkillRequiredModelActive { .. } => failure(
                     "skill_required_model_active",
                     "an active skill declares a required model; deactivate it before changing the session model",
                 ),
@@ -1204,7 +1211,9 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         session_id: SessionId,
     ) -> Result<Vec<bcode_skill_models::SkillContextResponse>, SessionApplicationFailure> {
         self.selected_location(session_id).await?;
-        Ok(session_operations::active_skills(self.state, session_id).await)
+        session_operations::active_skills(self.state, session_id)
+            .await
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn session_derivation_snapshot(

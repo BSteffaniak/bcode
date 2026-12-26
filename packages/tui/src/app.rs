@@ -6842,6 +6842,7 @@ mod tests {
             bytes_loaded: 0,
             truncated: false,
             model_policy: None,
+            unavailable: None,
         }]);
 
         assert_eq!(app.active_skill_count(), 1);

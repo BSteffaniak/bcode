@@ -15686,7 +15686,10 @@ async fn list_active_skills(session_id: SessionId, json: bool) -> Result<(), Cli
         print_json(&skills)
     } else {
         for skill in skills {
-            println!("{}", skill.skill_id);
+            match skill.unavailable {
+                Some(reason) => println!("{}\tunavailable: {reason}", skill.skill_id),
+                None => println!("{}", skill.skill_id),
+            }
         }
         Ok(())
     }

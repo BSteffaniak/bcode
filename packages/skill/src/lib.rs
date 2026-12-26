@@ -111,8 +111,8 @@ impl SkillSourceRoot {
 
 /// Resolve repository-relative skill roots against one canonical workspace.
 ///
-/// Only relative roots of kind [`SkillSourceKind::Repository`] are joined to `workspace`. All others
-/// are returned unchanged, including relative [`SkillSourceKind::Compatibility`] roots.
+/// Relative roots of kind [`SkillSourceKind::Repository`] and [`SkillSourceKind::Compatibility`]
+/// are joined to `workspace`. All others are returned unchanged.
 #[must_use]
 pub fn anchor_skill_source_roots(
     roots: &[SkillSourceRoot],
@@ -122,7 +122,11 @@ pub fn anchor_skill_source_roots(
         .iter()
         .cloned()
         .map(|mut root| {
-            if matches!(root.kind, SkillSourceKind::Repository) && root.path.is_relative() {
+            if matches!(
+                root.kind,
+                SkillSourceKind::Repository | SkillSourceKind::Compatibility
+            ) && root.path.is_relative()
+            {
                 root.path = workspace.join(root.path);
             }
             root
@@ -415,7 +419,24 @@ impl SkillRegistry {
     /// Returns an error when the skill is unknown, disabled, plugin-provided, too large,
     /// unreadable, or malformed.
     pub fn describe(&self, skill_id: &SkillId) -> Result<SkillManifest, SkillRegistryError> {
-        let entry = self.entry(skill_id)?;
+        self.entry(skill_id)?;
+        self.manifest(skill_id)
+    }
+
+    /// Load and parse a full skill manifest, even if the skill is disabled.
+    ///
+    /// Disabling a skill keeps it from being used anew. Where it is already active, its rules
+    /// still have to be known.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the skill is unknown, plugin-provided, too large, unreadable, or
+    /// malformed.
+    pub fn manifest(&self, skill_id: &SkillId) -> Result<SkillManifest, SkillRegistryError> {
+        let entry = self
+            .entries
+            .get(skill_id)
+            .ok_or_else(|| SkillError::UnknownSkill(skill_id.to_string()))?;
         if entry.path.as_os_str().is_empty() {
             return Err(SkillError::InvalidMetadata(
                 "plugin-provided skill context must be loaded through its provider".to_string(),
@@ -1502,10 +1523,17 @@ mod tests {
                 "configured",
                 20,
             ),
+            SkillSourceRoot::new(
+                ".claude/skills",
+                SkillSourceKind::Compatibility,
+                "claude",
+                30,
+            ),
         ];
         let anchored = anchor_skill_source_roots(&roots, workspace);
         assert_eq!(anchored[0].path, workspace.join(".bcode/skills"));
         assert_eq!(anchored[1].path, PathBuf::from("/configured/skills"));
+        assert_eq!(anchored[2].path, workspace.join(".claude/skills"));
     }
 
     #[test]
