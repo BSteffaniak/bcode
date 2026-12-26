@@ -8,6 +8,9 @@
 //! A plain session is killed mid-turn the same way: the next daemon ends the lost turn as
 //! interrupted on its own, without any client attaching to the session, and schedules it again.
 //!
+//! An agent asked for structured output answers it the hard way: text before a tool call, then an
+//! answer that is not JSON, then the right one in a correction round.
+//!
 //! The step comes from the shell plugin, which must be bundled and enabled for it to exist.
 //!
 //! No real model provider, account or network is used.
@@ -27,6 +30,7 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -49,6 +53,24 @@ needs = "build"
 prompt = "Review the build."
 input = "{'stdout': steps.build.output.stdout}"
 "#;
+
+const STRUCTURED: &str = r#"
+name = "summarize"
+output_from = "steps.summary.output"
+
+[[steps]]
+key = "summary"
+kind = "agent"
+prompt = "Summarize the change."
+
+[steps.response]
+type = "schema"
+schema = { type = "object", properties = { risky = { type = "boolean" } }, required = ["risky"] }
+"#;
+
+/// Held shared by the tests that kill a daemon, and alone by the others: recovering from a kill
+/// depends on time, so no further daemon may slow it down.
+static MACHINE: RwLock<()> = RwLock::new(());
 
 /// A daemon this test started; killed (SIGKILL) and reaped when dropped.
 struct Daemon(Child);
@@ -74,6 +96,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_settings("fake_turn_delay_ms = \"4000\"")
+    }
+
+    /// A workspace with the workflows, and a fake model configured by `settings` (TOML).
+    fn with_settings(settings: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let workspace = std::fs::canonicalize(root.path())
             .unwrap()
@@ -81,7 +108,8 @@ impl Fixture {
         let workflows = workspace.join(".bcode").join("workflows");
         std::fs::create_dir_all(&workflows).unwrap();
         std::fs::write(workflows.join("build-and-review.workflow.toml"), WORKFLOW).unwrap();
-        // The fake model answers each turn after a delay, long enough to kill the daemon
+        std::fs::write(workflows.join("summarize.workflow.toml"), STRUCTURED).unwrap();
+        // By default the fake model answers each turn after a delay, long enough to kill the daemon
         // while the agent's turn runs. Short leases let the next daemon take the run over
         // quickly.
         let config = std::fs::canonicalize(root.path())
@@ -89,7 +117,8 @@ impl Fixture {
             .join("bcode.toml");
         std::fs::write(
             &config,
-            r#"[plugins]
+            format!(
+                r#"[plugins]
 default = "none"
 enabled = [
     "bcode.workflow",
@@ -106,11 +135,12 @@ model_id = "fake-echo"
 mode = "off"
 
 [model.settings]
-fake_turn_delay_ms = "4000"
+{settings}
 
 [plugins.config."bcode.workflow"]
 lease_ttl_ms = 2000
-"#,
+"#
+            ),
         )
         .unwrap();
         Self {
@@ -312,6 +342,7 @@ fn prompts(fixture: &Fixture, session: &str) -> usize {
 
 #[test]
 fn a_workflow_survives_its_daemon_being_killed_mid_agent_turn() {
+    let _machine = MACHINE.read().unwrap_or_else(PoisonError::into_inner);
     let fixture = Fixture::new();
     let first = fixture.daemon("first");
 
@@ -381,6 +412,7 @@ fn collect_finished(value: &Value, found: &mut Vec<(String, String)>) {
 
 #[test]
 fn a_new_daemon_recovers_a_killed_daemons_turn_without_a_client() {
+    let _machine = MACHINE.read().unwrap_or_else(PoisonError::into_inner);
     let fixture = Fixture::new();
     let first = fixture.daemon("first");
     let session = fixture.json(&["session", "create", "orphan", "--json"])["id"]
@@ -443,4 +475,72 @@ fn a_new_daemon_recovers_a_killed_daemons_turn_without_a_client() {
         );
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Every response segment the session's turns ended with, oldest first.
+fn segments(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(object) => {
+            if let Some(text) = object
+                .get("positioned_assistant_response_segment")
+                .and_then(|segment| segment.get("text"))
+                .and_then(Value::as_str)
+            {
+                found.push(text.to_owned());
+            }
+            for field in object.values() {
+                segments(field, found);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                segments(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn a_structured_answer_is_read_past_earlier_text_and_a_correction() {
+    let _machine = MACHINE.write().unwrap_or_else(PoisonError::into_inner);
+    // The first request of the turn writes a sentence and calls a tool; the answer after it is
+    // malformed once, and the correction round gives the value.
+    let call = serde_json::json!({ "id": "call-1", "name": "workflow.context", "arguments": {} });
+    // The delay leaves time to read the running step's session. The script is selected by the
+    // step's prompt, so the round that corrects the answer does not run it again.
+    let script = serde_json::json!({ "Summarize the change.": [{ "steps": [
+        { "delay_ms": 3000, "event": { "type": "text_delta", "text": "I will look at the run first." } },
+        { "event": { "type": "tool_call_started", "call_id": "call-1", "name": "workflow.context" } },
+        { "event": { "type": "tool_call_finished", "call": call } },
+        { "event": { "type": "turn_finished", "stop_reason": "tool_call" } },
+    ] }] });
+    let fixture = Fixture::with_settings(&format!(
+        "fake_event_script_turns_by_prompt_marker = '{script}'\n\
+         fake_malformed_structured_output = \"once\"\n\
+         fake_structured_output_json = '{{\"risky\": true}}'"
+    ));
+    let _daemon = fixture.daemon("daemon");
+    let started = fixture.json(&["workflows", "run", "summarize", "--json"]);
+    let run = started["run_id"].as_str().expect("a run id").to_owned();
+    let running = fixture.inspect_until(&run, "its agent turn", |snapshot| {
+        child_session(snapshot, "summary").is_some() || status(snapshot) != "active"
+    });
+    let session = child_session(&running, "summary").expect("a session");
+    let done = fixture.inspect_until(&run, "its end", |snapshot| status(snapshot) != "active");
+    assert_eq!(status(&done), "completed", "{done:#}{}", fixture.logs());
+    assert_eq!(done["output"], serde_json::json!({ "risky": true }));
+
+    // The turn did hold the earlier texts.
+    let history = fixture.json(&["session", "history", &session, "--limit", "200", "--json"]);
+    let mut found = Vec::new();
+    segments(&history, &mut found);
+    assert!(found[0].contains("look at the run"), "{found:?}");
+    assert!(found.len() > 2, "{found:?}");
+    let last = found.last().expect("a final answer");
+    assert_eq!(
+        serde_json::from_str::<Value>(last).expect("JSON"),
+        done["output"]
+    );
+    assert_eq!(finished_turns(&fixture, &session).len(), 1, "one turn");
 }
