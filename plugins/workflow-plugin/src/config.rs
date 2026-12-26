@@ -83,7 +83,8 @@ pub const DEFAULT_MAX_WAIT_MS: u64 = 30 * 60 * 1000;
 #[serde(default, deny_unknown_fields)]
 pub struct ToolsConfig {
     /// How deeply agents may nest through `workflow.spawn`: an agent step's session may spawn
-    /// only while it has fewer agent ancestors (itself included) than this.
+    /// only while it has fewer agent ancestors (itself included) than this. Only its own run is
+    /// counted, so agents in a child run start over.
     pub max_spawn_depth: u32,
     /// Tasks one `workflow.spawn` call may add, counting each map element.
     pub max_spawn_tasks: usize,

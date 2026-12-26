@@ -115,8 +115,8 @@ pub fn workspace(context: &NativeServiceContext) -> Option<PathBuf> {
 }
 
 /// Answer a search for `request` from `host`'s catalog seen from `workspace` and its run
-/// list. An unavailable host answers with an error state, which leaves ordinary input
-/// untouched.
+/// list. Without a host the answer is an error state, which leaves ordinary input
+/// untouched; a catalog or run list that cannot be read offers nothing.
 pub async fn search(
     host: Option<&WorkflowHost>,
     workspace: Option<PathBuf>,

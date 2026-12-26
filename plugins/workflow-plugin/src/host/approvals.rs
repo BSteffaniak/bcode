@@ -1,5 +1,5 @@
 //! What a run's agents will likely ask a person about, read before the run is launched
-//! (`run.preview_approvals`).
+//! (`preview-approvals`).
 //!
 //! The definition's agent steps are read statically (scripts start agents a static read cannot
 //! see; they are previewed as the default agent), grouped by profile and tool allowlist, and the

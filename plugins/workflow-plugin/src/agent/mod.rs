@@ -84,6 +84,9 @@
 //! | `schema` | the structured value the turn produced |
 //! | `contribute` | the step input object with `field` set to the value the agent produced |
 //!
+//! `text` holds all the assistant text of the turn, including what preceded tool calls. With
+//! `contribute`, a step input that is not an object is dropped from the output.
+//!
 //! A turn that ends in error (other than a lost one, see above), or whose structured answer
 //! cannot be read, fails the step (`agent_failed`, or `agent_provider_unavailable` and
 //! `agent_idle_timeout` for the transient failures; `agent_output_invalid`); the error detail

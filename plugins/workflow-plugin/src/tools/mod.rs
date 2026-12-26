@@ -177,14 +177,15 @@ pub fn list() -> ToolList {
 ///
 /// # Errors
 ///
-/// * `invalid_request` when no tool has the name or the workspace context is malformed.
+/// * `invalid_preparation` when no tool has the name or the workspace context is malformed.
 pub fn prepare_call(
     request: &bcode_tool::ToolPreparationRequest,
 ) -> author::Result<bcode_tool::ToolPreparationResponse> {
     prepare_tool(request, definitions(), prepare).map_err(author::Error::from)
 }
 
-/// Run one call with `host`'s engine until `cancellation` is requested.
+/// Run one call with `host`'s engine until `cancellation` is requested. A preparation
+/// descriptor that cannot be read is treated as naming no session or working directory.
 pub async fn invoke(
     host: Option<&WorkflowHost>,
     request: ToolInvocationRequest,

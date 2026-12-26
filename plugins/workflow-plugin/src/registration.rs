@@ -101,7 +101,7 @@ impl Registrations {
     }
 
     /// Split into the registry, runtimes and trigger kinds an engine is built with, and the
-    /// diagnostics.
+    /// diagnostics. The templates and plugin services are dropped.
     #[must_use]
     pub fn into_parts(self) -> (TaskRegistry, ScriptRuntimes, TriggerKinds, Vec<Diagnostic>) {
         (

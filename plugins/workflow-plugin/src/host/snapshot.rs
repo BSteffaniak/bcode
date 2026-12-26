@@ -126,7 +126,8 @@ pub fn summary(run: &RunRecord, tasks: &[TaskRecord]) -> RunSummary {
     }
 }
 
-/// A run's list entry from its header alone, for runs whose tasks are not read.
+/// A run's list entry from its header alone, for runs whose tasks are not read: its open gate,
+/// failed task and blocked counts are zero.
 #[must_use]
 pub fn header_summary(run: &RunRecord) -> RunSummary {
     summary(run, &[])

@@ -1,8 +1,8 @@
 //! A glance at an agent step's child session for the inspector: what the session is doing
 //! and its latest messages, read from one bounded page of its history.
 //!
-//! The workflow UI cannot embed bcode's session view (it depends on no bcode crate), so the
-//! service answers with plain data ([`SessionGlance`]) that any host can show.
+//! The workflow UI cannot embed bcode's session view (it depends on no bcode session crate),
+//! so the service answers with plain data ([`SessionGlance`]) that any host can show.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;

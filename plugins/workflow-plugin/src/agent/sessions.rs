@@ -119,7 +119,8 @@ pub struct AgentTurnRequest {
 pub struct TurnResult {
     /// How it ended.
     pub outcome: TurnEnd,
-    /// The final assistant text; with a structured output, its JSON.
+    /// All of the turn's response segments joined by blank lines, not only its final reply;
+    /// without segments, its last assistant message. A structured output is parsed from this.
     pub text: Option<String>,
 }
 
@@ -393,6 +394,9 @@ impl Drop for ReleaseGuard {
 }
 
 /// [`AgentSessions`] over a session application.
+///
+/// [`AgentSessions::turn_result`] reads at most the latest 1024 history events: a turn that
+/// finished before them reads as still running.
 pub struct ApplicationSessions<A> {
     application: A,
     release: Option<Release>,
