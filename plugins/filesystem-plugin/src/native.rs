@@ -10,6 +10,7 @@ use bcode_tool::{
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -212,6 +213,9 @@ struct ListResponse {
     timed_out: bool,
     partial: bool,
     visited_entries: usize,
+    /// How many entries were left out, by reason: `denied` is by the permission rules.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skipped: BTreeMap<&'static str, usize>,
     message: Option<String>,
 }
 
@@ -235,6 +239,9 @@ struct FindResponse {
     timed_out: bool,
     partial: bool,
     visited_entries: usize,
+    /// How many matches were left out, by reason: `denied` is by the permission rules.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skipped: BTreeMap<&'static str, usize>,
     message: Option<String>,
 }
 
@@ -650,7 +657,7 @@ fn exists_tool_definition() -> ToolDefinition {
 fn list_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "filesystem.list".to_string(),
-        description: "List directory entries. An entry that cannot be resolved, such as a dangling symlink, has kind `broken` and an `error`. A recursive listing does not enter symlinked directories.".to_string(),
+        description: "List directory entries. An entry that cannot be resolved, such as a dangling symlink, has kind `broken` and an `error`. A recursive listing does not enter symlinked directories. `skipped.denied` counts entries that the permission rules do not let this call read; they are left out.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["path"],
@@ -667,7 +674,7 @@ fn list_tool_definition() -> ToolDefinition {
 fn find_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "filesystem.find".to_string(),
-        description: "Find paths by glob pattern. A pattern without a slash matches entry names at any depth (`*.rs`, `.gitignore`); a pattern with a slash matches the whole path relative to `path` (`src/*.rs`, `**/src/*.rs`). `*` stays within one path component and `**` spans them; a trailing slash matches directories only. Matching is case-sensitive. Hidden entries are included. Git-ignored entries, entries that an `.ignore` file names, and the contents of `.git` are left out unless `include_ignored` is set. Symlinked directories are not entered. `partial` and `message` tell what was left out.".to_string(),
+        description: "Find paths by glob pattern. A pattern without a slash matches entry names at any depth (`*.rs`, `.gitignore`); a pattern with a slash matches the whole path relative to `path` (`src/*.rs`, `**/src/*.rs`). `*` stays within one path component and `**` spans them; a trailing slash matches directories only. Matching is case-sensitive. Hidden entries are included. Git-ignored entries, entries that an `.ignore` file names, and the contents of `.git` are left out unless `include_ignored` is set. Symlinked directories are not entered. `partial` and `message` tell what was left out; `skipped.denied` counts matches that the permission rules do not let this call read.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["path", "pattern"],
@@ -867,20 +874,8 @@ async fn invoke_tool(
             Err(error) => tool_error(error),
         },
         "filesystem.exists" => tool_exists(arguments, None, &request.tool_call_id),
-        "filesystem.list" => tool_list(
-            arguments,
-            None,
-            &context.cancellation,
-            context.events.clone(),
-            &request.tool_call_id,
-        ),
-        "filesystem.find" => tool_find(
-            arguments,
-            None,
-            &context.cancellation,
-            context.events.clone(),
-            &request.tool_call_id,
-        ),
+        "filesystem.list" => tool_list(arguments, None, context, &request.tool_call_id),
+        "filesystem.find" => tool_find(arguments, None, context, &request.tool_call_id),
         "filesystem.grep" => tool_grep(
             arguments,
             None,
@@ -1786,19 +1781,24 @@ fn tool_exists(
 fn tool_list(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    events: ServiceEventEmitter,
+    context: &NativeServiceContext,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
+    let readable = ask_readable(context, tool_call_id);
     let result = serde_json::from_value::<ListRequest>(arguments)
         .map(|mut request| {
             request.path = resolve_session_path(cwd, &request.path);
             request
         })
         .and_then(|request| {
-            let mut progress = ProgressReporter::new(events, tool_call_id.to_string());
+            let mut progress = ProgressReporter::new(context.events.clone(), tool_call_id.to_string());
             progress.emit("list: scanning entries");
-            list_directory(&request, cancellation.clone(), Some(&mut progress))
+            list_directory(
+                &request,
+                &readable,
+                context.cancellation.clone(),
+                Some(&mut progress),
+            )
                 .map_err(serde_json::Error::io)
         });
     json_tool_response_with_artifact(
@@ -1813,19 +1813,24 @@ fn tool_list(
 fn tool_find(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
-    cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    events: ServiceEventEmitter,
+    context: &NativeServiceContext,
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
+    let readable = ask_readable(context, tool_call_id);
     let result = serde_json::from_value::<FindRequest>(arguments)
         .map(|mut request| {
             request.path = resolve_session_path(cwd, &request.path);
             request
         })
         .and_then(|request| {
-            let mut progress = ProgressReporter::new(events, tool_call_id.to_string());
+            let mut progress = ProgressReporter::new(context.events.clone(), tool_call_id.to_string());
             progress.emit(format!("find: searching for {}", request.pattern));
-            path_find::find_paths(&request, cancellation, Some(&mut progress))
+            path_find::find_paths(
+                &request,
+                &readable,
+                &context.cancellation,
+                Some(&mut progress),
+            )
                 .map_err(serde_json::Error::io)
         });
     json_tool_response_with_artifact(
@@ -1837,6 +1842,32 @@ fn tool_find(
     )
 }
 
+/// Asks the host which of the paths that a call found it may read.
+fn ask_readable(
+    context: &NativeServiceContext,
+    tool_call_id: &str,
+) -> impl Fn(&[PathBuf]) -> std::io::Result<Vec<bool>> {
+    let asked = std::cell::Cell::new(0);
+    move |paths| {
+        asked.set(asked.get() + 1);
+        let request_id = format!("filesystem-read-{}", asked.get());
+        bcode_plugin_sdk::read_admission::readable(&context.bridge, tool_call_id, &request_id, paths)
+    }
+}
+
+/// What a result says about names that it leaves out by the permission rules.
+fn denied_message(denied: usize) -> Option<String> {
+    (denied > 0).then(|| {
+        format!(
+            "left out: {denied} that the permission rules do not let this call read; results are partial"
+        )
+    })
+}
+
+fn skipped(denied: usize) -> BTreeMap<&'static str, usize> {
+    (denied > 0).then_some(("denied", denied)).into_iter().collect()
+}
+
 fn tool_grep(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
@@ -1844,12 +1875,7 @@ fn tool_grep(
     tool_call_id: &str,
 ) -> ToolInvocationResponse {
     let (events, cancellation) = (&context.events, &context.cancellation);
-    let asked = std::cell::Cell::new(0);
-    let readable = |paths: &[PathBuf]| {
-        asked.set(asked.get() + 1);
-        let request_id = format!("filesystem-grep-{}", asked.get());
-        bcode_plugin_sdk::read_admission::readable(&context.bridge, tool_call_id, &request_id, paths)
-    };
+    let readable = ask_readable(context, tool_call_id);
     let result = serde_json::from_value::<GrepRequest>(arguments)
         .map(|mut request| {
             request.path = resolve_session_path(cwd, &request.path);
@@ -2141,8 +2167,10 @@ fn timeout_message(kind: &str, timeout_ms: u64) -> String {
     format!("{kind} timed out after {timeout_ms}ms; results are partial")
 }
 
+/// List a directory, leaving out what `readable` does not let the call read.
 fn list_directory(
     request: &ListRequest,
+    readable: &text_search::Readable,
     cancellation: bcode_plugin_sdk::ServiceCancellation,
     mut progress: Option<&mut ProgressReporter>,
 ) -> Result<ListResponse, std::io::Error> {
@@ -2150,14 +2178,18 @@ fn list_directory(
         recursive: request.recursive,
         max_entries: request.max_entries.unwrap_or(DEFAULT_LIST_MAX_ENTRIES),
         budget: SearchBudget::new(request.timeout_ms, cancellation),
+        readable,
+        found: Vec::new(),
+        directories: VecDeque::new(),
         entries: Vec::new(),
         limit_reached: false,
         failed: 0,
+        denied: 0,
         linked_directories: 0,
     };
     let directory = std::fs::read_dir(&request.path)?;
     if listing.budget.check() {
-        listing.collect(directory, progress.as_deref_mut());
+        listing.collect(directory, progress.as_deref_mut())?;
     }
     if let Some(progress) = progress {
         progress.emit(format!(
@@ -2169,53 +2201,128 @@ fn list_directory(
     Ok(listing.finish())
 }
 
+/// Entries that the host is asked about at once.
+const LIST_ADMISSION_BATCH: std::ops::RangeInclusive<usize> = 256..=1024;
+
 /// State of one directory listing. Only a failure to open the listed directory itself is an
 /// error; a failure below it is reported next to the entries that could be read.
-struct Listing {
+///
+/// A recursive listing goes level by level, so that the host is asked about many entries at once
+/// and a limit leaves out the deepest ones.
+struct Listing<'a> {
     recursive: bool,
     max_entries: usize,
     budget: SearchBudget,
+    readable: &'a text_search::Readable<'a>,
+    /// Entries the host was not asked about yet.
+    found: Vec<std::fs::DirEntry>,
+    /// Directories to read, with their entries in the result unless those are left out.
+    directories: VecDeque<(PathBuf, Option<usize>)>,
     entries: Vec<ListEntry>,
     limit_reached: bool,
     failed: usize,
+    denied: usize,
     linked_directories: usize,
 }
 
-impl Listing {
-    /// Add the entries of an open directory. Returns the first error met while reading it.
+impl Listing<'_> {
     fn collect(
         &mut self,
-        directory: std::fs::ReadDir,
+        root: std::fs::ReadDir,
         mut progress: Option<&mut ProgressReporter>,
-    ) -> Option<String> {
-        let mut first_error = None;
-        for entry in directory {
-            if self.entries.len() >= self.max_entries {
-                self.limit_reached = true;
-                break;
+    ) -> std::io::Result<()> {
+        self.read(root, None, progress.as_deref_mut())?;
+        while !self.limit_reached && !self.budget.timed_out {
+            if self.directories.is_empty() {
+                self.admit()?;
             }
-            if !self.budget.visit() {
+            let Some((path, index)) = self.directories.pop_front() else {
+                break;
+            };
+            match std::fs::read_dir(&path) {
+                Ok(directory) => self.read(directory, index, progress.as_deref_mut())?,
+                Err(error) => self.fail(index, &error),
+            }
+        }
+        self.admit()
+    }
+
+    /// Find the entries of an open directory.
+    fn read(
+        &mut self,
+        directory: std::fs::ReadDir,
+        index: Option<usize>,
+        mut progress: Option<&mut ProgressReporter>,
+    ) -> std::io::Result<()> {
+        let mut failed = false;
+        for entry in directory {
+            if self.limit_reached || !self.budget.visit() {
                 break;
             }
             if let Some(progress) = progress.as_deref_mut() {
                 progress.maybe_visited("list", self.budget.visited_entries);
             }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    if first_error.is_none() {
-                        self.failed = self.failed.saturating_add(1);
-                        first_error = Some(error.to_string());
-                    }
-                    continue;
+            match entry {
+                Ok(entry) => self.found.push(entry),
+                Err(error) if !failed => {
+                    failed = true;
+                    self.fail(index, &error);
                 }
-            };
-            let path = entry.path();
+                Err(_) => {}
+            }
+            // One more than there is room for tells whether the limit leaves something out.
+            let wanted = self.max_entries.saturating_sub(self.entries.len()) + 1;
+            let (least, most) = LIST_ADMISSION_BATCH.into_inner();
+            if self.found.len() >= wanted.clamp(least, most) {
+                self.admit()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, index: Option<usize>, error: &std::io::Error) {
+        self.failed = self.failed.saturating_add(1);
+        if let Some(index) = index {
+            self.entries[index].error = Some(error.to_string());
+        }
+    }
+
+    /// Add the entries found that the call may read, and count the others. Directories are
+    /// entered either way: a rule may allow what is in one that it denies.
+    fn admit(&mut self) -> std::io::Result<()> {
+        let found = std::mem::take(&mut self.found);
+        if found.is_empty() || self.limit_reached {
+            return Ok(());
+        }
+        let paths = found
+            .iter()
+            .map(std::fs::DirEntry::path)
+            .collect::<Vec<_>>();
+        let answers = match (self.readable)(&paths) {
+            Ok(answers) => answers,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                self.budget.timed_out = true;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for ((entry, path), readable) in found.into_iter().zip(paths).zip(answers) {
+            let file_type = entry.file_type();
+            if !readable {
+                self.denied = self.denied.saturating_add(1);
+                if self.recursive && file_type.is_ok_and(|kind| kind.is_dir()) {
+                    self.directories.push_back((path, None));
+                }
+                continue;
+            }
+            if self.entries.len() >= self.max_entries {
+                self.limit_reached = true;
+                break;
+            }
             let (kind, error) = match std::fs::metadata(&path) {
                 Ok(metadata) => (metadata_kind(&metadata), None),
                 Err(error) => ("broken".to_string(), Some(error.to_string())),
             };
-            let index = self.entries.len();
             let enter = self.recursive && kind == "directory";
             self.entries.push(ListEntry {
                 path: path.display().to_string(),
@@ -2226,19 +2333,14 @@ impl Listing {
                 continue;
             }
             // Links are not followed: they may lead back up or out of the listed directory.
-            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            if file_type.is_ok_and(|kind| kind.is_symlink()) {
                 self.linked_directories = self.linked_directories.saturating_add(1);
-                continue;
+            } else {
+                self.directories
+                    .push_back((path, Some(self.entries.len() - 1)));
             }
-            self.entries[index].error = match std::fs::read_dir(&path) {
-                Ok(directory) => self.collect(directory, progress.as_deref_mut()),
-                Err(error) => {
-                    self.failed = self.failed.saturating_add(1);
-                    Some(error.to_string())
-                }
-            };
         }
-        first_error
+        Ok(())
     }
 
     fn finish(mut self) -> ListResponse {
@@ -2257,6 +2359,7 @@ impl Listing {
                 self.failed
             ));
         }
+        notes.extend(denied_message(self.denied));
         if self.linked_directories > 0 {
             notes.push(format!(
                 "symlinked directories that were not entered: {}. List one by passing it as path",
@@ -2267,8 +2370,12 @@ impl Listing {
             entries: self.entries,
             backend: "rust".to_string(),
             timed_out: self.budget.timed_out,
-            partial: self.budget.timed_out || self.limit_reached || self.failed > 0,
+            partial: self.budget.timed_out
+                || self.limit_reached
+                || self.failed > 0
+                || self.denied > 0,
             visited_entries: self.budget.visited_entries,
+            skipped: skipped(self.denied),
             message: (!notes.is_empty()).then(|| notes.join("\n")),
         }
     }
@@ -3922,6 +4029,15 @@ mod tests {
     }
 
     fn list(path: &Path, recursive: bool, max_entries: Option<usize>) -> ListResponse {
+        list_readable(path, recursive, max_entries, &|paths| Ok(vec![true; paths.len()]))
+    }
+
+    fn list_readable(
+        path: &Path,
+        recursive: bool,
+        max_entries: Option<usize>,
+        readable: &text_search::Readable,
+    ) -> ListResponse {
         list_directory(
             &ListRequest {
                 path: path.to_path_buf(),
@@ -3929,6 +4045,7 @@ mod tests {
                 max_entries,
                 timeout_ms: None,
             },
+            readable,
             bcode_plugin_sdk::ServiceCancellation::default(),
             None,
         )
@@ -3947,6 +4064,81 @@ mod tests {
         assert_eq!(limited.entries.len(), 1);
         assert!(limited.partial);
         assert!(limited.message.expect("message").contains("limit 1"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn list_leaves_out_and_counts_what_the_call_may_not_read() {
+        let root = temp_dir("list-denied");
+        for path in ["a", "secret/deep/c", "secret/public", "src/b"] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            std::fs::write(path, "").expect("file");
+        }
+        let readable = |paths: &[PathBuf]| {
+            Ok(paths
+                .iter()
+                .map(|path| {
+                    path.ends_with("public")
+                        || !path.iter().any(|name| name == "secret")
+                })
+                .collect())
+        };
+        let names = |response: &ListResponse| {
+            response
+                .entries
+                .iter()
+                .map(|entry| {
+                    let path = Path::new(&entry.path).strip_prefix(&root).expect("below");
+                    path.to_string_lossy().replace('\\', "/")
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = list_readable(&root, true, None, &readable);
+        assert_eq!(names(&all), ["a", "secret/public", "src", "src/b"]);
+        assert_eq!(all.skipped, BTreeMap::from([("denied", 3)]));
+        assert!(all.partial);
+        let message = all.message.expect("message");
+        assert!(message.contains("left out: 3"), "{message}");
+        assert!(!message.contains("deep"), "{message}");
+
+        // What is left out takes no place of the limit.
+        let flat = list_readable(&root, false, Some(2), &readable);
+        assert_eq!(names(&flat), ["a", "src"]);
+        assert_eq!(flat.skipped, BTreeMap::from([("denied", 1)]));
+        assert!(!flat.message.expect("message").contains("limit"));
+
+        let everything = list(&root, true, None);
+        assert_eq!(everything.entries.len(), 7);
+        assert!(!everything.partial);
+        let result = serde_json::to_value(&everything).expect("JSON");
+        assert_eq!(result.get("skipped"), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn list_and_find_show_nothing_when_the_host_does_not_answer() {
+        let root = temp_dir("list-unanswered");
+        std::fs::write(root.join("a"), "").expect("file");
+        let unanswered = |_: &[PathBuf]| Err(std::io::Error::other("no answer"));
+        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+        let list = ListRequest {
+            path: root.clone(),
+            recursive: false,
+            max_entries: None,
+            timeout_ms: None,
+        };
+        let error = list_directory(&list, &unanswered, cancellation.clone(), None).unwrap_err();
+        assert_eq!(error.to_string(), "no answer");
+        let find = FindRequest {
+            path: root.clone(),
+            pattern: "a".to_owned(),
+            include_ignored: false,
+            max_results: None,
+            timeout_ms: None,
+        };
+        let error = path_find::find_paths(&find, &unanswered, &cancellation, None).unwrap_err();
+        assert_eq!(error.to_string(), "no answer");
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -1,5 +1,5 @@
-//! `read-admission/v1` end to end: a search by the filesystem plugin, the daemon as its host, and
-//! the rules of the default agents.
+//! `read-admission/v1` end to end: the tools of the filesystem plugin that walk directories, the
+//! daemon as their host, and the rules of the default agents.
 
 // The fixture owns the daemon state for the whole test on purpose.
 #![allow(clippy::significant_drop_tightening)]
@@ -46,13 +46,34 @@ async fn search(
     mode: TurnPermissionMode,
     path: &str,
 ) -> (Vec<String>, Value) {
+    let arguments = json!({
+        "path": path, "pattern": "needle", "mode": "files", "include_hidden": true
+    });
+    let result = invoke(fixture, session_id, mode, "filesystem.grep", arguments).await;
+    let files = result["files"].as_array().expect("files").iter();
+    let files = files.map(file_name).collect();
+    (files, result)
+}
+
+fn file_name(path: &Value) -> String {
+    let path = std::path::Path::new(path.as_str().expect("a path"));
+    let name = path.file_name().expect("name");
+    name.to_string_lossy().into()
+}
+
+/// The result of a call of the build agent, after the call itself was authorized.
+async fn invoke(
+    fixture: &Fixture,
+    session_id: SessionId,
+    mode: TurnPermissionMode,
+    tool: &str,
+    arguments: Value,
+) -> Value {
     let state = &fixture.state;
     let call = bcode_model::ToolCall {
         id: "search".to_owned(),
-        name: "filesystem.grep".to_owned(),
-        arguments: json!({
-            "path": path, "pattern": "needle", "mode": "files", "include_hidden": true
-        }),
+        name: tool.to_owned(),
+        arguments,
     };
     let (tool, preparation) = prepare_server_tool(state, session_id, &call)
         .await
@@ -84,7 +105,7 @@ async fn search(
     )
     .authorize_one(&request, None)
     .await;
-    assert_eq!(decision, ToolAuthorizationDecision::Allow, "{path}");
+    assert_eq!(decision, ToolAuthorizationDecision::Allow, "{call:?}");
     let ToolSource::Plugin { plugin_id } = tool.source else {
         panic!("the search belongs to a plugin");
     };
@@ -103,15 +124,56 @@ async fn search(
     .await
     .unwrap_or_else(|failure| panic!("{}", failure.message));
     assert!(!response.is_error, "{}", response.output);
-    let result: Value = serde_json::from_str(&response.output).expect("a JSON result");
-    let files = result["files"].as_array().expect("files").iter();
-    let files = files
-        .map(|file| {
-            let file = std::path::Path::new(file.as_str().expect("a path"));
-            file.file_name().expect("name").to_string_lossy().into()
-        })
-        .collect();
-    (files, result)
+    serde_json::from_str(&response.output).expect("a JSON result")
+}
+
+/// The names that `filesystem.list` and `filesystem.find` give for a directory, and both results.
+async fn names(
+    fixture: &Fixture,
+    session_id: SessionId,
+    mode: TurnPermissionMode,
+    path: &str,
+) -> [(Vec<String>, Value); 2] {
+    let arguments = json!({"path": path, "recursive": true});
+    let listed = invoke(fixture, session_id, mode, "filesystem.list", arguments).await;
+    let arguments = json!({"path": path, "pattern": "*"});
+    let found = invoke(fixture, session_id, mode, "filesystem.find", arguments).await;
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let entries = listed["entries"].as_array().expect("entries").iter();
+    let entries = entries.map(|entry| file_name(&entry["path"])).collect();
+    let paths = found["paths"].as_array().expect("paths").iter();
+    let paths = paths.map(file_name).collect();
+    [(sorted(entries), listed), (sorted(paths), found)]
+}
+
+#[tokio::test]
+async fn a_listing_leaves_out_names_that_the_rules_deny_or_ask_about() {
+    let fixture = fixture_with_agents(true, RULES);
+    let session_id = session(&fixture).await;
+    let enforce = TurnPermissionMode::Enforce;
+    for (path, expected, denied) in [
+        (".", &["a.rs", "secret"][..], 4),
+        ("../work/.//.", &["a.rs", "secret"], 4),
+        ("secret", &[], 2),
+    ] {
+        for (names, result) in names(&fixture, session_id, enforce, path).await {
+            assert_eq!(names, expected, "{result}");
+            assert_eq!(result["skipped"], json!({"denied": denied}), "{result}");
+            assert_eq!(result["partial"], true);
+            for name in [".env", "b.key", "c.txt", "deep"] {
+                assert!(!result.to_string().contains(name), "{result}");
+            }
+        }
+    }
+    let everything = [".env", "a.rs", "b.key", "c.txt", "deep", "secret"];
+    let bypass = TurnPermissionMode::Bypass;
+    for (names, result) in names(&fixture, session_id, bypass, ".").await {
+        assert_eq!(names, everything);
+        assert_eq!(result.get("skipped"), None);
+    }
 }
 
 #[tokio::test]

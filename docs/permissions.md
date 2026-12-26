@@ -334,9 +334,9 @@ A call is judged by the paths its arguments name. A tool that finds more files b
 * A file that a rule asks about may not be read either, unless the same rule already asked about the directory that the call names, and the call was approved. So a call approved for a directory outside the workspace, or under `"**" = "ask"`, reads the files there, but not those that a rule of their own asks about.
 * With permission bypass, or without an agent policy provider, every file may be read, as for calls.
 
-`filesystem.grep` works this way. It searches only files that may be read, whatever directory it was given, and reports the number of the others as `skipped.denied`, never their names or content. A file that a rule asks about can be searched by naming it as `path`. The other tools that walk directories, such as `filesystem.list` and `filesystem.find`, do not ask yet: they return names below a directory that they were allowed to read.
+`filesystem.grep`, `filesystem.list` and `filesystem.find` work this way, whatever directory they were given. They leave out what may not be read, report only its number as `skipped.denied`, and mark the result as `partial`. `filesystem.grep` leaves out files, the other two the names of files and directories. This includes a symbolic link that leads to such a place. A directory that is left out is still searched, since a more specific rule may allow something in it. A file that a rule asks about can be read by naming it as `path`. Tools of other plugins that find files, such as those for code reviews, do not ask yet.
 
-In the SDK the agent's permission policy answers (`PermissionPolicy::readable_paths`). A custom policy that does not implement it, or a custom authorization coordinator without a service router that answers, gives no answer, and `filesystem.grep` then refuses to search directories.
+In the SDK the agent's permission policy answers (`PermissionPolicy::readable_paths`). A custom policy that does not implement it, or a custom authorization coordinator without a service router that answers, gives no answer, and these three tools then refuse to search directories.
 
 ### Shell command analysis
 

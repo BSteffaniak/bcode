@@ -19,6 +19,7 @@
 //!   when one of them may hold a match. A search path is always searched, even if ignored.
 //! * Symlinks match by their own name. Symlinked directories are not entered, except for
 //!   the search root itself; the result counts them.
+//! * Matches that the permission rules do not let the call read are left out and counted.
 //! * Over the result limit, the entries closest to the search root are kept.
 //!
 //! # How the backends agree
@@ -31,8 +32,10 @@
 
 use super::{
     DEFAULT_FIND_MAX_RESULTS, FindRequest, FindResponse, ProgressReporter, SearchBudget,
-    command_exists, configure_command_for_timeout, run_external_command_with,
+    command_exists, configure_command_for_timeout, denied_message, run_external_command_with,
+    skipped,
 };
+use crate::text_search::Readable;
 use bcode_plugin_sdk::ServiceCancellation;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -45,6 +48,8 @@ const MAX_QUOTED_FAILURES: usize = 3;
 const MAX_QUOTED_FAILURE_CHARS: usize = 300;
 /// Ignored entries named in a response; the rest are only counted.
 const MAX_NAMED_IGNORED: usize = 3;
+/// Matches that the host is asked about at once.
+const ADMISSION_BATCH: usize = 1024;
 /// Bytes of directory paths passed to a program at once. Windows limits a command line to
 /// 32 KiB; Unix systems allow far more.
 const MAX_BATCH_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
@@ -78,22 +83,29 @@ impl Backend {
     }
 }
 
-/// Find paths with the first backend that is available.
+/// Find paths with the first backend that is available, leaving out what `readable` does not let
+/// the call read.
 ///
 /// # Errors
 ///
+/// * It is not known which paths the call may read.
 /// * The pattern is not valid.
 /// * The search root is missing or is not a directory.
 /// * A backend could not be run.
 pub fn find_paths(
     request: &FindRequest,
+    readable: &Readable,
     cancellation: &ServiceCancellation,
     mut progress: Option<&mut ProgressReporter>,
 ) -> Result<FindResponse, Error> {
     for backend in Backend::ALL {
-        if let Some(response) =
-            find_paths_with(backend, request, cancellation, progress.as_deref_mut())?
-        {
+        if let Some(response) = find_paths_with(
+            backend,
+            request,
+            readable,
+            cancellation,
+            progress.as_deref_mut(),
+        )? {
             return Ok(response);
         }
     }
@@ -104,6 +116,7 @@ pub fn find_paths(
 fn find_paths_with(
     backend: Backend,
     request: &FindRequest,
+    readable: &Readable,
     cancellation: &ServiceCancellation,
     progress: Option<&mut ProgressReporter>,
 ) -> Result<Option<FindResponse>, Error> {
@@ -124,7 +137,7 @@ fn find_paths_with(
         return Ok(None);
     }
     let search = Search::new(request, pattern);
-    search.run(backend, request, cancellation, progress)
+    search.run(backend, request, readable, cancellation, progress)
 }
 
 /// A parsed pattern. See the module documentation for the rule.
@@ -262,6 +275,10 @@ struct Search {
     limit: usize,
     /// The ignore rules, or `None` to search ignored entries too.
     ignore: Option<ignore::IncrementalIgnore>,
+    /// Matches the host was not asked about yet; all of one level.
+    found: Vec<PathBuf>,
+    /// Matches that the call may not read.
+    denied: usize,
     /// Kept matches by depth, then path, so every backend drops the same ones.
     kept: BTreeSet<(usize, PathBuf)>,
     matched: usize,
@@ -298,6 +315,8 @@ impl Search {
             pattern,
             limit: request.max_results.unwrap_or(DEFAULT_FIND_MAX_RESULTS),
             ignore,
+            found: Vec::new(),
+            denied: 0,
             kept: BTreeSet::new(),
             matched: 0,
             visited: 0,
@@ -314,6 +333,7 @@ impl Search {
         mut self,
         backend: Backend,
         request: &FindRequest,
+        readable: &Readable,
         cancellation: &ServiceCancellation,
         mut progress: Option<&mut ProgressReporter>,
     ) -> Result<Option<FindResponse>, Error> {
@@ -338,6 +358,10 @@ impl Search {
                     }
                     rest = later;
                 }
+                match self.admit(readable) {
+                    Err(error) if error.kind() == ErrorKind::Interrupted => budget.timed_out = true,
+                    admitted => admitted?,
+                }
                 if let Some(progress) = progress.as_deref_mut() {
                     progress.maybe_visited("find", self.visited);
                 }
@@ -361,7 +385,56 @@ impl Search {
         let interruption = budget.interruption("find").map(|reason| {
             format!("{reason}. Levels below the search path that were searched completely: {searched_levels}")
         });
+        self.leave_out_denied_names(&mut failures, readable);
         Ok(Some(self.finish(backend, request, interruption, &failures)))
+    }
+
+    /// Keep the matches found that the call may read, and count the others.
+    fn admit(&mut self, readable: &Readable) -> Result<(), Error> {
+        let mut found = std::mem::take(&mut self.found);
+        found.sort_unstable();
+        let matched = self.matched;
+        for batch in found.chunks(ADMISSION_BATCH) {
+            // All that follow are as far away and later by path, so none would be kept.
+            if self.matched - matched > self.limit {
+                break;
+            }
+            let paths = batch
+                .iter()
+                .map(|path| self.root.join(path))
+                .collect::<Vec<_>>();
+            for (relative, readable) in batch.iter().zip(readable(&paths)?) {
+                if readable {
+                    self.matched = self.matched.saturating_add(1);
+                    let depth = relative.components().count();
+                    insert_bounded(&mut self.kept, (depth, relative.clone()), self.limit);
+                } else {
+                    self.denied = self.denied.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget the names of ignored entries and unreadable places that the call may not read.
+    fn leave_out_denied_names(&mut self, failures: &mut Failures, readable: &Readable) {
+        let paths = failures
+            .named
+            .iter()
+            .map(|(path, _)| path.clone())
+            .chain(
+                self.named_ignored
+                    .iter()
+                    .map(|(_, path)| self.root.join(path)),
+            )
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return;
+        }
+        // Without an answer, no name is shown.
+        let mut answers = readable(&paths).unwrap_or_default().into_iter();
+        failures.named.retain(|_| answers.next() == Some(true));
+        self.named_ignored.retain(|_| answers.next() == Some(true));
     }
 
     /// How many of the directories to pass to a program at once; at least one.
@@ -414,8 +487,7 @@ impl Search {
             }
         }
         if matches {
-            self.matched = self.matched.saturating_add(1);
-            insert_bounded(&mut self.kept, (depth, relative), self.limit);
+            self.found.push(relative);
         }
     }
 
@@ -430,7 +502,7 @@ impl Search {
             let entries = match std::fs::read_dir(&absolute) {
                 Ok(entries) => entries,
                 Err(error) => {
-                    failures.record(&format!("{}: {error}", absolute.display()));
+                    failures.record(absolute, &error);
                     continue;
                 }
             };
@@ -443,11 +515,24 @@ impl Search {
                         self.visit(directory.join(entry.file_name()), entry.file_type().ok());
                     }
                     Err(error) => {
-                        failures.record(&format!("{}: {error}", absolute.display()));
+                        failures.record(absolute.clone(), &error);
                     }
                 }
             }
         }
+    }
+
+    /// Record why a program reported errors for some of `directories`. Its own words may name what
+    /// the call may not read, so they are not quoted.
+    fn record_failures(&self, directories: &[PathBuf], reported: usize, failures: &mut Failures) {
+        let before = failures.count;
+        for directory in directories {
+            let directory = self.root.join(directory);
+            if let Err(error) = std::fs::read_dir(&directory) {
+                failures.record(directory, &error);
+            }
+        }
+        failures.count = failures.count.max(before.saturating_add(reported));
     }
 
     /// List directories with a program. Returns `None` when it does not work as expected.
@@ -481,24 +566,22 @@ impl Search {
             Some(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)),
             &budget.cancellation,
             move |stdout| self.read_entries(stdout),
-            Failures::read,
+            count_lines,
         )?;
+        let reported = output.stderr;
+        let search = output.stdout;
         if output.timed_out || output.cancelled {
             budget.timed_out = true;
-        } else {
-            match output.exit_code {
-                Some(0) => {}
-                Some(1) => {
-                    if output.stderr.count == 0 {
-                        failures.record(&format!("{} gave no explanation", backend.name()));
-                    }
-                }
-                // The program did not understand the call or was killed.
-                _ => return Ok(None),
-            }
+            failures.count = failures.count.saturating_add(reported);
+            return Ok(Some(search));
         }
-        failures.append(output.stderr);
-        Ok(Some(output.stdout))
+        match output.exit_code {
+            Some(0) if reported == 0 => {}
+            Some(0 | 1) => search.record_failures(directories, reported.max(1), failures),
+            // The program did not understand the call or was killed.
+            _ => return Ok(None),
+        }
+        Ok(Some(search))
     }
 
     /// Visit the null-terminated paths that a program prints.
@@ -536,6 +619,7 @@ impl Search {
             ));
         }
         notes.extend(failures.message());
+        notes.extend(denied_message(self.denied));
         notes.extend(self.ignored_message());
         if self.linked_directories > 0 {
             notes.push(format!(
@@ -553,8 +637,9 @@ impl Search {
             paths,
             backend: backend.name().to_owned(),
             timed_out,
-            partial: timed_out || dropped || failures.count > 0,
+            partial: timed_out || dropped || failures.count > 0 || self.denied > 0,
             visited_entries: self.visited,
+            skipped: skipped(self.denied),
             message: (!notes.is_empty()).then(|| notes.join("\n")),
         }
     }
@@ -567,12 +652,16 @@ impl Search {
                 .named_ignored
                 .iter()
                 .map(|(_, path)| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if self.ignored > self.named_ignored.len() {
-                names.push_str(", …");
-            }
-            left_out.push(format!("{} ignored ({names})", self.ignored));
+                .collect::<Vec<_>>();
+            let names = if names.is_empty() {
+                String::new()
+            } else {
+                if self.ignored > names.len() {
+                    names.push("…".to_owned());
+                }
+                format!(" ({})", names.join(", "))
+            };
+            left_out.push(format!("{} ignored{names}", self.ignored));
         }
         if self.git_directories > 0 {
             left_out.push("the contents of .git".to_owned());
@@ -597,52 +686,54 @@ fn insert_bounded(set: &mut BTreeSet<(usize, PathBuf)>, entry: (usize, PathBuf),
 #[derive(Default)]
 struct Failures {
     count: usize,
-    quoted: Vec<String>,
+    /// The first of them, and why.
+    named: Vec<(PathBuf, String)>,
 }
 
 impl Failures {
-    fn record(&mut self, failure: &str) {
+    fn record(&mut self, path: PathBuf, error: &Error) {
         self.count = self.count.saturating_add(1);
-        if self.quoted.len() < MAX_QUOTED_FAILURES {
-            self.quoted
-                .push(failure.chars().take(MAX_QUOTED_FAILURE_CHARS).collect());
+        if self.named.len() < MAX_QUOTED_FAILURES {
+            self.named.push((path, error.to_string()));
         }
-    }
-
-    fn append(&mut self, other: Self) {
-        self.count = self.count.saturating_add(other.count);
-        self.quoted.extend(other.quoted);
-        self.quoted.truncate(MAX_QUOTED_FAILURES);
-    }
-
-    /// Record every line a program printed as an error, reading to the end so that a long
-    /// report cannot block or stop the program.
-    fn read(reader: impl Read) -> Result<Self, Error> {
-        let mut failures = Self::default();
-        let mut reader = BufReader::new(reader);
-        let mut line = Vec::new();
-        while reader.read_until(b'\n', &mut line)? > 0 {
-            let text = String::from_utf8_lossy(&line);
-            if !text.trim().is_empty() {
-                failures.record(text.trim());
-            }
-            line.clear();
-        }
-        Ok(failures)
     }
 
     fn message(&self) -> Option<String> {
         (self.count > 0).then(|| {
-            let more = match self.count - self.quoted.len() {
-                0 => String::new(),
-                more => format!("; and {more} more"),
-            };
+            let mut quoted = self
+                .named
+                .iter()
+                .map(|(path, error)| {
+                    let failure = format!("{}: {error}", path.display());
+                    failure.chars().take(MAX_QUOTED_FAILURE_CHARS).collect()
+                })
+                .collect::<Vec<String>>();
+            match self.count - quoted.len() {
+                0 => {}
+                more if quoted.is_empty() => quoted.push(more.to_string()),
+                more => quoted.push(format!("and {more} more")),
+            }
             format!(
-                "some places could not be searched; results are partial: {}{more}",
-                self.quoted.join("; ")
+                "some places could not be searched; results are partial: {}",
+                quoted.join("; ")
             )
         })
     }
+}
+
+/// Count the lines a program prints as errors, reading to the end so that a long report cannot
+/// block or stop the program.
+fn count_lines(reader: impl Read) -> Result<usize, Error> {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut count = 0_usize;
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        if !line.trim_ascii().is_empty() {
+            count = count.saturating_add(1);
+        }
+        line.clear();
+    }
+    Ok(count)
 }
 
 /// The path of a printed entry relative to the root, or `None` for the root itself.
@@ -715,8 +806,16 @@ mod tests {
 
     /// Run one backend. A missing program fails the test instead of skipping it.
     fn run(backend: Backend, request: &FindRequest) -> Result<FindResponse, Error> {
+        run_readable(backend, request, &|paths| Ok(vec![true; paths.len()]))
+    }
+
+    fn run_readable(
+        backend: Backend,
+        request: &FindRequest,
+        readable: &Readable,
+    ) -> Result<FindResponse, Error> {
         let cancellation = ServiceCancellation::default();
-        find_paths_with(backend, request, &cancellation, None).map(|response| {
+        find_paths_with(backend, request, readable, &cancellation, None).map(|response| {
             let response = response.unwrap_or_else(|| {
                 panic!(
                     "`{0}` is not usable, so this backend is untested; install `{0}`",
@@ -734,6 +833,7 @@ mod tests {
         ignored_entries(backend);
         rejected_requests(backend);
         limits(backend);
+        denied_paths(backend);
         #[cfg(unix)]
         links_and_unusual_names(backend);
         #[cfg(unix)]
@@ -932,11 +1032,65 @@ mod tests {
 
         let cancellation = ServiceCancellation::default();
         cancellation.cancel();
-        let cancelled = find_paths_with(backend, &request, &cancellation, None)
-            .unwrap()
-            .unwrap();
+        let cancelled = find_paths_with(
+            backend,
+            &request,
+            &|paths| Ok(vec![true; paths.len()]),
+            &cancellation,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert!(cancelled.partial);
         assert!(cancelled.message.unwrap().contains("cancelled"));
+    }
+
+    fn denied_paths(backend: Backend) {
+        let root = Root::new("denied", backend);
+        for path in [
+            "a.txt",
+            "b.txt",
+            "secret/a.txt",
+            "secret/public.txt",
+            "z/secret/deep.txt",
+            "z/z.txt",
+        ] {
+            root.file(path);
+        }
+        std::fs::write(root.0.join(".ignore"), "ignored.txt\n").unwrap();
+        root.file("secret/ignored.txt");
+        let readable = |paths: &[PathBuf]| {
+            assert!(paths.iter().all(|path| path.starts_with(&root.0)));
+            Ok(paths
+                .iter()
+                .map(|path| {
+                    path.ends_with("public.txt") || !path.iter().any(|name| name == "secret")
+                })
+                .collect())
+        };
+        let mut request = root.request("*.txt");
+        let response = run_readable(backend, &request, &readable).unwrap();
+        assert_eq!(
+            root.relative(&response),
+            ["a.txt", "b.txt", "secret/public.txt", "z/z.txt"]
+        );
+        assert_eq!(response.skipped, skipped(2));
+        assert!(response.partial);
+        let message = response.message.unwrap();
+        assert!(message.contains("left out: 2 that"), "{message}");
+        assert!(message.contains("1 ignored."), "{message}");
+        for name in ["deep", "secret", "ignored.txt"] {
+            assert!(!message.contains(name), "{message}");
+        }
+        // What is left out takes no place of the limit.
+        request.max_results = Some(4);
+        let response = run_readable(backend, &request, &readable).unwrap();
+        assert_eq!(response.paths.len(), 4);
+        assert!(!response.message.unwrap().contains("more than"));
+        let response = run(backend, &root.request("a.txt")).unwrap();
+        assert_eq!(root.relative(&response), ["a.txt", "secret/a.txt"]);
+        assert_eq!(response.skipped, skipped(0));
+        assert!(!response.partial);
     }
 
     #[cfg(unix)]
@@ -985,6 +1139,9 @@ mod tests {
         set_mode(0o000);
         let readable_anyway = std::fs::read_dir(&closed).is_ok();
         let response = run(backend, &root.request("*.txt"));
+        let hidden = run_readable(backend, &root.request("*.txt"), &|paths| {
+            Ok(paths.iter().map(|path| *path != closed).collect())
+        });
         set_mode(0o755);
         assert!(
             !readable_anyway,
@@ -996,6 +1153,9 @@ mod tests {
         let message = response.message.unwrap();
         assert!(message.contains("could not be searched"), "{message}");
         assert!(message.contains("closed"), "{message}");
+        let message = hidden.unwrap().message.unwrap();
+        assert!(message.contains("could not be searched"), "{message}");
+        assert!(!message.contains("closed"), "{message}");
     }
 
     #[test]
