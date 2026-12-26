@@ -69,7 +69,7 @@ pub struct PageLibraries {
 
 impl PageLibraries {
     /// The next range request for `page`'s libraries (artifact id, reference key, offset),
-    /// or `None` when all of them are loaded.
+    /// or `None` when all of them are loaded or the page names no library artifact.
     #[must_use]
     pub fn request(&self, page: &PageRef) -> Option<(String, String, u64)> {
         let artifact = page.library_artifact.as_ref()?;
@@ -89,11 +89,13 @@ impl PageLibraries {
         ))
     }
 
-    /// Accept one range (the artifact route's JSON) of `page`'s next library.
+    /// Accept one range (the artifact route's JSON) of one of `page`'s libraries.
     ///
     /// # Errors
-    /// Rejects ranges of another library or offset, libraries over `max_bytes`, and bytes
-    /// that do not match the library's digest.
+    /// Rejects malformed ranges, ranges of a library the page does not reference or at an
+    /// unexpected offset, libraries over `max_bytes` or whose size differs from the one the
+    /// page declares, empty ranges before the end, and bytes that do not match the library's
+    /// digest.
     pub fn accept(
         &mut self,
         page: &PageRef,
@@ -244,7 +246,8 @@ impl PageFrames {
     }
 
     /// Page slots of `frame`, laid out as `engine` retains them, visible in `viewport`
-    /// (canvas cells).
+    /// (canvas cells). The listed pages are remembered for [`Self::page`] and the methods that
+    /// look a frame up through it.
     pub fn overlays(
         &mut self,
         engine: &TranscriptEngine,
@@ -369,6 +372,7 @@ impl PageFrames {
 
 /// The document a frame loads for `page`: its HTML with a Content Security Policy matching its
 /// policy, the height reporter and, for pages that may run scripts, the `bcode` bridge.
+/// `None` when the page has no HTML or its libraries are not all loaded.
 #[must_use]
 pub fn frame_document(page: &PageRef, libraries: &PageLibraries) -> Option<String> {
     let inlined;
@@ -446,7 +450,8 @@ pub fn send_message(page: &PageRef, payload: &str) -> String {
     format!("[page {} sent]\n{body}", page.page_id)
 }
 
-/// Most bytes of one message a frame sends.
+/// Most bytes of the body of one message a frame sends; a longer body is truncated, and the
+/// header and truncation mark come on top.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]

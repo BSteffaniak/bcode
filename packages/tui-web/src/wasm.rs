@@ -85,7 +85,8 @@ impl BrowserSession {
         self.surface()?.live_request().map_err(error)
     }
 
-    /// Accept the original live batch bytes; true requests a redraw. A gap reloads the tail.
+    /// Accept the original live batch bytes; true requests a redraw. A gap reloads the tail of
+    /// a live window.
     ///
     /// # Errors
     /// Rejects disposed/busy state, error envelopes and malformed or unknown batches.
@@ -103,7 +104,7 @@ impl BrowserSession {
     }
 
     /// Answer one history claim with the original response bytes, typed error envelopes
-    /// included (Rust retries transient codes and degrades on `history_event_too_large`);
+    /// included (Rust retries other failures and degrades on `history_event_too_large`);
     /// true requests a redraw.
     ///
     /// # Errors
@@ -142,7 +143,7 @@ impl BrowserSession {
     /// Monotonic milliseconds from the platform clock, before the next input.
     ///
     /// # Errors
-    /// Rejects disposed/busy state.
+    /// Rejects disposed/busy state and negative, non-finite or too large times.
     pub fn set_event_time(&mut self, millis: f64) -> Result<(), JsValue> {
         if !millis.is_finite() || millis < 0.0 || millis > 9_007_199_254_740_991.0 {
             return Err(error("invalid monotonic event time"));
@@ -152,7 +153,8 @@ impl BrowserSession {
         Ok(())
     }
 
-    /// A normalized BMUX bridge event. Pointer coordinates are cell coordinates.
+    /// A normalized BMUX bridge event. Pointer coordinates are cell coordinates. True requests
+    /// a submit.
     ///
     /// # Errors
     /// Rejects disposed/busy state or malformed/oversized browser input.
@@ -243,7 +245,8 @@ impl BrowserSession {
     /// If an operation remains unresolved, returns its exact original payload.
     ///
     /// # Errors
-    /// Rejects disposed/busy state, invalid identity, empty or oversized drafts.
+    /// Rejects disposed/busy state, invalid identity, a missing observation, empty or oversized
+    /// drafts and incomplete `/native` commands.
     pub fn prepare_submission(&mut self, identity: String) -> Result<String, JsValue> {
         self.surface()?.prepare_submission(identity).map_err(error)
     }
@@ -281,7 +284,7 @@ impl BrowserSession {
 
     /// Capture the managed target before any send and preserve it for exact retries.
     /// # Errors
-    /// Rejects mismatched or malformed preparation.
+    /// Rejects disposed/busy state and unexpected, mismatched or malformed preparation.
     pub fn accept_submission_preparation(&mut self, json: &str) -> Result<(), JsValue> {
         self.surface()?
             .inner
@@ -316,7 +319,8 @@ impl BrowserSession {
         Ok(self.surface()?.page_overlays())
     }
 
-    /// The sandboxed document of a page frame; `None` when its block changed.
+    /// The sandboxed document of a page frame; `None` when its block changed, the page has no
+    /// HTML or its libraries are not all loaded.
     ///
     /// # Errors
     /// Rejects disposed/busy state.
@@ -334,7 +338,7 @@ impl BrowserSession {
     }
 
     /// The next bounded artifact request for a page frame's libraries; `None` once they are
-    /// loaded.
+    /// loaded or when its block changed.
     ///
     /// # Errors
     /// Rejects disposed/busy state and a missing observation.
@@ -415,7 +419,7 @@ impl BrowserSession {
     /// Claim one Rust-selected producer artifact page. JS transports opaque request JSON only.
     ///
     /// # Errors
-    /// Rejects invalid clock values and disposed/busy state.
+    /// Rejects disposed/busy state, unavailable observations and artifact request failures.
     pub fn next_visual_artifact(&mut self, now_ms: u64) -> Result<Option<String>, JsValue> {
         self.surface()?.next_visual_artifact(now_ms).map_err(error)
     }
@@ -432,7 +436,8 @@ impl BrowserSession {
     /// Accept the original response bytes for one live claim; true requests redraw.
     ///
     /// # Errors
-    /// Rejects expired/foreign claims, stale geometry and invalid range metadata.
+    /// Rejects disposed/busy state, expired/foreign claims, stale geometry and invalid range
+    /// metadata.
     pub fn accept_visual_artifact_claim(
         &mut self,
         claim: &str,
@@ -463,7 +468,8 @@ impl BrowserSession {
     /// Accept exact canonical range bytes into the registered producer implementation.
     ///
     /// # Errors
-    /// Rejects stale identities, resize/config changes and malformed ranges.
+    /// Rejects disposed/busy state, stale identities, resize/config changes and malformed
+    /// ranges.
     pub fn accept_visual_artifact(&mut self, json: &str) -> Result<bool, JsValue> {
         self.surface()?.accept_visual_artifact(json).map_err(error)
     }
@@ -487,7 +493,8 @@ impl BrowserSession {
     /// Validate one explicit pending control against accepted application state.
     ///
     /// # Errors
-    /// Rejects stale identities, unsupported actions and oversized payloads.
+    /// Rejects disposed/busy state, a missing observation, stale identities, unsupported
+    /// actions and oversized payloads.
     pub fn prepare_control(&mut self, json: &str) -> Result<String, JsValue> {
         self.surface()?
             .inner
@@ -508,7 +515,8 @@ impl BrowserSession {
     /// Verify the outcome matches the exact control sent by this host.
     ///
     /// # Errors
-    /// Rejects malformed or unrelated responses; does not automatically retry.
+    /// Rejects disposed/busy state and malformed or unrelated responses; does not automatically
+    /// retry.
     pub fn accept_control(&mut self, action: &str, response: &str) -> Result<(), JsValue> {
         self.surface()?
             .inner

@@ -4,9 +4,10 @@ use std::collections::BTreeSet;
 use bcode_session_view_models::{SessionViewActionOutcome, SessionViewSnapshot};
 use serde::{Deserialize, Serialize};
 
-/// Maximum encoded submission body (also enforced by the HTTP bridge).
+/// Maximum encoded request body, for submissions, controls and artifact ranges (also enforced
+/// by the HTTP bridge).
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
-/// Maximum full snapshot or action response, before parsing.
+/// Maximum snapshot, action response or live batch, before parsing.
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -172,11 +173,13 @@ impl SnapshotState {
         })
     }
 
-    /// Accept an atomic full observation; failure leaves the previous one intact.
+    /// Accept an atomic full observation; failure leaves the previous one intact. Returns
+    /// `false` for a repeat of the accepted revision.
     ///
     /// # Errors
     /// Rejects oversized, malformed, stale, wrong-session, changed-epoch,
-    /// duplicate-item, conflicting-revision and unsupported-schema observations.
+    /// duplicate-item, conflicting-revision and unsupported-schema observations, and
+    /// execution lifecycles beyond presentation bounds.
     pub fn accept(&mut self, json: &str) -> Result<bool, &'static str> {
         if json.len() > MAX_RESPONSE_BYTES {
             return Err("response too large");
@@ -236,7 +239,9 @@ impl SnapshotState {
     /// browser renders comes from its own engine, not from the observed snapshot.
     ///
     /// # Errors
-    /// Rejects foreign references, missing observations and oversized ranges.
+    /// Rejects a missing observation, items without an artifact result, unknown reference keys,
+    /// empty ranges or ranges over 128 KiB, offsets past the reference's length and oversized
+    /// requests.
     pub fn prepare_artifact(
         &self,
         item: &bcode_session_view_models::TranscriptViewItem,
@@ -305,11 +310,13 @@ impl SnapshotState {
         Ok(json)
     }
 
-    /// Prepare only a narrow browser permission, turn cancellation, or producer-owned interaction input.
+    /// Prepare only a narrow browser permission or permission batch decision, fence approval,
+    /// turn cancellation, or producer-owned interaction input.
     /// This does not retain a retry receipt or authorize arbitrary session actions.
     ///
     /// # Errors
-    /// Rejects malformed/oversized input, unsupported operations and nonpending IDs.
+    /// Rejects malformed/oversized input, unsupported operations, a missing observation,
+    /// nonpending IDs, inactive turns and remember choices the permission does not offer.
     pub fn prepare_control(&self, json: &str) -> Result<String, &'static str> {
         if json.len() > MAX_REQUEST_BYTES {
             return Err("request too large");
@@ -401,7 +408,7 @@ impl SnapshotState {
     /// The host must refresh after every attempt, including transport ambiguity.
     ///
     /// # Errors
-    /// Rejects oversized, malformed and unrelated application outcomes.
+    /// Rejects oversized, malformed, unsupported-schema and unrelated application outcomes.
     pub fn accept_control(&self, action_json: &str, json: &str) -> Result<(), &'static str> {
         if action_json.len() > MAX_REQUEST_BYTES || json.len() > MAX_RESPONSE_BYTES {
             return Err("response too large");
@@ -524,7 +531,9 @@ impl SnapshotState {
     /// Retain an exact submit payload. Never replace an unresolved operation.
     ///
     /// # Errors
-    /// Rejects invalid identity, empty text, absent snapshot and oversized body.
+    /// Rejects invalid identity, empty text, incomplete `/native` commands, absent snapshot and
+    /// oversized body. None of these apply while an operation is unresolved: its payload is
+    /// returned instead.
     pub fn prepare_submission(
         &mut self,
         identity: String,
@@ -605,7 +614,9 @@ impl SnapshotState {
 
     /// Retain preparation before native dispatch; an existing captured envelope is immutable.
     /// # Errors
-    /// Rejects malformed, mismatched or non-preparation responses.
+    /// Rejects oversized, malformed, mismatched or non-preparation responses, a missing or
+    /// already prepared submission, a `/native` submission without a native backend and a
+    /// prepared input over the request budget.
     pub fn accept_preparation(&mut self, json: &str) -> Result<(), &'static str> {
         if json.len() > MAX_RESPONSE_BYTES {
             return Err("preparation too large");
@@ -677,8 +688,8 @@ impl SnapshotState {
     /// Returns the settled submission so a host clears only its exact draft.
     ///
     /// # Errors
-    /// Rejects malformed/oversized responses, unsupported schemas, non-durable
-    /// outcomes and receipts for a different session or submission.
+    /// Rejects malformed/oversized responses, a missing pending submission, unsupported
+    /// schemas, non-durable outcomes and receipts for a different session or submission.
     pub fn settle_submission(&mut self, json: &str) -> Result<SettledSubmission, &'static str> {
         if json.len() > MAX_RESPONSE_BYTES {
             return Err("response too large");

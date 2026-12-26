@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 pub struct BrowserPolicy {
     /// Contract version, currently one.
     pub schema_version: u16,
-    /// Effective theme and keymap fingerprint.
+    /// Fingerprint of the exported policy's contents; a surface replaces its installed policy
+    /// only when this changes.
     pub revision: String,
     /// Fully resolved native theme definition; `None` when no theme resolved
     /// natively, in which case consumers fall back as the native host does.
@@ -126,16 +127,21 @@ pub enum OffscreenFocus {
     /// Return input to the composer until the interaction is visible.
     Suspend,
 }
-/// One resolved style, with RGB colors rather than terminal palette guesses.
+/// One resolved style, with RGB colors or explicit palette indices rather than terminal palette
+/// guesses.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 // Wire-level style flags are independent modifier bits, not exclusive states.
 #[allow(clippy::struct_excessive_bools)]
 pub struct BrowserStyle {
+    /// RGB text color; a parsed policy never pairs it with `foreground_palette`.
     pub foreground: Option<[u8; 3]>,
+    /// RGB background color; a parsed policy never pairs it with `background_palette`.
     pub background: Option<[u8; 3]>,
+    /// Text color as a terminal palette index.
     #[serde(default)]
     pub foreground_palette: Option<u8>,
+    /// Background color as a terminal palette index.
     #[serde(default)]
     pub background_palette: Option<u8>,
     #[serde(default)]
@@ -155,7 +161,9 @@ pub struct BrowserStyle {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserBinding {
+    /// Input context the binding applies in, such as `chat` or `permission`.
     pub scope: String,
+    /// Strokes pressed in sequence to trigger the binding.
     pub chord: Vec<BrowserStroke>,
     pub binding: BrowserResolvedBinding,
     /// Effective native multi-tap activation, absent for immediate bindings.
@@ -178,6 +186,7 @@ pub struct BrowserMultiTap {
 // Wire-level keyboard modifiers are independent bits and may be combined.
 #[allow(clippy::struct_excessive_bools)]
 pub struct BrowserStroke {
+    /// The character typed, or a key name such as `Enter` or `ArrowLeft`.
     pub key: String,
     pub ctrl: bool,
     pub alt: bool,
@@ -188,9 +197,13 @@ pub struct BrowserStroke {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrowserResolvedBinding {
+    /// Apply an editing command to the text input.
     Editor { command: BrowserEditorCommand },
+    /// Extend the text input's selection by a motion.
     Selection { motion: BrowserMotion },
+    /// Run the application action with this identifier.
     Host { action: String },
+    /// Consume the stroke and do nothing.
     Ignored,
 }
 /// Exact portable spelling of the BMUX editor command family.
@@ -356,7 +369,9 @@ impl BrowserPolicy {
     /// Validate an exact resolved native policy before installing any of it.
     ///
     /// # Errors
-    /// Rejects malformed, unsupported, oversized or duplicate effective bindings.
+    /// Rejects oversized or malformed JSON, an unsupported schema version or revision, styles
+    /// that exceed their bounds or give one color both as RGB and as a palette index, bindings
+    /// or visual policies beyond their bounds, and duplicate effective bindings.
     pub fn parse(json: &str) -> Result<Self, &'static str> {
         if json.len() > 1024 * 1024 {
             return Err("presentation policy too large");

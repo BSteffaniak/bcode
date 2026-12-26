@@ -10,7 +10,8 @@
 //! * One job per lane ([`HistoryLane`]): a newer request in a lane supersedes the older job,
 //!   whose late response is then a stale claim.
 //! * A failed read leaves the engine request unanswered; the host re-issues it with backoff
-//!   while the engine still awaits it ([`HistoryRetries`]).
+//!   while the engine still awaits it ([`HistoryRetries`]), unless the failure is permanent
+//!   (an event beyond the response bound).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

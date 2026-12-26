@@ -10,9 +10,9 @@
 //! * Poll again with each returned cursor. Re-polling with an older cursor after a lost
 //!   response re-delivers the same inputs in the same order.
 //! * [`Continuity::Gap`] means inputs between the old cursor and the new one are unavailable
-//!   (backend reattachment, resync, or retention exceeded): rehydrate with a bounded history
-//!   request (`Window(LiveState)` while live, else nothing beyond the engine's own requests)
-//!   and continue from the returned cursor.
+//!   (backend reattachment, resync, or retention exceeded): a live window rehydrates with a
+//!   bounded tail read (`Window(Tail)`), a detached one needs nothing beyond the engine's own
+//!   requests; continue from the returned cursor.
 //!
 //! Snapshots requested with [`SLIM_SNAPSHOT_QUERY`] omit transcript items; permissions,
 //! interactions, queue, model status and lifecycle stay on the snapshot path.
@@ -105,7 +105,8 @@ pub enum FeedError {
     Server(String),
     /// The response uses a wire version this browser does not understand.
     UnsupportedVersion(u16),
-    /// The response exceeds [`crate::MAX_RESPONSE_BYTES`].
+    /// The response exceeds its route's bound: [`MAX_HISTORY_RESPONSE_BYTES`] for history
+    /// pages, [`crate::MAX_RESPONSE_BYTES`] for live batches.
     TooLarge,
     /// The response is not a feed response.
     Malformed,

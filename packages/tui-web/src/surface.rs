@@ -239,10 +239,11 @@ impl SessionSurface {
 
     /// Replace the accepted non-transcript observation (the snapshot variant without
     /// transcript items: permissions, interactions, queue, runtime and lifecycle) and install
-    /// a changed effective presentation policy.
+    /// a changed effective presentation policy. Returns whether the observation changed.
     ///
     /// # Errors
-    /// See [`SnapshotState::accept`].
+    /// Rejects invalid or unexpectedly omitted presentation policies, and everything
+    /// [`SnapshotState::accept`] rejects.
     pub fn accept_snapshot(&mut self, json: &str) -> Result<bool, &'static str> {
         if json.len() > crate::MAX_RESPONSE_BYTES {
             return Err("response too large");
@@ -778,8 +779,9 @@ impl SessionSurface {
         Ok(candidates)
     }
 
-    /// Claim the next bounded producer artifact page. One lease is outstanding;
-    /// failed/expired work retries at most twice with monotonic backoff.
+    /// Claim the next bounded producer artifact page, as `{"claim","request_json"}`; `now` is
+    /// in monotonic milliseconds. One lease is outstanding; a failed or expired page is
+    /// attempted at most twice, after a backoff.
     ///
     /// # Errors
     ///
@@ -930,7 +932,7 @@ impl SessionSurface {
     /// canonical artifact port rather than granting filesystem/service access.
     ///
     /// # Errors
-    /// Rejects missing/stale references and oversized ranges.
+    /// Rejects a missing observation, missing/stale references and oversized ranges.
     pub fn prepare_visual_artifact(
         &mut self,
         item_id: &str,
@@ -971,7 +973,8 @@ impl SessionSurface {
     /// Deliver only the exact pending canonical range to its selected producer.
     ///
     /// # Errors
-    /// Rejects stale observations, foreign references and malformed ranges.
+    /// Rejects a missing request, stale observations, foreign references, changed reference
+    /// versions and malformed ranges.
     pub fn accept_visual_artifact(&mut self, json: &str) -> Result<bool, &'static str> {
         let pending = self
             .inner
@@ -1067,7 +1070,8 @@ impl SessionSurface {
     /// Prepare a bounded canonical artifact range of a resident transcript item.
     ///
     /// # Errors
-    /// Rejects missing or non-artifact items, foreign references and invalid bounds.
+    /// Rejects a missing observation, missing or non-artifact items, foreign references and
+    /// invalid bounds.
     pub fn prepare_artifact(
         &self,
         item_id: &str,
@@ -1087,7 +1091,8 @@ impl SessionSurface {
             .prepare_artifact(item, reference_key, offset, length)
     }
 
-    /// Capture current semantic identity before loading one bounded artifact image.
+    /// Capture current semantic identity before loading one bounded artifact image. Returns
+    /// whether the reference can be loaded as one.
     #[must_use]
     pub fn prepare_image(&mut self, item_id: &str, reference: &str) -> bool {
         let transcript = &self.inner.transcript;
@@ -1132,7 +1137,8 @@ impl SessionSurface {
     }
 
     /// The document of the page frame `key` showing `source` ([`crate::pages::frame_document`]);
-    /// `None` when the block no longer shows that source.
+    /// `None` when the block no longer shows that source, the page has no HTML or its libraries
+    /// are not all loaded.
     #[must_use]
     pub fn page_document(&self, key: &str, source: &str) -> Option<String> {
         let page = self.inner.transcript.page(key, source)?;
@@ -1232,7 +1238,8 @@ impl SessionSurface {
         self.inner.transcript.engine().selected_text()
     }
 
-    /// Configure explicit application command overrides (bounded JSON key map).
+    /// Configure explicit application command overrides (bounded JSON key map). They apply only
+    /// while no presentation policy is installed.
     ///
     /// # Errors
     /// Rejects malformed or oversized keymap configuration.
@@ -1429,7 +1436,8 @@ impl SessionSurface {
     }
 
     /// Prepare and render to a caller-owned local presentation sink (no network frame
-    /// decode), as the browser's Canvas presentation does.
+    /// decode), as the browser's Canvas presentation does. Returns `false` when the frame was
+    /// unchanged.
     ///
     /// # Errors
     /// Returns bounded presentation or output errors.
