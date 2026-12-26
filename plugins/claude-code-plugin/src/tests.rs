@@ -1169,7 +1169,10 @@ async fn refused_requests_do_not_start_a_runtime() {
     );
     login.schema_version = u16::MAX;
     let context = bare_context();
-    assert_eq!(refusal(prepare_handoff(&context, login)), "invalid_request");
+    assert_eq!(
+        refusal(prepare_handoff(&context, login).map(drop)),
+        "invalid_request"
+    );
     let discover = HarnessModelsRequest {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: "models".into(),
@@ -1185,6 +1188,39 @@ async fn refused_requests_do_not_start_a_runtime() {
     assert!(plugin.runtime.get().is_err());
     assert_eq!(refusal(plugin.on_runtime(async {}).await), "unavailable");
     assert!(plugin.state.lock().await.processes.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_login_plan_names_the_installed_version_after_an_upgrade() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+    let executable = path("native");
+    std::fs::write(&executable, "#!/bin/sh\necho '9.9.9 (Claude Code)'\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = path("home");
+    std::fs::create_dir(&home).unwrap();
+    let mut instance = harness_instance();
+    instance.executable.clone_from(&executable);
+    instance.config_namespace.clone_from(&home);
+    instance.auth.credential_namespace.clone_from(&home);
+    let mut context = bare_context();
+    context.config.config = serde_json::json!({"instances": {instance.instance_id.clone(): {
+        "billing": {"route": "native"}, "executable": executable, "config_directory": home,
+        "exact_version": "2.1.308", "verified_native_auth": true,
+        "verified_native_auth_status": true, "verified_session_state": false,
+    }}});
+    let request = bcode_harness_models::HarnessLoginRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: "login".into(),
+        instance,
+    };
+    let plugin = ClaudeCodePlugin::default();
+    let reply = plugin.installed_handoff(&context, request).await.unwrap();
+    // The client compares the whole output.
+    assert_eq!(reply.plan.expected_version, "9.9.9 (Claude Code)");
+    plugin.release().await.unwrap();
 }
 
 fn bare_context() -> NativeServiceContext {

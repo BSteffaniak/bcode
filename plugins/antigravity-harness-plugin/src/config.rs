@@ -29,8 +29,8 @@ pub struct InstanceConfig {
     pub gemini_dir: String,
     /// Version reported by `agy --version` when the instance was prepared.
     ///
-    /// Opening a new session does not check it, but the recovery preflight refuses to resume a
-    /// session bound to another version, and the client refuses a login if `agy` reports another.
+    /// Opening a new session or signing in does not check it, but the recovery preflight refuses to
+    /// resume a session bound to another version.
     pub exact_version: String,
 }
 

@@ -1,6 +1,6 @@
 //! Optional `harness-terminal-auth/v1` preparation: a namespace-bound plan for the
 //! client to run `agy acp --login` in its own terminal. The login is not launched in the daemon
-//! (only `agy --version`, when no configured version exists), and a prepared plan is neither
+//! (only `agy --version`), and a prepared plan is neither
 //! readiness nor permission; the host reinspects status afterwards.
 use crate::config::Config;
 use crate::transport::AcpError;
@@ -110,13 +110,11 @@ pub fn prepare_login(
     let plan = Config::from_context(context)
         .and_then(|config| {
             config.validate_instance(&request.instance)?;
-            match config.instances.get(&request.instance.instance_id) {
-                Some(selected) => Ok(selected.exact_version.clone()),
-                None => crate::transport::probe_version(&crate::launch(
-                    &request.instance,
-                    &request.instance.config_namespace,
-                )?),
-            }
+            // The version that is installed now, which an update makes differ from the configured one.
+            crate::transport::probe_version(&crate::launch(
+                &request.instance,
+                &request.instance.config_namespace,
+            )?)
         })
         .and_then(|version| {
             login_plan(
@@ -182,5 +180,48 @@ mod tests {
         assert_eq!(plan.environment["HOME"], "/home/user");
         assert!(!plan.environment.contains_key("GEMINI_API_KEY"));
         assert!(!plan.environment.contains_key("GOOGLE_API_KEY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_names_the_installed_version_after_an_upgrade() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+        let executable = path("native");
+        std::fs::write(&executable, "#!/bin/sh\necho '1.9.0'\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = path("home");
+        std::fs::create_dir(&home).unwrap();
+        let mut instance = crate::tests::instance();
+        instance.executable.clone_from(&executable);
+        instance.config_namespace.clone_from(&home);
+        instance.auth.credential_namespace.clone_from(&home);
+        let context = NativeServiceContext {
+            plugin_id: PLUGIN_ID.into(),
+            request: bcode_plugin_sdk::ServiceRequest {
+                interface_id: String::new(),
+                operation: String::new(),
+                payload: Vec::new(),
+            },
+            config: bcode_plugin_sdk::PluginConfigContext {
+                config: serde_json::json!({"instances": {instance.instance_id.clone(): {
+                    "executable": executable, "gemini_dir": home, "exact_version": "0.0.1"
+                }}}),
+                ..Default::default()
+            },
+            events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+            bridge: bcode_plugin_sdk::ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
+            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        };
+        let request = HarnessLoginRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "login".into(),
+            instance,
+        };
+        let reply = prepare_login(request, &context).unwrap();
+        assert_eq!(reply.plan.expected_version, "1.9.0");
     }
 }
