@@ -73,11 +73,15 @@ pub async fn invoke(
             .0
             .lock()
             .map_err(|_| ClientError::UnexpectedResponse)?;
-        if entries.len() >= 4096
-            || entries.values().filter(|entry| entry.is_some()).count() >= 64
-            || entries.contains_key(&context.invocation_id)
-        {
-            return Err(ClientError::UnexpectedResponse);
+        if entries.contains_key(&context.invocation_id) {
+            return Err(ClientError::Protocol(
+                "plugin invocation ID is already in use".into(),
+            ));
+        }
+        if entries.len() >= 4096 || entries.values().filter(|entry| entry.is_some()).count() >= 64 {
+            return Err(ClientError::Protocol(
+                "too many plugin invocations are running".into(),
+            ));
         }
         entries.insert(context.invocation_id.clone(), Some(sender));
     }
@@ -91,7 +95,7 @@ pub async fn invoke(
         if let Some(session) = context.workspace.session_id.as_deref() {
             let session = session
                 .parse()
-                .map_err(|_| ClientError::UnexpectedResponse)?;
+                .map_err(|_| ClientError::Protocol("invalid workspace session ID".into()))?;
             // Attach bounded projection metadata on the same socket that owns the
             // invocation, never full canonical history or another client identity.
             connection.attach_session_recent(session, 1).await?;
