@@ -8,7 +8,7 @@ use brouter_catalog_models::{CatalogFile, CatalogModelMetadata};
 use brouter_config_models::ProviderKind;
 use thiserror::Error;
 
-/// Fallback catalog lookup error.
+/// Fallback catalog loading error.
 #[derive(Debug, Error)]
 pub enum CatalogError {
     #[error("failed to parse embedded fallback catalog: {0}")]
@@ -36,7 +36,8 @@ impl FallbackCatalog {
         Ok(Self { models })
     }
 
-    /// Returns a fallback catalog entry for the provider/model pair.
+    /// Returns the first entry that exactly matches the provider kind, provider
+    /// family, and upstream model, or `None` if there is no such entry.
     #[must_use]
     pub fn find(
         &self,
@@ -60,6 +61,11 @@ impl FallbackCatalog {
 }
 
 impl Default for FallbackCatalog {
+    /// Loads the embedded brouter fallback catalog.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the embedded catalog TOML is invalid.
     fn default() -> Self {
         Self::embedded().expect("embedded fallback catalog should parse")
     }
