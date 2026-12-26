@@ -259,6 +259,11 @@ impl Queues {
         guard(&self.dispatchable).len()
     }
 
+    /// The sessions that [`Self::dispatchable_count`] counts.
+    pub fn dispatchable_sessions(&self) -> Vec<SessionId> {
+        guard(&self.dispatchable).iter().copied().collect()
+    }
+
     /// Forget daemon memory of a session that went away.
     pub fn forget(&self, session: SessionId) {
         guard(&self.dispatchable).remove(&session);

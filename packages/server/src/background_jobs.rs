@@ -176,6 +176,15 @@ impl BackgroundJobs {
         self.lock().len()
     }
 
+    /// The sessions whose jobs are followed, once for each job.
+    #[must_use]
+    pub fn sessions(&self) -> Vec<SessionId> {
+        self.lock()
+            .values()
+            .map(|followed| followed.session)
+            .collect()
+    }
+
     /// Jobs `session_id`'s turn waits for.
     #[must_use]
     pub fn holding_turn(&self, session_id: SessionId) -> usize {

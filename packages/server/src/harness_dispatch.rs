@@ -354,6 +354,10 @@ pub trait ManagedSessionBackend: Send + Sync {
     fn busy_native_sessions(&self) -> usize {
         0
     }
+    /// The sessions that [`Self::busy_native_sessions`] counts, as far as they are known.
+    fn busy_native_session_ids(&self) -> Vec<SessionId> {
+        Vec::new()
+    }
     /// Immediately revoke permission bypass on any live managed tool queue for `session_id`.
     fn revoke_tool_queue_bypass(&self, session_id: SessionId) {
         let _ = session_id;
@@ -1220,6 +1224,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     }
     fn busy_native_sessions(&self) -> usize {
         self.runtime.busy_native_sessions()
+    }
+    fn busy_native_session_ids(&self) -> Vec<SessionId> {
+        self.runtime.busy_native_session_ids()
     }
     fn native_session_busy(&self, session_id: SessionId) -> bool {
         self.runtime.native_session_busy(session_id)

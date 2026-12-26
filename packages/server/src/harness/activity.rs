@@ -252,6 +252,21 @@ impl NativeActivity {
             sessions.values().filter(|activity| activity.busy()).count()
         })
     }
+
+    /// The sessions that [`Self::busy_sessions`] counts; none are known of a poisoned tracker.
+    #[must_use]
+    pub fn busy_session_ids(&self) -> Vec<SessionId> {
+        self.sessions.lock().map_or_else(
+            |_| Vec::new(),
+            |sessions| {
+                sessions
+                    .iter()
+                    .filter(|(_, activity)| activity.busy())
+                    .map(|(session, _)| *session)
+                    .collect()
+            },
+        )
+    }
 }
 
 #[cfg(test)]

@@ -1838,6 +1838,10 @@ pub struct ServerStatus {
     /// Why the daemon currently refuses idle-only shutdown, if anything blocks it.
     #[serde(default)]
     pub idle_shutdown_blocker: Option<String>,
+    /// The sessions whose work blocks idle-only shutdown. Empty while something blocks it that
+    /// belongs to no session.
+    #[serde(default)]
+    pub idle_shutdown_blocking_sessions: Vec<SessionId>,
     /// Each connected client; being connected does not block idle shutdown.
     #[serde(default)]
     pub connected_clients: Vec<ConnectedClient>,
@@ -5964,6 +5968,7 @@ mod tests {
                     metrics_report: Box::default(),
                     active_runtime_work: Vec::new(),
                     idle_shutdown_blocker: None,
+                    idle_shutdown_blocking_sessions: vec![SessionId::new()],
                 },
             }),
             Response::Ok(ResponsePayload::SessionList {
