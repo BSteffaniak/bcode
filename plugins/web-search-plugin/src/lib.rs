@@ -102,6 +102,9 @@ fn progress_lifecycle_event(
 /// Unless `web_search.fetch.fallbacks` is non-empty and omits `jina_reader`, a non-rendered
 /// `web.fetch` also sends the URL to the third-party Jina reader (`r.jina.ai`) when the direct
 /// request fails, returns status 401, 403 or 429, or yields under 200 bytes of text.
+///
+/// A `web.fetch` with a `prompt` sends the page text to Gemini or Perplexity when either has an
+/// API key, unless `provider` or, without one, `BCODE_WEB_FETCH_PROVIDER` is `content`.
 #[derive(Default)]
 pub struct WebSearchPlugin {
     runtime: RetainedRuntime,
