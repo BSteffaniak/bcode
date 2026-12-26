@@ -2,14 +2,14 @@
 use crate::{
     carry::{self, ended, forget_work, keep_work},
     claude::{self, ClaudeSignIn, SignIn},
-    config::{MachinesConfig, Settings},
+    config::{self, MachinesConfig, Settings},
     github, install,
     layers::{self, Layer},
     packs::Packs,
     providers::{self, Provider},
     record::{self, Record},
     setup,
-    share::Share,
+    share::{self, Share},
     stores, unsaved,
 };
 use bcode_client::BcodeClient;
@@ -19,6 +19,7 @@ use bcode_session_models::{SessionId, SessionSummary};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{
     fmt::Write as _,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -225,6 +226,13 @@ pub(crate) struct Create {
     /// broker].
     #[arg(long, value_name = "SIGN_IN", conflicts_with = "no_setup")]
     pub claude: Option<ClaudeSignIn>,
+    /// File whose text every agent there is given, besides those in the configuration. `-` is
+    /// standard input. May be repeated.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_setup")]
+    pub instructions: Vec<PathBuf>,
+    /// Such texts that were read before.
+    #[arg(skip)]
+    pub told: Vec<String>,
     /// Leave the machine as the provider made it.
     #[arg(long)]
     pub no_setup: bool,
@@ -452,7 +460,7 @@ impl Wares {
         settings.profile(profile)?;
         let config = settings.placed(profile, &info.provider_id, info.existing, chosen)?;
         let sign_in = claude_sign_in(record.claude, &config)?;
-        let share = Share::read(&config).await?;
+        let share = Share::read(&config, &record.instructions).await?;
         record.sent = Some(share.fingerprint(format!("{sign_in:?}").as_bytes())?);
         Ok(Self {
             config,
@@ -852,8 +860,26 @@ pub(crate) async fn create(
     client: &BcodeClient,
     providers: &[Provider<'_>],
     settings: &Settings,
-    arguments: Create,
+    mut arguments: Create,
 ) -> Result<(), String> {
+    for path in std::mem::take(&mut arguments.instructions) {
+        arguments.told.push(given_text(&path)?);
+    }
+    if arguments.origin.is_none() {
+        arguments.origin = origin().await;
+    }
+    let (_, machine) = make(client, providers, settings, arguments).await?;
+    println!("{}", machine.name);
+    Ok(())
+}
+
+/// Create a machine and set it up.
+async fn make<'a, 'b>(
+    client: &BcodeClient,
+    providers: &'b [Provider<'a>],
+    settings: &Settings,
+    arguments: Create,
+) -> Result<(&'b Provider<'a>, Machine), String> {
     let Create {
         name,
         profile,
@@ -865,8 +891,10 @@ pub(crate) async fn create(
         project,
         hours,
         claude,
+        told,
         no_setup,
-        origin: known_origin,
+        origin,
+        ..
     } = arguments;
     check_name(&name)?;
     let profile = settings.profile(profile.as_deref())?;
@@ -884,16 +912,13 @@ pub(crate) async fn create(
     let usual_copy = usual.copy_of.as_deref().filter(|_| !without_copy);
     let (provider, source) = place(providers, named, copy_of.as_deref(), usual_copy).await?;
     unused(provider, &name).await?;
-    let known_origin = match known_origin {
-        None => origin().await,
-        known => known,
-    };
     let mut record = Record {
         profile,
         claude,
         with: with.clone(),
+        instructions: told,
         plain,
-        origin: known_origin.clone(),
+        origin: origin.clone(),
         ..Record::default()
     };
     let provider_id = &*provider.info.provider_id;
@@ -934,12 +959,12 @@ pub(crate) async fn create(
         None => None,
     };
     let request = MachineCreateRequest {
-        name: name.clone(),
+        name,
         copy_of,
         address: None,
         size: size.or(placed.size),
         project,
-        origin: known_origin,
+        origin,
         lifetime_seconds,
     };
     let machine = provider.create(request).await?;
@@ -951,8 +976,16 @@ pub(crate) async fn create(
         equip(provider, &machine, wares, &layers, &wanted).await?;
         keep_work(client, settings, provider, &machine).await;
     }
-    println!("{name}");
-    Ok(())
+    Ok((provider, machine))
+}
+
+/// The text of a file, or of standard input for `-`.
+fn given_text(path: &Path) -> Result<String, String> {
+    if path == Path::new("-") {
+        return std::io::read_to_string(std::io::stdin())
+            .map_err(|error| format!("could not read standard input: {error}"));
+    }
+    share::read_text(&config::local_path(path)?)
 }
 
 /// Set a new machine up and add its layers.
@@ -1560,6 +1593,8 @@ mod tests {
         ));
         assert!(parse(&["create", "box", "--claude", "broker", "--no-setup"]).is_err());
         assert!(parse(&["create", "box", "--with", "web", "--no-setup"]).is_err());
+        assert!(parse(&["create", "box", "--instructions", "a"]).is_ok());
+        assert!(parse(&["create", "box", "--instructions", "a", "--no-setup"]).is_err());
     }
 
     #[test]

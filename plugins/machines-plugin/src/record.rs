@@ -20,6 +20,8 @@ pub struct Record {
     pub sent: Option<String>,
     /// What else it was created with, for one that goes on with its work.
     pub with: Vec<String>,
+    /// What agents there are told that agents on other machines are not.
+    pub instructions: Vec<String>,
     pub plain: bool,
     pub hours: Option<f64>,
     pub project: Option<String>,

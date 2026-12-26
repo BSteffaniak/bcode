@@ -12,7 +12,7 @@ const PLUGIN_ID: &str = "bcode.machines";
 /// How many of the default configuration files, the last ones, belong to the repository.
 const REPOSITORY_FILES: usize = 2;
 /// What a machine gets from this computer. `inherit = false` clears these of every earlier level.
-const SHARED: [&str; 8] = [
+const SHARED: [&str; 9] = [
     "claude",
     "config",
     "credentials",
@@ -20,8 +20,11 @@ const SHARED: [&str; 8] = [
     "git",
     "git_author",
     "github",
+    "instructions",
     "setup",
 ];
+/// Lists that every level adds to, the later ones after the earlier.
+const ADDED: [&str; 2] = ["config", "instructions"];
 
 /// The settings of one machine.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -45,6 +48,8 @@ pub struct MachinesConfig {
     pub inherit: Option<bool>,
     /// Bcode configuration files to merge over the user's own, in order.
     pub config: Vec<PathBuf>,
+    /// Files whose text every agent on the machine is given, in order.
+    pub instructions: Vec<PathBuf>,
     /// Files and directories to copy, relative to the home directory.
     pub files: Vec<String>,
     /// Who commits made there are from, where that differs from here.
@@ -323,11 +328,12 @@ impl Settings {
                 clear(&mut settings);
             }
             let mut level = level.clone();
-            // Every level's files count, the later ones over the earlier.
-            if let (Some(Value::Array(before)), Some(Value::Array(after))) =
-                (settings.get("config"), level.get_mut("config"))
-            {
-                after.splice(0..0, before.iter().cloned());
+            for name in ADDED {
+                if let (Some(Value::Array(before)), Some(Value::Array(after))) =
+                    (settings.get(name), level.get_mut(name))
+                {
+                    after.splice(0..0, before.iter().cloned());
+                }
             }
             // A source or target takes the place of the earlier one, instead of joining it.
             if let (Some(Value::Table(before)), Some(Value::Table(after))) =
@@ -426,6 +432,7 @@ mod tests {
             hours = 2.0
             profile = "web"
             config = ["all.toml"]
+            instructions = ["all.md"]
             claude = "subscription"
             [git]
             email = "all@example.com"
@@ -442,6 +449,7 @@ mod tests {
             layers = ["web"]
             hours = 5.0
             config = ["web.toml"]
+            instructions = ["web.md", "more.md"]
             [profiles.other]
             provider = "two"
             [profiles.untrusted]
@@ -468,6 +476,12 @@ mod tests {
         assert_eq!(web.git.email.as_deref(), Some("all@example.com"));
         let files: Vec<_> = web.config.iter().filter_map(|file| file.to_str()).collect();
         assert_eq!(files, ["all.toml", "one.toml", "web.toml"]);
+        let files: Vec<_> = web
+            .instructions
+            .iter()
+            .filter_map(|file| file.to_str())
+            .collect();
+        assert_eq!(files, ["all.md", "web.md", "more.md"]);
         assert!(web.inherits());
         let npm = &web.credentials["npm"];
         assert_eq!(npm.from.command.as_deref(), Some("print it"));

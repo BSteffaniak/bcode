@@ -21,6 +21,7 @@ bcode machine delete work
 bcode machine continue work          # go on with the work of one that ended
 
 bcode machine create work --profile web   # a kind of machine you described; see below
+bcode machine create work --instructions notes.md  # tell every agent there; see below
 bcode machine apply work --with api  # add a layer to it
 bcode machine prepare base --profile web  # for others to start from
 bcode machine sync work              # send your current settings and credentials again
@@ -44,6 +45,7 @@ A new machine starts with your setup:
   your home directory become paths in the machine's. Bcode's saved sign-ins, the settings of
   machines, plugin sources and a repository's `bcode.toml` stay here. A key written out in one of the
   files listed goes along.
+* **Your instructions** for agents, when you configured some; see below.
 * **Git's name and email**, from your global Git settings.
 * **GitHub**, for `git` and `gh`; see below.
 * **Claude Code's token**, when you saved one; see below.
@@ -68,12 +70,44 @@ inherit = false                                   # nothing of yours
 config = ["~/machines/untrusted.toml"]            # except what is named here
 ```
 
-With `inherit = false`, what earlier levels share does not count either.
+With `inherit = false`, what earlier levels share does not count either. Only `config` and
+`instructions` add up: the files of every level count, in this order.
 
 `open` and `start` send what changed here since the last time. When Bcode's settings were edited on
 the machine, they leave those alone and say so. `sync` always sends everything, runs the commands of
 your credentials again, and keeps an edited `bcode.toml` as `bcode.toml.replaced`; `sync --all` does
 it for every running machine you set up from this computer.
+
+### Instructions
+
+Every agent on a machine can be told what you want of agents there, without you repeating it in each
+session. Write it to files here, in your own words, and name them:
+
+```toml
+[plugins.config."bcode.machines"]
+instructions = ["~/machines/instructions.md"]     # on every machine
+
+[plugins.config."bcode.machines".profiles.docs]
+instructions = ["~/machines/writing.md"]          # and this on these
+```
+
+```text
+bcode machine create work --instructions today.md # and this on that one; may be repeated
+echo "Work in German." | bcode machine create work --instructions -
+```
+
+* There are none by default, and Bcode adds nothing of its own.
+* The texts follow your own `AGENTS.md`, when the machine inherits it, in the machine's
+  `~/.config/bcode/AGENTS.md`. An `AGENTS.md` that a computer you `add`ed already has stays in front
+  of them, and is as it was once there are none.
+* Bcode's own agents read that file, and so do Claude Code, Codex and Antigravity when Bcode runs them:
+  they get it as part of [Bcode's context](../../docs/managed-external-sessions.md#bcode-context-for-native-agents),
+  which holds 16,000 characters unless you raise `max_chars`. An agent started outside of Bcode does
+  not read it.
+* A file that cannot be read stops `create` before there is a machine.
+* `open` and `start` send changed files, and `sync` does so at once. What a setting no longer names is
+  taken off the machine. Agents that already run keep what they were told when they began.
+* What `--instructions` gave stays with the machine, and with the one that goes on with its work.
 
 ### GitHub
 
@@ -284,6 +318,7 @@ store = "s3"          # for prepared machines; needed only when several are read
 bcode = "/home/me/bcode-linux"   # for machines without Bcode, instead of the release
 inherit = true        # start with your setup; computers you `add` do not
 config = ["~/machines/bcode.toml"]    # merged over your Bcode configuration
+instructions = ["~/machines/instructions.md"]   # what every agent there is told; see above
 files = [".claude/CLAUDE.md"]    # more files, copied from your home directory
 git = { name = "Me", email = "me@example.com" }   # instead of your own
 git_author = true     # or `false` for none; `true` also requires both to be known

@@ -10,6 +10,7 @@ use crate::{
 };
 use base64::Engine as _;
 use bcode_machine_models::Machine;
+use bcode_project_instructions::{DEFAULT_MAX_INSTRUCTION_BYTES, USER_INSTRUCTIONS_FILE_NAME};
 use sha2::{Digest as _, Sha256};
 use std::{
     fmt::Write as _,
@@ -23,13 +24,14 @@ use toml::{Table, Value};
 /// What Bcode reads from its configuration directory, besides `bcode.toml`. Sign-ins and devices
 /// are also kept there and are not listed.
 const CONFIGURATION: [&str; 6] = [
-    "AGENTS.md",
+    USER_INSTRUCTIONS_FILE_NAME,
     "auth-pools.toml",
     "providers",
     "skills",
     "themes",
     "workflows",
 ];
+const SETTINGS: &str = "bcode.toml";
 /// Separates an answer from what a login shell prints first.
 const MARK: &str = "--- machine ---";
 const DIRECTORY: &str = "d=\"$HOME/.config/bcode/machine\"";
@@ -46,11 +48,13 @@ pub struct Share {
     credentials: Vec<Credential>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Configuration {
     settings: String,
     /// Files and directories beside the settings.
     entries: Vec<PathBuf>,
+    /// What agents on machines are told, besides the user's own instructions.
+    instructions: String,
 }
 
 struct Credential {
@@ -68,13 +72,13 @@ impl std::fmt::Debug for Credential {
 
 impl Share {
     /// Read what the settings name. Commands that print credentials may ask the user something, so
-    /// they only run in `complete`.
-    pub async fn read(config: &MachinesConfig) -> Result<Self, String> {
+    /// they only run in `complete`. `instructions` are for this machine alone.
+    pub async fn read(config: &MachinesConfig, instructions: &[String]) -> Result<Self, String> {
         let inherits = config.inherits();
         let author = config.git_author != Some(false);
         let must = config.git_author == Some(true);
         let mut share = Self {
-            configuration: configuration(config, inherits)?,
+            configuration: configuration(config, inherits, instructions)?,
             credentials: credentials(config)?,
             ..Self::default()
         };
@@ -142,6 +146,7 @@ impl Share {
         }
         if let Some(configuration) = &self.configuration {
             add(configuration.settings.as_bytes());
+            add(configuration.instructions.as_bytes());
             for entry in &configuration.entries {
                 walk(entry, Path::new(""), DEPTH, &mut |path, file| {
                     add(path.to_string_lossy().as_bytes());
@@ -176,7 +181,9 @@ impl Share {
         machine: &Machine,
         replace: bool,
     ) -> Result<(), String> {
-        let answer = remote(provider, machine, &login(&probe_command()), &[]).await?;
+        let settings = (self.configuration.as_ref())
+            .is_some_and(|configuration| !configuration.settings.is_empty());
+        let answer = remote(provider, machine, &login(&probe_command(settings)), &[]).await?;
         let (home, edited) = probed(&answer).ok_or("unexpected output from the machine")?;
         if edited && !replace {
             eprintln!(
@@ -215,9 +222,12 @@ impl Share {
         let here = here.to_string_lossy();
         let moved = |text: &str| moved(text, &here, home);
         let failed = |error: std::io::Error| format!("could not copy the configuration: {error}");
-        let settings = directory.join("bcode.toml");
-        fs::write(settings, moved(&configuration.settings)).map_err(failed)?;
-        let mut names = vec!["bcode.toml"];
+        let mut names = Vec::new();
+        if !configuration.settings.is_empty() {
+            let settings = directory.join(SETTINGS);
+            fs::write(settings, moved(&configuration.settings)).map_err(failed)?;
+            names.push(SETTINGS);
+        }
         for entry in &configuration.entries {
             let Some(name) = entry.file_name().and_then(|name| name.to_str()) else {
                 continue;
@@ -240,6 +250,17 @@ impl Share {
             if directory.join(name).exists() {
                 names.push(name);
             }
+        }
+        if !configuration.instructions.is_empty() {
+            let file = directory.join(USER_INSTRUCTIONS_FILE_NAME);
+            let own = if names.contains(&USER_INSTRUCTIONS_FILE_NAME) {
+                fs::read_to_string(&file).map_err(failed)?
+            } else {
+                names.push(USER_INSTRUCTIONS_FILE_NAME);
+                String::new()
+            };
+            let text = joined([own.as_str(), configuration.instructions.as_str()]);
+            fs::write(file, text).map_err(failed)?;
         }
         Ok(names)
     }
@@ -409,8 +430,59 @@ async fn author_here(part: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-/// The user's settings with the machine's own files merged over them.
-fn configuration(config: &MachinesConfig, inherits: bool) -> Result<Option<Configuration>, String> {
+/// Texts as one, with an empty line between them.
+fn joined<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let texts: Vec<_> = texts
+        .into_iter()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    let mut all = texts.join("\n\n");
+    if !all.is_empty() {
+        all.push('\n');
+    }
+    all
+}
+
+/// What agents on the machine are told: the files that the settings name, then what was given for
+/// this machine alone. `own` is the user's own instructions, which go before it.
+fn instructions(
+    config: &MachinesConfig,
+    more: &[String],
+    own: Option<&PathBuf>,
+) -> Result<String, String> {
+    let mut texts = Vec::new();
+    for path in &config.instructions {
+        texts.push(read_text(&config::local_path(path)?)?);
+    }
+    texts.extend_from_slice(more);
+    let text = joined(texts.iter().map(String::as_str));
+    if text.is_empty() {
+        return Ok(text);
+    }
+    let own = own.map_or_else(|| Ok(String::new()), |own| read_text(own))?;
+    // Bcode reads no larger file, so agents would be told nothing at all.
+    let size = joined([own.as_str(), text.as_str()]).len();
+    if u64::try_from(size).is_ok_and(|size| size > DEFAULT_MAX_INSTRUCTION_BYTES) {
+        return Err(format!(
+            "the instructions for agents on the machine are larger than \
+             {DEFAULT_MAX_INSTRUCTION_BYTES} bytes"
+        ));
+    }
+    Ok(text)
+}
+
+/// A text file here, or why it cannot be used.
+pub fn read_text(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|error| format!("could not read {}: {error}", path.display()))
+}
+
+/// The user's settings with the machine's own files merged over them, and what is beside them.
+fn configuration(
+    config: &MachinesConfig,
+    inherits: bool,
+    more: &[String],
+) -> Result<Option<Configuration>, String> {
     let mut settings = Value::Table(Table::new());
     let mut entries = Vec::new();
     if inherits {
@@ -431,8 +503,7 @@ fn configuration(config: &MachinesConfig, inherits: bool) -> Result<Option<Confi
     }
     for path in &config.config {
         let path = config::local_path(path)?;
-        let text = fs::read_to_string(&path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let text = read_text(&path)?;
         let layer: Table = text
             .parse()
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -441,12 +512,20 @@ fn configuration(config: &MachinesConfig, inherits: bool) -> Result<Option<Confi
     if let Value::Table(settings) = &mut settings {
         only_portable(settings);
     }
-    let empty = settings.as_table().is_none_or(Table::is_empty);
-    if empty && entries.is_empty() {
+    let own = entries
+        .iter()
+        .find(|entry| entry.ends_with(USER_INSTRUCTIONS_FILE_NAME));
+    let instructions = instructions(config, more, own)?;
+    // An empty table is empty text.
+    let settings = toml::to_string(&settings).map_err(|error| error.to_string())?;
+    if settings.is_empty() && entries.is_empty() && instructions.is_empty() {
         return Ok(None);
     }
-    let settings = toml::to_string(&settings).map_err(|error| error.to_string())?;
-    Ok(Some(Configuration { settings, entries }))
+    Ok(Some(Configuration {
+        settings,
+        entries,
+        instructions,
+    }))
 }
 
 /// Leave out what is about this computer: its machines, its plugin builds and where it keeps state.
@@ -575,12 +654,14 @@ fn walk(
     Ok(())
 }
 
-fn probe_command() -> String {
+/// `settings` tells that Bcode's settings are to be sent. Those of a computer that never got any
+/// are of no concern otherwise.
+fn probe_command(settings: bool) -> String {
     format!(
         r#"{DIRECTORY}
 echo '{MARK}'; echo "$HOME"
 f="$HOME/.config/bcode/bcode.toml"
-if [ -e "$f" ] && [ "$(cksum <"$f")" != "$(cat "$d/config-sum" 2>/dev/null)" ]; then echo edited; else echo; fi"#
+if [ -e "$f" ] && {{ {settings} || [ -e "$d/config-sum" ]; }} && [ "$(cksum <"$f")" != "$(cat "$d/config-sum" 2>/dev/null)" ]; then echo edited; else echo; fi"#
     )
 }
 
@@ -592,27 +673,38 @@ fn probed(answer: &str) -> Option<(&str, bool)> {
     Some((home.trim_end_matches('/'), lines.next() == Some("edited")))
 }
 
-/// Unpack the configuration from standard input in place of what it had before.
+/// Unpack the configuration from standard input in place of what it had before. Instructions that
+/// are the machine's own stay in front of those sent, and are alone again once none are.
 fn configuration_command(names: &[&str]) -> String {
     let list = names.join("\n");
     let paths = names.join(" ");
-    let unpack = if names.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "chmod -R u+w {paths} 2>/dev/null || :\ntar -xf -\nchmod -R u+w {paths}\n\
-             printf '%s\\n' '{list}' >\"$d/config-files\"\ncksum <bcode.toml >\"$d/config-sum\"\n"
-        )
-    };
+    let settings = names.contains(&SETTINGS);
+    let mut unpack = String::new();
+    if !names.is_empty() {
+        let _ = writeln!(
+            unpack,
+            r#"printf '%s\n' '{list}' >"$d/config-files"
+if {instructions} && [ -e AGENTS.md ]; then cat AGENTS.md >"$d/own.md"; mv AGENTS.md "$d/AGENTS.md"; fi
+chmod -R u+w {paths} 2>/dev/null || :
+tar -xf -
+chmod -R u+w {paths}
+if [ -e "$d/own.md" ]; then {{ echo; cat AGENTS.md; }} >>"$d/own.md"; mv "$d/own.md" AGENTS.md; fi"#,
+            instructions = names.contains(&USER_INSTRUCTIONS_FILE_NAME)
+        );
+    }
+    if settings {
+        unpack.push_str("cksum <bcode.toml >\"$d/config-sum\"\n");
+    }
     format!(
         r#"set -e
 {DIRECTORY}
 umask 077
 mkdir -p "$d"
 cd "$HOME/.config/bcode"
-if [ -e bcode.toml ] && [ "$(cksum <bcode.toml)" != "$(cat "$d/config-sum" 2>/dev/null)" ]; then mv bcode.toml bcode.toml.replaced; fi
+if [ -e bcode.toml ] && {{ {settings} || [ -e "$d/config-sum" ]; }} && [ "$(cksum <bcode.toml)" != "$(cat "$d/config-sum" 2>/dev/null)" ]; then mv bcode.toml bcode.toml.replaced; fi
 if [ -e "$d/config-files" ]; then while IFS= read -r name; do chmod -R u+w "./$name" 2>/dev/null || :; rm -rf "./$name"; done <"$d/config-files"; fi
-rm -f "$d/config-files" "$d/config-sum"
+rm -f "$d/config-files" "$d/config-sum" "$d/own.md"
+if [ -e "$d/AGENTS.md" ] || [ -L "$d/AGENTS.md" ]; then mv -f "$d/AGENTS.md" AGENTS.md; fi
 {unpack}"#
     )
 }

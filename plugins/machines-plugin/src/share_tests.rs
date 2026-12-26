@@ -210,6 +210,7 @@ async fn the_configuration_arrives_with_the_machines_paths() {
         configuration: Some(Configuration {
             settings: settings.to_owned(),
             entries,
+            ..Configuration::default()
         }),
         ..Share::default()
     };
@@ -222,7 +223,7 @@ async fn the_configuration_arrives_with_the_machines_paths() {
         home.sh(&configuration_command(&names), &packed);
     };
     let probe = || {
-        let answer = home.sh(&probe_command(), b"");
+        let answer = home.sh(&probe_command(true), b"");
         let (home, edited) = probed(&answer).expect("answer");
         assert_eq!(home, there);
         edited
@@ -265,6 +266,105 @@ async fn the_configuration_arrives_with_the_machines_paths() {
     assert!(!home.path(".config/bcode/bcode.toml").exists());
     assert!(!home.path(".config/bcode/skills").exists());
     assert_eq!(home.read(".config/bcode/auth-broker-device.json"), "key");
+}
+
+#[tokio::test]
+async fn agents_are_told_the_users_instructions_and_then_the_machines() {
+    let source = tempfile::tempdir().expect("directory");
+    let own = source.path().join("AGENTS.md");
+    let general = source.path().join("general.md");
+    fs::write(&own, "Mine.\n").expect("own");
+    fs::write(&general, "\nFor all machines.\n\n").expect("general");
+    let config = |files: &[&PathBuf]| MachinesConfig {
+        inherit: Some(false),
+        instructions: files.iter().map(|file| (*file).clone()).collect(),
+        ..MachinesConfig::default()
+    };
+    // As it is for a machine that inherits, whose files come from the user's directory.
+    let share = |files: &[&PathBuf], more: &[String], own: Option<&PathBuf>| {
+        let instructions = instructions(&config(files), more, own).expect("instructions");
+        Share {
+            configuration: Some(Configuration {
+                entries: own.cloned().into_iter().collect(),
+                instructions,
+                ..Configuration::default()
+            }),
+            ..Share::default()
+        }
+    };
+    let home = Home::new();
+    let file = ".config/bcode/AGENTS.md";
+    let send = async |share: &Share| {
+        let staged = tempfile::tempdir().expect("directory");
+        let names = share.stage(staged.path(), "/home/me").expect("stage");
+        let packed = if names.is_empty() {
+            Vec::new()
+        } else {
+            archive(staged.path(), &names).await.expect("archive")
+        };
+        home.sh(&configuration_command(&names), &packed);
+    };
+    let this = ["For this one.".to_owned()];
+    let all = share(&[&general], &this, Some(&own));
+    // Sending again does not repeat anything.
+    for _ in 0..2 {
+        send(&all).await;
+        assert_eq!(
+            home.read(file),
+            "Mine.\n\nFor all machines.\n\nFor this one.\n"
+        );
+    }
+    let fewer = share(&[], &this, Some(&own));
+    assert_ne!(
+        all.fingerprint(b"").expect("all"),
+        fewer.fingerprint(b"").expect("fewer")
+    );
+    send(&fewer).await;
+    assert_eq!(home.read(file), "Mine.\n\nFor this one.\n");
+    send(&share(&[], &[], Some(&own))).await;
+    assert_eq!(home.read(file), "Mine.\n");
+    send(&Share::default()).await;
+    assert!(!home.path(file).exists());
+
+    // A computer the user already had keeps its own files.
+    let settings = ".config/bcode/bcode.toml";
+    fs::write(home.path(file), "Of this computer.\n").expect("own");
+    fs::write(home.path(settings), "own = 1").expect("settings");
+    let only = share(&[&general], &[], None);
+    for _ in 0..2 {
+        send(&only).await;
+        assert_eq!(home.read(file), "Of this computer.\n\nFor all machines.\n");
+        assert_eq!(home.read(settings), "own = 1");
+        let answer = home.sh(&probe_command(false), b"");
+        assert!(!probed(&answer).expect("answer").1);
+    }
+    send(&Share::default()).await;
+    assert_eq!(home.read(file), "Of this computer.\n");
+    assert_eq!(home.read(settings), "own = 1");
+}
+
+#[tokio::test]
+async fn unusable_instructions_show_before_there_is_a_machine() {
+    let source = tempfile::tempdir().expect("directory");
+    let read = async |content: Option<&[u8]>| {
+        let path = source.path().join("told.md");
+        if let Some(content) = content {
+            fs::write(&path, content).expect("file");
+        }
+        let config = MachinesConfig {
+            inherit: Some(false),
+            git_author: Some(false),
+            github: Some(config::GithubSignIn::None),
+            instructions: vec![path],
+            ..MachinesConfig::default()
+        };
+        Share::read(&config, &[]).await
+    };
+    assert!(read(None).await.is_err());
+    assert!(read(Some(&[0xff])).await.is_err());
+    assert!(read(Some(&vec![b'x'; 300_000])).await.is_err());
+    assert!(!read(Some(b"Told.")).await.expect("share").is_empty());
+    assert!(read(Some(b"\n")).await.expect("share").is_empty());
 }
 
 #[tokio::test]

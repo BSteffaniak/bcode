@@ -233,6 +233,8 @@ fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
         provider: asked.provider.or_else(|| Some(work.provider.clone())),
         hours: asked.hours.or(record.hours),
         claude: record.claude,
+        instructions: Vec::new(),
+        told: record.instructions.clone(),
         no_setup: false,
         origin: record.origin.clone(),
     }
@@ -428,5 +430,29 @@ pub async fn follow(
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_that_takes_over_is_like_the_one_before_it() {
+        let record = Record {
+            profile: Some("docs".to_owned()),
+            with: vec!["tools".to_owned()],
+            instructions: vec!["Told on the command line.".to_owned()],
+            ..Record::default()
+        };
+        let work = Work {
+            provider: "one".to_owned(),
+            ..Work::default()
+        };
+        let next = like(&record, &work, Continue::default(), "next".to_owned());
+        assert_eq!(next.profile, record.profile);
+        assert_eq!(next.with, record.with);
+        assert_eq!(next.told, record.instructions);
+        assert_eq!(next.provider.as_deref(), Some("one"));
     }
 }

@@ -3106,6 +3106,7 @@ dependencies = [
  "bcode_config_layers",
  "bcode_machine_models",
  "bcode_plugin_sdk",
+ "bcode_project_instructions",
  "bcode_session_models",
  "bmux_plugin_sdk",
  "clap",
