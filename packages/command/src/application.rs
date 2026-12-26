@@ -40,7 +40,8 @@ pub struct CommandInvocationRequest {
     pub deadline_ms: u64,
     /// Existing command-owned input, including optional canonical session context.
     ///
-    /// Of `context`, the daemon keeps only the session. It rejects a `command_id` over
+    /// Of `context`, the daemon keeps only the session. `args` must match the arguments the
+    /// command declares; see [`crate::arguments`]. The daemon rejects a `command_id` over
     /// 256 bytes, more than 1,024 `args`, or over 128 KiB of argument keys and values.
     pub command: InvokeCommandRequest,
 }

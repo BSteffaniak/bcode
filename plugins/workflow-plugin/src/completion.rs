@@ -141,7 +141,9 @@ pub async fn search(
         return snapshot;
     };
     let offers = offers(host, workspace).await;
-    let query = request.activation.query.to_lowercase();
+    // A name that needs quotes is inserted with them; what is typed after a quote is the name.
+    let query = request.activation.query.trim_start_matches(['"', '\'']);
+    let query = query.to_lowercase();
     let range = request.activation.range;
     let expected = request
         .document
@@ -169,6 +171,7 @@ pub async fn search(
                 end: position + query.len(),
             }]
         };
+        let replacement = bcode_command::arguments::typed_value(&offer.label).into_owned();
         snapshot.candidates.push(ComposerCandidate {
             id: format!("target-{index}"),
             matched_ranges,
@@ -179,8 +182,8 @@ pub async fn search(
                 revision: request.document.revision,
                 range,
                 expected_text: expected.clone(),
-                cursor: range.start + offer.label.len(),
-                replacement: offer.label.clone(),
+                cursor: range.start + replacement.len(),
+                replacement,
             },
             continuation: ComposerContinuation::Finish,
             label: offer.label,

@@ -79,3 +79,31 @@ async fn the_argument_completes_workflow_names_and_run_ids() {
     assert!(everything.contains(&"review".to_owned()), "{everything:?}");
     assert!(everything.contains(&run.to_string()), "{everything:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_name_opens_that_workflow_whatever_it_contains() {
+    let fixture = Fixture::new();
+    fixture.definition("env=prod", &REVIEW.replace("\"review\"", "\"env=prod\""));
+    let host = fixture.host("daemon-a");
+    for typed in ["/workflows env", "/workflows \"env"] {
+        let request = request(typed);
+        let snapshot = search(Some(&host), Some(fixture.workspace.clone()), &request).await;
+        snapshot.validate_for(&request).expect("a valid answer");
+        let [candidate] = &snapshot.candidates[..] else {
+            panic!("one workflow matches {typed}: {snapshot:?}");
+        };
+        assert_eq!(candidate.label, "env=prod");
+        let completed = format!("/workflows {}", candidate.edit.replacement);
+        assert_eq!(candidate.edit.cursor, completed.len());
+
+        let command = crate::open_command();
+        let text = command.typed_arguments(&completed).expect("an argument");
+        let args = command
+            .resolve_arguments(BTreeMap::from([(
+                bcode_command::arguments::RAW_ARGUMENTS.to_owned(),
+                text,
+            )]))
+            .expect("the completed line matches the command");
+        assert_eq!(args["target"], "env=prod");
+    }
+}
