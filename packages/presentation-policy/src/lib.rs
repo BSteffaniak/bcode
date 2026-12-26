@@ -182,7 +182,8 @@ pub struct PropertyOrigin {
 pub struct ExplainedPresentation {
     /// Final presentation after the visibility floor.
     pub presentation: ResolvedPresentation,
-    /// Origin of every property set by a rule; unlisted properties are host defaults.
+    /// Origin of every property set by a rule; unlisted properties are host defaults, except
+    /// that an unlisted section preview is the unit's `preview`.
     pub origins: Vec<PropertyOrigin>,
     /// Floor adjustments, as human-readable notes.
     pub floor: Vec<String>,
