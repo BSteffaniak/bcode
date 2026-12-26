@@ -117,6 +117,7 @@ impl Boat {
             existing: false,
             no_copies: false,
             disposable: false,
+            tells_allowance: false,
         }
     }
 

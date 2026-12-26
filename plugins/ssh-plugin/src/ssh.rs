@@ -83,6 +83,7 @@ impl Ssh {
             existing: true,
             no_copies: true,
             disposable: false,
+            tells_allowance: false,
         }
     }
 
