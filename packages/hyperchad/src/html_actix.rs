@@ -82,6 +82,19 @@ img {
     height: auto;
     max-width: 100%;
 }
+[data-hc-load-failed]::before {
+    content: "Connection lost. This page may be out of date.";
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 1;
+    padding: 8px;
+    background: #3d1d20;
+    color: #f0f6fc;
+    text-align: center;
+    pointer-events: none;
+}
 "#;
 
 #[cfg(test)]
