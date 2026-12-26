@@ -104,7 +104,7 @@ pub struct Transcript {
     /// Plain final text; never automatically logged.
     pub text: String,
 }
-/// Speech recognizer, called only on its dedicated worker.
+/// Speech recognizer; recognition blocks the calling thread.
 pub trait Recognizer: Send {
     /// Recognize or cancel without delivering partial output.
     ///

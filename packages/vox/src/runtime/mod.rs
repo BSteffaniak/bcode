@@ -577,7 +577,8 @@ impl Handle {
     }
 
     /// Request shutdown and cancel pending work for every clone. This never joins
-    /// the workers; a non-cooperative backend may outlive this call.
+    /// the workers; a non-cooperative backend may outlive this call. Any unconsumed
+    /// host result is discarded.
     pub fn shutdown(&self) {
         self.controller.shared.shutdown();
     }
