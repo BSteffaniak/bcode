@@ -474,7 +474,6 @@ async fn bind(
     })
 }
 
-/// Invoke with one validated client context; nested providers inherit its bridge.
 #[allow(clippy::too_many_arguments)]
 fn decode_command_payload(
     payload: &[u8],
@@ -594,6 +593,7 @@ fn admitted_command(
     }
 }
 
+/// Invoke with one validated client context; nested providers inherit its bridge.
 pub async fn invoke(
     state: &ServerState,
     client: ClientId,

@@ -1612,7 +1612,6 @@ fn configuration_admission_failure(
     failure("managed_configuration_unavailable", message)
 }
 
-/// Preserve existing semantic error codes while withholding private database/provider details.
 impl bcode_session_models::application::RuntimeWorkApplication for SessionApplicationHandle<'_> {
     async fn runtime_work_page(
         &self,
@@ -1756,6 +1755,7 @@ fn session_failure_for_daemon(
     session_failure_for_daemon_opt(Some(daemon_instance_id), error)
 }
 
+/// Preserve existing semantic error codes while withholding private database/provider details.
 fn session_failure_for_daemon_opt(
     daemon_instance_id: Option<&str>,
     error: &bcode_session::SessionError,

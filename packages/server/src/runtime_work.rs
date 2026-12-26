@@ -556,7 +556,6 @@ impl RuntimeWorkManager {
         snapshots
     }
 
-    /// Return active work snapshots for a session.
     /// Count observed local work within one session key range, bounded by `budget`.
     /// The completeness flag is false when more work exists than the observation budget.
     pub async fn activity_count_for_session(

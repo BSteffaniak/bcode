@@ -112,8 +112,8 @@ const MAINTENANCE_PROVIDER_SLICES_BEFORE_YIELD: usize = 1;
 /// Maintenance is serialized by `maintenance_gate` and excludes ordinary work through the
 /// write side of `work_gate`. Tokio's `RwLock` acquires fairly, so a pending writer already
 /// blocks newly arriving readers; maintenance must not additionally spin waiting for the
-/// ordinary-waiter count to reach zero. Ordinary ingestion legitimately requeues retryable
-/// work indefinitely, so such a spin can livelock and never admit maintenance.
+/// ordinary-waiter count to reach zero. Ordinary ingestion legitimately requeues incomplete
+/// and retryable work, so such a spin can livelock and never admit maintenance.
 #[derive(Debug)]
 pub(crate) struct SessionSearchWorkScheduler {
     maintenance_gate: Mutex<()>,

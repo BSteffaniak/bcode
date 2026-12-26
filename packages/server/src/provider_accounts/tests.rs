@@ -974,8 +974,6 @@ async fn assert_unavailable_credentials(
     );
 }
 
-/// A queued submission on an account-bound session records the account in its recovery
-/// recipe, and replay after the daemon lost every client resolves that same account again.
 /// A session in `root` whose selection is the `go` account, and the launch provenance of a
 /// client whose configuration file authorizes it.
 async fn account_recipe_fixture(
@@ -1020,6 +1018,8 @@ async fn account_recipe_fixture(
     (state, session_id, launch)
 }
 
+/// A queued submission on an account-bound session records the account in its recovery
+/// recipe, and replay after the daemon lost every client resolves that same account again.
 #[tokio::test]
 async fn account_recipes_replay_the_same_account_and_are_unavailable_once_it_is_gone() {
     let root = tempfile::tempdir().unwrap();

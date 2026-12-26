@@ -1,4 +1,4 @@
-//! Bootstrap behavioral coverage. Written during interface convergence; not executed.
+//! Bootstrap behavioral coverage.
 use super::*;
 
 #[test]

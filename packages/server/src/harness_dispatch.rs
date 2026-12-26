@@ -37,9 +37,10 @@ pub enum ManagedCaller {
     /// The delegating authority of `parent` over its managed child, after a parent tool call
     /// opened or continued that child. The daemon derives it only from an admitted
     /// [`Self::Invocation`] of the child's immutable canonical parent; it is never decoded
-    /// from a request. It authorizes only the child's bridged Bcode tool grant, re-admitted on
+    /// from a request. The daemon uses it only for the child's bridged Bcode tool grant and to
+    /// answer the child's native approvals that the agent's policy decides, re-admitted on
     /// every call against the child's recorded parent and workspace, so the child keeps its
-    /// tools after the parent's tool call returns. Every other operation refuses it.
+    /// tools after the parent's tool call returns. It never creates a session.
     ParentDelegation { parent: SessionId },
 }
 
@@ -234,8 +235,8 @@ pub trait ManagedSessionBackend: Send + Sync {
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
     }
     /// Close and durably release this daemon's transport for `session_id` at `generation`
-    /// when nothing needs it: no client is attached and its native work is not live (see
-    /// `docs/daemon-dormancy.md`). The conversation stays resumable by any daemon. Returns
+    /// unless its native work is live. The caller must first make sure that no client is attached
+    /// (see `docs/daemon-dormancy.md`). The conversation stays resumable by any daemon. Returns
     /// whether it was released; a conversation its native agent never confirmed is kept,
     /// because it could not be resumed.
     ///
@@ -334,8 +335,8 @@ pub trait ManagedSessionBackend: Send + Sync {
         Vec::new()
     }
     /// Admit an interactive attachment, drain once, then keep ingesting native observations in
-    /// the daemon for as long as that client stays admitted. Committed pages reach the client
-    /// through its ordinary session event subscription.
+    /// the daemon while any client stays attached or native work is live. Committed pages reach
+    /// clients through their ordinary session event subscription.
     ///
     /// # Errors
     /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the

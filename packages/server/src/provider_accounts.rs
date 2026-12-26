@@ -785,7 +785,6 @@ fn credentials_unavailable(
     format!("account credentials are unavailable for {provider} account '{account}': {reason}")
 }
 
-/// Keep invocation-specific non-auth semantics while replacing all account routing/auth policy.
 /// Resolve an account-bound context's credentials for a dispatch outside the model turn.
 ///
 /// Model turns materialize the selected account at dispatch; compaction dispatches its own
@@ -815,6 +814,7 @@ pub async fn materialize_for_session(
     Ok(())
 }
 
+/// Keep invocation-specific non-auth semantics while replacing all account routing/auth policy.
 pub fn preserve_request_context(
     context: &mut ProviderRequestContext,
     original: &ProviderRequestContext,

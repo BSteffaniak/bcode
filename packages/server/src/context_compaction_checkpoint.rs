@@ -844,8 +844,6 @@ impl LocalCheckpoint {
         Ok(())
     }
 
-    /// Every dispatched attempt, including an ambiguous interrupted request, consumes a slot.
-    /// The reservation is saved before provider dispatch; cancellation never refunds it.
     /// Admit a single contract-correction grant only from exact, settled canonical rejection.
     /// This does not supersede source state, reset counters, or replay an uncertain request.
     pub(super) async fn admit_contract_continuation(
@@ -1022,6 +1020,8 @@ impl LocalCheckpoint {
         self.save(state, session_id, key).await
     }
 
+    /// Every dispatched attempt, including an ambiguous interrupted request, consumes a slot.
+    /// The reservation is saved before provider dispatch; cancellation never refunds it.
     pub(super) async fn reserve(
         &mut self,
         state: &ServerState,
@@ -1860,8 +1860,6 @@ fn validate_reattempt(
     Ok(())
 }
 
-/// Select a complete proof within an already bounded canonical window, never scan backwards
-/// beyond it. Earlier unrelated attempts must not make an otherwise exact selection inaccessible.
 fn validate_restart_tail(
     request: &bcode_session_models::SessionCompactionRestartRequest,
     events: &[bcode_session_models::SessionEvent],
@@ -2005,6 +2003,8 @@ fn restart_failure_blocker(
     Blocker::UnsupportedFailure
 }
 
+/// Select a complete proof within an already bounded canonical window, never scan backwards
+/// beyond it. Earlier unrelated attempts must not make an otherwise exact selection inaccessible.
 fn select_restart_failure_proof(
     request: &bcode_session_models::SessionCompactionRestartRequest,
     events: &[bcode_session_models::SessionEvent],
@@ -2505,8 +2505,6 @@ pub(super) async fn prepare_restart_domain(
     prepared.into_domain()
 }
 
-/// Prepare current-format work only. The caller holds serialized runtime ownership; publication
-/// still requires the atomic domain comparison described by `PreparedRestart`.
 // Expansion is fresh synthesis, never a claim that partial carry covers new source.
 // Prove the old selection is an unchanged prefix before admitting the larger one.
 // `fresh_selection` admits the same proof for automatic provider-failure recovery, whose
@@ -2536,6 +2534,8 @@ fn validates_legacy_expansion(
     )
 }
 
+/// Prepare current-format work only. The caller holds serialized runtime ownership; publication
+/// still requires the atomic domain comparison described by `PreparedRestart`.
 // Keep source identity, allowance, and replacement validation in one pre-publication proof.
 #[allow(clippy::too_many_lines)]
 pub(super) fn prepare_restart(

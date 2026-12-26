@@ -4,8 +4,8 @@
 //!   request only when its own turn could run that very call without asking the user: its turn
 //!   bypasses permission policy, or its agent, configuration and skills allow the call outright.
 //!   Anything it would have to ask about stays with the user ([`may_run`]).
-//! * **The user's restrictions stand.** A child told to always ask the user is never answered by
-//!   its parent.
+//! * **The user's restrictions stand.** The permission requests of a child told to always ask the
+//!   user are never answered by its parent; its questions can be.
 //! * **First answer wins.** The request stays in the user's view until someone answers it; a
 //!   late answer changes nothing.
 //! * **On the record.** The child's trace names the session that answered, and a refusal tells

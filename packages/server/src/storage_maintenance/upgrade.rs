@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// Refuse foreground work without loading an actor or changing access age.
+/// Detect foreground work without loading an actor or changing access age.
 pub(super) async fn foreground_pending(state: &ServerState, id: SessionId) -> bool {
     if let Ok(ownership) = state.sessions.session_ownership_snapshot(id).await
         && (!ownership.is_quiescent() || ownership.database_handle_retained)

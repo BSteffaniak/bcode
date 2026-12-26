@@ -8947,7 +8947,7 @@ async fn handle_core_runtime_request(
     }
 }
 
-/// Dispatch requests owned by the agent, skill, and plugin domain.
+/// Dispatch contextual plugin service invocations and their cancellation.
 async fn handle_contextual_plugin_request(
     request: AgentSkillPluginRequest,
     request_id: u64,
@@ -20746,7 +20746,8 @@ fn is_repetitive_tool_arguments_error(error: &bcode_model::ProviderError) -> boo
 /// Host-detected repetition loop in streamed tool arguments.
 ///
 /// Not retryable through generic provider policies: an immediate identical retry tends to
-/// reproduce the loop, so recovery is a single corrective retry with an instruction.
+/// reproduce the loop, so recovery is a corrective retry with an instruction, at most
+/// [`REPETITIVE_TOOL_ARGUMENTS_RETRY_LIMIT`] times in a row.
 fn repetitive_tool_arguments_error(message: String) -> bcode_model::ProviderError {
     bcode_model::ProviderError {
         code: REPETITIVE_TOOL_ARGUMENTS_CODE.to_string(),
@@ -21687,10 +21688,9 @@ async fn append_provider_round_error_trace(
 /// Consume one push-streamed provider turn.
 ///
 /// Events arrive through the plugin invocation's incremental event channel, so there is no poll
-/// interval and no idle sleep: `first_output_latency_ms` measures true arrival time. Cancellation,
-/// steering, and follow-up servicing keep the same semantics as the poll path, and the no-progress
-/// warning/timeout thresholds still come from [`bcode_config::StreamingConfig`], now measuring real
-/// provider silence instead of accumulated poll sleeps.
+/// interval and no idle sleep: `first_output_latency_ms` measures true arrival time. The
+/// no-progress warning/timeout thresholds come from [`bcode_config::StreamingConfig`] and measure
+/// real provider silence.
 #[allow(clippy::too_many_lines)]
 async fn stream_model_turn_events(
     state: &ServerState,
@@ -24508,12 +24508,6 @@ async fn restored_provider_context(
     )
 }
 
-/// Resolve the effective model selection for a session.
-///
-/// A persisted model is honored only when it was explicitly selected in-session. Sessions whose
-/// model came from a resolved default re-resolve against current configuration, so changing the
-/// configured default model takes effect when an idle session is reopened. Sessions with active
-/// runtime work keep their in-flight selection so a running turn is never retargeted.
 fn default_session_runtime_selection(
     state: &ServerState,
 ) -> bcode_session::SessionRuntimeSelection {
@@ -24561,6 +24555,12 @@ async fn model_selection_gate(state: &ServerState, session_id: SessionId) -> Arc
     )
 }
 
+/// Resolve the effective model selection for a session.
+///
+/// A persisted model is honored only when it was explicitly selected in-session. Sessions whose
+/// model came from a resolved default re-resolve against current configuration, so changing the
+/// configured default model takes effect when an idle session is reopened. Sessions with active
+/// runtime work keep their in-flight selection so a running turn is never retargeted.
 async fn session_model_selection(
     state: &ServerState,
     session_id: SessionId,

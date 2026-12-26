@@ -2327,7 +2327,6 @@ pub async fn cancel_pending_permission(state: &ServerState, permission_id: &str)
     complete_pending_permission(state, permission, false, false).await
 }
 
-/// Deny and complete every pending permission for one cancelled session.
 /// The id of the waiting request owned by `owner`, if any.
 pub async fn pending_permission_for_owner(
     state: &ServerState,
@@ -2342,6 +2341,7 @@ pub async fn pending_permission_for_owner(
         .map(|(id, _)| id.clone())
 }
 
+/// Deny and complete every pending permission without an owner for one cancelled session.
 pub async fn cancel_pending_permissions_for_session(state: &ServerState, session_id: SessionId) {
     let batches = state
         .pending_permission_batches

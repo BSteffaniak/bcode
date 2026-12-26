@@ -259,7 +259,7 @@ pub enum Stop {
     Cancelled,
 }
 
-/// Whether input of `target`'s live turn waits for its next round. With `directions`, only
+/// Whether input of the live turn `turn_id` waits for its next round. With `directions`, only
 /// messages from the user or the coordinating agent count, not host notifications.
 pub async fn steering_pending(
     state: &ServerState,

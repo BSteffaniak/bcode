@@ -398,7 +398,7 @@ mod plugin_notifications {
         Ok(())
     }
 
-    /// A manifest declaring [`INTERFACE`], and the notification contract when `notifying`.
+    /// A manifest declaring [`INTERFACE`], and the notification contract when `concurrent`.
     fn manifest(id: &str, concurrency: &str) -> &'static str {
         let notifying = if concurrency == "concurrent" {
             "[[services]]\ninterface_id = \"plugin-notification/v1\"\nname = \"Notifications\"\n\n"

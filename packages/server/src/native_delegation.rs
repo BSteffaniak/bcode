@@ -13,7 +13,8 @@
 //!   are in bypass (and narrows with the parent), `agent_profile` enforces, `always_ask` asks
 //!   before every permission-gated action.
 //! * **Interactions.** Child permission requests and questions are routed to the parent's
-//!   view and stay answerable only by the user.
+//!   view. The user can answer all of them, the parent session those that
+//!   [`super::delegated_prompts`] lets it.
 //! * **Cancellation.** Children delegated with `cancel_with_turn` are interrupted when the
 //!   delegating parent turn is cancelled ([`cancel_turn_dependents`]). Others keep running.
 //! * **Bounded reads.** Summaries read activity, one creation event and a bounded history tail;

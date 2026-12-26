@@ -1373,12 +1373,6 @@ fn import_error_response(error: &str) -> ErrorResponse {
     ErrorResponse::new(code, message)
 }
 
-/// Send IPC response for an explicit external import request.
-///
-/// # Errors
-///
-/// Returns an error if the response cannot be written or the imported session
-/// summary cannot be loaded.
 /// Resolve a synthetic external session ID into an imported native Bcode session ID.
 pub async fn resolve_attach_session_id(
     state: &Arc<ServerState>,
