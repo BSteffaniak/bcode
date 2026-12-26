@@ -13414,6 +13414,7 @@ mod tests {
                 arguments: wire.to_owned(),
                 emitted_argument_bytes: 0,
                 started: true,
+                contradicted: false,
             },
         )]);
         finish_tool_calls(
@@ -16686,6 +16687,7 @@ mod tests {
                     arguments: r#"{"position":2}"#.to_owned(),
                     emitted_argument_bytes: 0,
                     started: true,
+                    contradicted: false,
                 },
             ),
             (
@@ -16696,6 +16698,7 @@ mod tests {
                     arguments: r#"{"position":1}"#.to_owned(),
                     emitted_argument_bytes: 0,
                     started: true,
+                    contradicted: false,
                 },
             ),
         ]);
@@ -16738,6 +16741,7 @@ mod tests {
                 arguments: r#"{"unterminated""#.to_owned(),
                 emitted_argument_bytes: 0,
                 started: true,
+                contradicted: false,
             },
         )]);
 
@@ -18041,6 +18045,7 @@ mod tests {
                 arguments: r#"{"path":"unterminated"#.to_string(),
                 emitted_argument_bytes: 0,
                 started: true,
+                contradicted: false,
             },
         )]);
         let mut reasoning_items = BTreeMap::new();
