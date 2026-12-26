@@ -10,7 +10,8 @@ use url::Url;
 
 use crate::resources::{Fetched, Fetcher, Transport};
 
-/// Most redirects followed for one request.
+/// Redirect bound of one request: fewer than this many are followed, and the request fails at
+/// the redirect that reaches it.
 pub const MAX_REDIRECTS: usize = 5;
 
 /// Fetches over HTTP(S) with `reqwest` (rustls).

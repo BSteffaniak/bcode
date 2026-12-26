@@ -4,7 +4,8 @@
 //! Renderers draw the sources off the draw path (the page engine draws them natively with
 //! `bmux_mermaid`) and [`replace`] swaps each block for a `<figure class="bc-diagram">` holding
 //! the SVG or the box-drawing text grid, or keeps the source with a caption saying why it
-//! could not be drawn. Markdown fences are turned into blocks first ([`markdown_fences`]).
+//! could not be drawn. Markdown fences are split out ([`markdown_fences`]) and turned into
+//! blocks ([`block_html`]) first.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -269,7 +270,9 @@ pub enum MarkdownRun {
 }
 
 /// `markdown` split at its ```` ```mermaid ```` (or `~~~mermaid`) fences, in order. Text with no
-/// fence is one markdown run.
+/// fence is one markdown run. Markdown runs of only whitespace are left out.
+///
+/// Other code fences are not tracked, so a Mermaid fence quoted inside one is split out too.
 #[must_use]
 pub fn markdown_fences(markdown: &str) -> Vec<MarkdownRun> {
     let mut runs = Vec::new();

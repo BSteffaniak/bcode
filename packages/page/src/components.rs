@@ -7,6 +7,7 @@
 //! * `<bc-flow>`: boxes and arrows. Children `<bc-node title="Parser" edge="parses">detail
 //!   </bc-node>`, in order; `edge` labels the arrow into a node; `direction="down"` stacks
 //!   them vertically.
+//! * `<bc-steps>` with `<bc-step>` children: a flow that is always stacked vertically.
 //! * `<bc-before-after title="...">` with `<bc-before>` and `<bc-after>` (each optionally
 //!   `label="..."`): side-by-side cards, stacked when narrow.
 //! * `<bc-timeline>` with `<bc-event when="#102" title="...">body</bc-event>`: an ordered

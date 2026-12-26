@@ -66,7 +66,8 @@ pub struct SanitizeReport {
 }
 
 impl SanitizeReport {
-    /// Whether nothing was removed.
+    /// Whether the report lists no removal. Candidates dropped from a `srcset` that keeps
+    /// others are not listed.
     #[must_use]
     pub const fn is_clean(&self) -> bool {
         self.base_elements == 0 && self.refresh_elements == 0 && self.removed_urls.is_empty()
@@ -478,8 +479,9 @@ impl Visitor for Sanitizer {
 /// Sanitize a page for storage and rendering.
 ///
 /// Removes `<base>` and refresh `<meta>`, drops URL attributes with disallowed schemes
-/// (`javascript:`, `file:`, `data:` navigation, ...), and normalizes page-relative URLs so
-/// they resolve against the page origin.
+/// (`javascript:`, `file:`, `data:` navigation, ...), and normalizes page-relative URLs
+/// (other than in `srcset`) so they resolve against the page origin. Scripts and event
+/// handlers are kept: whether they run is the script policy's decision.
 #[must_use]
 pub fn sanitize(html: &str) -> (String, SanitizeReport) {
     let mut sanitizer = Sanitizer {
@@ -561,7 +563,12 @@ fn start_tag_markup(tag: &Tag) -> String {
 ///
 /// Rewrites asset references (URL attributes, `style` attributes and `<style>` `url(...)`)
 /// to the given data URLs, keyed by normalized relative path, and inserts `head_markup` at
-/// the start of `<head>` (or the start of the document when it has no `<head>`).
+/// the start of `<head>` (or the start of the document when it has no `<head>`). `srcset` and
+/// navigating attributes (`href` outside `<link>`, `action`, ...) are left as written.
+///
+/// With `head_markup`, the content of an existing `<head>` is currently lost: only its start
+/// tag and `head_markup` are written, and everything through `</head>` (the rest of the
+/// document when there is none) is dropped.
 #[must_use]
 pub fn inline_assets(
     html: &str,
@@ -598,6 +605,9 @@ impl Visitor for Patcher<'_> {
 
 /// Replace the element whose `id` is `id` (with its content) by `replacement`. Returns
 /// `None` when no element has that id.
+///
+/// Only the first such element is replaced. It ends at its matching end tag: when that is
+/// never written (an implied `</p>`, say), the rest of the document is replaced with it.
 #[must_use]
 pub fn replace_element(html: &str, id: &str, replacement: &str) -> Option<String> {
     let mut patcher = Patcher {
@@ -617,7 +627,7 @@ pub const BRIDGE_PREFIX: &str = "bc-";
 pub struct BridgeElement {
     /// Element name, lowercase (`bc-cite`).
     pub name: String,
-    /// Attributes by lowercase name (the first of repeated names), values as written.
+    /// Attributes by lowercase name (the first of repeated names), values decoded.
     pub attributes: BTreeMap<String, String>,
     /// Position among the document's bridge elements, from 0, in document order.
     pub index: usize,
@@ -794,6 +804,9 @@ pub trait ElementRewriter {
 
     /// The start of a wanted element: markup emitted instead of its start tag, or `None` to
     /// keep it.
+    ///
+    /// Replacing the start tag of a raw-text element (`<script>`, `<style>`) makes its
+    /// content be handled as ordinary text: reported to [`Self::text`] and escaped.
     fn start(&mut self, element: &ElementStart) -> Option<String>;
 
     /// The end tag of a wanted element: markup emitted instead, or `None` to keep it.
@@ -854,7 +867,7 @@ pub fn rewrite_elements(html: &str, rewriter: &mut dyn ElementRewriter) -> Strin
     rewrite(html, &mut Elements { rewriter })
 }
 
-/// A URL query component: unreserved bytes kept, everything else percent-encoded.
+/// A URL query component: unreserved bytes and `/` kept, everything else percent-encoded.
 #[must_use]
 pub fn url_component(text: &str) -> String {
     use std::fmt::Write as _;
@@ -945,7 +958,8 @@ impl BridgeRewriter for BridgeLinks {
 ///
 /// Citations and file references become `bcode://` links ([`bridge_href`]) around their
 /// content, [components](crate::components) expand, and other bridge elements become spans, so
-/// a page shown outside a review keeps their text and links.
+/// a page shown outside a review keeps their text and links. A document with neither `<bc-`
+/// nor `<BC-` in it is returned unchanged.
 #[must_use]
 pub fn link_bridge(html: &str) -> String {
     if !html.contains("<bc-") && !html.contains("<BC-") {
@@ -1084,6 +1098,9 @@ impl TokenSink for TextSink {
 }
 
 /// Visible text and title of a document (scripts, styles and templates excluded).
+///
+/// `<head>` and `<noscript>` content is excluded too, so a `<head>` without its `</head>`
+/// hides all the text after it.
 #[must_use]
 pub fn document_text(html: &str) -> DocumentText {
     let sink = TextSink(RefCell::new(TextCollector {

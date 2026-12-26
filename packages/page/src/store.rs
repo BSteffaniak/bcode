@@ -11,8 +11,9 @@
 //!   sources/<sha256 of URL>.json   which asset an external resource was fetched into
 //! ```
 //!
-//! Versions are allocated by exclusive file creation, so concurrent writers never replace
-//! each other's versions. Reads are bounded: one page directory listing, one record, or one
+//! Versions are allocated by exclusive file creation, so writers in different processes never
+//! replace each other's versions. Writers within one process share a temporary file name and
+//! are not protected from each other. Reads are bounded: one page directory listing, one record, or one
 //! asset of bounded size.
 
 use std::collections::BTreeMap;
@@ -26,11 +27,12 @@ use bcode_page_models::{
 
 use crate::fence::PageFence;
 
-/// Largest stored page HTML.
+/// Largest page HTML [`PageStore::append`] accepts, in bytes (checked before sanitizing).
 pub const MAX_PAGE_HTML_BYTES: usize = 8 * 1024 * 1024;
 /// Largest stored asset.
 pub const MAX_ASSET_BYTES: usize = 16 * 1024 * 1024;
-/// Most assets of one page version.
+/// Most new assets one draft may supply; those carried over from the previous version do not
+/// count.
 pub const MAX_ASSETS_PER_PAGE: usize = 256;
 /// Most versions read from one page directory listing.
 pub const MAX_VERSIONS_LISTED: usize = 4096;
@@ -77,8 +79,8 @@ pub struct PageDraft {
     pub title: Option<String>,
     /// Raw HTML (sanitized on append).
     pub html: String,
-    /// New assets; assets of the previous version that are still referenced by path carry
-    /// over unless replaced.
+    /// New assets; all assets of the previous version, referenced or not, carry over unless
+    /// replaced by path.
     pub assets: Vec<AssetInput>,
     /// Policy.
     pub policy: PagePolicy,
@@ -195,8 +197,8 @@ impl PageStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the record exists but cannot be read or decoded, or exceeds the
-    /// stored-page bound.
+    /// Returns an error when the record exists but cannot be read or decoded, names another
+    /// page or version, or exceeds the stored-page bound.
     pub fn get(
         &self,
         page_id: &PageId,
@@ -241,7 +243,7 @@ impl PageStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the store cannot be listed.
+    /// Returns an error when the store or a page's directory cannot be listed.
     pub fn list(&self) -> Result<Vec<PageSummary>, PageStoreError> {
         let entries = match fs::read_dir(self.root.join("p")) {
             Ok(entries) => entries,
@@ -269,7 +271,8 @@ impl PageStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the digest is malformed or the asset cannot be read.
+    /// Returns an error when the digest is malformed, or the asset exceeds the stored-asset
+    /// bound or cannot be read.
     pub fn asset(&self, digest: &AssetDigest) -> Result<Option<Vec<u8>>, PageStoreError> {
         if !digest.is_valid() {
             return Err(PageStoreError::InvalidAsset(format!(
@@ -386,8 +389,9 @@ impl PageStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the HTML or an asset exceeds its bound, an asset is invalid, or
-    /// the record cannot be written.
+    /// Returns an error when the HTML, an asset or the number of new assets exceeds its bound,
+    /// an asset is invalid, the latest version cannot be read, or an asset or the record cannot
+    /// be written.
     pub fn append(&self, draft: PageDraft) -> Result<PageVersionRecord, PageStoreError> {
         if draft.html.len() > MAX_PAGE_HTML_BYTES {
             return Err(PageStoreError::TooLarge(format!(
@@ -449,7 +453,8 @@ impl PageStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the store cannot be read or written.
+    /// Returns an error when the store cannot be read or written, or a new version's HTML
+    /// exceeds [`MAX_PAGE_HTML_BYTES`].
     pub fn promote_fence(
         &self,
         fence: &PageFence,
@@ -480,12 +485,12 @@ impl PageStore {
 
     /// The renderable [`PageRef`] of a stored version.
     ///
+    /// Library assets ([`crate::is_library_asset`]) are referenced by digest, not inlined;
+    /// every other asset is inlined.
+    ///
     /// # Errors
     ///
     /// Returns an error when an asset cannot be read.
-    ///
-    /// Library assets ([`crate::is_library_asset`]) are referenced by digest, not inlined;
-    /// every other asset is inlined.
     pub fn page_ref(&self, record: &PageVersionRecord) -> Result<PageRef, PageStoreError> {
         let mut assets = BTreeMap::new();
         let mut libraries = Vec::new();

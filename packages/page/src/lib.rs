@@ -69,6 +69,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Truncate `text` to at most `max` bytes on a character boundary, marking truncation.
+///
+/// The `...` marker is kept whole: truncating with `max` below 3 returns just the marker.
 #[must_use]
 pub fn bounded(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -127,12 +129,15 @@ fn hosts(policy: &PagePolicy) -> String {
 /// * Everything not listed is denied (`default-src 'none'`), including plugins, frames,
 ///   `<base>` and form submission.
 /// * Images, media, fonts and styles load from the page origin and `data:` URLs, plus the
-///   policy's allowed hosts.
+///   policy's allowed hosts (every `http` and `https` host when it allows the network but
+///   lists none). Images may also be `blob:` URLs.
 /// * Scripts run only when `policy.js` is on. `host_script_hashes` (`sha256-...`) admit the
 ///   host's own scripts (live update) even when page scripts are off. Scripts and styles may
 ///   also come from `data:` URLs (how a self-contained export carries the page's assets);
-///   inline scripts and styles are already admitted.
-/// * Connections reach the page origin only when a script may run.
+///   inline scripts and styles are already admitted. With `policy.js` on, scripts also load
+///   from the page origin and the allowed hosts.
+/// * Connections are admitted only when a script may run: to the page origin, and with
+///   `policy.js` on also to the allowed hosts.
 #[must_use]
 pub fn content_security_policy(policy: &PagePolicy, host_script_hashes: &[String]) -> String {
     let network = hosts(policy);
@@ -169,6 +174,9 @@ pub fn script_hash(body: &str) -> String {
 
 /// A page's sanitized HTML with its assets inlined as `data:` URLs and a CSP `<meta>`
 /// matching `policy`: one self-contained `.html` document.
+///
+/// Assets are inlined by [`html::inline_assets`], which leaves `srcset` as written and
+/// currently drops what an existing `<head>` held.
 #[must_use]
 pub fn export_html(
     html: &str,
@@ -183,7 +191,8 @@ pub fn export_html(
 }
 
 /// A page's sanitized HTML with its assets inlined as `data:` URLs, without a policy
-/// `<meta>`: the renderable form carried by a [`PageRef`] (renderers apply the policy).
+/// `<meta>`: the renderable form carried by a [`PageRef`] (renderers apply the policy), which
+/// also passes it through [`html::link_bridge`].
 #[must_use]
 pub fn self_contained_html(html: &str, assets: &BTreeMap<String, (String, Vec<u8>)>) -> String {
     if assets.is_empty() {

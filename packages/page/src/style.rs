@@ -8,8 +8,10 @@
 //! [components](crate::components) and diagrams, with spacing in whole cells (`ch` across,
 //! `em` down).
 //!
-//! Every rule is wrapped in `:where(...)`, so it has no specificity: any rule the author
-//! writes, and every inline `style`, wins. Unstyled text keeps the renderer's foreground (the
+//! Every rule of the base look is wrapped in `:where(...)`, so it has no specificity: any rule
+//! the author writes, and every inline `style`, wins. The `:root` rule (custom properties,
+//! and the palette's text and background when named) is not wrapped, so it outranks an
+//! author's `html` rule. Unstyled text keeps the renderer's foreground (the
 //! sheet sets no `color` on the root unless the palette names one).
 //!
 //! [`apply`] adds the sheet (and the palette's diagram theme) to a document; [`has_own_css`]
@@ -487,6 +489,9 @@ pub fn has_own_css(html: &str) -> bool {
 /// A whole document gets them at the start of its `<head>` (or right after `<html>` or the
 /// doctype); a fragment gets them in front. A document that has them already is returned
 /// unchanged.
+///
+/// The tags are found by their prefix, so `<header>` also counts as `<head>`: a fragment with
+/// one gets the additions right after that tag.
 #[must_use]
 pub fn apply(html: &str, palette: &PagePalette) -> String {
     if html.contains(BASE_STYLE_MARK) {

@@ -423,7 +423,8 @@ pub fn discover(html: &str, base: Option<&Url>) -> Vec<ResourceRef> {
 }
 
 /// `html` with the resources in `replacements` (absolute URL → new reference) rewritten.
-/// Rewritten elements lose their `integrity` and `crossorigin` attributes.
+/// Elements whose `src`, `href` or `poster` is rewritten lose their `integrity` and
+/// `crossorigin` attributes.
 #[must_use]
 pub fn rewrite_resources(
     html: &str,
@@ -457,8 +458,9 @@ pub enum SourceDecision {
 
 /// The source policy (`[page] sources`).
 ///
-/// Entries are hosts (`cdn.jsdelivr.net`, `*.example.com` for subdomains, `host:port`) or exact
-/// URLs. An exact URL entry outranks a host entry; at
+/// Entries are hosts (`cdn.jsdelivr.net`, `*.example.com` for subdomains, `host:port` for a
+/// port other than the scheme's default) or exact URLs. An exact URL entry outranks a host
+/// entry; at
 /// the same rank `deny` outranks `ask`, which outranks `allow`. Unlisted URLs are asked about.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceRules {
@@ -523,8 +525,9 @@ impl SourceRules {
 }
 
 /// Which schemes resources may be fetched over: `https`, plus plain HTTP for one admitted
-/// origin (the page a user opened directly) and, in debug builds with
-/// [`LOOPBACK_HTTP_ENV`] set, loopback hosts (tests).
+/// origin (the page a user opened directly) and, when `loopback_http` is set, loopback hosts
+/// (tests; [`Transport::from_environment`] sets it only in debug builds with
+/// [`LOOPBACK_HTTP_ENV`] set to `1`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Transport {
     /// A plain-HTTP origin resources may come from.
@@ -614,13 +617,16 @@ pub fn verify_integrity(integrity: &str, bytes: &[u8]) -> Result<(), String> {
 /// Bounds of fetching one page's resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchLimits {
-    /// Largest single resource other than a script or stylesheet, in bytes.
+    /// Largest single resource other than a script or stylesheet the document references, in
+    /// bytes. Also bounds everything a fetched stylesheet references, `@import`s included.
     pub max_resource_bytes: u64,
-    /// Largest script or stylesheet (a library), in bytes (`[page.limits] library_mb`).
+    /// Largest script or stylesheet (a library) the document references, in bytes
+    /// (`[page.limits] library_mb`).
     pub max_library_bytes: u64,
     /// Most bytes fetched for one page.
     pub max_page_bytes: u64,
-    /// Most resources fetched for one page (including what stylesheets reference).
+    /// Most resources fetched for one page (including what stylesheets reference; failed
+    /// requests count too).
     pub max_resources: usize,
     /// Time one request may take.
     pub timeout: Duration,
@@ -904,7 +910,7 @@ pub fn asset_path(url: &Url) -> String {
     path
 }
 
-/// Fetch the resources of `html` whose URLs are in `approved`, store them as assets and
+/// Fetch the resources of `html` whose URLs are in `approved`, return them as assets and
 /// rewrite the document to them.
 ///
 /// Resources are fetched in document order within `limits`; one that fails, exceeds a bound
