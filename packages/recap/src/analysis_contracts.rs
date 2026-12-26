@@ -238,7 +238,8 @@ pub enum DispositionKind {
     Duplicate,
     /// Non-substantive source material, such as housekeeping or filler.
     NonSubstantive,
-    /// Evidence is insufficient; the coverage report must retain the limitation.
+    /// Evidence is insufficient. The built-in Detailed pipeline rejects such an outline, and
+    /// [`CoverageReport::is_complete`] returns false for it.
     Unsupported,
 }
 
@@ -374,7 +375,7 @@ pub struct VisualInspection {
     pub limitations: Vec<String>,
 }
 
-/// Host-produced operation coverage, separate from persisted document schema v1.
+/// Host-produced operation coverage, separate from the persisted document schema.
 /// This is not a model assertion that an operation succeeded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

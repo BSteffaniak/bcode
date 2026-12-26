@@ -19,7 +19,7 @@ use std::{
 /// Errors preserve existing checkpoints and never imply provider work had no effects.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Another verified process still holds the operation lock.
+    /// Another owner still holds the operation lock.
     #[error("generation is already running")]
     Busy,
     /// Unknown, damaged, conflicting or unsafe durable state.
@@ -52,7 +52,8 @@ pub struct Status {
     pub kind: Kind,
     /// Compatibility boundary; future versions are rejected without modifying them.
     pub version: u32,
-    /// Retained creation request; explicit generation persistence owns its source content.
+    /// Retained creation or refinement request; explicit generation persistence owns its
+    /// source content.
     pub request: GenerateRequest,
     /// Explicit replay namespace owned by the model adapter.
     pub executor: Option<String>,
@@ -357,7 +358,8 @@ impl Journal {
     }
     /// Mark publication only after the authoritative document commit.
     /// # Errors
-    /// A failed marker write does not roll back a committed document.
+    /// Returns an error if the marker cannot be written; this does not roll back a committed
+    /// document.
     pub fn published(&self, revision: u64) -> Result<()> {
         let mut status = self.status.clone();
         status.published = Some(revision);

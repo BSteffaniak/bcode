@@ -79,7 +79,9 @@ impl ActivitySink for Timeline {
     }
 }
 impl Timeline {
-    /// Bounded recent activity. Eviction is explicit; this is not a durable resume cursor.
+    /// Up to `limit` recent entries, oldest first, each paired with milliseconds since the
+    /// timeline was created. Older entries are evicted without notice; this is not a durable
+    /// resume cursor.
     #[must_use]
     pub fn recent(&self, limit: usize) -> Vec<(u64, Activity)> {
         let entries = self

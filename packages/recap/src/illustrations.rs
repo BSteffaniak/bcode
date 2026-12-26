@@ -10,10 +10,11 @@ use crate::{
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 /// Enrich an accepted document with a small set of optional supporting illustrations.
-/// Failures preserve the original source-grounded edition. Cancellation still stops work.
+/// Does nothing without a source description or web admission. Cancellation still stops work.
 /// # Errors
-/// Returns cancellation, model/checkpoint, or local publication failures. Network and
-/// license failures are optional omissions, never fabricated successful retrievals.
+/// Returns cancellation, model/checkpoint, invalid plan or review, or local publication
+/// failures; `document` may then already hold some illustrations. Network and license
+/// failures are optional omissions, never fabricated successful retrievals.
 pub async fn enrich(
     executor: &dyn ModelExecutor,
     document: &mut RecapDocument,

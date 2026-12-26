@@ -16,9 +16,9 @@ pub struct CompositionLimits {
     pub image_bytes: usize,
     /// Maximum number of model-visible images.
     pub images: usize,
-    /// Maximum JSON source/prompt bytes.
+    /// Maximum JSON source/prompt bytes. Not used for Detailed, which follows its policy.
     pub input_bytes: usize,
-    /// Maximum structured output bytes.
+    /// Maximum structured output bytes. Not used for Detailed, which follows its policy.
     pub response_bytes: usize,
 }
 
@@ -169,6 +169,7 @@ impl Composer<'_> {
     }
 
     /// Compose with explicit comprehensive-analysis allowances.
+    /// `policy` only affects [`Depth::Detailed`](crate::contracts::Depth::Detailed) requests.
     ///
     /// # Errors
     /// Rejects invalid grounding, exhausted budgets, incomplete analysis, cancellation

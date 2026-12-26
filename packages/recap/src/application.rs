@@ -362,7 +362,7 @@ impl bcode_recap::diagnostics::Observer for ProgressObserver {
 }
 
 /// Execute with cooperative cancellation and bounded semantic progress callbacks.
-/// Create/refine return the committed document; export is a separate UI action.
+/// Create/refine/resume also export after committing, returning the document and export result.
 pub async fn execute(
     options: &TuiOptions,
     request: Request,

@@ -435,7 +435,8 @@ impl AuditIdentityCounts {
     }
 }
 
-/// Findings with no inventory identity still need a validated chapter target.
+/// Findings with no inventory identity still need a validated chapter target, except
+/// unsupported claims, which may name neither.
 pub(super) fn validate_audit(
     audit: &crate::analysis_contracts::SourceAudit,
     items: &[InformationItem],

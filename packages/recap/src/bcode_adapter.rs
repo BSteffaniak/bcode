@@ -219,7 +219,7 @@ impl BcodeExecutor {
 
     /// Load enabled provider plugins and resolve the configured selection, without a daemon.
     /// # Errors
-    /// Returns a secret-safe unavailable error when configuration/discovery fails.
+    /// Returns a secret-safe [`ModelFailure`] when configuration/discovery fails.
     pub async fn configured(options: BcodeOptions) -> Result<Self, ModelFailure> {
         Self::configured_inner(options, true).await
     }

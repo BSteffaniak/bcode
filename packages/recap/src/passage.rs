@@ -76,7 +76,7 @@ fn cancelled(cancel: &Cancellation) -> Result<()> {
     }
 }
 
-/// Compose an experimental source-ordered recap from direct-source passages.
+/// Compose a source-ordered recap from direct-source passages, the default Detailed path.
 ///
 /// Every primary unit receives local two-way review and independent final source review.
 /// Findings remain hypotheses; clean reviews do not establish semantic completeness.

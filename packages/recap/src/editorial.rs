@@ -24,7 +24,9 @@ pub struct EditionPlan {
     pub chapters: Vec<ChapterGroup>,
 }
 /// Group accepted source passages without deleting, duplicating, reordering or
-/// rewriting their blocks. Very large layouts keep their existing valid structure.
+/// rewriting their blocks. Chapters receive new `edition-chapter-N` IDs, and a chapter
+/// grouping several passages gains a heading block with each passage title.
+/// Very large layouts keep their existing valid structure.
 /// # Errors
 /// Rejects model failures, stage mismatch, or changed coverage/order.
 pub async fn organize(

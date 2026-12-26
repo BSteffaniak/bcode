@@ -354,7 +354,8 @@ fn fit_detailed_window(
     }
 }
 
-/// Construct the exact source payload used both by admission and every stage.
+/// Construct the source payload used by window admission, the inventory pipeline's stages
+/// and passage unit construction.
 ///
 /// Context is separately labeled and never inserted into primary transcript IDs
 /// or granted additional evidence identities.

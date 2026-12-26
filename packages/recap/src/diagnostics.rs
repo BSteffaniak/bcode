@@ -213,7 +213,7 @@ pub enum Measurement {
     },
     /// Source audit completed with this many findings.
     Audit { findings: u64 },
-    /// Repair round attempted this many chapter replacements.
+    /// One targeted repair passed validation and replaced this many chapters.
     Repair { chapters: u64 },
 }
 /// Saturating per-stage counters; bounded by the fixed stage enum.
@@ -260,9 +260,9 @@ pub struct Measurements {
     pub audits: u64,
     /// Total audit findings (including repeated findings across rounds).
     pub audit_findings: u64,
-    /// Attempted repair rounds.
+    /// Applied targeted repairs. One audit round can contribute several.
     pub repair_rounds: u64,
-    /// Attempted chapter replacements, not accepted changes.
+    /// Chapters replaced by those repairs; the operation can still fail afterwards.
     pub repair_chapters: u64,
     /// Authoritative observed terminal status, independent of event retention.
     pub terminal: Option<Status>,
@@ -292,7 +292,8 @@ pub struct Operation {
     state: Arc<Mutex<State>>,
 }
 impl Operation {
-    /// Create an operation using a caller-assigned opaque identity.
+    /// Create an operation using a caller-assigned opaque identity. An identity that
+    /// [`identity`] would reject is recorded as `unavailable`.
     #[must_use]
     pub fn new(operation_id: String) -> Self {
         Self {
@@ -498,7 +499,8 @@ fn valid_identity(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
 }
 impl Report {
-    /// Last observed phase; absent means no phase was observed.
+    /// Last phase entry among the retained events. `None` does not prove that no phase was
+    /// observed, because the entry may have been discarded.
     // Option already carries must-use semantics; repository policy forbids redundant attributes.
     #[allow(clippy::must_use_candidate)]
     pub fn phase(&self) -> Option<Phase> {

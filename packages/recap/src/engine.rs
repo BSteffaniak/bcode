@@ -39,7 +39,8 @@ pub struct GenerateRequest {
     pub id: String,
     /// Source identity (independent of document revision).
     pub source_id: String,
-    /// Source title, kept as provenance; model creates the editorial title.
+    /// Source title, kept as provenance unless acquisition reports one, which takes
+    /// precedence; model creates the editorial title.
     pub source_title: String,
     /// Local video or validated `YouTube` location.
     pub input: SourceInput,
@@ -405,9 +406,11 @@ impl Engine<'_> {
         self.generate_recoverable(request, cancel, progress, false)
             .await
     }
-    /// Continue an exact durable generation. Explicit approval is required to repeat unresolved calls.
+    /// Start a durable generation, or continue the exact one saved for `request.id`.
+    /// Explicit approval (`retry_uncertain`) is required to repeat unresolved calls.
     /// # Errors
-    /// Rejects concurrent ownership, incompatible checkpoints, changed requests and unresolved effects.
+    /// Rejects concurrent ownership, incompatible checkpoints, changed requests and unresolved
+    /// effects. Also returns preparation, export, storage and cancellation errors.
     pub async fn generate_recoverable(
         &self,
         request: &GenerateRequest,
@@ -657,7 +660,6 @@ impl Engine<'_> {
     }
 }
 
-/// Derive an explicit inspection envelope without broadening publication limits.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AcquiredCheckpoint {
     #[serde(default)]
@@ -851,6 +853,7 @@ fn restore_visuals(
     })
 }
 
+/// Derive an explicit inspection envelope without broadening publication limits.
 fn inspection_limits(
     options: &EngineOptions,
 ) -> Result<(media::InspectionBudget, MediaBudget, bool), EngineError> {

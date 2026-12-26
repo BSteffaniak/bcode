@@ -345,6 +345,7 @@ pub async fn extract_visuals(
     Ok(VisualAssets { assets, directory })
 }
 /// Uniformly sample source positions without reading or decoding the whole source.
+/// Returns at most 100 positions; very short sources can yield repeated ones.
 #[must_use]
 pub fn sample_frame_times(duration_ms: u64, count: usize) -> Vec<u64> {
     if duration_ms == 0 || count == 0 {
@@ -415,7 +416,7 @@ pub struct VisualCandidates {
     pub candidates: Vec<VisualCandidate>,
     /// Detector hit its observation cap; later scenes may not have been scanned.
     pub scene_limit_reached: bool,
-    /// Merge/spacing budgets omitted some candidate positions.
+    /// Merge/spacing or transcript-cue budgets omitted some candidate positions.
     pub selection_limited: bool,
 }
 fn validate_inspection_budget(budget: &InspectionBudget) -> Result<(), MediaError> {

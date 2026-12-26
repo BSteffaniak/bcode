@@ -64,11 +64,11 @@ impl Cancellation {
     pub fn observer(&self) -> Option<Arc<dyn crate::diagnostics::Observer>> {
         self.2.clone()
     }
-    /// Install a process admission capability before starting the pipeline.
     /// Admit network work before making any request. Standalone callers own their
     /// operation; embedded hosts with admission installed must explicitly allow it.
     /// # Errors
-    /// Returns denial if host policy cannot establish authorization.
+    /// Returns [`ProcessError::Cancelled`] after cancellation, or denial if host policy cannot
+    /// establish authorization.
     pub fn authorize_web(&self, url: &str) -> Result<(), ProcessError> {
         if self.is_cancelled() {
             return Err(ProcessError::Cancelled);
@@ -179,7 +179,8 @@ async fn read_bounded(
 /// Run a process, discarding untrusted failure output at the public boundary.
 ///
 /// # Errors
-/// Returns an error on cancellation, deadline, output overflow, I/O or nonzero exit.
+/// Returns an error on denied admission, cancellation, deadline, output overflow, workspace
+/// violation, I/O or nonzero exit.
 pub async fn run(
     request: &ProcessRequest,
     cancellation: &Cancellation,

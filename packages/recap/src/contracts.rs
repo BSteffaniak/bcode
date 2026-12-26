@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-/// The only supported document representation. Unknown versions are never downgraded.
+/// The current document representation. Version 1 is also still accepted; unknown versions
+/// are rejected, never downgraded.
 pub const DOCUMENT_SCHEMA_VERSION: u32 = 2;
 
 /// A recap operation result.
@@ -179,8 +180,9 @@ impl From<AssetPath> for String {
     }
 }
 
-/// Owned media extracted from the document's source. Only passive raster images
-/// and video formats are supported; SVG and HTML are deliberately excluded.
+/// Owned media extracted from the document's source, or retrieved as a supporting
+/// illustration. Only passive raster images and video formats are supported; SVG and HTML
+/// are deliberately excluded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Asset {
@@ -193,7 +195,8 @@ pub struct Asset {
     pub path: AssetPath,
     /// Exact media type: image/png, image/jpeg, image/webp, video/mp4, or video/webm.
     pub mime_type: String,
-    /// Source interval represented by this asset, including still-frame provenance.
+    /// Source interval represented by this asset, including still-frame provenance. For a
+    /// supporting illustration it only places the asset and is not a video observation.
     pub range: TimeRange,
 }
 

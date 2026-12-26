@@ -277,9 +277,10 @@ pub fn youtube_url(input: &str) -> Result<String, SourceError> {
     }
     Ok(format!("https://www.youtube.com/watch?v={id}"))
 }
-/// Canonicalize a regular local file, never a URL or device.
+/// Canonicalize a regular local file, never a URL or device. A zero `max_bytes` disables
+/// the size limit.
 /// # Errors
-/// Rejects missing paths, symlinks to non-files and files exceeding the budget.
+/// Rejects missing paths, symlinks to non-files, empty files and files exceeding the budget.
 pub fn local_video(path: &Path, max_bytes: u64) -> Result<PathBuf, SourceError> {
     let path = path.canonicalize()?;
     let metadata = path.metadata()?;
@@ -290,9 +291,10 @@ pub fn local_video(path: &Path, max_bytes: u64) -> Result<PathBuf, SourceError> 
     }
     Ok(path)
 }
-/// Verify an adapter-created file is regular and confined to its owned directory.
+/// Verify an adapter-created file is regular and confined to its owned directory. A zero
+/// `max_bytes` disables the size limit.
 /// # Errors
-/// Rejects symlinks, escapes, missing files and oversized assets.
+/// Rejects symlinks, escapes, missing or empty files and oversized assets.
 pub fn owned_file(root: &Path, path: &Path, max_bytes: u64) -> Result<PathBuf, SourceError> {
     if path.symlink_metadata()?.file_type().is_symlink() {
         return Err(SourceError::Invalid("symlink asset"));
@@ -438,7 +440,8 @@ fn check_metadata_duration(metadata: &serde_json::Value, limit: f64) -> Result<(
 
 /// Acquire local video or bounded `YouTube` media, including manual/automatic captions.
 /// # Errors
-/// Fails closed on invalid input, unknown duration, exhausted budgets or adapter failure.
+/// Fails closed on invalid input, exhausted budgets, cancellation or adapter failure, and on
+/// unknown `YouTube` duration. The duration of local input is not checked here.
 pub async fn acquire(
     input: &SourceInput,
     options: &AcquisitionOptions,
@@ -686,7 +689,7 @@ pub struct TranscriptionCommand {
     pub program: PathBuf,
     /// Literal configured arguments (secrets should not be placed here).
     pub args: Vec<std::ffi::OsString>,
-    /// Hard wall-clock budget.
+    /// Hard wall-clock budget; zero disables it.
     pub timeout: Duration,
 }
 /// Run an explicitly configured transcription command with bounded output.
@@ -726,7 +729,8 @@ pub trait TranscriptionAdapter: Send + Sync {
 }
 /// Prefer supplied transcript, then acquired captions, then an explicitly configured adapter.
 /// # Errors
-/// Rejects missing transcript sources rather than fabricating text.
+/// Rejects missing transcript sources rather than fabricating text. Also fails on
+/// cancellation, unparsable supplied subtitles or adapter failure.
 pub fn resolve_transcript(
     source: &AcquiredSource,
     supplied: Option<&str>,
