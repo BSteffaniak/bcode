@@ -3470,8 +3470,8 @@ fn anthropic_tool_choice(request: &ModelTurnRequest) -> Result<serde_json::Value
 ///
 /// Newer Claude generations (Opus 4.8 and the Mythos preview line) default to `omitted`, which
 /// redacts thinking content and returns only opaque continuation state. Bcode always asks for
-/// readable thinking so reasoning presentation has content to show; the signature still travels
-/// back for multi-turn continuity either way.
+/// readable thinking so reasoning presentation has content to show. The adapter drops the
+/// signature either way, so thinking is not replayed on later turns.
 ///
 /// This applies to the adaptive thinking shape only. Budget-thinking models reject the field with
 /// `thinking.enabled.display: Extra inputs are not permitted` (verified against
