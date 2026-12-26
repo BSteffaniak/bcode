@@ -630,6 +630,9 @@ pub fn responses_event_type(event: &serde_json::Value) -> &str {
 }
 
 /// Non-empty assistant text carried by a text or refusal delta event.
+///
+/// The event type is not checked, so reasoning and tool-argument deltas are returned too. Check
+/// [`responses_event_type`] first.
 #[must_use]
 pub fn responses_text_delta(event: &serde_json::Value) -> Option<&str> {
     event
