@@ -112,6 +112,34 @@ fn keymap_actions() -> Vec<bcode_plugin_sdk::tui::keymap::KeymapAction> {
     .collect()
 }
 
+/// The text to copy for `report` and the status that says what it holds.
+///
+/// A whole-range summary has no request rows, so its CSV holds the model rows.
+fn export(report: &UsageReport, csv: bool) -> Result<(String, String), &'static str> {
+    let rows = |count: usize, kind: &str| {
+        let plural = if count == 1 { "" } else { "s" };
+        format!("Copied {count} {kind} row{plural} as CSV, including coverage")
+    };
+    let summary = report.requests.is_empty() && !report.models.is_empty();
+    if !csv {
+        let text = bcode_usage::export_json(report).map_err(|_| "serialization failed")?;
+        let scope = if summary { "summary" } else { "report page" };
+        Ok((text, format!("Copied this {scope}, including coverage")))
+    } else if summary {
+        Ok((
+            bcode_usage::export_models_csv(report),
+            rows(report.models.len(), "model"),
+        ))
+    } else if report.requests.is_empty() {
+        Err("Nothing copied: this report has no rows")
+    } else {
+        Ok((
+            bcode_usage::export_csv(report),
+            rows(report.requests.len(), "request"),
+        ))
+    }
+}
+
 fn scope_hints(host: &dyn PluginTuiHost, scope: &str) -> String {
     keymap_actions()
         .into_iter()
@@ -689,14 +717,9 @@ impl PluginTuiSurface for Dashboard {
                 }
                 "bcode.usage.export_json" | "bcode.usage.export_csv" => {
                     if let Some(report) = &self.report {
-                        let output = if action == "bcode.usage.export_csv" {
-                            Ok(bcode_usage::export_csv(report))
-                        } else {
-                            bcode_usage::export_json(report).map_err(|_| "serialization failed")
-                        };
-                        self.status = match output {
-                            Ok(text) => match host.copy_text(text) {
-                                Ok(()) => "Copied this report page, including coverage".into(),
+                        self.status = match export(report, action == "bcode.usage.export_csv") {
+                            Ok((text, copied)) => match host.copy_text(text) {
+                                Ok(()) => copied,
                                 Err(_) => "Clipboard unavailable".into(),
                             },
                             Err(error) => error.into(),
