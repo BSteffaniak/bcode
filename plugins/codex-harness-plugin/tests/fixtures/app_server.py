@@ -23,7 +23,13 @@ def emit(value):
 def result(request, value):
     emit({"id": request["id"], "result": value})
 
+usage_limit = False
+
 def turn(status):
+    if usage_limit:
+        return {"id": current_turn, "status": "failed", "items": [],
+                "error": {"message": "You've hit your usage limit. sensitive native error",
+                          "codexErrorInfo": "usageLimitExceeded"}}
     return {"id": current_turn, "status": status, "items": [],
             "error": {"message": "sensitive native error", "codexErrorInfo": "other"} if status == "failed" else None}
 
@@ -234,6 +240,19 @@ for line in sys.stdin:
             if text not in ("result-held", "result-late", "result-oversized", "result-malformed"):
                 completed("interrupted" if text == "result-interrupted" else "failed" if text == "result-failed" else "completed")
             marker()
+            continue
+        if text in ("usage-limit", "usage-limit-unknown"):
+            # What Codex 0.180.0 sends when the sign-in's plan limit is reached.
+            known = text == "usage-limit"
+            emit({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                "limitId": "codex",
+                "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1790000000} if known else None,
+                "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": 1790500000} if known else None,
+                "rateLimitReachedType": None}}})
+            emit({"method": "thread/status/changed", "params": {"threadId": "native-thread", "status": {"type": "systemError"}}})
+            usage_limit = True
+            completed("failed")
+            usage_limit = False
             continue
         if text in ("bridged-ocr", "bridged-delegate-null-args", "bridged-resolved", "bridged-namespaced"):
             tool_name = "harness_delegate" if text == "bridged-delegate-null-args" else "ocr_extract"

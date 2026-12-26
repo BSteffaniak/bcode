@@ -9,7 +9,7 @@ use super::*;
 use bcode_claude_code::{Event, NativeMessage, Settlement};
 use bcode_harness_models::{
     HarnessActivity, HarnessAssistanceGrant, HarnessAuthBinding, HarnessContractError,
-    HarnessObservationKind, HarnessResponseValue, HarnessSessionBinding,
+    HarnessObservationKind, HarnessResponseValue, HarnessSessionBinding, HarnessUsageLimit,
 };
 use serde_json::json;
 
@@ -1502,4 +1502,92 @@ async fn a_waiting_observe_ends_when_its_call_is_cancelled_or_nothing_is_retaine
     cancellation.cancel();
     wait_for_observations(&state, &request, &cancellation).await;
     drop(held);
+}
+
+/// The frames of a turn that a plan limit ended, as Claude Code 2.1.358 sends them. Versions
+/// before the field `api_error` give only the limit itself.
+fn limited_turn(names_the_reason: bool) -> [Event; 2] {
+    let mut result = json!({
+        "type":"result", "uuid":"11111111-1111-4111-8111-000000000009", "subtype":"success",
+        "is_error":true, "terminal_reason":"api_error", "api_error_status":429,
+        "result":"You've hit your 5-hour limit · resets 4:23pm (UTC)",
+    });
+    if names_the_reason {
+        result["api_error"] = json!("usage_limit_reached");
+    }
+    [
+        Event::Message(NativeMessage::Notice(json!({
+            "type":"rate_limit_event",
+            "rate_limit_info":{"status":"rejected","resetsAt":1_790_000_000,
+                "rateLimitType":"five_hour","isUsingOverage":false},
+        }))),
+        Event::Message(NativeMessage::Result(result)),
+    ]
+}
+
+fn limits(observations: &[HarnessObservation]) -> Vec<HarnessUsageLimit> {
+    observations
+        .iter()
+        .filter_map(|observation| HarnessUsageLimit::from_observation(&observation.kind))
+        .collect()
+}
+
+#[test]
+fn a_turn_that_a_usage_limit_ended_says_when_the_limit_resets() {
+    for names_the_reason in [true, false] {
+        let mut normalizer = normalizer();
+        let [notice, result] = limited_turn(names_the_reason);
+        assert_eq!(limits(&normalizer.event(notice)), []);
+        let observations = normalizer.event(result);
+        assert_eq!(
+            limits(&observations),
+            [HarnessUsageLimit::new(
+                Some(1_790_000_000),
+                Some("five_hour")
+            )]
+        );
+        // The limit comes before the evidence that the turn ended.
+        assert!(HarnessUsageLimit::from_observation(&observations[0].kind).is_some());
+    }
+}
+
+#[test]
+fn other_failures_and_mere_warnings_are_no_usage_limit() {
+    let result = |fields: serde_json::Value| {
+        let mut result = json!({"type":"result", "subtype":"success", "is_error":true,
+            "uuid":"11111111-1111-4111-8111-000000000009", "result":"x"});
+        for (name, value) in fields.as_object().unwrap() {
+            result[name] = value.clone();
+        }
+        Event::Message(NativeMessage::Result(result))
+    };
+    let info = |info: serde_json::Value| {
+        Event::Message(NativeMessage::Notice(
+            json!({"type":"rate_limit_event", "rate_limit_info":info}),
+        ))
+    };
+    // The server was busy: rejected, but no window of the plan is named.
+    let mut busy = normalizer();
+    busy.event(info(json!({"status":"rejected","isUsingOverage":false})));
+    assert_eq!(
+        limits(&busy.event(result(json!({"api_error_status":429})))),
+        []
+    );
+    // The limit is near, or was passed by paid use, and the turn failed for another reason.
+    let mut near = normalizer();
+    near.event(info(
+        json!({"status":"allowed_warning","resetsAt":1_790_000_000,"rateLimitType":"five_hour"}),
+    ));
+    assert_eq!(limits(&near.event(result(json!({})))), []);
+    // The turn succeeded after all.
+    let mut passed = normalizer();
+    let [notice, _] = limited_turn(true);
+    passed.event(notice);
+    assert_eq!(limits(&passed.event(result(json!({"is_error":false})))), []);
+    // The harness names the limit but not its reset.
+    let mut unknown = normalizer();
+    assert_eq!(
+        limits(&unknown.event(result(json!({"api_error":"usage_limit_reached"})))),
+        [HarnessUsageLimit::default()]
+    );
 }

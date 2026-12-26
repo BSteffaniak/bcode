@@ -5,9 +5,10 @@ use bcode_harness_models::{
     HarnessConnectivity, HarnessContinuation, HarnessDeliveryState, HarnessExecutionStatus,
     HarnessInteraction, HarnessInteractionKind, HarnessObservation, HarnessObservationKind,
     HarnessPlacement, HarnessReceipt, HarnessResponse, HarnessResponseValue, HarnessSessionBinding,
-    HarnessSubmission, HarnessTerminalDisposition, MAX_BRIDGED_TOOL_ADVERTISEMENTS,
-    MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS, MAX_HARNESS_TEXT_BYTES,
-    ManagedToolAdvertisement, ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
+    HarnessSubmission, HarnessTerminalDisposition, HarnessUsageLimit,
+    MAX_BRIDGED_TOOL_ADVERTISEMENTS, MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS,
+    MAX_HARNESS_TEXT_BYTES, ManagedToolAdvertisement, ManagedToolQueueScope, ManagedToolRequest,
+    ManagedToolResponse,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -75,6 +76,8 @@ pub struct CodexSession {
     base_sandbox: Value,
     /// Ephemeral bounded queue for host-managed ordinary Bcode tools bridged via `dynamicTools`.
     tool_queue: crate::tool_bridge::Queue,
+    /// What Codex last said about the sign-in's usage windows.
+    rate_limits: Value,
 }
 
 const fn unknown_status() -> HarnessExecutionStatus {
@@ -332,6 +335,7 @@ impl CodexSession {
             model: native_model,
             base_sandbox,
             tool_queue,
+            rate_limits: json!({}),
         })
     }
 
@@ -1621,6 +1625,16 @@ impl CodexSession {
         if event.get("id").is_some() {
             return Ok(false);
         }
+        if method == "account/rateLimits/updated" {
+            // Codex leaves out what did not change.
+            for name in ["primary", "secondary"] {
+                let window = &params["rateLimits"][name];
+                if window["usedPercent"].is_number() {
+                    self.rate_limits[name] = window.clone();
+                }
+            }
+            return Ok(true);
+        }
         // Streaming deltas and usage counters are transient display state, not evidence.
         match method {
             "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => {
@@ -2106,6 +2120,10 @@ impl CodexSession {
                     .turn_usage(&params["turn"])
                     .into_iter()
                     .collect();
+                let error = &params["turn"]["error"]["codexErrorInfo"];
+                if params["turn"]["status"] == "failed" && error == "usageLimitExceeded" {
+                    kinds.push(reached_limit(&self.rate_limits).observation());
+                }
                 kinds.push(self.completed_turn_kind(params)?);
                 return Ok(kinds);
             }
@@ -2255,6 +2273,21 @@ impl CodexSession {
         self.server
             .send(json!({"id":callback.native_id,"result":result}))
     }
+}
+
+/// The usage limit that Codex's last `account/rateLimits/updated` says is reached. With several
+/// used up, work can go on only after the last of them resets.
+fn reached_limit(rate_limits: &Value) -> HarnessUsageLimit {
+    ["primary", "secondary"]
+        .into_iter()
+        .filter(|name| {
+            rate_limits[name]["usedPercent"]
+                .as_f64()
+                .is_some_and(|used| used >= 100.0)
+        })
+        .map(|name| HarnessUsageLimit::new(rate_limits[name]["resetsAt"].as_u64(), Some(name)))
+        .max_by_key(|limit| limit.resets_at_ms)
+        .unwrap_or_default()
 }
 
 /// Closed-vocabulary failure category for a failed native turn; native text is withheld.

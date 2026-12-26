@@ -10,7 +10,7 @@ use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAssistanceGrant, HarnessAuthBinding,
     HarnessCompleteness, HarnessDeliveryState, HarnessObservation, HarnessObservationKind,
     HarnessPlacement, HarnessReceipt, HarnessResponse, HarnessResponseValue, HarnessSessionBinding,
-    HarnessSubmission, HarnessTerminalDisposition,
+    HarnessSubmission, HarnessTerminalDisposition, HarnessUsageLimit,
 };
 use bcode_provider_auth_models::managed::{AuthCustodyMode, AuthReadiness};
 use std::os::unix::fs::PermissionsExt as _;
@@ -1185,6 +1185,36 @@ fn failed_and_interrupted_turns_are_not_successful_settlement() {
         } else {
             assert_eq!(session.status().activity, HarnessActivity::Interrupted);
         }
+    }
+}
+
+#[test]
+fn a_turn_that_a_usage_limit_ended_says_when_the_limit_resets() {
+    let known = HarnessUsageLimit::new(Some(1_790_000_000), Some("primary"));
+    for (text, expected) in [
+        ("usage-limit", known),
+        ("usage-limit-unknown", HarnessUsageLimit::default()),
+    ] {
+        let (_temp, launch) = fixture();
+        let mut session = CodexSession::open(&launch, binding(), false).unwrap();
+        session.submit(&submission(text)).unwrap();
+        let events = observations(&mut session, false);
+        let position = |wanted: &dyn Fn(&HarnessObservationKind) -> bool| {
+            events.iter().position(|event| wanted(&event.kind)).unwrap()
+        };
+        let limit = position(&|kind| HarnessUsageLimit::from_observation(kind).is_some());
+        let end =
+            position(&|kind| matches!(kind, HarnessObservationKind::NativeTurnTerminal { .. }));
+        assert!(limit < end);
+        assert_eq!(
+            HarnessUsageLimit::from_observation(&events[limit].kind),
+            Some(expected)
+        );
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("sensitive native error")
+        );
     }
 }
 
