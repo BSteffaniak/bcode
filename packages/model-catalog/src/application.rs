@@ -17,6 +17,8 @@ pub struct ApplicationModelList {
     /// Provider selected explicitly or through the caller's effective configuration.
     pub provider_plugin_id: Option<String>,
     /// Normalized user-visible inventory from the canonical resolver.
+    ///
+    /// Models that match an ignore rule stay listed, with `Ignored` visibility.
     pub models: bcode_model::ModelList,
 }
 
@@ -61,7 +63,7 @@ pub trait ModelApplication: Sync {
             ModelApplicationFailure,
         >,
     > + Send;
-    /// Resolve user-visible models for the selected provider, applying existing ignore rules.
+    /// Resolve user-visible models for the selected provider, marking those that are ignored.
     /// # Errors
     /// Fails if the application is unavailable or cannot list the models.
     fn list_models(

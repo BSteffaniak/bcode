@@ -36,7 +36,7 @@ pub struct SharedSupportPatch {
     /// Authenticated observations, not reports or raw provider errors.
     pub evidence: EvidenceDocument,
 }
-/// Validated changes applied, keyed by provider/model/serving target.
+/// Validated change, keyed by provider/model/serving target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedSupportChange {
     /// Provider-native model id.
