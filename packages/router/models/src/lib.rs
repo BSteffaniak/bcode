@@ -317,7 +317,10 @@ pub struct RoutingRule {
     pub objective: Option<RoutingObjective>,
     pub prefer_capabilities: Vec<ModelCapability>,
     pub require_capabilities: Vec<ModelCapability>,
+    /// If several matching rules set the same key, the first one wins.
     pub prefer_attributes: BTreeMap<String, String>,
+    /// If several matching rules set the same key, the first one wins and the
+    /// other values are not required.
     pub require_attributes: BTreeMap<String, String>,
     /// Lets a match of this rule fire the LLM judge, subject to
     /// [`JudgeTrigger::rule_triggered`].
