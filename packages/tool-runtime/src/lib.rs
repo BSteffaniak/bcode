@@ -138,7 +138,8 @@ pub struct ProcessCapturedOutput {
 /// Normalized terminal process outcome owned by the managed process boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessTermination {
-    /// The process exited normally with an exact code.
+    /// The process ended with an exact code. On Windows, this includes processes that were
+    /// terminated.
     Exited { code: i32 },
     /// The process was terminated by a platform signal.
     Signaled { signal: i32 },
