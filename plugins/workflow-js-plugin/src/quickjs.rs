@@ -9,8 +9,8 @@
 //! when the heap is full, can be a plain `null`) and returning normally.
 //! Its context has the pure ECMAScript intrinsics only: no `performance`, no weak references
 //! (their collection timing is not deterministic), no module loader, and none of the
-//! `quickjs-libc` `std` or `os` modules. The prelude adds `wf` and `console` and removes ambient
-//! time and randomness.
+//! `quickjs-libc` `std` or `os` modules. The prelude adds `wf` and `console`, and removes
+//! randomness and most ambient time (see the crate documentation).
 
 use std::cell::Cell;
 use std::rc::Rc;

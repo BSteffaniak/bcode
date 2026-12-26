@@ -10,9 +10,11 @@
 //! * `export default async function (wf) { ... }` (or `export async function main(wf)`) is the
 //!   entry point, run as one `bcode.script` task;
 //! * `export const workflow = { ... }` instead makes the file a static definition, read exactly
-//!   like TOML;
+//!   like TOML; `outline`, `meta` and any entry point are then not used;
 //! * `export const outline = [{ key, kind, needs }]` declares the children for previews;
 //! * `export const meta = { description, input, output, params }` gives schemas.
+//!
+//! Unknown keys in `outline` entries and `meta` are ignored.
 //!
 //! TypeScript types are stripped in place before evaluation; syntax that would need code
 //! generation, such as `enum`, is rejected. [`WF_TYPES`] is a declaration file for the `wf`
