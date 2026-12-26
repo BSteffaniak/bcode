@@ -136,7 +136,7 @@ enum EvalCommand {
         /// Print the full JSON summary.
         #[arg(long)]
         json: bool,
-        /// Exit non-zero if overall pass rate is below this threshold.
+        /// Exit non-zero if the run fails or any variant's pass rate is below this threshold.
         #[arg(long)]
         fail_under_pass_rate: Option<f64>,
     },

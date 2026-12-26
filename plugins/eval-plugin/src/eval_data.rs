@@ -17,7 +17,7 @@ pub struct EvalRunData {
     pub run_dir: PathBuf,
     /// Run result.
     pub result: EvalRunResult,
-    /// Suite snapshot, when present.
+    /// Suite snapshot, when present, readable and decodable.
     pub suite: Option<EvalSuite>,
 }
 
@@ -59,7 +59,8 @@ impl EvalRunData {
             .collect()
     }
 
-    /// Return all tool metric names.
+    /// Return the sorted, distinct per-tool `tool_call_count.*` measurement names of all
+    /// repetitions.
     #[must_use]
     pub fn tool_metric_names(&self) -> Vec<String> {
         let mut names = BTreeSet::new();
@@ -79,9 +80,9 @@ impl EvalRunData {
 pub struct EvalCampaignData {
     /// Campaign directory.
     pub campaign_dir: PathBuf,
-    /// Campaign metadata.
+    /// Campaign metadata, with its output directory replaced by `campaign_dir`.
     pub campaign: EvalImprovementCampaign,
-    /// Ordered generations.
+    /// Generations that could be read and decoded, sorted by id.
     pub generations: Vec<EvalImprovementGeneration>,
 }
 
@@ -90,7 +91,8 @@ impl EvalCampaignData {
     ///
     /// # Errors
     ///
-    /// Returns an error when campaign metadata or generation JSON cannot be read.
+    /// Returns an error when campaign metadata cannot be read or decoded. A generation that cannot
+    /// be read or decoded is skipped instead.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let path = path.as_ref();
         let campaign_path = if path.is_dir() {
@@ -127,7 +129,8 @@ impl EvalCampaignData {
         })
     }
 
-    /// Load a generation's run data, when it has an associated run.
+    /// Load a generation's run data. Returns `None` when it has no associated run or the run cannot
+    /// be loaded.
     #[must_use]
     pub fn generation_run(&self, generation: &EvalImprovementGeneration) -> Option<EvalRunData> {
         generation
@@ -153,21 +156,25 @@ impl EvalCampaignData {
 /// Discovered eval suite manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalSuiteSummary {
-    /// Suite id, when the manifest loaded successfully.
+    /// Suite id. When the manifest could not be loaded, the name of its parent directory, or
+    /// `invalid-suite` if there is none.
     pub suite_id: String,
     /// Suite manifest path.
     pub suite_path: PathBuf,
-    /// Number of configured cases.
+    /// Number of configured cases; zero when the manifest could not be loaded.
     pub cases: usize,
-    /// Number of configured variants.
+    /// Number of configured variants; zero when the manifest could not be loaded.
     pub variants: usize,
-    /// Load failure, when malformed.
+    /// Load failure, when the manifest could not be read, decoded or validated.
     pub error: Option<String>,
 }
 
 /// Discover suite manifests from historical paths and conventional repository roots.
 ///
-/// Discovery is bounded and read-only. At most 2,048 directories and 512 manifests are examined.
+/// Discovery is read-only. It scans `evals` and `fixtures/evals`, relative to the current
+/// directory, for files named `suite.toml`, visiting at most 2,048 directories. The scan stops once
+/// 512 paths are collected, historical ones included; all historical paths are examined, even
+/// beyond that number. Results are sorted by suite id, then path.
 #[must_use]
 pub fn discover_suites(
     historical_paths: impl IntoIterator<Item = PathBuf>,
@@ -247,7 +254,8 @@ pub struct EvalCaseHistoryCell {
 pub struct EvalCaseHistoryRow {
     /// Case id.
     pub case_id: String,
-    /// Generation cells in campaign order.
+    /// Generation cells in the order of the campaign's generations. Generations whose run cannot be
+    /// loaded or does not contain the case have no cell.
     pub cells: Vec<EvalCaseHistoryCell>,
 }
 
@@ -290,7 +298,7 @@ pub fn campaign_case_history(data: &EvalCampaignData) -> Vec<EvalCaseHistoryRow>
         .collect()
 }
 
-/// Return all measurement names present across campaign generation runs.
+/// Return all repetition measurement names present across campaign generation runs.
 #[must_use]
 pub fn campaign_metric_names(data: &EvalCampaignData) -> Vec<String> {
     let mut names = BTreeSet::new();
@@ -313,17 +321,18 @@ pub struct EvalCampaignSummary {
     pub campaign_id: String,
     /// Suite id.
     pub suite_id: String,
-    /// Generation count.
+    /// Count of generations that could be loaded.
     pub generations: usize,
     /// Best generation id.
     pub best_generation_id: Option<String>,
     /// Latest generation id.
     pub latest_generation_id: Option<String>,
-    /// Directory modification time in milliseconds since Unix epoch, when available.
+    /// Directory modification time in milliseconds since Unix epoch; zero when unavailable.
     pub modified_ms: u128,
 }
 
-/// Discover improvement campaigns below a root directory.
+/// Discover improvement campaigns in the immediate subdirectories of a root directory, most
+/// recently modified first. Campaigns that cannot be loaded are skipped.
 #[must_use]
 pub fn discover_campaigns(root: impl AsRef<Path>) -> Vec<EvalCampaignSummary> {
     let root = root.as_ref();
@@ -417,11 +426,12 @@ pub struct EvalRunSummary {
     pub variants: usize,
     /// Best variant id.
     pub winner: Option<String>,
-    /// Directory modification time in milliseconds since Unix epoch, when available.
+    /// Directory modification time in milliseconds since Unix epoch; zero when unavailable.
     pub modified_ms: u128,
 }
 
-/// Discover eval runs below a root directory.
+/// Discover eval runs in the immediate subdirectories of a root directory, most recently modified
+/// first. Runs that cannot be loaded are skipped.
 #[must_use]
 pub fn discover_runs(root: impl AsRef<Path>) -> Vec<EvalRunSummary> {
     let root = root.as_ref();
@@ -513,7 +523,8 @@ pub fn sum_variant_metric(variant: &EvalVariantRunResult, metric: &str) -> f64 {
         .sum()
 }
 
-/// Return a per-case average metric.
+/// Return the average of a metric over a case's repetitions. A repetition without the metric counts
+/// as zero, and an empty slice gives zero.
 #[must_use]
 pub fn case_avg_metric(repetitions: &[EvalRepetitionResult], metric: &str) -> f64 {
     if repetitions.is_empty() {
@@ -580,7 +591,8 @@ fn sum_refs_metric(repetitions: &[&EvalRepetitionResult], metric: &str) -> f64 {
         .sum()
 }
 
-/// Count distinct diff artifacts for repetitions.
+/// Count the distinct contents of the repetitions' `diff` artifacts. Relative artifact paths are
+/// resolved against `run_dir`, and artifacts that cannot be read as text are not counted.
 #[must_use]
 pub fn diff_variant_count(run_dir: &Path, repetitions: &[EvalRepetitionResult]) -> usize {
     let mut hashes = BTreeSet::new();
@@ -615,7 +627,7 @@ fn stable_text_hash(value: &str) -> u64 {
 pub struct TextArtifact {
     /// Display title.
     pub title: String,
-    /// Text body.
+    /// Text body, decoded lossily as UTF-8; a size notice instead for binary sources.
     pub text: String,
     /// Whether the source exceeded the read limit.
     pub truncated: bool,
@@ -625,7 +637,11 @@ pub struct TextArtifact {
 
 const MAX_ARTIFACT_BYTES: u64 = 1_048_576;
 
-/// Load a repetition artifact by kind.
+/// Load a repetition's first artifact of a kind, reading at most 1 MiB.
+///
+/// A bare file name is looked up in the repetition's directory below `run_dir`, a longer relative
+/// path below `run_dir` itself. Returns `None` when there is no such artifact, its path is absolute
+/// or leads outside `run_dir`, or it is not a readable file.
 #[must_use]
 pub fn load_repetition_artifact(
     run_dir: &Path,

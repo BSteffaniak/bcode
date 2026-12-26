@@ -12,7 +12,11 @@ pub const EVAL_RUN_PICKER_SURFACE_KIND: &str = "eval-run-picker";
 /// Eval run viewer surface kind.
 pub const EVAL_RUN_VIEWER_SURFACE_KIND: &str = "eval-run-viewer";
 
-/// Register eval TUI surfaces.
+/// Build a registry of the eval TUI surfaces and their keymap actions.
+///
+/// # Panics
+///
+/// Panics if the keymap declarations in the bundled plugin manifest are invalid.
 #[must_use]
 pub fn tui_registry() -> PluginTuiRegistry {
     let mut registry = PluginTuiRegistry::default();

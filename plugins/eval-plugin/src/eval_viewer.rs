@@ -1,4 +1,4 @@
-//! Plugin-owned eval picker and run viewer surfaces.
+//! Plugin-owned eval picker, run viewer, campaign viewer and generation detail surfaces.
 
 use crate::eval_data::{
     EvalCampaignData, EvalCampaignSummary, EvalRunData, EvalRunSummary, best_variant,
@@ -115,7 +115,7 @@ fn purple() -> Color {
 }
 const CARD_HEIGHT: u16 = 4;
 
-/// Eval run picker surface.
+/// Eval home surface, listing improvement campaigns and runs to open or act on.
 pub struct EvalRunPickerSurface {
     runs_root: PathBuf,
     campaigns_root: PathBuf,
@@ -134,7 +134,8 @@ pub struct EvalRunPickerSurface {
 }
 
 impl EvalRunPickerSurface {
-    /// Load picker from a runs root.
+    /// Load picker from a runs root. Campaigns are read from the `improvements` directory beside
+    /// it.
     #[must_use]
     pub fn load(runs_root: PathBuf) -> Self {
         let runs = discover_runs(&runs_root);
