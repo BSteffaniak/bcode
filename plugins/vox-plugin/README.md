@@ -1,23 +1,48 @@
-# Frontend adapter follow-up
+# Vox plugin
 
-This supersedes the earlier integration document's statement that a generic
-frontend command SDK contract is unavailable. Only plugin-owned sources were
-changed in this follow-up; host wiring and manifests remain coordinator-owned.
+`bcode_vox_plugin` (plugin ID `bcode.vox`) provides local voice dictation in the
+Bcode TUI, using the [Vox library](../../packages/vox/README.md).
 
-## Coordinator wiring
+## Usage
 
-* Enable `bcode_plugin_sdk`'s `tui` feature for `static-bundled` compilation
-  (`static-bundled = ["bcode_plugin_sdk/tui"]` is sufficient if not already enabled).
-* Register `bcode_vox_plugin::tui_registry` (also available as
-  `bcode_vox_plugin::tui::tui_registry`) using existing static TUI registration.
-  This function is compiled under `static-bundled`, like the native static entry.
+The plugin is part of the `distribution` build, but microphone capture and local
+recognition are not. Build them in with the `vox-native-dictation` feature:
+
+```sh
+cargo build -p bcode --features distribution,vox-native-dictation
+```
+
+The embedded runtime is Linux-only. Set `VOX_CONFIG` in the TUI's environment to
+a Vox configuration file before starting it; see the
+[example configuration](../../packages/vox/examples/config.toml). Local
+recognition needs an installed model
+([Vox workflow](../../packages/vox/README.md#workflow)).
+
+Run these from the slash prompt or command palette. They take no arguments:
+
+* `/vox-start` starts recording.
+* `/vox-stop` stops recording and transcribes.
+* `/vox-toggle` starts or stops.
+* `/vox-cancel` discards the current operation.
+* `/vox-status` reports an error if the runtime has failed.
+
+The first start or toggle begins loading the runtime and can report
+`Vox is busy`; run it again once loading has finished. If loading fails, or you
+cancel during it, restart the TUI before trying again. Recording also ends at
+`max_recording_seconds` (default 120). The final text is inserted into the
+composer and is not submitted.
+
+## Host wiring
+
+* The `static-bundled-vox-plugin` feature enables this crate's `tui` feature,
+  which compiles `bcode_vox_plugin::tui_registry` (also available as
+  `bcode_vox_plugin::tui::tui_registry`). `bcode_bundled_plugins` registers it.
 * Keep one returned registry per local frontend lifetime. It registers exact
   command IDs `vox.start`, `vox.stop`, `vox.toggle`, `vox.cancel`, `vox.status`
   through `register_frontend_command`; all share one lazy runtime handle.
 * Generic keymap declarations use the same IDs in the existing `chat` scope.
-  All defaults are deliberately unbound: users may explicitly bind them without
-  installing surprise microphone shortcuts. Route generic registered actions to
-  the matching local command rather than inventing a Vox-specific dispatch table.
+  All defaults are deliberately unbound. The TUI does not currently dispatch
+  these actions from the keyboard, so binding a key to one has no effect.
 * Invoke `PluginFrontendCommand::invoke()` only from explicit local user actions.
   Initialization reserves local ownership and starts model/adapters on the Vox
   worker on the first Start/Toggle; recognition and capture stay on that worker.
@@ -50,15 +75,10 @@ String>` contract cannot return a rich Recording/Transcribing state. The separat
 typed status service remains available for consumers needing structured status.
 
 This is an explicit **in-process frontend opt-in**, not the standalone service
-singleton. It does not acquire the standalone IPC socket or exclude a separately
-running Vox service, a second frontend process, or a second registry. Do not claim
-machine-wide single-operation exclusivity. Within this one registry all commands
+singleton. It does not acquire the standalone IPC socket, but it does take the
+same per-user capture lock as the standalone service. While one Vox runtime holds
+that lock (a running `vox serve`, another frontend, or another registry), starting
+a second one reports `Vox is busy`. Within this one registry all commands
 share one `Handle`, and that runtime enforces one active operation. The existing
 `LocalService` adapter remains useful for explicit standalone service consumers;
 the daemon native plugin still has no microphone binding and fails actions closed.
-
-New side-effect-free unit tests are in `src/tui/tests.rs`: lazy initialization,
-shared handle/actions, consumptive final-text delivery, idempotent shutdown,
-normalized failures/no retries, missing path rejection, Host delivery override,
-and keymap-to-command registration agreement. No tests, formatting, compilation,
-runtime probes, checks, or builds have run. All plugin edits are settled.
