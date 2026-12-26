@@ -35,7 +35,7 @@ struct InboxCli {
     session: Option<SessionId>,
     #[command(subcommand)]
     command: Option<InboxCommand>,
-    /// Print the inbox as JSON (`InboxSnapshot`, contract version 1).
+    /// Without a subcommand, print the inbox as JSON (`InboxSnapshot`, contract version 1).
     #[arg(long)]
     json: bool,
 }
