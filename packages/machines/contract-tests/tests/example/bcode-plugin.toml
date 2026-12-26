@@ -1,0 +1,20 @@
+id      = "example.shelf"
+name    = "Shelf Machines"
+version = "0.0.1"
+
+[[services]]
+class        = "service"
+description  = "Machines from the shelf"
+interface_id = "machine-provider/v1"
+name         = "Shelf Machines"
+
+[[services]]
+class        = "service"
+description  = "What the shelf can do"
+interface_id = "machine-offers/v1"
+name         = "Shelf Abilities"
+
+[runtime]
+abi_version = 5
+library     = "libshelf_plugin.dylib"
+type        = "native"

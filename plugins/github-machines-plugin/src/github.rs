@@ -29,6 +29,9 @@ const PAGE: usize = 100;
 /// How long a run can last, in seconds: GitHub gives up on a job that waited a day for its runner.
 const LONGEST_RUN: u64 = (24 * 60 + MOST_MINUTES) * 60;
 
+#[path = "more.rs"]
+pub mod more;
+
 /// Tells apart what this process does at once.
 static ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
@@ -479,7 +482,7 @@ impl Github {
                 .map_err(|failure| {
                     self.explain(repository, failure, || {
                         Failure::failed(format!(
-                            "GitHub does not let this account add the workflow to {repository}; it needs to write there, and gh the `workflow` scope, which `gh auth refresh --scopes workflow` gives"
+                            "GitHub does not let this account add the workflow to {repository}; it needs to write there, and gh the `workflow` scope, which `bcode machine login github` gives"
                         ))
                     })
                 })?;
@@ -874,9 +877,9 @@ impl Github {
             .map_err(|failure| match (failure.code, account) {
                 (MISSING, _) => failure,
                 (_, Some(account)) => Failure::failed(format!(
-                    "gh is not signed in as {account}, which is used for {repository}; use `gh auth login`"
+                    "gh is not signed in as {account}, which is used for {repository}; use `bcode machine login github`"
                 )),
-                (_, None) => Failure::failed("gh is not signed in; use `gh auth login`"),
+                (_, None) => Failure::failed("gh is not signed in; use `bcode machine login github`"),
             })
     }
 
@@ -889,7 +892,7 @@ impl Github {
         let missing = |error: std::io::Error| match error.kind() {
             ErrorKind::NotFound => Failure::new(
                 MISSING,
-                "install the gh command and sign in with `gh auth login`",
+                "install the gh command and sign in with `bcode machine login github`",
             ),
             _ => Failure::failed(format!("could not run {}: {error}", self.gh.display())),
         };

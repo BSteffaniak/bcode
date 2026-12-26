@@ -1,0 +1,24 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Checks that every provider of remote machines has to pass"
+edition     = { workspace = true }
+keywords    = ["bcode", "machine", "remote", "testing"]
+license     = { workspace = true }
+name        = "bcode_machine_contract_tests"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_machine_models = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
+toml                 = { workspace = true, features = ["parse", "serde"] }
+
+[dev-dependencies]
+bcode_plugin_sdk = { workspace = true }
+tokio            = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default          = []
+fail-on-warnings = []

@@ -1,0 +1,459 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
+//! What every provider of remote machines has to do, as one check for all of them.
+//!
+//! A provider plugin calls [`check`] in a test of its own, with a stand-in for its service. The
+//! check goes through what the plugin declares: what it says it can do has to work, and what it says
+//! it cannot do has to be refused with a reason.
+
+use bcode_machine_models::{
+    Ability, ActionRequest, LogRequest, Machine, MachineChoice, MachineCommandRequest,
+    MachineCreateRequest, MachineExtendRequest, MachineRequest, MachineState, Offered, Offers,
+    RenameRequest, SignInRequest, SnapshotCreateRequest, SnapshotRequest, SnapshotSaveRequest,
+    account, actions, allowances, care, contract, offers, sleep, snapshots,
+};
+use bmux_plugin_sdk::author::Error;
+use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
+
+/// A provider with the interfaces it serves.
+#[derive(Clone)]
+pub struct Provider {
+    machines: contract::v1::Client,
+    offers: Option<offers::v1::Client>,
+    account: Option<account::v1::Client>,
+    care: Option<care::v1::Client>,
+    snapshots: Option<snapshots::v1::Client>,
+    actions: Option<actions::v1::Client>,
+    allowances: Option<allowances::v1::Client>,
+    sleep: Option<sleep::v1::Client>,
+    manifest: String,
+}
+
+impl Provider {
+    /// A plugin with its `bcode-plugin.toml`, which names the interfaces.
+    #[must_use]
+    pub fn new<P: contract::v1::MachineProvider>(plugin: &Arc<P>, manifest: &str) -> Self {
+        Self {
+            machines: contract::v1::Client::direct(plugin.clone()),
+            offers: None,
+            account: None,
+            care: None,
+            snapshots: None,
+            actions: None,
+            allowances: None,
+            sleep: None,
+            manifest: manifest.to_owned(),
+        }
+    }
+
+    /// It declares what it can do.
+    #[must_use]
+    pub fn with_offers<P: offers::v1::MachineOffers>(mut self, plugin: &Arc<P>) -> Self {
+        self.offers = Some(offers::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It has an account.
+    #[must_use]
+    pub fn with_account<P: account::v1::MachineAccount>(mut self, plugin: &Arc<P>) -> Self {
+        self.account = Some(account::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It can do more with one machine.
+    #[must_use]
+    pub fn with_care<P: care::v1::MachineCare>(mut self, plugin: &Arc<P>) -> Self {
+        self.care = Some(care::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It keeps snapshots.
+    #[must_use]
+    pub fn with_snapshots<P: snapshots::v1::MachineSnapshots>(mut self, plugin: &Arc<P>) -> Self {
+        self.snapshots = Some(snapshots::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It has actions of its own.
+    #[must_use]
+    pub fn with_actions<P: actions::v1::MachineActions>(mut self, plugin: &Arc<P>) -> Self {
+        self.actions = Some(actions::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// It tells what is left to use.
+    #[must_use]
+    pub fn with_allowances<P>(mut self, plugin: &Arc<P>) -> Self
+    where
+        P: allowances::v1::MachineAllowances,
+    {
+        self.allowances = Some(allowances::v1::Client::direct(plugin.clone()));
+        self
+    }
+
+    /// Its machines sleep.
+    #[must_use]
+    pub fn with_sleep<P: sleep::v1::MachineSleep>(mut self, plugin: &Arc<P>) -> Self {
+        self.sleep = Some(sleep::v1::Client::direct(plugin.clone()));
+        self
+    }
+}
+
+/// What the stand-in for the service has.
+#[derive(Clone, Copy, Debug)]
+pub struct Given<'a> {
+    /// Identifier of a machine that runs.
+    pub running: &'a str,
+    /// Identifier of one that is off, when there can be any.
+    pub stopped: Option<&'a str>,
+    /// Identifier as the provider writes them, of a machine that does not exist.
+    pub gone: &'a str,
+    /// Address of a computer to add, for a provider of existing ones.
+    pub address: Option<&'a str>,
+}
+
+/// Check a provider.
+///
+/// # Panics
+///
+/// Panics at the first thing that is not as the contract says.
+pub async fn check(provider: &Provider, given: Given<'_>) {
+    let info = provider.machines.describe().await.expect("described");
+    assert!(info.provider_id.bytes().all(is_word_byte) && !info.provider_id.is_empty());
+    is_line(&info.display_name);
+    assert_eq!(info.problem, None, "the stand-in has to be ready");
+    let told = match &provider.offers {
+        Some(offers) => offers.declare().await.expect("declared"),
+        None => Offers {
+            abilities: [].into(),
+            sizes: Vec::new(),
+            places: Vec::new(),
+            actions: Vec::new(),
+        },
+    };
+    let offered = Offered {
+        info: &info,
+        offers: &told,
+    };
+    interfaces(provider, offered);
+    declarations(&told);
+    if let Some(client) = &provider.allowances {
+        let left = client.allowance().await.expect("told what is left");
+        is_line(&left.unit);
+        assert!(left.left.is_finite());
+    }
+    sleep_works(provider).await;
+    first_interface(provider, offered, given).await;
+    account_works(provider, offered).await;
+    care_works(provider, offered, given).await;
+    snapshots_work(provider, offered, given).await;
+    if let Some(actions) = &provider.actions {
+        let unknown = ActionRequest {
+            action: "no-such-action".to_owned(),
+            id: Some(given.running.to_owned()),
+            arguments: [].into(),
+        };
+        actions.act(unknown).await.expect_err("an unknown action");
+        // Without what they need, they do nothing.
+        for action in &told.actions {
+            if action.of_machine || action.parameters.iter().any(|one| one.required) {
+                let empty = ActionRequest {
+                    action: action.id.clone(),
+                    id: None,
+                    arguments: [].into(),
+                };
+                actions.act(empty).await.expect_err("nothing was given");
+            }
+        }
+    }
+}
+
+const fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+fn is_line(text: &str) {
+    assert!(!text.trim().is_empty(), "an empty text");
+    assert!(!text.contains(char::is_control), "not one line: {text:?}");
+}
+
+/// The manifest names what the plugin serves, and what it says it can do has an interface.
+fn interfaces(provider: &Provider, offered: Offered<'_>) {
+    let manifest: toml::Table = toml::from_str(&provider.manifest).expect("manifest");
+    let services = manifest["services"].as_array().expect("services");
+    let named: BTreeSet<_> = services
+        .iter()
+        .map(|service| service["interface_id"].as_str().expect("interface"))
+        .filter(|interface| interface.starts_with("machine-"))
+        .collect();
+    let served = [
+        (contract::INTERFACE_ID_STR, true),
+        (offers::INTERFACE_ID_STR, provider.offers.is_some()),
+        (account::INTERFACE_ID_STR, provider.account.is_some()),
+        (care::INTERFACE_ID_STR, provider.care.is_some()),
+        (snapshots::INTERFACE_ID_STR, provider.snapshots.is_some()),
+        (actions::INTERFACE_ID_STR, provider.actions.is_some()),
+        (allowances::INTERFACE_ID_STR, provider.allowances.is_some()),
+        (sleep::INTERFACE_ID_STR, provider.sleep.is_some()),
+    ];
+    let served = served.into_iter().filter(|(_, serves)| *serves);
+    assert_eq!(named, served.map(|(id, _)| id).collect::<BTreeSet<_>>());
+    for ability in Ability::ALL {
+        let has_interface = match ability {
+            Ability::Create | Ability::Start | Ability::Stop | Ability::Extend | Ability::Copy => {
+                true
+            }
+            Ability::Check | Ability::SignIn | Ability::SignOut => provider.account.is_some(),
+            Ability::Rename | Ability::Recover | Ability::Usage | Ability::Logs | Ability::Kept => {
+                provider.care.is_some()
+            }
+            Ability::Snapshots => provider.snapshots.is_some(),
+        };
+        assert!(
+            has_interface || !offered.can(ability),
+            "{} has no interface",
+            ability.id()
+        );
+    }
+    assert!(offered.offers.actions.is_empty() || provider.actions.is_some());
+}
+
+fn declarations(told: &Offers) {
+    for (id, ability) in &told.abilities {
+        let known = Ability::ALL.iter().find(|known| known.id() == id);
+        let known = known.unwrap_or_else(|| panic!("nobody knows the ability {id}"));
+        let harmless = ability.loses.is_none() || !known.only_tells();
+        assert!(harmless, "{id} only tells something, so it loses nothing");
+        let texts = [&ability.missing, &ability.limit, &ability.loses];
+        texts.into_iter().flatten().for_each(|text| is_line(text));
+        assert_ne!(ability.longest_seconds, Some(0));
+    }
+    choices(&told.sizes);
+    choices(&told.places);
+    let mut ids = BTreeSet::new();
+    for action in &told.actions {
+        assert!(ids.insert(&action.id), "{} is there twice", action.id);
+        let word = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+        assert!(action.id.bytes().all(word) && !action.id.is_empty());
+        is_line(&action.title);
+        for parameter in &action.parameters {
+            is_line(&parameter.title);
+            assert!(parameter.id.bytes().all(is_word_byte) && !parameter.id.is_empty());
+            choices(&parameter.options);
+        }
+    }
+}
+
+fn choices(choices: &[MachineChoice]) {
+    let values: BTreeSet<_> = choices.iter().map(|choice| &choice.value).collect();
+    assert_eq!(values.len(), choices.len(), "a choice is there twice");
+    for value in values {
+        is_line(value);
+    }
+}
+
+/// What is offered has worked, and what is not has been refused.
+fn as_told<T: Debug>(
+    offered: Offered<'_>,
+    ability: Ability,
+    result: Result<T, Error>,
+) -> Option<T> {
+    match (offered.missing(ability), result) {
+        (None, Ok(done)) => Some(done),
+        (None, Err(error)) => panic!("{} failed: {error:?}", ability.id()),
+        (Some(reason), Err(_)) => {
+            is_line(&reason);
+            None
+        }
+        (Some(_), Ok(done)) => panic!("{} is not offered, but did {done:?}", ability.id()),
+    }
+}
+
+fn is_machine(machine: &Machine) {
+    assert!((1..=128).contains(&machine.id.len()) && machine.id.bytes().all(is_word_byte));
+    is_line(&machine.name);
+}
+
+fn request(id: &str) -> MachineRequest {
+    MachineRequest { id: id.to_owned() }
+}
+
+/// A machine to create, for the usual time.
+fn wanted(given: Given<'_>) -> MachineCreateRequest {
+    MachineCreateRequest {
+        name: "contract".to_owned(),
+        copy_of: None,
+        size: None,
+        project: None,
+        origin: None,
+        address: given.address.map(str::to_owned),
+        lifetime_seconds: 7200,
+    }
+}
+
+async fn first_interface(provider: &Provider, offered: Offered<'_>, given: Given<'_>) {
+    let client = &provider.machines;
+    let list = client.list_machines().await.expect("listed");
+    list.machines.iter().for_each(is_machine);
+    assert!(list.machines.iter().any(|one| one.id == given.running));
+    let running = client.get(request(given.running)).await.expect("found");
+    assert_eq!(running.id, given.running);
+
+    let error = client.get(request(given.gone)).await.expect_err("gone");
+    assert_eq!(error.service_code(), Some("machine_not_found"));
+    client
+        .delete(request(given.gone))
+        .await
+        .expect("what is gone is deleted");
+    let reach = |id: &str, terminal| MachineCommandRequest {
+        id: id.to_owned(),
+        terminal,
+    };
+    for terminal in [false, true] {
+        let command = client.reach(reach(given.running, terminal)).await;
+        is_line(&command.expect("reached").program);
+    }
+    client
+        .reach(reach(given.gone, false))
+        .await
+        .expect_err("reached one that is gone");
+
+    let limited = |id: &str| MachineExtendRequest {
+        id: id.to_owned(),
+        lifetime_seconds: 3600,
+    };
+    let extended = client.extend(limited(given.running)).await;
+    as_told(offered, Ability::Extend, extended);
+    let started = client.start(limited(given.stopped.unwrap_or(given.gone)));
+    as_told(offered, Ability::Start, started.await);
+    as_told(
+        offered,
+        Ability::Stop,
+        client.stop(request(given.running)).await,
+    );
+    let mut copy = wanted(given);
+    copy.copy_of = Some(given.running.to_owned());
+    if offered.info.existing {
+        // Its computers are added.
+        let added = client.create(wanted(given)).await.expect("added");
+        is_machine(&added);
+        client.delete(request(&added.id)).await.expect("removed");
+        return;
+    }
+    as_told(offered, Ability::Copy, client.create(copy).await);
+    if let Some(new) = as_told(offered, Ability::Create, client.create(wanted(given)).await) {
+        is_machine(&new);
+        let deleted = client.delete(request(&new.id)).await.expect("deleted");
+        assert_eq!(deleted.id, new.id);
+    }
+}
+
+/// Reading leaves those that sleep asleep.
+async fn sleep_works(provider: &Provider) {
+    let Some(client) = &provider.sleep else {
+        return;
+    };
+    let asleep = client.asleep().await.expect("told which sleep");
+    let list = provider.machines.list_machines().await.expect("listed");
+    for id in &asleep.ids {
+        let listed = list.machines.iter().find(|one| one.id == *id);
+        let found = provider.machines.get(request(id)).await.expect("found");
+        for machine in [listed.expect("one that sleeps is listed"), &found] {
+            assert_eq!(machine.state, MachineState::Stopped, "{id} sleeps");
+        }
+    }
+    let after = client.asleep().await.expect("asked again");
+    assert_eq!(after.ids, asleep.ids, "reading woke a machine");
+}
+
+async fn account_works(provider: &Provider, offered: Offered<'_>) {
+    let Some(client) = &provider.account else {
+        return;
+    };
+    if let Some(check) = as_told(offered, Ability::Check, client.check().await) {
+        assert_eq!(check.problems, [""; 0], "the stand-in has to be ready");
+    }
+    for token in [false, true] {
+        let command = client.sign_in(SignInRequest { token }).await;
+        if let Some(command) = as_told(offered, Ability::SignIn, command) {
+            is_line(&command.program);
+        }
+    }
+    let out = client.sign_out().await;
+    if as_told(offered, Ability::SignOut, out).is_some() {
+        let loses = offered
+            .told(Ability::SignOut)
+            .and_then(|it| it.loses.clone());
+        assert!(
+            loses.is_some(),
+            "signing out ends a sign-in, so it has to ask"
+        );
+    }
+}
+
+async fn care_works(provider: &Provider, offered: Offered<'_>, given: Given<'_>) {
+    let Some(client) = &provider.care else {
+        return;
+    };
+    let log = client.logs(LogRequest {
+        id: given.running.to_owned(),
+        lines: 5,
+    });
+    if let Some(log) = as_told(offered, Ability::Logs, log.await) {
+        assert!(log.lines.len() <= 5, "more lines than asked for");
+    }
+    let usage = client.usage(request(given.running)).await;
+    if let Some(usage) = as_told(offered, Ability::Usage, usage) {
+        let amounts = usage.used.iter().chain(&usage.per_hour);
+        amounts.for_each(|amount| is_line(&amount.unit));
+    }
+    as_told(offered, Ability::Kept, client.kept().await);
+    as_told(
+        offered,
+        Ability::Recover,
+        client.recover(request(given.running)).await,
+    );
+    let rename = |id: &str, name: &str| RenameRequest {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    };
+    let before = provider.machines.get(request(given.running)).await;
+    let before = before.expect("found").name;
+    let renamed = client.rename(rename(given.running, "renamed")).await;
+    if let Some(machine) = as_told(offered, Ability::Rename, renamed) {
+        is_machine(&machine);
+        let back = client.rename(rename(&machine.id, &before)).await;
+        assert_eq!(back.expect("renamed back").id, given.running);
+    }
+}
+
+async fn snapshots_work(provider: &Provider, offered: Offered<'_>, given: Given<'_>) {
+    let Some(client) = &provider.snapshots else {
+        return;
+    };
+    as_told(offered, Ability::Snapshots, client.list_snapshots().await);
+    let save = client.save_snapshot(SnapshotSaveRequest {
+        id: given.running.to_owned(),
+        name: "contract".to_owned(),
+    });
+    let Some(saved) = as_told(offered, Ability::Snapshots, save.await) else {
+        return;
+    };
+    assert_eq!(saved.name, "contract");
+    let create = client.create_from_snapshot(SnapshotCreateRequest {
+        name: "contract".to_owned(),
+        machine: wanted(given),
+    });
+    let new = create.await.expect("created from a snapshot");
+    is_machine(&new);
+    let removed = provider.machines.delete(request(&new.id)).await;
+    removed.expect("deleted");
+    // The second time it is gone already.
+    for _ in 0..2 {
+        let name = "contract".to_owned();
+        let deleted = client.delete_snapshot(SnapshotRequest { name }).await;
+        deleted.expect("deleted");
+    }
+}

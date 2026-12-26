@@ -12,6 +12,10 @@ use std::{
 /// Marks machines, as made here or by `bmux machine`; sandboxes without it are never touched.
 const LABEL: (&str, &str) = ("machine", "managed");
 const NOT_FOUND: &str = "machine_not_found";
+const UNSUPPORTED: &str = "machine_unsupported";
+
+#[path = "more.rs"]
+pub mod more;
 
 /// Why an operation failed.
 #[derive(Debug)]
@@ -36,14 +40,23 @@ impl Failure {
 }
 
 /// The installed `boat` command.
+#[derive(Clone)]
 pub struct Boat {
     program: PathBuf,
+    /// Where it is noted which snapshots are being made.
+    saving: PathBuf,
 }
 
 impl Default for Boat {
     fn default() -> Self {
+        let state = std::env::var_os("XDG_STATE_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
+            .unwrap_or_else(std::env::temp_dir);
         Self {
             program: "boat".into(),
+            saving: state.join("boat-machines"),
         }
     }
 }
@@ -62,13 +75,58 @@ struct Sandbox {
     hydrated: Option<bool>,
     #[serde(default)]
     archive_after: Option<String>,
+    #[serde(default)]
+    stopped_at: Option<String>,
+    /// The last stop that somebody asked for.
+    #[serde(default)]
+    stop: Option<Stop>,
+    #[serde(default)]
+    health: Option<String>,
+    #[serde(default)]
+    health_reason: Option<String>,
     #[serde(default, rename = "type")]
     size: Option<String>,
     #[serde(default)]
     labels: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stop {
+    #[serde(default)]
+    ended_at: Option<String>,
+}
+
 impl Sandbox {
+    /// Why it is off, as far as the times tell.
+    fn stopped_because(&self) -> Option<String> {
+        let stopped = self.stopped_at.as_deref().and_then(unix_seconds)?;
+        let around = |time: Option<&str>| {
+            time.and_then(unix_seconds)
+                .is_some_and(|time| time.abs_diff(stopped) < 120)
+        };
+        let asked = self.stop.as_ref().and_then(|stop| stop.ended_at.as_deref());
+        Some(
+            if around(asked) {
+                "somebody stopped it"
+            } else if around(self.archive_after.as_deref()) {
+                "its time was up"
+            } else {
+                "it stopped by itself or by a limit of the account"
+            }
+            .to_owned(),
+        )
+    }
+
+    /// What is wrong with one that runs.
+    fn illness(&self) -> Option<String> {
+        let ill = self.health.as_deref() == Some("degraded");
+        ill.then(|| {
+            let reason = self.health_reason.as_deref();
+            format!("it is not well: {}", reason.unwrap_or("it does not answer"))
+        })
+    }
+
     fn is_machine(&self) -> bool {
         self.labels
             .get(LABEL.0)
@@ -81,9 +139,9 @@ impl Sandbox {
                 MachineState::Starting,
                 Some("its disk is still being copied".to_owned()),
             ),
-            "ready" | "idle" | "running" => (MachineState::Running, None),
+            "ready" | "idle" | "running" => (MachineState::Running, self.illness()),
             "stopping" => (MachineState::Stopping, None),
-            "stopped" => (MachineState::Stopped, None),
+            "stopped" => (MachineState::Stopped, self.stopped_because()),
             "error" | "failed" => (
                 MachineState::Failed,
                 self.error.map(|error| {
@@ -148,7 +206,7 @@ impl Boat {
             .or(limits.period_end);
         let left = included
             .and_then(|included| included.vm_hours_remaining)
-            .ok_or_else(|| Failure::new("machine_unsupported", "boat did not say what is left"))?;
+            .ok_or_else(|| Failure::new(UNSUPPORTED, "boat did not say what is left"))?;
         Ok(MachineAllowance {
             left,
             unit: "hours".to_owned(),
@@ -208,6 +266,16 @@ impl Boat {
     }
 
     pub fn create(&self, request: &MachineCreateRequest) -> Result<Machine, Failure> {
+        self.create_from(request, None)
+    }
+
+    /// Create a machine, with the disk of a snapshot when one is named.
+    pub fn create_from(
+        &self,
+        request: &MachineCreateRequest,
+        snapshot: Option<&str>,
+    ) -> Result<Machine, Failure> {
+        let saved = snapshot.map(more::saved_name).transpose()?;
         let lifetime = request.lifetime_seconds.to_string();
         let label = label();
         let mut args = Vec::new();
@@ -217,6 +285,9 @@ impl Boat {
         } else {
             // With a count, the command returns without waiting for the sandbox.
             args.extend(["new", "--count", "1", "--name", &request.name]);
+        }
+        if let Some(saved) = &saved {
+            args.extend(["--from", saved]);
         }
         args.extend(["--no-env", "--ttl", &lifetime, "--label", &label]);
         if let Some(size) = &request.size {
@@ -235,8 +306,8 @@ impl Boat {
             return Err(failure.unwrap_or_else(|| {
                 Failure::new(
                     "boat_failed",
-                    "boat did not say which sandbox it made. Look for a new one with `boat list`, \
-                     and remove it with `boat delete ID --yes`",
+                    "boat did not say which sandbox it made. Look for a new one with \
+                     `bcode machine list`, and remove it with `bcode machine delete`",
                 )
             }));
         };
@@ -259,7 +330,8 @@ impl Boat {
                 failure.code,
                 format!(
                     "{}. The new sandbox {id} is still there, because it could not be removed \
-                     either: {}. Remove it with `boat delete {id} --yes`",
+                     either: {}. `bcode machine list` shows it, and `bcode machine delete` removes \
+                     it",
                     failure.message, left.message
                 ),
             ),
@@ -324,7 +396,7 @@ impl Boat {
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => Failure::new(
                     "boat_missing",
-                    "install the boat command and sign in with `boat login`",
+                    "install the boat command and sign in with `bcode machine login boat`",
                 ),
                 _ => Failure::new(
                     "boat_failed",
@@ -340,13 +412,10 @@ impl Boat {
             .rev()
             .chain(String::from_utf8_lossy(&output.stderr).lines().rev())
             .find_map(|line| serde_json::from_str::<Refusal>(line).ok());
-        let failure = match error {
-            Some(refusal) if refusal.code.as_deref() == Some("not_found") => {
-                Failure::new(NOT_FOUND, "that machine no longer exists")
-            }
-            Some(refusal) => Failure::new("boat_failed", refusal.error),
-            None => Failure::new("boat_failed", format!("boat {} failed", args[0])),
-        };
+        let failure = error.map_or_else(
+            || Failure::new("boat_failed", format!("boat {} failed", args[0])),
+            Refusal::explained,
+        );
         Ok((text, Some(failure)))
     }
 }
@@ -357,6 +426,34 @@ struct Refusal {
     code: Option<String>,
     error: String,
 }
+
+impl Refusal {
+    /// The failure, with what to do about it here rather than with the boat command.
+    fn explained(self) -> Failure {
+        let words = match self.code.as_deref() {
+            Some("not_found") => {
+                return Failure::new(NOT_FOUND, "that machine no longer exists");
+            }
+            Some("unauthorized") => SIGNED_OUT,
+            _ if self.error.contains("boat login") => SIGNED_OUT,
+            Some("sandbox_is_reachable") => "it answers, so there is nothing to bring back",
+            Some("too_soon") => "it is being brought back already; wait ten minutes",
+            Some("node_unreachable") => {
+                "the server with its disk does not answer; wait, because the disk may come back"
+            }
+            Some("no_snapshot") => {
+                "its server is gone and no copy of its disk was ever made, so it cannot come back"
+            }
+            Some("sandbox_stopped" | "no_machine" | "sandbox_asleep") => {
+                "it is off; use `bcode machine start`"
+            }
+            _ => return Failure::new("boat_failed", self.error),
+        };
+        Failure::new("boat_failed", words)
+    }
+}
+
+const SIGNED_OUT: &str = "not signed in; use `bcode machine login boat`";
 
 fn label() -> String {
     format!("{}={}", LABEL.0, LABEL.1)
@@ -417,12 +514,12 @@ fn unix_seconds(time: &str) -> Option<u64> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Write as _;
 
     /// A `boat` that logs its arguments and answers from `script`.
-    fn fake(script: &str) -> (Boat, tempfile::TempDir) {
+    pub fn fake(script: &str) -> (Boat, tempfile::TempDir) {
         let directory = tempfile::tempdir().expect("directory");
         let program = directory.path().join("boat");
         let log = directory.path().join("log");
@@ -439,10 +536,11 @@ mod tests {
         input.write_all(script.as_bytes()).expect("script");
         drop(input);
         assert!(writer.wait().expect("shell").success());
-        (Boat { program }, directory)
+        let saving = directory.path().join("saving");
+        (Boat { program, saving }, directory)
     }
 
-    fn calls(directory: &tempfile::TempDir) -> Vec<String> {
+    pub fn calls(directory: &tempfile::TempDir) -> Vec<String> {
         std::fs::read_to_string(directory.path().join("log"))
             .unwrap_or_default()
             .lines()
@@ -540,7 +638,7 @@ esac"#;
         // Nor can it be removed.
         let (boat, _directory) = with(&format!("rename|delete) {fails};;"));
         let failure = boat.create(&copy).expect_err("not named");
-        assert!(failure.message.contains("`boat delete bx_copy --yes`"));
+        assert!(failure.message.contains("bx_copy is still there"));
 
         // A new one cannot be read.
         let (boat, directory) = with(&format!("info) {fails};;"));
@@ -608,23 +706,22 @@ esac"#;
     fn a_missing_or_signed_out_command_explains_itself() {
         let missing = Boat {
             program: "/nonexistent/boat".into(),
+            ..Boat::default()
         };
         let problem = missing.describe().problem.expect("problem");
-        assert!(problem.contains("boat login"));
+        assert!(problem.contains("machine login"));
         // It is there, but is no program.
         let directory = tempfile::tempdir().expect("directory");
         let broken = Boat {
             program: directory.path().to_owned(),
+            ..Boat::default()
         };
         let info = broken.describe();
         assert!(!info.not_set_up);
         assert!(info.problem.expect("problem").contains("could not run"));
         let (signed_out, _directory) =
             fake(r#"echo '{"error":"not signed in. run `boat login`","event":"error"}'; exit 1"#);
-        assert_eq!(
-            signed_out.describe().problem.as_deref(),
-            Some("not signed in. run `boat login`")
-        );
+        assert_eq!(signed_out.describe().problem.as_deref(), Some(SIGNED_OUT));
         let (ready, _directory) = fake(r#"echo '{"sandboxes":[]}'"#);
         assert_eq!(ready.describe().problem, None);
     }

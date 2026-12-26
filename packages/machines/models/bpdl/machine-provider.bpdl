@@ -201,3 +201,294 @@ interface machine-sleep {
     /// Which machines sleep now rather than being off.
     command asleep() -> sleeping-machines;
 }
+
+/// What a provider can do, with its limits. A provider without it can do what the flags of its
+/// description say and nothing of the optional interfaces below.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-offers {
+    /// Something to choose from.
+    record machine-choice {
+        /// What is passed on when it is chosen.
+        value: string,
+        /// What it is called. Its value otherwise.
+        @default label: string?,
+        /// One line about it, such as what it costs.
+        @default about: string?,
+    }
+
+    /// Whether and how far something can be done.
+    record machine-ability {
+        /// Why it cannot be done, in one sentence for the user. Absent when it can.
+        @default missing: string?,
+        /// What to know about it, such as `a stopped machine is kept for 14 days`.
+        @default limit: string?,
+        /// The longest time that it can set, in seconds.
+        @default longest_seconds: u64?,
+        /// What it may lose for good. The user is asked first when it says so. `check`, `usage`, `logs`
+        /// and `kept` only tell something, so that they lose nothing.
+        @default loses: string?,
+    }
+
+    /// A value that an action takes.
+    record machine-parameter {
+        /// Its name in the request.
+        id: string,
+        /// What it is called.
+        title: string,
+        /// One line about it.
+        @default about: string?,
+        /// What to choose from. Any text otherwise.
+        @default options: list<machine-choice>,
+        /// Whether the action needs it.
+        @default required: bool,
+    }
+
+    /// Something that only this provider can do. It is shown and run without being understood.
+    record machine-action {
+        /// Its name in the request: lower-case letters, digits and `-`.
+        id: string,
+        /// What it does, in a few words.
+        title: string,
+        /// One line about it.
+        @default about: string?,
+        /// What it takes.
+        @default parameters: list<machine-parameter>,
+        /// What it loses for good, or what it ends. The user is asked first when it says so.
+        @default loses: string?,
+        /// Whether it is done to one machine rather than to the provider.
+        @default of_machine: bool,
+    }
+
+    /// All that a provider declares.
+    record offers {
+        /// By name: `create`, `start`, `stop`, `extend` and `copy` of `machine-provider`, and
+        /// `check`, `sign-in`, `sign-out`, `rename`, `recover`, `usage`, `logs`, `kept` and
+        /// `snapshots` of the interfaces below. One of the first five that is not named is as the
+        /// description says. Every other one that is not named cannot be done. Names that a reader
+        /// does not know mean nothing to it.
+        @default abilities: map<string, machine-ability>,
+        /// Sizes to choose from. A provider may take others.
+        @default sizes: list<machine-choice>,
+        /// Where a machine can be made, such as regions, or what it can be part of. The first is
+        /// the usual one. It is passed on as `project`.
+        @default places: list<machine-choice>,
+        /// What only this provider can do.
+        @default actions: list<machine-action>,
+    }
+
+    /// What the provider can do. It is asked as often as `describe`, so it asks no service.
+    command declare() -> offers;
+}
+
+/// The account at the service.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-account {
+    /// What asking the service came to.
+    record account-check {
+        /// Who is signed in, and with what plan.
+        @default account: string?,
+        /// What does not work, one line for each. Empty when all does.
+        @default problems: list<string>,
+    }
+
+    /// How to sign in.
+    @strict
+    record sign-in-request {
+        /// Whether a token is given on the command's standard input. In a terminal otherwise.
+        @default token: bool,
+    }
+
+    /// Nothing more to say.
+    record signed-out {
+        /// One line about what is no longer possible.
+        @default note: string?,
+    }
+
+    /// Ask the service whether everything that machines need works.
+    command check() -> account-check;
+
+    /// A local program that signs in. It has the user's terminal or, for a token, reads that from
+    /// its standard input, so that no secret passes through Bcode.
+    command sign-in(request: sign-in-request) -> machine-provider.machine-command;
+
+    /// End this computer's sign-in, as far as it can be ended without ending others.
+    command sign-out() -> signed-out;
+}
+
+/// What can be done to one machine besides turning it on and off.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-care {
+    /// A new name.
+    @strict
+    record rename-request {
+        /// The provider's own identifier.
+        id: string,
+        /// The new name.
+        name: string,
+    }
+
+    /// An amount of something.
+    record machine-amount {
+        /// How much.
+        amount: f64,
+        /// What it is counted in, such as `hours` or `USD`.
+        unit: string,
+    }
+
+    /// What a machine used up since it was created.
+    record machine-usage {
+        /// Each kind of it.
+        used: list<machine-amount>,
+        /// What it uses up in an hour while it runs.
+        @default per_hour: list<machine-amount>,
+    }
+
+    /// How much to tell.
+    @strict
+    record log-request {
+        /// The provider's own identifier.
+        id: string,
+        /// At most so many of the last lines.
+        lines: u32,
+    }
+
+    /// What the service wrote down about a machine.
+    record machine-log {
+        /// The lines, oldest first.
+        lines: list<string>,
+    }
+
+    /// Until when the disk of a stopped machine is kept.
+    record kept-machine {
+        /// The provider's own identifier.
+        id: string,
+        /// Absolute UNIX-seconds time until which it is kept at least.
+        until: u64,
+    }
+
+    /// Those of the stopped machines whose disks are not kept for ever.
+    record kept-machines {
+        /// Each of them.
+        machines: list<kept-machine>,
+    }
+
+    /// Give a machine another name. Its identifier may change with it.
+    command rename(request: rename-request) -> machine-provider.machine;
+
+    /// Begin to bring back a machine that does not answer.
+    command recover(request: machine-provider.machine-request) -> machine-provider.machine;
+
+    /// What a machine used up.
+    command usage(request: machine-provider.machine-request) -> machine-usage;
+
+    /// What the service wrote down about a machine, also about one that ended.
+    command logs(request: log-request) -> machine-log;
+
+    /// Until when the disks of stopped machines are kept.
+    command kept() -> kept-machines;
+}
+
+/// Copies of disks that are kept apart from their machines.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-snapshots {
+    /// Where a snapshot is in its life.
+    enum snapshot-state {
+        /// It is being made.
+        saving,
+        /// Machines can be created from it.
+        ready,
+        /// It could not be made. `detail` says why.
+        failed,
+    }
+
+    /// One snapshot.
+    record snapshot {
+        /// Its name, which is unique at the provider.
+        name: string,
+        /// Where it is in its life.
+        state: snapshot-state,
+        /// One line about the state, when there is more to say.
+        @default detail: string?,
+        /// The provider's identifier of the machine it was made of.
+        @default of: string?,
+        /// Absolute UNIX-seconds time at which it was made.
+        @default made_at: u64?,
+        /// How large it is.
+        @default bytes: u64?,
+    }
+
+    /// The snapshots made through the provider.
+    record snapshot-list {
+        /// Each of them.
+        snapshots: list<snapshot>,
+    }
+
+    /// Which machine to keep, and as what.
+    @strict
+    record snapshot-save-request {
+        /// The provider's identifier of the machine.
+        id: string,
+        /// Name of the snapshot. One that exists is refused.
+        name: string,
+    }
+
+    /// Names one snapshot.
+    @strict
+    record snapshot-request {
+        /// Its name.
+        name: string,
+    }
+
+    /// What to create from a snapshot.
+    @strict
+    record snapshot-create-request {
+        /// Its name.
+        name: string,
+        /// The machine, without `copy_of`.
+        machine: machine-provider.machine-create-request,
+    }
+
+    /// Every snapshot made through this provider.
+    command list-snapshots() -> snapshot-list;
+
+    /// Begin to keep the disk of a machine as it is now.
+    command save-snapshot(request: snapshot-save-request) -> snapshot;
+
+    /// Delete a snapshot. Machines created from it stay. Deleting one that no longer exists
+    /// succeeds.
+    command delete-snapshot(request: snapshot-request) -> snapshot-request;
+
+    /// Begin creating a machine from a snapshot.
+    command create-from-snapshot(request: snapshot-create-request) -> machine-provider.machine;
+}
+
+/// Runs what a provider declared as its own actions.
+@capability(MACHINES)
+@interface-version(1)
+interface machine-actions {
+    /// Which action, and with what.
+    @strict
+    record action-request {
+        /// Its name.
+        action: string,
+        /// The machine, for an action of one.
+        @default id: string?,
+        /// The parameters by name.
+        @default arguments: map<string, string>,
+    }
+
+    /// What came of it.
+    record action-result {
+        /// For the user, in one line or several. It may hold an address to open.
+        message: string,
+    }
+
+    /// Run an action. One that turns a machine on returns only when `get` no longer says `stopped`,
+    /// or fails when that takes too long: whoever ran it looks once, and a machine that runs while
+    /// it is taken for a stopped one costs money without an end.
+    command act(request: action-request) -> action-result;
+}

@@ -44,7 +44,7 @@ impl Fleet {
         let reach = vec![
             "-c".to_owned(),
             format!(
-                "HOME='{homes}'/ID SHELL=/bin/sh; export HOME SHELL; cd; \
+                "HOME='{homes}'/MACHINE-ID SHELL=/bin/sh; export HOME SHELL; cd; \
                  [ ! -e unreachable ] || exit 255; [ ! -e slow ] || exec sleep 20; eval \"$0\""
             ),
         ];

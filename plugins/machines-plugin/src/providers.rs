@@ -2,13 +2,14 @@
 use crate::{channel::Channels, cli::status};
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
-    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
-    allowances, contract, contract::client as api, sleep,
+    Ability, KeptMachine, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
+    MachineCreateRequest, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
+    MachineState, Offered, Offers, allowances, care::client as care_api, contract,
+    contract::client as api, offers, offers::client as offers_api, sleep,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
-use futures_util::future::{BoxFuture, join_all};
+use futures_util::future::{BoxFuture, join, join_all};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Mutex, PoisonError},
@@ -16,7 +17,7 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
-/// How long a plugin may take to describe itself. It asks no service for that.
+/// How long a plugin may take to describe itself, or to declare what it can do. It asks no service for that.
 const DESCRIBE_LIMIT: Duration = Duration::from_secs(10);
 /// How long it may take to list its machines or to tell of one. One that needs longer must not hide
 /// the others'.
@@ -89,7 +90,8 @@ impl<'a> Providers<'a> {
     /// Forget what providers told that had a problem. It may be solved by now.
     pub fn ask_again(&mut self) {
         for (_, provider) in &mut self.plugins {
-            if provider.get().is_some_and(|one| one.problem().is_some()) {
+            let failed = |one: &Provider<'_>| one.problem().is_some() || one.undeclared.is_some();
+            if provider.get().is_some_and(failed) {
                 drop(provider.take());
             }
         }
@@ -135,17 +137,25 @@ impl<'a> Providers<'a> {
         (plugin_id, serves): &Plugin,
         provider: &'b OnceCell<Provider<'a>>,
     ) -> &'b Provider<'a> {
+        let declare = async || {
+            if serves.contains(offers::INTERFACE_ID_STR) {
+                in_time(call::<offers_api::DeclareEndpoint>(
+                    self.host,
+                    plugin_id,
+                    &(),
+                ))
+                .await
+            } else {
+                Ok(NOTHING)
+            }
+        };
         let describe = async || {
-            let info = call::<api::DescribeEndpoint>(self.host, plugin_id, &());
-            let info = tokio::time::timeout(DESCRIBE_LIMIT, info).await;
-            let info = info.unwrap_or_else(|_| {
-                Err(ServiceError {
-                    code: "no_answer".to_owned(),
-                    message: format!("it did not answer within {}", seconds(DESCRIBE_LIMIT)),
-                })
-            });
+            let info = in_time(call::<api::DescribeEndpoint>(self.host, plugin_id, &()));
+            let (info, offers) = join(info, declare()).await;
             Provider {
                 serves: serves.clone(),
+                undeclared: offers.as_ref().err().map(|error| error.message.clone()),
+                offers: offers.unwrap_or(NOTHING),
                 is_described: info.is_ok(),
                 host: self.host,
                 plugin_id: plugin_id.to_owned(),
@@ -167,6 +177,27 @@ impl<'a> Providers<'a> {
     }
 }
 
+/// What a plugin tells about itself, or that it took too long.
+async fn in_time<T>(
+    answer: impl Future<Output = Result<T, ServiceError>>,
+) -> Result<T, ServiceError> {
+    let answer = tokio::time::timeout(DESCRIBE_LIMIT, answer).await;
+    answer.unwrap_or_else(|_| {
+        Err(ServiceError {
+            code: "no_answer".to_owned(),
+            message: format!("it did not answer within {}", seconds(DESCRIBE_LIMIT)),
+        })
+    })
+}
+
+/// The declarations of a plugin without any.
+const NOTHING: Offers = Offers {
+    abilities: BTreeMap::new(),
+    sizes: Vec::new(),
+    places: Vec::new(),
+    actions: Vec::new(),
+};
+
 /// One provider plugin.
 pub struct Provider<'a> {
     host: &'a dyn Host,
@@ -175,6 +206,9 @@ pub struct Provider<'a> {
     /// Whether it told about itself. Otherwise its identifier here is that of its plugin.
     pub is_described: bool,
     pub info: MachineProviderInfo,
+    pub offers: Offers,
+    /// Why it could not say what it offers.
+    pub undeclared: Option<String>,
     pub channels: Channels,
     /// Those of its machines that slept when it was last asked about any.
     asleep: Mutex<BTreeSet<String>>,
@@ -218,6 +252,25 @@ impl Provider<'_> {
     /// Whether it can tell what is left there.
     pub fn tells_allowance(&self) -> bool {
         self.serves.contains(allowances::INTERFACE_ID_STR)
+    }
+
+    pub const fn offered(&self) -> Offered<'_> {
+        Offered {
+            info: &self.info,
+            offers: &self.offers,
+        }
+    }
+
+    /// Fails with the reason when it cannot do something, or not for so many seconds. When it did
+    /// not tell what it can do, nothing is known of its limits and of what it would lose, so it
+    /// can do nothing.
+    pub fn able(&self, ability: Ability, seconds: Option<u64>) -> Result<(), String> {
+        if let Some(reason) = &self.undeclared {
+            let reason = format!("it did not tell what it can do ({reason})");
+            return Err(self.says(&reason));
+        }
+        let able = self.offered().check(ability, seconds);
+        able.map_err(|reason| self.says(&reason))
     }
 
     pub async fn machines(&self) -> Result<MachineList, String> {
@@ -298,11 +351,19 @@ impl Provider<'_> {
     }
 
     pub async fn create(&self, request: MachineCreateRequest) -> Result<Machine, String> {
+        // Computers that exist are added in the same way.
+        if !self.info.existing {
+            self.able(Ability::Create, Some(request.lifetime_seconds))?;
+        }
+        if request.copy_of.is_some() {
+            self.able(Ability::Copy, None)?;
+        }
         self.call::<api::CreateEndpoint>(&api::CreateRequest { request })
             .await
     }
 
     pub async fn extend(&self, id: &str, lifetime_seconds: u64) -> Result<Machine, String> {
+        self.able(Ability::Extend, Some(lifetime_seconds))?;
         let request = MachineExtendRequest {
             id: id.to_owned(),
             lifetime_seconds,
@@ -312,6 +373,7 @@ impl Provider<'_> {
     }
 
     pub async fn start(&self, id: &str, lifetime_seconds: u64) -> Result<Machine, String> {
+        self.able(Ability::Start, Some(lifetime_seconds))?;
         let request = MachineExtendRequest {
             id: id.to_owned(),
             lifetime_seconds,
@@ -321,6 +383,7 @@ impl Provider<'_> {
     }
 
     pub async fn stop(&self, id: &str) -> Result<Machine, String> {
+        self.able(Ability::Stop, None)?;
         drop(self.channels.take(id));
         let request = MachineRequest { id: id.to_owned() };
         self.call::<api::StopEndpoint>(&api::StopRequest { request })
@@ -348,6 +411,13 @@ impl Provider<'_> {
     pub async fn allowance(&self) -> Result<MachineAllowance, String> {
         self.call::<allowances::client::AllowanceEndpoint>(&())
             .await
+    }
+
+    /// Until when the disks of its stopped machines are kept.
+    pub async fn kept(&self) -> Result<Vec<KeptMachine>, String> {
+        self.able(Ability::Kept, None)?;
+        let kept = self.call::<care_api::KeptEndpoint>(&()).await;
+        kept.map(|kept| kept.machines)
     }
 
     async fn call<E: TypedServiceEndpoint>(

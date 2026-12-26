@@ -1,8 +1,12 @@
 use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
-    MachineAllowance, MachineCommand, MachineDeleted, MachineList, MachineProviderInfo,
-    MachineState, SleepingMachines, allowances, contract, contract::client as api, sleep,
+    AccountCheck, ActionRequest, ActionResult, KeptMachine, KeptMachines, MachineAllowance,
+    MachineAmount, MachineCommand, MachineCreateRequest, MachineDeleted, MachineList, MachineLog,
+    MachineProviderInfo, MachineState, MachineUsage, Offers, RenameRequest, SignedOut,
+    SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest,
+    SnapshotState, account, actions, allowances, care, contract, contract::client as api, offers,
+    sleep, snapshots,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -32,7 +36,22 @@ pub struct Fake {
     pub slow: Duration,
     /// So many first questions about itself fail.
     pub fails_at_first: usize,
+    /// What it declares, when it serves more than the first interface.
+    pub offers: Option<Offers>,
+    /// It fails to declare anything.
+    pub undeclared: bool,
 }
+
+/// The interfaces beside the first, with their identities.
+const OPTIONAL: [(&str, &[u8]); 7] = [
+    (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
+    (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
+    (offers::INTERFACE_ID_STR, offers::SERVICE_CONTRACT),
+    (account::INTERFACE_ID_STR, account::SERVICE_CONTRACT),
+    (care::INTERFACE_ID_STR, care::SERVICE_CONTRACT),
+    (snapshots::INTERFACE_ID_STR, snapshots::SERVICE_CONTRACT),
+    (actions::INTERFACE_ID_STR, actions::SERVICE_CONTRACT),
+];
 
 /// Stands in for the daemon and its plugins, and notes what they are asked.
 #[derive(Default)]
@@ -49,12 +68,8 @@ pub struct Fakes {
 
 /// What a request holds, once its interface was checked.
 fn body(request: &ServiceRequest) -> &[u8] {
-    let interfaces = [
-        (contract::INTERFACE_ID_STR, contract::SERVICE_CONTRACT),
-        (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
-        (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
-    ];
-    let mut interfaces = interfaces.into_iter();
+    let first = [(contract::INTERFACE_ID_STR, contract::SERVICE_CONTRACT)];
+    let mut interfaces = first.iter().chain(&OPTIONAL);
     let (interface, identity) = interfaces
         .find(|(interface, _)| request.interface_id == *interface)
         .expect("interface");
@@ -111,15 +126,15 @@ impl Fakes {
 
     pub fn providers(&self) -> Providers<'_> {
         let plugins = self.plugins.iter().map(|(id, fake)| {
-            let allowance = fake.allowance.is_some();
-            let serves = [
-                (contract::INTERFACE_ID_STR, true),
-                (allowances::INTERFACE_ID_STR, allowance),
-                (sleep::INTERFACE_ID_STR, !fake.asleep.is_empty()),
-            ];
-            let serves = serves.into_iter().filter(|(_, serves)| *serves);
-            let serves = serves.map(|(interface, _)| interface.to_owned()).collect();
-            (format!("plugin.{id}"), serves)
+            let serves = OPTIONAL.iter().filter(|(interface, _)| match *interface {
+                allowances::INTERFACE_ID_STR => fake.allowance.is_some(),
+                sleep::INTERFACE_ID_STR => !fake.asleep.is_empty(),
+                offers::INTERFACE_ID_STR if fake.undeclared => true,
+                _ => fake.offers.is_some(),
+            });
+            let serves = serves.map(|(interface, _)| *interface);
+            let serves = std::iter::once(contract::INTERFACE_ID_STR).chain(serves);
+            (format!("plugin.{id}"), serves.map(str::to_owned).collect())
         });
         Providers::new(self, plugins)
     }
@@ -148,6 +163,9 @@ impl Fakes {
             return ServiceResponse::error("failed", "not yet".to_owned());
         }
         let body = body(request);
+        if request.interface_id != contract::INTERFACE_ID_STR {
+            return self.answer_more(fake, &request.operation, body);
+        }
         let payload = match &*request.operation {
             "describe" => encode_service_message(&MachineProviderInfo {
                 provider_id: id.to_owned(),
@@ -176,7 +194,7 @@ impl Fakes {
             "reach" => {
                 let wanted: api::ReachRequest = decode_service_message(body).expect("reach");
                 let id = &wanted.request.id;
-                let args = fake.reach.iter().map(|word| word.replace("ID", id));
+                let args = fake.reach.iter().map(|word| word.replace("MACHINE-ID", id));
                 encode_service_message(&MachineCommand {
                     program: "sh".to_owned(),
                     args: args.collect(),
@@ -208,24 +226,159 @@ impl Fakes {
                 self.change(fake, &id, &format!("delete {id}"), None);
                 encode_service_message(&MachineDeleted { id })
             }
-            "allowance" => {
-                let (left, used) = fake.allowance.expect("allowance");
-                encode_service_message(&MachineAllowance {
-                    left,
-                    unit: "hours".to_owned(),
-                    used_per_hour: Some(used),
-                    renews_at: None,
-                })
-            }
-            "asleep" => encode_service_message(&SleepingMachines {
-                ids: fake.asleep.iter().map(|id| (*id).to_owned()).collect(),
-            }),
             other => panic!("{other} was not expected"),
         };
         ServiceResponse {
             payload: service_contract::encode_response(&payload.expect("answer")),
             error: None,
         }
+    }
+}
+
+/// An answer of one of the optional interfaces.
+fn said<T: serde::Serialize>(answer: &T) -> ServiceResponse {
+    let payload = encode_service_message(answer).expect("answer");
+    ServiceResponse {
+        payload: service_contract::encode_response(&payload),
+        error: None,
+    }
+}
+
+impl Fakes {
+    fn answer_snapshots(&self, operation: &str, body: &[u8]) -> ServiceResponse {
+        let change = |what: String| self.changes.lock().expect("changes").push(what);
+        match operation {
+            "list-snapshots" => said(&SnapshotList {
+                snapshots: vec![snapshot("base", SnapshotState::Ready)],
+            }),
+            "save-snapshot" => {
+                let wanted: snapshots::client::SaveSnapshotRequest =
+                    decode_service_message(body).expect("save");
+                let SnapshotSaveRequest { id, name } = wanted.request;
+                change(format!("save {id} {name}"));
+                said(&snapshot(&name, SnapshotState::Saving))
+            }
+            "delete-snapshot" => {
+                let wanted: snapshots::client::DeleteSnapshotRequest =
+                    decode_service_message(body).expect("delete");
+                change(format!("delete snapshot {}", wanted.request.name));
+                said(&wanted.request)
+            }
+            "create-from-snapshot" => {
+                let wanted: snapshots::client::CreateFromSnapshotRequest =
+                    decode_service_message(body).expect("create");
+                let SnapshotCreateRequest { name, machine: new } = wanted.request;
+                let MachineCreateRequest {
+                    name: called,
+                    lifetime_seconds,
+                    ..
+                } = new;
+                change(format!("create {called} from {name} {lifetime_seconds}"));
+                said(&machine(&called, &called))
+            }
+            other => panic!("{other} was not expected"),
+        }
+    }
+
+    fn answer_more(&self, fake: &Fake, operation: &str, body: &[u8]) -> ServiceResponse {
+        let change = |what: String| self.changes.lock().expect("changes").push(what);
+        match operation {
+            "declare" if fake.undeclared => {
+                ServiceResponse::error("failed", "it lost its list".to_owned())
+            }
+            "declare" => said(fake.offers.as_ref().expect("offers")),
+            "asleep" => said(&SleepingMachines {
+                ids: fake.asleep.iter().map(|id| (*id).to_owned()).collect(),
+            }),
+            "allowance" => {
+                let (left, used) = fake.allowance.expect("allowance");
+                said(&MachineAllowance {
+                    left,
+                    unit: "hours".to_owned(),
+                    used_per_hour: Some(used),
+                    renews_at: None,
+                })
+            }
+            "check" => said(&AccountCheck {
+                account: Some("somebody".to_owned()),
+                problems: fake.problems.clone(),
+            }),
+            "sign-in" => said(&MachineCommand {
+                program: "sh".to_owned(),
+                args: vec!["-c".to_owned(), "exit 0".to_owned()],
+            }),
+            "sign-out" => {
+                change("sign out".to_owned());
+                said(&SignedOut { note: None })
+            }
+            "rename" => {
+                let wanted: care::client::RenameRequest =
+                    decode_service_message(body).expect("rename");
+                let RenameRequest { id, name } = wanted.request;
+                change(format!("rename {id} {name}"));
+                said(&machine(&format!("{id}-as-{name}"), &name))
+            }
+            "recover" => {
+                let wanted: care::client::RecoverRequest =
+                    decode_service_message(body).expect("recover");
+                let id = &wanted.request.id;
+                let state = Some(MachineState::Starting);
+                said(&self.change(fake, id, &format!("recover {id}"), state))
+            }
+            "usage" => said(&MachineUsage {
+                used: vec![MachineAmount {
+                    amount: 1.5,
+                    unit: "hours".to_owned(),
+                }],
+                per_hour: Vec::new(),
+            }),
+            "logs" => {
+                let wanted: care::client::LogsRequest = decode_service_message(body).expect("logs");
+                change(format!(
+                    "logs {} {}",
+                    wanted.request.id, wanted.request.lines
+                ));
+                said(&MachineLog { lines: Vec::new() })
+            }
+            "kept" => {
+                let off = self.machines(fake).into_iter();
+                let off = off.filter(|machine| machine.state == MachineState::Stopped);
+                let until = crate::cli::now() + 5 * 86_400 + 60;
+                let machines = off.map(|machine| KeptMachine {
+                    id: machine.id,
+                    until,
+                });
+                said(&KeptMachines {
+                    machines: machines.collect(),
+                })
+            }
+            snapshot if snapshot.contains("snapshot") => self.answer_snapshots(snapshot, body),
+            "act" => {
+                let wanted: actions::client::ActRequest =
+                    decode_service_message(body).expect("act");
+                let ActionRequest {
+                    action,
+                    id,
+                    arguments,
+                } = wanted.request;
+                change(format!("{action} {id:?} {arguments:?}"));
+                said(&ActionResult {
+                    message: "done".to_owned(),
+                })
+            }
+            other => panic!("{other} was not expected"),
+        }
+    }
+}
+
+fn snapshot(name: &str, state: SnapshotState) -> Snapshot {
+    Snapshot {
+        name: name.to_owned(),
+        state,
+        detail: None,
+        of: None,
+        made_at: None,
+        bytes: None,
     }
 }
 

@@ -8,8 +8,10 @@ mod github;
 mod pipe;
 
 use bcode_machine_models::{
-    Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
-    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, contract,
+    AccountCheck, ActionRequest, ActionResult, KeptMachines, LogRequest, Machine, MachineCommand,
+    MachineCommandRequest, MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList,
+    MachineLog, MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest,
+    SignInRequest, SignedOut, account, actions, care, contract, offers,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -23,6 +25,10 @@ pub struct GithubMachinesPlugin {
 impl Plugin for GithubMachinesPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::MachineProvider>();
+        d.provide::<dyn offers::v1::MachineOffers>();
+        d.provide::<dyn account::v1::MachineAccount>();
+        d.provide::<dyn care::v1::MachineCare>();
+        d.provide::<dyn actions::v1::MachineActions>();
     }
 }
 
@@ -105,6 +111,85 @@ impl contract::v1::MachineProvider for GithubMachinesPlugin {
     }
 }
 
+impl offers::v1::MachineOffers for GithubMachinesPlugin {
+    fn declare(&self, _cx: &Call) -> impl Future<Output = author::Result<Offers>> + Send {
+        ready(Ok(self.github.offers()))
+    }
+}
+
+impl account::v1::MachineAccount for GithubMachinesPlugin {
+    fn check(&self, _cx: &Call) -> impl Future<Output = author::Result<AccountCheck>> + Send {
+        ready(answer(self.github.check()))
+    }
+
+    fn sign_in(
+        &self,
+        _cx: &Call,
+        request: SignInRequest,
+    ) -> impl Future<Output = author::Result<MachineCommand>> + Send {
+        ready(Ok(self.github.sign_in(request.token)))
+    }
+
+    fn sign_out(&self, _cx: &Call) -> impl Future<Output = author::Result<SignedOut>> + Send {
+        ready(Err(never_offered()))
+    }
+}
+
+impl care::v1::MachineCare for GithubMachinesPlugin {
+    fn rename(
+        &self,
+        _cx: &Call,
+        _request: RenameRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(Err(never_offered()))
+    }
+
+    fn recover(
+        &self,
+        _cx: &Call,
+        _request: MachineRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(Err(nothing_kept()))
+    }
+
+    fn usage(
+        &self,
+        _cx: &Call,
+        _request: MachineRequest,
+    ) -> impl Future<Output = author::Result<MachineUsage>> + Send {
+        ready(Err(never_offered()))
+    }
+
+    fn logs(
+        &self,
+        _cx: &Call,
+        request: LogRequest,
+    ) -> impl Future<Output = author::Result<MachineLog>> + Send {
+        let lines = self.github.logs(&request.id, request.lines);
+        ready(answer(lines.map(|lines| MachineLog { lines })))
+    }
+
+    fn kept(&self, _cx: &Call) -> impl Future<Output = author::Result<KeptMachines>> + Send {
+        ready(Err(nothing_kept()))
+    }
+}
+
+impl actions::v1::MachineActions for GithubMachinesPlugin {
+    fn act(
+        &self,
+        _cx: &Call,
+        request: ActionRequest,
+    ) -> impl Future<Output = author::Result<ActionResult>> + Send {
+        let message = self.github.act(&request);
+        ready(answer(message.map(|message| ActionResult { message })))
+    }
+}
+
+/// For what is declared to be missing, with the reason.
+fn never_offered() -> author::Error {
+    author::Error::service("machine_unsupported", "GitHub does not offer that")
+}
+
 fn nothing_kept() -> author::Error {
     author::Error::service(
         "machine_unsupported",
@@ -119,10 +204,28 @@ fn answer<T>(result: Result<T, github::Failure>) -> author::Result<T> {
 bcode_plugin_sdk::declared_plugin!(
     GithubMachinesPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
-    provides = [(
-        contract::SERVICE_DESCRIPTOR,
-        bcode_machine_models::bpdl::SERVICE_PACKAGES
-    )],
+    provides = [
+        (
+            contract::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            offers::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            account::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            care::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            actions::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );
 
 /// The commands for statically linked hosts.

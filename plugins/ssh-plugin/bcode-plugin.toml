@@ -8,6 +8,24 @@ description  = "Your own computers, over SSH"
 interface_id = "machine-provider/v1"
 name         = "SSH Machines"
 
+[[services]]
+class        = "service"
+description  = "What can be done with your own computers"
+interface_id = "machine-offers/v1"
+name         = "SSH Abilities"
+
+[[services]]
+class        = "service"
+description  = "Whether your own computers answer"
+interface_id = "machine-account/v1"
+name         = "SSH Check"
+
+[[services]]
+class        = "service"
+description  = "Names of your own computers"
+interface_id = "machine-care/v1"
+name         = "SSH Care"
+
 [concurrency]
 max  = 8
 type = "limited"

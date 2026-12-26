@@ -7,15 +7,15 @@ use crate::{
     record,
 };
 use bcode_machine_models::{
-    AgentState, AgentStatus, CheckoutStatus, MACHINE_STATUS_VERSION, Machine, MachineAllowance,
-    MachineEvent, MachineLook, MachineResources, MachineState, MachineStatus, MachinesStatus,
-    MachinesWaited, ProviderAllowance, WaitOutcome,
+    Ability, AgentState, AgentStatus, CheckoutStatus, MACHINE_STATUS_VERSION, Machine,
+    MachineAllowance, MachineEvent, MachineLook, MachineResources, MachineState, MachineStatus,
+    MachinesStatus, MachinesWaited, ProviderAllowance, WaitOutcome,
 };
 use bcode_session_models::{SessionId, current_unix_timestamp_ms};
 use clap::Args;
 use futures_util::{
     StreamExt as _,
-    future::{BoxFuture, join, join_all},
+    future::{BoxFuture, join_all, join3},
     stream::{self, FuturesUnordered},
 };
 use std::{
@@ -150,8 +150,17 @@ async fn gather(providers: &Providers<'_>, which: &Which, limit: Duration) -> Ma
         problems,
     } = choose(providers, which).await;
     missing.extend(problems);
-    let (mut machines, allowances) =
-        join(look_at_all(machines, limit), allowances(providers)).await;
+    let kept = kept_until(&machines);
+    let (mut machines, allowances, kept) = join3(
+        look_at_all(machines.clone(), limit),
+        allowances(providers),
+        kept,
+    )
+    .await;
+    for status in &mut machines {
+        let key = (status.provider.clone(), status.machine.id.clone());
+        status.kept_until = kept.get(&key).copied();
+    }
     let now = current_unix_timestamp_ms();
     machines.sort_by_cached_key(|machine| {
         (
@@ -263,6 +272,7 @@ fn told_of(one: &One<'_, '_>, fresh: Result<MachineLook, String>) -> MachineStat
             .and_then(|record| record.profile),
         machine: machine.clone(),
         asleep: provider.is_asleep(machine),
+        kept_until: None,
         look,
         problem,
     }
@@ -294,6 +304,30 @@ fn remember(provider: &Provider<'_>, machine: &Machine, mut look: MachineLook) -
     }
     look::keep(provider, machine, &before);
     look
+}
+
+/// Until when the disks of those machines that are off are kept, by provider and identifier. One that
+/// fails to tell is no reason to show less.
+pub async fn kept_until(machines: &[One<'_, '_>]) -> BTreeMap<(String, String), u64> {
+    let mut providers = BTreeMap::new();
+    for one in machines {
+        if one.machine.state == MachineState::Stopped && one.provider.offered().can(Ability::Kept) {
+            providers.insert(&*one.provider.info.provider_id, one.provider);
+        }
+    }
+    let mut asked: Vec<BoxFuture<'_, _>> = Vec::new();
+    for (id, provider) in providers {
+        asked.push(Box::pin(async move {
+            let kept = tokio::time::timeout(ALLOWANCE_LIMIT, provider.kept()).await;
+            (id, kept.ok().and_then(Result::ok).unwrap_or_default())
+        }));
+    }
+    let all = join_all(asked).await.into_iter();
+    all.flat_map(|(id, kept)| {
+        let each = kept.into_iter();
+        each.map(move |kept| ((id.to_owned(), kept.id), kept.until))
+    })
+    .collect()
 }
 
 async fn allowance(provider: &Provider<'_>) -> Option<ProviderAllowance> {
@@ -549,6 +583,12 @@ fn shown(found: &MachinesStatus) -> String {
     text
 }
 
+/// How long the disk of a machine that is off is still kept.
+fn kept(machine: &MachineStatus, now: u64) -> Option<String> {
+    let left = machine.kept_until?.saturating_mul(1000).saturating_sub(now);
+    Some(format!("kept for {} more", span(left)))
+}
+
 fn rows_of(machine: &MachineStatus, now: u64) -> Vec<(u8, Row)> {
     let look = machine.look.as_ref();
     let problems: Vec<_> = look.map_or_default(|look| {
@@ -572,6 +612,8 @@ fn rows_of(machine: &MachineStatus, now: u64) -> Vec<(u8, Row)> {
             MachineState::Failed => "failed",
         };
         let what = std::iter::once(branch_of(look, agents.first().copied()))
+            .chain(machine.machine.detail.as_deref().map(clipped))
+            .chain(kept(machine, now))
             .chain(problems)
             .collect();
         return vec![(least, row(machine, now, true, state, "-".to_owned(), what))];

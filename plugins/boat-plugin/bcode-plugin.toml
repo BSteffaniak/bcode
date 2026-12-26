@@ -14,6 +14,36 @@ description  = "What is left to use on boat.dev"
 interface_id = "machine-allowances/v1"
 name         = "boat.dev Allowance"
 
+[[services]]
+class        = "service"
+description  = "What boat.dev machines can do"
+interface_id = "machine-offers/v1"
+name         = "boat.dev Abilities"
+
+[[services]]
+class        = "service"
+description  = "The sign-in at boat.dev"
+interface_id = "machine-account/v1"
+name         = "boat.dev Account"
+
+[[services]]
+class        = "service"
+description  = "Names, recovery, usage and logs of boat.dev machines"
+interface_id = "machine-care/v1"
+name         = "boat.dev Care"
+
+[[services]]
+class        = "service"
+description  = "Kept copies of boat.dev machines"
+interface_id = "machine-snapshots/v1"
+name         = "boat.dev Snapshots"
+
+[[services]]
+class        = "service"
+description  = "What only boat.dev machines can do"
+interface_id = "machine-actions/v1"
+name         = "boat.dev Actions"
+
 [concurrency]
 max  = 8
 type = "limited"

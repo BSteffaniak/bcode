@@ -21,12 +21,22 @@ pub mod bpdl {
 }
 
 mod losses;
+mod offered;
 mod status;
 
 pub use losses::{Ending, Losses};
+pub use offered::{Ability, Offered};
 pub use status::*;
 
+pub use bpdl::machine_account::{AccountCheck, SignInRequest, SignedOut};
+pub use bpdl::machine_actions::{ActionRequest, ActionResult};
 pub use bpdl::machine_allowances::MachineAllowance;
+pub use bpdl::machine_care::{
+    KeptMachine, KeptMachines, LogRequest, MachineAmount, MachineLog, MachineUsage, RenameRequest,
+};
+pub use bpdl::machine_offers::{
+    MachineAbility, MachineAction, MachineChoice, MachineParameter, Offers,
+};
 /// Interface identity, operations and endpoints of `machine-provider/v1`, which every provider
 /// serves, and of the optional interfaces beside it.
 pub use bpdl::machine_provider as contract;
@@ -35,7 +45,15 @@ pub use bpdl::machine_provider::{
     MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
 };
 pub use bpdl::machine_sleep::SleepingMachines;
-pub use bpdl::{machine_allowances as allowances, machine_sleep as sleep};
+pub use bpdl::machine_snapshots::{
+    Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotRequest, SnapshotSaveRequest,
+    SnapshotState,
+};
+pub use bpdl::{
+    machine_account as account, machine_actions as actions, machine_allowances as allowances,
+    machine_care as care, machine_offers as offers, machine_sleep as sleep,
+    machine_snapshots as snapshots,
+};
 
 /// The contract of services that keep files for machines, generated from `bpdl/file-store.bpdl`.
 #[allow(

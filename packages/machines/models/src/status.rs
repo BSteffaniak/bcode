@@ -50,6 +50,10 @@ pub struct MachineStatus {
     /// [`Machine::state`] is `stopped` then. Nobody looks at it, which would wake it.
     #[serde(default)]
     pub asleep: bool,
+    /// UNIX-seconds time until which the disk of a stopped machine is kept at least, when the
+    /// provider deletes it some day.
+    #[serde(default)]
+    pub kept_until: Option<u64>,
     /// The last look at what is on it. It may be old: see [`MachineLook::observed_at_ms`]. Absent
     /// when nobody has looked yet.
     #[serde(default)]

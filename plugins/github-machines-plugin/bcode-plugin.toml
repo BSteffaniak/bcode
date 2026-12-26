@@ -8,6 +8,30 @@ description  = "Remote machines on GitHub Actions runners"
 interface_id = "machine-provider/v1"
 name         = "GitHub Machines"
 
+[[services]]
+class        = "service"
+description  = "What GitHub Actions runners can do"
+interface_id = "machine-offers/v1"
+name         = "GitHub Abilities"
+
+[[services]]
+class        = "service"
+description  = "Sign-in and check of GitHub Actions runners"
+interface_id = "machine-account/v1"
+name         = "GitHub Account"
+
+[[services]]
+class        = "service"
+description  = "What GitHub wrote down about runners"
+interface_id = "machine-care/v1"
+name         = "GitHub Logs"
+
+[[services]]
+class        = "service"
+description  = "Repositories whose runners to use"
+interface_id = "machine-actions/v1"
+name         = "GitHub Actions"
+
 [concurrency]
 max  = 8
 type = "limited"

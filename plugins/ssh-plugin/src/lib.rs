@@ -6,19 +6,23 @@
 mod ssh;
 
 use bcode_machine_models::{
-    Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
-    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, contract,
+    AccountCheck, KeptMachines, LogRequest, Machine, MachineCommand, MachineCommandRequest,
+    MachineCreateRequest, MachineDeleted, MachineExtendRequest, MachineList, MachineLog,
+    MachineProviderInfo, MachineRequest, MachineUsage, Offers, RenameRequest, SignInRequest,
+    SignedOut, account, care, contract, offers,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::{
     future::{Future, ready},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// The provider of the user's own computers.
 #[derive(Default)]
 pub struct SshPlugin {
     ssh: ssh::Ssh,
+    /// Where the computers are saved, unless that is the usual place.
+    saved: Option<PathBuf>,
 }
 
 impl SshPlugin {
@@ -27,7 +31,8 @@ impl SshPlugin {
         &self,
         operation: impl FnOnce(&ssh::Ssh, &Path) -> Result<T, ssh::Failure>,
     ) -> author::Result<T> {
-        let saved = ssh::saved_computers().ok_or_else(|| {
+        let saved = self.saved.clone().or_else(ssh::saved_computers);
+        let saved = saved.ok_or_else(|| {
             author::Error::service("unavailable", "the home directory is unknown")
         })?;
         operation(&self.ssh, &saved)
@@ -38,6 +43,9 @@ impl SshPlugin {
 impl Plugin for SshPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::MachineProvider>();
+        d.provide::<dyn offers::v1::MachineOffers>();
+        d.provide::<dyn account::v1::MachineAccount>();
+        d.provide::<dyn care::v1::MachineCare>();
     }
 }
 
@@ -121,18 +129,94 @@ impl contract::v1::MachineProvider for SshPlugin {
     }
 }
 
+impl offers::v1::MachineOffers for SshPlugin {
+    fn declare(&self, _cx: &Call) -> impl Future<Output = author::Result<Offers>> + Send {
+        ready(Ok(ssh::offers()))
+    }
+}
+
+impl account::v1::MachineAccount for SshPlugin {
+    fn check(&self, _cx: &Call) -> impl Future<Output = author::Result<AccountCheck>> + Send {
+        ready(self.with(ssh::Ssh::check))
+    }
+
+    fn sign_in(
+        &self,
+        _cx: &Call,
+        _request: SignInRequest,
+    ) -> impl Future<Output = author::Result<MachineCommand>> + Send {
+        ready(Err(unsupported()))
+    }
+
+    fn sign_out(&self, _cx: &Call) -> impl Future<Output = author::Result<SignedOut>> + Send {
+        ready(Err(unsupported()))
+    }
+}
+
+impl care::v1::MachineCare for SshPlugin {
+    fn rename(
+        &self,
+        _cx: &Call,
+        request: RenameRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(self.with(|ssh, saved| ssh.rename(saved, &request.id, &request.name)))
+    }
+
+    fn recover(
+        &self,
+        _cx: &Call,
+        _request: MachineRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(Err(unsupported()))
+    }
+
+    fn usage(
+        &self,
+        _cx: &Call,
+        _request: MachineRequest,
+    ) -> impl Future<Output = author::Result<MachineUsage>> + Send {
+        ready(Err(unsupported()))
+    }
+
+    fn logs(
+        &self,
+        _cx: &Call,
+        _request: LogRequest,
+    ) -> impl Future<Output = author::Result<MachineLog>> + Send {
+        ready(Err(unsupported()))
+    }
+
+    fn kept(&self, _cx: &Call) -> impl Future<Output = author::Result<KeptMachines>> + Send {
+        ready(Err(unsupported()))
+    }
+}
+
 fn unsupported() -> author::Error {
     author::Error::service(
         "machine_unsupported",
-        "this is your own computer, which Bcode neither turns on nor off",
+        "this is your own computer, which Bcode neither turns on nor off, nor counts",
     )
 }
 
 bcode_plugin_sdk::declared_plugin!(
     SshPlugin,
     manifest = include_str!("../bcode-plugin.toml"),
-    provides = [(
-        contract::SERVICE_DESCRIPTOR,
-        bcode_machine_models::bpdl::SERVICE_PACKAGES
-    )],
+    provides = [
+        (
+            contract::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            offers::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            account::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            care::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+    ],
 );

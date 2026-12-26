@@ -7,9 +7,12 @@
 mod boat;
 
 use bcode_machine_models::{
-    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
-    MachineDeleted, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
-    allowances, contract,
+    AccountCheck, ActionRequest, ActionResult, KeptMachines, LogRequest, Machine, MachineAllowance,
+    MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineDeleted,
+    MachineExtendRequest, MachineList, MachineLog, MachineProviderInfo, MachineRequest,
+    MachineUsage, Offers, RenameRequest, SignInRequest, SignedOut, Snapshot, SnapshotCreateRequest,
+    SnapshotList, SnapshotRequest, SnapshotSaveRequest, account, actions, allowances, care,
+    contract, offers, snapshots,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use std::future::{Future, ready};
@@ -24,6 +27,11 @@ impl Plugin for BoatPlugin {
     fn declare(d: &mut Declarations<Self>) {
         d.provide::<dyn contract::v1::MachineProvider>();
         d.provide::<dyn allowances::v1::MachineAllowances>();
+        d.provide::<dyn offers::v1::MachineOffers>();
+        d.provide::<dyn account::v1::MachineAccount>();
+        d.provide::<dyn care::v1::MachineCare>();
+        d.provide::<dyn snapshots::v1::MachineSnapshots>();
+        d.provide::<dyn actions::v1::MachineActions>();
     }
 }
 
@@ -119,6 +127,122 @@ impl allowances::v1::MachineAllowances for BoatPlugin {
     }
 }
 
+impl offers::v1::MachineOffers for BoatPlugin {
+    fn declare(&self, _cx: &Call) -> impl Future<Output = author::Result<Offers>> + Send {
+        ready(Ok(boat::more::offers()))
+    }
+}
+
+impl account::v1::MachineAccount for BoatPlugin {
+    fn check(&self, _cx: &Call) -> impl Future<Output = author::Result<AccountCheck>> + Send {
+        ready(answer(self.boat.check()))
+    }
+
+    fn sign_in(
+        &self,
+        _cx: &Call,
+        request: SignInRequest,
+    ) -> impl Future<Output = author::Result<MachineCommand>> + Send {
+        ready(Ok(self.boat.sign_in(request.token)))
+    }
+
+    fn sign_out(&self, _cx: &Call) -> impl Future<Output = author::Result<SignedOut>> + Send {
+        ready(answer(
+            self.boat.sign_out().map(|()| SignedOut { note: None }),
+        ))
+    }
+}
+
+impl care::v1::MachineCare for BoatPlugin {
+    fn rename(
+        &self,
+        _cx: &Call,
+        request: RenameRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(answer(self.boat.rename(&request.id, &request.name)))
+    }
+
+    fn recover(
+        &self,
+        _cx: &Call,
+        request: MachineRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(answer(self.boat.recover(&request.id)))
+    }
+
+    fn usage(
+        &self,
+        _cx: &Call,
+        request: MachineRequest,
+    ) -> impl Future<Output = author::Result<MachineUsage>> + Send {
+        ready(answer(self.boat.usage(&request.id)))
+    }
+
+    fn logs(
+        &self,
+        _cx: &Call,
+        request: LogRequest,
+    ) -> impl Future<Output = author::Result<MachineLog>> + Send {
+        let lines = self.boat.logs(&request.id, request.lines);
+        ready(answer(lines.map(|lines| MachineLog { lines })))
+    }
+
+    fn kept(&self, _cx: &Call) -> impl Future<Output = author::Result<KeptMachines>> + Send {
+        let machines = self.boat.kept();
+        ready(answer(machines.map(|machines| KeptMachines { machines })))
+    }
+}
+
+impl snapshots::v1::MachineSnapshots for BoatPlugin {
+    fn list_snapshots(
+        &self,
+        _cx: &Call,
+    ) -> impl Future<Output = author::Result<SnapshotList>> + Send {
+        let snapshots = self.boat.snapshots();
+        ready(answer(
+            snapshots.map(|snapshots| SnapshotList { snapshots }),
+        ))
+    }
+
+    fn save_snapshot(
+        &self,
+        _cx: &Call,
+        request: SnapshotSaveRequest,
+    ) -> impl Future<Output = author::Result<Snapshot>> + Send {
+        ready(answer(self.boat.save(&request.id, &request.name)))
+    }
+
+    fn delete_snapshot(
+        &self,
+        _cx: &Call,
+        request: SnapshotRequest,
+    ) -> impl Future<Output = author::Result<SnapshotRequest>> + Send {
+        let deleted = self.boat.delete_snapshot(&request.name);
+        ready(answer(deleted.map(|()| request)))
+    }
+
+    fn create_from_snapshot(
+        &self,
+        _cx: &Call,
+        request: SnapshotCreateRequest,
+    ) -> impl Future<Output = author::Result<Machine>> + Send {
+        ready(answer(
+            self.boat.create_from(&request.machine, Some(&request.name)),
+        ))
+    }
+}
+
+impl actions::v1::MachineActions for BoatPlugin {
+    fn act(
+        &self,
+        _cx: &Call,
+        request: ActionRequest,
+    ) -> impl Future<Output = author::Result<ActionResult>> + Send {
+        let message = self.boat.act(&request);
+        ready(answer(message.map(|message| ActionResult { message })))
+    }
+}
+
 fn answer<T>(result: Result<T, boat::Failure>) -> author::Result<T> {
     result.map_err(|failure| author::Error::service(failure.code, failure.message))
 }
@@ -133,6 +257,26 @@ bcode_plugin_sdk::declared_plugin!(
         ),
         (
             allowances::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            offers::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            account::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            care::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            snapshots::SERVICE_DESCRIPTOR,
+            bcode_machine_models::bpdl::SERVICE_PACKAGES
+        ),
+        (
+            actions::SERVICE_DESCRIPTOR,
             bcode_machine_models::bpdl::SERVICE_PACKAGES
         ),
     ],

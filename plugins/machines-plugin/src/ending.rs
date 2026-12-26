@@ -4,7 +4,7 @@ use crate::{
     look,
     overview::look_at,
 };
-use bcode_machine_models::{Ending, Losses};
+use bcode_machine_models::{Ability, Ending, Losses};
 use futures_util::future::BoxFuture;
 use std::io::{BufRead, IsTerminal as _, Write};
 
@@ -20,8 +20,15 @@ pub async fn losses(ending: Ending, machines: &[One<'_, '_>]) -> Vec<Lost> {
     for one in machines {
         looks.push(Box::pin(async move {
             let status = look_at(one.clone(), look::LIMIT).await;
+            let ability = match ending {
+                Ending::Stop => Some(Ability::Stop),
+                Ending::Recover => Some(Ability::Recover),
+                Ending::Delete => None,
+            };
+            let told = ability.and_then(|ability| one.provider.offered().told(ability));
+            let more = told.and_then(|told| told.loses.as_deref());
             Lost {
-                losses: Losses::of(ending, &status, &one.provider.info),
+                losses: Losses::of(ending, &status, &one.provider.info).and(more),
                 name: one.machine.name.clone(),
             }
         }));
@@ -35,14 +42,28 @@ pub async fn losses(ending: Ending, machines: &[One<'_, '_>]) -> Vec<Lost> {
 /// # Errors
 /// When the user does not agree, or when there is nobody to ask.
 pub fn agree(ending: Ending, lost: &[Lost], yes: bool) -> Result<(), String> {
+    let words = match ending {
+        Ending::Stop => ("Stop", "stopped"),
+        Ending::Delete => ("Delete", "deleted"),
+        Ending::Recover => ("Restart", "restarted"),
+    };
+    agree_to(words, lost, yes)
+}
+
+/// As [`agree`], for something else: what is about to be done, and what then was done, as in
+/// `("Delete", "deleted")`.
+///
+/// # Errors
+/// When the user does not agree, or when there is nobody to ask.
+pub fn agree_to(words: (&str, &str), lost: &[Lost], yes: bool) -> Result<(), String> {
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
     let input = terminal.then(|| stdin.lock());
-    ask(ending, lost, yes, input, &mut std::io::stderr())
+    ask(words, lost, yes, input, &mut std::io::stderr())
 }
 
 fn ask(
-    ending: Ending,
+    (does, done): (&str, &str),
     lost: &[Lost],
     yes: bool,
     input: Option<impl BufRead>,
@@ -52,10 +73,6 @@ fn ask(
     if yes || losing.is_empty() {
         return Ok(());
     }
-    let (does, done) = match ending {
-        Ending::Stop => ("Stop", "stopped"),
-        Ending::Delete => ("Delete", "deleted"),
-    };
     let mut question = String::new();
     for Lost { name, losses } in losing {
         question.push_str(name);
@@ -101,7 +118,7 @@ mod tests {
     fn asked(lost: &[Lost], yes: bool, typed: Option<&str>) -> (Result<(), String>, String) {
         let mut output = Vec::new();
         let answer = ask(
-            Ending::Delete,
+            ("Delete", "deleted"),
             lost,
             yes,
             typed.map(str::as_bytes),

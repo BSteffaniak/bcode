@@ -1830,12 +1830,14 @@ dependencies = [
 name = "bcode_boat_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_machine_contract_tests",
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2894,6 +2896,7 @@ version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_confined_fs",
+ "bcode_machine_contract_tests",
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
@@ -2904,6 +2907,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3161,6 +3165,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "bcode_machine_contract_tests"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_machine_models",
+ "bcode_plugin_sdk",
+ "bmux_plugin_sdk",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]
@@ -4463,12 +4478,14 @@ name = "bcode_ssh_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_confined_fs",
+ "bcode_machine_contract_tests",
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

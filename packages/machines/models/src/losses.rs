@@ -12,6 +12,8 @@ pub enum Ending {
     Stop,
     /// It is deleted.
     Delete,
+    /// It does not answer and is restarted, perhaps from an older copy of its disk.
+    Recover,
 }
 
 /// What is lost by an [`Ending`]. Nobody is asked about one that loses nothing.
@@ -30,6 +32,9 @@ pub struct Losses {
     /// Why more may be lost than is told here. Absent when all is known.
     #[serde(default)]
     pub unknown: Option<String>,
+    /// What else the provider says is lost, one line for each.
+    #[serde(default)]
+    pub more: Vec<String>,
 }
 
 impl Losses {
@@ -41,10 +46,12 @@ impl Losses {
         if provider.existing {
             return Self::default();
         }
-        let runs = matches!(
-            status.machine.state,
-            MachineState::Running | MachineState::Starting
-        );
+        // Of one that does not answer, nobody knows whether its programs still run.
+        let runs = ending == Ending::Recover
+            || matches!(
+                status.machine.state,
+                MachineState::Running | MachineState::Starting
+            );
         if ending == Ending::Stop && !runs {
             return Self::default();
         }
@@ -100,17 +107,29 @@ impl Losses {
             _ => None,
         };
         Self {
-            disk: ending == Ending::Delete || provider.disposable,
+            disk: ending == Ending::Delete || (ending == Ending::Stop && provider.disposable),
             sessions,
             work,
             unknown,
+            more: Vec::new(),
         }
+    }
+
+    /// The same with what the provider says of it, as in [`crate::MachineAbility::loses`].
+    #[must_use]
+    pub fn and(mut self, provider_says: Option<&str>) -> Self {
+        self.more.extend(provider_says.map(plain));
+        self
     }
 
     /// Whether nothing is lost, so that nobody needs to be asked.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        !self.disk && self.sessions.is_empty() && self.work.is_empty() && self.unknown.is_none()
+        !self.disk
+            && self.sessions.is_empty()
+            && self.work.is_empty()
+            && self.unknown.is_none()
+            && self.more.is_empty()
     }
 
     /// All of it, for people, one line for each.
@@ -122,6 +141,7 @@ impl Losses {
         disk.into_iter()
             .chain(self.sessions.iter().cloned())
             .chain(self.work.iter().cloned())
+            .chain(self.more.iter().cloned())
             .chain(self.unknown.clone())
             .collect()
     }
@@ -206,6 +226,7 @@ mod tests {
                 size: None,
             },
             asleep: false,
+            kept_until: None,
             look: Some(MachineLook {
                 version: MACHINE_STATUS_VERSION,
                 observed_at_ms: current_unix_timestamp_ms(),

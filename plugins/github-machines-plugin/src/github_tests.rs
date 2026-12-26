@@ -1,4 +1,6 @@
 use super::*;
+use bcode_machine_contract_tests::{Given, Provider, check};
+use bcode_machine_models::ActionRequest;
 
 /// A `gh` that logs its arguments and input. Run 1 is waiting, 2 is ready, 3 has failed, 4 is
 /// another workflow's, 5 is being prepared.
@@ -70,6 +72,9 @@ case "$1 $2" in
 "api repos/me/busy/contents/"* | "api repos/me/new" | "api repos/me/locked") echo '{}' ;;
 "api repos/me/work/actions/runs/2/artifacts") echo '{"artifacts":[{"name":"machine"}]}' ;;
 "api repos/me/work/actions/runs/5/artifacts") echo '{"artifacts":[]}' ;;
+"api repos/me/work/actions/runs/3/jobs") echo '{"jobs":[{"name":"machine","started_at":null,"steps":[{"name":"Lend","status":"completed","conclusion":"failure"}]}]}' ;;
+"api user") echo '{"login":"worker"}' ;;
+"run view") printf 'one\ntwo\nthree\n' ;;
 "api repos/me/work/actions/runs/"*/cancel) echo '{}' ;;
 "api repos/me/other/actions/workflows/machine.yml/runs"*)
     printf '{"workflow_runs":[%s]}' "$(run 7 queued null "machine z (60 min)" "$ours")" ;;
@@ -381,7 +386,7 @@ fn a_missing_command_or_repository_explains_itself() {
             .describe()
             .problem
             .expect("problem")
-            .contains("gh auth login")
+            .contains("machine login github")
     );
     assert!(!github.describe().not_set_up);
     std::fs::remove_file(directory.path().join("home/repository")).expect("removed");
@@ -449,7 +454,11 @@ fn a_missing_sign_in_is_told_without_asking_github() {
     std::fs::write(directory.path().join("gh.out"), "").expect("signed out");
     let info = github.describe();
     assert!(!info.not_set_up);
-    assert!(info.problem.expect("problem").contains("gh auth login"));
+    assert!(
+        info.problem
+            .expect("problem")
+            .contains("machine login github")
+    );
     // One account is enough.
     std::fs::remove_file(directory.path().join("gh.out")).expect("signed in");
     std::fs::write(
@@ -548,4 +557,84 @@ fn an_error_names_what_was_not_found() {
         assert_ne!(failure.code, NOT_FOUND);
         assert!(failure.message.contains("no repository me/wrok"));
     }
+}
+
+#[test]
+fn a_run_that_ended_tells_what_it_did() {
+    let (github, directory) = fake();
+    let lines = github.logs("gh-3", 3).expect("log");
+    assert_eq!(lines, ["one", "two", "three"]);
+    let all = github.logs("gh-3", 9).expect("log");
+    assert_eq!(all[0], "Lend: completed, failure");
+    assert_eq!(all[all.len() - 3..], lines);
+    // The last ones count, whatever they are.
+    assert_eq!(github.logs("gh-3", 1).expect("log"), ["three"]);
+    // Nothing can be read of one that still runs but its steps.
+    assert_eq!(github.logs("gh-2", 3).expect("log"), [""; 0]);
+    let logs = calls(&directory).into_iter();
+    assert_eq!(logs.filter(|call| call.starts_with("run view")).count(), 3);
+    assert_eq!(
+        github.logs("gh-4", 3).expect_err("not ours").code,
+        NOT_FOUND
+    );
+}
+
+#[test]
+fn the_account_and_every_repository_are_checked() {
+    let (github, _directory) = fake();
+    let check = github.check().expect("check");
+    assert_eq!(check.account.as_deref(), Some("worker"));
+    assert_eq!(check.problems, [""; 0]);
+    let home = github.home.clone().expect("home");
+    std::fs::write(home.join("repositories"), "me/new\n").expect("repositories");
+    let problems = github.check().expect("check").problems;
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("me/new has no machine workflow"));
+}
+
+#[test]
+fn repositories_are_places_and_are_added_and_forgotten_as_actions() {
+    let (github, directory) = fake();
+    let places = |github: &Github| {
+        let places = github.offers().places.into_iter();
+        places.map(|place| place.value).collect::<Vec<_>>()
+    };
+    let act = |action: &str, repository: &str| {
+        let name = "repository".to_owned();
+        github.act(&ActionRequest {
+            action: action.to_owned(),
+            id: None,
+            arguments: [(name, repository.to_owned())].into(),
+        })
+    };
+    assert_eq!(places(&github), ["me/work"]);
+    act("add-repository", "me/new").expect("added");
+    assert_eq!(places(&github), ["me/new", "me/work"]);
+    act("forget-repository", "me/new").expect("forgotten");
+    assert_eq!(places(&github), ["me/work"]);
+    assert!(act("add-repository", "--all").is_err());
+    assert!(act("explode", "me/work").is_err());
+    let asked = calls(&directory).len();
+    github.offers();
+    // What it can do is asked often, and GitHub counts requests.
+    let quiet = calls(&directory).split_off(asked);
+    assert!(quiet.iter().all(|call| !call.starts_with("api")));
+}
+
+#[tokio::test]
+async fn it_does_what_every_provider_has_to() {
+    let (github, _directory) = fake();
+    let plugin = std::sync::Arc::new(crate::GithubMachinesPlugin { github });
+    let provider = Provider::new(&plugin, crate::PLUGIN_MANIFEST)
+        .with_offers(&plugin)
+        .with_account(&plugin)
+        .with_care(&plugin)
+        .with_actions(&plugin);
+    let given = Given {
+        running: "gh-2",
+        stopped: None,
+        gone: "gh-99",
+        address: None,
+    };
+    check(&provider, given).await;
 }

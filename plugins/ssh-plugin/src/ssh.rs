@@ -1,6 +1,7 @@
 //! The saved computers and the `ssh` command that reaches them.
 use bcode_machine_models::{
-    Machine, MachineCommand, MachineCreateRequest, MachineProviderInfo, MachineState,
+    Ability, AccountCheck, Machine, MachineAbility, MachineCommand, MachineCreateRequest,
+    MachineProviderInfo, MachineState, Offers,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -84,6 +85,43 @@ impl Ssh {
             no_copies: true,
             disposable: false,
         }
+    }
+
+    /// Whether each computer answers.
+    pub fn check(&self, saved: &Path) -> Result<AccountCheck, Failure> {
+        let computers = self.list(saved)?;
+        let silent = computers.into_iter().filter(|computer| {
+            computer.state != MachineState::Running || computer.detail.is_some()
+        });
+        let told = silent.map(|computer| {
+            let detail = computer.detail.unwrap_or_else(|| "no answer".to_owned());
+            format!("{}: {detail}", computer.name)
+        });
+        Ok(AccountCheck {
+            account: None,
+            problems: self.describe().problem.into_iter().chain(told).collect(),
+        })
+    }
+
+    /// Its identifier is made of its name, so that it changes too.
+    pub fn rename(&self, saved: &Path, id: &str, name: &str) -> Result<Machine, Failure> {
+        self.change(saved, |computers| {
+            if computers
+                .iter()
+                .any(|old| old.name == name && old.id() != id)
+            {
+                return Err(Failure::new("machine_exists", "that name is taken"));
+            }
+            find(computers, id)?;
+            for computer in computers {
+                if computer.id() == id {
+                    name.clone_into(&mut computer.name);
+                    break;
+                }
+            }
+            Ok(())
+        })?;
+        self.get(saved, &format!("{ID_PREFIX}{name}"))
     }
 
     pub fn list(&self, saved: &Path) -> Result<Vec<Machine>, Failure> {
@@ -216,6 +254,61 @@ impl Ssh {
     }
 }
 
+/// What can be done with computers that are the user's own.
+pub fn offers() -> Offers {
+    let told = |missing: Option<&str>| MachineAbility {
+        missing: missing.map(str::to_owned),
+        limit: None,
+        longest_seconds: None,
+        loses: None,
+    };
+    let own = Some("this is your own computer, which Bcode neither turns on nor off");
+    let abilities = [
+        (Ability::Check, None),
+        (Ability::Rename, None),
+        (
+            Ability::Create,
+            Some("these are computers you already have; use `bcode machine add ADDRESS`"),
+        ),
+        (Ability::Copy, Some("your own computers are not copied")),
+        (Ability::Start, own),
+        (Ability::Stop, own),
+        (Ability::Recover, own),
+        (
+            Ability::Extend,
+            Some("your own computer stays on for as long as you let it"),
+        ),
+        (
+            Ability::SignIn,
+            Some("the ssh command signs in with your own keys, as it does everywhere else"),
+        ),
+        (
+            Ability::SignOut,
+            Some("there is no sign-in; `bcode machine delete` takes a computer off the list"),
+        ),
+        (
+            Ability::Usage,
+            Some("nobody counts what your own computers use"),
+        ),
+        (
+            Ability::Logs,
+            Some("no service writes about it; read its own logs with `bcode machine run`"),
+        ),
+        (Ability::Kept, Some("nobody deletes your own computers")),
+        (
+            Ability::Snapshots,
+            Some("only you can make copies of your own computer"),
+        ),
+    ];
+    let abilities = abilities.map(|(ability, missing)| (ability.id().to_owned(), told(missing)));
+    Offers {
+        abilities: abilities.into(),
+        sizes: Vec::new(),
+        places: Vec::new(),
+        actions: Vec::new(),
+    }
+}
+
 /// What a connection that was not made says about the computer.
 fn refusal(error: &str) -> (MachineState, Option<String>) {
     let asks = [
@@ -297,6 +390,7 @@ fn store(saved: &Path, computers: &[Computer], before: Option<&[u8]>) -> std::io
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use bcode_machine_contract_tests::{Given, Provider, check};
     use std::io::Write as _;
 
     /// An `ssh` that logs its arguments. `off` and `locked` refuse; others run the command.
@@ -368,6 +462,47 @@ esac
             NOT_FOUND
         );
         assert!(ssh.reach(&saved, "ssh-big", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn it_does_what_every_provider_has_to() {
+        let (ssh, _directory, saved) = fake();
+        ssh.add(&saved, &request("one", Some("me@box")))
+            .expect("added");
+        let plugin = std::sync::Arc::new(crate::SshPlugin {
+            ssh,
+            saved: Some(saved),
+        });
+        let provider = Provider::new(&plugin, crate::PLUGIN_MANIFEST)
+            .with_offers(&plugin)
+            .with_account(&plugin)
+            .with_care(&plugin);
+        let given = Given {
+            running: "ssh-one",
+            stopped: None,
+            gone: "ssh-gone",
+            address: Some("me@other"),
+        };
+        check(&provider, given).await;
+    }
+
+    #[test]
+    fn a_new_name_is_taken_only_once() {
+        let (ssh, _directory, saved) = fake();
+        for name in ["one", "two"] {
+            ssh.add(&saved, &request(name, Some("me@box")))
+                .expect("added");
+        }
+        assert!(ssh.rename(&saved, "ssh-one", "two").is_err());
+        assert!(ssh.rename(&saved, "ssh-gone", "three").is_err());
+        let machine = ssh.rename(&saved, "ssh-one", "three").expect("renamed");
+        assert_eq!((&*machine.id, &*machine.name), ("ssh-three", "three"));
+        let names = ssh.list(&saved).expect("two").into_iter();
+        assert_eq!(
+            names.map(|one| one.name).collect::<Vec<_>>(),
+            ["three", "two"]
+        );
+        assert_eq!(ssh.check(&saved).expect("check").problems, [""; 0]);
     }
 
     #[test]
