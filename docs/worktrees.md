@@ -16,6 +16,11 @@ New branches default to:
 bcode/<slug>
 ```
 
+The slug keeps the ASCII letters, digits, `-`, `_` and `.` of the name. A name with other letters,
+such as `修正`, or with nothing usable, such as `---`, also gets a short digest of the name
+(`worktree-<digest>`). Different names of this kind get different directories, and the same name
+always gets the same one.
+
 The default base ref strategy is `auto`:
 
 * New standalone/new-session worktrees prefer the repository default branch when it can be resolved.

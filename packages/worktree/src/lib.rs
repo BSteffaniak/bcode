@@ -10,6 +10,7 @@ use bcode_worktree_models::{
     WorktreeBaseRef, WorktreeCreateRequest, WorktreeCreateResponse, WorktreeInfo,
     WorktreeListResponse, WorktreeRemoveResponse,
 };
+use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
@@ -652,18 +653,47 @@ const fn base_ref_from_config(config: WorktreeBaseRefConfig) -> WorktreeBaseRef 
     }
 }
 
+/// Longest slug taken from a name as it is. File systems and Git limit a name to 255 bytes, which
+/// must also hold a `free_slug` suffix and Git's `.lock`.
+const MAX_SLUG_BYTES: usize = 200;
+
+/// One directory and branch name component for `value`: never empty, never `.` or `..`, without a
+/// path separator, and valid in a Git ref.
+///
+/// ASCII letters, digits, `-`, `_` and `.` are kept, anything else becomes `-`. When that loses
+/// what tells names apart, because a letter was replaced, nothing was left or the name is too
+/// long, a digest of the name is added, so different names stay different and the same name keeps
+/// giving the same slug.
 fn slugify(value: &str) -> String {
+    let value = value.trim();
     let mut slug = String::new();
-    for character in value.trim().chars() {
+    for character in value.chars() {
         if character.is_ascii_alphanumeric() {
             slug.push(character.to_ascii_lowercase());
-        } else if matches!(character, '-' | '_' | '.') {
+        } else if matches!(character, '-' | '_') || character == '.' && !slug.ends_with('.') {
             slug.push(character);
-        } else if !slug.ends_with('-') {
+        } else if character != '.' && !slug.ends_with('-') {
             slug.push('-');
         }
     }
-    slug.trim_matches('-').to_string()
+    // Git refuses components that start or end with a dot or end in `.lock`.
+    let mut slug = slug.trim_matches(['-', '.']).to_owned();
+    if let Some(stem) = slug.strip_suffix(".lock") {
+        slug = format!("{stem}-lock");
+    }
+    let lost_letters = value
+        .chars()
+        .any(|character| !character.is_ascii() && character.is_alphanumeric());
+    if !slug.is_empty() && !lost_letters && slug.len() <= MAX_SLUG_BYTES {
+        return slug;
+    }
+    slug.truncate(MAX_SLUG_BYTES);
+    let stem = match slug.trim_end_matches(['-', '.']) {
+        "" => "worktree",
+        stem => stem,
+    };
+    let digest = hex::encode(&Sha256::digest(value.as_bytes())[..4]);
+    format!("{stem}-{digest}")
 }
 
 #[cfg(test)]
@@ -794,6 +824,46 @@ mod tests {
     fn slugify_normalizes_task_names() {
         assert_eq!(slugify("Feature Auth"), "feature-auth");
         assert_eq!(slugify(" fix:issue!! "), "fix-issue");
+        assert_eq!(slugify("v1.2_rc"), "v1.2_rc");
+        assert_eq!(slugify("src/a..b.lock"), "src-a.b-lock");
+        assert_eq!(slugify("fix – auth"), "fix-auth");
+    }
+
+    #[test]
+    fn every_name_gets_its_own_worktree_below_the_root() {
+        let repo = TempRepo::init();
+        let config = bcode_config::BcodeConfig::default();
+        let root = super::configured_root(&config, &repo.root).expect("root");
+        let long = "long ".repeat(100);
+        let longer = format!("{long}er");
+        let names = [
+            "修正",
+            "設定",
+            "修正 auth",
+            "設定 auth",
+            "auth",
+            "café",
+            "🙂",
+            "---",
+            ".",
+            "..",
+            "../..",
+            "/",
+            ".git",
+            "a.lock",
+            &long,
+            &longer,
+        ];
+        let mut paths = std::collections::BTreeSet::new();
+        for name in names {
+            let created = create_worktree(&config, &create_request(name), &repo.root)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(created.path.parent(), Some(root.as_path()), "{name}");
+            assert!(created.path.file_name().is_some(), "{name}");
+            assert!(created.path.join("README.md").is_file(), "{name}");
+            assert!(paths.insert(created.path), "{name} shares a directory");
+        }
+        assert!(!root.join(".git").exists());
     }
 
     #[test]
