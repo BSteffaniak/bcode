@@ -11,8 +11,8 @@
 //! build. Sessions created here are ordinary Bcode sessions: `bcode tui` lists, opens and
 //! continues them.
 //!
-//! This crate depends on serde, thiserror and tokio only, not on the Bcode runtime. Requests are
-//! correlated by id, so one client can be shared by many tasks; unsolicited events (observation
+//! This crate does not depend on the Bcode runtime: it builds on the bridge's wire
+//! [`models`], serde_json, thiserror and tokio. Requests are correlated by id, so one client can be shared by many tasks; unsolicited events (observation
 //! snapshots, tool invocations) arrive on [`BridgeEvents`].
 //!
 //! The bridge lives as long as its stdin: [`BridgeClient::close`] (or dropping every clone)
@@ -120,6 +120,9 @@ pub struct FeedbackSubmission {
 }
 
 /// Unsolicited events from the bridge, in arrival order. Ends when the bridge closes.
+///
+/// Keep receiving, or drop this: once the buffer of unread events is full, the client reads
+/// nothing more from the bridge, responses included, until there is room.
 #[derive(Debug)]
 pub struct BridgeEvents {
     receiver: mpsc::Receiver<BridgeEvent>,
@@ -133,6 +136,9 @@ impl BridgeEvents {
 }
 
 /// A connected, version-negotiated session bridge. Cloning shares the connection.
+///
+/// A request newer than the negotiated version (see [`BridgeRequest::min_version`]) is rejected
+/// with `unsupported_request`.
 #[derive(Debug, Clone)]
 pub struct BridgeClient {
     shared: Arc<Shared>,
@@ -143,9 +149,10 @@ pub struct BridgeClient {
 ///
 /// # Errors
 ///
-/// * [`BridgeClientError::InvalidOverride`] when `BCODE_BIN` is set but is not an executable
-///   file.
-/// * [`BridgeClientError::NotInstalled`] when no `bcode` is on `PATH`.
+/// * [`BridgeClientError::InvalidOverride`] when `BCODE_BIN` is set, and not empty, but is not
+///   an executable file.
+/// * [`BridgeClientError::NotInstalled`] when `BCODE_BIN` is unset or empty and no `bcode` is
+///   on `PATH`.
 pub fn installed_bcode_executable() -> Result<PathBuf, BridgeClientError> {
     if let Some(value) = std::env::var_os(BCODE_BIN_ENV).filter(|value| !value.is_empty()) {
         let path = PathBuf::from(value);
@@ -234,6 +241,7 @@ impl BridgeClient {
     /// * [`BridgeClientError::Bridge`] with code `version_mismatch` when the bridge shares no
     ///   version with `versions`; its message names the side to update.
     /// * [`BridgeClientError::Closed`] or [`BridgeClientError::Write`] when the transport fails.
+    /// * [`BridgeClientError::UnexpectedResponse`] when the answer is not a `hello` response.
     pub async fn connect<R, W>(
         reader: R,
         writer: W,
@@ -268,8 +276,9 @@ impl BridgeClient {
         Ok((Self { shared, hello }, BridgeEvents { receiver }))
     }
 
-    /// Tie a bridge process the caller started to this connection: it is waited for when the
-    /// connection closes and killed when the last handle is dropped.
+    /// Tie a bridge process the caller started to this connection: [`Self::close`] waits for it.
+    /// Dropping the last handle drops `child`, which kills it only if it was spawned with
+    /// `kill_on_drop`.
     pub async fn adopt_process(&self, child: tokio::process::Child) {
         *self.shared.child.lock().await = Some(child);
     }
@@ -313,7 +322,9 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns the bridge's rejection, such as `session_origin_invalid`, or a transport error.
+    /// Returns the bridge's rejection, such as `session_origin_invalid`, or `invalid_request`
+    /// for a relative `working_directory`, or a transport error. The agent and model are
+    /// selected after the session is created, so a failure there leaves the session in place.
     pub async fn create_session(
         &self,
         name: Option<String>,
@@ -333,6 +344,9 @@ impl BridgeClient {
     }
 
     /// A bounded page of sessions, newest activity first, optionally filtered by origin.
+    ///
+    /// `working_directory` must be absolute. `limit` is clamped to between 1 and
+    /// [`models::MAX_LIST_LIMIT`]; `cursor` is the previous page's `next_cursor`.
     ///
     /// # Errors
     ///
@@ -363,7 +377,7 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns `session_not_found` or a transport error.
+    /// Returns `invalid_session_id`, `session_not_found` or a transport error.
     pub async fn summary(&self, session_id: &str) -> Result<SessionSummary, BridgeClientError> {
         self.session(BridgeRequest::Summary {
             session_id: session_id.to_owned(),
@@ -400,7 +414,8 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns the bridge's rejection or a transport error.
+    /// Returns the bridge's rejection or a transport error. A session that cannot be followed
+    /// is not reported here but by [`BridgeEvent::ObservationEnded`].
     pub async fn observe(
         &self,
         session_id: &str,
@@ -507,7 +522,7 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns a transport error.
+    /// Returns `invalid_session_id` or a transport error.
     pub async fn pending_permissions(
         &self,
         session_id: Option<&str>,
@@ -549,7 +564,9 @@ impl BridgeClient {
     /// # Errors
     ///
     /// Returns `client_tools_rejected` or `client_agent_profiles_rejected` when the daemon
-    /// rejects the registration as a whole, or a transport error.
+    /// rejects the registration as a whole, `provider_mismatch` when this bridge already
+    /// provides tools under another id, or a transport error. Tools are registered before
+    /// profiles, so rejected profiles leave the new tools registered.
     pub async fn register_tools(
         &self,
         provider_id: &str,
@@ -573,7 +590,8 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns `tools_not_registered`, `session_not_found` or a transport error.
+    /// Returns `invalid_session_id`, `tools_not_registered`, `session_not_found` or a transport
+    /// error.
     pub async fn claim_session(&self, session_id: &str) -> Result<(), BridgeClientError> {
         self.done(BridgeRequest::ClaimSession {
             session_id: session_id.to_owned(),
@@ -585,7 +603,7 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns `tools_not_registered` or a transport error.
+    /// Returns `invalid_session_id`, `tools_not_registered` or a transport error.
     pub async fn release_session(&self, session_id: &str) -> Result<(), BridgeClientError> {
         self.done(BridgeRequest::ReleaseSession {
             session_id: session_id.to_owned(),
@@ -654,7 +672,7 @@ impl BridgeClient {
 
     /// Import one JSON conversation kept with the in-process SDK; returns the session and what
     /// the import could not carry over. Importing identical content again returns the same
-    /// session.
+    /// session. `path` and `working_directory` must be absolute.
     ///
     /// # Errors
     ///
@@ -684,8 +702,9 @@ impl BridgeClient {
     ///
     /// With `claim`, the intake session is claimed for this application's registered tools
     /// first, so the intake agent can call them. The item and its triage request are saved
-    /// together: when triage cannot start now, the daemon keeps delivering it, even after this
-    /// application closes. The response's item and `triage_error` say where triage stands.
+    /// together: when triage cannot start now and is not blocked, the daemon keeps delivering
+    /// it, even after this application closes. The response's item and `triage_error` say where
+    /// triage stands.
     ///
     /// # Errors
     ///
@@ -747,7 +766,9 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns `not_found`, `unsupported_request`, or a transport error.
+    /// Returns `not_found`, `unsupported_request`, or a transport error. Below protocol 5, an
+    /// item with a newer status, such as `merged`, is refused with
+    /// `feedback_status_unsupported`, as by the other methods returning a feedback item.
     pub async fn feedback_get(
         &self,
         id: models::bcode_feedback_models::FeedbackId,
@@ -755,7 +776,8 @@ impl BridgeClient {
         self.feedback_item(BridgeRequest::FeedbackGet { id }).await
     }
 
-    /// List feedback items, newest first (bridge protocol 2).
+    /// List feedback items, newest first (bridge protocol 2). Below protocol 5, pages leave out
+    /// items with newer statuses, such as `merged`.
     ///
     /// # Errors
     ///
@@ -927,7 +949,7 @@ impl BridgeClient {
     ///
     /// # Errors
     ///
-    /// Returns a transport error.
+    /// Returns `invalid_session_id` or a transport error.
     pub async fn open_command(&self, session_id: &str) -> Result<Vec<String>, BridgeClientError> {
         match self
             .request(BridgeRequest::OpenCommand {
