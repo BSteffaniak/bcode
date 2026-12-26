@@ -66,7 +66,7 @@ pub const MAX_CONTENT_LINES: u32 = 2_000;
 pub const DEFAULT_CONTENT_LINES: u32 = 400;
 /// Threads listed at most.
 pub const MAX_THREADS: usize = 200;
-/// Bytes of one comment body returned at most.
+/// Bytes of one local comment or suggestion body a listing returns at most.
 pub const MAX_BODY_BYTES: usize = 4 * 1024;
 /// Bytes of a comment, reply, or suggestion an agent may write.
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;
@@ -508,7 +508,7 @@ impl<'a> ReviewTools<'a> {
         self
     }
 
-    /// Saved reviews of the repository at `repo_path`, newest first.
+    /// Saved reviews of the repository at `repo_path`, most recently updated first.
     ///
     /// # Errors
     ///

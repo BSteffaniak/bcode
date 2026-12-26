@@ -256,8 +256,7 @@ fn trunk_tip(root: &Path, trunk: &str) -> Result<Option<String>, DataError> {
 }
 
 /// Where `version`'s own change starts: its recorded base when that is in its history; else the
-/// newest version of the layer below in its history; else, for the bottom layer, where it left
-/// the trunk.
+/// newest version of the layer below in its history; else where it left the trunk.
 fn fork_point(
     root: &Path,
     version: &LayerVersion,

@@ -44,7 +44,7 @@ pub const QUOTE_SNAP_THRESHOLD: f64 = 0.9;
 const SNAP_MARGIN: f64 = 0.05;
 /// Most candidate ranges a problem lists.
 const MAX_CANDIDATES: usize = 10;
-/// Most quote lines compared; a longer quote is compared by its first lines.
+/// Most lines of a quote that is checked; a longer one is not matched at all.
 const MAX_QUOTE_LINES: usize = 200;
 /// Most line comparisons a close-match search makes; past it, only lines near the cited range
 /// are searched.

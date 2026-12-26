@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The class of a link that looks like a review link but names nothing.
 pub const BROKEN_CLASS: &str = "bc-broken";
-/// The attribute naming what kind of review link an `<a>` became (`layer`, `page`).
+/// The attribute naming what kind of review link an `<a>` became (`layer`, `page`, `anchor`).
 pub const LINK_KIND_ATTRIBUTE: &str = "data-bc-link";
 /// Non-whitespace characters code inside a link needs to be checked as its excerpt.
 pub const MIN_EXCERPT_CHARS: usize = 12;

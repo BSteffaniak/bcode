@@ -33,7 +33,7 @@ const REUSE_FOR: Duration = Duration::from_secs(2);
 const MAX_MANIFESTS: usize = 2_000;
 /// Manifests larger than this are skipped.
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
-/// Manifest file names, each with how its package name is read.
+/// Manifest file names; [`package_name`] reads the package name of each.
 const MANIFESTS: [&str; 3] = ["Cargo.toml", "package.json", "pyproject.toml"];
 /// Leading query words that name nothing.
 const STOP_WORDS: [&str; 7] = ["the", "a", "an", "my", "our", "this", "that"];

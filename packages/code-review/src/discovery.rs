@@ -45,7 +45,8 @@ pub struct Discovery {
 }
 
 impl Discovery {
-    /// Add `contributor`'s answer, keeping at most [`REVIEW_DISCOVERY_MAX_ITEMS`] of each kind.
+    /// Add the answer of contributor `label`, keeping at most [`REVIEW_DISCOVERY_MAX_ITEMS`] of
+    /// each kind.
     pub fn add(&mut self, label: &str, response: ReviewDiscoveryResponse) {
         self.links.extend(
             response

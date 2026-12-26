@@ -228,7 +228,7 @@ impl ReviewCache {
     }
 
     /// The cache configured for this user: [`CODE_REVIEW_CACHE_ENV`] when set (`off` disables
-    /// it), else `review-cache.db` in Bcode's state directory.
+    /// it), else `code-review/review-cache.db` in Bcode's state directory.
     #[must_use]
     pub fn for_user() -> Self {
         match std::env::var_os(CODE_REVIEW_CACHE_ENV) {

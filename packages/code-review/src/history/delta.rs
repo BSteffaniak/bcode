@@ -434,7 +434,7 @@ impl ZeroHunk {
     }
 }
 
-/// Parse `"-a,b +c,d"` from a hunk header.
+/// Parse one side of a hunk header, `a,b` or `a`, without its sign.
 fn parse_range(range: &str) -> Option<(u32, u32)> {
     let (start, count) = range.split_once(',').unwrap_or((range, "1"));
     Some((start.parse().ok()?, count.parse().ok()?))

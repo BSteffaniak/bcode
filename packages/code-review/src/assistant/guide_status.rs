@@ -29,7 +29,7 @@ pub struct LinkStats {
     pub resolved: usize,
     /// File range links whose code excerpt was checked against the file.
     pub excerpt_checked: usize,
-    /// Of those, the excerpts found at the linked lines.
+    /// Of those, the excerpts found in the file and unchanged since the guide was pinned.
     pub excerpt_verified: usize,
     /// Links whose lines changed since the guide was pinned.
     pub changed: usize,
@@ -51,7 +51,7 @@ impl LinkStats {
 /// A broken link and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrokenLinkView {
-    /// The `href` as written.
+    /// The `href` as written, or for a file range the path, lines and side it resolved to.
     pub href: String,
     /// Machine-readable reason.
     pub code: String,

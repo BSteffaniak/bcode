@@ -760,7 +760,7 @@ struct FileBuilder<'a> {
     removals: &'a [RemovedSince],
     /// The hunk being built has nothing new since the baseline (its file is marked).
     hunk_seen: bool,
-    /// Cards anchored at each line item, by local index (gutter mode only).
+    /// Cards anchored at each line item, by local index.
     gutter: BTreeMap<u32, Vec<GutterEntry>>,
 }
 
@@ -848,8 +848,8 @@ impl FileBuilder<'_> {
         }
     }
 
-    /// Emit the annotations anchored at `(side, line)`, the line item at local index `at`. In
-    /// gutter mode every card there is listed on the line, and only the shown ones are emitted.
+    /// Emit the annotations anchored at `(side, line)`, the line item at local index `at`. Every
+    /// card there is listed on the line, and only the shown ones are emitted.
     fn after_line(
         &mut self,
         side: ReviewLineSide,

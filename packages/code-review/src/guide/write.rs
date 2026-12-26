@@ -435,8 +435,8 @@ pub fn inline_citations(op: &GuideOp) -> Vec<CitationRequest> {
     out
 }
 
-/// Citation ids `ops` name as existing citations (ids in citation lists and findings, and
-/// body tokens), in first-use order.
+/// Citation ids the `put_section` and `add_expansion` operations of `ops` name as existing
+/// citations (ids in citation lists and findings, and body tokens), in first-use order.
 #[must_use]
 pub fn named_citation_ids(ops: &[GuideOp]) -> Vec<String> {
     fn of_section(

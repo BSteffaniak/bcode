@@ -139,7 +139,7 @@ pub struct GuideConfig {
     pub single_max_files: usize,
     /// Changed lines a single agent writes a guide for at most.
     pub single_max_lines: u64,
-    /// Child agents of one fan-out at most.
+    /// Areas of a fan-out at most; a fan-out by stack layer has one child per layer instead.
     pub max_children: usize,
     /// Child agents running at once at most; `None` (the default) starts every child at once,
     /// since writing is bound by the model provider, which signals when it is overloaded (the
@@ -170,7 +170,7 @@ pub struct GuideConfig {
     pub notes: Option<String>,
     /// The default template.
     pub template: String,
-    /// Section keys every guide requires; the template's when absent.
+    /// Section keys the built-in `default` template requires; its own when absent.
     pub required_sections: Option<Vec<String>>,
     /// Configured templates, by name.
     pub templates: BTreeMap<String, TemplateConfig>,

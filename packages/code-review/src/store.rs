@@ -258,7 +258,7 @@ store_operations! {
     list_layer_looks(&bcode_code_review_models::ListLayerLooksRequest)
         -> bcode_code_review_models::ListLayerLooksResponse
         => list_layer_looks_for_request;
-    /// Workspaces of a repository, newest first.
+    /// Workspaces of a repository, most recently updated first.
     list_workspaces(&ListReviewWorkspacesRequest) -> ListReviewWorkspacesResponse
         => list_review_workspaces_for_request;
     /// Create and persist a workspace.
@@ -466,7 +466,7 @@ pub fn create_review(request: &CreateReviewRequest) -> Result<ReviewSummary, Sto
     create_review_summary(request)
 }
 
-/// Read a bounded range of one repository file.
+/// Read one repository file.
 ///
 /// The path check is lexical only: a symbolic link is followed, even out of the repository.
 ///

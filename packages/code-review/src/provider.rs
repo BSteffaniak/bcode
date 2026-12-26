@@ -654,7 +654,7 @@ pub fn resolve_request_with_providers(
     }
 }
 
-/// The open pull requests of `repository` (detected from the remotes when `None`) through
+/// Recent open pull requests of `repository` (detected from the remotes when `None`) through
 /// `route`: review requested from me first, then most recently updated. `registry` notes them.
 ///
 /// # Errors

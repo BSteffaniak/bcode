@@ -172,7 +172,7 @@ pub struct SourceHeaderItem {
     pub part: Option<u32>,
     /// Source label (and part label for multi-part sources).
     pub label: String,
-    /// Stack layer this source reviews, when it is a stack layer.
+    /// Stack layer this source reviews, or the top one when it reviews a whole stack.
     pub layer: Option<StackLayerLabel>,
     /// Number of files in the group.
     pub file_count: usize,
@@ -284,7 +284,7 @@ pub struct FileDetailsItem {
     pub layers: Vec<LayerNumber>,
     /// Threads anchored in this file.
     pub thread_count: usize,
-    /// Lines of the file's new side, when known.
+    /// Lines of the file's new side (old side for a deleted file), when known.
     pub line_count: Option<u32>,
     /// Hunks of the file's diff, once its content is resident.
     pub hunks: Option<u32>,

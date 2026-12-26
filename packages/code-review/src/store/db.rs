@@ -1675,7 +1675,7 @@ pub fn code_review_migrations() -> CodeMigrationSource<'static> {
     source
 }
 
-/// Migrations from 016 on, in order.
+/// Migrations from 017 on, in order.
 fn add_later_migrations(source: &mut CodeMigrationSource<'static>) {
     source.add_migration(workspace_presentation_state_column_migration());
     source.add_migration(workspace_state_columns_migration());
