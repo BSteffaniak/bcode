@@ -893,3 +893,233 @@ fn updates_do_not_wait_for_what_is_ignored_but_tracked() {
         assert_eq!(asked.exists(), source == SourceKind::Pruned, "{source:?}");
     }
 }
+
+/// Two commits in `dir`'s history, `file` with one line, ready to become a submodule.
+fn library(dir: &Path) {
+    std::fs::create_dir(dir).unwrap();
+    git(dir, &["init", "--quiet", "--initial-branch", "main"]);
+    std::fs::write(dir.join("lib.txt"), "1\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "*.log\nbuild/\n").unwrap();
+    std::fs::create_dir(dir.join("build")).unwrap();
+    std::fs::write(dir.join("build/kept.o"), "1\n").unwrap();
+    git(dir, &["add", "-f", "."]);
+    commit(dir, "library");
+}
+
+fn commit(dir: &Path, message: &str) {
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            message,
+        ],
+    );
+}
+
+/// What git says about a submodule: another commit, changed files, untracked files.
+fn submodule(live: &Live, path: &str) -> Option<(bool, bool, bool)> {
+    live.entry(path).map(|entry| {
+        let changes = entry.submodule_changes;
+        (changes.commit, changes.modified, changes.untracked)
+    })
+}
+
+/// Git tells of a submodule as a whole: edits, staging and commits inside change what it says
+/// of the submodule's path, wherever the submodule's git directory is, and whatever rules of
+/// the repository around it match.
+#[test]
+fn changes_inside_submodules_are_followed() {
+    for source in SOURCES {
+        for absorbed in [true, false] {
+            let context = format!("{source:?}, absorbed: {absorbed}");
+            let repo = repository();
+            let path = repo.path();
+            let library_dir = tempfile::tempdir().unwrap();
+            let upstream = library_dir.path().join("lib");
+            library(&upstream);
+            // Rules of the outer repository do not apply inside.
+            std::fs::write(path.join(".gitignore"), "vendor/\n*.txt\n").unwrap();
+            let sub = "vendor/objects";
+            let dir = path.join(sub);
+            if absorbed {
+                git(
+                    path,
+                    &[
+                        "-c",
+                        "protocol.file.allow=always",
+                        "submodule",
+                        "--quiet",
+                        "add",
+                        "-f",
+                        upstream.to_str().unwrap(),
+                        sub,
+                    ],
+                );
+                assert!(dir.join(".git").is_file());
+            } else {
+                std::fs::create_dir(path.join("vendor")).unwrap();
+                git(path, &["clone", "--quiet", upstream.to_str().unwrap(), sub]);
+                git(path, &["add", "-f", sub]);
+            }
+            git(path, &["add", "-f", ".gitignore"]);
+            git(path, &["commit", "--quiet", "-m", "submodule"]);
+            let mut live = Live::start(path, counting(), source);
+            assert_eq!(submodule(&live, sub), None, "{context}");
+            live.quiet(Duration::from_millis(300));
+
+            std::fs::write(dir.join("lib.txt"), "1\n2\n").unwrap();
+            live.wait(&format!("the edit ({context})"), |live| {
+                submodule(live, sub) == Some((false, true, false))
+            });
+            git(&dir, &["checkout", "--quiet", "lib.txt"]);
+            live.wait(&format!("the edit undone ({context})"), |live| {
+                submodule(live, sub).is_none()
+            });
+            std::fs::write(dir.join("build/kept.o"), "2\n").unwrap();
+            live.wait(
+                &format!("the ignored but tracked file ({context})"),
+                |live| submodule(live, sub) == Some((false, true, false)),
+            );
+            git(&dir, &["add", "-u"]);
+            commit(&dir, "inside");
+            live.wait(&format!("the commit ({context})"), |live| {
+                submodule(live, sub) == Some((true, false, false))
+            });
+            // Moves the branch alone, neither the index nor `HEAD`.
+            git(&dir, &["update-ref", "refs/heads/main", "HEAD~1"]);
+            live.wait(&format!("the branch moved back ({context})"), |live| {
+                submodule(live, sub) == Some((false, true, false))
+            });
+            git(&dir, &["reset", "--quiet", "--hard"]);
+            live.wait(&format!("the reset ({context})"), |live| {
+                submodule(live, sub).is_none()
+            });
+            live.quiet(Duration::from_millis(300));
+
+            let checks = live.stats.path_checks;
+            std::fs::write(dir.join("noise.log"), "x\n").unwrap();
+            std::fs::write(dir.join("build/noise.o"), "x\n").unwrap();
+            assert_eq!(live.quiet(Duration::from_millis(300)), 0, "{context}");
+            std::fs::write(path.join("a.txt"), "2\n").unwrap();
+            live.wait("the edit outside", |live| live.entry("a.txt").is_some());
+            assert_eq!(live.stats.path_checks, checks + 1, "{context}");
+            assert_eq!(live.stats.full_scans, 1, "{context}");
+        }
+    }
+}
+
+/// A submodule in a linked worktree has its git directory with that worktree's.
+#[test]
+fn commits_in_a_linked_worktrees_submodule_are_followed() {
+    for source in SOURCES {
+        let repo = repository();
+        let library_dir = tempfile::tempdir().unwrap();
+        let upstream = library_dir.path().join("lib");
+        library(&upstream);
+        let allow = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
+        let run = |dir: &Path, args: &[&str]| git(dir, &[&allow[..], args].concat());
+        run(repo.path(), &["add", upstream.to_str().unwrap(), "sub"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "submodule"]);
+        let linked = library_dir.path().join("linked");
+        git(
+            repo.path(),
+            &["worktree", "add", "--quiet", linked.to_str().unwrap()],
+        );
+        let mut live = Live::start(&linked, counting(), source);
+
+        // Checked out only while the session runs.
+        run(&linked, &["update", "--init"]);
+        live.quiet(Duration::from_millis(500));
+        commit(&linked.join("sub"), "inside");
+        live.wait(&format!("the commit ({source:?})"), |live| {
+            submodule(live, "sub") == Some((true, false, false))
+        });
+    }
+}
+
+/// Git may fail for a moment. What changed until then shows up once it works again.
+#[test]
+fn changes_during_a_failure_of_git_are_not_lost() {
+    for source in SOURCES {
+        let repo = repository();
+        let mut live = Live::start(repo.path(), counting(), source);
+        let config = repo.path().join(".git/config");
+        let working = std::fs::read(&config).unwrap();
+
+        std::fs::write(&config, "[broken").unwrap();
+        std::fs::write(repo.path().join("meanwhile.txt"), "new\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while live
+            .updates
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("git's failure is told")
+            .errors
+            .is_empty()
+        {}
+        std::fs::write(&config, working).unwrap();
+        // Another failed round may still be on its way.
+        while live.entry("meanwhile.txt").is_none() {
+            let mut update = live
+                .updates
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("the change shows up ({source:?})"));
+            update.errors.clear();
+            live.take(update);
+        }
+    }
+}
+
+/// Changes while git keeps failing do not each start a scan that fails as well, and the status
+/// is right again after git works, without any change from then on.
+#[test]
+fn a_lasting_failure_of_git_is_retried_at_intervals() {
+    for source in SOURCES {
+        let repo = repository();
+        let mut live = Live::start(repo.path(), counting(), source);
+        // Not watched, so nothing tells when git works again.
+        let away = tempfile::tempdir().unwrap();
+        let included = away.path().join("config");
+        std::fs::write(&included, "").unwrap();
+        git(
+            repo.path(),
+            &["config", "include.path", included.to_str().unwrap()],
+        );
+        live.quiet(Duration::from_millis(300));
+        let before = live.stats.full_scans;
+
+        std::fs::write(&included, "[broken").unwrap();
+        let mut failures = 0;
+        for number in 0..60 {
+            std::fs::write(repo.path().join(format!("{number}.txt")), "new\n").unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            for mut update in live.updates.try_iter().collect::<Vec<_>>() {
+                failures += usize::from(!update.errors.is_empty());
+                update.errors.clear();
+                live.take(update);
+            }
+        }
+        let scans = live.stats.full_scans - before;
+        assert!(failures > 0, "git's failure is told ({source:?})");
+        assert!(scans <= 6, "{scans} scans ({source:?})");
+
+        std::fs::write(&included, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while live.entry("59.txt").is_none() {
+            let mut update = live
+                .updates
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("the changes show up ({source:?})"));
+            update.errors.clear();
+            live.take(update);
+        }
+    }
+}

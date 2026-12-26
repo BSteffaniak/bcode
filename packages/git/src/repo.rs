@@ -37,6 +37,15 @@ pub enum StatusScope<'a> {
     Header,
 }
 
+/// What the index holds at a path (see [`Repository::index_entries`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexEntry {
+    /// Stands for the mode, object and stage (all stages of a conflicted path together).
+    pub fingerprint: u64,
+    /// The path is a submodule.
+    pub submodule: bool,
+}
+
 /// Which changes [`Repository::numstat_scoped`] counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountTarget {
@@ -433,18 +442,17 @@ impl Repository {
         Ok(parse::parse_numstat(&output))
     }
 
-    /// Index entries by path, each as a fingerprint of its mode, object and stage (all
-    /// stages of a conflicted path together), limited to `paths` when given (matched
-    /// literally, directories covering everything beneath them; an empty list does not limit).
+    /// Index entries by path, limited to `paths` when given (matched literally, directories
+    /// covering everything beneath them; an empty list does not limit).
     /// Stat data is left out, so rewrites of the index that only refresh it change no
     /// fingerprint.
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
-    pub fn index_fingerprints(
+    pub fn index_entries(
         &self,
         paths: Option<&[String]>,
-    ) -> Result<BTreeMap<String, u64>, GitError> {
+    ) -> Result<BTreeMap<String, IndexEntry>, GitError> {
         use std::hash::{Hash, Hasher};
         let mut args = vec![LITERAL_PATHS, "ls-files", "--stage", "-z"];
         if let Some(paths) = paths {
@@ -452,32 +460,39 @@ impl Repository {
             args.extend(paths.iter().map(String::as_str));
         }
         let output = self.runner.read(args)?;
-        let mut entries: BTreeMap<String, u64> = BTreeMap::new();
+        let mut entries: BTreeMap<String, IndexEntry> = BTreeMap::new();
         for record in output.split('\0').filter(|record| !record.is_empty()) {
             let Some((entry, path)) = record.split_once('\t') else {
                 continue;
             };
             let mut hasher = std::hash::DefaultHasher::new();
             entry.hash(&mut hasher);
-            let fingerprint = entries.entry(path.to_owned()).or_default();
-            *fingerprint = fingerprint.rotate_left(17) ^ hasher.finish();
+            let known = entries.entry(path.to_owned()).or_default();
+            known.fingerprint = known.fingerprint.rotate_left(17) ^ hasher.finish();
+            known.submodule |= entry.starts_with("160000 ");
         }
         Ok(entries)
     }
 
     /// Paths in the index that git's ignore rules match, as after `git add -f`: git follows
-    /// them all the same.
+    /// them all the same. With `submodule`, those in the index of the submodule checked out
+    /// at that path, relative to it.
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
-    pub fn ignored_index_paths(&self) -> Result<Vec<String>, GitError> {
-        let output = self.runner.read([
+    pub fn ignored_index_paths(&self, submodule: Option<&str>) -> Result<Vec<String>, GitError> {
+        let mut args = Vec::new();
+        if let Some(submodule) = submodule {
+            args.extend(["-C", submodule]);
+        }
+        args.extend([
             "ls-files",
             "--cached",
             "--ignored",
             "--exclude-standard",
             "-z",
-        ])?;
+        ]);
+        let output = self.runner.read(args)?;
         Ok(output
             .split('\0')
             .filter(|path| !path.is_empty())

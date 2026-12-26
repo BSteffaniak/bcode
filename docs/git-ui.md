@@ -44,6 +44,7 @@ of change runs only the git queries it needs:
 |---|---|
 | A file in the worktree | `git status` and `git diff --numstat` limited to the changed paths (bursts are widened to their directories); untracked files are recounted only when their size or modification time changed. |
 | A path git ignores | Nothing: the repository's ignore rules filter events before git runs. A tracked path that matches a rule (`git add -f`) counts as a file in the worktree. |
+| Inside a submodule: a file, its index, a commit or checkout | `git status` limited to the submodule, which git tells of as a whole. Its own ignore rules apply inside. |
 | The index (`git add`, `git restore --staged`, …) | `git ls-files --stage`, compared with the last reading, then the paths whose entries changed. Rewrites that only refresh stat data cost that one read. |
 | `HEAD` or a branch (commit, checkout, reset) | The paths the old and new commits differ in, then those paths. |
 | Upstream refs (`fetch`) | The branch header alone. |

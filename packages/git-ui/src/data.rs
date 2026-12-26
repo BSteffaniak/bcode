@@ -1300,6 +1300,7 @@ mod tests {
                     index: ChangeKind::Modified,
                     worktree: ChangeKind::Unmodified,
                     submodule: false,
+                    submodule_changes: bcode_git::models::SubmoduleChanges::default(),
                 })
                 .collect(),
         }
