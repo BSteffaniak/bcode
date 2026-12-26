@@ -21,8 +21,9 @@
 //!   rehydrates with bounded history reads (`Window(LiveState)` or `Window(Tail)`); a gap is
 //!   never papered over.
 //! * Start: a poll without a cursor returns [`Continuity::Start`] and the current cursor at
-//!   once. Subscribing before the initial tail read leaves no gap: every input after the
-//!   cursor is delivered and earlier ones are in the tail.
+//!   once. Subscribing before the initial tail read leaves no gap in durable events: every
+//!   input after the cursor is delivered and earlier durable ones are in the tail. Earlier
+//!   live-only inputs are not delivered.
 //!
 //! Long-poll rather than server-sent events: `HyperChad`'s SSE endpoint broadcasts renderer
 //! events to renderer subscribers by scope, without per-subscriber cursors or replay, and its
