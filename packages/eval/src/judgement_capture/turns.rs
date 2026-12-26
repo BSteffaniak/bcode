@@ -18,10 +18,12 @@ pub struct NormalTurnRequest {
     /// Existing isolated session in the selected subject/state context.
     pub session_id: SessionId,
     /// Synthetic task input, never copied to capture output; normal user-message persistence applies.
+    /// Nonempty, at most 8192 bytes.
     pub prompt: String,
     /// Immutable execution options, including ordinary model identity/allowlist/turn budget.
     pub admission: TurnAdmissionMetadata,
     /// Preregistered maximum events; excess is explicit infrastructure failure, not silent truncation.
+    /// In 1..=4096.
     pub max_events: usize,
     /// Session classification dimension, when that feature is selected.
     pub categorization_dimension: super::CategorizationDimension,

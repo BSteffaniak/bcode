@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Real producer service algorithms, distinct from normal automatic turn triggers.
+///
+/// An `input` over 16 KiB when serialized ends the capture as
+/// [`CaptureStatus::PublicOperationFailed`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "service", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServiceConsumer {

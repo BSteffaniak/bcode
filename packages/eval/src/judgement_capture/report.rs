@@ -8,7 +8,7 @@ use crate::judgement_benchmark::{BenchmarkPlan, BenchmarkReport, compare_benchma
 /// stay explicit gaps rather than qualifying observations.
 ///
 /// # Errors
-/// Rejects an oversized capture set or an invalid benchmark plan.
+/// Returns the same errors as [`compare_captures`].
 pub fn compare_captures_quality_only(
     plan: &BenchmarkPlan,
     captures: &[ConsumerCapture],
@@ -29,7 +29,8 @@ pub fn compare_captures_quality_only(
 /// Returns the shared report and promotion gaps; missing arms remain scheduled denominators.
 ///
 /// # Errors
-/// Rejects an oversized capture set or an invalid shared benchmark plan.
+/// Rejects more than 4096 captures, an invalid shared benchmark plan, or a promotable capture
+/// naming an unknown task or unscheduled repetition.
 pub fn compare_captures(
     plan: &BenchmarkPlan,
     captures: &[ConsumerCapture],

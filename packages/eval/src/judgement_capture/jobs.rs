@@ -89,7 +89,8 @@ pub struct CaptureComparison {
 /// Execute a bounded offline comparison with no daemon, database or model access.
 ///
 /// # Errors
-/// Rejects future versions, unknown fields, oversized inputs and invalid preregistered plans.
+/// Rejects future versions, unknown fields, inputs over 8 MiB, invalid preregistered plans and
+/// the capture sets that [`compare_captures`] rejects.
 pub fn compare_capture_job(bytes: &[u8]) -> Result<CaptureComparison, String> {
     if bytes.len() > 8 * 1024 * 1024 {
         return Err("comparison job exceeds bound".into());

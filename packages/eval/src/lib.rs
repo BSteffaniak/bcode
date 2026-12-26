@@ -151,7 +151,8 @@ pub struct EvalRunOptions {
     pub suite_path: PathBuf,
     /// Output root. Defaults to `target/bcode-evals/runs`.
     pub output_root: PathBuf,
-    /// Optional explicit run id.
+    /// Optional explicit run id. Reusing one writes into the earlier run's directory, including
+    /// its workspaces.
     pub run_id: Option<String>,
 }
 
@@ -2613,7 +2614,8 @@ fn run_judge(
 /// Options for starting an eval improvement campaign.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalImprovementStartOptions {
-    /// Output root for campaign directories.
+    /// Output root for campaign directories. Use an absolute path: with a relative one, later
+    /// loads of the campaign look for its generations in the wrong directory.
     pub output_root: PathBuf,
     /// Optional explicit campaign id.
     pub campaign_id: Option<String>,
@@ -3170,6 +3172,8 @@ fn write_json_pretty(path: impl AsRef<Path>, value: &impl Serialize) -> Result<(
 
 /// Create a useful eval suite skeleton on disk.
 ///
+/// `name` is inserted into the TOML unescaped, so quotes or backslashes can corrupt the suite.
+///
 /// # Errors
 ///
 /// Returns an error when the id is invalid, `suite.toml` already exists, or writing fails. Other
@@ -3283,6 +3287,8 @@ fn normalize_patch_for_bless(value: &str) -> String {
 
 /// List model-callable tools exposed by loaded tool-provider plugins.
 ///
+/// Starts the daemon if needed.
+///
 /// # Errors
 ///
 /// Returns an error when the daemon or a tool provider rejects the request.
@@ -3330,6 +3336,8 @@ pub fn list_loaded_tools() -> Result<Vec<bcode_tool::ToolDefinition>, EvalError>
 }
 
 /// Export a session history as replay JSONL.
+///
+/// Starts the daemon if needed.
 ///
 /// # Errors
 ///
@@ -3387,6 +3395,8 @@ pub fn export_session_replay(
 
 /// Discover suite manifests below a root directory.
 ///
+/// A root that does not exist yields an empty list.
+///
 /// # Errors
 ///
 /// Returns an error when directory traversal fails.
@@ -3416,6 +3426,8 @@ fn collect_suites(path: &Path, suites: &mut Vec<PathBuf>) -> Result<(), EvalErro
 }
 
 /// Add a case fixture skeleton to a suite directory.
+///
+/// `case_name` is inserted into `suite.toml` unescaped, so quotes or backslashes can corrupt it.
 ///
 /// # Errors
 ///
@@ -3701,7 +3713,10 @@ pub fn write_comparison_report(
     write_json(output, report)
 }
 
-/// Create or update a suite baseline sidecar.
+/// Create or update a suite baseline sidecar, `<output_root>/baselines/<suite_id>.json`.
+///
+/// `run_path` is stored as given, so a relative one resolves against the working directory of a
+/// later [`regression_report`].
 ///
 /// # Errors
 ///
@@ -3722,7 +3737,10 @@ pub fn set_baseline(
     Ok(baseline)
 }
 
-/// Report regressions for a candidate run against a baseline file/run.
+/// Report regressions for a candidate run against a baseline.
+///
+/// `baseline_path` is a baseline sidecar or a run's `summary.json`, not a run directory. Candidate
+/// variants absent from the baseline are not checked.
 ///
 /// # Errors
 ///

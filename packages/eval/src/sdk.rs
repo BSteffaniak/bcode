@@ -666,7 +666,8 @@ impl SdkEvaluator {
     ///
     /// The fingerprint excludes `run_id` and criterion results. It hashes schema version,
     /// evaluator configuration and the complete ordered provenance and subjects, so rerunning
-    /// identical inputs under another run ID produces the same fingerprint.
+    /// identical inputs under another run ID produces the same fingerprint. A run without cases
+    /// has `passed = true` and overall score zero.
     ///
     /// # Errors
     ///
@@ -763,7 +764,7 @@ fn sdk_eval_fingerprint(
     Ok(hex::encode(Sha256::digest(encoded)))
 }
 
-/// Atomically persist one SDK evaluation run in a directory.
+/// Atomically persist one SDK evaluation run in a directory, replacing any run already there.
 ///
 /// # Errors
 ///

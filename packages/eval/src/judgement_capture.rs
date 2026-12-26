@@ -356,7 +356,8 @@ pub struct CaptureRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConsumerRequest {
-    /// Observes actual automatic consumers downstream of one admitted normal turn.
+    /// Observes actual automatic consumers downstream of one admitted normal turn. Not supported
+    /// for [`Feature::EvalCategorization`].
     NormalTurn { request: Box<NormalTurnRequest> },
     /// Executes a real producer algorithm through bounded public plugin routing.
     Service { consumer: ServiceConsumer },
@@ -443,8 +444,8 @@ pub struct ConsumerCapture {
 /// Capture a real bounded operation on a caller-selected client. Does not start a service itself.
 ///
 /// The caller must supply a require-running, exact-artifact/state client and enact treatment
-/// through ordinary configuration boundaries before this call. Live work requires `allow_live`.
-/// Dropping a timed-out future does not imply daemon-side cancellation or absence of effects.
+/// through ordinary configuration boundaries before this call. Live work requires `allow_live`,
+/// which is checked only when `request.source` is [`EvidenceSource::LiveConsumer`]. Dropping a timed-out future does not imply daemon-side cancellation or absence of effects.
 ///
 /// # Errors
 /// Returns a normalized static error for invalid/oversized input, unauthorized live capture or an
