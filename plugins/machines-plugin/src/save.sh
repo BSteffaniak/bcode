@@ -1,6 +1,7 @@
 # Saves what this machine has that is nowhere else: the work in Git checkouts, and sessions. It goes
 # to links that this machine can only write to: the first one for that, the second one for which
-# sessions are in use. "save once" or "save loop".
+# sessions are in use. "save once" or "save loop". Prints "unsaved PATH" for each checkout of which not
+# everything could be saved.
 set -u
 d=$(cd "$(dirname "$0")" && pwd -P) || exit 1
 cd && home=$(pwd -P) || exit 1
@@ -12,6 +13,13 @@ export GIT_COMMITTER_NAME=work GIT_COMMITTER_EMAIL=work@localhost GIT_COMMITTER_
 
 forget_refs() {
     git for-each-ref --format='delete %(refname)' refs/bcode/ | git update-ref --stdin
+}
+
+# Tell that not all of the checkout $1 could be saved, here and on the machine that goes on.
+unsaved() {
+    ! grep -qxF -e "$1" "$new/unsaved" 2>/dev/null || return 0
+    echo "unsaved $1"
+    printf '%s\n' "$1" >>"$new/unsaved"
 }
 
 # Describe the checkout $1 in the directory $2: where it is from, and a bundle of what no remote has.
@@ -30,7 +38,11 @@ checkout() {
     [ ! -f "$own/index" ] || cp -p "$own/index" "$GIT_INDEX_FILE" || return 1
     # There is no such tree in the middle of a conflict.
     staged=$(git write-tree 2>/dev/null) || staged=
-    git add -A . 2>/dev/null || return 1
+    # Files that cannot be read do not keep the others from being saved. A directory is no failure.
+    if ! LC_ALL=C git add -A --ignore-errors . 2>"$d/problems" ||
+        grep -q '^warning: could not open directory' "$d/problems"; then
+        unsaved "$1"
+    fi
     all=$(git write-tree) || return 1
     unset GIT_INDEX_FILE
     staged=$(git commit-tree "${staged:-$all}" ${head:+-p "$head"} -m staged </dev/null) || return 1
@@ -104,7 +116,7 @@ save() {
     while IFS= read -r at; do
         number=$((number + 1))
         (checkout "$at" "$new/checkouts/$number") </dev/null || {
-            echo "could not save $at"
+            unsaved "$at"
             rm -rf "$new/checkouts/$number"
         }
     done <"$d/found"
@@ -143,7 +155,7 @@ alone() {
     done
     (save)
     result=$?
-    rm -rf "$d/busy" "$d/new" "$d/work.tar.gz" "$d/index" "$d/found"
+    rm -rf "$d/busy" "$d/new" "$d/work.tar.gz" "$d/index" "$d/found" "$d/problems"
     return $result
 }
 

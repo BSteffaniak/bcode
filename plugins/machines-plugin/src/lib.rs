@@ -27,6 +27,7 @@ mod overview;
 mod packs;
 mod providers;
 mod record;
+mod rest;
 mod run;
 mod service;
 mod setup;

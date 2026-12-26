@@ -1,0 +1,489 @@
+use super::*;
+use crate::{
+    cli::{Task, give_task},
+    config::AgentConfig,
+    find::tests::{Fake, Fakes, machine},
+    work::Work,
+};
+use bcode_session_models::SessionId;
+use std::{os::unix::fs::PermissionsExt as _, path::Path};
+
+const NOW: u64 = 1_800_000_000;
+const HOUR: u64 = 60 * 60;
+const NOTHING: [&str; 0] = [];
+const WAITS: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a10";
+const OTHER: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a11";
+
+/// Stands in for a machine's Bcode, which tells what the files `states` and `limits` say.
+const BCODE: &str = r#"#!/bin/sh
+echo "$*" >>"$HOME/asked"
+case "$1 $2" in
+"session list")
+    while read -r id state parent; do
+        if [ -n "$parent" ]; then parent="\"$parent\""; else parent=null; fi
+        printf '{"parent_id":%s,"id":"%s","updated_at_ms":1}\n' "$parent" "$id"
+    done <"$HOME/states" ;;
+"session activity")
+    sed -n "s/^$3 \([a-z_]*\).*/$3\t[\"\1\"]/p" "$HOME/states"
+    [ "${4:-}" = --children ] || exit 0
+    # One on each page.
+    sed -n "s/^\([^ ]*\) \([a-z_]*\) $3$/\1 \2/p" "$HOME/states" | sort >"$HOME/children"
+    [ -z "${8:-}" ] || sed -i "0,/^$8 /d" "$HOME/children"
+    read -r id state <"$HOME/children" || exit 0
+    printf '%s\t["%s"]\n' "$id" "$state"
+    if [ "$(wc -l <"$HOME/children")" -gt 1 ]; then next=$id; else next=none; fi
+    echo "coverage=\"complete\" next_after=$next observed_at_ms=1" ;;
+"session limits") cat "$HOME/limits" ;;
+"session start")
+    # The agent takes its time.
+    touch "$HOME/starting"
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [ ! -e "$HOME/started" ] || break
+        sleep 0.5
+    done
+    echo '{"session_id":"6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a19"}' ;;
+esac
+"#;
+
+/// The home directory of a machine, and what this computer remembers.
+struct There {
+    directory: tempfile::TempDir,
+}
+
+impl There {
+    fn new() -> Self {
+        let there = Self {
+            directory: tempfile::tempdir().expect("directory"),
+        };
+        std::fs::create_dir(there.home().join("bin")).expect("bin");
+        there.program("bin/bcode", BCODE);
+        there.program("bin/ps", "#!/bin/sh\ncat \"$HOME/programs\"\n");
+        // Whatever the login shell of this computer sets, only these are found.
+        there.program(
+            "shell",
+            "#!/bin/sh\nPATH=\"$HOME/bin:$PATH\"\nexport PATH\nexec sh -c \"$2\"\n",
+        );
+        there.program(
+            ".local/state/bcode/work/save",
+            "#!/bin/sh\necho saved >>\"$HOME/asked\"\ncat \"$HOME/unsaved\"\n",
+        );
+        there.write("programs", "?\n");
+        there.write("unsaved", "");
+        there.waits_until(Some(NOW + HOUR));
+        record::use_directory(there.home().join("records"));
+        there
+    }
+
+    fn home(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.home().join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, text).expect("written");
+    }
+
+    fn program(&self, name: &str, text: &str) {
+        self.write(name, text);
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(self.home().join(name), mode).expect("mode");
+    }
+
+    /// One session waits for a limit that is reset at this time.
+    fn waits_until(&self, until: Option<u64>) {
+        let at = until.map_or_else(|| "null".to_owned(), |until| format!("{until}000"));
+        self.write("states", &format!("{WAITS} limit_wait\n{OTHER} idle\n"));
+        self.write(
+            "limits",
+            &format!(
+                r#"[{{"continues_at_ms":{},"limit":null,"resets_at_ms":{at},"session_id":"{WAITS}"}}]"#,
+                format_args!("{}000", until.unwrap_or(NOW + HOUR))
+            ),
+        );
+    }
+
+    /// What Bcode there was asked since the last time, apart from what it only tells.
+    fn asked(&self) -> Vec<String> {
+        let path = self.home().join("asked");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        text.lines()
+            .filter(|line| !line.starts_with("session "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn fakes(&self, disposable: bool) -> Fakes {
+        let home = self.home().display();
+        Fakes::new([(
+            "one",
+            Fake {
+                machines: vec![machine("a", "web")],
+                reach: vec![
+                    "-c".to_owned(),
+                    format!(
+                        "HOME='{home}' SHELL='{home}/shell'; export HOME SHELL; \
+                         unset XDG_STATE_HOME; eval \"$0\""
+                    ),
+                ],
+                disposable,
+                ..Fake::default()
+            },
+        )])
+    }
+}
+
+fn record() -> Record {
+    record::load("one", &machine("a", "web")).expect("record")
+}
+
+async fn look_at(fakes: &Fakes, now: u64) -> Vec<String> {
+    let (looked, asked) = look_with(fakes, &Settings::default(), now).await;
+    looked.expect("looked");
+    asked
+}
+
+async fn look_with(
+    fakes: &Fakes,
+    settings: &Settings,
+    now: u64,
+) -> (Result<(), String>, Vec<String>) {
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    fakes.asked();
+    let providers = fakes.providers();
+    let looked = look(&client, &providers, settings, "plugin.one", "a", now).await;
+    let mut asked = fakes.asked();
+    asked.retain(|asked| {
+        ["start", "stop", "delete"]
+            .iter()
+            .any(|does| asked.ends_with(does))
+    });
+    (looked, asked)
+}
+
+fn deleting() -> Settings {
+    Settings::of("delete_for_limits = true")
+}
+
+/// The record of a machine that saves its work.
+fn saving() -> Record {
+    Record {
+        work: Some(Work {
+            provider: "one".to_owned(),
+            machine: "a".to_owned(),
+            name: "web".to_owned(),
+            file: "work/one-a.tar.gz".to_owned(),
+            ends: NOW + 2 * HOUR,
+        }),
+        moves_on: true,
+        ..Record::default()
+    }
+}
+
+fn limited(until: u64) -> Limited {
+    Limited {
+        id: WAITS.parse::<SessionId>().expect("id"),
+        until,
+    }
+}
+
+#[test]
+fn only_a_machine_on_which_all_wait_for_long_rests() {
+    let waits = |untils: &[u64]| InUse {
+        limited: untils.iter().copied().map(limited).collect(),
+        ..InUse::default()
+    };
+    let until = |in_use: &InUse| rest_of(in_use, NOW).map(|resting| resting.until);
+    assert_eq!(
+        until(&waits(&[NOW + 2 * HOUR, NOW + HOUR])),
+        Some(NOW + HOUR)
+    );
+    assert_eq!(until(&InUse::default()), None);
+    assert_eq!(until(&waits(&[NOW + 60])), None, "not worth it");
+    assert_eq!(until(&waits(&[NOW + HOUR, 0])), None, "one is not known");
+    let id = limited(0).id;
+    let works = InUse {
+        working: vec![id],
+        ..waits(&[NOW + HOUR])
+    };
+    let shown = InUse {
+        shown: Some(id),
+        ..waits(&[NOW + HOUR])
+    };
+    assert_eq!((until(&works), until(&shown)), (None, None));
+    assert_eq!(until_reset(&waits(&[NOW]), NOW), None);
+}
+
+#[test]
+fn a_machine_is_looked_at_while_that_is_of_use() {
+    let mut record = Record {
+        plugin: Some("plugin.one".to_owned()),
+        may_rest_until: Some(NOW + HOUR),
+        ..Record::default()
+    };
+    assert!(is_watched(&record, NOW) && !is_watched(&record, NOW + HOUR));
+    assert_eq!(due(&record, None), 0);
+    assert_eq!(due(&record, Some(NOW)), NOW + LOOK);
+    record.resting = Some(Resting {
+        until: NOW + 5 * HOUR,
+        ..Resting::default()
+    });
+    assert_eq!(due(&record, Some(NOW)), NOW + 5 * HOUR);
+    assert!(is_watched(&record, NOW + 6 * HOUR), "it is started late");
+    assert!(!is_watched(&record, NOW + 5 * HOUR + LATE));
+    record.moving = Some(InUse::default());
+    assert!(!is_watched(&record, NOW), "its work moves on");
+}
+
+#[tokio::test]
+async fn a_machine_is_off_until_the_limit_is_reset() {
+    let there = There::new();
+    let fakes = there.fakes(false);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let web = machine("a", "web");
+    record::save(provider, &web, &Record::default()).expect("saved");
+    assert_eq!(note(&Settings::default(), provider, &web, NOW), Ok(true));
+
+    // Somebody uses it: a terminal there, or a program here.
+    there.write("programs", "?\npts/0\n");
+    assert_eq!(look_at(&fakes, NOW).await, NOTHING);
+    there.write("programs", "?\n");
+    let used = using("one", "a").expect("used");
+    assert_eq!(look_at(&fakes, NOW).await, NOTHING);
+    drop(used);
+    // An agent works, or nobody knows when the limit is reset.
+    there.write(
+        "states",
+        &format!("{WAITS} limit_wait\n{OTHER} permission_wait\n"),
+    );
+    assert_eq!(look_at(&fakes, NOW).await, NOTHING);
+    there.waits_until(None);
+    assert_eq!(look_at(&fakes, NOW).await, NOTHING);
+    assert_eq!(record().resting, None);
+
+    there.waits_until(Some(NOW + HOUR));
+    assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);
+    let resting = Resting {
+        until: NOW + HOUR,
+        sessions: vec![limited(NOW + HOUR)],
+        unconfirmed: false,
+    };
+    assert_eq!(record().resting, Some(resting));
+    assert_eq!(there.asked(), NOTHING, "Bcode there still waits");
+    assert_eq!(look_at(&fakes, NOW + HOUR - 1).await, NOTHING);
+
+    assert_eq!(look_at(&fakes, NOW + HOUR).await, ["plugin.one start"]);
+    assert_eq!(record().resting, None);
+    assert_eq!(there.asked().last().expect("asked"), "server start");
+
+    // One that the user stops stays off.
+    stays_off(provider, &web).expect("noted");
+    assert!(!is_watched(&record(), NOW));
+}
+
+#[tokio::test]
+async fn a_machine_that_was_started_meanwhile_is_left_running() {
+    let there = There::new();
+    let fakes = there.fakes(false);
+    let providers = fakes.providers();
+    let record = Record {
+        resting: Some(Resting {
+            until: NOW,
+            ..Resting::default()
+        }),
+        ..Record::default()
+    };
+    record::save(providers.all().await[0], &machine("a", "web"), &record).expect("saved");
+    assert_eq!(look_at(&fakes, NOW).await, NOTHING);
+    assert_eq!(self::record().resting, None);
+    assert_eq!(there.asked(), ["server start"]);
+}
+
+#[tokio::test]
+async fn a_machine_that_keeps_nothing_saves_its_work_until_the_reset() {
+    let there = There::new();
+    let fakes = there.fakes(true);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let web = machine("a", "web");
+    let settings = deleting();
+    // Its work would be lost.
+    let lost = Record {
+        moves_on: false,
+        ..saving()
+    };
+    record::save(provider, &web, &lost).expect("saved");
+    assert_eq!(note(&settings, provider, &web, NOW), Ok(false));
+    record::save(provider, &web, &saving()).expect("saved");
+    assert_eq!(note(&settings, provider, &web, NOW), Ok(true));
+    // Only when the user wants that.
+    assert_eq!(look_at(&fakes, NOW).await, NOTHING);
+    assert_eq!(note(&Settings::default(), provider, &web, NOW), Ok(false));
+
+    let (looked, asked) = look_with(&fakes, &settings, NOW).await;
+    assert_eq!(looked, Ok(()));
+    assert_eq!(asked, ["plugin.one delete"]);
+    assert_eq!(there.asked(), ["saved", "server stop", "saved"]);
+    let after = record();
+    let resting = after.resting.clone().expect("resting");
+    assert_eq!(resting.until, NOW + HOUR);
+    assert_eq!(after.moving.expect("moving").limited, resting.sessions);
+    // Until then nothing else happens.
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    carry::hand_over(&client, &providers, &settings, "one", "a", None, NOW + 1)
+        .await
+        .expect("waits");
+    let asked = fakes.asked();
+    assert!(!asked.iter().any(|asked| asked.ends_with("create")));
+}
+
+#[tokio::test]
+async fn a_machine_with_work_that_cannot_be_saved_is_not_deleted() {
+    let there = There::new();
+    let fakes = there.fakes(true);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    record::save(provider, &machine("a", "web"), &saving()).expect("saved");
+    there.write("unsaved", "unsaved web\nunsaved own work\n");
+
+    // While its agents wait for a usage limit: they still do.
+    let (looked, asked) = look_with(&fakes, &deleting(), NOW).await;
+    assert_eq!((looked, asked), (Ok(()), Vec::new()));
+    assert_eq!(there.asked(), ["saved"]);
+    let expected = Record {
+        name: Some("web".to_owned()),
+        plugin: Some("plugin.one".to_owned()),
+        unsaved: vec!["web".to_owned(), "own work".to_owned()],
+        ..saving()
+    };
+    assert_eq!(record(), expected);
+
+    // Shortly before it ends: agents go on until then, and the work moves on after it.
+    there.write("states", &format!("{WAITS} running\n"));
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let settings = Settings::default();
+    let hand_over = || carry::hand_over(&client, &providers, &settings, "one", "a", None, NOW);
+    let error = hand_over().await.expect_err("kept");
+    assert!(error.contains("web is not deleted"), "{error}");
+    assert_eq!(there.asked(), ["saved"]);
+    assert!(!fakes.asked().iter().any(|asked| asked.ends_with("delete")));
+    assert_eq!(record(), expected);
+
+    // Once everything can be saved it is as ever.
+    there.write("unsaved", "");
+    there.waits_until(Some(NOW + HOUR));
+    hand_over().await.expect("saved");
+    assert!(fakes.asked().iter().any(|asked| asked.ends_with("delete")));
+    assert_eq!(record().unsaved, NOTHING);
+}
+
+#[tokio::test]
+async fn a_machine_on_which_an_agent_of_another_works_runs_on() {
+    const CHILD: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a12";
+    const GRANDCHILD: &str = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a13";
+    let there = There::new();
+    let fakes = there.fakes(false);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    record::save(provider, &machine("a", "web"), &Record::default()).expect("saved");
+    let states = |child: &str, grandchild: &str| {
+        let text = format!(
+            "{WAITS} limit_wait\n{OTHER} idle {WAITS}\n{CHILD} {child} {WAITS}\n\
+             {GRANDCHILD} {grandchild} {CHILD}\n"
+        );
+        there.write("states", &text);
+    };
+    for (child, grandchild) in [("running", "idle"), ("idle", "input_wait")] {
+        states(child, grandchild);
+        assert_eq!(look_at(&fakes, NOW).await, NOTHING);
+    }
+    states("idle", "failed");
+    assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);
+}
+
+#[tokio::test]
+async fn a_machine_that_may_have_stopped_starts_again() {
+    for stopped in [true, false] {
+        let there = There::new();
+        let mut fakes = there.fakes(false);
+        fakes.plugins.get_mut("one").expect("fake").stops = Some(stopped);
+        let settings = Settings::default();
+        let web = machine("a", "web");
+        {
+            let providers = fakes.providers();
+            record::save(providers.all().await[0], &web, &Record::default()).expect("saved");
+        }
+        let (looked, _) = look_with(&fakes, &settings, NOW).await;
+        assert!(looked.is_err());
+        assert!(record().resting.is_some_and(|resting| resting.unconfirmed));
+        assert_eq!(due(&record(), Some(NOW)), NOW + LOOK);
+
+        // The next look tells.
+        fakes.plugins.get_mut("one").expect("fake").stops = None;
+        let again = if stopped {
+            &[][..]
+        } else {
+            &["plugin.one stop"]
+        };
+        assert_eq!(look_at(&fakes, NOW + LOOK).await, again);
+        let started = look_at(&fakes, NOW + HOUR).await;
+        assert_eq!(started, ["plugin.one start"]);
+        assert_eq!(record().resting, None);
+    }
+}
+
+#[tokio::test]
+async fn a_machine_that_gets_a_task_is_not_stopped() {
+    let there = There::new();
+    let fakes = there.fakes(false);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let web = machine("a", "web");
+    record::save(provider, &web, &Record::default()).expect("saved");
+    let settings = Settings::default();
+    let client = BcodeClient::default_endpoint_without_runtime_context();
+    let task = Task {
+        name: "web".to_owned(),
+        text: Some("Do it.".to_owned()),
+        file: None,
+        agent: AgentConfig::default(),
+    };
+    // Until its agent has the task, all sessions there wait for the limit.
+    let giver = give_task(&client, &providers, &settings, task);
+    let watcher = async {
+        while !there.home().join("starting").exists() {
+            tokio::time::sleep(MOMENT).await;
+        }
+        let stopped = look_at(&fakes, NOW).await;
+        there.write("started", "");
+        stopped
+    };
+    let (result, stopped) = tokio::join!(giver, watcher);
+    assert_eq!((result, stopped.as_slice()), (Ok(()), &[][..]));
+    assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);
+
+    // Whoever comes just after that is told, although it ran when it was looked up.
+    let late = keep_running(provider, &web).await;
+    assert_eq!(late.err().as_deref(), Some("web is stopped"));
+}
+
+#[tokio::test]
+async fn a_machine_that_would_lose_something_is_not_stopped_unasked() {
+    let there = There::new();
+    let mut fakes = there.fakes(false);
+    let fake = fakes.plugins.remove("one").expect("fake");
+    let mut fake = fake.offering(&[Ability::Stop, Ability::Start]);
+    fake.told(Ability::Stop).loses = Some("what is in memory".to_owned());
+    fakes.plugins.insert("one", fake);
+    {
+        let providers = fakes.providers();
+        let web = machine("a", "web");
+        record::save(providers.all().await[0], &web, &Record::default()).expect("saved");
+    }
+    assert_eq!(look_at(&fakes, NOW).await, NOTHING);
+    let fake = fakes.plugins.get_mut("one").expect("fake");
+    fake.told(Ability::Stop).loses = None;
+    assert_eq!(look_at(&fakes, NOW).await, ["plugin.one stop"]);
+}

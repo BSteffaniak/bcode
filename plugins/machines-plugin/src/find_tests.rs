@@ -42,6 +42,8 @@ pub struct Fake {
     pub meanwhile: Option<fn()>,
     /// It fails to declare anything.
     pub undeclared: bool,
+    /// Stopping fails, though the machine may have stopped.
+    pub stops: Option<bool>,
 }
 
 impl Fake {
@@ -267,7 +269,14 @@ impl Fakes {
                 let wanted: api::StopRequest = decode_service_message(body).expect("stop");
                 let id = &wanted.request.id;
                 let stopped = Some(MachineState::Stopped);
-                encode_service_message(&self.change(fake, id, &format!("stop {id}"), stopped))
+                if fake.stops == Some(false) {
+                    return ServiceResponse::error("failed", "no answer".to_owned());
+                }
+                let machine = self.change(fake, id, &format!("stop {id}"), stopped);
+                if fake.stops.is_some() {
+                    return ServiceResponse::error("failed", "no answer".to_owned());
+                }
+                encode_service_message(&machine)
             }
             "delete" => {
                 let wanted: api::DeleteRequest = decode_service_message(body).expect("delete");

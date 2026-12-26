@@ -4,7 +4,7 @@ use crate::{
     cli::printable,
     look::{self, At},
     providers::{Provider, Providers},
-    record,
+    record, rest, work,
 };
 use bcode_machine_models::{
     Ability, AgentState, AgentStatus, CheckoutStatus, MACHINE_STATUS_VERSION, Machine,
@@ -296,7 +296,14 @@ pub async fn look_at(one: One<'_, '_>, limit: Duration) -> MachineStatus {
     let fresh = if one.machine.state == MachineState::Running {
         look::look(one.provider, &one.machine, At::Everything, limit).await
     } else {
-        Err(format!("it is {}", one.provider.status(&one.machine)))
+        let state = one.provider.status(&one.machine);
+        Err(match rest::of(one.provider, &one.machine) {
+            Some(resting) => format!(
+                "it is {state} until {}, for a usage limit",
+                work::local_time(resting.until)
+            ),
+            None => format!("it is {state}"),
+        })
     };
     told_of(&one, fresh)
 }
@@ -822,6 +829,8 @@ struct Seen {
     agents: BTreeMap<SessionId, (AgentState, Option<String>, u64)>,
     /// Whether there was a look at it.
     looked: bool,
+    /// It was off for a usage limit when its provider was last asked, and starts again by itself.
+    rests: bool,
     /// The agent that did something last.
     newest: Option<AgentStatus>,
     /// Why the last look failed, or left open what its agents do.
@@ -925,6 +934,7 @@ impl Seen {
         };
         match state {
             MachineState::Starting => Prospect::Open,
+            _ if self.rests => Prospect::Open,
             MachineState::Running if self.problem.is_some() && self.uncertain >= most => {
                 Prospect::Unknown
             }
@@ -1145,6 +1155,17 @@ async fn look_again<'b, 'a>(
     mut seen: Seen,
     limit: Duration,
 ) -> (One<'b, 'a>, Seen, Vec<MachineEvent>) {
+    if rest::of(one.provider, &one.machine).is_some() {
+        seen.rests = true;
+        return (one, seen, Vec::new());
+    }
+    // It was started again, or somebody said that it stays off.
+    if seen.rests
+        && let Ok(Some(machine)) = one.provider.look_up(&one.machine.id).await
+    {
+        one.machine = machine;
+        seen.rests = false;
+    }
     if one.machine.state == MachineState::Running {
         match look::look(one.provider, &one.machine, At::Agents, limit).await {
             Ok(look) => {
@@ -1188,7 +1209,8 @@ async fn look_again<'b, 'a>(
         one.machine.state,
         MachineState::Stopped | MachineState::Failed
     );
-    let events = if ended && seen.works() {
+    seen.rests = rest::of(one.provider, &one.machine).is_some();
+    let events = if ended && seen.works() && !seen.rests {
         let problem = format!("it is {state}, and its agent had not finished");
         vec![event_on(&one, None, Some(problem))]
     } else {

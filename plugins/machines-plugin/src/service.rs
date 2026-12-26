@@ -7,6 +7,7 @@ use crate::{
     ending::{self, Lost},
     find::find,
     providers::{Provider, Providers},
+    rest,
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
@@ -340,6 +341,8 @@ pub async fn act(
         ending::agree_to((&does, "done"), &[lost], options.yes)?;
     }
     let machine = machine.map(|(_, machine)| machine);
+    let _used =
+        (machine.as_ref()).and_then(|machine| rest::using(&provider.info.provider_id, &machine.id));
     let result = provider
         .act(ActionRequest {
             action: action.id.clone(),

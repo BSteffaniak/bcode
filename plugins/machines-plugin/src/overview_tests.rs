@@ -526,3 +526,50 @@ async fn whoever_watches_does_not_keep_a_machine_awake() {
     assert_eq!(looks("quiet"), 1);
     assert!(looks("busy") > 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_outlasts_a_machine_that_is_off_for_a_usage_limit() {
+    let fleet = Fleet::new(["web"]);
+    let begun = limited("Tabs", true);
+    let mut ends = finished("Tabs");
+    ends.glance.session_id = begun.glance.session_id;
+    ends.glance.work.last_activity_ms = Some(current_unix_timestamp_ms());
+    fleet.agents("web", &[begun]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let web = crate::find::tests::machine("web", "web");
+    let rests = record::Record {
+        resting: Some(rest::Resting {
+            until: crate::cli::now() + 60 * 60,
+            ..rest::Resting::default()
+        }),
+        ..record::Record::default()
+    };
+    record::save(provider, &web, &rests).expect("saved");
+    fakes.set("web", MachineState::Stopped);
+    let one = One {
+        provider,
+        machine: provider.get("web").await.expect("machine"),
+        named: true,
+    };
+    let problem = look_at(one, look::LIMIT).await.problem.expect("problem");
+    assert!(problem.contains("for a usage limit"), "{problem}");
+
+    let which = all();
+    let waited = wait_for(
+        &providers,
+        &which,
+        Some(after(Duration::from_secs(30))),
+        SOON,
+    );
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        fakes.set("web", MachineState::Running);
+        record::save(provider, &web, &record::Record::default()).expect("saved");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        fleet.agents("web", &[ends]);
+    };
+    let waited = join(waited, change).await.0.expect("waited");
+    assert_eq!(first(&waited), ("web", "finished"));
+}
