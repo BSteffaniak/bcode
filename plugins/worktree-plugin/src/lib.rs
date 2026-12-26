@@ -153,7 +153,7 @@ fn worktree_command_contributions() -> Vec<CommandContribution> {
         worktree_command(
             "command.work-tree.createSession",
             "Create Session Worktree",
-            "Create a worktree for the current session",
+            "Create a worktree and move the current session into it, or open a new session there",
         ),
         worktree_command(
             "command.work-tree.attach",
@@ -676,7 +676,7 @@ bcode_plugin_sdk::declared_plugin!(
 );
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
 
@@ -785,7 +785,7 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
-    fn committed_repository() -> tempfile::TempDir {
+    pub fn committed_repository() -> tempfile::TempDir {
         let repo = tempfile::tempdir().expect("repository directory");
         git(repo.path(), &["init", "--initial-branch", "main"]);
         git(repo.path(), &["config", "user.email", "bcode@example.test"]);

@@ -107,6 +107,7 @@ impl ForkSelectSurface {
             }),
             command_args,
             set_session_working_directory: None,
+            open_session: None,
         })
         .ok()
     }
