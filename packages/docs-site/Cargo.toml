@@ -1,6 +1,5 @@
 [package]
 authors     = { workspace = true }
-build       = "build.rs"
 categories  = ["web-programming"]
 description = "Bcode documentation website"
 edition     = { workspace = true }

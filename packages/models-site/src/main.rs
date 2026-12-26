@@ -17,10 +17,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if let Some(output_dir) = static_output_dir_from_args().as_deref() {
-        bcode_models_site::build_catalog_artifacts(output_dir, live_dir_from_env().as_deref())?;
-    }
-
     let runtime = switchy::unsync::runtime::Builder::new().build()?;
     let runtime = Arc::new(runtime);
     let app = bcode_models_site::init()
@@ -29,6 +25,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_runtime_handle(runtime.handle());
 
     bcode_models_site::build_app(app)?.run()?;
+
+    // `gen` clears its output directory first, so the artifacts can only follow it.
+    if let Some(output_dir) = static_output_dir_from_args() {
+        bcode_models_site::build_catalog_artifacts(
+            &output_dir,
+            bcode_models_site::live_dir_from_env().as_deref(),
+        )?;
+    }
 
     Ok(())
 }
@@ -39,6 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// afterwards and rejects anything else.
 fn static_output_dir_from_args() -> Option<std::path::PathBuf> {
     let mut args = std::env::args().skip(1);
+    if !std::env::args().skip(1).any(|arg| arg == "gen") {
+        return None;
+    }
     while let Some(arg) = args.next() {
         if arg == "--output" || arg == "-o" {
             return args.next().map(Into::into);
@@ -48,10 +55,4 @@ fn static_output_dir_from_args() -> Option<std::path::PathBuf> {
         }
     }
     None
-}
-
-fn live_dir_from_env() -> Option<std::path::PathBuf> {
-    std::env::var_os("BCODE_MODEL_CATALOG_LIVE_DIR")
-        .filter(|value| !value.is_empty())
-        .map(Into::into)
 }

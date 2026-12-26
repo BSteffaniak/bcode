@@ -74,3 +74,43 @@ fn curated_exports_are_reproducible_and_remote_readable() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn the_generated_site_keeps_its_artifacts_and_shows_live_models() {
+    let root = std::env::temp_dir().join(format!("models-site-gen-{}", std::process::id()));
+    let live = root.join("live");
+    fs::create_dir_all(&live).unwrap();
+    fs::write(
+        live.join("openai.json"),
+        r#"{
+            "schema_version": "1.0.0",
+            "provider_id": "openai",
+            "generated_at": "2026-01-01T00:00:00Z",
+            "models": {"gpt-4.1": {"model_id": "gpt-4.1", "regions": ["test-region-1"]}}
+        }"#,
+    )
+    .unwrap();
+    let generate = || {
+        let result = Command::new(env!("CARGO_BIN_EXE_bcode-models-site"))
+            .current_dir(&root)
+            .args(["gen", "--output", "dist"])
+            .env("BCODE_MODEL_CATALOG_LIVE_DIR", &live)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    // The second run replaces the directory of the first.
+    for _ in 0..2 {
+        generate();
+        let page = fs::read_to_string(root.join("dist/index.html")).unwrap();
+        assert!(page.contains("test-region-1"));
+        let catalog = fs::read_to_string(root.join("dist/v1/catalog.json")).unwrap();
+        assert!(catalog.contains("test-region-1"));
+        assert!(root.join("dist/v1/live/openai.json").exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}

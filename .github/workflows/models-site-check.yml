@@ -27,3 +27,7 @@ jobs:
         run: cargo run --release -p bcode_model_catalog -- validate
       - name: Build static models site
         run: cargo run --release -p bcode_models_site -- gen --output dist
+      - name: Verify the site and its catalog artifacts
+        run: |
+          test -s dist/index.html
+          test -s dist/v1/catalog.json
