@@ -12,23 +12,26 @@ pub struct WorktreeApplicationFailure {
 }
 
 /// Worktree access through the existing repository and creation coordinator owners.
+///
+/// Pass absolute paths. A host cannot know what a relative one is relative to and refuses it; only
+/// the daemon client, which runs in the caller's process, resolves it against the caller's
+/// current directory first.
 pub trait WorktreeApplication: Sync {
     /// List worktrees in one explicit repository context.
     ///
     /// # Errors
     ///
-    /// Fails when the host is unavailable, or repository discovery or worktree listing fails.
+    /// Fails when the host is unavailable, `cwd` is relative, or repository discovery or worktree
+    /// listing fails.
     fn list_worktrees(
         &self,
         cwd: PathBuf,
     ) -> impl Future<Output = Result<crate::WorktreeListResponse, WorktreeApplicationFailure>> + Send;
     /// Remove an unused worktree; sessions rooted within it prevent removal.
     ///
-    /// Pass an absolute `path`: a relative one is not resolved against `cwd`.
-    ///
     /// # Errors
     ///
-    /// Fails when the host is unavailable, a session is rooted within the worktree, the target is
+    /// Fails when the host is unavailable, `cwd` or `path` is relative, a session is rooted within the worktree, the target is
     /// the main worktree or not registered, a safety check refuses removal without `force`, or Git
     /// fails.
     fn remove_worktree(
@@ -41,8 +44,8 @@ pub trait WorktreeApplication: Sync {
     ///
     /// # Errors
     ///
-    /// Fails when the host is unavailable, `operation_id` is blank or already names a different
-    /// request, or too many creations are active. Failures of an admitted creation are reported in
+    /// Fails when the host is unavailable, a path in `request` is relative, `operation_id` is blank
+    /// or already names a different request, or too many creations are active. Failures of an admitted creation are reported in
     /// its status instead.
     fn start_worktree_creation(
         &self,

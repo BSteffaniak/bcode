@@ -68,6 +68,12 @@ bcode worktree attach <session-id> <path>
 bcode worktree remove <path>
 ```
 
+A relative path, also in `--path`, starts at the directory in which you run the command. The daemon
+runs elsewhere, so the client sends it absolute paths and the daemon refuses relative ones.
+
+`remove` also clears the registration of a worktree whose directory you deleted yourself. It refuses
+when a commit there is on no branch or tag, unless you pass `--force`.
+
 ## TUI
 
 The command palette includes:
@@ -96,5 +102,7 @@ The bundled worktree plugin exposes:
 * `worktree.list`
 * `worktree.create`
 * `worktree.remove`
+
+Relative paths start at the `cwd` argument, which defaults to the working directory of the session.
 
 Create/remove run through Bcode's permission model because they mutate Git/filesystem state and may run setup commands.
