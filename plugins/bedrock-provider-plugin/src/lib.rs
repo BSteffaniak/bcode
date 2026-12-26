@@ -3595,10 +3595,11 @@ fn apply_anthropic_thinking_fields(
             }
             body.insert("thinking".to_string(), serde_json::Value::Object(thinking));
             if let Some(effort) = adaptive_reasoning_effort(params) {
-                body.insert(
-                    "output_config".to_string(),
-                    serde_json::json!({"effort": effort}),
-                );
+                // `output_config` also carries the structured-output schema; keep it.
+                let output_config = body
+                    .entry("output_config")
+                    .or_insert_with(|| serde_json::json!({}));
+                output_config["effort"] = serde_json::json!(effort);
             }
         }
         Some(bcode_model::ReasoningControl::Budget) | None => {
@@ -3740,18 +3741,39 @@ fn build_converse_request(
     region: Option<&str>,
 ) -> Result<BedrockConverseRequest, ProviderError> {
     let thinking_display = anthropic_thinking_display(region, &model_id);
+    let mut output_config = bedrock_output_config(request)?;
+    let mut additional_model_request_fields =
+        bedrock_thinking_fields(&request.parameters, thinking_display);
+    if let Some(output_config) = &mut output_config {
+        output_config.effort = take_additional_effort(&mut additional_model_request_fields);
+    }
     Ok(BedrockConverseRequest {
         messages: model_messages_to_bedrock_messages(request)?,
         system: system_blocks(request),
         tool_config: model_tools_to_bedrock_tool_config(request, &model_id)?,
         inference_config: model_parameters_to_inference_config(request),
-        output_config: bedrock_output_config(request)?,
-        additional_model_request_fields: bedrock_thinking_fields(
-            &request.parameters,
-            thinking_display,
-        ),
+        output_config,
+        additional_model_request_fields,
         model_id,
     })
+}
+
+/// Move the effort out of the additional model request fields.
+///
+/// Converse has a typed `outputConfig` for both the schema and the effort. A request with a schema
+/// names the effort beside it, so that no second `output_config` in the additional fields can
+/// compete with the schema.
+fn take_additional_effort(fields: &mut Option<Document>) -> Option<String> {
+    let Some(Document::Object(fields)) = fields else {
+        return None;
+    };
+    let Some(Document::Object(mut output_config)) = fields.remove("output_config") else {
+        return None;
+    };
+    match output_config.remove("effort") {
+        Some(Document::String(effort)) => Some(effort),
+        _ => None,
+    }
 }
 
 /// Default Anthropic extended-thinking token budgets per Bcode reasoning-effort level.
@@ -3798,6 +3820,7 @@ fn resolve_reasoning_budget_tokens(params: &bcode_model::ModelParameters) -> Opt
 /// * [`bcode_model::ReasoningControl::Adaptive`] sends `{"thinking": {"type": "adaptive"}}` plus,
 ///   when an effort is named, a sibling `{"output_config": {"effort": "..."}}` object. Newer
 ///   Claude models reject the budget shape, and `effort` must not be nested inside `thinking`.
+///   With structured output, [`build_converse_request`] moves the effort beside the schema.
 ///
 /// `display` carries the requested thinking-content visibility for the adaptive shape only.
 /// Budget-thinking models reject `thinking.enabled.display`, so it is never sent there. See
@@ -7753,6 +7776,33 @@ mod tests {
         let built = build_converse_request(&request, "model".to_string(), Some(DEFAULT_REGION))
             .expect("Converse request should build");
         assert!(built.output_config.is_some());
+    }
+
+    #[test]
+    fn schema_and_effort_are_both_sent() {
+        let mut request = optional_reason_structured_request();
+        request.parameters.reasoning_control = Some(bcode_model::ReasoningControl::Adaptive);
+        request.parameters.reasoning_effort_value = Some("high".to_string());
+
+        let body = build_anthropic_messages_request_value(&request, "model", Some(DEFAULT_REGION))
+            .expect("Messages request should build");
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+        assert!(body["output_config"]["format"]["schema"].is_object());
+
+        let converse = build_converse_request(&request, "model".to_string(), Some(DEFAULT_REGION))
+            .expect("Converse request should build");
+        let output_config = converse.output_config.expect("output config");
+        assert_eq!(output_config.effort(), Some("high"));
+        assert!(output_config.text_format().is_some());
+        let Some(Document::Object(fields)) = converse.additional_model_request_fields else {
+            panic!("adaptive thinking must still be requested");
+        };
+        assert!(fields.contains_key("thinking"));
+        assert!(
+            !fields.contains_key("output_config"),
+            "a second output_config could compete with the schema"
+        );
     }
 
     #[test]
