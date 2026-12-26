@@ -61,6 +61,7 @@ impl BcodeClient {
         let deadline = Instant::now() + self.startup_timeout;
         let control = Self::new(self.endpoint.clone()).with_connect_timeout(self.connect_timeout);
         loop {
+            let mut answers_others = false;
             let mut connection = match control
                 .connect_with_deadline("bcode-daemon-replacement")
                 .await
@@ -76,16 +77,30 @@ impl BcodeClient {
                     return self.wait_until_gone(&instance, deadline).await;
                 }
                 Ok(Outcome::Busy(message)) => return Err(refusal(message)),
-                Ok(Outcome::JustFinished) => {}
+                Ok(Outcome::NoWork) => answers_others = true,
                 Err(error) if is_leaving(&error) => {}
                 Err(error) => return Err(error),
             }
             if Instant::now() >= deadline {
-                return Err(ClientError::DaemonStartupTimeout {
-                    timeout: self.startup_timeout,
-                });
+                return Err(self.gave_up(answers_others));
             }
             tokio::time::sleep(PAUSE).await;
+        }
+    }
+
+    /// Why the daemon could not be replaced in time. `answers_others` tells that it has no work
+    /// and still refuses to stop, which it does while it answers a request.
+    fn gave_up(&self, answers_others: bool) -> ClientError {
+        if answers_others {
+            return refusal(
+                "the settings select other plugins than the running Bcode daemon has loaded, and \
+                 it cannot be replaced yet: it is still answering another request. Try again when \
+                 that is done"
+                    .to_owned(),
+            );
+        }
+        ClientError::DaemonStartupTimeout {
+            timeout: self.startup_timeout,
         }
     }
 
@@ -148,7 +163,7 @@ impl BcodeClient {
         Ok(connection
             .idle_stop_obstacle()
             .await?
-            .map_or(Outcome::JustFinished, |obstacle| {
+            .map_or(Outcome::NoWork, |obstacle| {
                 Outcome::Busy(format!(
                     "the settings select other plugins than the running Bcode daemon has loaded, \
                      and it cannot be replaced yet: {obstacle}. This work may also belong to a \
@@ -195,8 +210,8 @@ enum Outcome {
     Stopping(RuntimeInstanceIdentity),
     /// It has work, as the message says.
     Busy(String),
-    /// It had work until just now.
-    JustFinished,
+    /// It refused to stop, but has no work: that ended just now, or it answers a request.
+    NoWork,
 }
 
 impl ClientConnection {
@@ -310,5 +325,17 @@ mod tests {
                 "work goes on in sessions {first}, {second} (api), {third} and 2 more"
             ))
         );
+    }
+
+    #[test]
+    fn a_daemon_that_answers_a_long_request_is_not_called_slow_to_start() {
+        let client = BcodeClient::default_endpoint();
+        let busy = client.gave_up(true);
+        assert!(is_refusal(&busy), "{busy}");
+        assert!(busy.to_string().contains("another request"), "{busy}");
+        assert!(matches!(
+            client.gave_up(false),
+            ClientError::DaemonStartupTimeout { .. }
+        ));
     }
 }

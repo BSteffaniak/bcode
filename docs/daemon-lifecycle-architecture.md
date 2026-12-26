@@ -225,6 +225,8 @@ and what to do; the first connection after the work is done replaces the daemon.
   `BCODE_CONFIG` count. Commands from two projects that select different plugins therefore take turns
   replacing the idle daemon. While one has work, the other is refused until it is done; the refusal
   says that the work may belong to another project. Selecting the same plugins in both avoids this.
+* A daemon also refuses the idle-only stop while it answers another request. The client asks again
+  until its startup deadline, and then says so.
 * `RequireRunning` clients, explicit targets, and in-process hosts replace nothing.
 * Clients without a runtime context, such as `bcode server status`, `bcode server stop` and `bcode
   session list`, are never refused for their settings.
