@@ -44,7 +44,7 @@ pub struct ThemeCatalogEntry {
 pub struct ThemeCatalogView {
     /// Selectable definitions that parsed; resolving one can still fail.
     pub entries: Vec<ThemeCatalogEntry>,
-    /// Bounded secret-safe rejected candidate summaries.
+    /// Rejected candidate summaries; for invalid TOML they can quote the file.
     pub diagnostics: Vec<String>,
 }
 

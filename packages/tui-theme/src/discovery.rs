@@ -48,7 +48,7 @@ impl ThemeDiscoveryRoot {
 pub struct ThemeDiscoveryDiagnostic {
     /// Candidate or root path; empty when the diagnostic concerns the whole pass.
     pub path: PathBuf,
-    /// Secret-safe failure description.
+    /// Failure description; for invalid TOML it can quote the file.
     pub message: String,
 }
 

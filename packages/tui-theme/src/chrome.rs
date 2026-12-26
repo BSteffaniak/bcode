@@ -29,9 +29,9 @@ pub enum BorderStyle {
     Thick,
     /// Double lines.
     Double,
-    /// A single leading bar only (transcript containers).
+    /// A single leading bar only (tools and the composer).
     Left,
-    /// Full-width horizontal rules above and below, no sides (the composer).
+    /// Full-width horizontal rules above and below, no sides (tools and the composer).
     Rules,
 }
 
@@ -52,7 +52,7 @@ pub enum FocusEffect {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IconSet {
-    /// No icons; text labels only.
+    /// ASCII symbols in place of icons.
     None,
     /// Portable Unicode symbols.
     #[default]
@@ -65,12 +65,12 @@ pub enum IconSet {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Density {
-    /// No padding; for small terminals.
+    /// No blank rows around tools and groups; for small terminals.
     Compact,
     /// Balanced spacing.
     #[default]
     Cozy,
-    /// Generous padding.
+    /// A blank row before and after each tool and group.
     Comfortable,
 }
 
@@ -111,10 +111,10 @@ pub enum SpeakerStyle {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceStyle {
-    /// Raised and overlay surfaces share the canvas.
+    /// Tools and group headers sit on the canvas.
     #[default]
     Flat,
-    /// Raised and overlay surfaces use their own fills.
+    /// Tools and group headers sit on the raised surface (`surface.raised`).
     Layered,
 }
 

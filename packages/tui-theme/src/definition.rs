@@ -680,7 +680,7 @@ pub enum ContainerBorder {
     None,
     /// Left border only.
     Left,
-    /// Single-line border on all sides.
+    /// Border on all sides.
     All,
     /// Horizontal rules above and below.
     Rules,

@@ -96,7 +96,7 @@ pub struct AcceptedFinding {
     /// Contrast findings: role whose foreground is measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<String>,
-    /// Contrast findings: role whose background is measured.
+    /// Contrast findings: the row's [`background`](super::ContrastRow::background).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
     /// Other findings: the role, key, rule, or path the finding concerns.

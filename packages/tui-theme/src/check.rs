@@ -41,7 +41,7 @@ use crate::roles;
 pub const CHECK_REPORT_VERSION: u32 = 1;
 /// WCAG 2.x AA minimum contrast for body text.
 pub const TEXT_CONTRAST: f64 = 4.5;
-/// WCAG 2.x AA minimum contrast for secondary text and non-text UI.
+/// WCAG 2.x AA minimum contrast for large text and non-text UI, applied to secondary text too.
 pub const SECONDARY_CONTRAST: f64 = 3.0;
 
 /// How serious a finding is. Only warnings can fail a check.
@@ -217,8 +217,8 @@ pub struct ContrastRow {
     pub group: ContrastGroup,
     /// Role whose foreground is measured.
     pub foreground: &'static str,
-    /// Role whose background is measured. Equal to `foreground` for roles
-    /// that paint their own background (selection, diff rows, state surfaces).
+    /// Surface role whose background is measured, unless `foreground` sets its
+    /// own. Equal to `foreground` for selection, diff rows, and state surfaces.
     pub background: &'static str,
     /// Foreground as `#rrggbb`, when measurable.
     pub fg: Option<String>,
