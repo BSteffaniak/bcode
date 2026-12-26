@@ -124,23 +124,8 @@ impl Tracker {
                         .and_then(Value::as_str)
                     && !self.work.values().any(|work| work.task == task)
                 {
-                    let tools: Vec<_> = value
-                        .pointer("/message/content")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter(|block| {
-                            block.get("type").and_then(Value::as_str) == Some("tool_result")
-                        })
-                        .filter_map(|block| block.get("tool_use_id").and_then(Value::as_str))
-                        .collect();
-                    if tools.len() == 1 {
-                        return Some(HarnessNativeReference {
-                            kind: HarnessNativeReferenceKind::Item,
-                            native_id: tools[0].into(),
-                            native_turn_id: None,
-                        });
-                    }
+                    // Background work is recorded by its native task, never by the tool call that
+                    // started it, so only the task finds the recorded identity.
                     return Some(HarnessNativeReference {
                         kind: HarnessNativeReferenceKind::Process,
                         native_id: task.into(),

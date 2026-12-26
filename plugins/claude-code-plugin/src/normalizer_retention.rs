@@ -23,6 +23,9 @@ pub(super) struct Staging {
     last_reply: Option<HarnessHydrationReply>,
     revision: u64,
     ready: bool,
+    /// What the host recorded for the staged record contradicts this process, so nothing about
+    /// background work can be said from that record.
+    unreconciled: bool,
     notices: Vec<HarnessObservation>,
     inventory: Option<HarnessInventoryPage>,
 }
@@ -37,6 +40,7 @@ impl Staging {
             last_reply: None,
             revision: 0,
             ready: false,
+            unreconciled: false,
             notices: Vec::new(),
             inventory: None,
         }
@@ -201,8 +205,12 @@ impl Normalizer {
                         }));
             if unresolved {
                 self.execution.lose_coverage();
-            } else {
-                self.execution.hydrate(reply)?;
+            } else if self.execution.hydrate(reply).is_err() {
+                // Refusing the reply would refuse every later observation too. The record is
+                // processed without its background-work evidence, because an identity made up
+                // here would contradict the recorded one.
+                self.execution.lose_coverage();
+                self.staging.unreconciled = true;
             }
             self.staging.revision = reply.canonical_revision;
             self.staging.last_reply = Some(reply.clone());
@@ -239,6 +247,7 @@ impl Normalizer {
             return Vec::new();
         }
         self.staging.ready = false;
+        let unreconciled = std::mem::take(&mut self.staging.unreconciled);
         let Some(event) = self.staging.events.pop_front() else {
             return Vec::new();
         };
@@ -263,6 +272,9 @@ impl Normalizer {
                 next_cursor: None,
                 consistency: HarnessInventoryConsistency::NonAtomic,
             });
+        }
+        if unreconciled {
+            return self.normalize(event, Vec::new());
         }
         self.event_ready(event)
     }

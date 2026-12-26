@@ -321,7 +321,7 @@ fn genuine_global_tool_id_hydrates_without_inventing_turn_and_supplied_turn_stay
     assert!(
         !HarnessNativeReference {
             native_turn_id: Some("different-turn".into()),
-            ..reference.clone()
+            ..reference
         }
         .matches_observation(&scoped_evidence)
     );
@@ -330,11 +330,19 @@ fn genuine_global_tool_id_hydrates_without_inventing_turn_and_supplied_turn_stay
         "message":{"content":[{"type":"tool_result","tool_use_id":"tool-global-1"}]}}))));
     normalizer.pump();
     let request = normalizer.hydration_requests().pop().unwrap();
-    assert_eq!(request.reference, reference);
+    // The host records background work by its native task, not by the tool that started it.
+    assert_eq!(
+        request.reference,
+        HarnessNativeReference {
+            kind: HarnessNativeReferenceKind::Process,
+            native_id: "shell-1".into(),
+            native_turn_id: None,
+        }
+    );
     normalizer
         .apply_hydration(&[HarnessHydrationReply {
             request_id: request.request_id,
-            reference,
+            reference: request.reference,
             canonical_revision: 1,
             resolution: HarnessHydrationResolution::Found {
                 observations: vec![item],

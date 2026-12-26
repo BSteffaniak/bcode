@@ -239,13 +239,21 @@ impl Normalizer {
         })
     }
     fn event_ready(&mut self, event: Event) -> Vec<HarnessObservation> {
-        let mut kinds = match self.execution.event(&event) {
+        let kinds = match self.execution.event(&event) {
             Ok(events) => events
                 .into_iter()
                 .map(|event| HarnessObservationKind::Execution { event })
                 .collect::<Vec<_>>(),
             Err(_) => return self.gap(),
         };
+        self.normalize(event, kinds)
+    }
+    /// Observations of `event` after `kinds`, the execution evidence it already gave.
+    fn normalize(
+        &mut self,
+        event: Event,
+        mut kinds: Vec<HarnessObservationKind>,
+    ) -> Vec<HarnessObservation> {
         match event {
             Event::Attribution(evidence) => {
                 // Only typed native correlation plus an exact retained pair can

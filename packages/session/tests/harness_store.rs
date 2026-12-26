@@ -2406,6 +2406,60 @@ async fn native_hydration_uses_exact_canonical_reference_and_ack_digest() {
 }
 
 #[tokio::test]
+async fn native_hydration_proves_the_origin_of_work_whose_submission_ended() {
+    use bcode_harness_models::{
+        HarnessHydrationRequest, HarnessHydrationResolution, HarnessNativeReference,
+        HarnessNativeReferenceKind,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (sessions, owner) = execution_fixture(root.path()).await;
+    let request = HarnessHydrationRequest {
+        request_id: "hydrate-ended".into(),
+        reference: HarnessNativeReference {
+            kind: HarnessNativeReferenceKind::Process,
+            native_id: "native-task".into(),
+            native_turn_id: None,
+        },
+    };
+    let mut after = None;
+    for (id, event, proven) in [
+        (
+            "ended-work",
+            execution_work(Some(execution_attempt()), HarnessWorkState::Running),
+            false,
+        ),
+        ("ended-terminal", execution_terminal(), true),
+    ] {
+        sessions
+            .commit_external_harness_page(
+                &owner,
+                after,
+                &execution_page(&owner, id, event),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        after = Some(id);
+        let replies = sessions
+            .session_harness_native_hydration(&owner, std::slice::from_ref(&request))
+            .await
+            .unwrap();
+        let HarnessHydrationResolution::Found { observations } = &replies[0].resolution else {
+            panic!("retained work");
+        };
+        assert_eq!(
+            observations.iter().any(|observation| matches!(
+                &observation.kind,
+                HarnessObservationKind::Execution {
+                    event: HarnessExecutionEvent::SubmissionTerminal { attempt, .. }
+                } if *attempt == execution_attempt()
+            )),
+            proven
+        );
+    }
+}
+
+#[tokio::test]
 async fn inventory_item_reads_bind_identity_scope_kind_and_retained_revision() {
     use bcode_session_models::{HarnessInventoryKind, HarnessInventoryScope};
     let root = tempfile::tempdir().unwrap();

@@ -1925,6 +1925,29 @@ async fn native_hydration_current(
             }
             ordered.insert((accepted.sequence, position), acceptance);
         }
+        // Background work outlives the submission that started it. An adapter that already
+        // released the ended submission proves the origin from its recorded terminal, also when
+        // the native harness names no turn and the submission has no acceptance.
+        if let HarnessObservationKind::Execution { event } = &selected.kind
+            && let Some(origin) = execution_origin(event)
+        {
+            let terminal = submission_key(&origin.submission_id, &origin.attempt_id);
+            if let Some(ended) = latest(
+                db,
+                owner.session_id,
+                &execution_namespace(owner, "terminal"),
+                &terminal,
+            )
+            .await?
+            {
+                if operation(&ended)?.owner != *owner {
+                    return Err(invalid());
+                }
+                let observation = execution_observation(&ended, "terminal", &terminal)?;
+                let (position, _) = evidence_position(&ended, |value| value == &observation)?;
+                ordered.insert((ended.sequence, position), observation);
+            }
+        }
     }
     Ok((retained, selected))
 }

@@ -1,3 +1,5 @@
+#[path = "background_store_tests.rs"]
+mod background_store_tests;
 #[path = "native_parity_tests.rs"]
 mod native_parity_tests;
 #[path = "observation_cycle_tests.rs"]
