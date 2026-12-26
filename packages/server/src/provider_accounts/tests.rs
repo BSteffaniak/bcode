@@ -1232,6 +1232,80 @@ async fn a_child_refused_during_a_refresh_says_why_and_that_it_may_retry() {
     state.sessions.shutdown_catalog_updates().await;
 }
 
+/// What a caller that repeats a spawn after [`crate::session_spawning::ACCOUNT_BUSY`] relies on:
+/// the identical request finds the child the refused one made, and admits its one turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spawn_refused_as_busy_is_admitted_when_repeated() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let (state, parent, _) = account_recipe_fixture(root.path(), &config).await;
+    let attempt = begin_refresh(&config);
+    let selection = crate::session_model_selection(&state, parent).await;
+    let mut runtime = caller(&config);
+    runtime.selected_provider_plugin_id = selection.provider_plugin_id;
+    runtime.selected_model_id = selection.model_id;
+    runtime.provider_context = selection.provider_context;
+    let child = SessionId::new();
+    let request = bcode_session_models::SessionSpawnRequest {
+        version: 1,
+        creation: bcode_session_models::SessionChildCreateRequest {
+            child_id: child,
+            parent_id: parent,
+            name: Some("child".into()),
+            working_directory: root.path().to_path_buf(),
+        },
+        worktree_directory: None,
+        input: "work".into(),
+        admission: bcode_session_models::TurnAdmissionMetadata {
+            origin: Some(bcode_session_models::TurnOrigin {
+                producer: "test.workflow".into(),
+                correlation_id: None,
+                display_label: None,
+            }),
+            idempotency_key: Some("step".into()),
+            ..bcode_session_models::TurnAdmissionMetadata::default()
+        },
+        auth_profile: None,
+        managed: None,
+        delegation: None,
+    };
+    let client = ClientId::new();
+    state
+        .set_client_runtime_context(client, Some(runtime))
+        .await;
+    let spawn = || crate::session_spawning::spawn(&state, client, request.clone());
+    let refused = Box::pin(spawn()).await;
+    assert_eq!(
+        refused.failure.map(|failure| failure.code).as_deref(),
+        Some(crate::session_spawning::ACCOUNT_BUSY)
+    );
+    assert!(refused.admission.is_none());
+    refresh(
+        &config,
+        bcode_provider_auth_models::host_contract::OP_COMMIT_REFRESH.as_str(),
+        &serde_json::to_value(bcode_provider_auth_models::AuthRefreshCommitRequest {
+            schema_version: 1,
+            provider_id: "opencode-go".into(),
+            profile: "go".into(),
+            attempt,
+            credentials: BTreeMap::from([("api_key".into(), Some("fixture-go-secret".into()))]),
+        })
+        .unwrap(),
+    );
+    let admitted = Box::pin(spawn()).await;
+    assert_eq!(admitted.failure, None);
+    assert_eq!(admitted.session.map(|session| session.id), Some(child));
+    let Some(bcode_session_models::TurnAdmission::Accepted(first)) = admitted.admission else {
+        panic!("the repeated spawn is admitted: {:?}", admitted.admission);
+    };
+    let again = Box::pin(spawn()).await;
+    let Some(bcode_session_models::TurnAdmission::Existing(same)) = again.admission else {
+        panic!("the turn is admitted once: {:?}", again.admission);
+    };
+    assert_eq!(first.turn_id, same.turn_id);
+    state.sessions.shutdown_catalog_updates().await;
+}
+
 /// A restarted daemon has no record of who verified the parent's account, but the parent's last
 /// turn stored how to reproduce that configuration.
 #[tokio::test]
