@@ -1297,7 +1297,8 @@ impl Assistant {
     }
 
     /// Send `text` from `place` as the user's message, as if typed (a screen's request, such
-    /// as "walk me through this review"); the input keeps what is typed in it unless `typed`.
+    /// as "walk me through this review"); the input keeps what is typed in it. A message over
+    /// 32 KiB is not sent, and the notice line says so.
     pub fn send_message(&mut self, text: &str, place: &Place, ui: &UiContext) -> Outcome {
         self.show_chat_tab();
         self.send_text(text, false, place, ui)

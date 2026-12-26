@@ -164,7 +164,7 @@ pub async fn start_question(services: &ReviewServices, session_id: &str, chosen:
 }
 
 /// The review's agent sessions: the sessions bound to workspace `workspace_id`, with their
-/// kinds.
+/// kinds. Only the repository's 200 most recently refreshed bindings are searched.
 ///
 /// # Errors
 ///

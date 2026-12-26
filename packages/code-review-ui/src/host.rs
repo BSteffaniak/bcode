@@ -212,7 +212,8 @@ impl ModelOption {
 /// One model provider's models, or why they could not be listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderModels {
-    /// Model-provider plugin id.
+    /// Model-provider plugin id; empty on the entry reporting that provider accounts could not
+    /// be listed.
     pub provider: String,
     /// Display name.
     pub name: String,
@@ -408,8 +409,8 @@ pub enum ToolLinkState {
 /// The app's connection that provides its tools and agent profile.
 ///
 /// Sessions are created, claimed and released on it with [`ReviewHost::create_tool_session`],
-/// [`ReviewHost::claim_tool_session`] and [`ReviewHost::release_tool_session`]; claimed sessions
-/// are claimed again after every reconnect.
+/// [`ReviewHost::claim_tool_session`] and [`ReviewHost::release_tool_session`].
+/// [`StandaloneHost`] claims only the newest 32 claimed sessions again after a reconnect.
 #[derive(Debug)]
 pub struct ClientToolLink {
     /// Calls of the app's tools, oldest first.

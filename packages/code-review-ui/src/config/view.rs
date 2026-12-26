@@ -232,8 +232,9 @@ impl ReviewViewConfig {
             .unwrap_or_default()
     }
 
-    /// Read the `review_v2` table and `viewed_reset` of the review's plugin configuration
-    /// table. Unreadable values fall back to their defaults.
+    /// Read the `review_v2` and `files` tables and `viewed_reset` of the review's plugin
+    /// configuration table. An unreadable value makes its whole table fall back to the
+    /// defaults.
     #[must_use]
     pub fn from_plugin_table(table: &toml::Table) -> Self {
         let mut config: Self = table

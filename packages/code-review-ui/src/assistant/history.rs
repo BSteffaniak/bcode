@@ -315,7 +315,7 @@ fn review_tag(
     }
 }
 
-/// `2m`, `3h`, `4d` or `5w` since `then_ms` at `now_ms`.
+/// `2m`, `3h`, `4d` or `5w` since `then_ms` at `now_ms`; `now` under a minute.
 #[must_use]
 pub fn relative_time(then_ms: u64, now_ms: u64) -> String {
     let seconds = now_ms.saturating_sub(then_ms) / 1000;

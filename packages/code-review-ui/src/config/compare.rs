@@ -280,7 +280,8 @@ struct RawCompare {
 
 impl CompareConfig {
     /// The `compare` table of the plugin `table`, with a diagnostic when part of it is
-    /// unreadable (the defaults are used for that part).
+    /// unreadable. A bad `default_baseline` string keeps the other settings; an unknown key or
+    /// any other bad value uses the defaults for the whole table.
     #[must_use]
     pub fn from_plugin_table(table: &toml::Table) -> (Self, Option<String>) {
         let Some(value) = table.get("compare") else {
