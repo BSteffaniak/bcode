@@ -219,9 +219,15 @@ pub trait PluginTuiHost: Send + Sync {
         })
     }
     /// Spawn an async task on Bcode's native Tokio runtime.
+    ///
+    /// A frontend served over [`portable::TUI_FRONTEND_CONTRACT`] may have 32 unfinished tasks,
+    /// blocking ones included. One more is dropped and makes every later operation of the
+    /// frontend fail, as does a task that panics.
     fn spawn(&self, task: PluginTask);
 
     /// Spawn blocking work on Bcode's Tokio blocking pool.
+    ///
+    /// It counts towards the task limit of [`Self::spawn`].
     fn spawn_blocking(&self, task: Box<dyn FnOnce() + Send + 'static>);
 
     /// Request another terminal redraw.
@@ -1390,6 +1396,7 @@ fn selection_metadata_rejects_invalid_source_and_cell_boundaries() {
 pub struct PluginTuiVisualProjection {
     pub rows: Vec<Line>,
     pub anchors: Vec<crate::tui_visual::TuiVisualAnchor>,
+    /// Source selection by index into `rows`, at most one entry per row.
     pub selection: Vec<(usize, PluginTuiSelectionRow)>,
 }
 

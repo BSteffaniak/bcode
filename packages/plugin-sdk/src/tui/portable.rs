@@ -101,6 +101,7 @@ pub struct Binding {
 /// Renderer-local host intent resolved before delivery, never inferred by the producer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bindings {
+    /// Scope, action ID and bound keys of each action.
     pub labels: Vec<(String, String, Vec<String>)>,
     pub actions: Vec<Binding>,
     pub edit: Option<TextEditCommand>,

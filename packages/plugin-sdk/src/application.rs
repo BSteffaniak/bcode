@@ -40,7 +40,7 @@ pub struct PluginServiceContext {
     pub invocation_id: String,
     /// Workspace hints checked by the application, never grants.
     pub workspace: crate::WorkspaceContext,
-    /// Total deadline between 1 and 30,000 milliseconds.
+    /// Total deadline between 1 and 900,000 milliseconds.
     pub deadline_ms: u64,
 }
 

@@ -540,7 +540,7 @@ impl ResponseLedger {
     /// Check consumer commitment without treating result delivery or retired state as evidence.
     ///
     /// # Errors
-    /// Rejects foreign/unknown identities; retired records require no further mutation.
+    /// Rejects foreign/unknown identities, and retired ones as [`LedgerError::UnknownResponse`].
     pub fn is_committed(&self, id: ResponseId) -> Result<bool, LedgerError> {
         self.validate(id)?;
         let record = self
