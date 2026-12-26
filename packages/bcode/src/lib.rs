@@ -1124,7 +1124,7 @@ impl GenerateTextBuilder {
         self
     }
 
-    /// Register an inline SDK tool for this text-generation request.
+    /// Register an explicitly read-only inline SDK tool for this text-generation request.
     #[must_use]
     pub fn inline_tool<F>(mut self, definition: ToolDefinition, handler: F) -> Self
     where
@@ -1368,7 +1368,7 @@ impl StreamTextBuilder {
         self
     }
 
-    /// Register an inline SDK tool for this streaming request.
+    /// Register an explicitly read-only inline SDK tool for this streaming request.
     #[must_use]
     pub fn inline_tool<F>(mut self, definition: ToolDefinition, handler: F) -> Self
     where
@@ -3574,6 +3574,8 @@ impl ModelMiddleware for RateLimitMiddleware {
 /// order after a successful response. Implementations can enforce budgets/rate limits, redact or
 /// transform prompts and messages, attach metadata, inspect usage, populate caches, and emit
 /// tracing without depending on TUI or daemon internals.
+///
+/// Middleware runs once per generation, not for each provider round or retry within it.
 pub trait ModelMiddleware: Send + Sync {
     /// Transform or reject a complete model request before provider invocation.
     ///
@@ -3700,7 +3702,7 @@ impl AgentHooks {
         Self::default()
     }
 
-    /// Add a hook that runs before model calls.
+    /// Add a hook that runs once before each generation, not before every provider round.
     #[must_use]
     pub fn on_before_model<F>(mut self, hook: F) -> Self
     where
@@ -3710,7 +3712,7 @@ impl AgentHooks {
         self
     }
 
-    /// Add a hook that runs after successful model calls.
+    /// Add a hook that runs once after each successful generation, not after every provider round.
     #[must_use]
     pub fn on_after_model<F>(mut self, hook: F) -> Self
     where
@@ -7073,16 +7075,16 @@ impl From<&ModelMessage> for FrontendMessage {
 pub enum FrontendEvent {
     /// Provider turn started.
     TurnStarted,
-    /// Positioned semantic output from a v2 provider.
+    /// Positioned semantic output, as plugin providers emit it.
     Output {
-        /// Stable semantic output position within the turn.
+        /// Stable semantic output position within the provider round.
         position: bcode_session_models::TurnOutputPosition,
         /// Provider-neutral output payload.
         event: bcode_model::ProviderOutputEvent,
     },
     /// Final structured-output deltas are beginning after any tool/work rounds.
     StructuredOutputFinalizationStarted,
-    /// Visible assistant text delta from a legacy v1 provider.
+    /// Visible assistant text delta without a position, as in-process providers emit it.
     TextDelta(String),
     /// Ordered assistant text stream operation.
     ///
@@ -7161,11 +7163,13 @@ pub enum FrontendEvent {
         /// Safe error message.
         message: String,
     },
-    /// Turn completed successfully.
+    /// Provider round completed successfully.
+    ///
+    /// A turn that runs tools has one for each round, so this does not always end the turn.
     Finished {
-        /// Terminal stop reason.
+        /// Stop reason of the round.
         stop_reason: StopReason,
-        /// Final provider usage when available.
+        /// Provider usage of the round when available.
         usage: Option<TokenUsage>,
         /// Turn latency in milliseconds.
         latency_ms: u64,
@@ -7328,7 +7332,7 @@ pub struct FrontendTurnSnapshot {
     /// Earlier operations are not accumulated.
     #[serde(default)]
     pub reasoning_text_streams: BTreeMap<String, bcode_session_models::TextStreamUpdate>,
-    /// Latest cumulative provider usage.
+    /// Latest provider usage, which does not include earlier provider rounds of the turn.
     pub usage: Option<TokenUsage>,
     /// Provider-confirmed exact input context for the request.
     pub exact_request_input_tokens: Option<u64>,
@@ -8290,6 +8294,9 @@ impl AgentSession {
     }
 
     /// Attach a persistence adapter and save after successful turns.
+    ///
+    /// State that the adapter already holds is not loaded, and the next save replaces it. Use
+    /// [`Agent::session_with_persistence`] to resume it.
     #[must_use]
     pub fn with_persistence(mut self, persistence: Arc<dyn SessionPersistenceAdapter>) -> Self {
         self.persistence = Some(persistence);
@@ -8297,6 +8304,9 @@ impl AgentSession {
     }
 
     /// Attach an explicit local session store and save after successful turns.
+    ///
+    /// A session already in the store is not loaded, and the next save replaces it. Use
+    /// [`Agent::session_with_store`] to resume it.
     #[must_use]
     pub fn with_store(self, store: LocalSessionStore) -> Self {
         self.with_persistence(Arc::new(store))
@@ -10761,6 +10771,8 @@ impl AgentBuilder {
     }
 
     /// Configure the complete-batch authorization coordinator.
+    ///
+    /// It replaces the configured permission policy, which is then not consulted.
     #[must_use]
     pub fn authorization_coordinator(
         mut self,
@@ -11029,7 +11041,7 @@ impl AgentBuilder {
         self
     }
 
-    /// Add a hook that runs before model calls.
+    /// Add a hook that runs once before each generation, not before every provider round.
     #[must_use]
     pub fn on_before_model<F>(mut self, hook: F) -> Self
     where
@@ -11039,7 +11051,7 @@ impl AgentBuilder {
         self
     }
 
-    /// Add a hook that runs after successful model calls.
+    /// Add a hook that runs once after each successful generation, not after every provider round.
     #[must_use]
     pub fn on_after_model<F>(mut self, hook: F) -> Self
     where

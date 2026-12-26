@@ -67,7 +67,9 @@ mod metrics {
         pub const CACHE_WRITE_INPUT_TOKENS: &str = "bcode.sdk.tokens.cache_write_input";
         /// Provider-reported reasoning tokens.
         pub const REASONING_TOKENS: &str = "bcode.sdk.tokens.reasoning";
-        /// Requests for which provider token usage was unavailable.
+        /// Provider rounds whose reported usage had no total, input, or output tokens.
+        ///
+        /// Rounds that reported no usage at all are not counted.
         pub const USAGE_UNAVAILABLE: &str = "bcode.sdk.usage_unavailable";
         /// Estimated monetary cost in micros of the labeled currency.
         pub const COST_MICROS: &str = "bcode.sdk.cost_micros";
