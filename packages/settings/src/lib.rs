@@ -686,6 +686,8 @@ impl SettingsStore {
 
     /// Return all sanitized detection cache entries.
     ///
+    /// Expired entries are included.
+    ///
     /// # Errors
     ///
     /// Returns an error when the settings database cannot be opened, migrated,
@@ -876,6 +878,9 @@ pub struct SecretAuditReport {
 }
 
 /// Audit JSON/text intended for settings DB, logs, or TUI snapshots for obvious secret material.
+///
+/// Only a few markers such as `sk-` and `api_key=` are searched for, anywhere in `payload` and
+/// ignoring ASCII case. A JSON field such as `"password":"..."` is not detected by its name.
 #[must_use]
 pub fn audit_no_secret_material(label: &str, payload: &str) -> SecretAuditReport {
     let lower = payload.to_ascii_lowercase();
@@ -1195,6 +1200,10 @@ pub struct ReconciledSetupSection {
 }
 
 /// Reconcile setup-map sections from persisted UX state and real product/config state.
+///
+/// Of the persisted state, only `visited` and a `skipped` status are used, so a persisted
+/// `complete` status does not make a section complete. The status is the first that applies of
+/// current, secured, complete, blocked, recommended, skipped, optional, visited and unvisited.
 #[must_use]
 pub fn reconcile_setup_sections(
     persisted_sections: &[OnboardingSection],
@@ -1273,6 +1282,9 @@ pub struct SetupConfigSummary {
 
 impl SetupConfigSummary {
     /// Build a setup summary from loaded Bcode config.
+    ///
+    /// Environment variables are not consulted, so a provider or model that only they select is
+    /// not counted.
     #[must_use]
     pub fn from_config(config: &bcode_config::BcodeConfig) -> Self {
         let selection = config.resolved_model_selection_with_environment(
@@ -1426,7 +1438,9 @@ pub fn security_trust_panel(
 pub struct AuthSecurityDetection {
     /// Whether any configured auth profile uses sshenv.
     pub sshenv_available: bool,
-    /// Whether any configured auth profile requests device sealing.
+    /// Whether any configured auth profile requests device sealing. An sshenv profile does so
+    /// unless its `device_seal` setting is `off`, `false` or `disabled`; legacy `OpenAI` sshenv
+    /// auth always does.
     pub device_seal_requested: bool,
     /// Profiles backed by sshenv.
     pub sshenv_profiles: BTreeSet<String>,
@@ -1478,6 +1492,9 @@ pub struct SecureCredentialImportPlan {
 }
 
 /// Build secure-import plans from sanitized detection entries.
+///
+/// Only `environment` entries for `OPENAI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY` and
+/// `GITHUB_TOKEN` produce a plan; others, including AWS credentials, are ignored.
 #[must_use]
 pub fn secure_import_plans_from_detection(
     entries: &[DetectionCacheEntry],
@@ -1972,6 +1989,9 @@ pub struct SetupApplyReconciliation {
 }
 
 /// Generate setup-plan review actions from draft choices and secure import plans.
+///
+/// `launch_ready` only requires a configured or drafted provider; model and authentication are
+/// not checked.
 #[must_use]
 pub fn generate_setup_plan_from_draft(
     draft: &OnboardingDraftSetup,
