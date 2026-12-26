@@ -2,7 +2,8 @@
 //! local native registrations (`harness-registrations/v1`). Preparation grants no execution
 //! authority.
 //!
-//! Configuration is `{ enabled, default_instance?, instances: { reference: { enabled, instance } } }`.
+//! Configuration is `{ enabled, default_instance?, instances: { reference: { enabled, instance } },
+//! native? }`, where `native` holds the settings for delegated Bcode children.
 //! Each strict `instance` contains the portable identity fields (`instance_id`, `plugin_id`,
 //! `executable`, `config_namespace`, `auth`); `auth` contains only provider/profile/namespace/custody
 //! references. Keys must equal instance IDs. Defaults must name enabled entries. Missing settings

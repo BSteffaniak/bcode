@@ -236,7 +236,7 @@ fn native_route(request: &ToolPreparationRequest, operation: &str) -> Option<Str
     interface_route(request, native_delegation::INTERFACE_ID_STR, operation).ok()
 }
 
-/// Native operation used first by `invocation`, if it has a native form.
+/// Native operation whose route `invocation` is bound to.
 fn native_operation(invocation: &crate::delegation::SimpleInvocation) -> String {
     use crate::delegation::SimpleInvocation as S;
     use native_delegation as c;

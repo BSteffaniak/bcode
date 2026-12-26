@@ -62,7 +62,7 @@ pub struct EnqueueTaskInput {
     /// Absolute working directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Whether `cwd` is a registered worktree.
+    /// Whether `cwd` must be the top directory of an existing Git checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
     /// Create a new worktree with this task name for the child.

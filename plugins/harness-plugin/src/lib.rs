@@ -2,7 +2,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! External-session entry points. This plugin owns no process, session store or scheduler.
+//! Entry points for external sessions and delegated Bcode children. This plugin owns no process,
+//! session store or scheduler.
 //! The invocation-scoped application bridge owns admission and canonical receipts.
 
 mod call;

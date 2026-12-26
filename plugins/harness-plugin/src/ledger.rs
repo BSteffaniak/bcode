@@ -2,7 +2,8 @@
 //! and `harness.queue`.
 //!
 //! The host keeps the ledger as durable state of the calling session. This module shapes
-//! requests and presents bounded results; the host keeps a turn open while items are unfinished.
+//! requests and presents bounded results; the host keeps a turn open while actionable (not
+//! started or in progress) items remain.
 
 use bcode_session_models::delegation::MAX_DELEGATION_ID_BYTES;
 use bcode_session_models::native_delegation_bpdl::native_delegation::client;

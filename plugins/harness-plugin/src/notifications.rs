@@ -1,9 +1,9 @@
-//! Wording of the notifications a parent receives about its delegated children.
+//! Wording of the notifications a parent receives about its delegated children and work queue.
 //!
 //! The host decides when a child reached an outcome, verifies the delegation link and delivers
-//! the message. This module decides what the parent's model reads: a short, bounded,
-//! single-paragraph update that summarizes child output instead of quoting it, and points at
-//! `harness.result` for the full result.
+//! the message. This module decides what the parent's model reads: a bounded update of a few
+//! lines. For a child outcome it quotes only shortened, single-line previews of child text and
+//! points at `harness.result` for more.
 
 use bcode_plugin_sdk::child_outcome::{
     ChildOutcome, ComposeRequest, ComposeResponse, MAX_NOTIFICATION_TEXT_BYTES, Notification,

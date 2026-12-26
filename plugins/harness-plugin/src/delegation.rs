@@ -1,7 +1,9 @@
-//! Model-facing delegation shapes over the same managed-session application boundary.
+//! Model-facing delegation shapes, and their execution for external children over the same
+//! managed-session application boundary.
 //!
-//! A model supplies only a prompt (and optionally an instance reference or an existing child
-//! session ID). The plugin resolves the configured instance, reads the child's exact retained
+//! A model supplies simple arguments, such as a prompt, an instance reference or an existing
+//! child session ID, never a managed-session request. For an external child the plugin resolves
+//! the configured instance, reads the child's exact retained
 //! routing target through the host's delegated binding read, and derives every mutation
 //! identity deterministically from the authenticated invocation and its normalized input.
 //! Repeating the same invocation therefore reuses the same retained identities, so a lost
@@ -40,7 +42,8 @@ pub const CONTINUE_TOOL: &str = "harness.continue";
 /// Summarize a delegated child session's activity, latest result and pending interactions.
 pub const RESULT_TOOL: &str = "harness.result";
 
-/// Model-facing tools that accept only the simplified shape.
+/// The delegation tools with no advanced `request_json` form that are offered for external as
+/// well as Bcode children. The Bcode-only tools, which have none either, are not listed.
 pub const SIMPLE_TOOLS: [&str; 3] = [DELEGATE_TOOL, CONTINUE_TOOL, RESULT_TOOL];
 
 const MAX_LISTED_INSTANCES: usize = 16;
@@ -103,7 +106,7 @@ pub struct DelegateInput {
     /// Bcode child only: absolute working directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Bcode child only: whether `cwd` is a registered worktree.
+    /// Bcode child only: whether `cwd` must be the top directory of an existing Git checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
     /// Bcode child only: create a new worktree with this task name and run the child in it.
@@ -307,7 +310,8 @@ impl SimpleInvocation {
     /// # Errors
     ///
     /// * Rejects unknown tools, unknown fields and malformed or oversized inputs.
-    /// * Rejects respond inputs that do not choose exactly one of `approve` or `answer`.
+    /// * Rejects respond inputs that do not choose exactly one of `approve`, `answer` or
+    ///   `answers`.
     pub fn parse(tool_name: &str, arguments: &Value) -> Result<Option<Self>, String> {
         let invocation = match tool_name {
             DELEGATE_TOOL => Self::Delegate(arguments_of(tool_name, arguments)?),
@@ -560,9 +564,9 @@ impl CallFailure {
     }
 }
 
-/// Bounded request/reply access to the managed-session application route.
+/// Bounded request/reply access to a managed-session or native delegation route.
 pub trait ManagedApplication {
-    /// Send one managed-session application request and return its `Responded` payload.
+    /// Send one request over the route and return its `Responded` payload.
     ///
     /// # Errors
     ///
@@ -1197,7 +1201,7 @@ fn result(app: &dyn ManagedApplication, input: &ResultInput) -> Outcome {
 
 #[derive(Default)]
 struct Summary {
-    /// Ordered start/terminal facts by submission.
+    /// The latest submission start or terminal fact observed.
     last_lifecycle: Option<Lifecycle>,
     terminal_output: Option<String>,
     result_text: Option<String>,
@@ -1384,7 +1388,7 @@ fn preview(text: &str, maximum: usize) -> String {
     format!("…{}", &text[start..])
 }
 
-/// Ensure observation counts used by previews never exceed one page bound.
+/// Ensure the history page size requested never exceeds the protocol's observation bound.
 const _: () = assert!(HISTORY_PAGE as usize <= MAX_HARNESS_OBSERVATIONS);
 
 #[cfg(test)]

@@ -174,8 +174,9 @@ fn resolve(
     })
 }
 /// This plugin's configuration with its local native registrations merged in as instances,
-/// exactly as `resolve` merges them for the host's effective views: a declared
-/// instance wins as a whole, and nothing is added when the plugin's configuration is disabled.
+/// by the same `resolve` that builds the host's effective views, but without consulting the
+/// adapter plugins' configurations: an instance declared here wins as a whole, and nothing is
+/// added when the plugin's configuration is disabled.
 /// When the registration state cannot be read, the declared configuration is returned
 /// unchanged, so a damaged registration file never hides declared instances.
 ///

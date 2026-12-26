@@ -6,9 +6,10 @@
 //! operation against the authenticated invocation; this module only shapes requests, derives
 //! retry-stable identities and presents bounded results.
 //!
-//! `harness.continue`, `harness.result` and `harness.interrupt` try the native interface first
-//! and fall back to the external managed-session path when the session is not a native
-//! delegated child. `harness.wait` and `harness.context` are native only.
+//! `harness.continue`, `harness.result`, `harness.respond` and `harness.interrupt` try the native
+//! interface first and fall back to the external managed-session path when the session is not a
+//! native delegated child; a `harness.result` with an `after` cursor goes straight to the external
+//! path. `harness.wait` and `harness.context` are native only.
 
 use bcode_session_models::SessionId;
 use bcode_session_models::delegation::{
@@ -100,7 +101,8 @@ const fn enabled_by_default() -> bool {
 ///
 /// # Errors
 ///
-/// * Unknown fields, or zero-valued limits.
+/// * Unknown or mistyped fields, or a zero `max_depth`, `max_active_children` or
+///   `queue_concurrency`.
 pub fn settings(config: &Value) -> Result<NativeSettings, String> {
     let Some(native) = config.get("native").filter(|value| !value.is_null()) else {
         return Ok(NativeSettings::default());
@@ -146,7 +148,8 @@ pub struct NativeDelegateOptions {
     /// Absolute working directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Whether `cwd` is a registered worktree of the parent's repository.
+    /// Whether `cwd` must be the top directory of an existing Git checkout, of the parent's
+    /// repository or another local one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
     /// Create a new worktree with this task name for the child.
@@ -790,8 +793,8 @@ pub fn refill_cue(lanes: &NativeLaneFacts) -> Option<String> {
     Some(cue)
 }
 
-/// `text` shortened to at most `max_bytes`, keeping its beginning and its (usually
-/// concluding) end on character boundaries.
+/// `text` shortened to at most `max_bytes` (or to the gap marker alone, if that is longer),
+/// keeping its beginning and its (usually concluding) end on character boundaries.
 fn shorten(text: &str, max_bytes: usize) -> String {
     const GAP: &str = " … ";
     if text.len() <= max_bytes {
@@ -846,7 +849,7 @@ fn insert_children(output: &mut Value, children: Vec<NativeChildSummary>) {
 /// How much of the fields around a child's result a listing keeps, from most to least.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Detail {
-    /// Everything; previews only shortened to their share.
+    /// Up to [`WAIT_PENDING`] pending prompts; previews only shortened to their share.
     Shared,
     /// One pending prompt, saying what is asked and why, without its resources.
     Brief,
