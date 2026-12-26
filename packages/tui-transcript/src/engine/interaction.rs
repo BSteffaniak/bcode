@@ -150,7 +150,7 @@ impl TranscriptEngine {
     }
 
     /// Full transcript-region geometry; [`Self::geometry`] is the effective viewport (the
-    /// region minus the latest-bar row while the bar is shown, F6).
+    /// region minus the scrollbar gutter, and the latest-bar row while the bar is shown, F6).
     #[must_use]
     pub const fn region(&self) -> ViewportGeometry {
         self.latest.region()

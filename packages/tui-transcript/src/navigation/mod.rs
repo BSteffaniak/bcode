@@ -424,7 +424,7 @@ pub enum JumpGoal {
 /// A jump waiting for a window result (T14, T16, T18, T21, T27).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PendingJump {
-    /// Window generation the request was issued for.
+    /// Window generation when the jump was made; its request is issued for a later one.
     pub generation: u64,
     /// Requested window.
     pub request: WindowRequest,

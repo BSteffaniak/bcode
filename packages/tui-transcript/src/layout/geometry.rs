@@ -252,7 +252,7 @@ pub struct ContentKeyRegion {
 pub enum PaintSlotKind {
     /// Activity spinner glyph; one cell.
     Spinner,
-    /// Elapsed time since `started_at_ms`, right-aligned in the reserved cells.
+    /// Elapsed time since `started_at_ms`.
     Elapsed {
         /// Wall-clock start in milliseconds.
         started_at_ms: u64,
