@@ -1,7 +1,7 @@
 //! Reading tool arguments while they stream.
 //!
 //! A request draft carries the arguments a model has written so far: JSON that may stop
-//! anywhere, inside a string, an escape or a `\\u` sequence. These helpers decode what is
+//! anywhere, inside a string, an escape or a `\u` sequence. These helpers decode what is
 //! complete enough to show, never inventing text.
 
 use std::collections::BTreeMap;

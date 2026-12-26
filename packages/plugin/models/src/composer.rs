@@ -9,6 +9,12 @@
 //! unsupported, never interpreted as v1. Grammar, ranking and search belong to
 //! contributors; clients display labels and apply validated text edits only.
 //! All offsets are UTF-8 byte offsets, not scalar, grapheme or terminal-cell offsets.
+//!
+//! Validation bounds IDs, display text and interaction state.
+//! IDs, including state keys, binding identities and error codes, are nonblank, at most 256
+//! bytes and free of control characters. Titles, hints, labels and details are at most 1024
+//! bytes without control characters, and candidate and action labels are nonblank. Interaction
+//! state holds at most 8 entries, with values of at most 256 bytes.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +98,7 @@ pub struct ComposerDocument {
     pub cursor: usize,
     /// Optional normalized selection. `None` or a collapsed range at `cursor`
     /// permits activation; noncollapsed selections exclude composer activation.
+    /// `cursor` must be one of the range's ends.
     /// Selection changes must advance `revision`, just like cursor changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ComposerTextRange>,

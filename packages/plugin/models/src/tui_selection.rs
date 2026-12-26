@@ -30,6 +30,8 @@ pub struct PluginTuiSelectionRow {
 
 impl PluginTuiSelectionRow {
     /// Whether bounded source metadata preserves UTF-8 and terminal cell boundaries.
+    ///
+    /// The bounds are 256 bytes of `identity`, 256 KiB of `text` and 4096 cells.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         if self.identity.len() > 256 || self.text.len() > 256 * 1024 || self.cells.len() > 4096 {
