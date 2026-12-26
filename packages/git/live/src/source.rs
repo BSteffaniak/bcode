@@ -334,7 +334,8 @@ enum Command {
 }
 
 /// One watch per directory git does not ignore, maintained by a worker thread as
-/// directories appear, disappear, or become ignored or not.
+/// directories appear, disappear, or stop being ignored. Directories that become ignored stay
+/// watched.
 pub struct PrunedSource {
     commands: mpsc::Sender<Command>,
     counters: Arc<Counters>,

@@ -30,7 +30,10 @@ pub trait LiveSession: Send {
     /// Ask for work beyond reacting to changes.
     fn request(&self, request: Request);
 
-    /// Whether changes are watched (otherwise only requests bring updates).
+    /// Whether the watcher started (otherwise only requests bring updates).
+    ///
+    /// Stays `true` when it then cannot watch the worktree, which [`LiveUpdate::errors`]
+    /// reports.
     fn watching(&self) -> bool;
 }
 
@@ -103,7 +106,7 @@ impl Hub {
         }
     }
 
-    /// Whether changes are watched.
+    /// Whether the watcher started (see [`LiveSession::watching`]).
     #[must_use]
     pub const fn watching(&self) -> bool {
         self.watching

@@ -99,7 +99,8 @@ pub struct LiveUpdate {
     /// Other worktrees no longer kept.
     pub removed: Vec<PathBuf>,
     /// Refs, stashes, tags, configuration, operations in progress or the worktree list
-    /// changed; reload what shows them.
+    /// changed; reload what shows them. Only change events and their loss set this: after a
+    /// [`Request`] without watching, reload regardless.
     pub metadata: bool,
     /// Change events named files in the client's own worktree; lost events and
     /// [`Request::Full`] do not set this.
