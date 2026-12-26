@@ -10,6 +10,10 @@ else depends on them.
 bcode machine create work            # create, wait, set up
 bcode machine open work              # Bcode on the machine, in this terminal
 bcode machine open work web          # the same, in the directory ~/web there
+bcode machine status                 # what every machine and agent does; see below
+bcode machine wait                   # until an agent finishes, fails or asks something
+bcode machine send work "Go on."     # to an agent that has a session already
+bcode machine answer                 # what agents ask; see below
 bcode machine sessions               # what runs where, on every running machine
 bcode machine open work --session ID # continue one of them
 bcode machine run work -- cargo test # one command; its input and output pass through
@@ -18,7 +22,8 @@ bcode machine list
 bcode machine extend work --hours 4
 bcode machine stop work              # keeps the disk
 bcode machine start work
-bcode machine delete work
+bcode machine stop 'bm*'             # several at once, by a pattern; see below
+bcode machine delete work            # says what is lost and asks
 bcode machine continue work          # go on with the work of one that ended
 
 bcode machine create work --profile web   # a kind of machine you described; see below
@@ -49,6 +54,85 @@ cannot be asked. `delete` refuses every name that is not remembered while a prov
 the provider too, as in `bcode machine delete github/web`, to say which one you mean. If a machine is gone
 together with its provider, `bcode machine forget boat/web` drops what is remembered of it. That deletes no
 machine and ends no access.
+
+## What machines and their agents do
+
+```text
+$ bcode machine status
+STATE                MACHINE  FOR    STOPS IN  DISK  MEMORY  LOAD   WHAT
+waits for an answer  web      4m     2h10m     41%   38%     0.3/4  tabs +2 · codex gpt-5 · Run rm -r build
+failed               api      12m    1h55m     93%!  40%     0.0/4  main ^1 #212 · claude-code opus · the stream broke
+working              docs     5s     3h01m     40%   71%     3.9/4  docs · claude-code opus · Now the examples.
+boat: 81.5 hours left, 3.0 used in an hour now, which lasts 27h10m; filled up in 9d
+```
+
+One line for each agent, those that need somebody first. An agent `waits for an answer`, has `failed`,
+is `at a usage limit`, `silent` (it works, but gave no sign for 15 minutes), `interrupted`, `finished`,
+`working` or `idle`. `FOR` is the time since it last did something. `WHAT` is the branch with uncommitted
+files (`+2`), commits that no remote has (`^1`) and its pull request, the harness and model, and what it
+asks, why it failed or what it said last. Of each machine the newest session is shown, and others when
+they work or need somebody.
+
+`--watch` keeps the list current. `--json` prints everything, also what has no column, as the versioned
+type `MachinesStatus` of `packages/machines/models`. All machines are asked at once. One that does not
+answer, or is off, is shown as it was last seen from this computer, with the age. The last few get 5 seconds
+after most of them answered, and none more than 30. For 40 machines the command needs about 4 seconds, when
+the service takes 0.3 seconds for a question and a connection takes one.
+
+The Bcode on the machine tells all of this about its sessions; no file of a harness is read. One that is
+older than `bcode session status` only tells which agents work. Pull requests need `gh` there and are
+looked up every ten minutes.
+
+```sh
+bcode machine wait                    # any agent on any machine
+bcode machine wait 'bm*' --timeout 60 # minutes
+bcode machine send web "Also update the docs."
+bcode machine send web/SESSION --file more.md
+bcode machine send web --now "Stop, use the other API."
+bcode machine answer                  # list what agents ask
+bcode machine answer web ID           # all of one request
+bcode machine answer web ID --approve # or --deny, or --payload answer.json for a question
+```
+
+`wait` returns as soon as an agent finishes, fails, is interrupted or asks something, and prints which.
+What ended before is not told; what is asked already is. It exits with 0 when something happened, 3 when no
+agent works there, 124 when the time is up, and 1 on an error.
+
+`send` goes to the machine's newest session, or to the one that is named. A busy agent gets the message
+when it is done with its turn. `--now` ends the turn first, and nothing is sent when that fails.
+
+`answer` uses `bcode permission` and `bcode interaction` on the machine, so it can answer what those can.
+
+### Several machines
+
+`extend`, `stop`, `start`, `run`, `sync`, `apply`, `send`, `status`, `wait` and `delete` take several names
+and patterns, in quotes so that your shell leaves them alone. All but `delete` also take `--all`. In `run`,
+commas separate several names.
+
+```sh
+bcode machine extend 'bm*' --hours 4
+bcode machine run web,api -- git status --short
+bcode machine run --all -- df -h /
+```
+
+Up to 16 machines are worked on at the same time. Each gets a line with its result, and the command fails
+when one of them failed. When a machine that you named does not exist, nothing is done to the others.
+
+### Before something is lost
+
+`delete` always asks first. `stop` asks where an agent still works or work was not pushed, or where a
+machine keeps nothing. The question tells what is lost on each machine:
+
+```text
+$ bcode machine stop 'bm*'
+bm3 loses:
+  session “Fix the tabs” is still working
+  ~/web on tabs: 2 uncommitted files, 1 unpushed commit
+Stop bm3? [y/N]
+```
+
+Only `y` or `yes` goes on. `--yes` skips the question. Without a terminal and without `--yes` the command
+fails and changes nothing.
 
 ## What a machine gets from you
 
@@ -378,7 +462,7 @@ when something changed, and twice shortly before the end.
   `bcode machine` command start it when needed. When this computer was off at the end, it goes on as
   soon as Bcode runs again, within a day. The log is `machines/watch.log` in Bcode's state directory.
 * **Otherwise** `bcode machine continue NAME` goes on whenever you like, on a new machine or, with
-  `--as`, under another name. Saved work is kept for 30 days, or until `delete NAME --discard`.
+  `--as`, under another name. Saved work is kept for 30 days, or until `delete NAME`.
 
 Running programs do not move: an agent's turn is ended and it is asked to go on. A checkout whose
 remote no longer has the commits it builds on cannot be put back; what was saved of it is then in
@@ -388,9 +472,6 @@ The machine only gets links that store these two files and expire with it. The s
 unpublished work, so keep it private. `save_work = true` also saves the work of machines that keep
 their disk, for `continue` to copy; `save_work = false` turns all of this off, and
 `auto_continue = false` leaves going on to you.
-
-`delete` refuses while a running machine's checkouts hold work that was not pushed, unless told
-`--discard`.
 
 ## Configuration
 
@@ -465,7 +546,8 @@ Serve `machine-provider/v1` (`packages/machines/models/bpdl/machine-provider.bpd
 Naming, waiting, setup and the commands stay here. Only show machines created through the provider,
 and create them without the account's own secrets. A provider of computers that already exist sets
 `existing`; it is used by `add` instead of `create`. Say with `no_copies` and `disposable` what a
-service cannot do; packs then take its place.
+service cannot do; packs then take its place. With `tells_allowance`, `allowance` tells what is left to use
+and how fast it goes.
 
 To keep packed machines elsewhere, serve `file-store/v1` (`file-store.bpdl` beside it). It needs to
 hand out links that work without its credentials.

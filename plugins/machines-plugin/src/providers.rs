@@ -2,8 +2,8 @@
 use crate::channel::Channels;
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
-    MachineList, MachineProviderInfo, MachineRequest, MachineState, contract,
+    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState, contract,
     contract::client as api,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
@@ -220,6 +220,11 @@ impl Provider<'_> {
         };
         self.call::<api::ReachEndpoint>(&api::ReachRequest { request })
             .await
+    }
+
+    /// What is left to use there. Only one that says so can tell.
+    pub async fn allowance(&self) -> Result<MachineAllowance, String> {
+        self.call::<api::AllowanceEndpoint>(&()).await
     }
 
     async fn call<E: TypedServiceEndpoint>(

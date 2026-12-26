@@ -1,0 +1,148 @@
+use super::*;
+use crate::fleet::{Fleet, asking, finished, working};
+
+fn words(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| (*word).to_owned()).collect()
+}
+
+fn to(names: &[&str], now: bool) -> Send {
+    Send {
+        words: words(names),
+        file: None,
+        all: false,
+        now,
+    }
+}
+
+#[test]
+fn the_last_word_is_the_text() {
+    let id = SessionId::new();
+    let named = format!("boat/web/{id}");
+    let found = letter(words(&[&named, "api", "Go on."]), false, false).expect("letter");
+    assert_eq!(found.names, ["boat/web", "api"]);
+    assert_eq!(found.sessions, [("boat/web".to_owned(), id)]);
+    assert_eq!(found.text.as_deref(), Some("Go on."));
+    let found = letter(words(&["web", "api"]), false, true).expect("letter");
+    assert_eq!((found.names.len(), found.text), (2, None));
+    assert!(letter(words(&["Go on."]), true, false).is_ok());
+    for (named, all, file) in [
+        (&["web"][..], false, false),
+        (&[], false, true),
+        (&["Go", "on."], true, false),
+        (&["web"], true, true),
+        (&[&*format!("w*/{id}"), "Go on."], false, false),
+    ] {
+        assert!(letter(words(named), all, file).is_err(), "{named:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_message_reaches_the_newest_session_unless_one_is_named() {
+    let fleet = Fleet::new(["web", "api"]);
+    let (newest, older) = (working("Tabs"), finished("Docs"));
+    fleet.agents("web", &[older.clone(), newest.clone()]);
+    fleet.agents("api", std::slice::from_ref(&older));
+    let (newest, older) = (newest.glance.session_id, older.glance.session_id);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+
+    let text = "Say \"$HOME\"\nand 'that'";
+    assert_eq!(send(&providers, to(&["*", text], false)).await, Ok(()));
+    let expected = |id| format!("send {id} --stdin --json\n{text}\n");
+    assert_eq!(fleet.asked("web"), expected(newest));
+    assert_eq!(fleet.asked("api"), expected(older));
+
+    // It is interrupted first, and other machines are left alone.
+    let named = format!("web/{older}");
+    assert_eq!(send(&providers, to(&[&named, "Stop."], true)).await, Ok(()));
+    let now = format!("cancel {older} --json\nsend {older} --stdin --json\nStop.\n");
+    assert_eq!(fleet.asked("web"), expected(newest) + &now);
+    assert_eq!(fleet.asked("api"), expected(older));
+}
+
+#[tokio::test]
+async fn a_message_that_did_not_arrive_is_told_with_the_reason() {
+    let fleet = Fleet::new(["web", "new"]);
+    let session = working("Tabs");
+    let id = session.glance.session_id;
+    fleet.agents("web", &[session]);
+    fleet.write("web", "refuses", "the harness cannot be interrupted");
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let error = send(&providers, to(&["web", "Stop."], true)).await;
+    let error = error.expect_err("refused");
+    assert!(error.contains("cannot be interrupted"), "{error}");
+    assert!(error.contains("nothing was sent"), "{error}");
+    assert_eq!(fleet.asked("web"), format!("cancel {id} --json\n"));
+
+    let error = send(&providers, to(&["new", "Go on."], false)).await;
+    assert!(error.expect_err("no session").contains("no session yet"));
+    fleet.write("web", "unreachable", "");
+    let fakes = fleet.fakes();
+    let error = send(&fakes.providers(), to(&["web", "Go on."], false)).await;
+    assert!(error.is_err());
+}
+
+#[tokio::test]
+async fn what_an_agent_asks_is_answered_there() {
+    let fleet = Fleet::new(["web"]);
+    fleet.agents("web", &[asking("Tabs", "it's p1", "Run ls")]);
+    fleet.write(
+        "web",
+        "permissions",
+        r#"[{"permission_id":"it's p1","tool":"ls"}]"#,
+    );
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let with = |reply| Answer {
+        name: Some("web".to_owned()),
+        id: Some("it's p1".to_owned()),
+        reply,
+        json: false,
+    };
+    let everything = Answer {
+        name: None,
+        id: None,
+        ..with(Reply::default())
+    };
+    assert_eq!(answer(&providers, everything).await, Ok(()));
+    assert_eq!(answer(&providers, with(Reply::default())).await, Ok(()));
+    let approve = Reply {
+        approve: true,
+        remember: true,
+        ..Reply::default()
+    };
+    assert_eq!(answer(&providers, with(approve)).await, Ok(()));
+    let payload = tempfile::NamedTempFile::new().expect("file");
+    std::fs::write(payload.path(), r#"{"a":1}"#).expect("written");
+    let question = Reply {
+        payload: Some(payload.path().to_owned()),
+        ..Reply::default()
+    };
+    assert_eq!(answer(&providers, with(question)).await, Ok(()));
+    let asked = fleet.asked("web");
+    assert!(
+        asked.ends_with(
+            "permission approve it's p1 --remember --json\n\
+             interaction respond it's p1 --payload - --json\n{\"a\":1}\n"
+        ),
+        "{asked}"
+    );
+    fleet.write("web", "refuses", "nothing waits for that");
+    let deny = Reply {
+        deny: true,
+        ..Reply::default()
+    };
+    let error = answer(&providers, with(deny)).await.expect_err("gone");
+    assert_eq!(error, "web: Error: nothing waits for that");
+}
+
+#[test]
+fn a_request_is_found_among_other_output() {
+    let output = "Hi [you] {there}\n[\n {\"permission_id\": \"a\", \"x\": {\"exchange_id\": \"b\"}},\n \
+                  {\"permission_id\": \"c\"}\n]\n{\"request\": {\"exchange_id\": \"d\"}}\n";
+    for id in ["a", "c", "d"] {
+        assert!(request(output, id).is_some(), "{id}");
+    }
+    assert_eq!(request(output, "b"), None);
+}

@@ -176,7 +176,7 @@ fn untold(work: &Work, problem: &str) -> String {
     format!(
         "{name} saved work on {provider}, which cannot tell now whether that machine ended:\n\
          {problem}\nTry again later. If you mean a machine of another provider, name both, as in \
-         PROVIDER/{name}. `bcode machine forget {provider}/{name} --discard` deletes the work."
+         PROVIDER/{name}. `bcode machine forget {provider}/{name}` deletes the work."
     )
 }
 
