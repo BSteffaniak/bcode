@@ -7,7 +7,9 @@
 //! Each strict `instance` contains the portable identity fields (`instance_id`, `plugin_id`,
 //! `executable`, `config_namespace`, `auth`); `auth` contains only provider/profile/namespace/custody
 //! references. Keys must equal instance IDs. Defaults must name enabled entries. Missing settings
-//! are not defaults. Paths and native plugin availability remain host/native admission concerns.
+//! are not defaults, except in `native`: Bcode children are enabled by default, whatever the
+//! top-level `enabled` says. Paths and native plugin availability remain host/native admission
+//! concerns.
 //! The host must register this service only for the enabled generic plugin and must re-admit the
 //! returned instance through the managed application boundary before any execution or auth effect.
 
