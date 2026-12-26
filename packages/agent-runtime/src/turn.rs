@@ -455,8 +455,8 @@ pub trait InvocationServiceRouter: Send + Sync {
 /// that staging if the gate returns `None`. The commit closure must perform the externally visible
 /// publication. The gate holds the owning turn's publication lock across the closure, so
 /// cancellation or generation supersession linearizes strictly before or after the artifact
-/// commit. Commit closures must not synchronously request cancellation or begin a new generation
-/// for the same turn owner because those transitions wait for this boundary.
+/// commit. Commit closures must not synchronously emit to, cancel, complete, or supersede the turn
+/// because those operations wait for this boundary and would deadlock.
 pub struct ArtifactCommitGuard {
     turn: TurnScope,
     invocation_id: Arc<str>,

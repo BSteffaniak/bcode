@@ -265,6 +265,9 @@ pub struct AgentTurnRequest {
     /// Whether `prompt` should be appended as a new user message.
     pub append_prompt: bool,
     /// Model-callable tool definitions available to the provider.
+    ///
+    /// The provider/tool loop does not add the tools of its [`ToolCatalog`], which only resolves
+    /// the calls the provider makes.
     pub tools: Vec<ToolDefinition>,
     /// Host-resolved provider tool-call policy.
     pub tool_call_policy: bcode_model::ToolCallRequestPolicy,
@@ -1157,7 +1160,8 @@ pub struct ToolResultTransform {
     pub truncated_text_fields: usize,
     /// Number of excess structured content items omitted.
     pub omitted_content_items: usize,
-    /// Number of unsafe or oversized reference fields omitted from model context.
+    /// Number of image references omitted from model context because a field was oversized or
+    /// contained a sensitive value.
     pub omitted_reference_fields: usize,
     /// Number of inline images omitted from model context because they were oversized or
     /// contained a sensitive value.
