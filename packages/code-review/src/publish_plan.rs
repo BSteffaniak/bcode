@@ -555,6 +555,7 @@ pub fn bundle_thread(
         selected_diff_lines,
         hunk_context,
         summary_only: planned.summary_only,
+        outdated: false,
     }
 }
 

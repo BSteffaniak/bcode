@@ -1087,6 +1087,7 @@ fn local_markdown_publisher_preview_is_local_review_report() {
         }],
         threads: vec![ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: "thread-1".to_string(),
             anchor: DraftAnchor {
                 group: None,
@@ -1177,6 +1178,7 @@ fn local_markdown_groups_review_level_threads() {
         files: Vec::new(),
         threads: vec![ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: "thread-review".to_string(),
             anchor: DraftAnchor {
                 group: None,
@@ -1313,6 +1315,7 @@ fn markdown_export_writes_selected_publish_bundle_to_requested_file() {
         files: Vec::new(),
         threads: vec![ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: "thread-1".to_string(),
             anchor: DraftAnchor {
                 group: None,
