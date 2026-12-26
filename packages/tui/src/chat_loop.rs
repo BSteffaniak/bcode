@@ -20,7 +20,7 @@ use super::activity::ActivityState;
 use super::artifact_stream::{ActiveArtifactFetchCompletion, ArtifactStreamCoordinator};
 use super::command_palette::BmuxCommandPalette;
 use super::daemon_issue;
-use super::effects::{DaemonObservation, TuiEffect, TuiEffectResult};
+use super::effects::{DaemonObservation, LimitWaitRead, TuiEffect, TuiEffectResult};
 use super::interactive_surface::{
     InteractiveSurfaceEventOutcome, InteractiveSurfaceQueue, InteractiveSurfaceRequest,
     InteractiveSurfaceState,
@@ -4658,7 +4658,7 @@ pub fn apply_effect_result_with_frontend(
             result,
             limit_wait,
         } => {
-            if let Some(limit_wait) = limit_wait {
+            if let LimitWaitRead::Known(limit_wait) = limit_wait {
                 chat.app.set_limit_wait(limit_wait);
             }
             super::managed_flow::apply_queue_result(chat, withdrawal, result);

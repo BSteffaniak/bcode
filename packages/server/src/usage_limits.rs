@@ -560,7 +560,7 @@ impl UsageLimits {
         };
         match outcome {
             Continued::Delivered => {
-                tracing::info!(%session, "session goes on after its usage limit")
+                tracing::info!(%session, "session goes on after its usage limit");
             }
             Continued::Uncertain(reason) => {
                 tracing::warn!(%session, %reason, "it is not certain that the session goes on after its usage limit");
@@ -576,11 +576,13 @@ impl UsageLimits {
                 entry.record.phase = Phase::Waiting;
                 entry.record.continue_at_ms = Some(now + GROWING[step.min(GROWING.len() - 1)]);
                 entry.save();
+                drop(inner);
                 return;
             }
         }
         entry.record.phase = Phase::Trying;
         entry.save();
+        drop(inner);
     }
 
     /// How long nothing is due, seen from `now`.

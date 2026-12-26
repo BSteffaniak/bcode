@@ -498,6 +498,22 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         Ok(answered)
     }
 
+    /// Note a usage limit that ended a turn, and that a later turn went on.
+    async fn note_limits(
+        &self,
+        owner: &HarnessOwner,
+        auth: &bcode_harness_models::HarnessAuthBinding,
+        observations: &[bcode_harness_models::HarnessObservation],
+    ) {
+        if let Some(limits) = &self.limits
+            && (crate::usage_limits::reached(observations).is_none()
+                || self.store.waits_for_limits(owner).await)
+        {
+            let now = crate::current_unix_millis();
+            limits.observed(owner.session_id, auth, observations, now);
+        }
+    }
+
     /// Observe one bounded live page, persisting normalized observations before returning them.
     /// Native tools/subagents are inert evidence; idle/results never complete an assignment.
     /// # Errors
@@ -561,17 +577,8 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         let live = std::mem::take(&mut page.live);
         // Before the commit, so that whoever reads the page finds the wait. A page that fails to
         // commit is offered again and changes nothing then.
-        if let Some(limits) = &self.limits
-            && (crate::usage_limits::reached(&page.observations).is_none()
-                || self.store.waits_for_limits(owner).await)
-        {
-            limits.observed(
-                owner.session_id,
-                &session.instance.auth,
-                &page.observations,
-                crate::current_unix_millis(),
-            );
-        }
+        self.note_limits(owner, &session.instance.auth, &page.observations)
+            .await;
         let mut host_decisions = Vec::new();
         if self.unchanged_idle_page(
             owner.session_id,

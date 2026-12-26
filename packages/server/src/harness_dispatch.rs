@@ -1867,6 +1867,38 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         }
     }
 
+    /// Deliver a message, or hold it while the agent is busy.
+    async fn submit_admitted(
+        &self,
+        state: &Arc<crate::ServerState>,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        owner: &HarnessOwner,
+        request_id: &str,
+        submission: bcode_harness_models::HarnessSubmission,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        // Whoever sends something goes on before the usage limit is known to be reset.
+        let waited = state.usage_limits.turn_begins(owner.session_id);
+        let result = async {
+            let Some(app) = application else {
+                return self.runtime.submit(owner, submission).await;
+            };
+            let held = self
+                .hold_while_busy(state, owner, request_id, &submission)
+                .await?;
+            match held {
+                Some(held) => Ok(held),
+                None => app.submit(owner.session_id, submission).await,
+            }
+        }
+        .await;
+        if let Some(waited) = waited
+            && not_delivered(&result)
+        {
+            state.usage_limits.turn_refused(owner.session_id, waited);
+        }
+        result
+    }
+
     async fn execute_admitted(
         &self,
         state: &Arc<crate::ServerState>,
@@ -1904,29 +1936,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             }
             HarnessRequestKind::Submit { submission, .. } => {
                 check(&submission.session_id, submission.generation)?;
-                // Whoever sends something goes on before the usage limit is known to be reset.
-                let waited = state.usage_limits.turn_begins(owner.session_id);
-                let result = async {
-                    if application.is_some()
-                        && let Some(held) = self
-                            .hold_while_busy(state, owner, &request_id, &submission)
-                            .await?
-                    {
-                        return Ok(held);
-                    }
-                    if let Some(app) = &application {
-                        app.submit(owner.session_id, submission).await
-                    } else {
-                        self.runtime.submit(owner, submission).await
-                    }
-                }
-                .await;
-                if let Some(waited) = waited
-                    && not_delivered(&result)
-                {
-                    state.usage_limits.turn_refused(owner.session_id, waited);
-                }
-                result
+                self.submit_admitted(state, application.as_ref(), owner, &request_id, submission)
+                    .await
             }
             HarnessRequestKind::Respond { response, .. } => {
                 check(&response.session_id, response.generation)?;
@@ -2848,7 +2859,7 @@ async fn dispatch_request(
         }
         operation if operation == contract::OP_LIMIT_WAITS.as_str() => {
             let query = decode::<client::LimitWaitsEndpoint>(request)?.request;
-            respond::<client::LimitWaitsEndpoint>(&dispatch_limit_waits(state, &caller, query)?)
+            respond::<client::LimitWaitsEndpoint>(&dispatch_limit_waits(state, &caller, &query)?)
         }
         operation if operation == contract::OP_END_LIMIT_WAIT.as_str() => {
             let query = decode::<client::EndLimitWaitEndpoint>(request)?.request;
@@ -2875,7 +2886,7 @@ async fn dispatch_request(
 fn dispatch_limit_waits(
     state: &crate::ServerState,
     caller: &ManagedCaller,
-    query: managed::ManagedLimitWaitsRequest,
+    query: &managed::ManagedLimitWaitsRequest,
 ) -> Result<managed::ManagedLimitWaits, ErrorResponse> {
     if !matches!(caller, ManagedCaller::Client(_)) {
         return Err(failure(ManagedHarnessError::Unsupported));

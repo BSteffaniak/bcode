@@ -1714,6 +1714,15 @@ impl DaemonObservation {
     }
 }
 
+/// What is known of the usage limit that a session waits for.
+#[derive(Debug)]
+pub enum LimitWaitRead {
+    /// It was not read, so what was known before still counts.
+    Unknown,
+    /// What the session waits for, if it does.
+    Known(Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>),
+}
+
 /// Completed TUI background work.
 pub enum TuiEffectResult {
     /// A V2 transcript engine history request completed (W3, W5, W10, W11).
@@ -2130,8 +2139,8 @@ pub enum TuiEffectResult {
         withdrawal: Option<(String, bool)>,
         /// Held input and whether the withdrawal took effect.
         result: Result<bcode_plugin_sdk::managed_session::ManagedQueuedInput, ClientError>,
-        /// The usage limit that holds input back; absent when it was not read.
-        limit_wait: Option<Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>>,
+        /// The usage limit that holds input back.
+        limit_wait: LimitWaitRead,
     },
     /// Result for one managed native setting change.
     ManagedSessionConfigured {
@@ -2745,7 +2754,7 @@ impl TuiEffect {
             Self::LoadManagedQueue => TuiEffectResult::ManagedQueueLoaded {
                 withdrawal: None,
                 result: Err(client_error),
-                limit_wait: None,
+                limit_wait: LimitWaitRead::Unknown,
             },
             Self::WithdrawManagedQueued {
                 submission_id,
@@ -2753,7 +2762,7 @@ impl TuiEffect {
             } => TuiEffectResult::ManagedQueueLoaded {
                 withdrawal: Some((submission_id, edit)),
                 result: Err(client_error),
-                limit_wait: None,
+                limit_wait: LimitWaitRead::Unknown,
             },
             Self::ConfigureManagedSession {
                 mutation_id,
@@ -3460,7 +3469,10 @@ impl TuiEffect {
             Self::LoadManagedQueue => TuiEffectResult::ManagedQueueLoaded {
                 withdrawal: None,
                 result: commands.queued_input().await,
-                limit_wait: commands.limit_wait().await.ok(),
+                limit_wait: commands
+                    .limit_wait()
+                    .await
+                    .map_or(LimitWaitRead::Unknown, LimitWaitRead::Known),
             },
             Self::WithdrawManagedQueued {
                 submission_id,
@@ -3468,7 +3480,7 @@ impl TuiEffect {
             } => TuiEffectResult::ManagedQueueLoaded {
                 result: commands.withdraw_queued_input(submission_id.clone()).await,
                 withdrawal: Some((submission_id, edit)),
-                limit_wait: None,
+                limit_wait: LimitWaitRead::Unknown,
             },
             Self::RespondManagedInteraction {
                 generation: target,
