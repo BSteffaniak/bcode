@@ -236,8 +236,10 @@ mod tests {
         }
     }
 
-    /// Every `bcode` command in the shell blocks of the site, parsed as the released program does:
-    /// with the commands of its bundled plugins, some of which replace a command of the root.
+    /// Every `bcode` command in the shell blocks of the site, parsed with the commands of the
+    /// root and of the plugins that the dev-dependency `bcode_bundled_plugins` enables, some of which
+    /// replace a command of the root. A page that shows a command of another plugin needs its feature
+    /// there.
     #[tokio::test]
     async fn cli_examples_are_accepted_by_the_real_parser() {
         let parser = bcode_cli::selected_root_command(

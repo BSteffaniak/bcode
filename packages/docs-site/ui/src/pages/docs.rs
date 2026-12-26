@@ -398,7 +398,6 @@ mod tests {
 
     #[test]
     fn config_examples_use_only_documented_keys_and_valid_values() {
-        let mut examples = 0;
         for section in [
             model_config_examples(),
             auth_config_examples(),
@@ -408,15 +407,15 @@ mod tests {
             tools_config_examples(),
             session_import_config_examples(),
         ] {
-            for block in section.split("```toml\n").skip(1) {
+            let blocks: Vec<_> = section.split("```toml\n").skip(1).collect();
+            assert!(!blocks.is_empty(), "no example in: {section}");
+            for block in blocks {
                 let (example, _) = block.split_once("```").expect("closed code block");
                 assert_eq!(unknown_config_keys(example), [""; 0], "{example}");
                 toml::from_str::<BcodeConfig>(example)
                     .unwrap_or_else(|error| panic!("{error}\n{example}"));
-                examples += 1;
             }
         }
-        assert!(examples >= 9, "only {examples} examples were found");
     }
 
     #[test]

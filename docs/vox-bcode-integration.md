@@ -13,8 +13,8 @@ feature, part of `distribution`, registers it, and it can be disabled like any o
 capture and local recognition need the separate `vox-native-dictation` feature.
 
 * `commands()` contributes `vox.start`, `vox.stop`, `vox.toggle`, `vox.cancel` and `vox.status` to
-  the palette and to slash discovery (`/vox-start` and so on). Arguments are rejected. No active
-  session is required.
+  the palette and to slash discovery (`/vox-start` and so on). They take no arguments: the daemon and
+  `LocalFrontend` reject any, and the TUI ignores them. No active session is required.
 * `VoxPlugin` contributes these commands and provides the control contract to the daemon, always
   without a local runtime. Daemon actions therefore fail with `local_frontend_required`, and daemon
   status says unavailable, never a synthetic Idle.
