@@ -2,7 +2,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Provider-owned compressed deep search for normalized shell and tool output.
+//! Provider-owned compressed deep search for normalized shell and tool output and, unless the
+//! `index_milestones` setting is off, session milestones.
 //!
 //! The provider accepts only portable projected records. It never opens canonical session storage.
 
@@ -549,7 +550,8 @@ impl CompressedSearch {
     }
 
     /// The provider state mutex intentionally remains held while `operation` runs so manifest,
-    /// chunks, checkpoints, and cache mutate as one in-process critical section.
+    /// chunks, and checkpoints mutate as one in-process critical section. Scans run outside it and
+    /// fill the shared chunk cache under the cache's own lock.
     #[allow(clippy::significant_drop_tightening)]
     fn with_state<T>(
         &self,
