@@ -5,8 +5,8 @@
 //! Policy-free current session persistence capabilities used by historical migration.
 //!
 //! This package declares only operations implemented by the current session runtime. Historical
-//! format inventory, source classification, migration planning, and orchestration do not belong
-//! here.
+//! format inventory, released-format classification, migration planning, and orchestration do not
+//! belong here.
 
 use async_trait::async_trait;
 use bcode_session_models::{SessionEvent, SessionId};
@@ -25,9 +25,9 @@ pub type CanonicalNormalizer =
 pub struct ReplayEvidence {
     /// Ordered source payload digest.
     pub source_payload_digest_sha256: String,
-    /// Converted records keyed by migration-owned source identity.
+    /// Converted record counts keyed by migration-owned source identity.
     pub converted_events: BTreeMap<String, u64>,
-    /// Retired-known records keyed by migration-owned source identity.
+    /// Retired-known record counts keyed by migration-owned source identity.
     pub retired_known_events: BTreeMap<String, u64>,
 }
 
@@ -78,7 +78,7 @@ pub struct NormalizedCanonicalRow {
     pub event: SessionEvent,
     /// Stable migration metric selected by the policy owner, when applicable.
     pub metric_counter: Option<String>,
-    /// Historical source identity when conversion occurred.
+    /// Historical source identity when conversion or inert preservation occurred.
     pub historical_source: Option<String>,
     /// Whether the historical source is retained as inert current history.
     pub retired_known: bool,
@@ -170,10 +170,23 @@ pub trait MigrationTarget: Send {
     /// Implementation-specific failure.
     type Error: Error + Send + Sync + 'static;
 
-    /// Materialize the complete current SQL schema in the migration transaction.
+    /// Materialize the complete current SQL schema in the migration transaction, discarding
+    /// derived state that replay rebuilds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the schema cannot be applied or derived state cannot be discarded.
     async fn materialize_current_schema(&mut self) -> Result<(), Self::Error>;
 
     /// Return a bounded canonical page starting at `start_sequence`.
+    ///
+    /// Rows are in ascending sequence order. A page may contain fewer than `limit` rows even when
+    /// more history follows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails, a row is malformed, or a payload cannot be decoded
+    /// within the implementation's size bound.
     async fn canonical_page(
         &mut self,
         start_sequence: u64,
@@ -181,9 +194,20 @@ pub trait MigrationTarget: Send {
     ) -> Result<Vec<CanonicalRow>, Self::Error>;
 
     /// Replace one canonical row with its normalized current representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the payload cannot be decoded as a current event or the write fails.
     async fn replace_canonical_row(&mut self, row: CanonicalRow) -> Result<(), Self::Error>;
 
-    /// Write migration-owned authoritative current state.
+    /// Supply migration-owned authoritative current state: the context epoch and the JSON-encoded
+    /// context occupancy, if any.
+    ///
+    /// Persistence may be deferred until [`Self::finalize_projectors`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the implementation cannot decode or store the state.
     async fn write_authoritative_state(
         &mut self,
         context_epoch: u64,
@@ -191,22 +215,43 @@ pub trait MigrationTarget: Send {
     ) -> Result<(), Self::Error>;
 
     /// Ingest one normalized current event into all current projectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a projector cannot apply or store the event.
     async fn ingest_projectors(&mut self, event: &SessionEvent) -> Result<(), Self::Error>;
 
     /// Finalize current projectors at the canonical tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `canonical_tail` does not match the ingested events or finalized
+    /// state cannot be stored.
     async fn finalize_projectors(&mut self, canonical_tail: Option<u64>)
     -> Result<(), Self::Error>;
 
     /// Return strict current validation facts after finalization.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the facts cannot be read or stored state fails an integrity check.
     async fn validate_strict_current(&mut self) -> Result<StrictValidation, Self::Error>;
 
     /// Persist one complete durable migration receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an integrity check, receipt encoding, or the write fails.
     async fn persist_migration_receipt(
         &mut self,
         receipt: &MigrationReceipt,
     ) -> Result<(), Self::Error>;
 
     /// Finalize the current writer contract after strict validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an integrity check or a write fails.
     async fn finalize_writer_contract(&mut self) -> Result<(), Self::Error>;
 }
 
@@ -216,6 +261,9 @@ pub enum StorageCompatibility {
     /// The store implements the complete current contract.
     Current { writer_epoch: u64 },
     /// The store is non-current and requires migration orchestration.
+    ///
+    /// Without a contract table, `writer_epoch` is
+    /// [`StorageCompatibilityFacts::legacy_writer_epoch`].
     MigrationRequired { writer_epoch: u64 },
 }
 
@@ -247,7 +295,7 @@ pub struct StorageCompatibilityFacts {
     pub legacy_writer_epoch: u32,
 }
 
-/// Failure returned by migration-owned storage compatibility classification.
+/// Failure returned by storage compatibility classification.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageCompatibilityError {
     /// A source ledger row is not complete.
@@ -261,7 +309,7 @@ pub enum StorageCompatibilityError {
         /// Current writer epoch required by this build.
         expected: u64,
     },
-    /// Migration-owned classification rejected the raw facts.
+    /// Classification rejected the raw facts for the described reason.
     #[error("source storage classification failed: {0}")]
     Classification(String),
 }
@@ -273,7 +321,9 @@ pub enum StorageCompatibilityError {
 ///
 /// # Errors
 ///
-/// Returns an error for dirty/unknown ledgers, inconsistent contracts, or future writer epochs.
+/// Returns an error for incomplete or duplicate ledger rows, a ledger that is not a prefix of the
+/// current one, inconsistent or missing contract facts, an unsupported contract schema, or a future
+/// writer epoch.
 pub fn classify_storage_facts(
     facts: &StorageCompatibilityFacts,
 ) -> Result<StorageCompatibility, StorageCompatibilityError> {
@@ -353,13 +403,13 @@ pub enum CurrentMigrationTargetCapability {
     ReadBoundedCanonicalPage,
     /// Replace one canonical row with its current encoding.
     ReplaceCanonicalRow,
-    /// Write authoritative current state derived from canonical history.
+    /// Supply authoritative current state derived from canonical history.
     WriteAuthoritativeState,
     /// Ingest canonical events into current projectors.
     IngestProjectors,
     /// Finalize current projector checkpoints and authoritative state.
     FinalizeProjectors,
-    /// Strictly validate canonical, projection, compatibility, and write readiness.
+    /// Return strict current validation facts after finalization.
     ValidateStrictCurrent,
     /// Persist the durable migration receipt.
     PersistMigrationReceipt,
