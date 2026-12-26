@@ -2003,6 +2003,46 @@ mod tests {
         assert!(!model(&models, "box/unknown").metadata.has_known_price);
     }
 
+    #[test]
+    fn excluded_candidates_are_recorded_unless_turned_off() {
+        let is_included = |toml: &str| parsed(toml).telemetry.events.include_excluded_candidates;
+
+        assert!(is_included(""));
+        assert!(is_included("[telemetry.events]\ncandidate_limit = 3"));
+        assert!(!is_included(
+            "[telemetry.events]\ninclude_excluded_candidates = false"
+        ));
+    }
+
+    #[test]
+    fn the_toml_examples_of_the_docs_are_valid() {
+        for (file, text) in [
+            ("docs/config.md", include_str!("../../docs/config.md")),
+            ("README.md", include_str!("../../README.md")),
+        ] {
+            let examples = text
+                .split("```toml\n")
+                .skip(1)
+                .map(|rest| rest.split("```").next().unwrap_or_default())
+                .collect::<Vec<_>>();
+            assert!(!examples.is_empty(), "{file}");
+            for example in examples {
+                let mut config = toml::from_str::<BrouterConfig>(example)
+                    .unwrap_or_else(|error| panic!("{file}: {error}\n{example}"));
+                apply_default_config(&mut config);
+                // An excerpt may use a provider that another one describes.
+                for model in config.models.values() {
+                    config
+                        .providers
+                        .entry(model.provider.clone())
+                        .or_insert_with(|| toml::from_str("").expect("all settings are optional"));
+                }
+                validate_config(&config)
+                    .unwrap_or_else(|error| panic!("{file}: {error}\n{example}"));
+            }
+        }
+    }
+
     fn model<'a>(models: &'a [RouteableModel], id: &str) -> &'a RouteableModel {
         models
             .iter()

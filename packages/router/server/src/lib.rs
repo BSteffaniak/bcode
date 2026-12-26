@@ -2008,7 +2008,7 @@ fn telemetry_error_response(error: &TelemetryError) -> (StatusCode, Json<ErrorRe
 fn server_body_limit_message(limit: usize) -> String {
     format!(
         "request body exceeded brouter server.max_request_body_bytes limit of {limit} bytes; \
-         increase the limit or set it to null for long sessions"
+         increase the limit or set it to 0 for long sessions"
     )
 }
 

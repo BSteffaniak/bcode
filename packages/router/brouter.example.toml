@@ -3,7 +3,7 @@ host = "127.0.0.1"
 port = 8080
 # Optional local server auth. Requests must send Authorization: Bearer $BROUTER_API_KEY.
 # api_key_env = "BROUTER_API_KEY"
-max_request_body_bytes = 67108864 # Set to 0 or null to disable the brouter body limit.
+max_request_body_bytes = 67108864 # Set to 0 to disable the brouter body limit.
 # cors_allowed_origins = ["http://localhost:3000"]
 
 [router]
@@ -36,7 +36,7 @@ refresh_interval_ms = 300000
 refresh_before_expensive_route = true
 allow_stale_on_provider_error = true
 allow_fallback_catalog = true
-# cache_path defaults to ~/.local/state/brouter/introspection.json
+# cache_path defaults to ~/.local/state/bcode/router/introspection.json
 
 [router.dynamic_policy]
 # Generic account/resource policy for introspected quota pools.
@@ -108,7 +108,8 @@ when_contains = ["priority", "urgent", "asap", "low latency", "quick response"]
 prefer_attributes = { latency_class = "priority" }
 
 [telemetry]
-# Persistent telemetry is enabled by default at ~/.local/state/brouter/brouter.db.
+# Persistent telemetry is enabled by default at
+# ~/.local/state/bcode/router/brouter.db, which this path overrides.
 # Set disabled = true to keep telemetry in memory only.
 disabled = false
 database_path = "brouter.db"
@@ -124,7 +125,7 @@ candidate_limit = 8
 include_excluded_candidates = true
 include_judge_prompt = false
 
-# Logs default to ~/.local/state/brouter/brouter.log. Override with
+# Logs default to ~/.local/state/bcode/router/brouter.log. Override with
 # BROUTER_LOG_FILE=/path/to/log, BROUTER_LOG_FILE=off, RUST_LOG=debug, and/or
 # BROUTER_LOG_FORMAT=json.
 
@@ -239,6 +240,7 @@ display_badges = ["priority"]
 # base_url = "https://openrouter.ai/api/v1"
 # auth_backend = "sshenv"
 # auth_profile = "openrouter"
+# api_key_env = "OPENROUTER_API_KEY" # also the name of the key in the profile
 # auth_vault_path = "~/.local/state/brouter/auth/openrouter_vault"
 # timeout_ms = 60000
 #
@@ -268,6 +270,7 @@ display_badges = ["priority"]
 # base_url = "https://opencode.ai/zen/v1"
 # auth_backend = "sshenv"
 # auth_profile = "opencode-zen"
+# api_key_env = "OPENCODE_API_KEY" # also the name of the key in the profile
 # auth_vault_path = "~/.local/state/brouter/auth/opencode_zen_vault"
 # timeout_ms = 60000
 #

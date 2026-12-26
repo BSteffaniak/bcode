@@ -11,7 +11,7 @@ The file is the one named by `--config` or else by `$BROUTER_CONFIG`; if a file 
 - `host` string, default `"127.0.0.1"`
 - `port` integer, default `8080`
 - `api_key_env` optional string; enables local API key auth from this environment variable
-- `max_request_body_bytes` integer, default `67108864`; set to `0` or `null` to disable the brouter request body limit. This guards buffered JSON parsing memory use and is separate from model context limits.
+- `max_request_body_bytes` integer, default `67108864`; set to `0` to disable the brouter request body limit. This guards buffered JSON parsing memory use and is separate from model context limits.
 - `cors_allowed_origins` array of strings; use `["*"]` for permissive local-browser access
 
 ## `[router]`
@@ -321,6 +321,10 @@ Fields:
 Example:
 
 ```toml
+[models.gpt41]
+provider = "openai"
+model = "gpt-4.1"
+
 [models.gpt41.metadata_overrides]
 mode = "force"
 reason = "Provider API has not reflected the latest documented context window yet"
