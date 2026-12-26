@@ -114,6 +114,10 @@ macro_rules! queries {
                 }
             }
         )+
+
+        /// What [`state_tests`] runs, so that no operation is left out of them.
+        #[cfg(test)]
+        const QUERIES: &[bmux_plugin_sdk::OperationId] = &[$(client::$endpoint::OPERATION),+];
     };
 }
 
@@ -129,6 +133,10 @@ macro_rules! commands {
                 }
             }
         )+
+
+        /// What [`state_tests`] runs, so that no operation is left out of them.
+        #[cfg(test)]
+        const COMMANDS: &[bmux_plugin_sdk::OperationId] = &[$(client::$endpoint::OPERATION),+];
     };
 }
 

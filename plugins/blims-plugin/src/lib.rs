@@ -34,13 +34,15 @@ pub use service::BlimsPlugin;
 use bcode_plugin_sdk::path::display;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::env;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
-use switchy_database::query::{FilterableQuery as _, SortDirection, where_eq};
+use switchy_database::query::{FilterableQuery as _, SortDirection, where_eq, where_not_eq};
 use switchy_database::schema::{Column, DataType, create_table};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
 use switchy_database_connection::{SqliteAccess, SqliteOpenOptions, open_sqlite_rusqlite};
@@ -727,6 +729,17 @@ pub struct BlimsOperationSummary {
     pub error: String,
 }
 
+impl BlimsOperationSummary {
+    /// The context of what a worker does with the operation.
+    fn event_context(&self) -> EventContext {
+        EventContext {
+            correlation: self.command_id.clone(),
+            causation: self.id.clone(),
+            expected_latest: None,
+        }
+    }
+}
+
 /// Request to claim the next operation for a worker: a queued one, or a running one whose
 /// lease has expired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -762,8 +775,8 @@ pub struct OperationFailRequest {
 
 /// Request to run a claimed operation.
 ///
-/// Only scheduled company ticks, agent planning and task work are run. An operation of another
-/// kind is marked completed without its command being carried out.
+/// Only scheduled company ticks, agent planning and task work are run. Dashboard operations need no
+/// work. An operation of another kind fails, because its details are not stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRunClaimedRequest {
     /// Workspace or repository directory.
@@ -774,8 +787,7 @@ pub struct OperationRunClaimedRequest {
 
 /// Request to let the scheduler claim and run a bounded batch of work.
 ///
-/// Each operation is run as [`OperationRunClaimedRequest`] describes, so not every kind is
-/// carried out.
+/// Each operation is run as [`OperationRunClaimedRequest`] describes, so some kinds fail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerTickRequest {
     /// Workspace or repository directory.
@@ -956,8 +968,8 @@ pub struct WorldTickRequest {
 
 /// Request to switch starter office template.
 ///
-/// The new rooms do not last: the next database access restores the Cozy Startup Loft's rooms,
-/// but keeps the new theme and player room.
+/// Its rooms and objects replace those of the world before it, and the player moves to its
+/// starting room. Agents keep the room they were in until they next move.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldTemplateSelectRequest {
     /// Workspace or repository directory.
@@ -2220,6 +2232,7 @@ async fn initialize_schema(database: &dyn Database) -> Result<(), BlimsStateErro
         Box::pin(async move {
             create_core_tables(database).await?;
             seed_core_rows(database).await?;
+            rebuild_projections_from_database(database).await?;
             Ok(())
         })
     })
@@ -2710,11 +2723,7 @@ async fn seed_core_rows(database: &dyn Database) -> Result<(), switchy_database:
     seed_default_world(database).await?;
     seed_company_created_event(database).await?;
     seed_starter_org_events(database).await?;
-    seed_starter_world_events(database).await?;
-    rebuild_projections_from_database(database)
-        .await
-        .map_err(|error| switchy_database::DatabaseError::QueryFailed(error.to_string()))?;
-    Ok(())
+    seed_starter_world_events(database).await
 }
 
 async fn seed_default_world(
@@ -3648,9 +3657,20 @@ async fn append_event(
     summary: String,
     payload: &BlimsEventPayload,
 ) -> Result<(), BlimsStateError> {
-    let payload_json = serde_json::to_string(payload)?;
     check_expected_latest_event_id(database, event_context.expected_latest).await?;
-    database
+    let stored = insert_event(database, event_context, kind, summary, payload).await?;
+    apply_event_projection(database, payload, &stored.recorded_at).await
+}
+
+async fn insert_event(
+    database: &dyn Database,
+    event_context: &EventContext,
+    kind: &str,
+    summary: String,
+    payload: &BlimsEventPayload,
+) -> Result<StoredEvent, BlimsStateError> {
+    let payload_json = serde_json::to_string(payload)?;
+    let row = database
         .insert("events")
         .value("company_id", "default")
         .value("kind", kind)
@@ -3661,7 +3681,7 @@ async fn append_event(
         .value("event_version", 1_i64)
         .execute(database)
         .await?;
-    apply_event_projection(database, payload).await
+    stored_event(&row)
 }
 
 async fn check_expected_latest_event_id(
@@ -3693,20 +3713,24 @@ async fn latest_event_id(database: &dyn Database) -> Result<i64, switchy_databas
         .unwrap_or_default())
 }
 
+/// Apply one new event to the stored projections. [`replay_event`] must reach the same state from
+/// the event log.
 async fn apply_event_projection(
     database: &dyn Database,
     payload: &BlimsEventPayload,
+    recorded_at: &str,
 ) -> Result<(), BlimsStateError> {
-    if apply_work_event_projection(database, payload).await? {
+    if apply_work_event_projection(database, payload, recorded_at).await? {
         return Ok(());
     }
-    apply_org_world_event_projection(database, payload).await
+    apply_org_world_event_projection(database, payload, recorded_at).await
 }
 
 #[allow(clippy::too_many_lines)]
 async fn apply_work_event_projection(
     database: &dyn Database,
     payload: &BlimsEventPayload,
+    recorded_at: &str,
 ) -> Result<bool, BlimsStateError> {
     match payload {
         BlimsEventPayload::CompanyLifecycleSet { lifecycle_status } => {
@@ -3724,22 +3748,14 @@ async fn apply_work_event_projection(
             kind,
             priority,
         } => {
-            let operation_id = operation_id(command_id);
-            upsert_operation(
-                database,
-                &OperationProjectionRecord {
-                    id: &operation_id,
-                    command_id,
-                    actor,
-                    frontend_id: frontend_id.as_deref().unwrap_or_default(),
-                    kind,
-                    priority,
-                    status: BlimsOperationStatus::Queued.as_str(),
-                    result_event_id: None,
-                    error: "",
-                },
-            )
-            .await?;
+            let operation = submitted_operation(
+                command_id.clone(),
+                actor.clone(),
+                frontend_id.clone(),
+                kind.clone(),
+                priority.clone(),
+            );
+            write_projection(database, &Recorded::new(operation, recorded_at)).await?;
         }
         BlimsEventPayload::OperationStatusSet {
             operation_id,
@@ -3750,6 +3766,7 @@ async fn apply_work_event_projection(
                 .update("operations")
                 .value("status", status.clone())
                 .value("error", error.clone().unwrap_or_default())
+                .value("updated_at", recorded_at)
                 .filter(Box::new(where_eq("id", operation_id.clone())))
                 .execute(database)
                 .await?;
@@ -3759,15 +3776,20 @@ async fn apply_work_event_projection(
                 .update("operations")
                 .value("status", BlimsOperationStatus::Completed.as_str())
                 .value("error", "")
+                .value("updated_at", recorded_at)
                 .filter(Box::new(where_eq("id", operation_id.clone())))
                 .execute(database)
                 .await?;
         }
         BlimsEventPayload::InitiativeCreated { initiative } => {
-            replace_one_initiative_projection(database, initiative).await?;
+            write_projection(
+                database,
+                &Recorded::new(InitiativeRecord::new(initiative.clone()), recorded_at),
+            )
+            .await?;
         }
         BlimsEventPayload::ProjectCreated { project } => {
-            replace_one_project_projection(database, project).await?;
+            write_projection(database, &Recorded::new(project.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::InitiativeStatusSet {
             initiative_id,
@@ -3781,13 +3803,13 @@ async fn apply_work_event_projection(
                 .await?;
         }
         BlimsEventPayload::GuidanceSet { guidance } => {
-            replace_one_guidance_projection(database, guidance).await?;
+            write_projection(database, &Recorded::new(guidance.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::InitiativeGuidanceSet {
             initiative_id,
             guidance,
         } => {
-            replace_one_guidance_projection(database, guidance).await?;
+            write_projection(database, &Recorded::new(guidance.clone(), recorded_at)).await?;
             database
                 .update("initiatives")
                 .value("guidance", guidance.guidance.clone())
@@ -3796,10 +3818,10 @@ async fn apply_work_event_projection(
                 .await?;
         }
         BlimsEventPayload::ProposalRegistered { proposal } => {
-            replace_one_proposal_projection(database, proposal).await?;
+            write_projection(database, &Recorded::new(proposal.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::WorktreeRecorded { worktree } => {
-            replace_one_worktree_projection(database, worktree).await?;
+            write_projection(database, &Recorded::new(worktree.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::ProposalStatusSet {
             proposal_id,
@@ -3808,12 +3830,14 @@ async fn apply_work_event_projection(
             database
                 .update("work_proposals")
                 .value("status", status.clone())
+                .value("updated_at", recorded_at)
                 .filter(Box::new(where_eq("id", proposal_id.clone())))
                 .execute(database)
                 .await?;
         }
         BlimsEventPayload::ArtifactCreated { artifact } => {
-            replace_one_artifact_projection(database, artifact, "draft").await?;
+            let artifact = drafted(artifact.clone());
+            write_projection(database, &Recorded::new(artifact, recorded_at)).await?;
         }
         BlimsEventPayload::ArtifactStatusSet {
             artifact_id,
@@ -3827,30 +3851,24 @@ async fn apply_work_event_projection(
                 .await?;
         }
         BlimsEventPayload::TaskCreated { task } => {
-            replace_one_task_projection(database, task).await?;
+            write_projection(database, &Recorded::new(task.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::TaskOutcomeRecorded { stats, .. } => {
-            replace_one_agent_stats_projection(database, stats).await?;
+            write_projection(database, stats).await?;
         }
         BlimsEventPayload::ReportGenerated { report } => {
-            replace_one_report_projection(database, report).await?;
+            write_projection(database, &Recorded::new(report.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::ConversationRecorded { conversation } => {
-            replace_one_conversation_projection(database, conversation).await?;
+            write_projection(database, &Recorded::new(conversation.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::ConversationMessageRecorded {
             conversation_id,
             agent_id,
             ..
         } => {
-            let conversation = ConversationRecord {
-                id: conversation_id.clone(),
-                agent_id: agent_id.clone(),
-                session_id: String::new(),
-                status: "open".to_string(),
-                summary: "Conversation message recorded.".to_string(),
-            };
-            replace_one_conversation_projection(database, &conversation).await?;
+            let conversation = message_conversation(conversation_id.clone(), agent_id.clone());
+            write_projection(database, &Recorded::new(conversation, recorded_at)).await?;
         }
         _ => return Ok(false),
     }
@@ -3861,10 +3879,11 @@ async fn apply_work_event_projection(
 async fn apply_org_world_event_projection(
     database: &dyn Database,
     payload: &BlimsEventPayload,
+    recorded_at: &str,
 ) -> Result<(), BlimsStateError> {
     match payload {
         BlimsEventPayload::AgentHired { agent } => {
-            replace_one_agent_projection(database, &agent.clone().into()).await?;
+            write_projection(database, &AgentRecord::from(agent.clone())).await?;
         }
         BlimsEventPayload::AgentMoved { agent_id, room_id } => {
             database
@@ -3875,22 +3894,22 @@ async fn apply_org_world_event_projection(
                 .await?;
         }
         BlimsEventPayload::AgentStatsSet { stats } => {
-            replace_one_agent_stats_projection(database, stats).await?;
+            write_projection(database, stats).await?;
         }
         BlimsEventPayload::AgentRelationshipSet { relationship } => {
-            replace_one_agent_relationship_projection(database, relationship).await?;
+            write_projection(database, relationship).await?;
         }
         BlimsEventPayload::AgentMemoryRecorded { memory } => {
-            replace_one_agent_memory_projection(database, memory).await?;
+            write_projection(database, &Recorded::new(memory.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::AgentPermissionSet { permission } => {
-            replace_one_agent_permission_projection(database, permission).await?;
+            write_projection(database, permission).await?;
         }
         BlimsEventPayload::PermissionEscalationRequested { request } => {
-            replace_one_permission_escalation_projection(database, request).await?;
+            write_projection(database, &Recorded::new(request.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::ContractViolationRecorded { violation } => {
-            replace_one_contract_violation_projection(database, violation).await?;
+            write_projection(database, &Recorded::new(violation.clone(), recorded_at)).await?;
         }
         BlimsEventPayload::AgentStatusSet { agent_id, status } => {
             database
@@ -3906,17 +3925,19 @@ async fn apply_org_world_event_projection(
             restrictions,
             escalation,
         } => {
-            replace_one_agent_contract_projection(
+            write_projection(
                 database,
-                agent_id,
-                responsibilities,
-                restrictions,
-                escalation,
+                &AgentContractRecord {
+                    agent_id: agent_id.clone(),
+                    responsibilities: responsibilities.clone(),
+                    restrictions: restrictions.clone(),
+                    escalation: escalation.clone(),
+                },
             )
             .await?;
         }
         BlimsEventPayload::DepartmentCreated { id, name, purpose } => {
-            replace_one_department_projection(
+            write_projection(
                 database,
                 &DepartmentRecord {
                     id: id.clone(),
@@ -3932,7 +3953,7 @@ async fn apply_org_world_event_projection(
             name,
             purpose,
         } => {
-            replace_one_team_projection(
+            write_projection(
                 database,
                 &TeamRecord {
                     id: id.clone(),
@@ -3944,10 +3965,10 @@ async fn apply_org_world_event_projection(
             .await?;
         }
         BlimsEventPayload::WorldRoomCreated { room } => {
-            replace_one_world_room_projection(database, &room.clone().into()).await?;
+            write_projection(database, &RoomRecord::from(room.clone())).await?;
         }
         BlimsEventPayload::WorldObjectPlaced { object } => {
-            replace_one_world_object_projection(database, object).await?;
+            write_projection(database, object).await?;
         }
         BlimsEventPayload::PlayerMoved { room_id } => {
             database
@@ -3962,6 +3983,9 @@ async fn apply_org_world_event_projection(
             player_room_id,
             ..
         } => {
+            // The events after this one place the office's own rooms and objects.
+            database.delete("world_rooms").execute(database).await?;
+            database.delete("world_objects").execute(database).await?;
             database
                 .update("worlds")
                 .value("theme", theme.clone())
@@ -3995,6 +4019,50 @@ async fn apply_org_world_event_projection(
         | BlimsEventPayload::ConversationRecorded { .. } => {}
     }
     Ok(())
+}
+
+/// The operation that a submitted command starts as.
+fn submitted_operation(
+    command_id: String,
+    actor: String,
+    frontend_id: Option<String>,
+    kind: String,
+    priority: String,
+) -> BlimsOperationSummary {
+    BlimsOperationSummary {
+        id: operation_id(&command_id),
+        command_id,
+        actor,
+        frontend_id: frontend_id.unwrap_or_default(),
+        kind,
+        priority,
+        status: BlimsOperationStatus::Queued.to_string(),
+        result_event_id: None,
+        error: String::new(),
+    }
+}
+
+fn operation_id(command_id: &str) -> String {
+    format!("op-{command_id}")
+}
+
+/// An artifact as it starts, whatever status its event names.
+fn drafted(artifact: ArtifactDetail) -> ArtifactDetail {
+    ArtifactDetail {
+        status: "draft".to_string(),
+        ..artifact
+    }
+}
+
+/// The conversation row that a recorded message leaves.
+fn message_conversation(conversation_id: String, agent_id: String) -> ConversationRecord {
+    ConversationRecord {
+        id: conversation_id,
+        agent_id,
+        session_id: String::new(),
+        status: "open".to_string(),
+        summary: "Conversation message recorded.".to_string(),
+    }
 }
 
 fn load_company_data(working_directory: &Path) -> Result<CompanyData, BlimsStateError> {
@@ -4647,29 +4715,42 @@ async fn select_world_template_in_database(
     let template = find_starter_world_template(&template_id).ok_or_else(|| {
         BlimsStateError::InvalidRequest(format!("unknown template: {template_id}"))
     })?;
-    replace_world_room_projections(
-        database,
-        &template
-            .rooms
-            .iter()
-            .cloned()
-            .map(RoomRecord::from)
-            .collect::<Vec<_>>(),
-    )
-    .await?;
-    replace_world_object_projections(database, &template.objects).await?;
-    append_event(
-        database,
-        event_context,
+    let event_context = event_context.checked(database).await?;
+    for (kind, summary, payload) in world_selection_events(template) {
+        append_event(database, &event_context, kind, summary, &payload).await?;
+    }
+    Ok(())
+}
+
+/// The events that make `template` the world: its selection, which clears the world before it, and
+/// then each of its rooms and objects.
+fn world_selection_events(
+    template: StarterWorldTemplate,
+) -> Vec<(&'static str, String, BlimsEventPayload)> {
+    let mut events = vec![(
         "world.starter_office_selected",
         format!("Starter office selected: {}", template.name),
-        &BlimsEventPayload::StarterOfficeSelected {
+        BlimsEventPayload::StarterOfficeSelected {
             template_id: template.id,
             theme: template.name,
             player_room_id: template.player_room_id,
         },
-    )
-    .await
+    )];
+    events.extend(template.rooms.into_iter().map(|room| {
+        (
+            "world.room_created",
+            format!("Room created: {}", room.name),
+            BlimsEventPayload::WorldRoomCreated { room },
+        )
+    }));
+    events.extend(template.objects.into_iter().map(|object| {
+        (
+            "world.object_placed",
+            format!("Object placed: {}", object.name),
+            BlimsEventPayload::WorldObjectPlaced { object },
+        )
+    }));
+    events
 }
 
 fn available_interactions_from_data(data: &CompanyData) -> AvailableInteractions {
@@ -4930,6 +5011,7 @@ async fn load_guidance(database: &dyn Database) -> Result<Vec<GuidanceSummary>, 
         .select("executive_guidance")
         .columns(&["id", "guidance", "strength", "active"])
         .sort("created_at", SortDirection::Desc)
+        .sort("id", SortDirection::Asc)
         .execute(database)
         .await?
         .iter()
@@ -4972,6 +5054,7 @@ fn rebuild_projections(
     })
 }
 
+/// Rebuild every projection from the event log. Only rows that differ from it are written.
 async fn rebuild_projections_from_database(
     database: &dyn Database,
 ) -> Result<ProjectionRebuildReport, BlimsStateError> {
@@ -4981,9 +5064,21 @@ async fn rebuild_projections_from_database(
     Ok(state.report(events.len()))
 }
 
-async fn load_event_stream(
-    database: &dyn Database,
-) -> Result<Vec<BlimsEventSummary>, BlimsStateError> {
+/// An event of the log with the time it was recorded, which is the time its projections carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredEvent {
+    event: BlimsEventSummary,
+    recorded_at: String,
+}
+
+fn stored_event(row: &Row) -> Result<StoredEvent, BlimsStateError> {
+    Ok(StoredEvent {
+        event: event_summary(row)?,
+        recorded_at: required_text(row, "created_at")?,
+    })
+}
+
+async fn load_event_stream(database: &dyn Database) -> Result<Vec<StoredEvent>, BlimsStateError> {
     database
         .select("events")
         .columns(&[
@@ -4995,12 +5090,13 @@ async fn load_event_stream(
             "payload_json",
             "correlation_id",
             "causation_id",
+            "created_at",
         ])
         .sort("id", SortDirection::Asc)
         .execute(database)
         .await?
         .iter()
-        .map(event_summary)
+        .map(stored_event)
         .collect()
 }
 
@@ -5147,6 +5243,7 @@ fn list_artifacts(working_directory: &Path) -> Result<Vec<ArtifactSummary>, Blim
                 .select("artifacts")
                 .columns(&["id", "initiative_id", "kind", "title", "status"])
                 .sort("created_at", SortDirection::Desc)
+                .sort("id", SortDirection::Asc)
                 .execute(database)
                 .await?
                 .iter()
@@ -5329,6 +5426,7 @@ fn list_proposals(working_directory: &Path) -> Result<Vec<WorkProposalSummary>, 
                 .select("work_proposals")
                 .columns(&proposal_columns())
                 .sort("updated_at", SortDirection::Desc)
+                .sort("id", SortDirection::Asc)
                 .execute(database)
                 .await?
                 .iter()
@@ -5830,6 +5928,7 @@ async fn load_company_data_from_database(
         .columns(&["id", "guidance", "strength", "active"])
         .filter(Box::new(where_eq("active", true)))
         .sort("created_at", SortDirection::Desc)
+        .sort("id", SortDirection::Asc)
         .execute(database)
         .await?
         .iter()
@@ -6131,10 +6230,6 @@ async fn run_command_operation(
     }
 }
 
-fn operation_id(command_id: &str) -> String {
-    format!("op-{command_id}")
-}
-
 async fn run_refresh_dashboard_command(
     database: &dyn Database,
     operation_id: &str,
@@ -6296,11 +6391,7 @@ fn run_claimed_operation(
                     operation.id
                 )));
             }
-            let event_context = EventContext {
-                correlation: operation.command_id.clone(),
-                causation: operation.id.clone(),
-                expected_latest: None,
-            };
+            let event_context = operation.event_context();
             run_operation_kind(database, &operation, &event_context).await?;
             complete_operation(database, &event_context, &operation.id).await?;
             delete_operation_lease(database, &operation.id).await?;
@@ -6346,7 +6437,11 @@ async fn run_operation_kind(
                 .unwrap_or("");
             record_scheduled_task_work(database, task_id, event_context).await
         }
-        _ => Ok(()),
+        "dashboard.refresh" | "dashboard.open_view" | "dashboard.close_view" => Ok(()),
+        kind => Err(BlimsStateError::InvalidRequest(format!(
+            "operation {} cannot run later, because {kind} does not store its details; submit the command again",
+            operation.id
+        ))),
     }
 }
 
@@ -6477,13 +6572,14 @@ fn claim_next_operation(
                 0,
             )
             .await?;
-            database
-                .update("operations")
-                .value("status", BlimsOperationStatus::Running.as_str())
-                .value("error", "")
-                .filter(Box::new(where_eq("id", operation.id.clone())))
-                .execute(database)
-                .await?;
+            set_operation_status(
+                database,
+                &operation.event_context(),
+                &operation.id,
+                BlimsOperationStatus::Running,
+                "",
+            )
+            .await?;
             load_operation(database, &operation.id).await.map(Some)
         })
     })
@@ -6495,13 +6591,15 @@ fn complete_claimed_operation(
     let request = request.clone();
     with_database(&request.working_directory, move |database| {
         Box::pin(async move {
-            database
-                .update("operations")
-                .value("status", BlimsOperationStatus::Completed.as_str())
-                .value("error", "")
-                .filter(Box::new(where_eq("id", request.operation_id.clone())))
-                .execute(database)
-                .await?;
+            let operation = load_operation(database, &request.operation_id).await?;
+            set_operation_status(
+                database,
+                &operation.event_context(),
+                &operation.id,
+                BlimsOperationStatus::Completed,
+                "",
+            )
+            .await?;
             delete_operation_lease(database, &request.operation_id).await?;
             finish_latest_operation_attempt(
                 database,
@@ -6522,13 +6620,15 @@ fn fail_claimed_operation(
     let request = request.clone();
     with_database(&request.working_directory, move |database| {
         Box::pin(async move {
-            database
-                .update("operations")
-                .value("status", BlimsOperationStatus::Failed.as_str())
-                .value("error", request.error.clone())
-                .filter(Box::new(where_eq("id", request.operation_id.clone())))
-                .execute(database)
-                .await?;
+            let operation = load_operation(database, &request.operation_id).await?;
+            set_operation_status(
+                database,
+                &operation.event_context(),
+                &operation.id,
+                BlimsOperationStatus::Failed,
+                &request.error,
+            )
+            .await?;
             delete_operation_lease(database, &request.operation_id).await?;
             finish_latest_operation_attempt(
                 database,
@@ -6547,14 +6647,7 @@ async fn load_claimable_operation(
     database: &dyn Database,
     now_ms: i64,
 ) -> Result<Option<BlimsOperationSummary>, BlimsStateError> {
-    let operations = database
-        .select("operations")
-        .columns(&operation_columns())
-        .execute(database)
-        .await?
-        .iter()
-        .map(operation_summary)
-        .collect::<Result<Vec<_>, _>>()?;
+    let operations = load_operations(database).await?;
     let leases = database
         .select("operation_leases")
         .columns(&["operation_id", "lease_expires_at_ms"])
@@ -6601,6 +6694,19 @@ fn operation_priority_rank(priority: &str) -> i64 {
         "maintenance" => 3,
         _ => 9,
     }
+}
+
+async fn load_operations(
+    database: &dyn Database,
+) -> Result<Vec<BlimsOperationSummary>, BlimsStateError> {
+    database
+        .select("operations")
+        .columns(&operation_columns())
+        .execute(database)
+        .await?
+        .iter()
+        .map(operation_summary)
+        .collect()
 }
 
 async fn load_operation(
@@ -6888,6 +6994,7 @@ async fn load_failed_operation_inbox_items(
             BlimsOperationStatus::Failed.as_str(),
         )))
         .sort("updated_at", SortDirection::Desc)
+        .sort("id", SortDirection::Asc)
         .limit(10)
         .execute(database)
         .await?
@@ -7014,6 +7121,7 @@ fn list_operations(
                 .select("operations")
                 .columns(&operation_columns())
                 .sort("updated_at", SortDirection::Desc)
+                .sort("id", SortDirection::Asc)
                 .limit(limit)
                 .execute(database)
                 .await?
@@ -7022,62 +7130,6 @@ fn list_operations(
                 .collect()
         })
     })
-}
-
-struct OperationProjectionRecord<'a> {
-    id: &'a str,
-    command_id: &'a str,
-    actor: &'a str,
-    frontend_id: &'a str,
-    kind: &'a str,
-    priority: &'a str,
-    status: &'a str,
-    result_event_id: Option<i64>,
-    error: &'a str,
-}
-
-async fn upsert_operation(
-    database: &dyn Database,
-    record: &OperationProjectionRecord<'_>,
-) -> Result<(), BlimsStateError> {
-    let existing = database
-        .select("operations")
-        .columns(&["id"])
-        .filter(Box::new(where_eq("id", record.id)))
-        .limit(1)
-        .execute_first(database)
-        .await?;
-    if existing.is_some() {
-        database
-            .update("operations")
-            .value("status", record.status.to_string())
-            .value(
-                "result_event_id",
-                record.result_event_id.unwrap_or_default(),
-            )
-            .value("error", record.error.to_string())
-            .filter(Box::new(where_eq("id", record.id.to_string())))
-            .execute(database)
-            .await?;
-    } else {
-        database
-            .insert("operations")
-            .value("id", record.id.to_string())
-            .value("command_id", record.command_id.to_string())
-            .value("actor", record.actor.to_string())
-            .value("frontend_id", record.frontend_id.to_string())
-            .value("kind", record.kind.to_string())
-            .value("priority", record.priority.to_string())
-            .value("status", record.status.to_string())
-            .value(
-                "result_event_id",
-                record.result_event_id.unwrap_or_default(),
-            )
-            .value("error", record.error.to_string())
-            .execute(database)
-            .await?;
-    }
-    Ok(())
 }
 
 async fn load_initiatives(
@@ -7113,6 +7165,7 @@ async fn load_proposals(
         .select("work_proposals")
         .columns(&proposal_columns())
         .sort("updated_at", SortDirection::Desc)
+        .sort("id", SortDirection::Asc)
         .execute(database)
         .await?
         .iter()
@@ -7147,6 +7200,7 @@ async fn load_artifacts(database: &dyn Database) -> Result<Vec<ArtifactSummary>,
         .select("artifacts")
         .columns(&["id", "initiative_id", "kind", "title", "status"])
         .sort("created_at", SortDirection::Desc)
+        .sort("id", SortDirection::Asc)
         .execute(database)
         .await?
         .iter()
@@ -7503,26 +7557,97 @@ fn event_summary(row: &Row) -> Result<BlimsEventSummary, BlimsStateError> {
     })
 }
 
+/// A projected record with the times of the events that created and last changed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Recorded<T> {
+    record: T,
+    created_at: String,
+    updated_at: String,
+}
+
+impl<T> Recorded<T> {
+    fn new(record: T, recorded_at: &str) -> Self {
+        Self {
+            record,
+            created_at: recorded_at.to_string(),
+            updated_at: recorded_at.to_string(),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Recorded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.record
+    }
+}
+
+impl<T> std::ops::DerefMut for Recorded<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.record
+    }
+}
+
+/// An initiative with the guidance last set for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InitiativeRecord {
+    summary: InitiativeSummary,
+    guidance: String,
+}
+
+impl InitiativeRecord {
+    const fn new(summary: InitiativeSummary) -> Self {
+        Self {
+            summary,
+            guidance: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorldRecord {
+    template_id: String,
+    theme: String,
+    player_room_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentContractRecord {
+    agent_id: String,
+    responsibilities: String,
+    restrictions: String,
+    escalation: String,
+}
+
+/// Everything the event log says about the company. Worker leases and attempts are not in it: they
+/// are the workers' own coordination, not company state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ProjectionState {
     lifecycle_status: String,
-    initiatives: Vec<InitiativeSummary>,
-    projects: Vec<ProjectSummary>,
-    guidance: Vec<GuidanceSummary>,
-    artifacts: Vec<ArtifactDetail>,
-    proposals: Vec<WorkProposalSummary>,
-    tasks: Vec<TaskSummary>,
-    rooms: Vec<RoomRecord>,
-    agents: Vec<AgentRecord>,
-    agent_stats: Vec<AgentStatsRecord>,
-    relationships: Vec<AgentRelationshipRecord>,
-    memories: Vec<AgentMemoryRecord>,
-    permissions: Vec<AgentPermissionRecord>,
-    permission_escalations: Vec<PermissionEscalationRecord>,
-    world_objects: Vec<WorldObjectRecord>,
-    contract_violations: Vec<ContractViolationRecord>,
-    departments: Vec<DepartmentRecord>,
-    teams: Vec<TeamRecord>,
+    operations: Index<Recorded<BlimsOperationSummary>>,
+    initiatives: Index<Recorded<InitiativeRecord>>,
+    projects: Index<Recorded<ProjectSummary>>,
+    guidance: Index<Recorded<GuidanceSummary>>,
+    artifacts: Index<Recorded<ArtifactDetail>>,
+    proposals: Index<Recorded<WorkProposalSummary>>,
+    worktrees: Index<Recorded<WorktreeRecord>>,
+    tasks: Index<Recorded<TaskSummary>>,
+    reports: Index<Recorded<ReportRecord>>,
+    conversations: Index<Recorded<ConversationRecord>>,
+    world: Option<WorldRecord>,
+    rooms: Index<RoomRecord>,
+    agents: Index<AgentRecord>,
+    contracts: Index<AgentContractRecord>,
+    agent_stats: Index<AgentStatsRecord>,
+    relationships: Index<AgentRelationshipRecord>,
+    memories: Index<Recorded<AgentMemoryRecord>>,
+    permissions: Index<AgentPermissionRecord>,
+    permission_escalations: Index<Recorded<PermissionEscalationRecord>>,
+    world_objects: Index<WorldObjectRecord>,
+    contract_violations: Index<Recorded<ContractViolationRecord>>,
+    departments: Index<DepartmentRecord>,
+    teams: Index<TeamRecord>,
 }
 
 impl ProjectionState {
@@ -7543,7 +7668,7 @@ impl ProjectionState {
     }
 }
 
-fn replay_events(events: &[BlimsEventSummary]) -> Result<ProjectionState, BlimsStateError> {
+fn replay_events(events: &[StoredEvent]) -> Result<ProjectionState, BlimsStateError> {
     let mut state = ProjectionState {
         lifecycle_status: "running".to_string(),
         ..ProjectionState::default()
@@ -7554,66 +7679,59 @@ fn replay_events(events: &[BlimsEventSummary]) -> Result<ProjectionState, BlimsS
     Ok(state)
 }
 
-fn replay_event(
-    event: &BlimsEventSummary,
-    state: &mut ProjectionState,
-) -> Result<(), BlimsStateError> {
-    let payload =
-        serde_json::from_str::<BlimsEventPayload>(&event.payload_json).map_err(|source| {
-            BlimsStateError::EventReplay {
-                event_id: event.id,
-                kind: event.kind.clone(),
-                source,
-            }
-        })?;
+/// Apply one event of the log to `state`, as [`apply_event_projection`] does to the database.
+fn replay_event(stored: &StoredEvent, state: &mut ProjectionState) -> Result<(), BlimsStateError> {
+    let payload = serde_json::from_str::<BlimsEventPayload>(&stored.event.payload_json).map_err(
+        |source| BlimsStateError::EventReplay {
+            event_id: stored.event.id,
+            kind: stored.event.kind.clone(),
+            source,
+        },
+    )?;
+    let at = stored.recorded_at.as_str();
     match payload {
         BlimsEventPayload::CompanyLifecycleSet { lifecycle_status } => {
             state.lifecycle_status = lifecycle_status;
         }
-        BlimsEventPayload::InitiativeCreated { initiative } => {
-            upsert_by_id(&mut state.initiatives, initiative, |initiative| {
-                &initiative.id
-            });
+        BlimsEventPayload::CommandSubmitted { .. }
+        | BlimsEventPayload::OperationStatusSet { .. }
+        | BlimsEventPayload::DashboardProjectionRefreshed { .. } => {
+            replay_operation_event(payload, at, state);
         }
-        BlimsEventPayload::ProjectCreated { project } => {
-            upsert_by_id(&mut state.projects, project, |project| &project.id);
-        }
-        BlimsEventPayload::InitiativeStatusSet {
-            initiative_id,
-            status,
-        } => {
-            if let Some(initiative) = state
-                .initiatives
-                .iter_mut()
-                .find(|initiative| initiative.id == initiative_id)
-            {
-                initiative.status = status;
-            }
-        }
-        BlimsEventPayload::GuidanceSet { guidance } => {
-            upsert_by_id(&mut state.guidance, guidance, |guidance| &guidance.id);
-        }
-        BlimsEventPayload::InitiativeGuidanceSet { guidance, .. } => {
-            upsert_by_id(&mut state.guidance, guidance, |guidance| &guidance.id);
+        BlimsEventPayload::InitiativeCreated { .. }
+        | BlimsEventPayload::ProjectCreated { .. }
+        | BlimsEventPayload::InitiativeStatusSet { .. }
+        | BlimsEventPayload::GuidanceSet { .. }
+        | BlimsEventPayload::InitiativeGuidanceSet { .. } => {
+            replay_initiative_event(payload, at, state);
         }
         BlimsEventPayload::ProposalRegistered { .. }
         | BlimsEventPayload::WorktreeRecorded { .. }
         | BlimsEventPayload::ProposalStatusSet { .. } => {
-            replay_proposal_event(payload, state);
+            replay_proposal_event(payload, at, state);
         }
         BlimsEventPayload::ArtifactCreated { .. } | BlimsEventPayload::ArtifactStatusSet { .. } => {
-            replay_artifact_event(payload, state);
+            replay_artifact_event(payload, at, state);
         }
-        BlimsEventPayload::TaskCreated { task } => {
-            upsert_by_id(&mut state.tasks, task, |task| &task.id);
+        BlimsEventPayload::TaskCreated { .. } | BlimsEventPayload::TaskOutcomeRecorded { .. } => {
+            replay_task_event(payload, at, state);
         }
-        BlimsEventPayload::TaskOutcomeRecorded { stats, .. } => {
-            upsert_by_id(&mut state.agent_stats, stats, |stats| &stats.agent_id);
+        BlimsEventPayload::ReportGenerated { report } => {
+            state.reports.insert(Recorded::new(report, at));
+        }
+        BlimsEventPayload::ConversationRecorded { conversation } => {
+            replay_conversation(conversation, at, state);
+        }
+        BlimsEventPayload::ConversationMessageRecorded {
+            conversation_id,
+            agent_id,
+            ..
+        } => {
+            replay_conversation(message_conversation(conversation_id, agent_id), at, state);
         }
         BlimsEventPayload::AgentHired { .. }
         | BlimsEventPayload::AgentMoved { .. }
-        | BlimsEventPayload::AgentPlanningCycleRecorded { .. }
-        | BlimsEventPayload::AiWorkPrepared { .. }
+        | BlimsEventPayload::AgentContractUpdated { .. }
         | BlimsEventPayload::AgentStatsSet { .. }
         | BlimsEventPayload::AgentRelationshipSet { .. }
         | BlimsEventPayload::AgentMemoryRecorded { .. }
@@ -7621,37 +7739,113 @@ fn replay_event(
         | BlimsEventPayload::PermissionEscalationRequested { .. }
         | BlimsEventPayload::ContractViolationRecorded { .. }
         | BlimsEventPayload::AgentStatusSet { .. } => {
-            replay_agent_event(payload, state);
+            replay_agent_event(payload, at, state);
         }
-        BlimsEventPayload::AgentContractUpdated { .. }
-        | BlimsEventPayload::CommandSubmitted { .. }
-        | BlimsEventPayload::DashboardProjectionRefreshed { .. }
-        | BlimsEventPayload::OperationStatusSet { .. }
-        | BlimsEventPayload::StarterOfficeSelected { .. }
-        | BlimsEventPayload::PlayerMoved { .. }
-        | BlimsEventPayload::TaskWorkScheduled { .. }
-        | BlimsEventPayload::InitiativePlanImported { .. }
-        | BlimsEventPayload::ReportGenerated { .. }
-        | BlimsEventPayload::ConversationMessageRecorded { .. }
-        | BlimsEventPayload::ConversationRecorded { .. } => {}
         BlimsEventPayload::DepartmentCreated { .. }
         | BlimsEventPayload::TeamCreated { .. }
+        | BlimsEventPayload::StarterOfficeSelected { .. }
+        | BlimsEventPayload::PlayerMoved { .. }
         | BlimsEventPayload::WorldRoomCreated { .. }
         | BlimsEventPayload::WorldObjectPlaced { .. } => {
             replay_org_world_event(payload, state);
         }
+        // Read from the log itself; they change no projection.
+        BlimsEventPayload::AgentPlanningCycleRecorded { .. }
+        | BlimsEventPayload::AiWorkPrepared { .. }
+        | BlimsEventPayload::TaskWorkScheduled { .. }
+        | BlimsEventPayload::InitiativePlanImported { .. } => {}
     }
     Ok(())
+}
+
+fn replay_operation_event(payload: BlimsEventPayload, at: &str, state: &mut ProjectionState) {
+    let (operation_id, status, error) = match payload {
+        BlimsEventPayload::CommandSubmitted {
+            command_id,
+            actor,
+            frontend_id,
+            kind,
+            priority,
+        } => {
+            let operation = submitted_operation(command_id, actor, frontend_id, kind, priority);
+            state.operations.insert(Recorded::new(operation, at));
+            return;
+        }
+        BlimsEventPayload::OperationStatusSet {
+            operation_id,
+            status,
+            error,
+        } => (operation_id, status, error.unwrap_or_default()),
+        BlimsEventPayload::DashboardProjectionRefreshed { operation_id } => (
+            operation_id,
+            BlimsOperationStatus::Completed.to_string(),
+            String::new(),
+        ),
+        _ => return,
+    };
+    if let Some(operation) = state.operations.get_mut(&operation_id) {
+        operation.status = status;
+        operation.error = error;
+        operation.updated_at = at.to_string();
+    }
+}
+
+fn replay_initiative_event(payload: BlimsEventPayload, at: &str, state: &mut ProjectionState) {
+    match payload {
+        BlimsEventPayload::InitiativeCreated { initiative } => {
+            state
+                .initiatives
+                .insert(Recorded::new(InitiativeRecord::new(initiative), at));
+        }
+        BlimsEventPayload::ProjectCreated { project } => {
+            state.projects.insert(Recorded::new(project, at));
+        }
+        BlimsEventPayload::InitiativeStatusSet {
+            initiative_id,
+            status,
+        } => {
+            if let Some(initiative) = state.initiatives.get_mut(&initiative_id) {
+                initiative.summary.status = status;
+            }
+        }
+        BlimsEventPayload::GuidanceSet { guidance } => {
+            state.guidance.insert(Recorded::new(guidance, at));
+        }
+        BlimsEventPayload::InitiativeGuidanceSet {
+            initiative_id,
+            guidance,
+        } => {
+            if let Some(initiative) = state.initiatives.get_mut(&initiative_id) {
+                initiative.guidance.clone_from(&guidance.guidance);
+            }
+            state.guidance.insert(Recorded::new(guidance, at));
+        }
+        _ => {}
+    }
+}
+
+fn replay_task_event(payload: BlimsEventPayload, at: &str, state: &mut ProjectionState) {
+    match payload {
+        BlimsEventPayload::TaskCreated { task } => {
+            state.tasks.insert(Recorded::new(task, at));
+        }
+        BlimsEventPayload::TaskOutcomeRecorded { stats, .. } => {
+            state.agent_stats.insert(stats);
+        }
+        _ => {}
+    }
+}
+
+fn replay_conversation(conversation: ConversationRecord, at: &str, state: &mut ProjectionState) {
+    state.conversations.insert(Recorded::new(conversation, at));
 }
 
 fn replay_org_world_event(payload: BlimsEventPayload, state: &mut ProjectionState) {
     match payload {
         BlimsEventPayload::DepartmentCreated { id, name, purpose } => {
-            upsert_by_id(
-                &mut state.departments,
-                DepartmentRecord { id, name, purpose },
-                |department| &department.id,
-            );
+            state
+                .departments
+                .insert(DepartmentRecord { id, name, purpose });
         }
         BlimsEventPayload::TeamCreated {
             id,
@@ -7659,63 +7853,72 @@ fn replay_org_world_event(payload: BlimsEventPayload, state: &mut ProjectionStat
             name,
             purpose,
         } => {
-            upsert_by_id(
-                &mut state.teams,
-                TeamRecord {
-                    id,
-                    department_id,
-                    name,
-                    purpose,
-                },
-                |team| &team.id,
-            );
+            state.teams.insert(TeamRecord {
+                id,
+                department_id,
+                name,
+                purpose,
+            });
+        }
+        BlimsEventPayload::StarterOfficeSelected {
+            template_id,
+            theme,
+            player_room_id,
+        } => {
+            state.rooms.clear();
+            state.world_objects.clear();
+            state.world = Some(WorldRecord {
+                template_id,
+                theme,
+                player_room_id,
+            });
+        }
+        BlimsEventPayload::PlayerMoved { room_id } => {
+            if let Some(world) = &mut state.world {
+                world.player_room_id = room_id;
+            }
         }
         BlimsEventPayload::WorldRoomCreated { room } => {
-            upsert_by_id(&mut state.rooms, room.into(), |room| &room.id);
+            state.rooms.insert(RoomRecord::from(room));
         }
         BlimsEventPayload::WorldObjectPlaced { object } => {
-            upsert_by_id(&mut state.world_objects, object, |object| &object.id);
+            state.world_objects.insert(object);
         }
         _ => {}
     }
 }
 
-fn replay_proposal_event(payload: BlimsEventPayload, state: &mut ProjectionState) {
+fn replay_proposal_event(payload: BlimsEventPayload, at: &str, state: &mut ProjectionState) {
     match payload {
         BlimsEventPayload::ProposalRegistered { proposal } => {
-            upsert_by_id(&mut state.proposals, proposal, |proposal| &proposal.id);
+            state.proposals.insert(Recorded::new(proposal, at));
         }
         BlimsEventPayload::ProposalStatusSet {
             proposal_id,
             status,
         } => {
-            if let Some(proposal) = state
-                .proposals
-                .iter_mut()
-                .find(|proposal| proposal.id == proposal_id)
-            {
+            if let Some(proposal) = state.proposals.get_mut(&proposal_id) {
                 proposal.status = status;
+                proposal.updated_at = at.to_string();
             }
+        }
+        BlimsEventPayload::WorktreeRecorded { worktree } => {
+            state.worktrees.insert(Recorded::new(worktree, at));
         }
         _ => {}
     }
 }
 
-fn replay_artifact_event(payload: BlimsEventPayload, state: &mut ProjectionState) {
+fn replay_artifact_event(payload: BlimsEventPayload, at: &str, state: &mut ProjectionState) {
     match payload {
-        BlimsEventPayload::ArtifactCreated { mut artifact } => {
-            artifact.status = "draft".to_string();
-            upsert_by_id(&mut state.artifacts, artifact, |artifact| &artifact.id);
+        BlimsEventPayload::ArtifactCreated { artifact } => {
+            state.artifacts.insert(Recorded::new(drafted(artifact), at));
         }
         BlimsEventPayload::ArtifactStatusSet {
             artifact_id,
             status,
         } => {
-            if let Some(artifact) = state
-                .artifacts
-                .iter_mut()
-                .find(|artifact| artifact.id == artifact_id)
-            {
+            if let Some(artifact) = state.artifacts.get_mut(&artifact_id) {
                 artifact.status = status;
             }
         }
@@ -7723,49 +7926,53 @@ fn replay_artifact_event(payload: BlimsEventPayload, state: &mut ProjectionState
     }
 }
 
-fn replay_agent_event(payload: BlimsEventPayload, state: &mut ProjectionState) {
+fn replay_agent_event(payload: BlimsEventPayload, at: &str, state: &mut ProjectionState) {
     match payload {
         BlimsEventPayload::AgentHired { agent } => {
-            upsert_by_id(&mut state.agents, agent.into(), |agent| &agent.id);
+            state.agents.insert(AgentRecord::from(agent));
         }
         BlimsEventPayload::AgentMoved { agent_id, room_id } => {
-            if let Some(agent) = state.agents.iter_mut().find(|agent| agent.id == agent_id) {
+            if let Some(agent) = state.agents.get_mut(&agent_id) {
                 agent.room_id = room_id;
             }
         }
+        BlimsEventPayload::AgentContractUpdated {
+            agent_id,
+            responsibilities,
+            restrictions,
+            escalation,
+        } => {
+            state.contracts.insert(AgentContractRecord {
+                agent_id,
+                responsibilities,
+                restrictions,
+                escalation,
+            });
+        }
         BlimsEventPayload::AgentStatsSet { stats } => {
-            upsert_by_id(&mut state.agent_stats, stats, |stats| &stats.agent_id);
+            state.agent_stats.insert(stats);
         }
         BlimsEventPayload::AgentRelationshipSet { relationship } => {
-            if let Some(existing) = state.relationships.iter_mut().find(|existing| {
-                existing.agent_id == relationship.agent_id
-                    && existing.other_agent_id == relationship.other_agent_id
-            }) {
-                *existing = relationship;
-            } else {
-                state.relationships.push(relationship);
-            }
+            state.relationships.insert(relationship);
         }
         BlimsEventPayload::AgentMemoryRecorded { memory } => {
-            upsert_by_id(&mut state.memories, memory, |memory| &memory.id);
+            state.memories.insert(Recorded::new(memory, at));
         }
         BlimsEventPayload::AgentPermissionSet { permission } => {
-            upsert_by_id(&mut state.permissions, permission, |permission| {
-                &permission.agent_id
-            });
+            state.permissions.insert(permission);
         }
         BlimsEventPayload::PermissionEscalationRequested { request } => {
-            upsert_by_id(&mut state.permission_escalations, request, |request| {
-                &request.id
-            });
+            state
+                .permission_escalations
+                .insert(Recorded::new(request, at));
         }
         BlimsEventPayload::ContractViolationRecorded { violation } => {
-            upsert_by_id(&mut state.contract_violations, violation, |violation| {
-                &violation.id
-            });
+            state
+                .contract_violations
+                .insert(Recorded::new(violation, at));
         }
         BlimsEventPayload::AgentStatusSet { agent_id, status } => {
-            if let Some(agent) = state.agents.iter_mut().find(|agent| agent.id == agent_id) {
+            if let Some(agent) = state.agents.get_mut(&agent_id) {
                 agent.status = status;
             }
         }
@@ -7773,13 +7980,390 @@ fn replay_agent_event(payload: BlimsEventPayload, state: &mut ProjectionState) {
     }
 }
 
-fn upsert_by_id<T>(items: &mut Vec<T>, item: T, id: impl Fn(&T) -> &String) {
-    let item_id = id(&item).clone();
-    if let Some(existing) = items.iter_mut().find(|existing| id(existing) == &item_id) {
-        *existing = item;
-    } else {
-        items.push(item);
+/// Records by id, in the order they first came.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Index<T> {
+    records: Vec<T>,
+    positions: BTreeMap<String, usize>,
+}
+
+impl<T> Default for Index<T> {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            positions: BTreeMap::new(),
+        }
     }
+}
+
+impl<T: Projected> Index<T> {
+    /// Add a record, in place of the one with its id.
+    fn insert(&mut self, record: T) {
+        match self.positions.entry(record.id()) {
+            Entry::Occupied(position) => self.records[*position.get()] = record,
+            Entry::Vacant(position) => {
+                position.insert(self.records.len());
+                self.records.push(record);
+            }
+        }
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut T> {
+        self.positions
+            .get(id)
+            .map(|position| &mut self.records[*position])
+    }
+
+    const fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    fn clear(&mut self) {
+        self.records.clear();
+        self.positions.clear();
+    }
+}
+
+/// A record that is one row of a projection.
+trait Projected: Sync {
+    const TABLE: &'static str;
+
+    /// The value of the table's key.
+    fn id(&self) -> String;
+
+    /// Every column of the row, the key first.
+    fn values(&self) -> Vec<(&'static str, DatabaseValue)>;
+}
+
+macro_rules! projected {
+    ($record:ty => $table:literal, |$self:ident| {
+        $key:literal: $id:expr, $($column:literal: $value:expr,)*
+    }) => {
+        impl Projected for $record {
+            const TABLE: &'static str = $table;
+
+            fn id(&self) -> String {
+                let $self = self;
+                let _ = $self;
+                $id
+            }
+
+            fn values(&self) -> Vec<(&'static str, DatabaseValue)> {
+                let $self = self;
+                vec![($key, DatabaseValue::from($id)), $(($column, DatabaseValue::from($value))),*]
+            }
+        }
+    };
+}
+
+const REPORTING_EXPECTATIONS: &str = "Report status, blockers, rationale, validation, risk, and next steps before requesting CEO approval.";
+const DISCIPLINARY_POLICY: &str = "Disagreeing with CEO guidance is allowed when logged with rationale; unsafe or hidden violations trigger warning, suspension, or firing workflows.";
+
+projected!(Recorded<BlimsOperationSummary> => "operations", |record| {
+    "id": record.id.clone(),
+    "command_id": record.command_id.clone(),
+    "actor": record.actor.clone(),
+    "frontend_id": record.frontend_id.clone(),
+    "kind": record.kind.clone(),
+    "priority": record.priority.clone(),
+    "status": record.status.clone(),
+    "result_event_id": record.result_event_id.unwrap_or_default(),
+    "error": record.error.clone(),
+    "created_at": record.created_at.clone(),
+    "updated_at": record.updated_at.clone(),
+});
+projected!(Recorded<InitiativeRecord> => "initiatives", |record| {
+    "id": record.summary.id.clone(),
+    "company_id": "default",
+    "title": record.summary.title.clone(),
+    "description": record.summary.description.clone(),
+    "status": record.summary.status.clone(),
+    "priority": record.summary.priority,
+    "created_by": "event_replay",
+    "guidance": record.guidance.clone(),
+    "created_at": record.created_at.clone(),
+});
+projected!(Recorded<ProjectSummary> => "projects", |record| {
+    "id": record.id.clone(),
+    "initiative_id": record.initiative_id.clone(),
+    "title": record.title.clone(),
+    "status": record.status.clone(),
+    "rationale": record.rationale.clone(),
+    "created_at": record.created_at.clone(),
+});
+projected!(Recorded<GuidanceSummary> => "executive_guidance", |record| {
+    "id": record.id.clone(),
+    "company_id": "default",
+    "guidance": record.guidance.clone(),
+    "strength": record.strength.clone(),
+    "active": record.active,
+    "created_at": record.created_at.clone(),
+});
+projected!(Recorded<ArtifactDetail> => "artifacts", |record| {
+    "id": record.id.clone(),
+    "initiative_id": record.initiative_id.clone(),
+    "kind": record.kind.clone(),
+    "title": record.title.clone(),
+    "status": record.status.clone(),
+    "payload_json": record.payload_json.clone(),
+    "created_at": record.created_at.clone(),
+});
+projected!(Recorded<WorkProposalSummary> => "work_proposals", |record| {
+    "id": record.id.clone(),
+    "task_id": record.task_id.clone(),
+    "initiative_id": record.initiative_id.clone(),
+    "agent_id": record.agent_id.clone(),
+    "session_id": record.session_id.clone(),
+    "worktree_path": record.worktree_path.clone(),
+    "branch": record.branch.clone(),
+    "status": record.status.clone(),
+    "summary": record.summary.clone(),
+    "validation_notes": record.validation_notes.clone(),
+    "created_at": record.created_at.clone(),
+    "updated_at": record.updated_at.clone(),
+});
+projected!(Recorded<WorktreeRecord> => "worktree_records", |record| {
+    "id": record.id.clone(),
+    "task_id": record.task_id.clone(),
+    "agent_id": record.agent_id.clone(),
+    "session_id": record.session_id.clone(),
+    "path": record.path.clone(),
+    "branch": record.branch.clone(),
+    "status": record.status.clone(),
+    "created_at": record.created_at.clone(),
+});
+projected!(Recorded<TaskSummary> => "tasks", |record| {
+    "id": record.id.clone(),
+    "initiative_id": record.initiative_id.clone(),
+    "title": record.title.clone(),
+    "description": record.description.clone(),
+    "status": record.status.clone(),
+    "assigned_agent_id": record.assigned_agent_id.clone(),
+    "rationale": record.rationale.clone(),
+    "blocker": record.blocker.clone(),
+    "priority": record.priority,
+    "created_at": record.created_at.clone(),
+});
+projected!(Recorded<ReportRecord> => "reports", |record| {
+    "id": record.id.clone(),
+    "report_type": record.report_type.clone(),
+    "title": record.title.clone(),
+    "summary": record.summary.clone(),
+    "created_at": record.created_at.clone(),
+});
+projected!(Recorded<ConversationRecord> => "conversations", |record| {
+    "id": record.id.clone(),
+    "agent_id": record.agent_id.clone(),
+    "session_id": record.session_id.clone(),
+    "status": record.status.clone(),
+    "summary": record.summary.clone(),
+    "created_at": record.created_at.clone(),
+});
+projected!(WorldRecord => "worlds", |record| {
+    "id": "default".to_string(),
+    "company_id": "default",
+    "theme": record.theme.clone(),
+    "player_room_id": record.player_room_id.clone(),
+});
+projected!(RoomRecord => "world_rooms", |record| {
+    "id": record.id.clone(),
+    "world_id": "default",
+    "name": record.name.clone(),
+    "purpose": record.purpose.clone(),
+    "room_kind": record.room_kind.clone(),
+    "productivity_modifier": record.productivity_modifier,
+    "x": record.x,
+    "y": record.y,
+    "symbol": record.symbol.clone(),
+    "color": record.color.clone(),
+});
+projected!(WorldObjectRecord => "world_objects", |record| {
+    "id": record.id.clone(),
+    "room_id": record.room_id.clone(),
+    "name": record.name.clone(),
+    "kind": record.kind.clone(),
+    "symbol": record.symbol.clone(),
+    "color": record.color.clone(),
+    "interaction": record.interaction.clone(),
+    "productivity_modifier": record.productivity_modifier,
+});
+projected!(AgentRecord => "agents", |record| {
+    "id": record.id.clone(),
+    "name": record.name.clone(),
+    "role": record.role.clone(),
+    "department_id": record.department_id.clone(),
+    "team_id": record.team_id.clone(),
+    "status": record.status.clone(),
+    "room_id": record.room_id.clone(),
+});
+projected!(AgentStatsRecord => "agent_stats", |record| {
+    "agent_id": record.agent_id.clone(),
+    "traits": record.traits.clone(),
+    "skills": record.skills.clone(),
+    "energy": record.energy,
+    "morale": record.morale,
+    "focus": record.focus,
+    "confidence": record.confidence,
+    "speed_modifier": record.speed_modifier,
+    "quality_modifier": record.quality_modifier,
+    "risk_modifier": record.risk_modifier,
+    "creativity_modifier": record.creativity_modifier,
+    "persistence_modifier": record.persistence_modifier,
+    "collaboration_modifier": record.collaboration_modifier,
+});
+projected!(AgentRelationshipRecord => "agent_relationships", |record| {
+    "id": relationship_id(&record.agent_id,&record.other_agent_id),
+    "agent_id": record.agent_id.clone(),
+    "other_agent_id": record.other_agent_id.clone(),
+    "affinity": record.affinity,
+    "trust": record.trust,
+    "notes": record.notes.clone(),
+});
+projected!(Recorded<AgentMemoryRecord> => "memories", |record| {
+    "id": record.id.clone(),
+    "agent_id": record.agent_id.clone(),
+    "kind": record.kind.clone(),
+    "summary": record.summary.clone(),
+    "importance": record.importance,
+    "created_at": record.created_at.clone(),
+});
+projected!(AgentPermissionRecord => "agent_permissions", |record| {
+    "agent_id": record.agent_id.clone(),
+    "bcode_agent_id": record.bcode_agent_id.clone(),
+    "command": record.command.clone(),
+    "read": record.read.clone(),
+    "write": record.write.clone(),
+    "edit": record.edit.clone(),
+    "external_directory": record.external_directory.clone(),
+});
+projected!(Recorded<PermissionEscalationRecord> => "permission_escalations", |record| {
+    "id": record.id.clone(),
+    "agent_id": record.agent_id.clone(),
+    "category": record.category.clone(),
+    "requested_policy": record.requested_policy.clone(),
+    "reason": record.reason.clone(),
+    "status": record.status.clone(),
+    "created_at": record.created_at.clone(),
+});
+projected!(Recorded<ContractViolationRecord> => "contract_violations", |record| {
+    "id": record.id.clone(),
+    "agent_id": record.agent_id.clone(),
+    "severity": record.severity.clone(),
+    "summary": record.summary.clone(),
+    "action": record.action.clone(),
+    "created_at": record.created_at.clone(),
+});
+projected!(DepartmentRecord => "departments", |record| {
+    "id": record.id.clone(),
+    "company_id": "default",
+    "name": record.name.clone(),
+    "purpose": record.purpose.clone(),
+});
+projected!(TeamRecord => "teams", |record| {
+    "id": record.id.clone(),
+    "department_id": record.department_id.clone(),
+    "name": record.name.clone(),
+    "purpose": record.purpose.clone(),
+});
+projected!(AgentContractRecord => "agent_contracts", |record| {
+    "agent_id": record.agent_id.clone(),
+    "responsibilities": record.responsibilities.clone(),
+    "restrictions": record.restrictions.clone(),
+    "escalation": record.escalation.clone(),
+    "reporting_expectations": REPORTING_EXPECTATIONS,
+    "disciplinary_policy": DISCIPLINARY_POLICY,
+});
+/// Write a record's row, new or changed.
+async fn write_projection<T: Projected>(
+    database: &dyn Database,
+    record: &T,
+) -> Result<(), BlimsStateError> {
+    if !update_row(database, record).await? {
+        insert_row(database, record).await?;
+    }
+    Ok(())
+}
+
+/// Update a record's row, and return whether there is one.
+async fn update_row<T: Projected>(
+    database: &dyn Database,
+    record: &T,
+) -> Result<bool, BlimsStateError> {
+    let mut columns = record.values().into_iter();
+    let (key, id) = columns.next().ok_or(BlimsStateError::MissingColumn("id"))?;
+    let mut update = database
+        .update(T::TABLE)
+        .filter(Box::new(where_eq(key, id)));
+    for (column, value) in columns {
+        update = update.value(column, value);
+    }
+    Ok(!update.execute(database).await?.is_empty())
+}
+
+async fn insert_row<T: Projected>(
+    database: &dyn Database,
+    record: &T,
+) -> Result<(), BlimsStateError> {
+    let mut insert = database.insert(T::TABLE);
+    for (column, value) in record.values() {
+        insert = insert.value(column, value);
+    }
+    insert.execute(database).await?;
+    Ok(())
+}
+
+/// Make a table hold exactly `records`. Rows that do already stay untouched.
+async fn replace_projections<T: Projected>(
+    database: &dyn Database,
+    records: &[T],
+) -> Result<(), BlimsStateError> {
+    let mut key = None;
+    let mut stored = BTreeMap::new();
+    for row in database.select(T::TABLE).execute(database).await? {
+        // The key is the first column of each table.
+        let (column, id) = row
+            .columns
+            .first()
+            .cloned()
+            .ok_or(BlimsStateError::MissingColumn("id"))?;
+        let id = id
+            .as_str()
+            .ok_or(BlimsStateError::MissingColumn("id"))?
+            .to_string();
+        key = Some(column);
+        stored.insert(id, row);
+    }
+    for record in records {
+        match stored.remove(&record.id()) {
+            None => insert_row(database, record).await?,
+            Some(row) if row_matches(&row, &record.values()) => {}
+            Some(_) => {
+                update_row(database, record).await?;
+            }
+        }
+    }
+    if let Some(key) = key {
+        for id in stored.into_keys() {
+            database
+                .delete(T::TABLE)
+                .filter(Box::new(where_eq(key.as_str(), id)))
+                .execute(database)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn row_matches(row: &Row, values: &[(&'static str, DatabaseValue)]) -> bool {
+    values.iter().all(|(column, value)| {
+        row.get(column).is_some_and(|stored| match value {
+            // SQLite keeps a flag as a number.
+            DatabaseValue::Bool(flag) => {
+                stored == *value || stored.as_i64() == Some(i64::from(*flag))
+            }
+            _ => stored == *value,
+        })
+    })
 }
 
 async fn apply_projection_state(
@@ -7790,708 +8374,41 @@ async fn apply_projection_state(
         .update("companies")
         .value("lifecycle_status", state.lifecycle_status.clone())
         .filter(Box::new(where_eq("id", "default")))
+        .filter(Box::new(where_not_eq(
+            "lifecycle_status",
+            state.lifecycle_status.clone(),
+        )))
         .execute(database)
         .await?;
-    replace_initiative_projections(database, &state.initiatives).await?;
-    replace_project_projections(database, &state.projects).await?;
-    replace_guidance_projections(database, &state.guidance).await?;
-    replace_artifact_projections(database, &state.artifacts).await?;
-    replace_proposal_projections(database, &state.proposals).await?;
-    replace_task_projections(database, &state.tasks).await?;
-    replace_department_projections(database, &state.departments).await?;
-    replace_team_projections(database, &state.teams).await?;
-    replace_world_room_projections(database, &state.rooms).await?;
-    replace_agent_projections(database, &state.agents).await?;
-    replace_agent_stats_projections(database, &state.agent_stats).await?;
-    replace_agent_relationship_projections(database, &state.relationships).await?;
-    replace_agent_memory_projections(database, &state.memories).await?;
-    replace_agent_permission_projections(database, &state.permissions).await?;
-    replace_permission_escalation_projections(database, &state.permission_escalations).await?;
-    replace_contract_violation_projections(database, &state.contract_violations).await?;
-    replace_world_object_projections(database, &state.world_objects).await
-}
-
-async fn replace_one_initiative_projection(
-    database: &dyn Database,
-    initiative: &InitiativeSummary,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("initiatives")
-        .filter(Box::new(where_eq("id", initiative.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("initiatives")
-        .value("id", initiative.id.clone())
-        .value("company_id", "default")
-        .value("title", initiative.title.clone())
-        .value("description", initiative.description.clone())
-        .value("status", initiative.status.clone())
-        .value("priority", initiative.priority)
-        .value("created_by", "event_replay")
-        .value("guidance", "")
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_initiative_projections(
-    database: &dyn Database,
-    initiatives: &[InitiativeSummary],
-) -> Result<(), BlimsStateError> {
-    database.delete("initiatives").execute(database).await?;
-    for initiative in initiatives {
-        replace_one_initiative_projection(database, initiative).await?;
+    if let Some(world) = &state.world {
+        replace_projections(database, std::slice::from_ref(world)).await?;
     }
-    Ok(())
-}
-
-async fn replace_one_project_projection(
-    database: &dyn Database,
-    project: &ProjectSummary,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("projects")
-        .filter(Box::new(where_eq("id", project.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("projects")
-        .value("id", project.id.clone())
-        .value("initiative_id", project.initiative_id.clone())
-        .value("title", project.title.clone())
-        .value("status", project.status.clone())
-        .value("rationale", project.rationale.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_project_projections(
-    database: &dyn Database,
-    projects: &[ProjectSummary],
-) -> Result<(), BlimsStateError> {
-    database.delete("projects").execute(database).await?;
-    for project in projects {
-        replace_one_project_projection(database, project).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_guidance_projection(
-    database: &dyn Database,
-    item: &GuidanceSummary,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("executive_guidance")
-        .filter(Box::new(where_eq("id", item.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("executive_guidance")
-        .value("id", item.id.clone())
-        .value("company_id", "default")
-        .value("guidance", item.guidance.clone())
-        .value("strength", item.strength.clone())
-        .value("active", item.active)
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_guidance_projections(
-    database: &dyn Database,
-    guidance: &[GuidanceSummary],
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("executive_guidance")
-        .execute(database)
-        .await?;
-    for item in guidance {
-        replace_one_guidance_projection(database, item).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_artifact_projection(
-    database: &dyn Database,
-    artifact: &ArtifactDetail,
-    status: &str,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("artifacts")
-        .filter(Box::new(where_eq("id", artifact.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("artifacts")
-        .value("id", artifact.id.clone())
-        .value("initiative_id", artifact.initiative_id.clone())
-        .value("kind", artifact.kind.clone())
-        .value("title", artifact.title.clone())
-        .value("status", status)
-        .value("payload_json", artifact.payload_json.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_artifact_projections(
-    database: &dyn Database,
-    artifacts: &[ArtifactDetail],
-) -> Result<(), BlimsStateError> {
-    database.delete("artifacts").execute(database).await?;
-    for artifact in artifacts {
-        replace_one_artifact_projection(database, artifact, &artifact.status).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_proposal_projection(
-    database: &dyn Database,
-    proposal: &WorkProposalSummary,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("work_proposals")
-        .filter(Box::new(where_eq("id", proposal.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("work_proposals")
-        .value("id", proposal.id.clone())
-        .value("task_id", proposal.task_id.clone())
-        .value("initiative_id", proposal.initiative_id.clone())
-        .value("agent_id", proposal.agent_id.clone())
-        .value("session_id", proposal.session_id.clone())
-        .value("worktree_path", proposal.worktree_path.clone())
-        .value("branch", proposal.branch.clone())
-        .value("status", proposal.status.clone())
-        .value("summary", proposal.summary.clone())
-        .value("validation_notes", proposal.validation_notes.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_proposal_projections(
-    database: &dyn Database,
-    proposals: &[WorkProposalSummary],
-) -> Result<(), BlimsStateError> {
-    database.delete("work_proposals").execute(database).await?;
-    for proposal in proposals {
-        replace_one_proposal_projection(database, proposal).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_worktree_projection(
-    database: &dyn Database,
-    worktree: &WorktreeRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("worktree_records")
-        .filter(Box::new(where_eq("id", worktree.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("worktree_records")
-        .value("id", worktree.id.clone())
-        .value("task_id", worktree.task_id.clone())
-        .value("agent_id", worktree.agent_id.clone())
-        .value("session_id", worktree.session_id.clone())
-        .value("path", worktree.path.clone())
-        .value("branch", worktree.branch.clone())
-        .value("status", worktree.status.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_one_report_projection(
-    database: &dyn Database,
-    report: &ReportRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("reports")
-        .filter(Box::new(where_eq("id", report.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("reports")
-        .value("id", report.id.clone())
-        .value("report_type", report.report_type.clone())
-        .value("title", report.title.clone())
-        .value("summary", report.summary.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_one_conversation_projection(
-    database: &dyn Database,
-    conversation: &ConversationRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("conversations")
-        .filter(Box::new(where_eq("id", conversation.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("conversations")
-        .value("id", conversation.id.clone())
-        .value("agent_id", conversation.agent_id.clone())
-        .value("session_id", conversation.session_id.clone())
-        .value("status", conversation.status.clone())
-        .value("summary", conversation.summary.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_one_task_projection(
-    database: &dyn Database,
-    task: &TaskSummary,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("tasks")
-        .filter(Box::new(where_eq("id", task.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("tasks")
-        .value("id", task.id.clone())
-        .value("initiative_id", task.initiative_id.clone())
-        .value("title", task.title.clone())
-        .value("description", task.description.clone())
-        .value("status", task.status.clone())
-        .value("assigned_agent_id", task.assigned_agent_id.clone())
-        .value("rationale", task.rationale.clone())
-        .value("blocker", task.blocker.clone())
-        .value("priority", task.priority)
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_task_projections(
-    database: &dyn Database,
-    tasks: &[TaskSummary],
-) -> Result<(), BlimsStateError> {
-    database.delete("tasks").execute(database).await?;
-    for task in tasks {
-        replace_one_task_projection(database, task).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_department_projection(
-    database: &dyn Database,
-    department: &DepartmentRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .insert("departments")
-        .value("id", department.id.clone())
-        .value("company_id", "default")
-        .value("name", department.name.clone())
-        .value("purpose", department.purpose.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_department_projections(
-    database: &dyn Database,
-    departments: &[DepartmentRecord],
-) -> Result<(), BlimsStateError> {
-    database.delete("departments").execute(database).await?;
-    for department in departments {
-        replace_one_department_projection(database, department).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_team_projection(
-    database: &dyn Database,
-    team: &TeamRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .insert("teams")
-        .value("id", team.id.clone())
-        .value("department_id", team.department_id.clone())
-        .value("name", team.name.clone())
-        .value("purpose", team.purpose.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_team_projections(
-    database: &dyn Database,
-    teams: &[TeamRecord],
-) -> Result<(), BlimsStateError> {
-    database.delete("teams").execute(database).await?;
-    for team in teams {
-        replace_one_team_projection(database, team).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_world_room_projection(
-    database: &dyn Database,
-    room: &RoomRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("world_rooms")
-        .filter(Box::new(where_eq("id", room.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("world_rooms")
-        .value("id", room.id.clone())
-        .value("world_id", "default")
-        .value("name", room.name.clone())
-        .value("purpose", room.purpose.clone())
-        .value("room_kind", room.room_kind.clone())
-        .value("productivity_modifier", room.productivity_modifier)
-        .value("x", room.x)
-        .value("y", room.y)
-        .value("symbol", room.symbol.clone())
-        .value("color", room.color.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_world_room_projections(
-    database: &dyn Database,
-    rooms: &[RoomRecord],
-) -> Result<(), BlimsStateError> {
-    database.delete("world_rooms").execute(database).await?;
-    for room in rooms {
-        replace_one_world_room_projection(database, room).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_world_object_projection(
-    database: &dyn Database,
-    object: &WorldObjectRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("world_objects")
-        .filter(Box::new(where_eq("id", object.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("world_objects")
-        .value("id", object.id.clone())
-        .value("room_id", object.room_id.clone())
-        .value("name", object.name.clone())
-        .value("kind", object.kind.clone())
-        .value("symbol", object.symbol.clone())
-        .value("color", object.color.clone())
-        .value("interaction", object.interaction.clone())
-        .value("productivity_modifier", object.productivity_modifier)
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_world_object_projections(
-    database: &dyn Database,
-    objects: &[WorldObjectRecord],
-) -> Result<(), BlimsStateError> {
-    database.delete("world_objects").execute(database).await?;
-    for object in objects {
-        replace_one_world_object_projection(database, object).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_agent_projection(
-    database: &dyn Database,
-    agent: &AgentRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("agents")
-        .filter(Box::new(where_eq("id", agent.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("agents")
-        .value("id", agent.id.clone())
-        .value("name", agent.name.clone())
-        .value("role", agent.role.clone())
-        .value("department_id", agent.department_id.clone())
-        .value("team_id", agent.team_id.clone())
-        .value("status", agent.status.clone())
-        .value("room_id", agent.room_id.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_agent_projections(
-    database: &dyn Database,
-    agents: &[AgentRecord],
-) -> Result<(), BlimsStateError> {
-    database.delete("agents").execute(database).await?;
-    for agent in agents {
-        replace_one_agent_projection(database, agent).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_agent_stats_projection(
-    database: &dyn Database,
-    stats: &AgentStatsRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("agent_stats")
-        .filter(Box::new(where_eq("agent_id", stats.agent_id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("agent_stats")
-        .value("agent_id", stats.agent_id.clone())
-        .value("traits", stats.traits.clone())
-        .value("skills", stats.skills.clone())
-        .value("energy", stats.energy)
-        .value("morale", stats.morale)
-        .value("focus", stats.focus)
-        .value("confidence", stats.confidence)
-        .value("speed_modifier", stats.speed_modifier)
-        .value("quality_modifier", stats.quality_modifier)
-        .value("risk_modifier", stats.risk_modifier)
-        .value("creativity_modifier", stats.creativity_modifier)
-        .value("persistence_modifier", stats.persistence_modifier)
-        .value("collaboration_modifier", stats.collaboration_modifier)
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_agent_stats_projections(
-    database: &dyn Database,
-    stats: &[AgentStatsRecord],
-) -> Result<(), BlimsStateError> {
-    database.delete("agent_stats").execute(database).await?;
-    for item in stats {
-        replace_one_agent_stats_projection(database, item).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_agent_relationship_projection(
-    database: &dyn Database,
-    relationship: &AgentRelationshipRecord,
-) -> Result<(), BlimsStateError> {
-    let id = relationship_id(&relationship.agent_id, &relationship.other_agent_id);
-    database
-        .delete("agent_relationships")
-        .filter(Box::new(where_eq("id", id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("agent_relationships")
-        .value("id", id)
-        .value("agent_id", relationship.agent_id.clone())
-        .value("other_agent_id", relationship.other_agent_id.clone())
-        .value("affinity", relationship.affinity)
-        .value("trust", relationship.trust)
-        .value("notes", relationship.notes.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_agent_relationship_projections(
-    database: &dyn Database,
-    relationships: &[AgentRelationshipRecord],
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("agent_relationships")
-        .execute(database)
-        .await?;
-    for relationship in relationships {
-        replace_one_agent_relationship_projection(database, relationship).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_agent_memory_projection(
-    database: &dyn Database,
-    memory: &AgentMemoryRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("memories")
-        .filter(Box::new(where_eq("id", memory.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("memories")
-        .value("id", memory.id.clone())
-        .value("agent_id", memory.agent_id.clone())
-        .value("kind", memory.kind.clone())
-        .value("summary", memory.summary.clone())
-        .value("importance", memory.importance)
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_agent_memory_projections(
-    database: &dyn Database,
-    memories: &[AgentMemoryRecord],
-) -> Result<(), BlimsStateError> {
-    database.delete("memories").execute(database).await?;
-    for memory in memories {
-        replace_one_agent_memory_projection(database, memory).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_agent_permission_projection(
-    database: &dyn Database,
-    permission: &AgentPermissionRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("agent_permissions")
-        .filter(Box::new(where_eq("agent_id", permission.agent_id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("agent_permissions")
-        .value("agent_id", permission.agent_id.clone())
-        .value("bcode_agent_id", permission.bcode_agent_id.clone())
-        .value("command", permission.command.clone())
-        .value("read", permission.read.clone())
-        .value("write", permission.write.clone())
-        .value("edit", permission.edit.clone())
-        .value("external_directory", permission.external_directory.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_agent_permission_projections(
-    database: &dyn Database,
-    permissions: &[AgentPermissionRecord],
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("agent_permissions")
-        .execute(database)
-        .await?;
-    for permission in permissions {
-        replace_one_agent_permission_projection(database, permission).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_permission_escalation_projection(
-    database: &dyn Database,
-    escalation: &PermissionEscalationRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("permission_escalations")
-        .filter(Box::new(where_eq("id", escalation.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("permission_escalations")
-        .value("id", escalation.id.clone())
-        .value("agent_id", escalation.agent_id.clone())
-        .value("category", escalation.category.clone())
-        .value("requested_policy", escalation.requested_policy.clone())
-        .value("reason", escalation.reason.clone())
-        .value("status", escalation.status.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_permission_escalation_projections(
-    database: &dyn Database,
-    escalations: &[PermissionEscalationRecord],
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("permission_escalations")
-        .execute(database)
-        .await?;
-    for escalation in escalations {
-        replace_one_permission_escalation_projection(database, escalation).await?;
-    }
-    Ok(())
-}
-
-async fn replace_one_contract_violation_projection(
-    database: &dyn Database,
-    violation: &ContractViolationRecord,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("contract_violations")
-        .filter(Box::new(where_eq("id", violation.id.clone())))
-        .execute(database)
-        .await?;
-    database
-        .insert("contract_violations")
-        .value("id", violation.id.clone())
-        .value("agent_id", violation.agent_id.clone())
-        .value("severity", violation.severity.clone())
-        .value("summary", violation.summary.clone())
-        .value("action", violation.action.clone())
-        .execute(database)
-        .await?;
-    Ok(())
-}
-
-async fn replace_contract_violation_projections(
-    database: &dyn Database,
-    violations: &[ContractViolationRecord],
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("contract_violations")
-        .execute(database)
-        .await?;
-    for violation in violations {
-        replace_one_contract_violation_projection(database, violation).await?;
-    }
-    Ok(())
+    replace_projections(database, &state.operations.records).await?;
+    replace_projections(database, &state.initiatives.records).await?;
+    replace_projections(database, &state.projects.records).await?;
+    replace_projections(database, &state.guidance.records).await?;
+    replace_projections(database, &state.artifacts.records).await?;
+    replace_projections(database, &state.proposals.records).await?;
+    replace_projections(database, &state.worktrees.records).await?;
+    replace_projections(database, &state.tasks.records).await?;
+    replace_projections(database, &state.reports.records).await?;
+    replace_projections(database, &state.conversations.records).await?;
+    replace_projections(database, &state.departments.records).await?;
+    replace_projections(database, &state.teams.records).await?;
+    replace_projections(database, &state.rooms.records).await?;
+    replace_projections(database, &state.world_objects.records).await?;
+    replace_projections(database, &state.agents.records).await?;
+    replace_projections(database, &state.contracts.records).await?;
+    replace_projections(database, &state.agent_stats.records).await?;
+    replace_projections(database, &state.relationships.records).await?;
+    replace_projections(database, &state.memories.records).await?;
+    replace_projections(database, &state.permissions.records).await?;
+    replace_projections(database, &state.permission_escalations.records).await?;
+    replace_projections(database, &state.contract_violations.records).await
 }
 
 fn relationship_id(agent_id: &str, other_agent_id: &str) -> String {
     format!("{agent_id}->{other_agent_id}")
-}
-
-async fn replace_one_agent_contract_projection(
-    database: &dyn Database,
-    agent_id: &str,
-    responsibilities: &str,
-    restrictions: &str,
-    escalation: &str,
-) -> Result<(), BlimsStateError> {
-    database
-        .delete("agent_contracts")
-        .filter(Box::new(where_eq("agent_id", agent_id)))
-        .execute(database)
-        .await?;
-    database
-        .insert("agent_contracts")
-        .value("agent_id", agent_id)
-        .value("responsibilities", responsibilities)
-        .value("restrictions", restrictions)
-        .value("escalation", escalation)
-        .value(
-            "reporting_expectations",
-            "Report status, blockers, rationale, validation, risk, and next steps before requesting CEO approval.",
-        )
-        .value(
-            "disciplinary_policy",
-            "Disagreeing with CEO guidance is allowed when logged with rationale; unsafe or hidden violations trigger warning, suspension, or firing workflows.",
-        )
-        .execute(database)
-        .await?;
-    Ok(())
 }
 
 fn task_summary(row: &Row) -> Result<TaskSummary, BlimsStateError> {
@@ -9050,15 +8967,15 @@ mod tests {
 
         assert_eq!(state.lifecycle_status, "running");
         assert_eq!(state.initiatives.len(), 1);
-        assert_eq!(state.initiatives[0].status, "paused");
+        assert_eq!(state.initiatives.records[0].summary.status, "paused");
         assert_eq!(state.tasks.len(), 1);
-        assert_eq!(state.tasks[0].assigned_agent_id, "mira");
+        assert_eq!(state.tasks.records[0].assigned_agent_id, "mira");
         assert_eq!(state.rooms.len(), 1);
         assert_eq!(state.agents.len(), 1);
         assert_eq!(state.departments.len(), 1);
         assert_eq!(state.teams.len(), 1);
-        assert_eq!(state.agents[0].room_id, "ceo-nook");
-        assert_eq!(state.agents[0].status, "reporting");
+        assert_eq!(state.agents.records[0].room_id, "ceo-nook");
+        assert_eq!(state.agents.records[0].status, "reporting");
     }
 
     fn projection_test_initiative() -> (InitiativeSummary, String) {
@@ -9111,7 +9028,7 @@ mod tests {
         }
     }
 
-    fn projection_test_events() -> Vec<BlimsEventSummary> {
+    fn projection_test_events() -> Vec<StoredEvent> {
         let (initiative, initiative_id) = projection_test_initiative();
         let task = projection_test_task();
         let room = projection_test_room();
@@ -9183,16 +9100,19 @@ mod tests {
         ]
     }
 
-    fn test_event(id: i64, kind: &str, payload: &BlimsEventPayload) -> BlimsEventSummary {
-        BlimsEventSummary {
-            id,
-            event_version: 1,
-            company_id: "default".to_string(),
-            kind: kind.to_string(),
-            summary: kind.to_string(),
-            payload_json: serde_json::to_string(&payload).expect("payload should encode"),
-            correlation_id: "test".to_string(),
-            causation_id: "test".to_string(),
+    fn test_event(id: i64, kind: &str, payload: &BlimsEventPayload) -> StoredEvent {
+        StoredEvent {
+            event: BlimsEventSummary {
+                id,
+                event_version: 1,
+                company_id: "default".to_string(),
+                kind: kind.to_string(),
+                summary: kind.to_string(),
+                payload_json: serde_json::to_string(&payload).expect("payload should encode"),
+                correlation_id: "test".to_string(),
+                causation_id: "test".to_string(),
+            },
+            recorded_at: "2026-01-01T00:00:00.000".to_string(),
         }
     }
 

@@ -1,4 +1,5 @@
-//! The company's state through its operations, on a real database.
+//! The company's state through its operations, on a real database: what they record is what a
+//! rebuild from the event log gives.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,11 +11,12 @@ use serde_json::{Value, json};
 use switchy_database::{Database, DatabaseValue};
 use switchy_database_connection::SqliteAccess;
 
-use super::{Serve, client};
+use super::{COMMANDS, QUERIES, Serve, client};
 use crate::wire::{Command, CommandContext};
 use crate::{
-    BlimsCommand, BlimsOperationSummary, BlimsStateError, CommandSubmitRequest, DATABASE_FILE_NAME,
-    DEFAULT_STATE_ROOT, create_company_state, submit_command,
+    BlimsCommand, BlimsEventPayload, BlimsOperationSummary, BlimsStateError, CommandSubmitRequest,
+    DATABASE_FILE_NAME, DEFAULT_STATE_ROOT, EventContext, append_event, create_company_state,
+    create_core_tables, initialize_schema, submit_command, with_database,
 };
 
 /// A company in a directory of its own, removed at the end of the test.
@@ -99,6 +101,25 @@ impl Office {
         .map(|_| ())
     }
 
+    /// Record events directly.
+    fn record(&self, payloads: Vec<(&'static str, BlimsEventPayload)>) {
+        with_database(&self.directory, move |database| {
+            Box::pin(async move {
+                let context = EventContext::of_operation("test");
+                for (kind, payload) in payloads {
+                    append_event(database, &context, kind, kind.to_string(), &payload).await?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    }
+
+    /// Submit a command without running it, for a worker to claim.
+    fn queue(&self, command_id: &str, kind: &str) {
+        self.record(vec![submitted(command_id, kind)]);
+    }
+
     fn operation(&self, id: &str) -> BlimsOperationSummary {
         self.query::<client::OperationListEndpoint>(json!({}))
             .into_iter()
@@ -116,6 +137,34 @@ impl Office {
         connected(Some(&self.directory), async |database| {
             tables(database).await
         })
+    }
+
+    /// Fail unless the rows are what the event log alone gives.
+    fn assert_rebuilds(&self, after: &str) {
+        let kept = self.rows();
+        let events = kept["events"].clone();
+        let rows = connected(None, async |database| {
+            create_core_tables(database).await.unwrap();
+            for row in &events {
+                let mut insert = database.insert("events");
+                for (column, value) in row {
+                    insert = insert.value(column, value.clone());
+                }
+                insert.execute(database).await.unwrap();
+            }
+            initialize_schema(database).await.unwrap();
+            tables(database).await
+        });
+        for (table, kept) in kept {
+            // Workers' coordination, which no event tells, and the schema's own record.
+            if matches!(
+                table.as_str(),
+                "operation_leases" | "operation_attempts" | "blims_schema_version"
+            ) {
+                continue;
+            }
+            assert_eq!(kept, rows[&table], "`{table}` after {after}");
+        }
     }
 }
 
@@ -187,9 +236,377 @@ fn proposal(task: &str) -> Value {
     json!({"task_id": task, "session_id": "session-1", "worktree_path": "/work", "branch": "work"})
 }
 
+fn submitted(command_id: &str, kind: &str) -> (&'static str, BlimsEventPayload) {
+    (
+        "command.submitted",
+        BlimsEventPayload::CommandSubmitted {
+            command_id: command_id.to_string(),
+            actor: "ceo".to_string(),
+            frontend_id: None,
+            kind: kind.to_string(),
+            priority: "background".to_string(),
+        },
+    )
+}
+
 fn move_to(room_id: &str) -> BlimsCommand {
     BlimsCommand::MovePlayer {
         room_id: room_id.to_string(),
+    }
+}
+
+/// Run an example of a command. The office has a plan, a proposal and an artifact.
+#[allow(clippy::too_many_lines)]
+fn run_command(office: &Office, operation: &str) {
+    let workspace = json!({});
+    let agent = json!({"agent_id": "pip"});
+    let initiative = json!({"initiative_id": "launch"});
+    let artifact = json!({"artifact_id": "doc-notes"});
+    let proposed = json!({"proposal_id": "proposal-launch-build"});
+    match operation {
+        "company-pause" => drop(office.command::<client::CompanyPauseEndpoint, _>(workspace)),
+        "company-resume" => drop(office.command::<client::CompanyResumeEndpoint, _>(workspace)),
+        "company-shutdown" => {
+            drop(office.command::<client::CompanyShutdownEndpoint, _>(workspace));
+        }
+        "agent-set-permission" => {
+            drop(
+                office.command::<client::AgentSetPermissionEndpoint, _>(json!({
+                    "agent_id": "pip", "bcode_agent_id": "blims-pip", "command": "ask",
+                    "read": "allow", "write": "ask", "edit": "deny", "external_directory": "deny",
+                })),
+            );
+        }
+        "agent-request-permission" => {
+            drop(
+                office.command::<client::AgentRequestPermissionEndpoint, _>(json!({
+                    "agent_id": "pip", "category": "write", "requested_policy": "allow",
+                    "reason": "to write docs",
+                })),
+            );
+        }
+        "agent-record-conversation" => {
+            drop(
+                office.command::<client::AgentRecordConversationEndpoint, _>(json!({
+                    "conversation_id": "talk", "agent_id": "pip", "session_id": "session-1",
+                    "summary": "hello",
+                })),
+            );
+        }
+        "agent-hire" => {
+            drop(office.command::<client::AgentHireEndpoint, _>(
+                json!({"agent_id": "ada", "name": "Ada", "role": "QA"}),
+            ));
+        }
+        "agent-suspend" => drop(office.command::<client::AgentSuspendEndpoint, _>(agent)),
+        "agent-fire" => drop(office.command::<client::AgentFireEndpoint, _>(agent)),
+        "agent-move" => {
+            drop(office.command::<client::AgentMoveEndpoint, _>(
+                json!({"agent_id": "pip", "room_id": "review"}),
+            ));
+        }
+        "agent-update-contract" => {
+            drop(
+                office.command::<client::AgentUpdateContractEndpoint, _>(json!({
+                    "agent_id": "pip", "responsibilities": "docs", "restrictions": "no code",
+                    "escalation": "ask Mira",
+                })),
+            );
+        }
+        "initiative-create" => {
+            drop(office.command::<client::InitiativeCreateEndpoint, _>(
+                json!({"title": "Second", "priority": 3}),
+            ));
+        }
+        "initiative-set-guidance" => {
+            drop(office.command::<client::InitiativeSetGuidanceEndpoint, _>(
+                json!({"initiative_id": "launch", "guidance": "small steps"}),
+            ));
+        }
+        "initiative-pause" => {
+            drop(office.command::<client::InitiativePauseEndpoint, _>(initiative));
+        }
+        "initiative-resume" => {
+            drop(office.command::<client::InitiativeResumeEndpoint, _>(initiative));
+        }
+        "initiative-import-plan" => {
+            let mut other = plan("second", &["Build", "Ship"]);
+            other["initiative_id"] = json!("second");
+            drop(office.command::<client::InitiativeImportPlanEndpoint, _>(other));
+        }
+        "guidance-set" => {
+            drop(office.command::<client::GuidanceSetEndpoint, _>(json!({"guidance": "Be kind"})));
+        }
+        "task-record-outcome" => {
+            drop(office.command::<client::TaskRecordOutcomeEndpoint, _>(
+                json!({"task_id": "launch-polish", "success": false, "summary": "no designs"}),
+            ));
+        }
+        "artifact-create" => {
+            drop(office.command::<client::ArtifactCreateEndpoint, _>(json!({
+                "initiative_id": "launch", "kind": "doc", "title": "Extra", "payload_json": "{}",
+            })));
+        }
+        "artifact-approve" => drop(office.command::<client::ArtifactApproveEndpoint, _>(artifact)),
+        "artifact-reject" => drop(office.command::<client::ArtifactRejectEndpoint, _>(artifact)),
+        "artifact-defer" => drop(office.command::<client::ArtifactDeferEndpoint, _>(artifact)),
+        "proposal-register" => {
+            drop(office.command::<client::ProposalRegisterEndpoint, _>(proposal("launch-polish")));
+        }
+        "proposal-mark-ready" => {
+            drop(office.command::<client::ProposalMarkReadyEndpoint, _>(proposed));
+        }
+        "proposal-approve" => drop(office.command::<client::ProposalApproveEndpoint, _>(proposed)),
+        "proposal-reject" => drop(office.command::<client::ProposalRejectEndpoint, _>(proposed)),
+        "proposal-defer" => drop(office.command::<client::ProposalDeferEndpoint, _>(proposed)),
+        "proposal-record-patch" => {
+            drop(office.command::<client::ProposalRecordPatchEndpoint, _>(
+                json!({"proposal_id": "proposal-launch-build", "patch": "diff"}),
+            ));
+        }
+        "world-move-player" => {
+            drop(
+                office.command::<client::WorldMovePlayerEndpoint, _>(json!({"room_id": "review"})),
+            );
+        }
+        "world-tick" => {
+            // An earlier example shut the company down.
+            office.command::<client::CompanyResumeEndpoint, _>(workspace);
+            drop(office.command::<client::WorldTickEndpoint, _>(json!({"tick_id": "one"})));
+        }
+        "world-select-template" => {
+            drop(office.command::<client::WorldSelectTemplateEndpoint, _>(
+                json!({"template_id": "guild-hall"}),
+            ));
+        }
+        other => panic!("the command `{other}` needs an example here"),
+    }
+}
+
+/// Run an example of an operation without a command context, some of which change state too.
+fn run_query(office: &Office, operation: &str) {
+    let workspace = json!({});
+    let agent = json!({"agent_id": "jules"});
+    let initiative = json!({"initiative_id": "launch"});
+    let task = json!({"task_id": "launch-build"});
+    let worker = json!({"worker_id": "worker"});
+    match operation {
+        "company-create" => drop(office.query::<client::CompanyCreateEndpoint>(workspace)),
+        "company-load" => drop(office.query::<client::CompanyLoadEndpoint>(workspace)),
+        "agent-inspect" => drop(office.query::<client::AgentInspectEndpoint>(agent)),
+        "agent-get-permission" => drop(office.query::<client::AgentGetPermissionEndpoint>(agent)),
+        "agent-talk-prompt" => drop(office.query::<client::AgentTalkPromptEndpoint>(agent)),
+        "initiative-list" => drop(office.query::<client::InitiativeListEndpoint>(workspace)),
+        "initiative-inspect" => drop(office.query::<client::InitiativeInspectEndpoint>(initiative)),
+        "initiative-plan-prompt" => {
+            drop(office.query::<client::InitiativePlanPromptEndpoint>(initiative));
+        }
+        "guidance-list" => drop(office.query::<client::GuidanceListEndpoint>(workspace)),
+        "task-list" => drop(office.query::<client::TaskListEndpoint>(workspace)),
+        "task-inspect" => drop(office.query::<client::TaskInspectEndpoint>(task)),
+        "task-work-prompt" => drop(office.query::<client::TaskWorkPromptEndpoint>(task)),
+        "artifact-list" => drop(office.query::<client::ArtifactListEndpoint>(workspace)),
+        "artifact-inspect" => {
+            drop(
+                office
+                    .query::<client::ArtifactInspectEndpoint>(json!({"artifact_id": "doc-notes"})),
+            );
+        }
+        "proposal-list" => drop(office.query::<client::ProposalListEndpoint>(workspace)),
+        "proposal-inspect" => {
+            drop(office.query::<client::ProposalInspectEndpoint>(
+                json!({"proposal_id": "proposal-launch-build"}),
+            ));
+        }
+        "world-available-interactions" => {
+            drop(office.query::<client::WorldAvailableInteractionsEndpoint>(workspace));
+        }
+        "event-list" => drop(office.query::<client::EventListEndpoint>(workspace)),
+        "event-rebuild-projections" => {
+            drop(office.query::<client::EventRebuildProjectionsEndpoint>(workspace));
+        }
+        "command-submit" => {
+            drop(office.query::<client::CommandSubmitEndpoint>(json!({
+                "command_id": "submitted", "actor": "ceo", "command": {"type": "refresh_dashboard"},
+            })));
+        }
+        "operation-list" => drop(office.query::<client::OperationListEndpoint>(workspace)),
+        "operation-claim-next" => {
+            office.queue("claimed", "dashboard.refresh");
+            let claimed = office.query::<client::OperationClaimNextEndpoint>(worker);
+            assert_eq!(claimed.unwrap().id, "op-claimed");
+        }
+        "operation-complete" => {
+            drop(
+                office.query::<client::OperationCompleteEndpoint>(
+                    json!({"operation_id": "op-claimed"}),
+                ),
+            );
+        }
+        "operation-fail" => {
+            office.queue("failing", "dashboard.refresh");
+            drop(office.query::<client::OperationClaimNextEndpoint>(worker));
+            drop(office.query::<client::OperationFailEndpoint>(
+                json!({"operation_id": "op-failing", "error": "worker stopped"}),
+            ));
+        }
+        "operation-run-claimed" => {
+            office.queue("task-work-launch-build", "task.work.scheduled");
+            drop(office.query::<client::OperationClaimNextEndpoint>(worker));
+            drop(office.query::<client::OperationRunClaimedEndpoint>(
+                json!({"operation_id": "op-task-work-launch-build"}),
+            ));
+        }
+        "scheduler-tick" => {
+            office.queue("agent-planning-jules", "agent.planning.scheduled");
+            office.queue("agent-planning-nobody", "agent.planning.scheduled");
+            let report = office
+                .query::<client::SchedulerTickEndpoint>(json!({"worker_id": "w", "limit": 5}));
+            assert_eq!((report.completed.len(), report.failed.len()), (1, 1));
+        }
+        "projection-dashboard-get" => {
+            drop(office.query::<client::ProjectionDashboardGetEndpoint>(workspace));
+        }
+        "projection-world-get" => {
+            drop(office.query::<client::ProjectionWorldGetEndpoint>(workspace));
+        }
+        "projection-ai-work-get" => {
+            drop(office.query::<client::ProjectionAiWorkGetEndpoint>(workspace));
+        }
+        "projection-activity-get" => {
+            drop(office.query::<client::ProjectionActivityGetEndpoint>(workspace));
+        }
+        "projection-ceo-inbox-get" => {
+            drop(office.query::<client::ProjectionCeoInboxGetEndpoint>(workspace));
+        }
+        other => panic!("the operation `{other}` needs an example here"),
+    }
+}
+
+/// An example of every command that can be submitted, one after the other. A new variant does not
+/// compile until it has its place.
+fn next_submission(previous: Option<&BlimsCommand>) -> Option<BlimsCommand> {
+    Some(match previous {
+        None => BlimsCommand::RefreshDashboard,
+        Some(BlimsCommand::RefreshDashboard) => move_to("whiteboard"),
+        Some(BlimsCommand::MovePlayer { .. }) => BlimsCommand::TickWorld {
+            tick_id: Some("tick".to_string()),
+            now_ms: Some(1),
+        },
+        Some(BlimsCommand::TickWorld { .. }) => BlimsCommand::SelectWorldTemplate {
+            template_id: "hacker-garage".to_string(),
+        },
+        Some(BlimsCommand::SelectWorldTemplate { .. }) => BlimsCommand::SetProposalStatus {
+            proposal_id: "proposal-launch-build".to_string(),
+            status: "approved".to_string(),
+        },
+        Some(BlimsCommand::SetProposalStatus { .. }) => BlimsCommand::SetArtifactStatus {
+            artifact_id: "doc-notes".to_string(),
+            status: "approved".to_string(),
+        },
+        Some(BlimsCommand::SetArtifactStatus { .. }) => BlimsCommand::OpenAgentConversation {
+            agent_id: "mira".to_string(),
+            conversation_id: "talk".to_string(),
+            session_id: "session-1".to_string(),
+            summary: "hello".to_string(),
+        },
+        Some(BlimsCommand::OpenAgentConversation { .. }) => {
+            BlimsCommand::RecordConversationMessage {
+                conversation_id: "talk".to_string(),
+                agent_id: "mira".to_string(),
+                speaker: "ceo".to_string(),
+                message: "hi".to_string(),
+            }
+        }
+        Some(BlimsCommand::RecordConversationMessage { .. }) => BlimsCommand::ScheduleCompanyTick {
+            tick_id: Some("later".to_string()),
+            now_ms: Some(2),
+        },
+        Some(BlimsCommand::ScheduleCompanyTick { .. }) => BlimsCommand::ScheduleAgentPlanning {
+            agent_id: "mira".to_string(),
+        },
+        Some(BlimsCommand::ScheduleAgentPlanning { .. }) => BlimsCommand::ScheduleTaskWork {
+            task_id: "launch-build".to_string(),
+        },
+        Some(BlimsCommand::ScheduleTaskWork { .. }) => BlimsCommand::OpenDashboardView,
+        Some(BlimsCommand::OpenDashboardView) => BlimsCommand::CloseDashboardView,
+        Some(BlimsCommand::CloseDashboardView) => return None,
+    })
+}
+
+/// An office where every example finds what it works on.
+fn furnished_office() -> Office {
+    let office = Office::with_plan();
+    office.command::<client::ProposalRegisterEndpoint, _>(proposal("launch-build"));
+    office.command::<client::ArtifactCreateEndpoint, _>(json!({
+        "initiative_id": "launch", "kind": "doc", "title": "Notes", "payload_json": "{}",
+    }));
+    office.assert_rebuilds("setting up");
+    office
+}
+
+#[test]
+fn every_command_records_all_that_it_changes() {
+    let office = furnished_office();
+    for operation in COMMANDS {
+        let before = office.latest_event_id();
+        run_command(&office, operation.as_str());
+        office.assert_rebuilds(operation.as_str());
+        assert!(office.latest_event_id() > before, "{}", operation.as_str());
+    }
+}
+
+#[test]
+fn every_other_operation_records_all_that_it_changes() {
+    let office = furnished_office();
+    for operation in QUERIES {
+        run_query(&office, operation.as_str());
+        office.assert_rebuilds(operation.as_str());
+    }
+    // The operations that are served outside the two lists.
+    office.query::<client::CompanyStatusEndpoint>(json!({}));
+    office.query::<client::AgentListEndpoint>(json!({}));
+    office.query::<client::WorldSnapshotEndpoint>(json!({}));
+    office.query::<client::ReportDepartmentEndpoint>(json!({"department_id": "engineering"}));
+    office.query::<client::ReportAgentEndpoint>(json!({"agent_id": "jules"}));
+    office.assert_rebuilds("the reads");
+    office.command::<client::ReportMorningEndpoint, _>(json!({}));
+    office.assert_rebuilds("report-morning");
+}
+
+#[test]
+fn every_submitted_command_records_all_that_it_changes() {
+    let office = furnished_office();
+    let mut previous = None;
+    while let Some(command) = next_submission(previous.as_ref()) {
+        let kind = command.operation_kind();
+        office.submit(kind, command.clone()).unwrap();
+        office.assert_rebuilds(kind);
+        assert_eq!(office.operation(&format!("op-{kind}")).status, "completed");
+        previous = Some(command);
+    }
+}
+
+#[test]
+fn a_selected_world_replaces_the_one_before_it_and_stays() {
+    let office = Office::open();
+    for (template, rooms, player) in [
+        ("hacker-garage", 4, "garage-bay"),
+        ("guild-hall", 5, "throne-table"),
+        ("cozy-startup-loft", 5, "ceo-nook"),
+        ("hacker-garage", 4, "garage-bay"),
+    ] {
+        let selected = office
+            .command::<client::WorldSelectTemplateEndpoint, _>(json!({"template_id": template}));
+        assert_eq!(selected.template_id, template);
+        assert_eq!(selected.rooms.len(), rooms);
+        let mut reopened = office.query::<client::ProjectionWorldGetEndpoint>(json!({}));
+        reopened.rooms.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut chosen = selected.rooms;
+        chosen.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(reopened.rooms, chosen);
+        let interactions = office.query::<client::WorldAvailableInteractionsEndpoint>(json!({}));
+        assert_eq!(interactions.room_id, player);
     }
 }
 
@@ -207,6 +624,10 @@ fn a_failed_command_changes_only_its_operation() {
         ("failed".into(), error)
     );
     assert_eq!(office.rows()["worlds"], world);
+    office.assert_rebuilds("the failure");
+    let claimed =
+        office.query::<client::OperationClaimNextEndpoint>(json!({"worker_id": "worker"}));
+    assert_eq!(claimed, None);
 
     // The same command may be submitted again.
     office.submit("lost", move_to("review")).unwrap();
@@ -255,6 +676,15 @@ fn a_suspended_or_fired_agent_does_not_start_to_work_again() {
     assert_ne!(agent("jules"), jules);
 }
 
+#[test]
+fn a_worker_does_not_complete_a_command_it_cannot_run() {
+    let office = Office::open();
+    office.queue("approve", "proposal.status_set");
+    let report = office.query::<client::SchedulerTickEndpoint>(json!({"worker_id": "worker"}));
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(office.operation("op-approve").status, "failed");
+}
+
 /// Each call has a connection of its own. All of them read before they write.
 #[test]
 fn calls_that_write_at_once_wait_for_each_other() {
@@ -286,4 +716,5 @@ fn calls_that_write_at_once_wait_for_each_other() {
             .iter()
             .all(|operation| operation.status == "completed")
     );
+    office.assert_rebuilds("calls at once");
 }
