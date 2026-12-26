@@ -286,7 +286,7 @@ fn transcript_item_body_with_context(
             message_content(&readable)
         }
         TranscriptViewItemKind::ReasoningMessage { message } => container! {
-            details {
+            details data-disclosure="reasoning" {
                 summary color=(color::REASONING) { "Reasoning" }
                 @if !message.text.is_empty() {
                     div margin-top=((space::SM)) { (message_content(message)) }
@@ -294,7 +294,7 @@ fn transcript_item_body_with_context(
             }
         },
         TranscriptViewItemKind::ReasoningActivity { activity } => container! {
-            details {
+            details data-disclosure="reasoning" {
                 summary color=(color::REASONING) {
                     (reasoning_activity_label(activity.status))
                 }

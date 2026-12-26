@@ -24,7 +24,8 @@ Canonical `hx-*` and `fx-*` declarations are both valid HyperChad APIs. Choose t
 | Save a typed answer | `input` with `hx-post` and `hx-trigger="change"` | Parse `InteractionValueForm`, map to `InteractionInput::Change` | Local plugin controller, then the choices and the error of each question, never a field | Control change/form/route |
 | Live daemon updates | None in presentation | Session watcher applies events and reconnect/resync rules | Generic `Renderer::render_scoped` with the page regions that show the session | Authoritative renderer update |
 | Page still open | Element with `hx-get` and `hx-trigger="load delay:Ns"` | Keep the session watched for a lease, answer with what the page has not seen | Render the changed regions and the next request | Route/render |
-| Local disclosure | Native HyperChad `details`/`summary` elements | No Bcode host effect | Renderer-owned disclosure state | Declarative presentation |
+| Local disclosure | Native HyperChad `details`/`summary` elements | No Bcode host effect | Renderer-owned disclosure state, kept across updates by an identity that `PageRegion::wrap` gives each one | Declarative presentation |
+| Lost connection | Element that `data-hc-load-failed` marks | None | A style rule shows a banner until a request succeeds again | Declarative presentation |
 | Responsive layout | HyperChad container style/layout attributes | No Bcode host effect | Selected renderer lays out the view | Declarative presentation |
 
 ## Canonical API Findings

@@ -23,7 +23,8 @@ use super::interactions::interaction_request;
 use super::navigation::session_navigation;
 use super::permissions::permission_request;
 use super::regions::{
-    ACTION_NOTICE_ID, PageRegion, RequestKind, history_refresh, liveness_region, transcript_region,
+    ACTION_NOTICE_ID, PageRegion, RequestKind, history_refresh, liveness_region, name_disclosures,
+    transcript_region,
 };
 use super::transcript::transcript_section;
 
@@ -376,7 +377,7 @@ pub fn request_content(
     context: &impl PresentationContext,
 ) -> Containers {
     let session_id = snapshot.session_id;
-    let panel = match kind {
+    let mut panel = match kind {
         RequestKind::Interactions => container! {
             @if !snapshot.interactions.is_empty() {
                 (section_panel("interactions", &container! {
@@ -396,6 +397,12 @@ pub fn request_content(
             }
         },
     };
+    // The identity of the content changes with it, so nothing in it is named after that.
+    name_disclosures(
+        &mut panel,
+        &kind.region().id(session_id),
+        &mut std::collections::BTreeMap::new(),
+    );
     container! {
         div id=(kind.content_id(session_id, ShownRequests::of(snapshot))) { (Moved::new(panel)) }
     }

@@ -17,6 +17,8 @@ use bcode_session_view_models::{
     InteractionViewState, InteractionViewSummary, SessionViewSnapshot,
 };
 use hyperchad::template::{Containers, container};
+use hyperchad::transformer::{Container, Element};
+use std::collections::BTreeMap;
 
 use super::components::Moved;
 use super::interactions::QUESTION_KIND;
@@ -77,12 +79,69 @@ impl PageRegion {
         )
     }
 
-    /// Wrap `content` as this region.
+    /// Wrap `content` as this region, and name each of its disclosures.
     #[must_use]
-    pub fn wrap(self, session_id: Option<SessionId>, content: Containers) -> Containers {
+    pub fn wrap(self, session_id: Option<SessionId>, mut content: Containers) -> Containers {
+        let id = self.id(session_id);
+        name_disclosures(&mut content, &id, &mut BTreeMap::new());
         container! {
-            div id=(self.id(session_id)) { (Moved::new(content)) }
+            div id=(id) { (Moved::new(content)) }
         }
+    }
+}
+
+/// Give each `<details>` without an identity one that stays when content is added around it, so
+/// that one which the user opened stays open.
+///
+/// It is named after `scope`, the closest element around it that has an identity, and its summary,
+/// or its `data-disclosure` where the summary changes. `earlier` counts those with the same name.
+pub(super) fn name_disclosures(
+    containers: &mut [Container],
+    scope: &str,
+    earlier: &mut BTreeMap<String, usize>,
+) {
+    for container in containers {
+        if container.str_id.is_none() && matches!(container.element, Element::Details { .. }) {
+            let words = container
+                .data
+                .get("disclosure")
+                .cloned()
+                .unwrap_or_else(|| summary_words(&container.children));
+            let same = earlier.entry(words.clone()).or_default();
+            let name = format!("{scope}/{words}/{same}");
+            *same += 1;
+            container.str_id = Some(semantic_dom_id("details", &name));
+        }
+        if let Some(id) = &container.str_id {
+            name_disclosures(&mut container.children, id, &mut BTreeMap::new());
+        } else {
+            name_disclosures(&mut container.children, scope, earlier);
+        }
+    }
+}
+
+/// The text of the summary among the children of a `<details>`.
+fn summary_words(children: &[Container]) -> String {
+    let mut words = String::new();
+    for child in children {
+        if matches!(child.element, Element::Summary) {
+            push_words(&child.children, &mut words);
+        }
+    }
+    words
+}
+
+/// Append the text of `containers` without its numbers, which count what grows.
+fn push_words(containers: &[Container], words: &mut String) {
+    for container in containers {
+        if let Element::Text { value } = &container.element {
+            words.extend(
+                value
+                    .chars()
+                    .filter(|character| !character.is_ascii_digit()),
+            );
+        }
+        push_words(&container.children, words);
     }
 }
 

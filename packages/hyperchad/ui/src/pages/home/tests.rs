@@ -4131,3 +4131,94 @@ fn choosing_an_option_empties_the_custom_answer_that_it_replaces() {
         assert!(emptied(interaction, control).is_empty(), "{control}");
     }
 }
+
+/// The identity of every disclosure, which must have one.
+fn disclosures(containers: &[hyperchad::transformer::Container]) -> Vec<String> {
+    containers
+        .iter()
+        .flat_map(|container| {
+            let own = matches!(
+                container.element,
+                hyperchad::transformer::Element::Details { .. }
+            )
+            .then(|| {
+                container
+                    .str_id
+                    .clone()
+                    .expect("a disclosure has an identity")
+            });
+            own.into_iter().chain(disclosures(&container.children))
+        })
+        .collect()
+}
+
+#[test]
+fn disclosures_keep_their_identity_while_a_reply_grows() {
+    use bcode_session_models::ReasoningActivityStatus;
+    let session_id = bcode_session_models::SessionId::new();
+    let page = |finished: bool, texts: &[&str]| {
+        let mut snapshot = SessionViewSnapshot::empty();
+        snapshot.session_id = Some(session_id);
+        snapshot.transcript.items = vec![transcript_fixture_item(
+            "reasoning",
+            !finished,
+            TranscriptViewItemKind::ReasoningActivity {
+                activity: bcode_session_view_models::ReasoningActivityView {
+                    turn_id: "turn".to_owned(),
+                    activity_id: "reasoning".to_owned(),
+                    order: 0,
+                    status: if finished {
+                        ReasoningActivityStatus::Completed
+                    } else {
+                        ReasoningActivityStatus::Interrupted
+                    },
+                    parts: Vec::new(),
+                    opaque: true,
+                    readable_parts_filtered: false,
+                    finished,
+                },
+            },
+        )];
+        for (index, text) in texts.iter().enumerate() {
+            snapshot.transcript.items.push(transcript_fixture_item(
+                &format!("item-{index}"),
+                true,
+                TranscriptViewItemKind::AssistantMessage {
+                    message: ChatMessageView::markdown((*text).to_owned()),
+                },
+            ));
+        }
+        disclosures(&home(
+            &snapshot,
+            &[],
+            &crate::context::tests::GuardedTestContext,
+        ))
+    };
+    let before = page(false, &["rep"]);
+    assert!(before.len() > 3, "{before:?}");
+    assert_eq!(page(true, &["reply that grows"]), before);
+    let after = page(true, &["reply that grows", "next"]);
+    assert!(before.iter().all(|id| after.contains(id)));
+    assert_eq!(
+        after.iter().collect::<BTreeSet<_>>().len(),
+        after.len(),
+        "no two share an identity"
+    );
+}
+
+#[test]
+fn disclosures_keep_their_identity_when_a_request_changes() {
+    let content = |header: &str| {
+        let content = request_content(
+            RequestKind::Interactions,
+            &questions(None, &[], None, header),
+            &crate::context::tests::GuardedTestContext,
+        );
+        (content[0].str_id.clone(), disclosures(&content))
+    };
+    let (shade, before) = content("Shade");
+    let (colour, after) = content("Colour");
+    assert_ne!(shade, colour);
+    assert_ne!(before, Vec::<String>::new());
+    assert_eq!(before, after);
+}
