@@ -1,4 +1,4 @@
-//! Version-one portable capture and report contracts. Unknown fields fail closed.
+//! Portable capture and report contracts. Unknown fields fail closed.
 use bcode_model::judgement::Feature;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -78,7 +78,8 @@ pub enum Oracle {
         label: Option<String>,
         /// Earliest legitimate event timestamp relative to trial start.
         onset_ms: u64,
-        /// Latest acceptable detection timestamp; no detection scores zero on positives.
+        /// Timestamp at which the credit for a detection, full at onset, has fallen linearly to
+        /// zero; no detection scores zero on positives.
         deadline_ms: u64,
     },
 }

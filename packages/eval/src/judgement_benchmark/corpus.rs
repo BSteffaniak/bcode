@@ -71,6 +71,10 @@ fn label(feature: Feature, values: &BTreeMap<String, String>) -> Option<String> 
 /// authored graded/admission and onset/deadline truth. Duplicate sources are rejected.
 /// Caller owns gates, provenance and schedule; no fixture inputs/answers enter the scorer plan.
 ///
+/// Session categorization truth becomes one `task/domain` label. Captures of a single
+/// [`CategorizationDimension`](crate::judgement_capture::CategorizationDimension) never match it
+/// and score zero.
+///
 /// # Errors
 /// Rejects oversized (>1 MiB), unknown/version-incompatible corpus data, malformed labels,
 /// duplicate IDs, unknown supplements, missing/incompatible oracle supplements, or a resulting

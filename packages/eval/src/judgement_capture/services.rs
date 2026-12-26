@@ -17,6 +17,9 @@ pub enum ServiceConsumer {
     /// Version-one `TriageRequest` at the loop service boundary.
     ToolResultTriage { input: Value },
     /// Version-one `ProgressRequest`: bounded scope/objective/settled observations.
+    ///
+    /// The output has no detection time, so even correct advice scores zero against a positive
+    /// oracle. Use [`Self::ProgressTrajectory`] for those.
     ProgressMonitoring { input: Value },
     /// Ordered service observations replayed as bounded prefixes, not a static full-window answer.
     ProgressTrajectory {

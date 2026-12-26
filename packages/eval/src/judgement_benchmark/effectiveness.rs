@@ -181,6 +181,7 @@ pub struct EffectivenessFeatureReport {
     /// Mean of per-family correctness deltas; None unless all pairs are verified.
     pub family_mean_delta: Option<f64>,
     /// Descriptive verdict, including offline evidence; not release authorization.
+    /// Exceeded or unknown cost and latency do not change it, they only appear in `gaps`.
     pub verdict: Verdict,
     /// Always false for this declaration-only API. Requires a future authenticated
     /// producer adapter verifying immutable execution/test/billing evidence, not
