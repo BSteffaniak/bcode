@@ -36750,6 +36750,7 @@ enum DerivationCall {
     Snapshot(bcode_plugin_sdk::session_derivation::contract::SnapshotRequest),
     Prompts(bcode_plugin_sdk::session_derivation::contract::PromptsRequest),
     Prompt(bcode_plugin_sdk::session_derivation::contract::PromptRequest),
+    PromptPosition(bcode_plugin_sdk::session_derivation::contract::PromptRequest),
     Derive(Box<bcode_plugin_sdk::session_derivation::contract::DeriveRequest>),
     Status(bcode_plugin_sdk::session_derivation::contract::OperationRequest),
     Cancel(bcode_plugin_sdk::session_derivation::contract::OperationRequest),
@@ -36768,6 +36769,8 @@ impl DerivationCall {
             Self::Prompts(frame::<client::PromptsRequest>(payload)?.request)
         } else if operation == contract::OP_PROMPT.as_str() {
             Self::Prompt(frame::<client::PromptRequest>(payload)?.request)
+        } else if operation == contract::OP_PROMPT_POSITION.as_str() {
+            Self::PromptPosition(frame::<client::PromptPositionRequest>(payload)?.request)
         } else if operation == contract::OP_DERIVE.as_str() {
             Self::Derive(Box::new(frame::<client::DeriveRequest>(payload)?.request))
         } else if operation == contract::OP_STATUS.as_str() {
@@ -36787,7 +36790,7 @@ impl DerivationCall {
         let target = match self {
             Self::Snapshot(request) => request.session_id,
             Self::Prompts(request) => request.session_id,
-            Self::Prompt(request) => request.session_id,
+            Self::Prompt(request) | Self::PromptPosition(request) => request.session_id,
             Self::Derive(request) => request.source.session_id,
             Self::Status(_) | Self::Cancel(_) => return true,
         };
@@ -36833,6 +36836,16 @@ async fn dispatch_session_derivation_bridge(
                     request.sequence,
                 )
                 .await,
+        ),
+        DerivationCall::PromptPosition(request) => encode(
+            sessions
+                .session_derivation_prompt_position(
+                    SessionId::from(request.session_id),
+                    request.generation,
+                    request.sequence,
+                )
+                .await
+                .map(contract::PromptPosition::from),
         ),
         DerivationCall::Derive(request) => encode(
             derive_with_invocation_cancellation(sessions, (*request).into(), cancellation)

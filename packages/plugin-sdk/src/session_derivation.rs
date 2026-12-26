@@ -23,7 +23,7 @@ pub mod bpdl {
 }
 
 /// Interface identity, operations and endpoints of `session-derivation/v1`: `snapshot`,
-/// `prompts`, `prompt`, `derive`, `status` and `cancel`.
+/// `prompts`, `prompt`, `prompt-position`, `derive`, `status` and `cancel`.
 pub use bpdl::session_derivation as contract;
 
 pub mod wire;

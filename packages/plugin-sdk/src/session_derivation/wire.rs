@@ -9,8 +9,8 @@ use super::contract;
 use bcode_session_models::{
     SessionDerivationLineage, SessionDerivationOperationId, SessionDerivationOperationSnapshot,
     SessionDerivationPhase, SessionDerivationProgress, SessionDerivationPromptCandidate,
-    SessionDerivationPromptPage, SessionDerivationPromptQuery, SessionDerivationRequest,
-    SessionDerivationSourcePolicy, SessionDerivationSourceSnapshot,
+    SessionDerivationPromptPage, SessionDerivationPromptPosition, SessionDerivationPromptQuery,
+    SessionDerivationRequest, SessionDerivationSourcePolicy, SessionDerivationSourceSnapshot,
     SessionDerivationTerminalOutcome, SessionId,
 };
 use std::path::PathBuf;
@@ -165,6 +165,15 @@ impl From<SessionDerivationPromptCandidate> for contract::PromptCandidate {
             timestamp_ms: candidate.timestamp_ms,
             preview: candidate.preview,
             truncated: candidate.truncated,
+        }
+    }
+}
+
+impl From<SessionDerivationPromptPosition> for contract::PromptPosition {
+    fn from(position: SessionDerivationPromptPosition) -> Self {
+        Self {
+            text: position.text,
+            cutoff_sequence: position.cutoff_sequence,
         }
     }
 }

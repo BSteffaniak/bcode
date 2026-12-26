@@ -135,6 +135,15 @@ interface session-derivation {
         sequence: u64,
     }
 
+    /// One user prompt and where a session that starts right before it cuts the source.
+    record prompt-position {
+        /// Complete prompt text.
+        text: string,
+        /// Inclusive cutoff that ends right before the prompt entered the conversation. A
+        /// queued prompt entered it when it was delivered, after the answer it waited for.
+        cutoff_sequence: u64,
+    }
+
     /// Name one derivation operation.
     @strict
     record operation-request {
@@ -197,6 +206,9 @@ interface session-derivation {
 
     /// The full text of one user prompt in a stable source snapshot.
     command prompt(request: prompt-request) -> string;
+
+    /// The full text of one user prompt and the cutoff right before it.
+    command prompt-position(request: prompt-request) -> prompt-position;
 
     /// Derive a destination session, waiting for the operation's terminal outcome.
     command derive(request: derive-request) -> terminal-outcome;
