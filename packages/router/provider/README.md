@@ -7,17 +7,22 @@ Build a `ProviderRegistry` from a loaded `BrouterConfig` with
 
 * `chat_completions` returns a buffered response.
 * `chat_completions_response` returns a byte stream, for streaming requests.
-* `embeddings` works only with `openai-compatible` providers.
+* `embeddings` works only with `open-ai-compatible` providers.
 * `introspect` fetches live model catalog or account information, where the provider supports it.
 
 ## Provider kinds
 
-* `openai-compatible` requires `base_url`, including any version prefix such as `/v1`.
+* `open-ai-compatible` requires `base_url`, including any version prefix such as `/v1`.
 * `anthropic` defaults `base_url` to `https://api.anthropic.com/v1`. Tool definitions and
-  `tool`-role messages are not forwarded.
+  `tool`-role messages are not forwarded. Streaming can lose output, because an upstream event
+  split across chunks is dropped.
 * `openai-codex` uses ChatGPT/Codex OAuth credentials from an sshenv profile. It requires
   `auth_profile`, and `auth_backend` must be `sshenv` or unset. Create the credentials with
   `brouter auth openai-codex login --profile <name>`.
+
+A config loaded with `brouter_config::load_config` has presets applied, chosen by `preset` or else
+the provider id: `openrouter`, `openai`, `anthropic`, `ollama` or `deepseek`. A preset overrides
+`kind` and fills in an unset `base_url` and, except for `ollama`, `api_key_env`.
 
 ## Credentials
 
