@@ -73,9 +73,10 @@ impl Bridge {
     /// intake session at once.
     ///
     /// The item and its triage request are written in one transaction, so triage cannot be
-    /// lost once the item is saved. When delivery cannot finish now, the item stays queued and
-    /// the daemon's dispatcher delivers it later, even after this application is gone; the
-    /// response says so through the item's `triage_dispatch` and `triage_error`. With `claim`,
+    /// lost once the item is saved. When delivery cannot finish now and is not blocked, the item
+    /// stays queued and the daemon's dispatcher delivers it later, even after this application is
+    /// gone. The response reports either case in the item's `triage_dispatch` and in
+    /// `triage_error`. With `claim`,
     /// the intake session is claimed for this bridge's registered tools before the turn
     /// starts, so the intake agent can call them; a failed claim does not stop triage. With
     /// `skip_triage`, the item is recorded as skipping triage and nothing is delivered.

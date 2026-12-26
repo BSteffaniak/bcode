@@ -95,7 +95,9 @@ struct Bridge {
 
 /// Serve the bridge protocol on `reader`/`writer` until `reader` ends.
 ///
-/// Requests still in progress when serving ends are abandoned without a response.
+/// Requests after `hello` run concurrently, so responses can arrive out of order; wait for one
+/// before sending a request that depends on it. Requests still in progress when serving ends are
+/// abandoned without a response.
 ///
 /// # Errors
 ///
