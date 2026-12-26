@@ -99,6 +99,7 @@ commit = "docs({package}): update the changelog"
 needs = "CHANGELOG.md"                     # only packages with this file
 root = true                                # the repository as a whole, too
 edits = ["CHANGELOG.md"]                   # what may change, below the package's directory
+model = "sonnet"                           # Claude model, unless the run names one
 check = "npx markdownlint {path}/CHANGELOG.md"   # after each agent
 verify = "cargo test --workspace"          # once, with all changes
 minutes = 20                               # for one agent
@@ -108,6 +109,9 @@ prompt = "Bring CHANGELOG.md of {package} in {path} up to date with the code."
 `only_docs = true` accepts changes to Rust's `///` and `//!` comments alone, so that a run cannot
 change what the code does. Packages are those of the Cargo workspace; one in the repository's root
 directory counts only as part of the repository as a whole (`root = true`).
+That part is named `repository`, and the `readme` job has it. It never counts as changed: once a run's
+commits are merged, a later run takes it only with `all`, when `packages` names it, or when the last
+merged run left it or failed at it.
 
 `check` runs in the workflow job that has the sign-in, but without it in its environment; `verify` runs
 in a job that is not given it. Only let people you trust start these workflows and change the files they
