@@ -1,7 +1,8 @@
 //! Provider-independent bootstrap with a sealed managed-only method surface.
 //!
-//! No raw connection or inner model client is exposed. The daemon still owns authorization;
-//! this facade prevents deferred model credentials from becoming an ordinary model fallback.
+//! No raw connection or inner model client is exposed, except through
+//! [`ManagedSessionCommandHandle::host_client`]. The daemon still owns authorization; this
+//! facade prevents deferred model credentials from becoming an ordinary model fallback.
 mod auth_flow;
 pub use auth_flow::ManagedSessionAuthFlow;
 mod attachment;

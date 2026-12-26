@@ -5917,6 +5917,10 @@ impl BcodeClient {
     /// 1 to 60, and requires `allow_provider_requests` to be `true`. A violation is not sent
     /// and returns [`ClientError::UnexpectedResponse`].
     ///
+    /// Models are checked one after another, each for up to `timeout_seconds`. The client's
+    /// request timeout ([`Self::with_request_timeout`]) must cover all of them, or the report
+    /// is lost.
+    ///
     /// # Errors
     /// Returns an error for invalid bounds, missing consent, unavailable provider setup,
     /// incompatible reports, or daemon communication failure.
@@ -5941,7 +5945,7 @@ impl BcodeClient {
 
     /// Probe models with a caller-retained cancellation identity.
     ///
-    /// `check_id` is 1 to 128 ASCII letters, digits, `-`, `_` or `.`. The other arguments are
+    /// `check_id` is 1 to 128 ASCII letters, digits, `-` or `_`. The other arguments are
     /// limited as for [`Self::check_models`].
     ///
     /// # Errors
@@ -7143,8 +7147,11 @@ impl BcodeClient {
 
     /// Cancel this client's contextual invocation; stale or foreign IDs return false.
     ///
+    /// `false` also means that the cancellation could not be sent or was not confirmed, so the
+    /// invocation may still be running.
+    ///
     /// # Errors
-    /// Returns transport errors or an unexpected daemon response.
+    /// Currently none; transport failures also return `false`.
     pub async fn cancel_plugin_service_invocation(
         &self,
         invocation_id: String,
@@ -7529,7 +7536,7 @@ struct ConnectionRestoreState {
 const DAEMON_PROBE_ATTEMPTS: u32 = 20;
 const DAEMON_PROBE_DELAY: Duration = Duration::from_millis(250);
 
-/// Attempts to replace a daemon lost during a stream before the loss is reported (about eight
+/// Attempts to replace a daemon lost during a stream before the loss is reported (about five
 /// seconds of backoff).
 const RECONNECT_ATTEMPTS: u32 = 8;
 

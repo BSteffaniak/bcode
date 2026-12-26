@@ -20,7 +20,8 @@ use super::ManagedSessionClient;
 use std::{ops::Deref, sync::Arc};
 
 /// Clonable, session-bound commands independent of an attachment's in-flight event read.
-/// Clones preserve the chosen configuration and normal host admission; no raw/model API exists.
+/// Clones preserve the chosen configuration and normal host admission; no raw/model API exists
+/// except on the client from [`Self::host_client`].
 ///
 /// ```compile_fail
 /// fn no_model(handle: bcode_client::ManagedSessionCommandHandle) {
@@ -42,7 +43,8 @@ pub(super) struct CommandConnection {
 
 /// Existing canonical managed session plus one authorized event attachment.
 ///
-/// No model prompt, raw transport, generic plugin invocation or client conversion is exposed.
+/// No model prompt, raw transport, generic plugin invocation or client conversion is exposed,
+/// except through [`ManagedSessionCommandHandle::host_client`].
 /// Canonical binding evidence does not grant native authority: every mutation is re-admitted
 /// by the existing managed application under the preserved caller configuration.
 ///
@@ -437,12 +439,13 @@ impl ManagedSessionCommandHandle {
         .await
     }
 
-    /// Ask the daemon to ingest native observations for this attachment until this client
-    /// disconnects or ownership changes. Committed pages arrive through the ordinary session
-    /// event subscription; no client polling is needed. Repeating the request is idempotent.
+    /// Ask the daemon to ingest native observations for this session until ownership changes, or
+    /// no client is attached and native work has ended. Committed pages arrive through the
+    /// ordinary session event subscription; no client polling is needed. Repeating the request
+    /// is idempotent.
     /// # Errors
     /// Returns ownership, transport, native availability or canonical commit errors from the
-    /// admission and first drain; later failures end the daemon watch silently.
+    /// admission and first drain; later failures are retried or end the watch, unreported.
     pub async fn watch_native_observations(
         &self,
         instance_id: &str,
