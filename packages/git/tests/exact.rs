@@ -314,6 +314,16 @@ fn history_that_cannot_be_read_is_an_error() {
 }
 
 #[test]
+fn a_lightweight_tag_needs_no_message_where_tags_are_signed() {
+    let repo = TempRepo::init();
+    let oid = repo.commit("f", "1\n", "one");
+    repo.git(&["config", "tag.gpgsign", "true"]);
+    repo.repo.create_tag("light", "HEAD", None).unwrap();
+    let tag = repo.repo.tags().unwrap().remove(0);
+    assert_eq!((tag.annotated, tag.target), (false, oid));
+}
+
+#[test]
 fn tag_messages_arrive_as_typed() {
     let repo = TempRepo::init();
     repo.commit("a", "1\n", "first");

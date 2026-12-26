@@ -2164,7 +2164,8 @@ impl Repository {
     // ----- tags -----
 
     /// Create a lightweight or annotated tag; it is annotated when `message` is given. The
-    /// message is kept as it is, except that its last line is ended.
+    /// message is kept as it is, except that its last line is ended. `tag.gpgSign` signs annotated
+    /// tags only.
     ///
     /// # Errors
     /// * [`GitError`] when the tag exists, the name is invalid, or git fails.
@@ -2176,7 +2177,8 @@ impl Repository {
     ) -> Result<(), GitError> {
         let target = not_option(target)?;
         let invocation = message.map_or_else(
-            || GitInvocation::write(["tag", name, target]),
+            // Only an annotated tag can be signed, so git would ask for a message.
+            || GitInvocation::write(["tag", "--no-sign", name, target]),
             |message| {
                 // A signature follows the message and must start on a line of its own.
                 let end = if message.ends_with('\n') { "" } else { "\n" };
