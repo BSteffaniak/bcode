@@ -19,10 +19,10 @@ bcode github-agents init            # adds the workflows and asks what to sign i
 gh workflow run agents-rustdoc.yml  # or start it on the Actions page
 ```
 
-`init` needs the GitHub CLI (`gh`), signed in with the right to change the repository, and for a Claude
-subscription also Claude Code (`claude`). It commits a workflow for each bundled job to the repository
-on GitHub, such as `agents-rustdoc.yml`; `--jobs NAME,...` names other jobs. None of them runs until
-somebody starts it.
+`init` needs the GitHub CLI (`gh`), signed in as an administrator of the repository and with the scope
+`workflow` (`gh auth refresh --scopes workflow` adds it), and for a Claude subscription also Claude Code
+(`claude`). It commits a workflow for each bundled job to the repository on GitHub, such as
+`agents-rustdoc.yml`; `--jobs NAME,...` names other jobs. None of them runs until somebody starts it.
 
 Several repositories can be named, as `init OWNER/ONE OWNER/TWO`. You paste a sign-in once then, and all
 of them get it.
@@ -63,9 +63,9 @@ The agents sign in with one of two secrets:
 * `anthropic-api-key`: an API key, billed by use. It comes first when both are set.
 
 Allow workflows to open pull requests in the repository's settings, under Actions, or pass a
-`github-token` that may. Without either, the changes are on a branch and the run links to it. GitHub
-starts no other workflows for a pull request that its own token opened; with a `github-token` of
-another account or app it does.
+`github-token` that may, and that may push branches. Without either, the changes are on a branch and
+the run links to it. GitHub starts no other workflows for a pull request that its own token opened; with
+a `github-token` of another account or app it does.
 
 ### Which Bcode it uses
 
@@ -76,7 +76,8 @@ Once one has it, `latest` or the tag of a release saves the build.
 
 ### What the checks need
 
-The checks of `security` and `tests` compile the packages and run their tests. Name what that needs
+The checks of `security` and `tests` compile the packages and run their tests. `rustdoc` builds the
+documentation of the whole workspace, which compiles its dependencies. Name what that needs
 beyond GitHub's Ubuntu runner in `setup`:
 
 ```yaml
@@ -98,7 +99,8 @@ each agent.
 3. **Check** runs the job's check of the whole repository once, with all changes. If it fails, it runs
    again without them, and the pull request says whether the changes are the reason and what failed.
 4. **Finish** commits each package's changes and opens the pull request, which lists what each agent
-   did, what failed and what is left.
+   did, what failed and what is left. The run's page says the same, also when there are no changes and
+   so no pull request.
 
 The checks of a runner take turns in one checkout, so that each has the whole machine and uses what
 those before it built. A check that fails is repeated without the agent's changes. If it fails then too,
@@ -111,7 +113,7 @@ packages are left for the next run.
 | Input | |
 | --- | --- |
 | `job` | `readme`, `rustdoc`, `security`, `tests` or one of your own |
-| `packages`, `all` | which packages, instead of those that changed |
+| `packages`, `all` | which packages, separated by commas, or all, instead of those that changed |
 | `guidance` | what the agents should observe besides, for this run |
 | `model` | Claude model |
 | `runners`, `per-runner`, `at-once` | 10 runners at most, 8 packages for each, 4 agents at once |
@@ -138,7 +140,8 @@ extends = "rustdoc"
 context = ["AGENTS.md", "docs/style.md"]   # every agent reads these first
 ```
 
-or describe everything:
+With the name of a bundled job, such as `rustdoc.toml`, it takes the place of that one. Or describe
+everything:
 
 ```toml
 title = "Changelog upkeep"                 # of the pull request
