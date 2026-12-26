@@ -162,6 +162,9 @@ const fn default_schema_version() -> u32 {
 
 /// Read one SDK JSON file and normalize it into import events.
 ///
+/// The message of each entry in `memories` is imported again after the transcript, so it appears
+/// twice if `messages` already holds it, as in files that `LocalSessionStore` saves.
+///
 /// # Errors
 ///
 /// * `invalid_locator` when the path is not absolute.
