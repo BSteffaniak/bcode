@@ -2,6 +2,8 @@
 
 `bcode.recap` contributes `recap.create`, `recap.refine`, `recap.export`, `recap.inspect`, and `recap.resume` tools and corresponding `recap-*` slash commands. All operations call `bcode_recap` directly; no standalone recap executable is launched.
 
+The TUI cannot currently pass arguments to these commands: text typed after `/recap-*` is not split into `id`, `source`, and so on, so the command fails with `id is required`. Run commands with [`bcode plugin command`](#headless-commands) or use the tools.
+
 ## Model admission
 
 Loading a plugin does not authorize provider spending. Creation/refinement/resume additionally require administrator-selected model-host admission in the Bcode configuration:
@@ -14,19 +16,42 @@ supported_account_use = true
 max_turns = 32
 ```
 
-Only set `supported_account_use` after verifying the selected account permits this usage. The current model-host admission boundary accepts one configured integration/profile at a time; multiple conflicting declarations fail closed. Do not copy this declaration alongside another integration's active model-host declaration without resolving that selection. Ordinary tool policy and user permissions still apply.
+Only set `supported_account_use` after verifying the selected account permits this usage. The current model-host admission boundary accepts one configured integration/profile at a time; multiple conflicting declarations fail closed. Do not copy this declaration alongside another integration's active model-host declaration without resolving that selection. Ordinary tool policy and user permissions still apply. The daemon reads this declaration at startup, so restart a running daemon after changing it.
 
 ## Operations
 
-Operations are confined to the canonical workspace and use its `.recap` store. Each request includes a stable `id`; create additionally takes `source` and optionally a workspace-confined `transcript` VTT/SRT path, and refine takes `focus` (also optional on create). An `id` is 1–128 ASCII letters, digits, `_`, or `-`. Resume takes the generation's `id` (the recap `id` for a create, `<id>-r<next revision>` for a refinement) and optionally `retry_uncertain` (`true`/`false`), which permits repeating unresolved provider calls and may incur additional usage. See the discoverable tool/command schemas for exact arguments. Source files must be inside the authorized workspace; YouTube acquisition requires `yt-dlp`, and media processing requires `ffmpeg` and `ffprobe`. Missing tools or unavailable inference fail explicitly. The plugin configures no speech transcription: without a supplied `transcript` or downloaded YouTube captions, the recap has only visual evidence.
+Operations are confined to the canonical workspace and use its `.recap` store. Each request includes a stable `id`; create additionally takes `source` and optionally a workspace-confined `transcript` VTT/SRT path, and refine takes `focus` (also optional on create). An `id` is 1–128 ASCII letters, digits, `_`, or `-`. Resume takes the generation's `id` (the recap `id` for a create, `<id>-r<next revision>` for a refinement) and optionally `retry_uncertain` (`true`/`false`), which permits repeating unresolved provider calls and may incur additional usage. See the discoverable tool/command schemas for exact arguments. Source files must be inside the authorized workspace; YouTube acquisition requires `yt-dlp` with a JavaScript runtime it can use (Deno, Node, Bun, or QuickJS), and media processing requires `ffmpeg` and `ffprobe`. Missing tools or unavailable inference fail explicitly. The plugin configures no speech transcription: without a supplied `transcript` or downloaded YouTube captions, the recap has only visual evidence.
 
-Export writes `.recap/<id>.html`, a portable snapshot requiring no running Bcode session to read. Existing exports are protected against accidental overwrite. The independently usable `recap` executable offers more explicit configuration/export controls.
+Export writes `.recap/<id>.html`, a portable snapshot requiring no running Bcode session to read. Existing exports are protected against accidental overwrite; there is no overwrite option, so move or delete the old file before exporting again (for example after refining). The independently usable `recap` executable offers more explicit configuration/export controls.
 
-Disabling the plugin removes its contributions without affecting the standalone library/executable. Tool exposure can be disabled independently of user commands through ordinary plugin configuration.
+Disabling the plugin removes its contributions without affecting the standalone library/executable. The default plan and build agents do not offer the recap tools; this is independent of the user commands. Enable the ones you want in the Bcode configuration, for example:
 
-Model-callable creation additionally requires explicit `process.ffmpeg` and `process.ffprobe` tool enablement and permission; YouTube acquisition also requires `process.yt-dlp`. Enabling `recap.create` alone does not authorize subprocesses. Per-spawn admission evaluates literal executable/argv and resource facts under the original authorized agent. Commands are explicit user operations; they still require model-host admission. Do not enable broad process policy merely to avoid a permission prompt.
+```toml
+[agent.build.tools]
+"recap.create" = true
+"process.ffmpeg" = true
+"process.ffprobe" = true
+```
+
+Model-callable creation (including resuming one) additionally requires explicit `process.ffmpeg` and `process.ffprobe` tool enablement and permission; YouTube acquisition also requires `process.yt-dlp`. Enabling `recap.create` alone does not authorize subprocesses. Per-spawn admission evaluates literal executable/argv and resource facts under the original authorized agent. Commands are explicit user operations; they still require model-host admission. Do not enable broad process policy merely to avoid a permission prompt.
+
+### Headless commands
 
 For headless user commands, use `bcode plugin command ... --deadline-ms 180000` when generation needs more than the default 30 seconds. Explicit deadlines are bounded to 900,000 ms. A reported unknown outcome is not permission to retry; inspect the stored recap and invocation settlement first.
+
+```sh
+bcode plugin command bcode.recap recap.create --request request.json --deadline-ms 180000
+```
+
+Here `request.json` names the same command, passes every argument as a string, and gives the absolute workspace path:
+
+```json
+{
+  "command_id": "recap.create",
+  "args": { "id": "lesson", "source": "lesson.mp4", "transcript": "lesson.vtt" },
+  "context": { "working_directory": "/absolute/path/to/workspace" }
+}
+```
 
 ## Building
 
