@@ -584,7 +584,8 @@ impl GitHubPublishOptions {
             .ok_or(GitHubPublisherError::MissingPullRequest)
     }
 
-    /// Where submitting would take its credentials from (the provider's lookup order).
+    /// The credential source the preview names, checked in the provider's lookup order for
+    /// github.com (`GITHUB_TOKEN`, `GH_TOKEN`, then `gh`) whatever the repository's host.
     fn auth_source_for_preview(&self) -> String {
         if env_token("GITHUB_TOKEN").is_some() {
             return "GITHUB_TOKEN env var".to_string();
