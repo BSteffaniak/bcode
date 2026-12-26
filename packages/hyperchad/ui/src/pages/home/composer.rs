@@ -1,5 +1,6 @@
 //! Session composer and turn controls.
 
+use super::regions::PageRegion;
 use super::theme::{accent, color, radius, space, surface, typeface};
 use crate::context::{PresentationAction, PresentationContext};
 use bcode_session_view_models::SessionViewSnapshot;
@@ -38,6 +39,20 @@ fn composer_presentation_state(snapshot: &SessionViewSnapshot) -> ComposerPresen
     }
 }
 
+/// Render a new identity for the next message.
+///
+/// A page keeps the identity of a message whose sending failed, so that sending it again cannot
+/// deliver it twice.
+#[must_use]
+pub fn composer_identity(session_id: Option<bcode_session_models::SessionId>) -> Containers {
+    PageRegion::ComposerIdentity.wrap(
+        session_id,
+        container! {
+            input type=hidden name="submission_id" value=(bcode_session_models::SessionId::new().to_string());
+        },
+    )
+}
+
 pub(super) fn composer(
     snapshot: &SessionViewSnapshot,
     context: &impl PresentationContext,
@@ -60,7 +75,7 @@ pub(super) fn composer(
     container! {
         div #composer-region {
             form hx-post=(action) hx-target="#bcode-web-shell" hx-swap=this background=(surface::APP) border=((1, surface::BORDER)) border-radius=((radius::CARD)) padding=((space::MD)) {
-                input type=hidden name="submission_id" value=(bcode_session_models::SessionId::new().to_string());
+                (composer_identity(snapshot.session_id))
                 @if let Some(session_id) = snapshot.session_id {
                     input type=hidden name="session_id" value=(session_id.to_string());
                 }

@@ -63,7 +63,12 @@ bcode_tui = { workspace = true }
 bcode_tui_transcript = { workspace = true }
 bcode_tui_web = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+] }
 
 [features]
 default = []
