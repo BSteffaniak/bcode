@@ -5,10 +5,11 @@
 //! What the bcode workflow UI and its hosts exchange, without the UI.
 //!
 //! A host (the `/workflows` plugin surface, the in-process `bcode workflows` command or the
-//! standalone `bcode-workflows` binary) produces these from the engine and the definition
-//! catalog; the UI and the command line only read them. The data the workflow service carries
-//! is declared in `bpdl/workflow-ui.bpdl` (the `workflow-ui-model` interface) and generated
-//! into [`bpdl`]; this crate adds accessors and helpers:
+//! standalone `bcode-workflows` binary) produces the views from the engine and the definition
+//! catalog for the UI and the command line to read; those two name what to act on in the
+//! requests and targets they send back. The data the workflow service carries is declared in
+//! `bpdl/workflow-ui.bpdl` (the `workflow-ui-model` interface) and generated into [`bpdl`];
+//! this crate adds accessors, helpers and a few types of its own:
 //!
 //! * the catalog feed ([`CatalogSnapshot`]), wrapping the core
 //!   [`Catalog`](workflow::Catalog) with the roots it was discovered from;
@@ -19,7 +20,8 @@
 //! * the state of a live feed ([`FeedState`]);
 //! * a glance at an agent step's session ([`SessionGlance`]);
 //! * agent steps blocked on a person and the requests they wait on ([`PersonWait`],
-//!   [`PersonRequest`]).
+//!   [`PersonRequest`]);
+//! * what a run's agents will likely ask a person about, read before launch ([`approvals`]).
 //!
 //! Durable records, definitions, catalog entries, readiness, diagnostics and graph projections
 //! (including a definition's [`outline`](workflow::outline())) come from

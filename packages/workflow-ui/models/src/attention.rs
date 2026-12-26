@@ -93,8 +93,8 @@ pub struct BlockedSteps {
 }
 
 impl BlockedSteps {
-    /// Take in `snapshot`; returns the steps that became blocked and those that no longer
-    /// are, in task order.
+    /// Take in `snapshot`; returns the steps that are no longer blocked, then those that
+    /// became blocked or now wait for something else, each group in task order.
     pub fn update(&mut self, snapshot: &RunSnapshot) -> Vec<BlockedChange> {
         let now: BTreeMap<TaskId, (String, PersonWait, Option<String>)> = snapshot
             .blocked_tasks()

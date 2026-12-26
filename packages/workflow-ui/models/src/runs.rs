@@ -26,8 +26,8 @@ pub fn approval_value(approved: bool) -> Value {
 }
 
 impl RunSnapshot {
-    /// The run's pinned definition, when the snapshot carries it: the canonical model it
-    /// carries as JSON.
+    /// The run's pinned definition, when the snapshot carries it and it decodes: the canonical
+    /// model it carries as JSON.
     #[must_use]
     pub fn workflow(&self) -> Option<crate::workflow::Workflow> {
         serde_json::from_value(self.definition.clone()?).ok()
@@ -65,7 +65,7 @@ impl RunSnapshot {
             .and_then(|task| task.waiting_on)
     }
 
-    /// The gates of the task executing `step_key`.
+    /// The gates that name `step_key`, and those of the latest task executing it.
     pub fn gates_of_step<'a>(&'a self, step_key: &'a StepKey) -> impl Iterator<Item = &'a Gate> {
         let task = self.task_of_step(step_key).map(|task| task.record.id);
         self.gates

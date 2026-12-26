@@ -22,7 +22,8 @@ impl SessionActivity {
     }
 }
 
-/// `text` cut to [`MAX_GLANCE_TEXT`] characters, marked with an ellipsis when cut.
+/// `text` trimmed and cut to [`MAX_GLANCE_TEXT`] characters, with an ellipsis appended when
+/// cut.
 #[must_use]
 pub fn glance_text(text: &str) -> String {
     let text = text.trim();
