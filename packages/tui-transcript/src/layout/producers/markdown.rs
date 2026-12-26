@@ -40,8 +40,9 @@
 //! [`MarkdownOptions::visuals`] ([`MarkdownVisualState`]), keyed by contribution id. An
 //! accepted visual is a unit revision: its acceptance revision is part of the owning unit's
 //! fingerprint, so exactly that unit is re-projected, and the projection applies it only on an
-//! exact contribution id and source key match ([`VisualSlotRequest::source_key`]). Acceptance
-//! never changes the row count (the reservation is fixed):
+//! exact contribution id and source key match ([`VisualSlotRequest::source_key`]). An
+//! accepted page can change the row count ([`super::page`]); accepting a visual for an image or
+//! a diagram never does (the reservation is fixed):
 //!
 //! * [`MarkdownVisual::Image`]: the reserved rows keep only the cells left of the slot and the
 //!   body registers one frame-scoped BMUX image placement over the slot from its own retained
