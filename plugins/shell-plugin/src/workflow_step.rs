@@ -16,6 +16,10 @@
 //! | `success_codes` | config | Exit codes that complete the step (default `[0]`). |
 //! | `transient_codes` | config | Failing exit codes that are retryable (`transient`); others fail as `terminal`. |
 //!
+//! Unknown fields, including a config-only field given in input, and an input that is not an
+//! object are ignored without an error. The command inherits this process's whole environment,
+//! including private variables that `shell.run` removes.
+//!
 //! # Output
 //!
 //! `{ exit_code, signal, success, stdout, stderr, stdout_truncated, stderr_truncated,

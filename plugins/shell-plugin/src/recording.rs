@@ -69,7 +69,8 @@ pub const RECORDING_HEADER_AND_START_BYTES: u64 = 27;
 /// Incremental decoder for ordered committed prefixes of an active version-three recording.
 ///
 /// The decoder retains only an incomplete header/frame tail. Complete frames are returned once,
-/// preserving exact payload bytes and frame order across arbitrary range boundaries.
+/// preserving exact payload bytes and frame order across arbitrary range boundaries. The finish
+/// frame's output checksum is not verified; [`read_recording`] verifies it.
 #[derive(Debug, Default)]
 pub struct IncrementalShellRecordingDecoder {
     buffer: Vec<u8>,
@@ -572,11 +573,17 @@ impl AsyncShellRecordingWriter {
     }
 
     /// Queue exact PTY bytes without waiting for filesystem I/O.
+    ///
+    /// Returns `false` as [`Self::try_write_output_with`] does, after which no recording is
+    /// published.
     pub fn try_write_output(&mut self, offset_micros: u64, bytes: &[u8]) -> bool {
         self.try_write_output_with(offset_micros, bytes, None, || {})
     }
 
     /// Queue a resize without waiting for filesystem I/O.
+    ///
+    /// May wait for the recording's ordering lock. Returns `false` on failure, after which no
+    /// recording is published.
     pub fn try_write_resize(&mut self, offset_micros: u64, columns: u16, rows: u16) -> bool {
         self.resize_sender()
             .write_resize_with(offset_micros, columns, rows, || Ok(()))

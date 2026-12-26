@@ -470,16 +470,16 @@ pub struct JobArguments {
     /// What to do; `status` when absent.
     #[serde(default)]
     pub action: JobAction,
-    /// `output`: bytes from the end of the log (default 4 KiB).
+    /// `output`: bytes from the end of the log (default 4 KiB, at most [`MAX_READ_BYTES`]).
     #[serde(default)]
     pub tail_bytes: Option<u64>,
     /// `output`: start of a byte range of the log, instead of the tail.
     #[serde(default)]
     pub offset: Option<u64>,
-    /// `output`: length of the range (default 4 KiB).
+    /// `output`: length of the range (default 4 KiB, at most [`MAX_READ_BYTES`]).
     #[serde(default)]
     pub length: Option<u64>,
-    /// `wait`: longest wait in milliseconds (default 30 s).
+    /// `wait`: longest wait in milliseconds (default 30 s, at most [`MAX_WAIT_MS`]).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
@@ -973,6 +973,8 @@ impl BackgroundJobs {
     }
 
     /// Answer `shell.job` for `session_id`, whose artifact directory is `artifact_dir`.
+    ///
+    /// Without `artifact_dir`, only jobs still in memory are found.
     pub fn job_tool(
         &self,
         session_id: &str,
