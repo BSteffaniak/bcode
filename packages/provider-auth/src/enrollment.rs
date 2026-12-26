@@ -331,6 +331,8 @@ fn mapping(key: &str) -> AuthCredentialMapping {
 
 /// Publish the non-secret runtime profile after credential enrollment succeeds.
 ///
+/// Also binds the provider to this profile if it has no runtime binding.
+///
 /// # Errors
 /// Returns an error for invalid ownership metadata or persistence failures.
 pub fn publish(resolved: &ResolvedAuthProfile) -> Result<(), bcode_config::ConfigError> {

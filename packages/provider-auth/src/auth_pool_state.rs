@@ -1,4 +1,8 @@
 //! Shared auth-pool runtime state.
+//!
+//! The `mark_*`, `record_*`, `clear_*` and [`reset_cooldowns`] functions are best-effort: a change
+//! is silently not saved if another process holds the state lock or the file cannot be written.
+//! `reset_cooldowns` still returns its count then.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

@@ -773,6 +773,8 @@ impl<'a> AuthVaultLifecycle<'a> {
 
     /// Upsert only credentials declared by the selected provider method.
     ///
+    /// The device-seal check runs after the values are written.
+    ///
     /// # Errors
     /// Returns an error for undeclared credentials, damaged vault state, or write/security failure.
     pub fn upsert(
@@ -813,7 +815,7 @@ impl<'a> AuthVaultLifecycle<'a> {
     /// # Errors
     ///
     /// Returns an error before mutation for undeclared credentials, damaged vault/profile state,
-    /// write failure, or unsatisfied required device-seal policy.
+    /// blocking refresh coordination, write failure, or unsatisfied required device-seal policy.
     pub fn update(
         &self,
         credentials: BTreeMap<String, Option<String>>,
@@ -990,7 +992,7 @@ impl<'a> AuthVaultLifecycle<'a> {
     /// # Errors
     ///
     /// Returns an error before mutation for undeclared credentials, damaged vault/profile state,
-    /// write failure, or unsatisfied required device-seal policy.
+    /// blocking refresh coordination, write failure, or unsatisfied required device-seal policy.
     pub fn replace_owned(
         &self,
         credentials: BTreeMap<String, String>,

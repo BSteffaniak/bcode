@@ -283,6 +283,8 @@ pub(crate) fn validate_pool(
 
 /// Re-read names from a supplied trustworthy current registry; never reads credentials.
 ///
+/// Returns `None` while no managed pool exists.
+///
 /// # Errors
 /// Returns an error on context drift, ownership conflicts, ambiguity or incompatible members.
 pub fn refresh_managed_default(

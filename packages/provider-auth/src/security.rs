@@ -382,6 +382,8 @@ pub(crate) fn read_auth_vault_profile_uncoordinated(
 }
 
 /// Parse an auth profile's `settings.device_seal` value.
+///
+/// A missing or unrecognized value means [`AuthDeviceSealPolicy::Preferred`].
 #[must_use]
 pub fn device_seal_policy_for_auth_profile(
     auth_profile: &bcode_config::AuthProfileConfig,

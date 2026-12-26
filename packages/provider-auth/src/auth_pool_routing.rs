@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 ///
 /// Callers invoke these provider-owned operations, record successful responses with
 /// [`record_auth_pool_usage`], then call [`apply_auth_pool_selection`] before starting a turn.
+///
+/// A context with a required account or frozen account routing is left unchanged, with no probes.
 #[must_use]
 pub fn prepare_auth_pool_usage(
     context: &mut bcode_model::ProviderRequestContext,
@@ -100,6 +102,8 @@ pub fn record_auth_pool_usage(
 }
 
 /// Apply current pool routing to a request, retaining all candidates for provider-owned fallback.
+///
+/// A context with a required account or frozen account routing is left unchanged.
 pub fn apply_auth_pool_selection(context: &mut bcode_model::ProviderRequestContext) {
     if context.account_reference.is_some() || context.account_routing_frozen {
         return;

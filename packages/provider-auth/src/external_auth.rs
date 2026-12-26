@@ -563,6 +563,8 @@ impl ExternalAuthStore {
 
     /// Local status of every approval, reading each approved source once.
     ///
+    /// `recommended_models` is left empty for the caller to fill.
+    ///
     /// # Errors
     /// Fails only when consent state is unavailable; per-connection problems are statuses.
     pub fn status(

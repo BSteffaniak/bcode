@@ -276,7 +276,8 @@ pub struct ManagedAuthCoordinator {
 impl ManagedAuthCoordinator {
     /// Create a bounded registry with a unique daemon boot identity.
     /// # Errors
-    /// Rejects unbounded/zero allowances and invalid boot identity.
+    /// Rejects allowances outside 1..=1024, a zero `ttl` or one over an hour, and invalid boot
+    /// identity.
     pub fn new(
         daemon_epoch: String,
         max_flows: usize,

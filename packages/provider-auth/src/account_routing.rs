@@ -121,7 +121,7 @@ pub const fn effective_pause(pause: &AccountPauseState, now: u64) -> AccountPaus
 /// Validate a route against visible accounts and the session's effective provider.
 ///
 /// # Errors
-/// Rejects foreign, unknown, duplicate, or excessive alternatives before materialization.
+/// Rejects foreign, unknown, duplicate, or more than 32 alternatives before materialization.
 pub fn validate_route(
     route: &AccountRoute,
     provider: Option<&str>,

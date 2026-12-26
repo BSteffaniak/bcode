@@ -593,6 +593,7 @@ fn validate_completion(
 /// Reload effective configuration, validate authorization, then atomically publish after custody.
 ///
 /// Publishes non-secret metadata and membership, so call only AFTER credentials are saved.
+/// Except for named-account plans, this also binds an unbound provider to the profile.
 /// Existing standalone accounts can use this after a fresh plan without redoing OAuth. Renewal
 /// plans and plans made while a context is active publish nothing.
 ///
