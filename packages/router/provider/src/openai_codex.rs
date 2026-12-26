@@ -24,8 +24,8 @@ use crate::answer::{
 use crate::chat_input::{self, Part, ResponseFormat, ToolChoice};
 use crate::{
     ProviderCheck, ProviderError, ProviderResponse, ProviderStreamResponse, RequestTimeoutScope,
-    apply_attribute_mappings, buffered_provider_response, byte_stream, error_stream_response,
-    public_url, send_provider_request, unsupported_request,
+    apply_attribute_mappings, buffered_provider_response, byte_stream, default_auth_vault_path,
+    error_stream_response, expand_home, public_url, send_provider_request, unsupported_request,
 };
 
 const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -1273,30 +1273,6 @@ fn chatgpt_account_id_from_access_token(token: &str) -> Option<String> {
         })
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-}
-
-fn default_auth_vault_path() -> PathBuf {
-    if let Ok(path) = std::env::var("BROUTER_AUTH_VAULT") {
-        return expand_home(&path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("brouter")
-            .join("auth")
-            .join("vault");
-    }
-    PathBuf::from("brouter-auth-vault")
-}
-
-fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(path)
 }
 
 fn unix_timestamp() -> u64 {
