@@ -122,9 +122,7 @@ pub struct RuntimeOptions {
     /// [`Self::private_env`] is removed, so a name in both is set.
     pub env: BTreeMap<String, String>,
     /// Working directory of an installed bridge (Bcode reads project configuration there).
-    ///
-    /// With it, name the executable by absolute path: a relative one is checked from the
-    /// application's directory but may be started from this one.
+    /// A relative [`Self::named`] executable still counts from the application's own.
     pub directory: Option<PathBuf>,
     /// Bridge protocol versions to offer.
     pub versions: VersionRange,

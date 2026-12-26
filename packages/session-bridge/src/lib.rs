@@ -189,6 +189,9 @@ pub struct BridgeClient {
 
 /// The installed Bcode executable: `BCODE_BIN` when set, else the first `bcode` on `PATH`.
 ///
+/// The path is absolute (a relative one counts from the current directory), so starting it runs
+/// the file found here: not another `bcode` on `PATH`, nor one in the child's directory.
+///
 /// # Errors
 ///
 /// * [`BridgeClientError::InvalidOverride`] when `BCODE_BIN` is set, and not empty, but is not
@@ -197,8 +200,8 @@ pub struct BridgeClient {
 ///   on `PATH`.
 pub fn installed_bcode_executable() -> Result<PathBuf, BridgeClientError> {
     if let Some(value) = std::env::var_os(BCODE_BIN_ENV).filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(value);
-        return if is_executable(&path) {
+        let path = std::path::absolute(&value).unwrap_or_else(|_| PathBuf::from(value));
+        return if path.is_absolute() && is_executable(&path) {
             Ok(path)
         } else {
             Err(BridgeClientError::InvalidOverride(path))
@@ -207,7 +210,10 @@ pub fn installed_bcode_executable() -> Result<PathBuf, BridgeClientError> {
     std::env::var_os("PATH")
         .iter()
         .flat_map(std::env::split_paths)
-        .map(|directory| directory.join(if cfg!(windows) { "bcode.exe" } else { "bcode" }))
+        .filter_map(|directory| {
+            let name = if cfg!(windows) { "bcode.exe" } else { "bcode" };
+            std::path::absolute(directory.join(name)).ok()
+        })
         .find(|candidate| is_executable(candidate))
         .ok_or(BridgeClientError::NotInstalled)
 }
