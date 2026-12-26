@@ -3944,7 +3944,7 @@ pub async fn run_embedded_with_config(
         config,
         None,
         Instant::now(),
-        ServerHost::native(),
+        ServerHost::embedded(&bcode_config::default_state_dir()),
         bcode_agent_runtime::CancellationToken::new(),
     ))
     .await
@@ -4033,6 +4033,11 @@ async fn run_with_static_bundled_inner(
 ) -> Result<(), ServerError> {
     let startup_started_at = Instant::now();
     let (config, authority) = load_startup_config(startup_started_at)?;
+    let host = if publish_daemon_record {
+        ServerHost::native()
+    } else {
+        ServerHost::embedded(&bcode_config::default_state_dir())
+    };
     Box::pin(run_with_config(
         endpoint,
         static_plugins,
@@ -4040,7 +4045,7 @@ async fn run_with_static_bundled_inner(
         config,
         authority,
         startup_started_at,
-        ServerHost::native(),
+        host,
         bcode_agent_runtime::CancellationToken::new(),
     ))
     .await
@@ -4149,7 +4154,8 @@ async fn run_with_config(
 /// Callers must not share that runtime with independently running applications.
 /// Configuration loading, plugin discovery, and catalog construction are skipped;
 /// storage, IPC, signals, and task execution still use native infrastructure.
-/// The caller owns endpoint isolation. No daemon lifecycle record is published.
+/// The caller owns endpoint isolation. No daemon lifecycle record is published, and the
+/// caller's executable is not pinned or described to agents as the canonical Bcode.
 ///
 /// # Errors
 ///
@@ -4224,13 +4230,20 @@ pub async fn run_embedded_with_locations_and_shutdown(
     locations: Option<bcode_config::StateLocationSet>,
 ) -> Result<(), ServerError> {
     let plugin_selection = plugins.selection().clone();
+    let host = ServerHost::embedded(
+        &locations
+            .as_ref()
+            .map_or_else(bcode_config::default_state_dir, |locations| {
+                locations.primary().root().to_path_buf()
+            }),
+    );
     Box::pin(run_with_services(
         endpoint,
         false,
         config,
         Instant::now(),
         ServerStartupServices {
-            host: ServerHost::native(),
+            host,
             config_authority: None,
             locations,
             plugins,
@@ -4316,7 +4329,7 @@ pub async fn run_embedded_with_application(
         config,
         Instant::now(),
         ServerStartupServices {
-            host: ServerHost::native(),
+            host: ServerHost::embedded(&bcode_config::default_state_dir()),
             config_authority: None,
             plugins,
             model_catalog,
@@ -4340,11 +4353,28 @@ struct ServerHost {
 }
 
 impl ServerHost {
-    /// A server that owns its process (`bcode server run`, embedded test hosts).
+    /// The Bcode executable serving its own daemon (`bcode server run`).
     const fn native() -> Self {
         Self {
             termination_signals: true,
             runtime_context: None,
+        }
+    }
+
+    /// A server another application embeds (the `run_embedded_*` functions).
+    ///
+    /// That application's executable is not Bcode, so it is neither pinned nor described
+    /// as such. Pinning copies, synchronizes and hashes the whole executable between
+    /// binding the endpoint and accepting clients: for a large debug build on a slow disk,
+    /// long enough that clients give up.
+    fn embedded(state_root: &Path) -> Self {
+        Self {
+            termination_signals: true,
+            runtime_context: Some(format_in_process_runtime_context(
+                "an embedding application",
+                None,
+                state_root,
+            )),
         }
     }
 }
@@ -67835,6 +67865,7 @@ library = "libbcode_shell_plugin.dylib"
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One ordered scenario over two concurrent servers.
     async fn embedded_resolved_locations_initialize_only_the_supplied_roots() {
         let directory = test_socket_dir().expect("temporary directory");
         let ready = tokio::sync::Barrier::new(2);
@@ -67927,12 +67958,43 @@ library = "libbcode_shell_plugin.dylib"
             };
             let (result, ()) = tokio::join!(server, stop);
             result.expect("server shutdown");
+            assert!(
+                !root.join("runtime").join("cli").exists(),
+                "the embedding executable must not be offered to commands as `bcode`"
+            );
         };
         tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(Box::pin(exercise("first")), Box::pin(exercise("second")));
         })
         .await
         .expect("concurrent scoped servers finish");
+    }
+
+    /// Pinning copies the whole embedding executable before the server accepts clients. The
+    /// default state directory is process-wide, so the server runs in a child that owns one.
+    #[cfg(unix)]
+    #[test]
+    fn embedded_startup_does_not_pin_the_embedding_executable() {
+        let state = tempfile::tempdir().expect("default state directory");
+        let (_crate, module) = module_path!().split_once("::").expect("test module path");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg(format!(
+                "{module}::embedded_resolved_locations_initialize_only_the_supplied_roots"
+            ))
+            .env(bcode_config::BCODE_STATE_DIR_ENV, state.path())
+            .output()
+            .expect("run the embedded servers");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !state.path().join("daemon-images").exists(),
+            "an embedded server must not publish its host's executable as a daemon image"
+        );
     }
 
     #[cfg(unix)]
