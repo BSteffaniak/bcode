@@ -978,8 +978,6 @@ pub struct TaskInspectRequest {
 }
 
 /// Request to record a completed task outcome.
-///
-/// Recording currently always fails with [`BlimsStateError::MissingColumn`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutcomeRequest {
     /// Workspace or repository directory.
@@ -1057,7 +1055,7 @@ pub struct TaskWorkPrompt {
 
 /// Request to register a task work proposal.
 ///
-/// Registering currently always fails with [`BlimsStateError::MissingColumn`].
+/// A task has one proposal: registering again replaces it with a new draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalRegisterRequest {
     /// Workspace or repository directory.
@@ -1534,6 +1532,12 @@ struct AgentRecord {
 }
 
 impl AgentRecord {
+    /// Whether the agent works. A suspended or fired agent keeps that status, which only an
+    /// explicit command changes.
+    fn is_employed(&self) -> bool {
+        !matches!(self.status.as_str(), "suspended" | "fired")
+    }
+
     fn snapshot(self) -> AgentSnapshot {
         AgentSnapshot {
             id: self.id,
@@ -4379,6 +4383,9 @@ async fn tick_world_in_database(
         return Ok(());
     }
     for (index, agent) in data.agents.iter().enumerate() {
+        if !agent.is_employed() {
+            continue;
+        }
         let decision = tick_decision(tick_seed, index, agent, &data.rooms);
         if let Some(room_id) = decision.room_id
             && room_id != agent.room_id
@@ -5605,6 +5612,7 @@ async fn load_task(database: &dyn Database, task_id: &str) -> Result<TaskSummary
             "status",
             "assigned_agent_id",
             "rationale",
+            "blocker",
             "priority",
         ])
         .filter(Box::new(where_eq("id", task_id)))
@@ -6668,7 +6676,11 @@ fn activity_body(payload: Option<&BlimsEventPayload>) -> String {
 }
 
 fn proposal_inbox_item(proposal: WorkProposalSummary) -> Option<CeoInboxItem> {
-    matches!(proposal.status.as_str(), "draft" | "ready" | "pending").then(|| CeoInboxItem {
+    matches!(
+        proposal.status.as_str(),
+        "draft" | "ready" | "ready_for_review" | "pending"
+    )
+    .then(|| CeoInboxItem {
         id: proposal.id.clone(),
         kind: "proposal".to_string(),
         title: format!("Review proposal {}", proposal.id),
@@ -8571,10 +8583,7 @@ fn department_report(
         .iter()
         .filter(|agent| agent.department_id == department.id)
         .collect::<Vec<_>>();
-    let active_agents = agents
-        .iter()
-        .filter(|agent| agent.status != "suspended" && agent.status != "fired")
-        .count();
+    let active_agents = agents.iter().filter(|agent| agent.is_employed()).count();
     let tasks = data
         .tasks
         .iter()
