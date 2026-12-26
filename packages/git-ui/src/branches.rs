@@ -2,9 +2,10 @@
 //!
 //! A branch's color comes from an ordered list of rules, first match wins: the configured
 //! rules (`[branches] colors`), then one built-in rule per [`BranchState`]. A rule can match
-//! the name (a regular expression), the state, or both. Branches merged into the base branch
-//! are dimmed on top of their color. Remote branches have no state of their own: their branch
-//! part takes a matching name rule, else the remote color.
+//! the name (a regular expression), the state, facts about the branch's pull request, or a
+//! combination of these. Branches merged into the base branch are dimmed on top of their
+//! color. Remote branches have no state of their own: their branch part takes a matching name
+//! rule, else the remote color.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

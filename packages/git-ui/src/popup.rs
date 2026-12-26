@@ -65,7 +65,8 @@ pub struct External {
     pub command: String,
     /// Working directory.
     pub cwd: PathBuf,
-    /// Wait for a key press before returning to the UI.
+    /// Wait for Enter before returning to the UI. A command that exits unsuccessfully waits
+    /// either way.
     pub pause: bool,
 }
 
@@ -74,7 +75,7 @@ pub struct External {
 pub struct MenuItem {
     /// Label.
     pub label: String,
-    /// Right-aligned detail (keys or description).
+    /// Detail shown after the label (keys or description).
     pub detail: String,
     /// Optional direct-selection key.
     pub hotkey: Option<char>,
@@ -156,7 +157,7 @@ impl Menu {
         }
     }
 
-    /// Current filter text.
+    /// Current filter text, lowercased.
     #[must_use]
     pub fn query(&self) -> String {
         self.filter

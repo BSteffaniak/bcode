@@ -51,7 +51,8 @@ pub struct DiffRow {
     pub hunk: Option<usize>,
     /// Line identity within the file, for change and context rows.
     pub id: Option<DiffLineId>,
-    /// New-side line number, for opening an editor at this row.
+    /// Line number for opening an editor at this row: the new side's, or the old side's for a
+    /// removed line.
     pub new_line: Option<u32>,
     /// Leading spans that form the gutter (line numbers and sign); wrapped continuation rows
     /// repeat them as blank padding so content stays aligned.

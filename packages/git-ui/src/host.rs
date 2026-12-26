@@ -23,7 +23,7 @@ pub trait GitUiHost: Send + Sync {
         "bcode git".to_owned()
     }
 
-    /// Extra menu entries for a context, appended to the relevant options menus.
+    /// Extra menu entries for a context, appended to the command palette.
     fn menu_items(&self, _context: &HostContext) -> Vec<MenuItem> {
         Vec::new()
     }

@@ -30,7 +30,7 @@ pub enum PullStatus {
     Unsupported(String),
     /// Waiting for the first answer.
     Loading,
-    /// Shown from the cache; a refresh is pending or failed.
+    /// Shown from the cache; no request of this client has been answered yet.
     Cached,
     /// Up to date, fetched this way.
     Ready(Transport),
@@ -117,8 +117,8 @@ impl PullRequests {
         }
     }
 
-    /// Follow the remote called `name` (else the first with a URL). Returns whether the
-    /// repository changed, after loading any cached pull requests for it.
+    /// Follow the remote called `name` (else the first whose fetch URL names a repository).
+    /// Returns whether the repository changed, after loading any cached pull requests for it.
     pub fn set_remote(&mut self, remotes: &[Remote], name: &str) -> bool {
         let Some(source) = &self.source else {
             return false;

@@ -391,8 +391,8 @@ pub struct PullRequestsConfig {
     /// How GitHub is reached: `auto` (HTTPS API with a token, falling back to `gh`), `http`,
     /// or `cli` (`gh`).
     pub transport: bcode_forge_models::Transport,
-    /// Seconds between refreshes while the client is open (also refreshed after fetch, pull
-    /// and push).
+    /// Seconds between refreshes while the client is open, at least 30 (also refreshed after
+    /// fetch, pull and push).
     pub refresh_seconds: u64,
     /// Remote whose host and repository are asked about.
     pub remote: String,
@@ -625,11 +625,13 @@ impl Default for ActivityConfig {
 pub struct ConfirmConfig {
     /// Discarding changes.
     pub discard: bool,
-    /// Force pushes.
+    /// Force pushes. Has no effect at present: a force push is offered as a menu choice and
+    /// runs without a further question.
     pub force_push: bool,
     /// Hard resets.
     pub hard_reset: bool,
-    /// Dropping commits or stashes and deleting branches.
+    /// Dropping commits or stashes and deleting tags. This does not change what deleting a
+    /// branch asks.
     pub delete: bool,
 }
 
@@ -764,7 +766,7 @@ pub struct LoadedConfig {
     pub diagnostics: Vec<String>,
     /// bcode user configuration directory.
     pub config_dir: PathBuf,
-    /// Files that were read, in precedence order: the `bcode.toml` family first.
+    /// `bcode.toml` family files that were read, in precedence order.
     pub files: Vec<PathBuf>,
     /// Dedicated `bcode-git` files that were read, in precedence order.
     pub git_files: Vec<PathBuf>,
@@ -1331,7 +1333,8 @@ pub enum ConfigCommand {
 /// Run a configuration command and return what it prints.
 ///
 /// # Errors
-/// * The lazygit configuration cannot be found or read, or settings cannot be written as TOML.
+/// * The lazygit configuration cannot be found, read or parsed, or settings cannot be written
+///   as TOML.
 pub fn run_command(
     start: &Path,
     options: &ConfigOptions,

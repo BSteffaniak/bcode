@@ -30,14 +30,18 @@ pub enum Op {
     Unstage(Vec<String>),
     StageAll,
     UnstageAll,
+    /// Discard all changes to paths, staged or not; untracked paths are deleted.
     Discard {
         tracked: Vec<String>,
         untracked: Vec<String>,
     },
+    /// Discard worktree changes to paths, keeping what is staged.
     DiscardUnstaged(Vec<String>),
     StageLines {
         file: DiffFile,
         ids: BTreeSet<DiffLineId>,
+        /// Path of an untracked file: it is marked intent-to-add first, and its diff is read
+        /// again in place of `file`.
         intent_to_add: Option<String>,
     },
     UnstageLines {
@@ -61,6 +65,7 @@ pub enum Op {
     },
     Checkout(String),
     CheckoutRemote(RemoteBranch),
+    /// Check out one path as it was in a revision.
     CheckoutPath {
         revision: String,
         path: String,
@@ -95,6 +100,7 @@ pub enum Op {
     FastForward(Branch),
     Fetch(Option<String>),
     Pull {
+        /// Rebase (`true`) or merge (`false`); `None` leaves it to git's configuration.
         rebase: Option<bool>,
     },
     Push(PushOptions),
@@ -137,21 +143,28 @@ pub enum Op {
     },
     Revert(Vec<String>),
     CherryPick(Vec<String>),
+    /// Commit the staged changes as a `fixup!` of a commit.
     CreateFixup(String),
+    /// Fold the staged changes into an older commit, rewriting history.
     AmendInto(String),
+    /// Rebase onto a base with `--autosquash`, applying pending fixups.
     Autosquash(String),
+    /// Interactive rebase with a prepared todo list, oldest first.
     RebaseTodo {
+        /// Commit to rebase onto; `None` rewrites from the root commit.
         base: Option<String>,
         todo: Vec<RebaseTodoItem>,
     },
     Continue,
     Abort,
     Skip,
+    /// Start bisecting between two known revisions.
     BisectStart {
         bad: String,
         good: String,
     },
     BisectMark {
+        /// `good`, `bad` or `skip`.
         term: String,
         revision: String,
     },
@@ -166,15 +179,21 @@ pub enum Op {
         force: bool,
     },
     UpdateSubmodules,
+    /// Append a pattern to `.gitignore`.
     Ignore(String),
+    /// Append a pattern to `.git/info/exclude`.
     Exclude(String),
     ResolveConflict {
         path: String,
         side: ConflictSide,
     },
+    /// Delete every untracked file and directory; ignored files stay.
     CleanUntracked,
+    /// Copy text to the system clipboard.
     Copy(String),
+    /// Start bisecting with no revisions marked yet.
     BisectBegin,
+    /// Return `HEAD` to an earlier position, for undo and redo.
     Restore {
         position: HeadPosition,
         journal: JournalMove,
@@ -307,7 +326,8 @@ impl Op {
         }
     }
 
-    /// Whether the operation can move `HEAD` and should be recorded for undo.
+    /// Whether to record the operation for undo. Not every operation that can move `HEAD` is
+    /// included.
     #[must_use]
     pub const fn moves_head(&self) -> bool {
         matches!(
@@ -435,7 +455,8 @@ fn run_worktree_op(repo: &Repository, op: &Op) -> Option<Result<(), GitError>> {
 /// Run an operation, returning optional output to show.
 ///
 /// # Errors
-/// Returns git's user-facing message.
+/// * Git's user-facing message when the git operation fails.
+/// * For [`Op::Copy`], a description when no clipboard command can be started or it fails.
 pub fn run(repo: &Repository, op: &Op) -> Result<Option<String>, String> {
     let message = |error: GitError| error.message();
     if let Some(result) = run_worktree_op(repo, op) {

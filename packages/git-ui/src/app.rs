@@ -1601,7 +1601,7 @@ impl App {
         }
     }
 
-    /// The open commit editor (not an amend), wherever it sits in the popup stack.
+    /// The open commit editor (amending or not), wherever it sits in the popup stack.
     fn commit_editor(&mut self) -> Option<&mut Prompt> {
         self.popups.iter_mut().find_map(|popup| match popup {
             Popup::Prompt(prompt) if matches!(prompt.kind, PromptKind::Commit { .. }) => {

@@ -382,6 +382,9 @@ type Presenter = TerminalPresenter<
 ///
 /// # Errors
 /// * [`RunError`] for repository, keybinding, terminal or runtime failures.
+///
+/// # Panics
+/// * When polled outside a Tokio runtime.
 pub async fn run(options: RunOptions) -> Result<(), RunError> {
     let mut app = build_app(options)?;
     loop {

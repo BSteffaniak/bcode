@@ -16,6 +16,7 @@ pub use bcode_tui_theme::appearance::DEFAULT_THEME;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub struct GitTheme {
+    /// Screen background.
     pub canvas: Style,
     pub text: Style,
     pub muted: Style,
@@ -23,27 +24,40 @@ pub struct GitTheme {
     pub border_focused: Style,
     pub title: Style,
     pub title_focused: Style,
+    /// Selected row of the focused list.
     pub cursor: Style,
+    /// Selected row of a list without focus.
     pub cursor_inactive: Style,
+    /// Marks a selected range and selected input text.
     pub range: Style,
+    /// Raised surface (`surface.raised`).
     pub raised: Style,
+    /// Popup background.
     pub overlay: Style,
     pub accent: Style,
     pub success: Style,
     pub warning: Style,
     pub error: Style,
     pub info: Style,
+    /// Added-line signs and addition counts.
     pub added: Style,
+    /// Removed-line signs and deletion counts.
     pub removed: Style,
+    /// Whole added line in a diff.
     pub added_row: Style,
+    /// Whole removed line in a diff.
     pub removed_row: Style,
+    /// Emphasized part of an added line.
     pub added_emphasis: Style,
+    /// Emphasized part of a removed line.
     pub removed_emphasis: Style,
     /// Flash of a row whose content grew (`git.flash.added`, background).
     pub flash_added: Color,
     /// Flash of a row whose content shrank (`git.flash.removed`, background).
     pub flash_removed: Color,
+    /// Hunk header lines.
     pub hunk: Style,
+    /// Diff line numbers.
     pub gutter: Style,
     pub staged: Style,
     pub unstaged: Style,
@@ -57,6 +71,7 @@ pub struct GitTheme {
     pub sha: Style,
     pub author: Style,
     pub date: Style,
+    /// Key names in hints and menus.
     pub key: Style,
     /// Branch name colors by state (see [`crate::branches::BranchState`]), in its order.
     pub branch_states: [Style; 7],
@@ -377,12 +392,18 @@ impl GitTheme {
     }
 
     /// Stable color for a graph lane.
+    ///
+    /// # Panics
+    /// * When [`Self::graph`] is empty.
     #[must_use]
     pub fn lane(&self, lane: usize) -> Style {
         Style::new().fg(self.graph[lane % self.graph.len()])
     }
 
     /// Stable identity color for a name, so each author keeps a color.
+    ///
+    /// # Panics
+    /// * When [`Self::graph`] is empty.
     #[must_use]
     pub fn hashed(&self, name: &str) -> Style {
         let hash = name.bytes().fold(0usize, |acc, byte| {

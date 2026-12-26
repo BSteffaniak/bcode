@@ -280,6 +280,9 @@ impl FileNode {
     }
 
     /// Stable key for identity across refreshes.
+    ///
+    /// # Panics
+    /// * When this is a file row whose entry index is out of range for `status`.
     #[must_use]
     pub fn key(&self, status: &StatusSnapshot) -> String {
         match self {
@@ -606,7 +609,8 @@ fn error_row(message: &str, cx: &PresentContext) -> DiffRow {
     )]))
 }
 
-/// Revision specs for each side of a file; `None` means the worktree.
+/// Where to read each side of a file: a revision spec, `None` when that side has none, and
+/// whether the new side is the worktree file.
 struct SideSpec {
     old: Option<String>,
     new: Option<String>,
@@ -1074,7 +1078,6 @@ fn status_rows(repo: &Repository, cx: &PresentContext) -> Vec<DiffRow> {
     rows
 }
 
-/// Repository, branch, changes, last commit and any operation in progress.
 /// Branch and change counts of the overview.
 fn status_summary(status: &bcode_git::models::StatusSnapshot, cx: &PresentContext) -> Vec<DiffRow> {
     let theme = &cx.theme;
@@ -1154,6 +1157,7 @@ fn summary_label(theme: &crate::theme::GitTheme, icon: &str, name: &str) -> Span
     Span::styled(format!("{text}{}", " ".repeat(pad)), theme.muted)
 }
 
+/// Repository, branch, changes, last commit and any operation in progress.
 fn summary_rows(repo: &Repository, cx: &PresentContext) -> Vec<DiffRow> {
     let theme = &cx.theme;
     let label = |icon: &str, name: &str| summary_label(theme, icon, name);
