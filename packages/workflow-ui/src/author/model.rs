@@ -1,10 +1,13 @@
 //! Edits of a definition's top-level steps: the editor's model operations.
 //!
 //! Every operation works on the canonical [`Workflow`] and keeps it consistent: step keys stay
-//! unique, `needs` only names existing steps, and connecting never creates a cycle. Steps
-//! inside `map` and `loop` bodies are shown but not edited here.
+//! unique, `needs` and the step outputs that expressions read only name existing steps, and
+//! connecting never creates a cycle. Steps inside `map` and `loop` bodies are shown but not
+//! edited here; their expressions see no outputs of the top-level steps.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use super::references;
 
 use bcode_workflow_models::{
     AgentContext, AgentResponse, AgentStep, Expr, Step, StepKind, Workflow, step_key_problem,
@@ -31,6 +34,13 @@ pub enum EditError {
         /// The downstream step.
         to: String,
     },
+    /// Expressions still read the step's output.
+    InUse {
+        /// The step.
+        key: String,
+        /// Where it is read, such as `deploy (when)`.
+        readers: Vec<String>,
+    },
     /// A field value is not valid.
     Field {
         /// The field.
@@ -52,6 +62,9 @@ impl std::fmt::Display for EditError {
                     "{to} → {from} already exists, so {from} → {to} would loop"
                 )
             }
+            Self::InUse { key, readers } => {
+                write!(f, "{key} is still read by {}", readers.join(", "))
+            }
             Self::Field { field, message } => write!(f, "{field}: {message}"),
         }
     }
@@ -65,6 +78,33 @@ fn position(workflow: &Workflow, key: &str) -> Result<usize, EditError> {
         .iter()
         .position(|step| step.key == key)
         .ok_or_else(|| EditError::UnknownStep(key.to_owned()))
+}
+
+/// The expressions of `step` that see the outputs of the steps beside it, with their fields.
+/// Those of a `map` or `loop` body, and a loop's `until`, see none of them.
+fn step_expressions(step: &mut Step) -> Vec<(&'static str, &mut Expr)> {
+    let mut found: Vec<(&'static str, Option<&mut Expr>)> = vec![
+        ("when", step.when.as_mut()),
+        ("input", step.input.as_mut()),
+        (
+            "partition",
+            step.partition.as_mut().map(|partition| &mut partition.key),
+        ),
+    ];
+    match &mut step.kind {
+        StepKind::Call(call) => found.push(("params", call.params.as_mut())),
+        StepKind::Map(map) => found.push(("over", Some(&mut map.over))),
+        StepKind::Wait(wait) => {
+            found.push(("signal_key", wait.signal_key.as_mut()));
+            found.push(("prompt", wait.prompt.as_mut()));
+        }
+        StepKind::Sleep(sleep) => found.push(("until", sleep.until.as_mut())),
+        StepKind::Agent(_) | StepKind::Loop(_) | StepKind::Script(_) | StepKind::Plugin(_) => {}
+    }
+    found
+        .into_iter()
+        .filter_map(|(field, expr)| Some((field, expr?)))
+        .collect()
 }
 
 /// A new agent step with an empty prompt.
@@ -101,14 +141,40 @@ pub fn add_step(workflow: &mut Workflow) -> String {
     key
 }
 
-/// Remove step `key` and every `needs` entry naming it. Expressions that read
-/// `steps.<key>` are left as they are.
+/// Remove step `key` and every `needs` entry naming it.
 ///
 /// # Errors
 ///
 /// * [`EditError::UnknownStep`] when no top-level step has that key.
+/// * [`EditError::InUse`] when an expression of another step, or the workflow's output, reads
+///   `steps.<key>`. Nothing changes then.
 pub fn remove_step(workflow: &mut Workflow, key: &str) -> Result<Step, EditError> {
     let index = position(workflow, key)?;
+    let mut readers = Vec::new();
+    for step in &mut workflow.steps {
+        if step.key == key {
+            continue;
+        }
+        let reader = step.key.clone();
+        for (field, expr) in step_expressions(step) {
+            if references::reads(expr.source(), key) {
+                readers.push(format!("{reader} ({field})"));
+            }
+        }
+    }
+    if workflow
+        .output_from
+        .as_ref()
+        .is_some_and(|expr| references::reads(expr.source(), key))
+    {
+        readers.push("the workflow's output_from".to_owned());
+    }
+    if !readers.is_empty() {
+        return Err(EditError::InUse {
+            key: key.to_owned(),
+            readers,
+        });
+    }
     let removed = workflow.steps.remove(index);
     for step in &mut workflow.steps {
         step.needs.retain(|need| need != key);
@@ -160,8 +226,8 @@ pub fn connect(workflow: &mut Workflow, from: &str, to: &str) -> Result<bool, Ed
     Ok(true)
 }
 
-/// Rename step `old` to `new`, updating every `needs` entry. Expressions that read
-/// `steps.<old>` are not rewritten.
+/// Rename step `old` to `new`, updating every `needs` entry and every expression that reads
+/// `steps.<old>`. A read by a computed key (`steps[name]`) is left as it is.
 ///
 /// # Errors
 ///
@@ -189,6 +255,16 @@ pub fn rename_step(workflow: &mut Workflow, old: &str, new: &str) -> Result<(), 
                 new.clone_into(need);
             }
         }
+        for (_, expr) in step_expressions(step) {
+            if let Some(source) = references::renamed(expr.source(), old, new) {
+                *expr = Expr::new(source);
+            }
+        }
+    }
+    if let Some(expr) = workflow.output_from.as_mut()
+        && let Some(source) = references::renamed(expr.source(), old, new)
+    {
+        *expr = Expr::new(source);
     }
     Ok(())
 }
@@ -454,6 +530,62 @@ mod tests {
         let mut wf = workflow();
         rename_step(&mut wf, "build", "compile-1").unwrap();
         assert_eq!(wf.steps[1].needs, ["compile-1"]);
+    }
+
+    #[test]
+    fn expressions_follow_a_renamed_step_and_keep_a_read_one() {
+        let mut wf = workflow().with_output_from("{'built': steps.build.output}");
+        wf.steps[1].when = Some(Expr::new("steps['build'].output.ok"));
+        wf.steps[2] = Step::new(
+            "deploy".into(),
+            StepKind::Map(bcode_workflow_models::MapStep {
+                over: Expr::new("steps.build.output.targets"),
+                body: bcode_workflow_models::Body::Step(Box::new(
+                    sleep("one").with_input("steps.build.output"),
+                )),
+                join: bcode_workflow_models::JoinPolicy::default(),
+                concurrency: None,
+            }),
+        );
+        let before = wf.clone();
+        assert_eq!(
+            remove_step(&mut wf, "build"),
+            Err(EditError::InUse {
+                key: "build".into(),
+                readers: vec![
+                    "test (when)".into(),
+                    "deploy (over)".into(),
+                    "the workflow's output_from".into(),
+                ],
+            })
+        );
+        assert_eq!(wf, before);
+
+        rename_step(&mut wf, "build", "compile-1").unwrap();
+        assert_eq!(
+            wf.steps[1].when,
+            Some(Expr::new("steps['compile-1'].output.ok"))
+        );
+        assert_eq!(
+            wf.output_from,
+            Some(Expr::new("{'built': steps['compile-1'].output}"))
+        );
+        let StepKind::Map(map) = &wf.steps[2].kind else {
+            panic!("a map step");
+        };
+        assert_eq!(map.over, Expr::new("steps['compile-1'].output.targets"));
+        // A body does not see the outer steps: what it reads is not this step.
+        assert_eq!(map.body, {
+            let StepKind::Map(map) = &before.steps[2].kind else {
+                panic!("a map step");
+            };
+            map.body.clone()
+        });
+
+        wf.steps[1].when = None;
+        wf.steps.remove(2);
+        wf.output_from = None;
+        remove_step(&mut wf, "compile-1").unwrap();
     }
 
     #[test]

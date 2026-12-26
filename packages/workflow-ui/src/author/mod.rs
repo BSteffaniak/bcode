@@ -7,3 +7,4 @@
 //! [`save_definition`](crate::WorkflowUiHost::save_definition).
 
 pub mod model;
+mod references;
