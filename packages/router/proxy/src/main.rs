@@ -81,7 +81,9 @@ enum ProxyCommand {
         #[arg(long)]
         backend: Option<String>,
     },
-    /// Builds and starts brouter as a child process, plus the proxy, with multiplexed logs.
+    /// Builds and starts brouter as a child process, plus the proxy, with multiplexed output.
+    ///
+    /// brouter writes its logs to a file instead, unless `BROUTER_LOG_FILE=off` is set.
     ///
     /// Needs Cargo and must be run inside the Bcode repository. Without `--no-build`, the
     /// `brouter` next to this executable, or else on `PATH`, is started after a debug build.
