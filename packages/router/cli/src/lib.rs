@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1418,18 +1417,9 @@ fn hex_byte(high: u8, low: u8) -> Option<u8> {
 }
 
 fn open_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let command = ("open", vec![url]);
-    #[cfg(target_os = "windows")]
-    let command = ("cmd", vec!["/C", "start", url]);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let command = ("xdg-open", vec![url]);
-    let _ = ProcessCommand::new(command.0)
-        .args(command.1)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    if let Err(error) = bcode_desktop_open::open_web_url(url) {
+        eprintln!("{error}");
+    }
 }
 
 fn resolve_recipient_key(recipient_key: Option<String>) -> Result<String> {

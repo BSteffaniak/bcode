@@ -429,7 +429,7 @@ server asks them not to), and a link the reader opens carries whatever the page 
 scripts off (`[page] js = "off"`) for pages that must not reach the network at all.
 
 With `[page] browser = "file"`, or when the page plugin is unavailable, `o` writes a
-self-contained export to the temporary directory and opens it.
+self-contained export to a private directory below the temporary one and opens it.
 
 ## Export
 

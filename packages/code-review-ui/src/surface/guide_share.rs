@@ -336,21 +336,22 @@ async fn open_page(
     } else {
         None
     };
-    let target = if let Some(url) = served {
-        url
-    } else {
-        let html = page
-            .html
-            .as_deref()
-            .ok_or_else(|| "the guide is too large to open as one page".to_owned())?;
-        let file = std::env::temp_dir().join(format!("bcode-{}.html", page.page_id));
-        let export =
-            bcode_page::export_html(html, &std::collections::BTreeMap::new(), &page.policy);
-        std::fs::write(&file, export).map_err(|error| error.to_string())?;
-        format!("file://{}", file.display())
-    };
-    host.open_external(&target).map_err(|error| error.message)?;
-    Ok(target)
+    if let Some(url) = served {
+        host.open_external(&url).map_err(|error| error.message)?;
+        return Ok(url);
+    }
+    let html = page
+        .html
+        .as_deref()
+        .ok_or_else(|| "the guide is too large to open as one page".to_owned())?;
+    let export = bcode_page::export_html(html, &std::collections::BTreeMap::new(), &page.policy);
+    let file = bcode_desktop_open::write_private_file(
+        &format!("{}.html", page.page_id),
+        export.as_bytes(),
+    )
+    .map_err(|error| error.to_string())?;
+    host.open_file(&file).map_err(|error| error.message)?;
+    Ok(file.display().to_string())
 }
 
 /// Submit `markdown` to the markdown file publisher at `file` (relative to the repository).

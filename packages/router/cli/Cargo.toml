@@ -22,6 +22,7 @@ path = "src/main.rs"
 anyhow = { workspace = true, features = ["std"] }
 base64 = { workspace = true }
 bcode_config = { workspace = true }
+bcode_desktop_open = { workspace = true }
 brouter_api_models = { workspace = true }
 brouter_config = { workspace = true }
 brouter_config_models = { workspace = true }

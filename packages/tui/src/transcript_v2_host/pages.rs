@@ -1433,7 +1433,8 @@ impl TranscriptV2Host {
     }
 }
 
-/// Write a self-contained export of `page` to the temporary directory and return its path.
+/// Write a self-contained export of `page` to a private directory below the temporary one and
+/// return its path.
 ///
 /// # Errors
 ///
@@ -1444,12 +1445,8 @@ pub fn export_to_temp_file(page: &PageRef) -> Result<std::path::PathBuf, String>
         .as_deref()
         .ok_or_else(|| "the page carries no renderable HTML".to_owned())?;
     let export = bcode_page::export_html(html, &std::collections::BTreeMap::new(), &page.policy);
-    let dir = std::env::temp_dir().join("bcode-pages");
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let digest = page.html_digest.get(..16).unwrap_or(&page.html_digest);
-    let path = dir.join(format!("{}-{digest}.html", page.page_id));
-    std::fs::write(&path, export).map_err(|error| error.to_string())?;
-    Ok(path)
+    bcode_desktop_open::write_private_file(&format!("{}.html", page.page_id), export.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 pub mod live;

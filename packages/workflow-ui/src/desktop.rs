@@ -43,30 +43,24 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), HostError> {
     Err(HostError::failed("no clipboard command is available"))
 }
 
-/// Open `url` with the platform's opener (`open`, `start` or `xdg-open`) without waiting.
-///
-/// On Windows the URL passes through `cmd`, which can run parts of it as commands (after `&`,
-/// for example), so do not pass untrusted URLs.
+/// Open the web address `url` in the user's browser without waiting for it.
 ///
 /// # Errors
 ///
-/// * [`HostError`] when the opener cannot start.
+/// * [`HostError`] when `url` is not a web address, or the opener cannot start or fails at once.
 pub fn open_url(url: &str) -> Result<(), HostError> {
-    let mut command = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", ""]);
-        command
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(drop)
-        .map_err(|error| HostError::failed(format!("cannot open {url}: {error}")))
+    bcode_desktop_open::open_web_url(url).map_err(|error| HostError::failed(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_web_addresses_open_as_urls() {
+        for url in ["file:///x", r"\\host\x.exe", "x.exe"] {
+            let error = open_url(url).expect_err(url);
+            assert!(error.message.contains("not a web address"), "{error:?}");
+        }
+    }
 }

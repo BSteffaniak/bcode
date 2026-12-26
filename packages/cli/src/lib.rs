@@ -57,7 +57,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -1964,7 +1963,7 @@ async fn handle_web_command(
             } else {
                 bcode_hyperchad::build_launch_url(address, &launch_token, session)
             };
-            if open::that_detached(&launch_url).is_err() {
+            if !open_browser(&launch_url) {
                 eprintln!("Bcode could not open the HyperChad application in a browser.");
                 eprintln!(
                     "Restart `bcode web` after checking that a graphical browser is available. The private launch capability was not printed."
@@ -10668,10 +10667,11 @@ fn inspect_auth_provider_status(
         writeln!(
             writer,
             "Diagnostic [{}]: {}",
-            diagnostic.code, diagnostic.message
+            escape_controls(diagnostic.code),
+            escape_message(&diagnostic.message)
         )?;
         if let Some(remediation) = diagnostic.remediation {
-            writeln!(writer, "  remediation: {remediation}")?;
+            writeln!(writer, "  remediation: {}", escape_message(&remediation))?;
         }
     }
     writer.flush()?;
@@ -10794,9 +10794,10 @@ async fn run_auth_interactive_flow(
                         "Open the link printed above in a browser on any device.".to_owned()
                     }
                     AuthFlowEffect::DisplayDeviceCode { user_code, .. } => format!(
-                        "Open the link printed above on any device and enter code {user_code}"
+                        "Open the link printed above on any device and enter code {}",
+                        escape_controls(user_code)
                     ),
-                    AuthFlowEffect::Message { message } => message.clone(),
+                    AuthFlowEffect::Message { message } => escape_message(message),
                     AuthFlowEffect::Wait { .. }
                     | AuthFlowEffect::Prompt { .. }
                     | AuthFlowEffect::PasteInput { .. } => String::new(),
@@ -10810,7 +10811,7 @@ async fn run_auth_interactive_flow(
             match effect {
                 AuthFlowEffect::PasteInput { message, .. } => {
                     if let Some(surface) = status.as_mut() {
-                        surface.offer_paste(message)?;
+                        surface.offer_paste(&escape_message(message))?;
                     } else if session.offer_line_paste(effect) {
                         write_auth_effect(&mut std::io::stdout().lock(), effect)?;
                     }
@@ -10828,9 +10829,13 @@ async fn run_auth_interactive_flow(
                         session.read_line()?
                     } else {
                         let mut prompt = auth_login::terminal();
+                        let labels: Vec<String> = choices
+                            .iter()
+                            .map(|choice| escape_controls(choice))
+                            .collect();
                         let index = prompt.choose(
-                            message,
-                            choices,
+                            &escape_message(message),
+                            &labels,
                             "Provide an exact provider prompt choice.",
                         )?;
                         choices[index].clone()
@@ -10943,9 +10948,9 @@ impl AuthFlowSession {
                 continue;
             }
             lines.push("Sign-in link (works from any device):".to_owned());
-            lines.push(url.clone());
+            lines.push(escape_controls(url));
             if let Some(code) = code {
-                lines.push(format!("Code: {code}"));
+                lines.push(format!("Code: {}", escape_controls(code)));
             }
         }
         lines
@@ -11039,25 +11044,34 @@ fn write_auth_effect(
 ) -> Result<(), CliError> {
     use bcode_provider_auth_models::AuthFlowEffect;
     match effect {
-        AuthFlowEffect::OpenBrowser { url } => writeln!(writer, "Open in browser: {url}")?,
+        AuthFlowEffect::OpenBrowser { url } => {
+            writeln!(writer, "Open in browser: {}", escape_controls(url))?;
+        }
         AuthFlowEffect::DisplayDeviceCode {
             verification_url,
             user_code,
             ..
         } => {
-            writeln!(writer, "Open {verification_url} and enter code {user_code}")?;
+            writeln!(
+                writer,
+                "Open {} and enter code {}",
+                escape_controls(verification_url),
+                escape_controls(user_code)
+            )?;
         }
         AuthFlowEffect::Prompt {
             message, choices, ..
         } => {
-            writeln!(writer, "{message}")?;
+            writeln!(writer, "{}", escape_message(message))?;
             if !choices.is_empty() {
-                writeln!(writer, "Choices: {}", choices.join(", "))?;
+                writeln!(writer, "Choices: {}", escape_controls(&choices.join(", ")))?;
             }
         }
-        AuthFlowEffect::Message { message } => writeln!(writer, "{message}")?,
+        AuthFlowEffect::Message { message } => {
+            writeln!(writer, "{}", escape_message(message))?;
+        }
         AuthFlowEffect::PasteInput { message, .. } => {
-            writeln!(writer, "{message}")?;
+            writeln!(writer, "{}", escape_message(message))?;
             writeln!(writer, "Paste it and press Enter (or just wait):")?;
         }
         AuthFlowEffect::Wait { .. } => return Ok(()),
@@ -11076,11 +11090,41 @@ fn prepare_auth_flow_response(
     for diagnostic in &response.diagnostics {
         write_auth_diagnostic(writer, &diagnostic.code, &diagnostic.message)?;
         if let Some(remediation) = &diagnostic.remediation {
-            writeln!(writer, "  remediation: {remediation}")?;
+            writeln!(writer, "  remediation: {}", escape_message(remediation))?;
             writer.flush()?;
         }
     }
     Ok(auth_flow_terminal_result(response.status)?.is_some())
+}
+
+/// `text` with the characters escaped that act on a terminal: control characters, and those that
+/// change the direction of text.
+fn escape_controls(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '\u{61c}'
+                    | '\u{200e}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
+/// A provider's message with its lines kept and each escaped ([`escape_controls`]).
+fn escape_message(text: &str) -> String {
+    text.lines()
+        .map(escape_controls)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn write_auth_diagnostic(
@@ -11088,7 +11132,12 @@ fn write_auth_diagnostic(
     code: &str,
     message: &str,
 ) -> Result<(), CliError> {
-    writeln!(writer, "Diagnostic [{code}]: {message}")?;
+    writeln!(
+        writer,
+        "Diagnostic [{}]: {}",
+        escape_controls(code),
+        escape_message(message)
+    )?;
     writer.flush()?;
     Ok(())
 }
@@ -12039,21 +12088,9 @@ fn plugin_selection_for_config(
     bcode_config::plugin_selection_with_default_plugin_ids(config, &default_plugin_ids)
 }
 
-/// Launch the platform browser; reports whether the launcher started.
+/// Launch the platform browser for a web address; reports whether the launcher started.
 fn open_browser(url: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    let command = ("open", vec![url]);
-    #[cfg(target_os = "windows")]
-    let command = ("cmd", vec!["/C", "start", url]);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let command = ("xdg-open", vec![url]);
-    Command::new(command.0)
-        .args(command.1)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    bcode_desktop_open::open_web_url(url).is_ok()
 }
 
 fn list_plugins(roots: &[std::path::PathBuf], json: bool) -> Result<(), CliError> {
@@ -22574,6 +22611,72 @@ auth_profile = "openai"
         assert!(lines.iter().any(|line| line == "Code: ABCD-1234"));
         assert_eq!(session.unprinted_links(&effects), Vec::<String>::new());
         assert!(!session.open(&url), "disabled policy never launches");
+    }
+
+    #[test]
+    fn auth_flow_links_and_codes_reach_the_terminal_escaped() {
+        use bcode_provider_auth_models::AuthFlowEffect;
+        let effects = [
+            AuthFlowEffect::OpenBrowser {
+                url: "https://example.com/\u{1b}]0;x\u{7}?q='\"é".to_owned(),
+            },
+            AuthFlowEffect::DisplayDeviceCode {
+                verification_url: "https://example.com/\u{9b}2J".to_owned(),
+                user_code: "AB\u{202e}CD\r".to_owned(),
+                expires_in_seconds: None,
+            },
+        ];
+        let mut written = Vec::new();
+        for effect in &effects {
+            write_auth_effect(&mut written, effect).unwrap();
+        }
+        let printed = AuthFlowSession::new(false)
+            .unprinted_links(&effects)
+            .join("\n");
+        for text in [printed, String::from_utf8(written).unwrap()] {
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}'),
+                "{text:?}"
+            );
+            assert!(text.contains(r"/\u{1b}]0;x\u{7}?q='"), "{text}");
+            assert!(text.contains("\"é"), "{text}");
+            assert!(text.contains(r"AB\u{202e}CD\r"), "{text}");
+        }
+    }
+
+    #[test]
+    fn provider_messages_reach_the_terminal_escaped_with_their_lines() {
+        use bcode_provider_auth_models::AuthFlowEffect;
+        let message = "one \u{1b}[2J\r\ntwo \u{202e}\u{9b}2J e\u{301}".to_owned();
+        let shown = "one \\u{1b}[2J\ntwo \\u{202e}\\u{9b}2J e\u{301}";
+        let choice = "a\u{7}".to_owned();
+        let mut written = Vec::new();
+        for effect in [
+            AuthFlowEffect::Message {
+                message: message.clone(),
+            },
+            AuthFlowEffect::Prompt {
+                prompt_id: "p".to_owned(),
+                message: message.clone(),
+                choices: vec![choice],
+            },
+            AuthFlowEffect::PasteInput {
+                prompt_id: "p".to_owned(),
+                message: message.clone(),
+            },
+        ] {
+            write_auth_effect(&mut written, &effect).unwrap();
+        }
+        write_auth_diagnostic(&mut written, "c\u{1b}", &message).unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            format!(
+                "{shown}\n{shown}\nChoices: a\\u{{7}}\n{shown}\n\
+                 Paste it and press Enter (or just wait):\nDiagnostic [c\\u{{1b}}]: {shown}\n"
+            )
+        );
     }
 
     #[test]

@@ -967,7 +967,8 @@ On the review screen:
   verified, and their excerpt; each citation's badge links to its entry. The page plugin serves
   it on its own loopback origin (`page/v1` `serve`) with the same capability token, `Host`
   checks and content security policy as any page: network off, scripts as `[page] js` allows. Without the plugin
-  the page is written as a self-contained file to the temporary directory and opened.
+  the page is written as a self-contained file to a private directory below the temporary one
+  and opened.
 * **Templates.** `Guide: walk me through this review, with a template…` (also in the AI menu)
   lists the built-in and configured templates with the sections each requires; choosing one puts
   "Walk me through this review using the `<name>` template. Directions: " in the assistant's

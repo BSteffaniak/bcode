@@ -702,12 +702,20 @@ pub trait ReviewHost: Send + Sync {
     /// * [`HostError`] when no clipboard is available or copying fails.
     fn copy_to_clipboard(&self, text: &str) -> Result<(), HostError>;
 
-    /// Open a URL (such as a pull request) without suspending the UI.
+    /// Open a web address (such as a pull request) without suspending the UI.
+    ///
+    /// # Errors
+    ///
+    /// * [`HostError`] when `url` is not an `http` or `https` address, or the opener cannot be
+    ///   started.
+    fn open_external(&self, url: &str) -> Result<(), HostError>;
+
+    /// Open a file this app wrote with its default program, without suspending the UI.
     ///
     /// # Errors
     ///
     /// * [`HostError`] when the opener cannot be started.
-    fn open_external(&self, url: &str) -> Result<(), HostError>;
+    fn open_file(&self, path: &std::path::Path) -> Result<(), HostError>;
 
     /// Run `task` in the background and ask for a frame when it finishes, so the UI collects
     /// its result.
@@ -1699,23 +1707,11 @@ impl ReviewHost for StandaloneHost {
     }
 
     fn open_external(&self, url: &str) -> Result<(), HostError> {
-        let mut command = if cfg!(target_os = "macos") {
-            std::process::Command::new("open")
-        } else if cfg!(windows) {
-            let mut command = std::process::Command::new("cmd");
-            command.args(["/C", "start", ""]);
-            command
-        } else {
-            std::process::Command::new("xdg-open")
-        };
-        command
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(drop)
-            .map_err(|error| HostError::failed(error.to_string()))
+        bcode_desktop_open::open_web_url(url).map_err(|error| HostError::failed(error.to_string()))
+    }
+
+    fn open_file(&self, path: &std::path::Path) -> Result<(), HostError> {
+        bcode_desktop_open::open_file(path).map_err(|error| HostError::failed(error.to_string()))
     }
 
     fn spawn(&self, task: HostTask) {

@@ -11,6 +11,7 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
+bcode_desktop_open = { workspace = true }
 bcode_keymap = { workspace = true }
 bcode_workflow_models = { workspace = true }
 bcode_workflow_ui_models = { workspace = true }

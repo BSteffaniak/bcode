@@ -1127,13 +1127,14 @@ impl BcodeRuntimeModel {
                 _ => None,
             };
             let notice = tokio::task::spawn_blocking(move || {
-                let target = match url {
-                    Some(url) => url,
-                    None => super::transcript_v2_host::pages::export_to_temp_file(&page)?
-                        .display()
-                        .to_string(),
+                let target = if let Some(url) = url {
+                    bcode_desktop_open::open_web_url(&url).map_err(|error| error.to_string())?;
+                    url
+                } else {
+                    let file = super::transcript_v2_host::pages::export_to_temp_file(&page)?;
+                    bcode_desktop_open::open_file(&file).map_err(|error| error.to_string())?;
+                    file.display().to_string()
                 };
-                open::that_detached(&target).map_err(|error| error.to_string())?;
                 Ok::<_, String>(format!("Opened page in the browser: {target}"))
             })
             .await

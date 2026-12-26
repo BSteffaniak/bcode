@@ -1,0 +1,22 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Opens web addresses and files with the desktop's default programs"
+edition     = { workspace = true }
+keywords    = ["bcode", "browser", "desktop", "open"]
+license     = { workspace = true }
+name        = "bcode_desktop_open"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_confined_fs = { workspace = true }
+open              = { workspace = true }
+tempfile          = { workspace = true }
+thiserror         = { workspace = true }
+url               = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = []

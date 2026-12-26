@@ -1420,6 +1420,10 @@ impl ReviewHost for ScriptedHost {
         Err(plugin_error(format!("no opener for {url}")))
     }
 
+    fn open_file(&self, path: &std::path::Path) -> Result<(), HostError> {
+        Err(plugin_error(format!("no opener for {}", path.display())))
+    }
+
     fn spawn(&self, task: HostTask) {
         self.spawned.fetch_add(1, Ordering::SeqCst);
         self.tasks.lock().expect("task lock").push_back(task);
