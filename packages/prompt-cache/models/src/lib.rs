@@ -39,6 +39,7 @@ pub struct PromptCacheThresholds {
     /// Maximum `uncached / input` ratio allowed in the late tail of a long loop.
     pub max_late_uncached_ratio: f64,
     /// Maximum `total cache writes / final round input` ratio; guards write churn.
+    /// Unlike the other thresholds, this one may exceed `1.0`.
     pub max_write_amplification: f64,
 }
 
@@ -55,8 +56,9 @@ impl Default for PromptCacheThresholds {
 
 /// Expected prompt-cache behavior for one provider/model pair.
 ///
-/// Values derive from normalized capability claims, never from model identifiers. `None`
-/// fields mean the claim source did not say; consumers apply documented conservative defaults.
+/// Values derive from normalized capability claims, caller overrides, and defaults, never from
+/// model identifiers. `None` fields mean no source said; consumers apply documented conservative
+/// defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptCacheExpectations {
     /// Cache entry selection mechanism.
@@ -69,14 +71,16 @@ pub struct PromptCacheExpectations {
     pub reports_cache_writes: Option<bool>,
     /// Whether the provider accepts a caller-supplied cache partition key.
     pub supports_cache_key: bool,
-    /// Explicit TTLs the model advertises; empty for automatic-prefix caches.
+    /// Explicit TTLs the model advertises; empty for automatic-prefix caches unless the model
+    /// claims TTL support.
     #[serde(default)]
     pub ttl_seconds: BTreeSet<u64>,
     /// Minimum stable prefix, in tokens, before the provider creates a cache entry.
     pub min_prefix_tokens: u64,
-    /// Whether the minimum prefix came from a capability claim rather than a default.
+    /// Whether the minimum prefix came from a capability claim or caller override rather than a
+    /// default.
     pub min_prefix_declared: bool,
-    /// Maximum explicit breakpoints one request may carry, when the claim source says.
+    /// Maximum explicit breakpoints one request may carry, when the caller declares it.
     #[serde(default)]
     pub max_cache_points: Option<usize>,
     /// Thresholds for judging observed rounds.
@@ -276,7 +280,7 @@ pub mod measurement {
     pub const HIT_ROUND_COUNT: &str = "prompt_cache.hit_round_count";
     /// `HIT_ROUND_COUNT / ELIGIBLE_ROUND_COUNT`.
     pub const HIT_ROUND_RATIO: &str = "prompt_cache.hit_round_ratio";
-    /// Number of consecutive eligible rounds whose cached tokens increased.
+    /// Number of adjacent eligible-round pairs in which cached tokens increased.
     pub const CACHED_INPUT_INCREASE_COUNT: &str = "prompt_cache.cached_input_increase_count";
     /// Sum of ordinary (uncached, unwritten) input tokens across rounds.
     pub const UNCACHED_INPUT_TOKENS: &str = "prompt_cache.uncached_input_tokens";
