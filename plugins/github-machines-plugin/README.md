@@ -2,6 +2,7 @@
 
 Lends [GitHub Actions](https://docs.github.com/actions) runners to
 [`bcode machine`](../machines-plugin/README.md). It uses the installed `gh` command and its sign-in.
+This computer needs Linux or macOS on x86-64 or ARM64, with `ssh`, `ssh-keygen`, `curl` and `tar`.
 
 ```text
 bcode github-machines init OWNER/REPOSITORY   # once: adds .github/workflows/machine.yml
@@ -13,7 +14,7 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
 ```
 
 * **Several repositories.** Run `init` for each one you work on. A new machine uses the runners of the
-  one that `--project OWNER/REPOSITORY` or a profile's `project` setting names, else of the one whose
+  one that `--project OWNER/REPOSITORY` or a `project` setting names, else of the one whose
   checkout you are in, else of the one chosen last. `bcode machine list` shows the
   machines of all of them.
 * **Several accounts.** `init OWNER/REPOSITORY --account LOGIN` uses that sign-in of `gh` for the
@@ -26,7 +27,8 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
   in progress [moves on to a new one](../machines-plugin/README.md#machines-that-run-out-of-time) when you
   have a store for it. A machine cannot be stopped, started, extended or copied. Machines count towards
   your account's Actions minutes and its limit of jobs at once; when that is reached, a new one waits.
-* **Size** is a runner label, such as `ubuntu-24.04`, `ubuntu-24.04-arm` or `macos-15`.
+* **Size** is a runner label, such as `ubuntu-24.04`, `ubuntu-24.04-arm` or `macos-15`. Choose it with
+  `--size` or a `size` setting; the workflow's default is `ubuntu-24.04`.
 * **Connection.** Runners take no incoming connections. The workflow starts an SSH server that accepts
   only this computer's key, and [dumbpipe](https://github.com/n0-computer/dumbpipe) carries the
   encrypted SSH connection, directly or through the public relays of its makers. Both ends run the
@@ -36,5 +38,5 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
 * GitHub's terms allow Actions only for work on the software of the repository it runs in. Choose a
   repository that you work on with these machines.
 
-The key, the chosen repositories and dumbpipe are in `~/.local/share/github-machines`, which
-`bmux machine` shares.
+The key, the chosen repositories and dumbpipe are in `~/.local/share/github-machines` (in
+`$XDG_DATA_HOME/github-machines` when that is set), which `bmux machine` shares.
