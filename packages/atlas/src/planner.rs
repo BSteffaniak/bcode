@@ -113,7 +113,8 @@ pub struct PlannerInput<'a> {
     pub lookahead_s: f64,
     /// Candidate nodes, in any order.
     pub nodes: &'a [PlanNode],
-    /// The selected node, the only one that may be live.
+    /// The selected node, the only one that wants to be live. One selected before can keep its
+    /// live grant while budget remains.
     pub selected: Option<&'a NodeId>,
     /// Band thresholds.
     pub bands: &'a BandThresholds,
