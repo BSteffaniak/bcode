@@ -50,7 +50,14 @@ token, not a daemon credential; it is valid for every session, not only the one
 named by `--session`, until that `bcode web` stops. Bootstrap removes the token from
 browser history, so reloading the page cannot reconnect; run `bcode web` again.
 
-Static embedding additionally sets `backend` in the launch hash and supplies
+Static embedding serves these files from a page of your own. Its launch hash is
+`#token=TOKEN&session=UUID&backend=ORIGIN`. Start `bcode web` with a fixed `--port` and
+`--launch-token-file FILE`, which also writes the launch token to that file, readable only by you
+and replaced once the server has its port. Whoever has the token can read every session, send
+messages and approve tool calls until that `bcode web` stops, so they can run commands as you:
+give it only to a page that you trust. The file stays when `bcode web` stops, but its token no
+longer works. Use a separate file for each `bcode web` that runs at the same time, because each
+launch replaces the file it is given. The page also supplies
 trusted `globalThis.bcodeTuiConfig.allowedBackendOrigins` before bootstrap. The
 backend independently needs explicit CORS policy (repeatable
 `bcode web --allow-browser-origin ORIGIN`). A backend origin must use HTTPS

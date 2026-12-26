@@ -23,6 +23,8 @@ mod theme_check;
 mod theme_explain;
 pub use xray::xray_export_process_entry;
 
+#[cfg(feature = "web-renderer")]
+mod web_token;
 mod xray;
 mod xray_launch;
 mod xray_web;
@@ -984,6 +986,7 @@ async fn handle_cli(cli: Cli) -> Result<(), CliError> {
             tui_assets,
             session,
             allowed_browser_origins,
+            launch_token_file,
             verify_tui_assets,
         } => {
             handle_web_command(
@@ -991,7 +994,7 @@ async fn handle_cli(cli: Cli) -> Result<(), CliError> {
                 port,
                 allow_non_loopback,
                 tui_assets.as_deref(),
-                session,
+                WebLaunch::new(session, launch_token_file.as_deref()),
                 &allowed_browser_origins,
                 verify_tui_assets,
             )
@@ -1812,13 +1815,34 @@ fn resolve_web_tui_assets(
         .map_err(CliError::HyperChadRender)
 }
 
+/// What a web launch opens, and who else gets its token.
+#[cfg(feature = "web-renderer")]
+#[derive(Clone, Copy, Default)]
+struct WebLaunch<'a> {
+    session: Option<bcode_session_models::SessionId>,
+    token_file: Option<&'a std::path::Path>,
+}
+
+#[cfg(feature = "web-renderer")]
+impl<'a> WebLaunch<'a> {
+    const fn new(
+        session: Option<bcode_session_models::SessionId>,
+        token_file: Option<&'a std::path::Path>,
+    ) -> Self {
+        Self {
+            session,
+            token_file,
+        }
+    }
+}
+
 #[cfg(feature = "web-renderer")]
 async fn handle_web_command(
     bind: std::net::IpAddr,
     requested_port: Option<u16>,
     allow_non_loopback: bool,
     tui_assets: Option<&std::path::Path>,
-    session: Option<bcode_session_models::SessionId>,
+    launch: WebLaunch<'_>,
     allowed_browser_origins: &[String],
     verify_tui_assets_only: bool,
 ) -> Result<(), CliError> {
@@ -1865,6 +1889,8 @@ async fn handle_web_command(
     } else {
         builder
     };
+    let session = launch.session;
+    let token_file = launch.token_file.map(std::path::Path::to_path_buf);
     let launch_token = access_token;
     let builder = builder
         .with_actix_bind_address(bind.to_string())
@@ -1875,6 +1901,11 @@ async fn handle_web_command(
             if origin_state.clone().with_browser_origins(&browser_origins).is_err() {
                 eprintln!("Could not configure browser origin policy; launch URL withheld");
                 return;
+            }
+            // Only now is the port this server's: a launch that cannot have it leaves the token of
+            // the server that does.
+            if let Some(path) = &token_file {
+                web_token::write_or_report(path, &launch_token);
             }
             let launch_url = if launch_tui {
                 let url = bcode_hyperchad::build_tui_launch_url(address, &launch_token);
@@ -3119,6 +3150,11 @@ enum Commands {
         /// Explicit cross-origin browser read grants (repeatable exact HTTP(S) origins).
         #[arg(long = "allow-browser-origin")]
         allowed_browser_origins: Vec<String>,
+        /// Also write the launch token to this file, readable only by you, for a page hosted
+        /// elsewhere. Until this command stops, whoever has it can read every session, send messages
+        /// and approve tool calls.
+        #[arg(long, value_name = "FILE")]
+        launch_token_file: Option<std::path::PathBuf>,
     },
     Plugin {
         #[command(subcommand)]
@@ -24859,6 +24895,7 @@ mod web_command_tests {
             tui_assets,
             session,
             allowed_browser_origins,
+            launch_token_file,
             verify_tui_assets,
         }) = cli.command
         else {
@@ -24872,6 +24909,7 @@ mod web_command_tests {
         assert_eq!(tui_assets, None);
         assert_eq!(session, None);
         assert_eq!(allowed_browser_origins, Vec::<String>::new());
+        assert_eq!(launch_token_file, None);
     }
 
     #[cfg(feature = "web-renderer")]
@@ -24914,7 +24952,7 @@ mod web_command_tests {
             None,
             false,
             Some(directory.path()),
-            None,
+            WebLaunch::default(),
             &[],
             false,
         )
