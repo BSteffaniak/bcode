@@ -477,10 +477,12 @@ pub struct SessionViewSnapshot {
     pub notice: Option<SessionViewNotice>,
     /// Renderer-neutral transcript items.
     pub transcript: TranscriptViewDocument,
-    /// Renderer-neutral integrity state for active ordered text streams.
+    /// Renderer-neutral integrity state for ordered text streams, including ended ones.
     #[serde(default)]
     pub text_streams: BTreeMap<TranscriptViewItemId, TextStreamViewState>,
-    /// Active opaque contributions keyed by invocation and contribution identity.
+    /// Opaque contributions keyed by invocation and contribution identity.
+    ///
+    /// Durable ones remain after their invocation ends.
     #[serde(default)]
     pub contributions: BTreeMap<String, bcode_session_models::ToolContributionEvent>,
     /// Active renderer-neutral exchange requests keyed by invocation and exchange identity.
@@ -1614,6 +1616,9 @@ pub struct ToolInvocationView {
     /// Tool name, when known.
     pub tool_name: Option<String>,
     /// Raw JSON arguments requested by the model, when retained.
+    ///
+    /// Until the complete request has been observed, this can be an incomplete preview that does
+    /// not parse.
     pub arguments_json: Option<String>,
     /// Working directory captured for this invocation, when known.
     pub working_directory: Option<PathBuf>,
@@ -1741,7 +1746,7 @@ pub struct PermissionBatchView {
 pub struct PermissionView {
     /// Permission identifier.
     pub permission_id: String,
-    /// Session containing the checkpoint, when supplied by authoritative hydration.
+    /// Session containing the checkpoint, when known.
     #[serde(default)]
     pub session_id: Option<SessionId>,
     /// Associated provider tool call identifier.
@@ -2326,7 +2331,7 @@ pub enum InteractionViewState {
     ActionError,
     /// The request was resolved successfully.
     Resolved,
-    /// The request was cancelled or dismissed.
+    /// The request ended without a response or failure, for example cancelled or timed out.
     Cancelled,
 }
 
@@ -2361,10 +2366,12 @@ pub struct InteractionViewSummary {
     /// Human-readable action or validation detail associated with the current state.
     #[serde(default)]
     pub status_detail: Option<String>,
-    /// Whether the interaction has been durably resolved.
+    /// Whether the interaction has ended, with or without a response.
     #[serde(default)]
     pub resolved: bool,
-    /// Canonical durable resolution, when resolved.
+    /// Resolution of the tool exchange, when resolved.
+    ///
+    /// Native questions have none, even when resolved.
     #[serde(default)]
     pub resolution: Option<bcode_session_models::ToolExchangeResolution>,
 }
