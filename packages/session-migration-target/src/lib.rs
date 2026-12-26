@@ -195,6 +195,8 @@ pub trait MigrationTarget: Send {
 
     /// Replace one canonical row with its normalized current representation.
     ///
+    /// A `row` whose `sequence` matches no stored row writes nothing and is not an error.
+    ///
     /// # Errors
     ///
     /// Returns an error when the payload cannot be decoded as a current event or the write fails.
@@ -203,6 +205,7 @@ pub trait MigrationTarget: Send {
     /// Supply migration-owned authoritative current state: the context epoch and the JSON-encoded
     /// context occupancy, if any.
     ///
+    /// Call this after the last [`Self::ingest_projectors`], which may overwrite this state.
     /// Persistence may be deferred until [`Self::finalize_projectors`].
     ///
     /// # Errors
@@ -231,6 +234,9 @@ pub trait MigrationTarget: Send {
     -> Result<(), Self::Error>;
 
     /// Return strict current validation facts after finalization.
+    ///
+    /// `Ok` does not mean the projections are valid: the caller must check the returned schema
+    /// versions and checkpoints.
     ///
     /// # Errors
     ///
@@ -318,6 +324,8 @@ pub enum StorageCompatibilityError {
 ///
 /// This performs no released-format interpretation: an exact current ledger and contract are
 /// current, a clean known prefix is non-current, and unknown, dirty, or inconsistent facts fail.
+/// An older writer epoch is reported as [`StorageCompatibility::MigrationRequired`] without
+/// checking that a migration path exists for it.
 ///
 /// # Errors
 ///
