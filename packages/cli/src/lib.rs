@@ -13035,6 +13035,20 @@ fn verify_image_upload(args: &VerifyImageUploadArgs) -> Result<(), CliError> {
     }
 }
 
+/// The provider that `bcode model verify-images` and `verify-cache` probe: always the configured
+/// one, because neither command takes a provider option.
+fn configured_verification_provider(
+    selection: &bcode_config::ResolvedModelSelection,
+) -> Result<String, CliError> {
+    selection.provider_plugin_id.clone().ok_or_else(|| {
+        CliError::PluginCli(
+            "no model provider is configured; set `provider_plugin_id` under `[model]` in the \
+             Bcode configuration"
+                .to_string(),
+        )
+    })
+}
+
 async fn verify_model_images(args: &VerifyImagesArgs) -> Result<(), CliError> {
     use bcode_model_provider_runtime::image_verification::{
         ImageVerificationOptions, run_image_verification,
@@ -13043,9 +13057,7 @@ async fn verify_model_images(args: &VerifyImagesArgs) -> Result<(), CliError> {
     let config = bcode_config::load_config()?;
     let context = configured_provider_context(&config);
     let selection = config.resolved_model_selection();
-    let provider = selection.provider_plugin_id.ok_or_else(|| {
-        CliError::PluginCli("no provider configured; pass --provider".to_string())
-    })?;
+    let provider = configured_verification_provider(&selection)?;
     let mut host = load_cli_plugin_host()?;
     let candidates = verify_cache_candidates(
         &host,
@@ -13139,9 +13151,7 @@ async fn verify_model_caches(args: &VerifyCacheArgs) -> Result<(), CliError> {
     let config = bcode_config::load_config()?;
     let context = configured_provider_context(&config);
     let selection = config.resolved_model_selection();
-    let provider_plugin_id = selection.provider_plugin_id.clone().ok_or_else(|| {
-        CliError::PluginCli("no model provider is configured; pass --provider".to_string())
-    })?;
+    let provider_plugin_id = configured_verification_provider(&selection)?;
     let mut host = load_cli_plugin_host()?;
     let candidates = verify_cache_candidates(
         &host,
@@ -27143,6 +27153,34 @@ mod model_cli_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_missing_verification_provider_names_no_option_the_commands_lack() {
+        use clap::CommandFactory as _;
+
+        let message = super::configured_verification_provider(
+            &bcode_config::ResolvedModelSelection::default(),
+        )
+        .expect_err("no provider")
+        .to_string();
+        assert!(message.contains("`provider_plugin_id`"), "{message}");
+        let cli = Cli::command();
+        let model = cli.find_subcommand("model").expect("model");
+        for name in ["verify-images", "verify-cache"] {
+            let command = model.find_subcommand(name).expect(name);
+            for option in message
+                .split_whitespace()
+                .filter_map(|word| word.trim_matches(['`', '.', ',']).strip_prefix("--"))
+            {
+                assert!(
+                    command
+                        .get_arguments()
+                        .any(|argument| argument.get_long() == Some(option)),
+                    "`bcode model {name}` has no --{option}"
+                );
+            }
+        }
     }
 
     #[test]
