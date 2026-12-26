@@ -52,8 +52,8 @@ pub fn resolve_plugin_configs(
 /// [`resolve_plugin_configs`] with host-supplied plugin configuration.
 ///
 /// `overlays` (by plugin ID) are merged over each plugin's configured section,
-/// key by key. Embedded hosts use it for settings that apply only to them;
-/// nothing is persisted.
+/// key by key; those for unknown IDs are ignored. Embedded hosts use it for
+/// settings that apply only to them; nothing is persisted.
 #[must_use]
 pub fn resolve_plugin_configs_with_overlays(
     config: &bcode_config::BcodeConfig,
@@ -205,6 +205,9 @@ fn canonical_plugin_secret_id(plugin_id: &str, provider_id: &str, credential_id:
 /// Explicit references take precedence over profiles, and `[auth]`
 /// configuration over runtime bindings.
 ///
+/// An `env` reference to an unset or blank variable yields no entry, and a
+/// profile credential that cannot be read is left out without an error.
+///
 /// # Errors
 ///
 /// * An `env` or `sshenv` secret reference is missing a required field.
@@ -226,8 +229,7 @@ pub fn resolve_invocation_secrets(
 ///
 /// # Errors
 ///
-/// * The same conditions as [`resolve_invocation_secrets`].
-/// * A runtime binding references a missing profile.
+/// The same conditions as [`resolve_invocation_secrets`].
 pub fn resolve_invocation_secrets_with_runtime(
     plugin_id: &str,
     config: &bcode_config::BcodeConfig,
