@@ -4,8 +4,9 @@
 //! own instructions and a narrowed tool selection. A contributed profile can only restrict: it
 //! names a base agent whose permission policy every call is still evaluated by, and it may only
 //! remove tools from what that base agent exposes. It carries no permission rules, so an
-//! application can never grant itself permissions. A profile exists only while a connection of
-//! its application is registered; a session that selected it fails closed with
+//! application can never grant itself permissions. The policy provider may, however, apply
+//! allowances that its own policy names for a profile id. A profile exists only while a
+//! connection of its application is registered; a session that selected it fails closed with
 //! `agent_profile_unavailable` while the application is absent.
 
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,8 @@ pub enum ClientAgentProfileError {
     /// Two profiles share an id.
     #[error("agent profile id {0:?} is contributed twice")]
     DuplicateId(String),
-    /// A display name, description, base agent or instructions are empty or out of bounds.
+    /// A display name or base agent is empty, or one of them, the description or the
+    /// instructions is oversized.
     #[error(
         "agent profile {0:?} has an empty or oversized name, description, base agent or instructions"
     )]
@@ -68,7 +70,7 @@ pub enum ClientAgentProfileError {
     /// The tool selection is out of bounds or names a tool twice.
     #[error("agent profile {0:?} selects too many, duplicate, empty or oversized tool names")]
     InvalidTools(String),
-    /// A profile's base agent is itself a contributed profile.
+    /// A profile's base agent lies in the provider's own namespace.
     #[error("agent profile {0:?} must narrow a configured agent, not another contributed profile")]
     NestedBase(String),
 }

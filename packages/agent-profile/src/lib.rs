@@ -73,6 +73,8 @@ pub enum ToolPolicyOperation {
     /// Evaluate write/edit policy for owner-extracted paths.
     Write {
         paths: Vec<String>,
+        /// Selects the rules that apply: `edit` for the edit rules, any other value for the write
+        /// rules.
         category: String,
     },
     /// Literal, non-shell process execution. The executable has its own `process.<name>`
@@ -171,6 +173,8 @@ pub struct ToolPolicyAuthorizationMetadata {
 
 impl ToolPolicyAuthorizationMetadata {
     /// Return whether this operation is read-only.
+    ///
+    /// Only `Web`, `Read` and `ReadOnly` count; a `Compound` does not, whatever it contains.
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
         matches!(
@@ -366,7 +370,8 @@ pub struct ShellPolicyDiagnostic {
     /// Aggregate shell-program decision.
     pub aggregate_decision: AgentDecision,
     /// Safe literal and broadened patterns that may be persisted from a permission prompt.
-    /// Empty when the subject has no static executable identity.
+    /// Empty when the subject has no static executable identity, is a redirection, or is a
+    /// command with assignments.
     pub remember_patterns: Vec<String>,
     /// Human-readable aggregate explanation.
     pub aggregate_reason: String,
