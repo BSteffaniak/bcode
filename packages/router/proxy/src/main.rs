@@ -1,11 +1,12 @@
 //! Brouter Proxy - Lightweight forwarding proxy with observability
 //!
-//! Accepts requests from clients (pi, opencode, etc.) and forwards to any
+//! Accepts `/v1/*` requests from clients (pi, opencode, etc.) and forwards to any
 //! LLM backend (brouter, `OpenAI`, etc.) while adding trace IDs and structured logging.
 //!
 //! Configuration via environment variables:
-//! - `PROXY_PORT` - Port to listen on (default: 8581)
-//! - `PROXY_BACKEND` - Backend URL to forward to (e.g., `http://127.0.0.1:8582`)
+//! - `PROXY_PORT` - Port to listen on (default: 8581; `serve` only, `--port` overrides)
+//! - `PROXY_BACKEND` - Backend URL to forward to (default: `http://127.0.0.1:8582`;
+//!   `serve` only, `--backend` overrides)
 //! - `PROXY_MAX_REQUEST_BODY_BYTES` - Request body limit (default: 67108864; `0` disables)
 
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
@@ -58,7 +59,7 @@ enum ProxyCommand {
         #[arg(long)]
         backend: Option<String>,
     },
-    /// Builds and starts brouter plus the proxy in one multiplexed process.
+    /// Builds and starts brouter as a child process, plus the proxy, with multiplexed logs.
     Up {
         /// Path to the brouter TOML config passed to the backend.
         #[arg(long)]
@@ -69,7 +70,7 @@ enum ProxyCommand {
         /// Port for the proxy to listen on.
         #[arg(long, default_value_t = DEFAULT_PORT)]
         proxy_port: u16,
-        /// Skip the initial backend binary build step.
+        /// Skip the initial build step and start the backend with `cargo run` instead.
         #[arg(long)]
         no_build: bool,
     },
