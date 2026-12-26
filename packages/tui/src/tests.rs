@@ -1188,6 +1188,28 @@ fn multiline_paste_preserves_line_breaks_in_composer() {
 }
 
 #[test]
+fn waiting_for_a_limit_counts_down_to_the_second() {
+    let mut app = BmuxApp::new_with_history(None, &[], &[]);
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    for (left, expected) in [
+        (8, "s · "),
+        (95, "retrying in 1m "),
+        (3 * 3_600 + 90, "retrying in 3h 1m"),
+        (5 * 86_400 + 7_200, "retrying in 5d "),
+    ] {
+        app.set_activity_for_test(super::activity::ActivityState::RetryWait {
+            message: "rate or usage limit reached".to_owned(),
+            retry_at_unix: now + left,
+        });
+        let label = super::render::foreground_label(&app);
+        assert!(label.contains(expected), "{label}");
+        assert!(label.contains("rate or usage limit reached"), "{label}");
+        assert!(label.ends_with("esc to cancel"), "{label}");
+    }
+    drop(app);
+}
+
+#[test]
 fn escape_requires_double_tap_to_interrupt_without_exiting_chat() {
     let mut app = BmuxApp::new_with_history(None, &[], &[]);
     let keymap = BmuxKeyMap::from_config(&bcode_config::TuiConfig::default());

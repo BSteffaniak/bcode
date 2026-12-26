@@ -1504,7 +1504,15 @@ fn compact_key_hints(hints: &str) -> String {
         .replace("palette", "pal")
 }
 
-fn foreground_label(app: &BmuxApp) -> String {
+pub fn foreground_label(app: &BmuxApp) -> String {
+    if let Some(at_ms) = app.limit_continues_at_ms()
+        && app.daemon_connection() == DaemonConnectionState::Connected
+    {
+        return format!(
+            "usage limit reached · goes on in {} · esc to cancel",
+            format_remaining(at_ms.div_ceil(1_000))
+        );
+    }
     let mut label = activity_label(
         app.activity(),
         app.activity_elapsed(),
@@ -1573,9 +1581,9 @@ fn activity_label(
             message,
             retry_at_unix,
         } => format!(
-            "{} {message}; retrying in {} · cancel to exit",
+            "{} {message} · retrying in {} · esc to cancel",
             spinner_frame(activity_frame),
-            format_retry_remaining(*retry_at_unix)
+            format_remaining(*retry_at_unix)
         ),
         ActivityState::RunningTool { name } => active(tool_activity_label(name)),
         ActivityState::WaitingPermission { name } => active(format!(
@@ -1599,22 +1607,26 @@ fn format_activity_elapsed(elapsed: std::time::Duration) -> String {
     }
 }
 
-fn format_retry_remaining(retry_at_unix: u64) -> String {
+/// The time left until `at_unix`, to the second in the last hour.
+fn format_remaining(at_unix: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
-    let seconds = retry_at_unix.saturating_sub(now);
+    format_countdown(at_unix.saturating_sub(now))
+}
+
+fn format_countdown(seconds: u64) -> String {
     let days = seconds / 86_400;
     let hours = (seconds % 86_400) / 3_600;
-    let minutes = (seconds % 3_600).div_ceil(60);
+    let minutes = (seconds % 3_600) / 60;
     if days > 0 {
         format!("{days}d {hours}h")
     } else if hours > 0 {
         format!("{hours}h {minutes}m")
     } else if minutes > 0 {
-        format!("{minutes}m")
+        format!("{minutes}m {:02}s", seconds % 60)
     } else {
-        "less than 1m".to_owned()
+        format!("{seconds}s")
     }
 }
 
@@ -1652,7 +1664,9 @@ fn activity_line(app: &BmuxApp, theme: &TuiTheme, now: std::time::Instant) -> Li
     let verb = chrome
         .verbs
         .cycled(busy_periods)
-        .filter(|_| app.managed_execution_session().is_none());
+        .filter(|_| app.managed_execution_session().is_none())
+        // A countdown is worth more than a verb.
+        .filter(|_| !matches!(app.activity(), ActivityState::RetryWait { .. }));
     let text = verb.map_or_else(
         || {
             let label = foreground_label(app);
@@ -1708,15 +1722,19 @@ fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, t
     }
     let state = RefCell::new(app.composer_state().clone());
     let policy = composer_policy();
-    let placeholder = theme.composer.placeholder.map_or_else(
-        || {
-            app.managed_label().map_or_else(
-                || super::composer_submit::DEFAULT_PLACEHOLDER.to_owned(),
-                |label| format!("Ask {label}…"),
+    let placeholder = app
+        .limit_wait_text(&chrono::Local::now())
+        .unwrap_or_else(|| {
+            theme.composer.placeholder.map_or_else(
+                || {
+                    app.managed_label().map_or_else(
+                        || super::composer_submit::DEFAULT_PLACEHOLDER.to_owned(),
+                        |label| format!("Ask {label}…"),
+                    )
+                },
+                |placeholder| placeholder.as_str().to_owned(),
             )
-        },
-        |placeholder| placeholder.as_str().to_owned(),
-    );
+        });
     // Keyboard ownership is stable across cursor blink phases.
     let focused =
         !app.child_panel_focused() && !app.composer_submit.is_open() && !app.page_keyboard_focus();
