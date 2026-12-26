@@ -38,9 +38,7 @@ impl contract::v1::MachineProvider for GithubMachinesPlugin {
         &self,
         _cx: &Call,
     ) -> impl Future<Output = author::Result<MachineList>> + Send {
-        ready(answer(
-            self.github.list().map(|machines| MachineList { machines }),
-        ))
+        ready(answer(self.github.list()))
     }
 
     fn get(

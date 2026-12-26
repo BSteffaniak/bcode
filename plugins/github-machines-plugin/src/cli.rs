@@ -1,5 +1,5 @@
 //! `bcode github-machines`: choosing the repository that lends its runners.
-use crate::github::{Github, WORKFLOW};
+use crate::github::{Github, Saved, WORKFLOW};
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
@@ -53,23 +53,32 @@ pub fn registration() -> StaticCliRegistration {
     }
 }
 
+/// Tell which saved entries were not understood.
+fn report(saved: &Saved) {
+    for problem in saved.problems() {
+        eprintln!("{problem}");
+    }
+}
+
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
         match cli.command {
             Operation::Workflow => print!("{WORKFLOW}"),
             Operation::List => {
-                for repository in Github::default()
-                    .repositories()
-                    .map_err(|failure| failure.message)?
-                {
+                let saved = Github::default().saved();
+                let saved = saved.map_err(|failure| failure.message)?;
+                report(&saved);
+                for repository in saved.usable().map_err(|failure| failure.message)? {
                     println!("{repository}");
                 }
             }
             Operation::Forget { repository } => {
-                let usual = Github::default()
+                let github = Github::default();
+                let usual = github
                     .forget(&repository)
                     .map_err(|failure| failure.message)?;
+                report(&github.saved().map_err(|failure| failure.message)?);
                 if let Some(usual) = usual {
                     println!("New machines use {usual}, unless they name another.");
                 }
@@ -78,9 +87,11 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
                 repository,
                 account,
             } => {
-                let added = Github::default()
+                let github = Github::default();
+                let added = github
                     .init(&repository, account.as_deref())
                     .map_err(|failure| failure.message)?;
+                report(&github.saved().map_err(|failure| failure.message)?);
                 if added {
                     println!("Added .github/workflows/machine.yml to {repository}.");
                 } else {

@@ -127,6 +127,8 @@ interface machine-provider {
     record machine-list {
         /// Every machine created through the provider, in any state.
         machines: list<machine>,
+        /// Why machines may be missing from it, one line for each reason. Empty when it is whole.
+        @default problems: list<string>,
     }
 
     /// What the provider is and whether it can be used now.

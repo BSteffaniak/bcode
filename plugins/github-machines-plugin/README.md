@@ -44,5 +44,13 @@ bcode github-machines forget OWNER/REPOSITORY # its workflow and machines stay
 * GitHub's terms allow Actions only for work on the software of the repository it runs in. Choose a
   repository that you work on with these machines.
 
+A repository that cannot be asked, and a saved line that is not a repository, are reported and hide no
+other repository's machines. Such a line stays in the file `repositories` until you change it.
+
+GitHub allows an account a few thousand requests an hour. Listing the machines takes one for each
+repository, and one more for every hundred machines that were started there in the last 30 hours. Every
+listed machine that is being prepared or runs takes one or a few more. A command for a machine that was
+created on this computer asks about that one alone.
+
 The key, the chosen repositories and dumbpipe are in `~/.local/share/github-machines` (in
 `$XDG_DATA_HOME/github-machines` when that is set), which `bmux machine` shares.

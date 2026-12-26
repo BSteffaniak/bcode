@@ -37,9 +37,10 @@ impl contract::v1::MachineProvider for BoatPlugin {
         &self,
         _cx: &Call,
     ) -> impl Future<Output = author::Result<MachineList>> + Send {
-        ready(answer(
-            self.boat.list().map(|machines| MachineList { machines }),
-        ))
+        ready(answer(self.boat.list().map(|machines| MachineList {
+            machines,
+            problems: Vec::new(),
+        })))
     }
 
     fn get(

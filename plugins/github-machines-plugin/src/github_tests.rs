@@ -6,8 +6,8 @@ const GH: &str = r#"#!/bin/sh
 input=$(cat)
 echo "$* $input" >>"$0.log"
 run() {
-    printf '{"id":%s,"status":"%s","conclusion":%s,"display_title":"%s","path":"%s","html_url":"https://run/%s"}' \
-        "$1" "$2" "$3" "$4" "$5" "$1"
+    printf '{"id":%s,"status":"%s","conclusion":%s,"display_title":"%s","path":"%s","html_url":"https://run/%s","created_at":"%s"}' \
+        "$1" "$2" "$3" "$4" "$5" "$1" "$6"
 }
 ours=.github/workflows/machine.yml
 one() { run 1 queued null "machine a (60 min)" "$ours@main"; }
@@ -18,7 +18,9 @@ five() { run 5 in_progress null "machine e (60 min)" "$ours"; }
 missing() { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 [ -z "$GH_TOKEN" ] || echo "as $GH_TOKEN" >>"$0.log"
 case "$1 $2" in
-"auth token") [ "$4" = worker ] || exit 1; echo secret ;;
+"auth token")
+    [ ! -e "$0.out" ] || exit 1
+    case "$4" in "" | worker) echo secret ;; *) exit 1 ;; esac ;;
 "run download")
     while [ "$1" != --dir ]; do shift; done
     printf 'endpointabc123\n' >"$2/ticket"
@@ -32,6 +34,40 @@ case "$1 $2" in
 "api repos/me/work/actions/runs/2") two ;;
 "api repos/me/work/actions/runs/3") three ;;
 "api repos/me/work/actions/runs/4") four ;;
+"api repos/me/work/actions/runs/2/jobs") echo '{"jobs":[{"name":"machine","started_at":"2026-12-23T22:44:26Z"}]}' ;;
+"api repos/me/busy/actions/workflows/machine.yml/runs?"*)
+    # A hundred runs of today have ended. Before them, more than fit on a page still run. The
+    # rest is old. A run that started meanwhile moved one to the second page.
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    created=$now
+    case "$2" in
+    *"&page=1") first=1099 last=1000 status=completed ;;
+    *"&page=2") first=1000 last=901 status=in_progress ;;
+    *"&page=3") first=900 last=801 status=in_progress ;;
+    *) missing ;;
+    esac
+    printf '{"workflow_runs":['
+    comma=
+    while [ "$first" -ge "$last" ]; do
+        printf %s "$comma"
+        run "$first" "$status" null "machine m$first (60 min)" "$ours" "$created"
+        [ "$first" -gt 900 ] || created=2020-01-01T00:00:00Z status=completed
+        comma=, first=$((first - 1))
+    done
+    printf ']}' ;;
+"api repos/me/idle/actions/workflows/machine.yml/runs?"*)
+    # A full page, of which none can still run.
+    printf '{"workflow_runs":['
+    left=100 comma=
+    while [ "$left" -gt 0 ]; do
+        printf %s "$comma"
+        run "$left" completed null "machine m$left (60 min)" "$ours" 2020-01-01T00:00:00Z
+        comma=, left=$((left - 1))
+    done
+    printf ']}' ;;
+"api repos/me/idle/contents/"*) echo '{}' ;;
+"api repos/me/busy/actions/runs/"*/artifacts) echo '{"artifacts":[]}' ;;
+"api repos/me/busy/contents/"* | "api repos/me/new" | "api repos/me/locked") echo '{}' ;;
 "api repos/me/work/actions/runs/2/artifacts") echo '{"artifacts":[{"name":"machine"}]}' ;;
 "api repos/me/work/actions/runs/5/artifacts") echo '{"artifacts":[]}' ;;
 "api repos/me/work/actions/runs/"*/cancel) echo '{}' ;;
@@ -134,7 +170,7 @@ fn what_a_runner_cannot_do_is_refused_before_anything_starts() {
 #[test]
 fn only_machines_that_have_not_ended_are_listed() {
     let (github, directory) = fake();
-    let machines = github.list().expect("machines");
+    let machines = github.list().expect("machines").machines;
     let shown: Vec<_> = machines
         .iter()
         .map(|machine| (&*machine.name, machine.state, machine.stops_at))
@@ -143,7 +179,7 @@ fn only_machines_that_have_not_ended_are_listed() {
         shown,
         [
             ("a", MachineState::Starting, None),
-            ("b", MachineState::Running, Some(1_798_071_266)),
+            ("b", MachineState::Running, Some(1_798_069_466)),
             ("e", MachineState::Starting, None),
         ]
     );
@@ -155,7 +191,8 @@ fn only_machines_that_have_not_ended_are_listed() {
             .contains("free runner")
     );
     github.delete("gh-2").expect("deleted");
-    assert_eq!(github.list().expect("machines").len(), 2);
+    assert_eq!(github.list().expect("machines").machines.len(), 2);
+    assert_eq!(github.get("gh-2").expect_err("ending").code, NOT_FOUND);
     let asked = calls(&directory);
     let downloads = asked.iter().filter(|call| call.starts_with("run download"));
     assert_eq!(downloads.count(), 1, "a runner's address is asked for once");
@@ -249,9 +286,17 @@ fn a_repository_gets_the_workflow_only_when_it_has_none() {
     for repository in ["me", "me/", "../x", "me/a b", "me/a/b", "-x/y"] {
         assert!(github.init(repository, None).is_err(), "{repository}");
     }
-    // The chosen repository lost its workflow.
-    let problem = github.describe().problem.expect("problem");
-    assert!(problem.contains("bcode github-machines init me/new"));
+    // The chosen repository lost its workflow, which hides no other's machines.
+    let list = github.list().expect("machines");
+    assert_eq!(list.machines.len(), 3);
+    assert!(list.problems[0].contains("bcode github-machines init me/new"));
+    github.forget("me/work").expect("forgotten");
+    let failure = github.list().expect_err("nothing else is left");
+    assert!(
+        failure
+            .message
+            .contains("bcode github-machines init me/new")
+    );
 }
 
 #[test]
@@ -264,10 +309,10 @@ fn each_machine_belongs_to_one_of_several_repositories() {
     github.init("me/other", None).expect("chosen");
     github.init("me/work", None).expect("chosen again");
     assert_eq!(
-        github.repositories().expect("both"),
+        github.saved().expect("both").repositories,
         ["me/work", "me/other"]
     );
-    assert_eq!(github.list().expect("machines").len(), 4);
+    assert_eq!(github.list().expect("machines").machines.len(), 4);
     // Found by asking, as when another computer made it.
     assert_eq!(github.get("gh-7").expect("found").name, "z");
     wanted.project = Some("Me/Other".into());
@@ -348,4 +393,159 @@ fn a_missing_command_or_repository_explains_itself() {
             .expect("problem")
             .contains("github-machines init")
     );
+}
+
+#[test]
+fn every_machine_of_a_busy_repository_is_listed() {
+    let (github, directory) = fake();
+    github.init("me/busy", None).expect("chosen");
+    github.forget("me/work").expect("forgotten");
+    let before = calls(&directory).len();
+    let list = github.list().expect("machines");
+    let ids: std::collections::BTreeSet<_> =
+        list.machines.iter().map(|machine| &*machine.id).collect();
+    assert_eq!(ids.len(), 100);
+    assert_eq!(list.machines.len(), 100, "none is there twice");
+    assert!(ids.contains("gh-999") && ids.contains("gh-900"));
+    let asked = calls(&directory);
+    let pages = asked[before..]
+        .iter()
+        .filter(|call| call.contains("/runs?"));
+    assert_eq!(pages.count(), 3, "older ones cannot run any more");
+}
+
+#[test]
+fn few_requests_are_sent_to_github() {
+    let (github, directory) = fake();
+    for repository in ["me/idle", "me/other", "me/work"] {
+        github.init(repository, None).expect("chosen");
+    }
+    let created = github.create(&request(1)).expect("created");
+    let requests = |work: &dyn Fn()| {
+        let before = calls(&directory).len();
+        work();
+        let calls = calls(&directory);
+        let calls = calls[before..].iter();
+        calls.filter(|call| call.starts_with("api ")).count()
+    };
+    let describe = || assert_eq!(github.describe().problem, None);
+    assert_eq!(requests(&describe), 0);
+    let get = || {
+        describe();
+        github.get(&created.id).expect("machine");
+    };
+    assert_eq!(requests(&get), 1, "a machine that is known");
+    github.forget("me/work").expect("forgotten");
+    let list = || {
+        describe();
+        assert_eq!(github.list().expect("machines").machines.len(), 1);
+    };
+    assert_eq!(requests(&list), 2, "one for each repository");
+}
+
+#[test]
+fn a_missing_sign_in_is_told_without_asking_github() {
+    let (github, directory) = fake();
+    std::fs::write(directory.path().join("gh.out"), "").expect("signed out");
+    let info = github.describe();
+    assert!(!info.not_set_up);
+    assert!(info.problem.expect("problem").contains("gh auth login"));
+    // One account is enough.
+    std::fs::remove_file(directory.path().join("gh.out")).expect("signed in");
+    std::fs::write(
+        directory.path().join("home/accounts"),
+        "me/work nobody\nme/other worker\n",
+    )
+    .expect("accounts");
+    let problem = github.describe().problem.expect("not signed in");
+    assert!(problem.contains("nobody"));
+    std::fs::write(
+        directory.path().join("home/repositories"),
+        "me/work\nme/other\n",
+    )
+    .expect("list");
+    assert_eq!(github.describe().problem, None);
+    let calls = calls(&directory);
+    assert!(calls.iter().all(|call| !call.starts_with("api ")));
+}
+
+#[test]
+fn an_entry_that_is_not_understood_is_reported_and_kept() {
+    let (github, directory) = fake();
+    let home = directory.path().join("home");
+    let file = || std::fs::read_to_string(home.join("repositories")).expect("file");
+    std::fs::write(
+        home.join("repositories"),
+        "me/work\nhttps://x/y/z\nme/other\n",
+    )
+    .expect("list");
+    let list = github.list().expect("machines");
+    assert_eq!(list.machines.len(), 4);
+    assert_eq!(list.problems.len(), 1);
+    assert!(list.problems[0].contains("https://x/y/z"));
+    github.init("me/new", None).expect("chosen");
+    assert_eq!(file(), "me/new\nme/work\nme/other\nhttps://x/y/z\n");
+    github.forget("me/work").expect("forgotten");
+    assert_eq!(file(), "me/new\nme/other\nhttps://x/y/z\n");
+
+    // The same where the usual one is not understood, and for what is chosen for accounts.
+    std::fs::write(home.join("repository"), "odd").expect("usual");
+    std::fs::write(home.join("accounts"), "what\nMe/New worker\n").expect("accounts");
+    github.init("me/other", None).expect("chosen");
+    assert_eq!(file(), "me/other\nme/new\nodd\nhttps://x/y/z\n");
+    github.init("me/new", Some("worker")).expect("chosen");
+    let accounts = std::fs::read_to_string(home.join("accounts")).expect("accounts");
+    assert_eq!(accounts, "what\nme/new worker\n");
+    github.forget("me/new").expect("forgotten");
+    assert_eq!(github.forget("me/other").expect("last"), None);
+    assert_eq!(file(), "odd\nhttps://x/y/z\n");
+    let info = github.describe();
+    assert!(!info.not_set_up && info.problem.expect("problem").contains("odd"));
+
+    // What cannot be read is not replaced.
+    std::fs::write(home.join("repositories"), [0xff]).expect("list");
+    assert!(github.init("me/new", None).is_err());
+    assert_eq!(
+        std::fs::read(home.join("repositories")).expect("list"),
+        [0xff]
+    );
+}
+
+#[test]
+fn names_of_repositories_do_not_differ_in_case_alone() {
+    let (github, _directory) = fake();
+    github.init("me/other", None).expect("chosen");
+    std::fs::write(
+        github.home().expect("home").join("repositories"),
+        "Me/Other\nme/WORK\nme/work",
+    )
+    .expect("list");
+    let chosen = || github.saved().expect("saved").repositories;
+    assert_eq!(chosen(), ["me/other", "me/WORK"]);
+    github.init("me/work", None).expect("chosen");
+    assert_eq!(chosen(), ["me/work", "me/other"]);
+    github.forget("ME/other").expect("in use");
+    assert_eq!(chosen(), ["me/work"]);
+}
+
+#[test]
+fn an_error_names_what_was_not_found() {
+    let (github, directory) = fake();
+    let mistyped = github.init("me/wrok", None).expect_err("mistyped");
+    assert!(mistyped.message.contains("no repository me/wrok"));
+    let locked = github.init("me/locked", None).expect_err("read only");
+    assert!(locked.message.contains("`workflow` scope"));
+
+    // One that is gone cannot tell that a machine is.
+    let home = directory.path().join("home");
+    std::fs::write(home.join("repository"), "me/wrok").expect("usual");
+    for failure in [
+        github.get("gh-2").expect_err("not asked"),
+        github.delete("gh-2").expect_err("not asked"),
+        github.create(&request(1)).expect_err("not made"),
+        github.list().map(drop).expect_err("not listed"),
+    ] {
+        assert_ne!(failure.code, NOT_FOUND);
+        assert!(failure.message.contains("no repository me/wrok"));
+    }
 }

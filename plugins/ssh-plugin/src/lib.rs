@@ -53,7 +53,12 @@ impl contract::v1::MachineProvider for SshPlugin {
         &self,
         _cx: &Call,
     ) -> impl Future<Output = author::Result<MachineList>> + Send {
-        ready(self.with(|ssh, saved| ssh.list(saved).map(|machines| MachineList { machines })))
+        ready(self.with(|ssh, saved| {
+            ssh.list(saved).map(|machines| MachineList {
+                machines,
+                problems: Vec::new(),
+            })
+        }))
     }
 
     fn get(

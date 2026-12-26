@@ -28,6 +28,9 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ fromJSON(inputs.minutes) }}
     steps:
+      # The time limit counts from here, not from when the machine can be reached.
+      - name: Note the time
+        run: echo "STARTED=$(date +%s)" >>"$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -107,7 +110,7 @@ jobs:
           printf '%s\n' "$ticket" >share/ticket
           cut -d' ' -f1,2 host_key.pub >share/host_key
           id -un >share/user
-          echo $(($(date +%s) + MINUTES * 60)) >share/ends
+          echo $((STARTED + MINUTES * 60)) >share/ends
       # Nothing secret: the ticket is an address, and connecting takes the key.
       - uses: actions/upload-artifact@v7
         with:

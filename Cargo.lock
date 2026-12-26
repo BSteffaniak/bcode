@@ -2834,6 +2834,7 @@ dependencies = [
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
+ "chrono",
  "clap",
  "hex",
  "serde",
