@@ -1232,6 +1232,19 @@ impl PromptCacheMode {
     }
 }
 
+impl PromptCacheHints {
+    /// Hints that ask the provider for no prompt caching at all.
+    ///
+    /// The default hints are not this: their mode is [`PromptCacheMode::Auto`].
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            mode: PromptCacheMode::Off,
+            ..Self::default()
+        }
+    }
+}
+
 /// Empty acknowledgement response.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckResponse {}
@@ -1330,6 +1343,27 @@ impl RequestedModelFeature {
 }
 
 impl ModelTurnRequest {
+    /// Remove every cache key, hint and cache point when the cache mode is off.
+    ///
+    /// Provider adapters call this before they project a request, so that a contradictory hint
+    /// or a leftover point cannot ask for caching that the user turned off. Requests with an
+    /// enabled mode are unchanged.
+    pub fn enforce_prompt_cache_mode(&mut self) {
+        if !self.prompt_cache.mode.is_enabled() {
+            self.disable_prompt_cache();
+        }
+    }
+
+    /// Turn prompt caching off for this request and remove everything that asks for it.
+    pub fn disable_prompt_cache(&mut self) {
+        self.prompt_cache = PromptCacheHints::off();
+        for message in &mut self.messages {
+            message
+                .content
+                .retain(|block| !matches!(block, ContentBlock::CachePoint { .. }));
+        }
+    }
+
     /// Return every granular feature explicitly exercised by this request.
     ///
     /// [`PromptCacheHints::ttl_seconds`] adds no feature; only a cache point's TTL requests
@@ -2670,6 +2704,42 @@ mod tests {
         let mut from_provider = decoded;
         from_provider.models[0].visibility = ModelVisibility::Visible;
         assert!(super::ValidateContract::validate_contract(&from_provider).is_ok());
+    }
+
+    #[test]
+    fn enforcing_the_cache_mode_removes_every_cache_request_only_when_off() {
+        let request: super::ModelTurnRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "00000000-0000-0000-0000-000000000001",
+            "turn_id": "turn",
+            "model_id": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hello"},
+                {"type": "cache_point", "hint": {"ttl_seconds": 3600}}
+            ]}],
+            "prompt_cache": {
+                "mode": "aggressive",
+                "key": "session",
+                "ttl_seconds": 3600,
+                "cache_system_prompt": true,
+                "cache_tools": true
+            }
+        }))
+        .unwrap();
+
+        let mut enabled = request.clone();
+        enabled.enforce_prompt_cache_mode();
+        assert_eq!(enabled, request);
+
+        let mut off = request;
+        off.prompt_cache.mode = super::PromptCacheMode::Off;
+        off.enforce_prompt_cache_mode();
+        assert_eq!(off.prompt_cache, super::PromptCacheHints::off());
+        assert_eq!(
+            off.messages[0].content,
+            [super::ContentBlock::Text {
+                text: "hello".to_string()
+            }]
+        );
     }
 
     #[test]

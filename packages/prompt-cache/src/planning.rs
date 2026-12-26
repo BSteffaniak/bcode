@@ -56,8 +56,7 @@ pub struct PromptCachePlanInput<'a> {
 ///
 /// Any cache points already present are removed first: they are projection artifacts from an
 /// earlier round and must not accumulate. When `mode` is [`PromptCacheMode::Off`] no points are
-/// placed and the default [`PromptCacheHints`] are returned, whose `mode` is
-/// [`PromptCacheMode::Auto`], not `Off`. Conversation points are placed only when the model
+/// placed and [`PromptCacheHints::off`] is returned. Conversation points are placed only when the model
 /// advertises explicit cache points and the stable prefix up to each point is at least the model's
 /// minimum cacheable prefix; shorter prefixes would consume breakpoints without ever producing a
 /// cache hit.
@@ -73,7 +72,7 @@ pub fn plan_prompt_cache(
     }
 
     if !input.mode.is_enabled() {
-        return PromptCacheHints::default();
+        return PromptCacheHints::off();
     }
 
     let explicit_cache_points = input
@@ -201,10 +200,12 @@ fn estimated_message_tokens(message: &ModelMessage) -> u64 {
 
 /// Estimate the tokens contributed by tool definitions ahead of the conversation.
 ///
-/// An empty slice estimates as 1, not 0, so [`plan_prompt_cache`] given that value still reserves
-/// a cache point for tools.
+/// No tools estimate as 0, so that [`plan_prompt_cache`] reserves no cache point for them.
 #[must_use]
 pub fn estimated_tool_definition_tokens(tools: &[bcode_model::ToolDefinition]) -> u64 {
+    if tools.is_empty() {
+        return 0;
+    }
     serde_json::to_string(tools).map_or(u64::MAX, |serialized| {
         estimated_tokens_from_chars(serialized.chars().count())
     })
@@ -287,8 +288,35 @@ mod tests {
             &explicit_cache(Some(1)),
         );
 
-        assert_eq!(hints, PromptCacheHints::default());
+        assert_eq!(hints.mode, PromptCacheMode::Off);
+        assert_eq!(hints, PromptCacheHints::off());
         assert_eq!(cache_point_count(&messages), 0);
+    }
+
+    #[test]
+    fn a_request_without_tools_keeps_every_other_cache_point() {
+        assert_eq!(estimated_tool_definition_tokens(&[]), 0);
+        let plan_with = |tools: &[bcode_model::ToolDefinition]| {
+            let mut messages = user_messages(8);
+            let _ = plan_prompt_cache(
+                &mut messages,
+                &PromptCachePlanInput {
+                    mode: PromptCacheMode::Auto,
+                    cache_key: "key".into(),
+                    cache: &explicit_cache(Some(1)),
+                    system_prompt: Some("system"),
+                    tool_definition_tokens: estimated_tool_definition_tokens(tools),
+                },
+            );
+            cache_point_count(&messages)
+        };
+        let tool = bcode_model::ToolDefinition {
+            name: "read".into(),
+            description: "read a file".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        assert_eq!(plan_with(&[]), 3);
+        assert_eq!(plan_with(&[tool]), 2);
     }
 
     #[test]
