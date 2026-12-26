@@ -16,7 +16,7 @@ supported_account_use = true
 max_turns = 32
 ```
 
-Only set `supported_account_use` after verifying the selected account permits this usage. The current model-host admission boundary accepts one configured integration/profile at a time; multiple conflicting declarations fail closed. Do not copy this declaration alongside another integration's active model-host declaration without resolving that selection. Ordinary tool policy and user permissions still apply. The daemon reads this declaration at startup, so restart a running daemon after changing it.
+`model_profile` names a `[model.profiles.<name>]` entry that sets `model_id`; the model must support image input and strict JSON-schema output, which is only checked after the video has been downloaded and processed. Only set `supported_account_use` after verifying the selected account permits this usage. The current model-host admission boundary accepts one configured integration/profile at a time; multiple conflicting declarations fail closed. Do not copy this declaration alongside another integration's active model-host declaration without resolving that selection. Ordinary tool policy and user permissions still apply. The daemon reads this declaration at startup, so restart a running daemon after changing it.
 
 ## Operations
 
