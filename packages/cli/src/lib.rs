@@ -5515,7 +5515,9 @@ async fn handle_server_command(command: ServerCommand) -> Result<(), CliError> {
                 .ok_or_else(|| {
                     CliError::InvalidArguments("daemon registry identity unavailable".to_owned())
                 })?;
-            client.server_stop_if_idle().await?;
+            if let Err(error) = client.server_stop_if_idle().await {
+                return Err(name_stop_obstacle(&client, error).await.into());
+            }
             if wait {
                 wait_for_execution_release(&root, &record).await?;
             }
@@ -13752,7 +13754,8 @@ async fn daemon_startup_probe() -> Result<(), CliError> {
 }
 
 async fn server_status(verbose: bool) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    // It tells about the daemon as it is, also when that refuses the settings here.
+    let client = BcodeClient::default_endpoint_without_runtime_context();
     let status = client.verified_server_status().await?;
     print_server_identity(&status, verbose)?;
     println!("connected clients: {}", status.connected_client_count);
@@ -15041,6 +15044,20 @@ fn server_stop_client() -> BcodeClient {
         .with_daemon_availability(DaemonAvailability::RequireRunning)
 }
 
+/// Say which work keeps a busy daemon from the idle-only stop that it refused with `error`.
+async fn name_stop_obstacle(client: &BcodeClient, error: ClientError) -> ClientError {
+    match error {
+        ClientError::Server { code, message } if code == "daemon_busy" => {
+            let obstacle = client.idle_stop_obstacle().await.ok().flatten();
+            ClientError::Server {
+                code,
+                message: obstacle.unwrap_or(message),
+            }
+        }
+        error => error,
+    }
+}
+
 async fn server_stop(force: bool) -> Result<(), CliError> {
     let client = server_stop_client();
     if force {
@@ -15403,7 +15420,7 @@ async fn list_sessions(
     json: bool,
     origin: Option<bcode_session_models::SessionOriginFilter>,
 ) -> Result<(), CliError> {
-    let client = BcodeClient::default_endpoint();
+    let client = BcodeClient::default_endpoint_without_runtime_context();
     if all_directories {
         let mut cursor = None;
         let mut found_sessions = false;

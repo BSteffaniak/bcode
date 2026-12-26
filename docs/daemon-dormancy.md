@@ -221,6 +221,7 @@ idle.
 | A request races idle shutdown | refused with `daemon_stopping` before any effect; the client starts a daemon and sends it again |
 | The daemon crashes | Replaced with bounded attempts, then reported |
 | A request races idle shutdown and the daemon stays (blockers changed) | the refusal is retried and the same daemon answers |
+| The settings select other plugins than the daemon loaded | the next client [replaces it](daemon-lifecycle-architecture.md#changed-plugin-settings) if it is idle; otherwise it is told which sessions have work |
 | A permission prompt waits on the user | work: the daemon stays |
 | Several clients of one build | one client's work keeps the daemon; the others receive events while it is up |
 | Two builds want to own one session | the lease decides; the other follows the feed |
