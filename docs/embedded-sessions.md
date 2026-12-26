@@ -181,7 +181,9 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   `occurrence_summary` (count, sessions, first and last seen), `suspected_regression`,
   `merged_into` and recent `occurrences`, and may have the `merged` status. A connection that
   negotiated protocol 4 or earlier never receives merged items in lists, and reading one alone
-  fails with `feedback_status_unsupported`; protocol 2 now falls outside the window.
+  fails with `feedback_status_unsupported`; a request that changed one succeeds and returns it
+  as `dismissed`, and items returned alone come without the history changes those protocols
+  lack; protocol 2 now falls outside the window.
   Protocol 6 adds the `host_confirmed` tool policy for an application that confirms each call
   itself; an application must not declare it on a connection that negotiated an earlier
   version (`HOST_CONFIRMED_PROTOCOL_VERSION`). The window grew to three earlier versions with

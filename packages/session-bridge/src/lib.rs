@@ -843,7 +843,8 @@ impl BridgeClient {
     ///
     /// Returns `not_found`, `unsupported_request`, or a transport error. Below protocol 5, an
     /// item with a newer status, such as `merged`, is refused with
-    /// `feedback_status_unsupported`, as by the other methods returning a feedback item.
+    /// `feedback_status_unsupported`; the methods that change such an item return it as
+    /// `dismissed`.
     pub async fn feedback_get(
         &self,
         id: models::bcode_feedback_models::FeedbackId,
