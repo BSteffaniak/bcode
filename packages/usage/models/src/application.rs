@@ -14,7 +14,8 @@ pub struct UsageApplicationFailure {
 /// Caller-bound access to bounded, revision-fenced accounting snapshots.
 ///
 /// Reads do not collect usage, repair canonical sessions, or rebuild reporting indexes.
-/// Continuations retain the query's revision and cursor; conflicts require restarting.
+/// Continuations take the preceding report's `revision` and `next_after`; conflicts require
+/// restarting.
 pub trait UsageApplication: Sync {
     /// Query one cross-session report page within the host's selected state location.
     ///
