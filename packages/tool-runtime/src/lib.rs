@@ -111,7 +111,7 @@ pub struct ProcessExecutionRequest {
     /// Limit on how long the spawned process may run; time spent queued does not count.
     ///
     /// It does not limit output collection after the process exits on its own or is cancelled, which
-    /// a descendant holding an output pipe open can delay.
+    /// a descendant that escaped the kill and holds an output pipe open can delay.
     pub timeout: Option<Duration>,
     /// Maximum bytes retained in the result for each of stdout and stderr. Streamed
     /// [`ProcessOutputEvent`]s are not limited by it.
@@ -335,10 +335,11 @@ pub enum ToolRuntimeError {
 
 /// Managed runtime for process-backed tool executions.
 ///
-/// On Unix, timeout and cancellation send `SIGTERM` to the child's process group, followed by
-/// `SIGKILL` only if the child itself is still running 500 ms later. Dropping the future of a run
-/// kills only the child. Descendants can therefore survive. On Windows, any descendants still running
-/// when a run ends or is dropped are killed.
+/// Descendants still running when the process ends, or when the run's future is dropped, are killed,
+/// so output they hold open does not delay the result. On Unix
+/// these are the processes left in the child's process group; one that moved itself to another group
+/// survives. Timeout and cancellation first send that group `SIGTERM` and give the child 500 ms to
+/// exit.
 #[derive(Debug, Clone)]
 pub struct ToolExecutionRuntime {
     next_id: Arc<AtomicU64>,
@@ -642,6 +643,8 @@ async fn run_process_inner(
     };
     let (status, timed_out, cancelled) =
         wait_for_process(id, &mut child, request.timeout, cancel, &process_guard).await?;
+    // Ends the remaining descendants, which could hold the output pipes open.
+    drop(process_guard);
     if let Some(capture) = &capture {
         capture.emit("tool_process", "reaped", serde_json::json!({
             "execution_id": id.get(), "timed_out": timed_out, "cancelled": cancelled,
@@ -805,10 +808,35 @@ fn attach_child_process_guard(child: &Child) -> Result<ChildProcessGuard, std::i
     }
 }
 
-#[cfg(not(windows))]
+/// Kills what is left of the child's process group when dropped.
+#[cfg(unix)]
+struct ChildProcessGuard(Option<i32>);
+
+#[cfg(unix)]
+fn attach_child_process_guard(child: &Child) -> ChildProcessGuard {
+    ChildProcessGuard(child.id().and_then(|id| i32::try_from(id).ok()))
+}
+
+#[cfg(unix)]
+impl ChildProcessGuard {
+    fn signal(&self, signal: i32) {
+        if let Some(process_group_id) = self.0 {
+            let _ = send_signal_to_process_group(process_group_id, signal);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        self.signal(SIGKILL);
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 struct ChildProcessGuard;
 
-#[cfg(not(windows))]
+#[cfg(all(not(unix), not(windows)))]
 const fn attach_child_process_guard(_child: &Child) -> ChildProcessGuard {
     ChildProcessGuard
 }
@@ -816,13 +844,9 @@ const fn attach_child_process_guard(_child: &Child) -> ChildProcessGuard {
 #[cfg(unix)]
 async fn terminate_child_after_timeout(
     child: &mut Child,
-    _process_guard: &ChildProcessGuard,
+    process_guard: &ChildProcessGuard,
 ) -> Result<std::process::ExitStatus, std::io::Error> {
-    let Some(child_id) = child.id() else {
-        return child.wait().await;
-    };
-    let process_group_id = i32::try_from(child_id).unwrap_or(i32::MAX);
-    let _ = send_signal_to_process_group(process_group_id, SIGTERM);
+    process_guard.signal(SIGTERM);
     let grace_deadline = Instant::now() + Duration::from_millis(500);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -833,7 +857,7 @@ async fn terminate_child_after_timeout(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let _ = send_signal_to_process_group(process_group_id, SIGKILL);
+    process_guard.signal(SIGKILL);
     child.wait().await
 }
 
@@ -1209,6 +1233,85 @@ mod tests {
         assert_eq!(status.running, 0);
         assert_eq!(status.cancelled, 1);
         assert_eq!(status.completed, 0);
+    }
+
+    #[cfg(unix)]
+    fn stubborn_descendant(marker: &std::path::Path) -> ProcessExecutionRequest {
+        // The descendant ignores SIGTERM; the child exits on it.
+        ProcessExecutionRequest {
+            program: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "(trap '' TERM; echo up > \"$0.up\"; sleep 1; echo escaped > \"$0\") & wait"
+                    .to_owned(),
+                marker.display().to_string(),
+            ],
+            cwd: None,
+            timeout: Some(Duration::from_secs(30)),
+            max_output_bytes: 1024,
+            inherit_environment: true,
+            environment: BTreeMap::new(),
+            remove_environment: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn started(marker: &std::path::Path) {
+        while !marker.with_extension("up").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_descendant_holding_the_output_open_does_not_delay_the_result() {
+        let started = Instant::now();
+        let result = ToolExecutionRuntime::new(1)
+            .run_process(ProcessExecutionRequest {
+                program: "sh".to_owned(),
+                args: vec!["-c".to_owned(), "sleep 30 & printf done".to_owned()],
+                cwd: None,
+                timeout: None,
+                max_output_bytes: 1024,
+                inherit_environment: true,
+                environment: BTreeMap::new(),
+                remove_environment: Vec::new(),
+            })
+            .await
+            .expect("result");
+        assert_eq!(result.termination, ProcessTermination::Exited { code: 0 });
+        assert_eq!(result.stdout.bytes, b"done");
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_and_dropped_runs_leave_no_descendant() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let runtime = ToolExecutionRuntime::new(1);
+
+        let cancelled = directory.path().join("cancelled");
+        let handle = runtime.cancellation_handle();
+        let (result, ()) = tokio::join!(
+            runtime.run_process_cancellable(stubborn_descendant(&cancelled), &handle),
+            async {
+                started(&cancelled).await;
+                handle.cancel();
+            }
+        );
+        assert!(result.expect("cancelled result").cancelled);
+
+        let dropped = directory.path().join("dropped");
+        tokio::select! {
+            result = runtime.run_process(stubborn_descendant(&dropped)) => {
+                panic!("ended by itself: {result:?}")
+            }
+            () = started(&dropped) => {}
+        }
+
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(!cancelled.exists());
+        assert!(!dropped.exists());
     }
 
     #[cfg(windows)]
