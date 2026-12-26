@@ -2,17 +2,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use bcode_git::models::{BranchStatus, LineStats, StatusEntry, StatusSnapshot};
-use bcode_git::{CountTarget, GitError, Repository, StatusScope};
+use bcode_git::{CountTarget, GitError, IndexEntry, Repository, StatusScope};
 
 use crate::counts::{CountsMode, LineCounts, Modes};
-use crate::filter::IgnoreFilter;
+use crate::filter::{IgnoreFilter, leads_to};
 use crate::scan::StatusScanner;
+use crate::source::Tracked;
 
 /// Longest wait for git to finish writing a file it holds locked.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+const LOCK_WAIT: Duration = Duration::from_millis(250);
+
+/// Wait after a failed full scan; it doubles with every further one.
+const FAILURE_FIRST: Duration = Duration::from_millis(500);
+/// Longest such wait.
+const FAILURE_LONGEST: Duration = Duration::from_secs(60);
+
+/// A full scan that failed.
+struct Failure {
+    /// When to try again.
+    retry_at: Instant,
+    /// How long that is after the failure.
+    wait: Duration,
+}
 
 /// Most paths one narrowed query names; more are widened to their directories.
 const PATHS_PER_QUERY: usize = 256;
@@ -55,6 +69,8 @@ pub struct WorktreeState {
     limits: UntrackedLimits,
     pub filter: IgnoreFilter,
     pub loaded: bool,
+    /// Set while the last full scan failed, so changes may be missing.
+    failure: Option<Failure>,
     branch: BranchStatus,
     entries: BTreeMap<String, StatusEntry>,
     /// `HEAD` to worktree, for [`CountsMode::Total`].
@@ -64,9 +80,15 @@ pub struct WorktreeState {
     /// Index to worktree, for [`CountsMode::Split`].
     unstaged: BTreeMap<String, LineStats>,
     untracked: BTreeMap<String, CachedCount>,
-    /// Index fingerprints, to tell which entries an index rewrite changed.
-    index: Option<BTreeMap<String, u64>>,
-    /// Which tracked paths ignore rules match may have changed since last asked.
+    /// Index entries, to tell which an index rewrite changed.
+    index: Option<BTreeMap<String, IndexEntry>>,
+    /// Submodules checked out, by path (relative), with their git directories as change
+    /// events name them.
+    submodules: BTreeMap<PathBuf, PathBuf>,
+    /// Tracked paths that ignore rules match in a submodule (relative to it), by its path,
+    /// read when needed.
+    submodule_ignored: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// What git follows whatever ignore rules say may have changed since last asked.
     tracking_changed: bool,
     /// Paths whose status was read while the index was being replaced, so it may show an
     /// index other than the fingerprints do; checked again at the next index change.
@@ -75,6 +97,32 @@ pub struct WorktreeState {
     /// Paths whose status was measured against another `HEAD` than [`Self::head`]
     /// (everything when it holds the empty path); checked again at the next `HEAD` reading.
     head_unsettled: BTreeSet<String>,
+}
+
+/// What a change inside a submodule's git directory says about its checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmoduleChange {
+    /// Another commit may be checked out.
+    Commit,
+    /// Something was staged or unstaged.
+    Index,
+}
+
+impl SubmoduleChange {
+    /// What a change at `path`, the parts of a path in or above a git directory, says;
+    /// `None` when nothing.
+    pub fn of(path: &[&str]) -> Option<Self> {
+        match path {
+            [.., "index"] => Some(Self::Index),
+            [.., "HEAD" | "packed-refs"] if !path.contains(&"logs") => Some(Self::Commit),
+            _ if path.windows(2).any(|pair| pair == ["refs", "heads"])
+                || path.contains(&"reftable") =>
+            {
+                Some(Self::Commit)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Identity of the index file. git replaces the index by renaming a new file over it, so
@@ -115,6 +163,7 @@ impl WorktreeState {
             modes,
             limits,
             loaded: false,
+            failure: None,
             branch: BranchStatus::default(),
             entries: BTreeMap::new(),
             total: BTreeMap::new(),
@@ -122,6 +171,8 @@ impl WorktreeState {
             unstaged: BTreeMap::new(),
             untracked: BTreeMap::new(),
             index: None,
+            submodules: BTreeMap::new(),
+            submodule_ignored: BTreeMap::new(),
             tracking_changed: true,
             index_unsettled: BTreeSet::new(),
             head: None,
@@ -133,8 +184,34 @@ impl WorktreeState {
         FileStamp::of(&self.git_dir.join("index"))
     }
 
-    /// Scan everything again.
+    /// Scan everything again. After a failure [`Self::retry_at`] says when to try again.
     pub fn full(&mut self, scanner: &mut dyn StatusScanner) -> Result<(), GitError> {
+        let result = self.scan(scanner);
+        self.failure = result.is_err().then(|| {
+            let wait = self.failure.as_ref().map_or(FAILURE_FIRST, |failure| {
+                (failure.wait * 2).min(FAILURE_LONGEST)
+            });
+            Failure {
+                retry_at: Instant::now() + wait,
+                wait,
+            }
+        });
+        result
+    }
+
+    /// When to scan again after a failed full scan; `None` when the last one worked.
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.failure.as_ref().map(|failure| failure.retry_at)
+    }
+
+    /// Try again now what failed.
+    pub fn retry_now(&mut self) {
+        if let Some(failure) = &mut self.failure {
+            failure.retry_at = Instant::now();
+        }
+    }
+
+    fn scan(&mut self, scanner: &mut dyn StatusScanner) -> Result<(), GitError> {
         let repo = &self.repo;
         let modes = self.modes;
         // Readings that tell what changed later are taken before the status they stand for,
@@ -146,7 +223,7 @@ impl WorktreeState {
         let stamp = self.index_stamp();
         let (index, head) = std::thread::scope(|scope| {
             let head = scope.spawn(|| repo.rev_parse("HEAD").ok());
-            let index = repo.index_fingerprints(None).ok();
+            let index = repo.index_entries(None).ok();
             (index, head.join().ok().flatten())
         });
         let (status, total, staged, unstaged) = std::thread::scope(|scope| {
@@ -180,7 +257,7 @@ impl WorktreeState {
             index
         } else if scanner.rewrites_index() {
             // The scan's own write keeps the entries; another command's changes them.
-            repo.index_fingerprints(None)
+            repo.index_entries(None)
                 .ok()
                 .filter(|after| index.as_ref() == Some(after))
         } else {
@@ -188,6 +265,8 @@ impl WorktreeState {
         };
         self.loaded = true;
         self.index = index;
+        self.submodule_ignored.clear();
+        self.find_submodules();
         self.index_unsettled.clear();
         // The status names the `HEAD` it measured against; another than the one read
         // before means `HEAD` moved meanwhile, and may move back before it is read again.
@@ -213,7 +292,12 @@ impl WorktreeState {
     /// Check `paths` (relative; directories cover everything beneath) again. Returns
     /// `false` when they are too widespread to narrow and need a full scan instead.
     pub fn verify(&mut self, paths: &BTreeSet<String>) -> Result<bool, GitError> {
-        let Some(mut paths) = narrow(paths) else {
+        // Asked about a path inside a submodule, git answers nothing.
+        let paths = paths
+            .iter()
+            .map(|path| self.submodule_of(path).unwrap_or(path).to_owned())
+            .collect();
+        let Some(mut paths) = narrow(&paths) else {
             return Ok(false);
         };
         // Renames pair two paths; check both sides so the pair is seen again.
@@ -232,10 +316,17 @@ impl WorktreeState {
         // As in a full scan, the index reading for these paths comes first. `HEAD` is left
         // alone: only a reading of how it moved may advance it, so no move goes unchecked.
         let stamp = self.index_stamp();
+        let mut submodules_changed = false;
         if self.index.is_some() {
-            let fresh = self.repo.index_fingerprints(Some(&list))?;
+            let fresh = self.repo.index_entries(Some(&list))?;
             if let Some(index) = &mut self.index {
                 let known = index.len();
+                // One may be checked out only now, of which its directory alone may tell.
+                submodules_changed = fresh.values().any(|entry| entry.submodule)
+                    || self
+                        .submodules
+                        .keys()
+                        .any(|path| covers(&paths, &path.to_string_lossy()));
                 index.retain(|path, _| !covers(&paths, path) || fresh.contains_key(path));
                 let removed = known != index.len();
                 let kept = index.len();
@@ -244,6 +335,9 @@ impl WorktreeState {
                     self.tracking_changed = true;
                 }
             }
+        }
+        if submodules_changed {
+            self.find_submodules();
         }
         let status = self.repo.status_scoped(StatusScope::Paths(&list))?;
         if status.branch.oid != self.head {
@@ -289,7 +383,7 @@ impl WorktreeState {
     /// Paths whose index entries changed since last seen; `None` without an earlier
     /// reading to compare with.
     pub fn index_changes(&mut self) -> Result<Option<BTreeSet<String>>, GitError> {
-        let current = self.repo.index_fingerprints(None)?;
+        let current = self.repo.index_entries(None)?;
         let unsettled = std::mem::take(&mut self.index_unsettled);
         let Some(previous) = self.index.replace(current) else {
             return Ok(None);
@@ -310,12 +404,138 @@ impl WorktreeState {
                 .cloned(),
         );
         changed.extend(unsettled);
+        if !changed.is_empty() {
+            self.find_submodules();
+        }
         Ok(Some(changed))
     }
 
-    /// Whether git follows something at, beneath or above `path` (relative; above it only a
-    /// submodule can be), as far as is known: while what the index holds is unknown,
-    /// everything counts as tracked.
+    /// The submodule `path` (relative) is inside of, the outermost one, as far as the index is
+    /// known.
+    pub fn submodule_of<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let index = self.index.as_ref()?;
+        path.match_indices('/')
+            .map(|(end, _)| &path[..end])
+            .find(|ancestor| index.get(*ancestor).is_some_and(|entry| entry.submodule))
+    }
+
+    /// Find the git directories of the submodules in the index that are checked out.
+    fn find_submodules(&mut self) {
+        let found: BTreeMap<PathBuf, PathBuf> = self
+            .index
+            .iter()
+            .flatten()
+            .filter(|(_, entry)| entry.submodule)
+            .filter_map(|(path, _)| {
+                let git_dir = nested_git_dir(&self.root.join(path))?;
+                Some((PathBuf::from(path), git_dir))
+            })
+            .collect();
+        if found != self.submodules {
+            self.filter.set_submodules(&found);
+            self.submodule_ignored
+                .retain(|path, _| self.submodules.get(path) == found.get(path));
+            self.submodules = found;
+            self.tracking_changed = true;
+        }
+    }
+
+    /// The submodules whose git directories hold one of `changed`, or are inside one.
+    pub fn submodules_at(&mut self, changed: &BTreeSet<PathBuf>) -> Vec<String> {
+        let known = |path: &PathBuf| self.submodules.values().any(|dir| path.starts_with(dir));
+        if !changed.iter().all(known) {
+            // Checked out only now, or being so: its own events come in any order.
+            self.find_submodules();
+        }
+        let at: Vec<PathBuf> = self
+            .submodules
+            .iter()
+            .filter(|(_, git_dir)| {
+                changed
+                    .iter()
+                    .any(|path| path.starts_with(git_dir) || git_dir.starts_with(path))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &at {
+            self.submodule_changed(path);
+        }
+        at.iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// What a submodule tracks, or ignores, may have changed.
+    fn submodule_changed(&mut self, submodule: &Path) {
+        self.submodule_ignored.remove(submodule);
+        self.tracking_changed = true;
+    }
+
+    /// Whether a change at `relative`, inside `submodule`, may change what git says of the
+    /// submodule: then whether another commit may be checked out in it, else `None`.
+    pub fn concerns_submodule(
+        &mut self,
+        submodule: &str,
+        relative: &Path,
+        is_dir: bool,
+    ) -> Option<bool> {
+        let submodule = Path::new(submodule);
+        let inside = relative.strip_prefix(submodule).ok()?;
+        let names: Vec<_> = inside.iter().map(|part| part.to_string_lossy()).collect();
+        if let Some(at) = names.iter().position(|name| name == ".git") {
+            let mut names: Vec<&str> = names[at + 1..].iter().map(AsRef::as_ref).collect();
+            if names.is_empty() {
+                // Checked out only now, or no longer.
+                self.find_submodules();
+                self.submodule_changed(submodule);
+                return Some(true);
+            }
+            // As in `Engine::route`: the lock may be all that is named.
+            if let Some(last) = names.last_mut() {
+                *last = last.strip_suffix(".lock").unwrap_or(last);
+            }
+            let change = SubmoduleChange::of(&names)?;
+            self.submodule_changed(submodule);
+            return Some(change == SubmoduleChange::Commit);
+        }
+        if relative
+            .file_name()
+            .is_some_and(|name| name == ".gitignore")
+        {
+            self.ignore_rules_changed();
+            return Some(false);
+        }
+        if !self.filter.is_ignored(relative, is_dir) {
+            return Some(false);
+        }
+        // Read only now: most repositories have nothing ignored inside a submodule.
+        let tracked = self
+            .ignored_in_submodule(submodule)
+            .is_none_or(|tracked| leads_to(tracked, inside));
+        tracked.then_some(false)
+    }
+
+    /// Tracked paths that ignore rules match in `submodule`, relative to it; `None` when they
+    /// cannot be read.
+    fn ignored_in_submodule(&mut self, submodule: &Path) -> Option<&BTreeSet<PathBuf>> {
+        if !self.submodule_ignored.contains_key(submodule) {
+            // Not checked out, git would answer for the repository around it.
+            self.submodules.get(submodule)?;
+            let paths = self
+                .repo
+                .ignored_index_paths(Some(&submodule.to_string_lossy()))
+                .ok()?;
+            self.submodule_ignored.insert(
+                submodule.to_owned(),
+                paths.into_iter().map(PathBuf::from).collect(),
+            );
+        }
+        self.submodule_ignored.get(submodule)
+    }
+
+    /// Whether git follows something at or beneath `path` (relative, not inside a submodule),
+    /// as far as is known: while what the index holds is unknown, everything counts as
+    /// tracked.
     pub fn tracks(&self, path: &str) -> bool {
         let Some(index) = &self.index else {
             return true;
@@ -328,29 +548,37 @@ impl WorktreeState {
             .range(beneath.clone()..)
             .next()
             .is_some_and(|(first, _)| first.starts_with(&beneath))
-            || path
-                .match_indices('/')
-                .any(|(end, _)| index.contains_key(&path[..end]))
     }
 
     /// Ignore rules changed: load them again when next needed.
     pub fn ignore_rules_changed(&mut self) {
         self.filter.reset();
+        self.submodule_ignored.clear();
         self.tracking_changed = true;
     }
 
-    /// Tracked paths that ignore rules match, when they may have changed since last asked;
-    /// `None` otherwise.
+    /// What git follows whatever ignore rules say, when that may have changed since last
+    /// asked; `None` otherwise.
     ///
     /// # Errors
     /// * [`GitError`] when git fails; asking again then tries again.
-    pub fn take_ignored_tracked(&mut self) -> Result<Option<BTreeSet<PathBuf>>, GitError> {
+    pub fn take_tracked(&mut self) -> Result<Option<Tracked>, GitError> {
         if !self.tracking_changed {
             return Ok(None);
         }
-        let paths = self.repo.ignored_index_paths()?;
+        let paths = self.repo.ignored_index_paths(None)?;
         self.tracking_changed = false;
-        Ok(Some(paths.into_iter().map(PathBuf::from).collect()))
+        let mut ignored: BTreeSet<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let submodules = self.submodules.clone();
+        for submodule in submodules.keys() {
+            if let Some(inside) = self.ignored_in_submodule(submodule) {
+                ignored.extend(inside.iter().map(|path| submodule.join(path)));
+            }
+        }
+        Ok(Some(Tracked {
+            ignored,
+            submodules,
+        }))
     }
 
     /// How `HEAD` moved since last seen.
@@ -380,9 +608,35 @@ impl WorktreeState {
     /// worktree's git directory, so a write in progress is read once finished.
     pub fn await_unlocked(&self, file: &str) {
         let lock = self.git_dir.join(format!("{file}.lock"));
-        let deadline = std::time::Instant::now() + LOCK_WAIT;
-        while lock.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let deadline = Instant::now() + LOCK_WAIT;
+        while lock.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait briefly (at most [`LOCK_WAIT`]) while git makes the git directory of a submodule:
+    /// until that is whole, `git status` fails for the entire worktree.
+    pub fn await_submodules(&self) {
+        let submodules: Vec<PathBuf> = self
+            .index
+            .iter()
+            .flatten()
+            .filter(|(_, entry)| entry.submodule)
+            .map(|(path, _)| self.root.join(path))
+            .collect();
+        let half_made = || {
+            submodules.iter().any(|root| {
+                root.join(".git").exists()
+                    && nested_git_dir(root).is_none_or(|git_dir| {
+                        ["HEAD", "objects", "refs"]
+                            .iter()
+                            .any(|name| !git_dir.join(name).exists())
+                    })
+            })
+        };
+        let deadline = Instant::now() + LOCK_WAIT;
+        while half_made() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -516,6 +770,17 @@ impl WorktreeState {
 /// be resolved.
 pub fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The git directory of the repository checked out at `root`, if there is one.
+fn nested_git_dir(root: &Path) -> Option<PathBuf> {
+    let link = root.join(".git");
+    if link.is_dir() {
+        return Some(canonical(&link));
+    }
+    let content = std::fs::read_to_string(link).ok()?;
+    let git_dir = root.join(content.strip_prefix("gitdir:")?.trim());
+    git_dir.is_dir().then(|| canonical(&git_dir))
 }
 
 /// Whether `path` is one of `paths` or beneath one of them. The empty path covers all.

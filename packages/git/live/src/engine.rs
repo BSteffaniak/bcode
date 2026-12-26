@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use bcode_git::models::{LineStats, StatusSnapshot};
 use bcode_git::{CommandLog, Repository};
@@ -10,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::counts::{CountsMode, LineCounts, Modes};
 use crate::scan::{ScannerKind, StatusScanner, scanner};
-use crate::source::{WatchHealth, WatchKind, WatchTarget};
-use crate::worktree::{HeadMove, UntrackedLimits, WorktreeState, canonical};
+use crate::source::{Tracked, WatchHealth, WatchKind, WatchTarget, wants_git_dir};
+use crate::worktree::{HeadMove, SubmoduleChange, UntrackedLimits, WorktreeState, canonical};
 
 /// Untracked files counted in a worktree a client shows.
 const SHOWN_UNTRACKED: UntrackedLimits = UntrackedLimits {
@@ -191,6 +192,8 @@ pub struct Pending {
     full_roots: BTreeSet<PathBuf>,
     paths: BTreeMap<PathBuf, BTreeSet<String>>,
     ignore_dirs: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Changed paths in the git directories of submodules, by worktree root.
+    modules: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     index: BTreeSet<PathBuf>,
     heads: BTreeSet<PathBuf>,
     /// Local branches moved: check every `HEAD`.
@@ -209,6 +212,7 @@ impl Pending {
             && self.full_roots.is_empty()
             && self.paths.is_empty()
             && self.ignore_dirs.is_empty()
+            && self.modules.is_empty()
             && self.index.is_empty()
             && self.heads.is_empty()
             && !self.refs
@@ -336,17 +340,17 @@ impl Engine {
         std::mem::take(&mut self.watch_changes)
     }
 
-    /// Tracked paths that ignore rules match (relative), of each scanned worktree where they
-    /// may have changed since last asked, by its root; and failures to read them. Reading them
+    /// What git follows whatever ignore rules say, of each scanned worktree where that may
+    /// have changed since last asked, by its root; and failures to read it. Reading it
     /// matches every index entry against the rules, so only ask for a source that needs them.
-    pub fn take_ignored_tracked(&mut self) -> (BTreeMap<PathBuf, BTreeSet<PathBuf>>, Vec<String>) {
+    pub fn take_tracked(&mut self) -> (BTreeMap<PathBuf, Tracked>, Vec<String>) {
         let mut tracked = BTreeMap::new();
         let mut errors = Vec::new();
         for (root, worktree) in &mut self.worktrees {
             if !worktree.loaded {
                 continue;
             }
-            match worktree.take_ignored_tracked() {
+            match worktree.take_tracked() {
                 Ok(Some(paths)) => {
                     tracked.insert(root.clone(), paths);
                 }
@@ -440,6 +444,18 @@ impl Engine {
             .collect::<Vec<_>>()
             .join("/");
         let name = relative.file_name().unwrap_or_default();
+        if let Some(submodule) = worktree.submodule_of(&text).map(str::to_owned) {
+            // Git tells of a submodule as a whole, never of paths inside.
+            if let Some(moved) = worktree.concerns_submodule(&submodule, relative, path.is_dir()) {
+                pending.metadata |= moved;
+                pending
+                    .paths
+                    .entry(root.clone())
+                    .or_default()
+                    .insert(submodule);
+            }
+            return;
+        }
         if name == ".gitignore" {
             let parent = text
                 .rsplit_once('/')
@@ -469,7 +485,7 @@ impl Engine {
             ["worktrees", name, rest @ ..] => {
                 let git_dir = self.common_dir.join("worktrees").join(name);
                 if let Some(root) = self.root_of_git_dir(&git_dir) {
-                    route_own(&root, rest, pending);
+                    route_own(&root, &git_dir, rest, pending);
                 } else if matches!(rest, ["gitdir" | "commondir" | "HEAD"]) {
                     // A worktree being added.
                     pending.worktree_list = true;
@@ -484,10 +500,7 @@ impl Engine {
                 pending.remote = true;
                 pending.metadata = true;
             }
-            ["refs" | "modules", ..]
-            | ["config"]
-            | ["logs", "refs"]
-            | ["logs", "refs", "stash"] => {
+            ["refs", ..] | ["config"] | ["logs", "refs"] | ["logs", "refs", "stash"] => {
                 pending.metadata = true;
             }
             ["info", "exclude"] => {
@@ -502,7 +515,7 @@ impl Engine {
             [] | ["objects" | "logs" | "hooks" | "lfs" | "info", ..] => {}
             rest => {
                 if let Some(root) = self.root_of_git_dir(&self.common_dir) {
-                    route_own(&root, rest, pending);
+                    route_own(&root, &self.common_dir, rest, pending);
                 } else if matches!(rest, ["HEAD" | "index"]) {
                     pending.metadata = true;
                 }
@@ -577,7 +590,10 @@ impl Engine {
         self.owed.extend(
             self.worktrees
                 .iter()
-                .filter(|(root, worktree)| !worktree.loaded && !shown.contains(*root))
+                .filter(|(root, worktree)| {
+                    // One that failed is scanned again when that is due.
+                    !worktree.loaded && worktree.retry_at().is_none() && !shown.contains(*root)
+                })
                 .map(|(root, _)| root.clone()),
         );
     }
@@ -598,6 +614,9 @@ impl Engine {
             .collect();
         let roots: Vec<PathBuf> = self.worktrees.keys().cloned().collect();
         for root in roots {
+            if self.waits(&root, &pending) {
+                continue;
+            }
             if !shown.contains(&root) && self.needs_full(&root, &pending) {
                 self.owed.insert(root);
                 continue;
@@ -668,9 +687,40 @@ impl Engine {
             || self
                 .worktrees
                 .get(root)
-                .is_some_and(|worktree| !worktree.loaded)
+                .is_some_and(|worktree| !worktree.loaded || worktree.retry_at().is_some())
     }
 
+    /// Whether git failed for `root` and it is too early to try again. Nothing `pending` says
+    /// is lost, as everything is scanned then; only a request for that comes first.
+    fn waits(&self, root: &PathBuf, pending: &Pending) -> bool {
+        !pending.full
+            && !pending.full_roots.contains(root)
+            && self
+                .worktrees
+                .get(root)
+                .is_some_and(|worktree| worktree.retry_at().is_some_and(|at| at > Instant::now()))
+    }
+
+    /// When the next worktree git failed for is due to be scanned again.
+    #[must_use]
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.worktrees
+            .values()
+            .filter_map(WorktreeState::retry_at)
+            .min()
+    }
+
+    /// Have the next round scan every worktree git failed for, whether due or not.
+    pub fn retry_now(&mut self) {
+        for worktree in self.worktrees.values_mut() {
+            worktree.retry_now();
+        }
+    }
+
+    /// Carry out `pending` for the worktree at `root`. A failed query takes the changes it was
+    /// for with it, so everything is scanned again: at once, as git also fails while another
+    /// command is halfway (checking out a submodule), and if that fails too, after a while
+    /// (see [`Self::retry_at`]).
     fn apply_to(
         &mut self,
         root: &PathBuf,
@@ -680,12 +730,22 @@ impl Engine {
         let Some(worktree) = self.worktrees.get_mut(root) else {
             return Ok(());
         };
-        let narrowed = !needs_full && narrowed(worktree, root, pending, &mut self.stats)?;
-        if !narrowed {
+        let failing = worktree.retry_at().is_some();
+        let mut done = if needs_full {
+            Ok(false)
+        } else {
+            narrowed(worktree, root, pending, &mut self.stats)
+        };
+        if matches!(done, Ok(false)) {
             self.stats.full_scans += 1;
-            worktree.full(self.scanner.as_mut())?;
+            done = worktree.full(self.scanner.as_mut()).map(|()| true);
         }
-        Ok(())
+        if done.is_err() && !failing {
+            worktree.await_submodules();
+            self.stats.full_scans += 1;
+            done = worktree.full(self.scanner.as_mut()).map(|()| true);
+        }
+        done.map(|_| ())
     }
 
     /// Largest number of other worktrees any interest wants measured; `None` when none do.
@@ -801,6 +861,9 @@ fn narrowed(
             None => return Ok(false),
         }
     }
+    if let Some(changed) = pending.modules.remove(root) {
+        paths.extend(worktree.submodules_at(&changed));
+    }
     let mut header = pending.remote;
     if pending.check || pending.refs || pending.heads.contains(root) {
         header = true;
@@ -825,8 +888,25 @@ fn narrowed(
 }
 
 /// Route a change inside one worktree's own git directory.
-fn route_own(root: &Path, parts: &[&str], pending: &mut Pending) {
+fn route_own(root: &Path, git_dir: &Path, parts: &[&str], pending: &mut Pending) {
     match parts {
+        ["modules", inside @ ..] => {
+            let relative: PathBuf = parts.iter().collect();
+            let path = git_dir.join(&relative);
+            // A directory is named when its watch started late: anything in it may be new.
+            let change = SubmoduleChange::of(inside).or_else(|| {
+                (path.is_dir() && wants_git_dir(git_dir, &relative))
+                    .then_some(SubmoduleChange::Commit)
+            });
+            if let Some(change) = change {
+                pending.metadata |= change == SubmoduleChange::Commit;
+                pending
+                    .modules
+                    .entry(root.to_owned())
+                    .or_default()
+                    .insert(path);
+            }
+        }
         ["index"] => {
             pending.index.insert(root.to_owned());
         }

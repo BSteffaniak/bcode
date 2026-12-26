@@ -232,6 +232,20 @@ pub struct StatusEntry {
     pub worktree: ChangeKind,
     /// Whether the path is a submodule.
     pub submodule: bool,
+    /// What changed in the submodule; nothing for other paths.
+    #[serde(default)]
+    pub submodule_changes: SubmoduleChanges,
+}
+
+/// How a submodule's checkout differs from what the index records of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmoduleChanges {
+    /// Another commit is checked out.
+    pub commit: bool,
+    /// Tracked files in it changed.
+    pub modified: bool,
+    /// It has untracked files.
+    pub untracked: bool,
 }
 
 impl StatusEntry {
@@ -923,6 +937,7 @@ mod tests {
             index: ChangeKind::Modified,
             worktree: ChangeKind::Unmodified,
             submodule: false,
+            submodule_changes: SubmoduleChanges::default(),
         };
         assert_eq!(entry.short_code(), "M ");
         assert!(entry.has_staged());

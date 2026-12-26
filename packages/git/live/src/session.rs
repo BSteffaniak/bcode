@@ -186,7 +186,12 @@ impl Loop {
 
     fn run(mut self, inputs: &mpsc::Receiver<Input>) {
         loop {
-            let expiry = self.retained.values().map(|(_, until)| *until).min();
+            let expiry = self
+                .retained
+                .values()
+                .map(|(_, until)| *until)
+                .chain(self.engine.retry_at())
+                .min();
             let first = match expiry {
                 Some(until) => {
                     match inputs.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -211,7 +216,8 @@ impl Loop {
             let before = self.retained.len();
             self.retained.retain(|_, (_, until)| *until > now);
             round.interests |= self.retained.len() != before;
-            if !woken && !round.interests {
+            let due = self.engine.retry_at().is_some_and(|at| at <= now);
+            if !woken && !round.interests && !due {
                 continue;
             }
             let started = Instant::now();
@@ -295,6 +301,8 @@ impl Loop {
 
     fn work(&mut self, mut round: Round) {
         if round.interests {
+            // Whoever is new does not wait for what failed before.
+            self.engine.retry_now();
             let mut interests: Vec<Interest> = self
                 .clients
                 .values()
@@ -358,15 +366,15 @@ impl Loop {
         }
     }
 
-    /// Have the source follow what git tracks where it is ignored. Reading that takes a while
+    /// Have the source follow what git does where that is ignored. Reading that takes a while
     /// in a large repository, so clients are told what is known first.
     fn track(&mut self) {
         let Some(source) = self.source.as_mut().filter(|source| source.prunes()) else {
             return;
         };
-        let (tracked, errors) = self.engine.take_ignored_tracked();
-        for (root, paths) in tracked {
-            source.track(&root, &paths);
+        let (tracked, errors) = self.engine.take_tracked();
+        for (root, tracked) in tracked {
+            source.track(&root, &tracked);
         }
         if !errors.is_empty() {
             self.report(&Applied {
@@ -468,6 +476,7 @@ impl InlineSession {
             }
             other => pending.request(other),
         }
+        self.engine.retry_now();
         let mut applied = self.engine.apply(pending);
         if self.engine.owes_scans() {
             applied.errors.extend(self.engine.scan_owed().errors);

@@ -4,7 +4,8 @@
 //! file, an excludes file configured only in the repository), a path is kept, never
 //! dropped, so the filter can cost work but not correctness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use ignore::Match;
@@ -25,6 +26,18 @@ pub struct IgnoreFilter {
     directories: BTreeMap<PathBuf, Option<Gitignore>>,
     /// Whether each directory asked about is ignored (relative).
     ignored: BTreeMap<PathBuf, bool>,
+    /// Rules of the submodules checked out in it, by path (relative): git goes by theirs
+    /// alone inside them.
+    submodules: BTreeMap<PathBuf, Self>,
+}
+
+/// Whether one of `paths` is at or beneath `path`.
+pub fn leads_to(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    // Paths sort by component, so what is beneath a directory follows it directly.
+    paths
+        .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+        .next()
+        .is_some_and(|found| found.starts_with(path))
 }
 
 impl IgnoreFilter {
@@ -38,7 +51,19 @@ impl IgnoreFilter {
             exclude,
             directories: BTreeMap::new(),
             ignored: BTreeMap::new(),
+            submodules: BTreeMap::new(),
         }
+    }
+
+    /// Go by the rules of these submodules inside them: paths (relative) and git directories.
+    pub fn set_submodules(&mut self, submodules: &BTreeMap<PathBuf, PathBuf>) {
+        self.submodules = submodules
+            .iter()
+            .map(|(path, git_dir)| {
+                let rules = Self::new(&self.root.join(path), git_dir);
+                (path.clone(), rules)
+            })
+            .collect();
     }
 
     /// Forget every loaded rule, after an ignore file changed.
@@ -46,11 +71,23 @@ impl IgnoreFilter {
         self.base = base_rules(&self.root, &self.exclude);
         self.directories.clear();
         self.ignored.clear();
+        for submodule in self.submodules.values_mut() {
+            submodule.reset();
+        }
     }
 
     /// Whether git ignores `relative` (a path under the root). A path inside an ignored
     /// directory is ignored whatever deeper rules say, as in git.
     pub fn is_ignored(&mut self, relative: &Path, is_dir: bool) -> bool {
+        if !self.submodules.is_empty() {
+            for ancestor in relative.ancestors().skip(1) {
+                if let Some(submodule) = self.submodules.get_mut(ancestor)
+                    && let Ok(inside) = relative.strip_prefix(ancestor)
+                {
+                    return submodule.is_ignored(inside, is_dir);
+                }
+            }
+        }
         let mut ancestors: Vec<&Path> = relative
             .ancestors()
             .skip(1)

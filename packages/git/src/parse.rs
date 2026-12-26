@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use bcode_git_models::{
     Branch, BranchStatus, ChangeKind, ChangedFile, Commit, ConflictKind, DiffFileStatus, LineStats,
     Progress, ReflogEntry, Remote, RemoteBranch, StashEntry, StatusEntry, StatusEntryKind,
-    StatusSnapshot, Submodule, SubmoduleState, Tag, Worktree,
+    StatusSnapshot, Submodule, SubmoduleChanges, SubmoduleState, Tag, Worktree,
 };
 
 use crate::GitError;
@@ -73,6 +73,7 @@ pub fn parse_status(output: &str) -> Result<StatusSnapshot, GitError> {
                 index: ChangeKind::Unmodified,
                 worktree: ChangeKind::Unmodified,
                 submodule: false,
+                submodule_changes: SubmoduleChanges::default(),
             },
             _ => return Err(invalid()),
         };
@@ -123,6 +124,11 @@ fn tracked_entry(
         index,
         worktree,
         submodule: sub.starts_with('S'),
+        submodule_changes: SubmoduleChanges {
+            commit: sub.contains('C'),
+            modified: sub.contains('M'),
+            untracked: sub.contains('U'),
+        },
     }
 }
 
