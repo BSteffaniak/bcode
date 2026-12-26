@@ -125,7 +125,9 @@ more usage than Standard. Resource allowances remain explicit: CLI callers can s
 `--detailed-max-model-calls`, `--detailed-max-source-windows`, and
 `--detailed-max-repair-rounds`, `--detailed-max-concurrent-requests`, and
 `--detailed-max-in-flight-bytes`; library callers configure `EngineOptions::detailed`
-and `EngineOptions::inspection`. Model calls and source windows are unlimited by default. Exhausted allowances fail rather than quietly producing
+and `EngineOptions::inspection`. Model calls and source windows are unlimited by default.
+The model-call allowance does not count participant, chapter layout and external illustration
+requests. Exhausted allowances fail rather than quietly producing
 a shorter Standard document. Model adapters without typed analysis support fail explicitly.
 
 Independent passage requests execute in bounded waves (default three),
