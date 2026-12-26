@@ -63,6 +63,8 @@ bcode auth pool reset-cooldown openai openai
 bcode auth pool reset-cooldown openai
 ```
 
+The command fails if the change could not be saved, for example because another process holds the state. A damaged state file is kept next to the new one as `auth-pool-state.damaged-<time>-<n>.json`, and state starts empty.
+
 List profiles:
 
 ```sh

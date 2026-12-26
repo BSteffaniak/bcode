@@ -26,6 +26,7 @@ sshenv_vault               = { workspace = true, features = ["app-vault"] }
 switchy_fs                 = { workspace = true, features = ["std"] }
 tempfile                   = { workspace = true }
 thiserror                  = { workspace = true }
+tracing                    = { workspace = true }
 zeroize                    = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

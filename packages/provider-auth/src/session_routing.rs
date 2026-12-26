@@ -67,7 +67,7 @@ pub fn record_auth_failure(session: &str, context: &ProviderRequestContext) {
     let observed_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
-    crate::auth_pool_state::mutate_state(|state| {
+    crate::auth_pool_state::observe_state(|state| {
         record_failure(state, key, credential_revision, observed_at_unix);
     });
 }

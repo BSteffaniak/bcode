@@ -1,17 +1,20 @@
 //! Shared auth-pool runtime state.
 //!
-//! The `mark_*`, `record_*`, `clear_*` and [`reset_cooldowns`] functions are best-effort: a change
-//! is silently not saved if another process holds the state lock or the file cannot be written.
-//! `reset_cooldowns` still returns its count then.
+//! The `mark_*`, `record_*` and `clear_*` functions are best-effort: a change that cannot be saved is
+//! logged and dropped. A damaged state file is kept aside, never overwritten.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static STATE_LOCK: Mutex<()> = Mutex::new(());
+/// Longest a change waits for another process to finish its own.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// Interval between a waiting change's attempts.
+const LOCK_RETRY: Duration = Duration::from_millis(5);
 
 /// Auth-pool runtime state file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,7 +140,7 @@ pub fn mark_profile_quota_limited_until(
     let Some(key) = state_key(pool, profile) else {
         return;
     };
-    mutate_state(|state| {
+    observe_state(|state| {
         let entry = state.entries.entry(key).or_default();
         entry.cooldown_until_unix = cooldown_until_unix;
         entry.reason = reason.to_string();
@@ -164,7 +167,7 @@ pub fn clear_profile_quota_limited(pool: Option<&str>, profile: Option<&str>) {
     let Some(key) = state_key(pool, profile) else {
         return;
     };
-    mutate_state(|state| {
+    observe_state(|state| {
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.cooldown_until_unix = 0;
             entry.reason.clear();
@@ -179,7 +182,7 @@ pub fn mark_profile_success(pool: Option<&str>, profile: Option<&str>) {
     let Some(key) = state_key(pool, profile) else {
         return;
     };
-    mutate_state(|state| {
+    observe_state(|state| {
         state.entries.entry(key).or_default().last_success_unix = Some(now_unix());
     });
 }
@@ -189,7 +192,7 @@ pub fn mark_profile_primed(pool: Option<&str>, profile: Option<&str>) {
     let Some(key) = state_key(pool, profile) else {
         return;
     };
-    mutate_state(|state| {
+    observe_state(|state| {
         let now = now_unix();
         let entry = state.entries.entry(key).or_default();
         entry.last_success_unix = Some(now);
@@ -241,7 +244,7 @@ pub fn record_profile_priming_windows(
     let Some(key) = state_key(pool, profile) else {
         return;
     };
-    mutate_state(|state| {
+    observe_state(|state| {
         state.entries.entry(key).or_default().priming_windows = windows.cloned();
     });
 }
@@ -255,7 +258,7 @@ pub fn record_profile_usage_windows(
     let Some(key) = state_key(pool, profile) else {
         return;
     };
-    mutate_state(|state| {
+    observe_state(|state| {
         let entry = state.entries.entry(key).or_default();
         for meter in meters {
             let windows = entry
@@ -290,7 +293,7 @@ pub fn mark_profile_usage_windows_primed(
     let Some(key) = state_key(pool, profile) else {
         return;
     };
-    mutate_state(|state| {
+    observe_state(|state| {
         let now = now_unix();
         let entry = state.entries.entry(key).or_default();
         entry.last_success_unix = Some(now);
@@ -334,7 +337,7 @@ pub fn mark_pool_selected(pool: Option<&str>, profile: Option<&str>) {
     let Some(profile) = profile.filter(|value| !value.trim().is_empty()) else {
         return;
     };
-    mutate_state(|state| mark_pool_selected_in_state(state, pool, profile));
+    observe_state(|state| mark_pool_selected_in_state(state, pool, profile));
 }
 
 /// Clear the round-robin cursor so a newly preferred profile is selected next.
@@ -342,31 +345,95 @@ pub fn clear_pool_routing_cursor(pool: Option<&str>) {
     let Some(pool) = pool.filter(|value| !value.trim().is_empty()) else {
         return;
     };
-    mutate_state(|state| {
+    observe_state(|state| {
         if let Some(entry) = state.pools.get_mut(pool) {
             entry.last_selected_profile = None;
         }
     });
 }
 
+/// Why auth-pool state could not be read or changed.
+#[derive(Debug, thiserror::Error)]
+pub enum AuthPoolStateError {
+    /// Another process held the state for longer than the bounded wait.
+    #[error("auth-pool state is in use by another process; retry")]
+    Busy,
+    /// The state file or its directory could not be read or written.
+    #[error("auth-pool state is unavailable: {0}")]
+    Io(#[from] std::io::Error),
+    /// The state file does not hold valid state. Reading leaves it untouched.
+    #[error("auth-pool state at {path} is damaged ({reason})")]
+    Damaged {
+        /// The damaged file.
+        path: String,
+        /// Where decoding failed.
+        reason: serde_json::Error,
+    },
+}
+
+/// A saved change of auth-pool state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthPoolStateChange<T> {
+    /// Result of the change.
+    pub value: T,
+    /// Where the previous state file is kept, if it was damaged and state started empty.
+    pub damaged_state: Option<PathBuf>,
+}
+
 /// Remove all observed state (cooldown, priming, and usage) for one profile or an entire pool,
 /// returning the number of profile entries removed.
-#[must_use]
-pub fn reset_cooldowns(pool: &str, profile: Option<&str>) -> usize {
+///
+/// # Errors
+///
+/// Returns an error if the change could not be saved:
+///
+/// * Another process holds the state for too long.
+/// * The state cannot be read or written, or damaged state cannot be kept aside.
+pub fn reset_cooldowns(
+    pool: &str,
+    profile: Option<&str>,
+) -> Result<AuthPoolStateChange<usize>, AuthPoolStateError> {
     mutate_state(|state| reset_cooldowns_in_state(state, pool, profile))
 }
 
 /// Load the shared auth-pool state file.
 ///
-/// Falls back to the legacy file, and returns empty state if neither can be read or parsed.
+/// Falls back to the legacy file. State that cannot be read is logged and treated as empty; use
+/// [`try_load_state`] to report it.
 #[must_use]
 pub fn load_state() -> AuthPoolState {
-    let path = state_path();
-    let contents = fs::read_to_string(path).or_else(|_| fs::read_to_string(legacy_state_path()));
-    let Ok(contents) = contents else {
-        return AuthPoolState::default();
-    };
-    serde_json::from_str(&contents).unwrap_or_default()
+    try_load_state().unwrap_or_else(|error| {
+        tracing::warn!(%error, "auth-pool state ignored");
+        AuthPoolState::default()
+    })
+}
+
+/// Load the shared auth-pool state file, or the legacy file if there is none.
+///
+/// # Errors
+///
+/// * The file exists but cannot be read.
+/// * The file is damaged.
+pub fn try_load_state() -> Result<AuthPoolState, AuthPoolStateError> {
+    load_state_at(&state_path(), &legacy_state_path())
+}
+
+fn load_state_at(path: &Path, legacy: &Path) -> Result<AuthPoolState, AuthPoolStateError> {
+    for path in [path, legacy] {
+        match fs::read(path) {
+            Ok(contents) => {
+                return serde_json::from_slice(&contents).map_err(|reason| {
+                    AuthPoolStateError::Damaged {
+                        path: path.display().to_string(),
+                        reason,
+                    }
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(AuthPoolState::default())
 }
 
 fn with_state<T>(f: impl FnOnce(&AuthPoolState) -> T) -> T {
@@ -375,8 +442,8 @@ fn with_state<T>(f: impl FnOnce(&AuthPoolState) -> T) -> T {
     f(&state)
 }
 
-fn observation_lock() -> std::io::Result<fs::File> {
-    let path = state_path();
+/// Own the state at `path`, waiting a bounded time for another process's short change.
+fn observation_lock(path: &Path) -> Result<fs::File, AuthPoolStateError> {
     fs::create_dir_all(
         path.parent()
             .ok_or_else(|| std::io::Error::other("missing parent"))?,
@@ -387,19 +454,72 @@ fn observation_lock() -> std::io::Result<fs::File> {
         .create(true)
         .truncate(false)
         .open(path.with_extension("lock"))?;
-    file.try_lock().map_err(std::io::Error::other)?;
-    Ok(file)
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(fs::TryLockError::WouldBlock) => return Err(AuthPoolStateError::Busy),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
 }
 
-pub(crate) fn mutate_state<T>(f: impl FnOnce(&mut AuthPoolState) -> T) -> T {
-    let _guard = STATE_LOCK.lock().ok();
-    let ownership = observation_lock();
-    let mut state = load_state();
-    let result = f(&mut state);
-    if ownership.is_ok() {
-        save_state(&state);
+/// Apply a best-effort change of observed state; a change that is not saved is logged.
+pub(crate) fn observe_state(change: impl FnOnce(&mut AuthPoolState)) {
+    if let Err(error) = mutate_state(change) {
+        tracing::warn!(%error, "auth-pool state change dropped");
     }
-    result
+}
+
+fn mutate_state<T>(
+    change: impl FnOnce(&mut AuthPoolState) -> T,
+) -> Result<AuthPoolStateChange<T>, AuthPoolStateError> {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    mutate_state_at(&state_path(), &legacy_state_path(), change)
+}
+
+fn mutate_state_at<T>(
+    path: &Path,
+    legacy: &Path,
+    change: impl FnOnce(&mut AuthPoolState) -> T,
+) -> Result<AuthPoolStateChange<T>, AuthPoolStateError> {
+    let _ownership = observation_lock(path)?;
+    let (mut state, damaged_state) = match load_state_at(path, legacy) {
+        Ok(state) => (state, None),
+        Err(error @ AuthPoolStateError::Damaged { .. }) => {
+            let kept = keep_damaged_state(path, legacy)?;
+            tracing::warn!(%error, kept = %kept.display(), "damaged auth-pool state kept aside");
+            (AuthPoolState::default(), Some(kept))
+        }
+        Err(error) => return Err(error),
+    };
+    let value = change(&mut state);
+    save_state(path, &state)?;
+    Ok(AuthPoolStateChange {
+        value,
+        damaged_state,
+    })
+}
+
+/// Move the damaged state at `path` out of the way of the next save, and return where it is.
+/// Nothing overwrites the legacy file, so that one stays in place.
+fn keep_damaged_state(path: &Path, legacy: &Path) -> Result<PathBuf, AuthPoolStateError> {
+    if !path.try_exists()? {
+        return Ok(legacy.to_owned());
+    }
+    let now = now_unix();
+    for attempt in 0..100 {
+        let kept = path.with_extension(format!("damaged-{now}-{attempt}.json"));
+        // The caller owns the state, so no other writer can take the name in between.
+        if !kept.try_exists()? {
+            fs::rename(path, &kept)?;
+            return Ok(kept);
+        }
+    }
+    Err(std::io::Error::other("too many damaged copies").into())
 }
 
 fn state_key(pool: Option<&str>, profile: Option<&str>) -> Option<String> {
@@ -589,7 +709,7 @@ pub(crate) fn preserve_pool_observations(
             .into(),
     };
     let guard = STATE_LOCK.lock().map_err(|_| invalid())?;
-    let file = observation_lock().map_err(|_| invalid())?;
+    let file = observation_lock(&state_path()).map_err(|_| invalid())?;
     let ownership = ObservationOwnership {
         _guard: guard,
         _file: file,
@@ -664,20 +784,15 @@ fn copy_pool_observations(
     Ok(())
 }
 
-fn save_state(state: &AuthPoolState) {
-    let path = state_path();
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    if let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent)
-        && serde_json::to_writer_pretty(&mut temporary, state).is_ok()
-        && temporary.as_file().sync_all().is_ok()
-    {
-        let _ = bcode_confined_fs::persist(temporary, &path);
-    }
+fn save_state(path: &Path, state: &AuthPoolState) -> Result<(), AuthPoolStateError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing parent"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temporary, state).map_err(std::io::Error::from)?;
+    temporary.as_file().sync_all()?;
+    bcode_confined_fs::persist(temporary, path)?;
+    Ok(())
 }
 
 fn now_unix() -> u64 {
@@ -794,6 +909,82 @@ pub(crate) fn reset_cooldowns_in_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cooldowns(entries: usize) -> AuthPoolState {
+        AuthPoolState {
+            entries: (0..entries)
+                .map(|index| (format!("pool/{index}"), AuthPoolProfileState::default()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_change_waits_for_a_busy_lock_and_reports_when_it_is_not_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.json");
+        let legacy = root.path().join("legacy.json");
+        save_state(&path, &cooldowns(2)).unwrap();
+        let reset = |state: &mut AuthPoolState| reset_cooldowns_in_state(state, "pool", None);
+
+        let held = observation_lock(&path).unwrap();
+        assert!(matches!(
+            mutate_state_at(&path, &legacy, reset),
+            Err(AuthPoolStateError::Busy)
+        ));
+        assert_eq!(load_state_at(&path, &legacy).unwrap(), cooldowns(2));
+
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| mutate_state_at(&path, &legacy, reset));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+            assert_eq!(change.join().unwrap().unwrap().value, 2);
+        });
+        assert_eq!(load_state_at(&path, &legacy).unwrap(), cooldowns(0));
+    }
+
+    #[test]
+    fn damaged_state_is_reported_and_kept_aside_by_the_next_change() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.json");
+        let legacy = root.path().join("legacy.json");
+        let mark = |state: &mut AuthPoolState| mark_pool_selected_in_state(state, "pool", "one");
+        let mut kept = BTreeSet::new();
+        for damage in [&b"{\"entries\":"[..], &b"\xff\xfe"[..]] {
+            fs::write(&path, damage).unwrap();
+            assert!(matches!(
+                load_state_at(&path, &legacy),
+                Err(AuthPoolStateError::Damaged { .. })
+            ));
+            assert_eq!(fs::read(&path).unwrap(), damage, "reading changes nothing");
+            let change = mutate_state_at(&path, &legacy, mark).unwrap();
+            let copy = change.damaged_state.expect("kept aside");
+            assert_eq!(fs::read(&copy).unwrap(), damage);
+            assert!(kept.insert(copy), "no copy replaces another");
+            let state = load_state_at(&path, &legacy).unwrap();
+            assert!(state.pools.contains_key("pool"));
+        }
+
+        // The legacy file is only ever read.
+        fs::remove_file(&path).unwrap();
+        fs::write(&legacy, b"damaged").unwrap();
+        let change = mutate_state_at(&path, &legacy, mark).unwrap();
+        assert_eq!(change.damaged_state.as_deref(), Some(legacy.as_path()));
+        assert_eq!(fs::read(&legacy).unwrap(), b"damaged");
+    }
+
+    #[test]
+    fn unreadable_state_is_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.json");
+        fs::create_dir(&path).unwrap();
+        let legacy = root.path().join("legacy.json");
+        assert!(matches!(
+            mutate_state_at(&path, &legacy, |_| ()),
+            Err(AuthPoolStateError::Io(_))
+        ));
+        assert!(path.is_dir());
+    }
 
     #[test]
     fn reconciliation_observation_copy_is_retryable_and_rejects_conflicts_without_changes() {

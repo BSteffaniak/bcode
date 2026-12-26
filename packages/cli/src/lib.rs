@@ -100,6 +100,9 @@ pub enum CliError {
     DaemonStart(#[from] bcode_daemon_lifecycle::DaemonStartError),
     #[error("config error: {0}")]
     Config(#[from] bcode_config::ConfigError),
+    /// Observed auth-pool state could not be read or saved.
+    #[error(transparent)]
+    AuthPoolState(#[from] bcode_provider_auth::auth_pool_state::AuthPoolStateError),
     #[error("server error: {0}")]
     Server(#[from] bcode_server::ServerError),
 
@@ -259,6 +262,7 @@ impl CliError {
             Self::DaemonLifecycle(_)
             | Self::DaemonStart(_)
             | Self::Config(_)
+            | Self::AuthPoolState(_)
             | Self::Server(_)
             | Self::SessionDb(_)
             | Self::SessionLease(_)
@@ -7993,8 +7997,7 @@ async fn handle_auth_pool_command(command: AuthPoolCommand) -> Result<(), CliErr
             auth_pool_status(&pool)
         }
         AuthPoolCommand::ResetCooldown { pool, profile } => {
-            auth_pool_reset_cooldown(&pool, profile.as_deref());
-            Ok(())
+            auth_pool_reset_cooldown(&pool, profile.as_deref())
         }
         AuthPoolCommand::Promote { pool, profile } => {
             let path = bcode_provider_auth::set_auth_pool_preference(&pool, Some(&profile))?;
@@ -9786,7 +9789,10 @@ fn auth_profile_show(profile: &str) -> Result<(), CliError> {
 }
 
 fn load_openai_auth_pool_state() -> bcode_provider_auth::auth_pool_state::AuthPoolState {
-    bcode_provider_auth::auth_pool_state::load_state()
+    bcode_provider_auth::auth_pool_state::try_load_state().unwrap_or_else(|error| {
+        eprintln!("Warning: {error}; cooldowns and usage are shown as unknown.");
+        bcode_provider_auth::auth_pool_state::AuthPoolState::default()
+    })
 }
 
 fn auth_pool_list() -> Result<(), CliError> {
@@ -11009,12 +11015,20 @@ fn read_auth_input_line(reader: impl std::io::BufRead) -> Result<String, CliErro
     })
 }
 
-fn auth_pool_reset_cooldown(pool_name: &str, profile: Option<&str>) {
-    let removed = bcode_provider_auth::auth_pool_state::reset_cooldowns(pool_name, profile);
+fn auth_pool_reset_cooldown(pool_name: &str, profile: Option<&str>) -> Result<(), CliError> {
+    let reset = bcode_provider_auth::auth_pool_state::reset_cooldowns(pool_name, profile)?;
+    if let Some(path) = reset.damaged_state {
+        eprintln!(
+            "The auth-pool state was damaged and is kept at {}; state starts empty.",
+            display_from_current_dir(&path)
+        );
+    }
+    let removed = reset.value;
     println!(
         "Reset {removed} cooldown entr{} for auth pool '{pool_name}'.",
         if removed == 1 { "y" } else { "ies" }
     );
+    Ok(())
 }
 
 fn unix_now_secs() -> u64 {
