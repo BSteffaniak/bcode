@@ -65,7 +65,7 @@ pub struct HunkCoverage {
     pub hunks: usize,
     /// Of those, the ones a page links to.
     pub covered: usize,
-    /// Hunks not examined (past [`MAX_HUNKS`], or of files whose hunks could not be read).
+    /// Hunks not examined (past [`MAX_HUNKS`]); a file whose hunks were not read counts as one.
     pub unexamined: usize,
     /// Files with uncovered hunks, by layer in review order and then path (the first
     /// [`MAX_LISTED_FILES`]).

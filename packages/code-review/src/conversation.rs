@@ -158,7 +158,8 @@ pub enum Placement {
     /// Its code was rewritten or removed since: carried to the lines that replaced it, or to
     /// where it was.
     Near,
-    /// Its code could not be followed (the commit it was written on is not here): on its file.
+    /// It is about the whole file, or its code could not be followed (the commit it was written
+    /// on is not here): on its file.
     OnFile,
     /// The layer no longer changes its file: on the layer.
     OnLayer,

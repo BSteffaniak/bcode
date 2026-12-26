@@ -100,7 +100,7 @@ pub struct PlanArea {
     /// The layer's source id, for a layer area.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
-    /// Directories or files the area covers, for a paths area.
+    /// Directories the area covers (`(root)` for files in the root), for a paths area.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Files in it.

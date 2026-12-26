@@ -82,7 +82,8 @@ pub struct PullThreadView {
     pub provider: String,
     /// Where the review shows it now (`path:line`, `path`, or `the review`).
     pub location: String,
-    /// How it got there: `exact`, `moved` with its code, `on_file` (its code is gone), or
+    /// How it got there: `exact`, `moved` with its code, `near` (its code was rewritten or
+    /// removed), `on_file` (it is about the whole file, or its code could not be followed), or
     /// `on_layer` (the pull request no longer changes its file).
     pub placement: ThreadPlacement,
     /// Where it was written.

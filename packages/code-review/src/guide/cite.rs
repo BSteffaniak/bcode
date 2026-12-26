@@ -858,8 +858,8 @@ type FileRead = Result<Option<Vec<String>>, String>;
 
 /// Citation reads through [`ReviewData`] at the revisions resolved sources pin.
 ///
-/// Diff listings, hunks, and file lines are read once per reader and kept for its lifetime, so
-/// checking a batch of citations reads each file once.
+/// Diff listings and file lines are read once per reader and kept for its lifetime, so checking a
+/// batch of citations reads each file once.
 pub struct ReviewDataReader<'a> {
     data: &'a ReviewData,
     repo_path: PathBuf,

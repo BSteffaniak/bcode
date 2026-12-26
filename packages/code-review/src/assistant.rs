@@ -248,7 +248,7 @@ pub struct SourceSummary {
     pub browse: bool,
 }
 
-/// One layer of a stack in a review summary.
+/// One stack of a review summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackSummary {
     /// Source id of the stack.
@@ -310,7 +310,7 @@ pub struct FileView {
     pub deletions: u32,
     /// Whether the reviewer marked it viewed (at its current content).
     pub viewed: bool,
-    /// Source id, when the review has several sources.
+    /// Its group's [`SourceSummary::selector`], when the review has several groups.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -413,7 +413,7 @@ pub struct ThreadView {
     /// Always [`ThreadOrigin::Local`].
     #[serde(default)]
     pub origin: ThreadOrigin,
-    /// Where it is (`path:line`, `path`, or `review`).
+    /// Where it is (see [`location_label`]).
     pub location: String,
     /// Kind.
     pub kind: ReviewThreadKind,
@@ -1990,8 +1990,9 @@ impl<'a> ReviewTools<'a> {
     /// # Errors
     ///
     /// * [`AssistantError::NotFound`] when a file is not in the review;
-    ///   [`AssistantError::Invalid`] without files; [`AssistantError::Store`] /
-    ///   [`AssistantError::Data`] when state or the repository cannot be read or written.
+    ///   [`AssistantError::Invalid`] without files or for a path that occurs in multiple groups;
+    ///   [`AssistantError::Store`] / [`AssistantError::Data`] when state or the repository cannot
+    ///   be read or written.
     pub fn mark_viewed(
         &mut self,
         review: &OpenReview,
@@ -2139,6 +2140,9 @@ impl<'a> ReviewTools<'a> {
 
     /// Suggest a change at `location`: a comment the reviewer can accept as a draft, with an
     /// optional replacement for the lines as a `suggestion` block.
+    ///
+    /// Pass a different `now_ms` each time: a suggestion replaces the review's earlier one with
+    /// the same `now_ms`.
     ///
     /// # Errors
     ///
@@ -2404,7 +2408,9 @@ pub fn bound_workspace(workspace: &ReviewWorkspace) -> ReviewWorkspace {
     }
 }
 
-/// `path:line`, `path:start-end`, `path`, or `review` for an anchor.
+/// `path:line`, `path:start-end`, `path`, or `the review` for an anchor.
+///
+/// Lines on the old side are followed by ` (old)`.
 #[must_use]
 pub fn location_label(anchor: &DraftAnchor) -> String {
     match anchor.kind {

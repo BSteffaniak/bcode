@@ -104,7 +104,8 @@ pub struct Plan {
 ///
 /// The plan is in the repository of `directory` (relative to `working_directory` when
 /// relative) or of the working directory. With `directory` below the repository root,
-/// uncommitted-change sources are limited to it unless they name `paths`.
+/// uncommitted-change, `files` and `repository` sources are limited to it unless they name
+/// `paths`.
 ///
 /// # Errors
 ///
@@ -141,11 +142,11 @@ pub fn plan(
 /// The repository a tool call acts on, and the folder below its root that `directory` names.
 ///
 /// The repository is that of `directory` (relative to `working_directory` when relative), else
-/// of the working directory.
+/// of the working directory, which is returned itself when it is outside every repository.
 ///
 /// # Errors
 ///
-/// * [`AssistantError::Invalid`] for a directory that does not exist or is outside every
+/// * [`AssistantError::Invalid`] for a `directory` that does not exist or is outside every
 ///   repository.
 pub fn repository_of(
     working_directory: &Path,

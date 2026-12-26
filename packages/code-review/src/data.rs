@@ -105,8 +105,9 @@ impl DataError {
 ///
 /// Every method takes `&self` and may be called from many threads at once: each cache has its own
 /// short lock, held only to read or store an entry, never while git runs, so unrelated work (a
-/// background index and the hunks on screen) proceeds in parallel. The number of git processes
-/// running at once is bounded process-wide (see `git`).
+/// background index and the hunks on screen) proceeds in parallel. Only blob reads
+/// ([`Self::blob_lines_get`]) wait for each other. The number of git processes running at once is
+/// bounded process-wide (see `git`).
 #[derive(Default)]
 pub struct ReviewData {
     roots: Mutex<BTreeMap<PathBuf, PathBuf>>,
@@ -300,7 +301,8 @@ impl ReviewData {
     ///
     /// # Errors
     ///
-    /// * [`DataError::InvalidRequest`] for invalid revisions, paths, or cursors.
+    /// * [`DataError::InvalidRequest`] for an invalid repository path, revisions, or cursors.
+    /// * [`DataError::PathRejected`] for unconfined paths.
     /// * [`DataError::CursorStale`] when the listing changed since the cursor was issued.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn index_get(
@@ -445,6 +447,7 @@ impl ReviewData {
     /// # Errors
     ///
     /// * [`DataError::InvalidRequest`] for an invalid repository path, revisions, or cursors.
+    /// * [`DataError::CursorStale`] for a cursor of another query.
     /// * [`DataError::NotFound`] when the start revision does not exist.
     /// * [`DataError::Git`] / [`DataError::Io`] when git fails.
     pub fn commits_page(

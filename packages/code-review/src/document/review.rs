@@ -118,9 +118,11 @@ pub struct GroupInfo<'a> {
     pub viewed: usize,
     /// The group's source header item, when headers are shown.
     pub header: Option<ItemKey>,
-    /// Whether [`ReviewDocument::set_focus`] hides the group.
+    /// Whether [`ReviewDocument::set_focus`], [`ReviewDocument::set_group_focus`] or
+    /// [`ReviewDocument::set_hidden_groups`] hides the group.
     pub hidden: bool,
-    /// Whether [`ReviewDocument::set_alternate_sources`] leaves the group out.
+    /// Whether [`ReviewDocument::set_alternate_sources`] or
+    /// [`ReviewDocument::set_alternate_groups`] leaves the group out.
     pub alternate: bool,
     /// Whether the group's files are still being listed.
     pub loading: bool,
@@ -367,13 +369,13 @@ pub enum KeyHidden {
     },
     /// Another layer is shown alone.
     Focused {
-        /// The source of the item.
+        /// The selector of the item's group ([`ReviewGroupKey::selector`]).
         source: String,
     },
     /// The item's source shows the same changes as the sources shown, another way (a stack
     /// layer while the whole-stack diff shows, or the other way round).
     Alternate {
-        /// The source of the item.
+        /// The selector of the item's group ([`ReviewGroupKey::selector`]).
         source: String,
     },
 }
@@ -1192,7 +1194,7 @@ impl ReviewDocument {
 
     /// Report the visible item range (inclusive). Files in and around it are marked recently
     /// used, become the protected anchor window, and drive [`Self::take_needs`]. Content beyond
-    /// the budget is evicted, least recently used first, outside the protected window.
+    /// the budget is evicted, least recently used first, outside the prefetch window.
     pub fn set_viewport(&mut self, first: usize, last: usize) {
         let len = self.len();
         if len == 0 {

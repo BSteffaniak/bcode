@@ -544,7 +544,8 @@ impl ReviewTools<'_> {
     /// # Errors
     ///
     /// * [`AssistantError::Refused`] with `outside_grant` when the session's grant does not let
-    ///   it start or resume this guide's versions.
+    ///   it start or resume this guide's versions, or [`GUIDE_IN_USE`] while another conversation
+    ///   writes the version to resume.
     /// * [`AssistantError::Invalid`] / [`AssistantError::NotFound`] for arguments that name
     ///   nothing the review has, or an outline that cannot be planned.
     /// * [`AssistantError::Store`] / [`AssistantError::Data`] when state or the repository
@@ -832,9 +833,10 @@ impl ReviewTools<'_> {
     /// * [`AssistantError::Invalid`] / [`AssistantError::NotFound`] for a batch that is empty or
     ///   too long, or a guide or version the review does not have.
     /// * [`AssistantError::Store`] / [`AssistantError::Data`] when state or the repository
-    ///   cannot be read or written. Refusals (grant, conflicts, invalid documents) are
-    ///   returned as [`GuideWriteOutcome::Refused`]. Citation problems never refuse a write:
-    ///   such citations are kept unverified and the answer says how to fix just those.
+    ///   cannot be read or written. Refusals (grant, conflicts, invalid documents, lines a since
+    ///   guide may not cite) are returned as [`GuideWriteOutcome::Refused`]. Other citation
+    ///   problems never refuse a write: such citations are kept unverified and the answer says
+    ///   how to fix just those.
     #[allow(clippy::too_many_arguments)]
     pub fn guide_write(
         &self,
@@ -1423,10 +1425,11 @@ impl ReviewTools<'_> {
     /// Check citations, or a section, against a guide version's heads (the review's current
     /// heads without a guide) without writing anything.
     ///
+    /// A section that cannot be applied is no error: the answer's `section.errors` say why.
+    ///
     /// # Errors
     ///
-    /// * [`AssistantError::Invalid`] for nothing to check, too many citations, or a section
-    ///   that cannot be applied.
+    /// * [`AssistantError::Invalid`] for nothing to check or too many citations.
     /// * [`AssistantError::NotFound`] / [`AssistantError::Store`] for a guide or version the
     ///   review does not have, or state that cannot be read.
     pub fn guide_check(
@@ -1535,8 +1538,8 @@ impl ReviewTools<'_> {
         }))
     }
 
-    /// The plan of a guide of the review (as [`Self::guide_plan`] reports it), for an app
-    /// that runs the plan itself.
+    /// The plan of a guide of the review (as [`Self::guide_plan`] reports it, but estimated
+    /// without the context), for an app that runs the plan itself.
     ///
     /// # Errors
     ///
@@ -2048,7 +2051,6 @@ pub(super) fn new_guide_id(review: &OpenReview, session: Option<&str>, now: u64)
         })
 }
 
-/// Every section with its depth and parent, depth first.
 /// One guide of a several-guide read: its outline with bodies, and its citations briefly
 /// (qualified ids, path, side, lines and whether verified), within `room` bytes. Bodies are left
 /// out last section first until it fits; `None` when even the outline does not fit, unless
@@ -2138,6 +2140,7 @@ fn brief_guide(
     }
 }
 
+/// Every section with its depth and parent, depth first.
 fn flatten(
     outline: &[bcode_code_review_models::Section],
 ) -> Vec<(usize, Option<&str>, &bcode_code_review_models::Section)> {

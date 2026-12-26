@@ -10,8 +10,7 @@ const PUSH_GAP_MS: u64 = 60 * 1000;
 /// The versions `histories` record.
 ///
 /// Each force push's heads before and after (with who pushed), each push's newest commit, and the
-/// base branch each was on (`current_bases` for the time after the last base change the history
-/// knows).
+/// base branch each was on (that of `current_bases` when the history knows no base change).
 #[must_use]
 pub fn forge_versions(
     provider: &str,

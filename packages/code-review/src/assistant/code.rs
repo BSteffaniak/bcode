@@ -316,10 +316,10 @@ impl ReviewTools<'_> {
     /// # Errors
     ///
     /// * [`AssistantError::Invalid`] for an empty query, a symbol that is not an identifier, an
-    ///   invalid regular expression, a path pattern leaving the repository, or an ambiguous
-    ///   source.
+    ///   invalid regular expression, or an ambiguous source.
     /// * [`AssistantError::NotFound`] for an unknown source.
-    /// * [`AssistantError::Data`] when the repository cannot be read.
+    /// * [`AssistantError::Data`] for a path pattern leaving the repository, or when the
+    ///   repository cannot be read.
     pub fn search_code(
         &self,
         review: &OpenReview,
