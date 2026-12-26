@@ -69,7 +69,9 @@ Dynamic bundled runtime lookup order:
 
 1. `BCODE_TESSERACT_RUNTIME_ROOT` (must be an absolute path)
 2. `bcode-runtimes/tesseract` in the artifact's resources: beside the executable, or in the
-   daemon's pinned resource snapshot (see `bcode_plugin_sdk::artifact_resources`)
+   daemon's pinned resource snapshot (see `bcode_plugin_sdk::artifact_resources`). This needs the
+   `artifact-resources` feature, which `BCODE_TESSERACT_LINK_MODE=bundled-dynamic` alone does not
+   enable.
 
 Runtimes are never loaded from the Cargo build directory, so a dynamic build must be packaged
 (`cargo xtask package-tesseract-runtimes`) before it can OCR.
@@ -99,10 +101,15 @@ Static builds need no packaging step. For dynamic builds:
 ```sh
 cargo build --package bcode --no-default-features --features app,bundled-ocr-tesseract-default,bundled-ocr-tesseract-dynamic
 cargo xtask package-tesseract-runtimes --binary target/debug/bcode
-cargo xtask smoke-test-tesseract --binary target/debug/bcode
+BCODE_TESSERACT_RUNTIME_ROOT="$PWD/target/debug/bcode-runtimes/tesseract" \
+  cargo run --package bcode_tesseract_ocr --bin tesseract-smoke \
+  --features bundled-tesseract-default,bundled-tesseract-dynamic
 ```
 
-Packaging writes `bcode-runtimes/tesseract/manifest.json` next to the binary. The smoke test loads bundled runtimes, initializes Tesseract with bundled tessdata, checks invalid-version errors, and OCRs an in-memory `TEST` fixture. Without a runtime tree beside the binary, `smoke-test-tesseract` instead OCRs a fixture through the binary's statically bundled OCR plugin.
+`cargo xtask smoke-test-tesseract` currently rejects a packaged runtime tree as not matching the
+built one, because only the packaged tree contains `manifest.json`.
+
+Packaging writes `bcode-runtimes/tesseract/manifest.json` next to the binary. The smoke test loads bundled runtimes, initializes Tesseract with bundled tessdata, checks invalid-version errors, and OCRs an in-memory `TEST` fixture. Without a runtime tree beside the binary, `cargo xtask smoke-test-tesseract --binary target/debug/bcode` instead OCRs a fixture through the binary's statically bundled OCR plugin.
 
 ## Structured recognition
 
