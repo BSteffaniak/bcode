@@ -209,6 +209,19 @@ fn send_wait_input_failure_emits_unverified_process_result() {
     );
 }
 
+#[test]
+fn send_wait_without_a_daemon_emits_unverified_process_result() {
+    let session = "00000000-0000-0000-0000-000000000001";
+    // The blocked state directory lets no daemon start.
+    let output = run_cli_with_state(&["send", session, "hello", "--wait"], true);
+    assert!(!output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .expect("one complete JSON result despite the missing daemon");
+    assert_eq!(value["session_id"], session);
+    assert_eq!(value["observation"], "unverified");
+    assert!(value["receipt"].is_null());
+}
+
 #[cfg(unix)]
 #[test]
 fn send_wait_rejects_fifo_without_waiting_for_a_writer() {
@@ -1076,7 +1089,15 @@ fn waited_prompt_reports_unavailable_provider_through_live_daemon() {
     assert!(result["receipt"]["turn_id"].as_str().is_some());
     assert_eq!(result["outcome"], "provider_unavailable");
     let history = graph_cli_json(root.path(), &["session", "history", id, "--json"]);
-    let repeated = run_cli_at_root(root.path(), &arguments, Stdio::piped(), Stdio::null());
+    // The same prompt over standard input, which can be read only once, is the same job.
+    let mut from_stdin = vec!["send", id, "--stdin"];
+    from_stdin.extend(&arguments[4..]);
+    let repeated = run_cli_at_root(
+        root.path(),
+        &from_stdin,
+        Stdio::piped(),
+        Stdio::from(std::fs::File::open(root.path().join("prompt.txt")).unwrap()),
+    );
     assert_eq!(
         repeated.status.code(),
         Some(2),

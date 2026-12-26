@@ -19840,10 +19840,20 @@ fn write_follow_up_disposition(
     Ok(())
 }
 
-async fn send_message(session_id: SessionId, options: SendOptions) -> Result<(), CliError> {
-    if unattended::is_harness_session(session_id).await? {
+async fn send_message(session_id: SessionId, mut options: SendOptions) -> Result<(), CliError> {
+    let wait = options.observation.is_some();
+    // Asking the daemon can start one, so refuse a bad prompt first. Standard input can be read
+    // only once: hand its text on.
+    let text = report_unverified_submission(options.input.read(), session_id, wait)?;
+    options.input = PromptInput {
+        message: Some(text),
+        file: None,
+        stdin: false,
+    };
+    let harness = unattended::is_harness_session(session_id).await;
+    if report_unverified_submission(harness, session_id, wait)? {
         let json = options.json;
-        let text = options.harness_message()?;
+        let text = report_unverified_submission(options.harness_message(), session_id, wait)?;
         return Box::pin(unattended::send(session_id, &text, json)).await;
     }
     send_message_with_client(&BcodeClient::default_endpoint(), session_id, options).await
