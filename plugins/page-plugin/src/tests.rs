@@ -241,9 +241,61 @@ fn the_page_service_serves_client_page_refs() {
         &bcode_page::fence::page_fences("```page id=x\n<p>hello</p>\n```\n")[0],
         &PagePolicy::default(),
     );
-    let version = serve::ServedVersion::of_page_ref(&page, page.policy.clone()).unwrap();
-    let url = plugin.server.serve("client", "x", None, version).unwrap();
+    let request = |session: &str| ServePageRequest {
+        page: serde_json::to_value(&page).unwrap(),
+        session_id: Some(session.to_owned()),
+    };
+    let config = PluginPageConfig::default();
+    let url = plugin.serve_for_client(request("s1"), &config).unwrap().url;
     assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/pages/x/1/"));
+    let other = plugin.serve_for_client(request("s2"), &config).unwrap().url;
+    assert_ne!(url, other, "a page belongs to its session");
+    plugin.server.shutdown();
+}
+
+#[test]
+fn pages_the_tool_serves_have_their_components_and_belong_to_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = PagePlugin::default();
+    let config = PluginPageConfig::default();
+    artifact_page(&plugin.invoke_tool(
+        &invocation(
+            PAGE_CREATE,
+            json!({"page_id": "a", "html": "<bc-file path=\"a.rs\">a</bc-file>"}),
+            dir.path(),
+        ),
+        &config,
+    ));
+    let store = PageStore::for_artifact_root(dir.path());
+    let record = store.latest(&PageId::new("a").unwrap()).unwrap().unwrap();
+    let url = plugin
+        .serve_record(&store, dir.path(), &record, &config, Some("s1".to_owned()))
+        .unwrap();
+    let get = |url: &str| {
+        let (authority, path) = url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split_once('/'))
+            .unwrap();
+        let mut stream = std::net::TcpStream::connect(authority).unwrap();
+        std::io::Write::write_all(
+            &mut stream,
+            format!("GET /{path} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        let mut response = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
+        response
+    };
+    // The host page frames the page's own document.
+    let host_page = get(&url);
+    let frame = host_page.split("data-src=\"").nth(1).unwrap();
+    let response = get(frame.split('"').next().unwrap());
+    assert!(
+        response.contains("bcode://open?file=a.rs") && !response.contains("<bc-file"),
+        "{response}"
+    );
+    assert!(plugin.server.take_messages("s1").serving);
+    assert!(!plugin.server.take_messages("s2").serving);
     plugin.server.shutdown();
 }
 

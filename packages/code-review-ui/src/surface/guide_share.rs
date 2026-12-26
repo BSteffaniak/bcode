@@ -322,7 +322,11 @@ async fn open_page(
             .call_plugin::<contract::client::ServeEndpoint>(
                 PAGE_PLUGIN_ID,
                 &contract::client::ServeRequest {
-                    request: contract::ServePageRequest { page: page_json },
+                    request: contract::ServePageRequest {
+                        page: page_json,
+                        // A guide belongs to a review, not to a session: it sends no messages.
+                        session_id: None,
+                    },
                 },
             )
             .await

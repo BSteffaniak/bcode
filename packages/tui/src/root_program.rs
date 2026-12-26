@@ -15,9 +15,7 @@ use super::effects::TuiEffectResult;
 use super::history_flow;
 use super::invalidation::{InvalidationKey, TemporalRegistry};
 use super::session_flow::ActiveChat;
-use bcode_page_models::contract::client::{
-    ServeEndpoint as PageServeEndpoint, TakeMessagesEndpoint as PageTakeMessagesEndpoint,
-};
+use bcode_page_models::contract::client::ServeEndpoint as PageServeEndpoint;
 
 /// Typed Bcode event admitted to the root TUI runtime.
 #[allow(dead_code)]
@@ -68,8 +66,8 @@ pub enum BcodeRuntimeMessage {
     TranscriptV2PageLive(Box<super::transcript_v2_host::pages::live::LiveCompletion>),
     /// Visible scripted pages are due a tick.
     TranscriptV2PageTick,
-    /// Messages pages sent from the browser view (polled from the page plugin).
-    PageBridgeMessages(Vec<bcode_page_models::PageBridgeMessage>),
+    /// Messages a session's pages sent from the browser view (polled from the page plugin).
+    PageBridgeMessages(Box<super::page_bridge::Polled>),
     /// Actual terminal effect result carrying its original frontend completion responsibility.
     /// Progress messages must use ordinary `EffectCompleted`, never this variant.
     FrontendEffectCompleted {
@@ -350,22 +348,9 @@ pub struct BcodeRuntimeModel {
     /// Deadline of the scheduled live page tick.
     page_tick_scheduled: Option<Instant>,
     /// Polling of messages pages served to a browser send (through the page plugin).
-    page_bridge: PageBridgePoll,
+    page_bridge: super::page_bridge::PageBridge,
 }
 
-/// Polling of messages from pages served to a browser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PageBridgePoll {
-    /// No page was served.
-    Off,
-    /// A page was served; the next poll is due.
-    Idle,
-    /// A poll is running.
-    Polling,
-}
-
-/// How often messages pages send from the browser view are collected.
-const PAGE_BRIDGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// How soon a root timer whose source did not move its deadline after firing may fire again.
 const STALLED_DEADLINE_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -999,6 +984,54 @@ impl BcodeRuntimeModel {
         })
     }
 
+    /// Deliver the messages pages of one session sent from the browser view to that session,
+    /// also when this terminal shows another one by now.
+    fn deliver_browser_messages(&mut self, polled: super::page_bridge::Polled) {
+        let session_id = polled.session();
+        let messages = polled
+            .into_messages()
+            .into_iter()
+            .map(|message| super::transcript_v2_host::pages::live::PageMessage::browser(&message))
+            .collect::<Vec<_>>();
+        if messages.is_empty() {
+            return;
+        }
+        if self.chat.attached_session_id() == Some(session_id) {
+            for message in messages {
+                self.deliver_page_message(message);
+            }
+            return;
+        }
+        let (Some(handle), Some(client)) = (
+            self.runtime_handle.clone(),
+            self.loop_state.foreground_client(),
+        ) else {
+            return;
+        };
+        tokio::spawn(async move {
+            for message in messages {
+                let sent = client
+                    .send_user_message(
+                        session_id,
+                        message.text,
+                        bcode_ipc::PromptPlacement::FollowUp,
+                    )
+                    .await;
+                let notice = match sent {
+                    Ok(_) => format!(
+                        "Sent the message from page {} to its session",
+                        message.title
+                    ),
+                    Err(error) => format!(
+                        "Could not send the message from page {}: {error}",
+                        message.title
+                    ),
+                };
+                let _ = handle.send(BcodeRuntimeMessage::PageOpened(notice)).await;
+            }
+        });
+    }
+
     /// Deliver a message a page sent (`bcode.send`, a submitted form) to the attached session
     /// as a user message, through the same submission path as typed messages; the composer
     /// draft is untouched.
@@ -1052,7 +1085,10 @@ impl BcodeRuntimeModel {
         });
     }
 
-    fn dispatch_page_open(&mut self, request: super::transcript_v2_host::pages::PageOpenRequest) {
+    /// Open a page outside the terminal: through the page plugin's localhost origin when
+    /// `[page] browser = "server"` and the plugin serves it, else as an exported file. The
+    /// outcome reports through the status row.
+    fn dispatch_page_open(&self, request: super::transcript_v2_host::pages::PageOpenRequest) {
         let Some(handle) = self.runtime_handle.clone() else {
             return;
         };
@@ -1063,9 +1099,7 @@ impl BcodeRuntimeModel {
             .flatten();
         let page = request.page;
         let worker = self.transcript_host.page_layout_worker();
-        if client.is_some() && self.page_bridge == PageBridgePoll::Off {
-            self.page_bridge = PageBridgePoll::Idle;
-        }
+        let session_id = self.chat.viewing_session_id().map(|id| id.to_string());
         tokio::spawn(async move {
             // The browser view and exports carry the page's libraries inline.
             let page = if page.libraries.is_empty() {
@@ -1096,7 +1130,7 @@ impl BcodeRuntimeModel {
             let payload = serde_json::to_value(&*page).ok().and_then(|page| {
                 bcode_plugin_sdk::endpoint_request_payload::<PageServeEndpoint>(
                     &bcode_page_models::contract::client::ServeRequest {
-                        request: bcode_page_models::ServePageRequest { page },
+                        request: bcode_page_models::ServePageRequest { page, session_id },
                     },
                 )
                 .ok()
@@ -1293,7 +1327,7 @@ impl BcodeRuntimeModel {
             sidebar_writer: None,
             transcript_host: Box::default(),
             page_tick_scheduled: None,
-            page_bridge: PageBridgePoll::Off,
+            page_bridge: super::page_bridge::PageBridge::default(),
             selection_clear_at: None,
             selection_clear_generation: 0,
             selection_session,
@@ -4977,40 +5011,19 @@ impl BcodeRuntimeModel {
                 )
             })
             .collect();
-        if self.page_bridge == PageBridgePoll::Idle
-            && let Some(client) = self.loop_state.foreground_client()
+        self.page_bridge.follow(self.chat.attached_session_id());
+        if self.chat.app.take_page_result() {
+            self.page_bridge.check();
+        }
+        if let Some(client) = self.loop_state.foreground_client()
+            && let Some(poll) = self.page_bridge.start()
         {
-            self.page_bridge = PageBridgePoll::Polling;
             commands.push(bmux_tui_runtime::Command::replace(
-                bmux_tui_runtime::CommandKey::new("bcode.page.bridge_poll"),
+                poll.command_key(),
                 async move {
-                    tokio::time::sleep(PAGE_BRIDGE_POLL_INTERVAL).await;
-                    let payload =
-                        bcode_plugin_sdk::endpoint_request_payload::<PageTakeMessagesEndpoint>(&());
-                    let response = match payload {
-                        Ok(payload) => client
-                            .invoke_plugin_service(
-                                bcode_page_models::PAGE_PLUGIN_ID.to_owned(),
-                                bcode_page_models::contract::INTERFACE_ID_STR.to_owned(),
-                                bcode_page_models::contract::OP_TAKE_MESSAGES
-                                    .as_str()
-                                    .to_owned(),
-                                payload,
-                            )
-                            .await
-                            .ok(),
-                        Err(_) => None,
-                    };
-                    let messages = response
-                        .filter(|response| response.error.is_none())
-                        .and_then(|response| {
-                            bcode_plugin_sdk::decode_endpoint_response_payload::<
-                                PageTakeMessagesEndpoint,
-                            >(&response.payload)
-                            .ok()
-                        })
-                        .map_or_default(|response| response.messages);
-                    Some(BcodeRuntimeMessage::PageBridgeMessages(messages))
+                    Some(BcodeRuntimeMessage::PageBridgeMessages(Box::new(
+                        poll.run(client).await,
+                    )))
                 },
             ));
         }
@@ -5776,6 +5789,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             )) => self.finish_workspace_review(*result),
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::PageOpened(notice)) => {
                 self.chat.app.set_status(notice);
+                self.page_bridge.check();
                 super::invalidation::UiInvalidation::Structural
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::TranscriptV2PageLive(
@@ -5789,19 +5803,11 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 }
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::PageBridgeMessages(
-                messages,
+                polled,
             )) => {
-                self.page_bridge = PageBridgePoll::Idle;
-                let delivered = !messages.is_empty();
-                for message in messages
-                    .iter()
-                    .filter(|message| message.method == "send")
-                    .take(super::transcript_v2_host::pages::live::MAX_MESSAGES_PER_JOB)
-                {
-                    self.deliver_page_message(
-                        super::transcript_v2_host::pages::live::PageMessage::browser(message),
-                    );
-                }
+                self.page_bridge.finish(&polled);
+                let delivered = polled.has_messages();
+                self.deliver_browser_messages(*polled);
                 if delivered {
                     super::invalidation::UiInvalidation::Structural
                 } else {

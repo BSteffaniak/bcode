@@ -13,7 +13,9 @@ pub mod diagrams;
 pub mod fence;
 #[cfg(feature = "fetch")]
 pub mod fetch;
+pub mod frame;
 pub mod html;
+pub mod message;
 pub mod resources;
 pub mod store;
 pub mod style;
@@ -132,30 +134,34 @@ fn hosts(policy: &PagePolicy) -> String {
 ///   policy's allowed hosts (every `http` and `https` host when it allows the network but
 ///   lists none). Images may also be `blob:` URLs. A listed host with characters other than
 ///   ASCII letters, digits, `.`, `-`, `*` and `:` is ignored.
-/// * Scripts run only when `policy.js` is on. `host_script_hashes` (`sha256-...`) admit the
-///   host's own scripts (live update) even when page scripts are off. Scripts and styles may
-///   also come from `data:` URLs (how a self-contained export carries the page's assets).
-///   Inline styles are admitted, and with `policy.js` on inline scripts, but browsers block
-///   those when `host_script_hashes` is not empty. With `policy.js` on, scripts also load
-///   from the page origin and the allowed hosts.
+/// * Inline styles are admitted.
+/// * With `policy.js` on, inline scripts and event handlers run, the host's own included, and
+///   scripts load from the page origin, `data:` URLs (how a self-contained export carries the
+///   page's assets) and the allowed hosts.
+/// * With `policy.js` off, only the host's own scripts run (live update): the inline scripts
+///   `host_script_hashes` (`sha256-...`) name. The hashes are left out with `policy.js` on,
+///   because a browser that sees one ignores `'unsafe-inline'`.
 /// * Connections are admitted only when a script may run: to the page origin, and with
 ///   `policy.js` on also to the allowed hosts.
 #[must_use]
 pub fn content_security_policy(policy: &PagePolicy, host_script_hashes: &[String]) -> String {
     let network = hosts(policy);
-    let hashes = host_script_hashes
-        .iter()
-        .fold(String::new(), |mut out, hash| {
-            let _ = write!(out, " '{hash}'");
-            out
-        });
     let (script, connect) = match policy.js {
         ScriptPolicy::On => (
-            format!("'self' 'unsafe-inline' data:{network}{hashes}"),
+            format!("'self' 'unsafe-inline' data:{network}"),
             format!("'self'{network}"),
         ),
-        ScriptPolicy::Off if hashes.is_empty() => ("'none'".to_owned(), "'none'".to_owned()),
-        ScriptPolicy::Off => (hashes.trim_start().to_owned(), "'self'".to_owned()),
+        ScriptPolicy::Off if host_script_hashes.is_empty() => {
+            ("'none'".to_owned(), "'none'".to_owned())
+        }
+        ScriptPolicy::Off => (
+            host_script_hashes
+                .iter()
+                .map(|hash| format!("'{hash}'"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            "'self'".to_owned(),
+        ),
     };
     format!(
         "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; \
@@ -325,7 +331,11 @@ mod tests {
             },
             ..PagePolicy::default()
         };
-        let csp = content_security_policy(&on, &[]);
+        let csp = content_security_policy(&on, std::slice::from_ref(&hash));
+        assert!(
+            !csp.contains("sha256-"),
+            "a hash makes browsers ignore 'unsafe-inline': {csp}"
+        );
         assert!(csp.contains("script-src 'self' 'unsafe-inline' data: https://cdn.example"));
         assert!(!csp.contains("bad host"));
     }

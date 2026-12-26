@@ -384,6 +384,8 @@ pub struct BmuxApp {
     transcript_selection_pinned: bool,
     latest_history_sequence: Option<u64>,
     pending_submissions: PendingSubmissions,
+    /// Answers of page tools since [`Self::take_page_result`].
+    page_results: u32,
     /// Text of this client's accepted steering still waiting for its turn, returned to the
     /// composer if the turn is interrupted before delivering it.
     own_pending_steering: std::collections::BTreeMap<bcode_session_models::SubmissionId, String>,
@@ -589,6 +591,7 @@ impl BmuxApp {
             transcript_selection_pinned: false,
             latest_history_sequence: None,
             pending_submissions: PendingSubmissions::default(),
+            page_results: 0,
             own_pending_steering: std::collections::BTreeMap::new(),
             carried_steering: std::collections::BTreeSet::new(),
             activity_frame: 0,
@@ -5211,14 +5214,26 @@ impl BmuxApp {
         }
     }
 
+    /// Whether a page tool answered since the last call: it may have opened a page in the
+    /// browser, which can send messages from there.
+    pub const fn take_page_result(&mut self) -> bool {
+        std::mem::replace(&mut self.page_results, 0) > 0
+    }
+
     fn push_tool_result(
         &mut self,
         tool_call_id: &str,
         _result: &str,
         is_error: bool,
-        _semantic_result: Option<&ToolInvocationResult>,
+        semantic_result: Option<&ToolInvocationResult>,
         application: SessionEventApplication,
     ) {
+        if application.live_activity()
+            && let Some(ToolInvocationResult::Artifact { artifact }) = semantic_result
+            && artifact.schema == bcode_page_models::PAGE_ARTIFACT_SCHEMA
+        {
+            self.page_results = self.page_results.saturating_add(1);
+        }
         self.update_tool_result_status(tool_call_id, is_error, application);
     }
 

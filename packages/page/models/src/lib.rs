@@ -36,7 +36,8 @@ pub use bpdl::page as contract;
 pub use bpdl::page::{
     FenceResourcesRequest, FenceResourcesUpdate, LibraryRange, ObserveMessageRequest,
     PageBridgeMessage, PageResourcesResponse, PendingFenceResources, ReadLibraryRangeRequest,
-    ResolveFenceResourcesRequest, ServePageRequest, ServePageResponse, TakePageMessagesResponse,
+    ResolveFenceResourcesRequest, ServePageRequest, ServePageResponse, TakePageMessagesRequest,
+    TakePageMessagesResponse,
 };
 
 /// Tool artifact schema of a page produced by a tool.

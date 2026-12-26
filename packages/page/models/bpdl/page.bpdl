@@ -16,6 +16,9 @@ interface page {
     record serve-page-request {
         /// The page rendering to serve: a `PageRef` as its artifact metadata.
         page: json,
+        /// The session that owns the page: only it gets the messages the page sends. A page
+        /// without one can send none.
+        session_id: string?,
     }
 
     /// A served page.
@@ -133,9 +136,18 @@ interface page {
         payload: string,
     }
 
-    /// Messages served pages sent, oldest first.
+    /// Whose messages to take.
+    record take-page-messages-request {
+        /// The session that owns the pages.
+        session_id: string,
+    }
+
+    /// Messages a session's served pages sent, oldest first.
     record take-page-messages-response {
         @default messages: list<page-bridge-message>,
+        /// Whether more may come: messages wait, or a page of the session that may send some
+        /// is still served.
+        @default serving: bool,
     }
 
     /// Serve a page on its own local origin and return its URL.
@@ -156,6 +168,7 @@ interface page {
     /// One bounded range of a library in a session's page store.
     command read-library-range(request: read-library-range-request) -> library-range;
 
-    /// Take the messages served pages sent through `window.bcode.send`, oldest first.
-    command take-messages() -> take-page-messages-response;
+    /// Take the messages a session's served pages sent through `window.bcode.send`, oldest
+    /// first.
+    command take-messages(request: take-page-messages-request) -> take-page-messages-response;
 }

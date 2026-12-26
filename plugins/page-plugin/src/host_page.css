@@ -1,0 +1,8 @@
+html, body { margin: 0; height: 100%; }
+body { display: flex; flex-direction: column; }
+iframe { flex: 1; min-height: 0; width: 100%; border: 0; background: #fff; }
+#bar { display: flex; gap: 1em; align-items: center; padding: .5em 1em;
+  font: 14px system-ui, sans-serif; background: #161a20; color: #e0e4ec; overflow-wrap: anywhere; }
+#bar[hidden] { display: none; }
+#bar a { color: #9fcaff; }
+#bar button { margin-left: auto; }

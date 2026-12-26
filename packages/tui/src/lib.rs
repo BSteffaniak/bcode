@@ -78,6 +78,7 @@ pub(crate) mod managed_flow;
 mod managed_progress_tests;
 mod onboarding_program;
 pub(crate) mod onboarding_render;
+pub(crate) mod page_bridge;
 pub(crate) mod palette_flow;
 pub(crate) mod pending_submission;
 pub(crate) mod pending_submissions;

@@ -16,7 +16,7 @@
 //!   already holds them. The result reports what was not fetched.
 //! * Service `page/v1` ([`contract`]) serves a page on its own localhost origin for the
 //!   browser view ([`serve`]), stores the `page` fences of assistant messages and handles
-//!   their external resources, and hands over messages sent by pages it served for the client.
+//!   their external resources, and hands a session the messages its served pages sent.
 //! * Prompt contributions tell the model when and how to show answers as pages.
 //! * The TUI adapter (feature `tui`) renders the artifact's header and embeds the page; the
 //!   host lays it out with `bmux_html_view`. Without this plugin the artifact shows its
@@ -42,7 +42,8 @@ use bcode_page_models::{
     PAGE_ARTIFACT_SCHEMA, PAGE_ARTIFACT_SCHEMA_VERSION, PAGE_PLUGIN_ID, PageId, PageOpen,
     PageOwner, PagePolicy, PageRef, PageResourcesResponse, PageVersionRecord,
     PendingFenceResources, ReadLibraryRangeRequest, ResolveFenceResourcesRequest, ScriptPolicy,
-    ServePageRequest, ServePageResponse, TakePageMessagesResponse, contract,
+    ServePageRequest, ServePageResponse, TakePageMessagesRequest, TakePageMessagesResponse,
+    contract,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{PluginConfigContext, prompt_contribution};
@@ -169,12 +170,9 @@ impl PluginPageConfig {
     /// Fetch bounds: the defaults, with libraries capped by `[page.limits] library_mb`
     /// (never above what the page store keeps).
     fn fetch_limits(&self) -> FetchLimits {
-        let mut limits = FetchLimits::default();
-        if let Some(mb) = self.limits.library_mb {
-            limits.max_library_bytes =
-                (u64::from(mb) * 1024 * 1024).min(bcode_page::store::MAX_ASSET_BYTES as u64);
-        }
-        limits
+        self.limits
+            .library_mb
+            .map_or_else(FetchLimits::default, FetchLimits::with_library_mb)
     }
 
     fn browser_file(&self) -> bool {
@@ -310,10 +308,9 @@ impl contract::v1::Page for PagePlugin {
     fn take_messages(
         &self,
         _cx: &Call,
+        request: TakePageMessagesRequest,
     ) -> impl Future<Output = author::Result<TakePageMessagesResponse>> + Send {
-        std::future::ready(Ok(TakePageMessagesResponse {
-            messages: self.server.take_messages("client"),
-        }))
+        std::future::ready(Ok(self.server.take_messages(&request.session_id)))
     }
 }
 
@@ -398,6 +395,9 @@ struct OpenArguments {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PageDescriptor {
     artifact_root: Option<PathBuf>,
+    /// The session that owns the pages; it gets the messages a served page sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
     /// URLs the invocation may fetch: allowed by `[page] sources`, or asked about (they are
     /// the preparation's web operations, which the approval covers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -545,6 +545,8 @@ fn page_policy_operation(
         });
     let descriptor = PageDescriptor {
         artifact_root,
+        session_id: bcode_tool::ToolSessionRuntimeContext::from_host_context(&request.host_context)
+            .map(|context| context.session_id),
         fetch: plan.allowed.iter().chain(&plan.asked).cloned().collect(),
         skipped: plan.skipped,
     };
@@ -725,7 +727,7 @@ impl PagePlugin {
         let result = match invocation.name.as_str() {
             PAGE_CREATE => create(&store, invocation, config, &resources),
             PAGE_UPDATE => update(&store, invocation, &resources),
-            PAGE_OPEN => self.open(&store, &root, invocation, config),
+            PAGE_OPEN => self.open(&store, &root, invocation, config, descriptor.session_id),
             name => Err(format!("unsupported page tool: {name}")),
         };
         result.unwrap_or_else(tool_error)
@@ -737,6 +739,7 @@ impl PagePlugin {
         root: &Path,
         invocation: &ToolInvocationRequest,
         config: &PluginPageConfig,
+        session: Option<String>,
     ) -> Result<ToolInvocationResponse, String> {
         let arguments: OpenArguments = serde_json::from_value(invocation.arguments.clone())
             .map_err(|error| format!("invalid {PAGE_OPEN} arguments: {error}"))?;
@@ -760,7 +763,7 @@ impl PagePlugin {
             PageOpen::Inline => "Shown inline.".to_owned(),
             PageOpen::Panel => "The reader can open it in a panel with `p`.".to_owned(),
             PageOpen::Browser => {
-                let url = self.serve_record(store, root, &record, config)?;
+                let url = self.serve_record(store, root, &record, config, session)?;
                 open::that_detached(&url)
                     .map_err(|error| format!("cannot open a browser: {error}"))?;
                 format!("Opened in the browser at {url}.")
@@ -786,20 +789,25 @@ impl PagePlugin {
         root: &Path,
         record: &PageVersionRecord,
         config: &PluginPageConfig,
+        session: Option<String>,
     ) -> Result<String, String> {
         let assets = store
             .resolve_assets(record)
             .map_err(|error| error.to_string())?;
         self.server
             .serve(
-                &root.display().to_string(),
-                record.page_id.as_str(),
+                &serve::PageKey {
+                    session,
+                    source: serve::PageSource::Store(root.to_owned()),
+                    page_id: record.page_id.as_str().to_owned(),
+                },
                 Some(record.version.0),
                 serve::ServedVersion {
-                    html: record.source.html.clone(),
+                    html: bcode_page::html::link_bridge(&record.source.html),
                     assets,
                     policy: config.cap(&record.policy),
                     digest: record.html_digest.clone(),
+                    title: record.title.clone(),
                 },
             )
             .map_err(|error| format!("cannot serve the page: {error}"))
@@ -819,14 +827,15 @@ impl PagePlugin {
         let url = self
             .server
             .serve(
-                "client",
-                page.page_id.as_str(),
+                &serve::PageKey {
+                    session: request.session_id,
+                    source: serve::PageSource::Client,
+                    page_id: page.page_id.as_str().to_owned(),
+                },
                 page.version.map(|version| version.0),
                 version,
             )
             .map_err(|error| author::Error::service("serve_failed", error.to_string()))?;
-        self.server
-            .set_title("client", page.page_id.as_str(), page.title);
         Ok(ServePageResponse { url })
     }
 }
