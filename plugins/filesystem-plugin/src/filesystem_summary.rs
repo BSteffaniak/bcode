@@ -26,7 +26,14 @@ pub fn filesystem_tool_presentation(
         "bcode.filesystem.list" => (path, count(payload, "entries", "entry", "entries")),
         "bcode.filesystem.find" => (path, count(payload, "paths", "path", "paths")),
         "bcode.filesystem.grep" | "bcode.filesystem.artifact.grep" => {
-            (path, count(payload, "matches", "match", "matches"))
+            let found = count(payload, "matches", "match", "matches")
+                .or_else(|| count(payload, "files", "file", "files"))
+                .or_else(|| {
+                    let files = count(payload, "counts", "file", "files")?;
+                    let total = payload.get("total").and_then(Value::as_u64)?;
+                    Some(format!("{} in {files}", matches(total)))
+                });
+            (path, found)
         }
         "bcode.filesystem.exists" => (
             path,
@@ -95,6 +102,11 @@ fn count(payload: &Value, key: &str, one: &str, many: &str) -> Option<String> {
     Some(format!("{len}{} {noun}", if partial { "+" } else { "" }))
 }
 
+fn matches(total: u64) -> String {
+    let noun = if total == 1 { "match" } else { "matches" };
+    format!("{total} {noun}")
+}
+
 fn plural(value: u64, noun: &str) -> String {
     if value == 1 {
         format!("1 {noun}")
@@ -143,6 +155,19 @@ mod tests {
         );
         assert_eq!(grep.summary.as_deref(), Some("1 match"));
         assert_eq!(grep.target, None);
+        for (payload, expected) in [
+            (
+                serde_json::json!({ "files": ["a", "b"], "partial": true }),
+                "2+ files",
+            ),
+            (
+                serde_json::json!({ "counts": [{ "path": "a", "count": 3 }], "total": 3 }),
+                "3 matches in 1 file",
+            ),
+        ] {
+            let grep = present("bcode.filesystem.grep", &payload);
+            assert_eq!(grep.summary.as_deref(), Some(expected));
+        }
         let exists = present(
             "bcode.filesystem.exists",
             &serde_json::json!({ "path": "/repo/gone", "exists": false }),
