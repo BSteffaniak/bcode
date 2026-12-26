@@ -163,6 +163,9 @@ impl Default for TesseractEngineBuilder {
 
 impl TesseractEngineBuilder {
     /// Selects the runtime backend.
+    ///
+    /// The default is [`RuntimeSelection::BundledDefault`], which fails in builds
+    /// without a bundled version.
     #[must_use]
     pub fn runtime(mut self, runtime: RuntimeSelection) -> Self {
         self.runtime = runtime;
@@ -397,6 +400,8 @@ impl TesseractRuntime {
 
     /// Returns whether this runtime can initialize `language` without an
     /// explicit datapath.
+    ///
+    /// Pass one language code: a `+`-joined combination returns `false`.
     #[must_use]
     pub fn has_language(&self, language: &str) -> bool {
         let file_name = format!("{language}.traineddata");
@@ -852,6 +857,7 @@ impl TesseractEngine {
     /// A linked backend without an explicit datapath initializes from embedded
     /// traineddata when the requested language is embedded in this binary.
     /// Otherwise Tesseract reads `<language>.traineddata` from the datapath.
+    /// A `+`-joined combination is never taken from embedded data.
     ///
     /// # Errors
     ///

@@ -59,7 +59,8 @@ impl GrayImage {
 /// Result of [`deskew`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Deskewed {
-    /// The rotated image (a copy of the input when no skew was found).
+    /// The rotated image, or an unrotated copy when the skew is negligible or
+    /// `confidence` is below 3.
     pub image: GrayImage,
     /// Detected skew in degrees.
     pub angle_degrees: f32,
@@ -106,6 +107,7 @@ pub fn contrast_normalize(image: &GrayImage, tile: u32) -> Result<GrayImage> {
 ///
 /// # Errors
 ///
+/// * the image width or height is below `2 * window_half_size + 3`
 /// * Leptonica fails, or Leptonica is not linked in this build
 ///
 /// # Panics
