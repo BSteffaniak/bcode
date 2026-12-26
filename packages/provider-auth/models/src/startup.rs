@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 pub enum StartupCredentialSource {
     /// Request-local use is authorized by the field's invocation declaration.
     Environment { name: String },
-    /// Explicit import is required before this source can be used.
+    /// Explicit import is required before this source can be used. `source_index` is its position
+    /// in the field's discovery sources; `label` is its variable or source application name.
     Import { source_index: usize, label: String },
 }
 

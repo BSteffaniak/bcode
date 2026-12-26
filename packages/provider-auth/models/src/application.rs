@@ -31,7 +31,8 @@ pub trait AccountRoutingApplication: Sync {
     ) -> impl Future<Output = Result<crate::AccountRouting, AuthPoolApplicationFailure>> + Send;
     /// Change explicit next-turn or new-session routing.
     /// # Errors
-    /// Fails for invalid accounts, scope, or persistence failure.
+    /// Fails for unavailable sessions or configuration state, invalid accounts, scope, or
+    /// persistence failure.
     fn set_account_routing(
         &self,
         session_id: String,
@@ -39,7 +40,8 @@ pub trait AccountRoutingApplication: Sync {
     ) -> impl Future<Output = Result<crate::AccountRouting, AuthPoolApplicationFailure>> + Send;
     /// Pause/resume an account throughout the session's configuration.
     /// # Errors
-    /// Fails for unknown accounts or persistence failure.
+    /// Fails for unavailable sessions or configuration state, unknown accounts, or persistence
+    /// failure.
     fn set_account_pause(
         &self,
         session_id: String,
@@ -47,7 +49,8 @@ pub trait AccountRoutingApplication: Sync {
     ) -> impl Future<Output = Result<crate::AccountRouting, AuthPoolApplicationFailure>> + Send;
     /// Change display metadata without changing credential identity.
     /// # Errors
-    /// Fails for unknown accounts, invalid labels, or persistence failure.
+    /// Fails for unavailable sessions or configuration state, unknown accounts, invalid labels,
+    /// or persistence failure.
     fn rename_account(
         &self,
         session_id: String,
@@ -142,13 +145,15 @@ pub struct AccountLifecycleExecution {
 pub trait AccountLifecycleApplication: Sync {
     /// Discover registered providers and their explicitly owned profiles.
     /// # Errors
-    /// Fails when the caller configuration or runtime registry is unavailable.
+    /// Fails when the application, caller configuration or runtime registry is unavailable, or
+    /// local inspection is interrupted.
     fn account_lifecycle_catalog(
         &self,
     ) -> impl Future<Output = Result<AccountLifecycleCatalog, AuthPoolApplicationFailure>> + Send;
     /// Preview local effects and retain an immutable plan for this caller.
     /// # Errors
-    /// Fails for invalid ownership, unsupported revocation, or unavailable state.
+    /// Fails for invalid ownership, unsupported revocation, unavailable state, or too many
+    /// pending plans.
     fn preview_account_lifecycle(
         &self,
         request: crate::account_lifecycle::AccountLifecycleRequest,
@@ -156,7 +161,9 @@ pub trait AccountLifecycleApplication: Sync {
     ) -> impl Future<Output = Result<AccountLifecyclePlan, AuthPoolApplicationFailure>> + Send;
     /// Execute a reviewed single-use plan, revalidating authoritative state.
     /// # Errors
-    /// Fails for an expired, foreign, stale, or unavailable plan.
+    /// Fails for an expired, foreign, stale, or unavailable plan, unavailable account custody,
+    /// or interrupted execution, whose effects are then uncertain. Failures of the local action
+    /// itself are reported in the returned outcome.
     fn execute_account_lifecycle(
         &self,
         plan_id: String,

@@ -10,7 +10,8 @@ impl AuthRefreshBeginRequest {
     /// Validate bounded input before host ownership checks.
     ///
     /// # Errors
-    /// Rejects unsupported versions, invalid identifiers, or oversized credential records.
+    /// Rejects unsupported versions, invalid identifiers, empty or excessive credential records,
+    /// or blank or oversized credential values.
     pub fn validate(&self) -> Result<(), AuthContractError> {
         AuthCredentialUpdateRequest {
             schema_version: self.schema_version,

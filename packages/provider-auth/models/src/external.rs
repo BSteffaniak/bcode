@@ -15,24 +15,42 @@ use crate::{
 /// before mutation and never return credential material.
 pub trait ExternalAuthApplication {
     /// Discover declared documents of enabled providers, by presence only.
+    ///
+    /// # Errors
+    /// Fails for invalid enabled declarations, an unresolvable home directory, or an
+    /// unavailable application.
     fn discover_external_auth(
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<ExternalAuthCandidate>, ExternalAuthError>> + Send;
     /// Persist approval of a discovered connection the user explicitly confirmed.
+    ///
+    /// # Errors
+    /// Fails for stale candidates or invalid declarations, unreadable or unsupported documents,
+    /// damaged or unavailable consent state, or an unavailable application.
     fn approve_external_auth(
         &self,
         candidate: ExternalAuthCandidate,
     ) -> impl std::future::Future<Output = Result<ExternalAuthGrant, ExternalAuthError>> + Send;
     /// List approvals, including stale ones available for revocation.
+    ///
+    /// # Errors
+    /// Fails for damaged or unavailable consent state, or an unavailable application.
     fn list_external_auth(
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<ExternalAuthGrant>, ExternalAuthError>> + Send;
-    /// Revoke one approval without reading its source.
+    /// Revoke one approval without reading its source. Returns `false` if there was none.
+    ///
+    /// # Errors
+    /// Fails for damaged or unavailable consent state, or an unavailable application.
     fn revoke_external_auth(
         &self,
         binding_id: String,
     ) -> impl std::future::Future<Output = Result<bool, ExternalAuthError>> + Send;
     /// Approved connections with their current local status. Reads approved sources only.
+    ///
+    /// # Errors
+    /// Fails for damaged or unavailable consent state, an unresolvable home directory, or an
+    /// unavailable application. Per-connection problems are reported as statuses.
     fn external_auth_status(
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<ExternalAuthConnection>, ExternalAuthError>> + Send;
@@ -151,7 +169,7 @@ pub struct AuthLiteralTokenPolicy {
 }
 
 impl AuthLiteralTokenPolicy {
-    /// Whether the value is a non-empty literal permitted by every declared constraint.
+    /// Whether the value is a non-blank literal permitted by every declared constraint.
     #[must_use]
     pub fn permits(&self, value: &str) -> bool {
         let mut bytes = value.bytes();
@@ -281,7 +299,8 @@ pub struct ExternalAuthCandidate {
     pub target: ExternalAuthTarget,
     /// Display-only owning application.
     pub application: String,
-    /// Whether the document is present. Presence is not format or remote validity.
+    /// Whether the document is present as a regular file within the size limit. Presence is not
+    /// format or remote validity.
     pub available: bool,
 }
 
@@ -316,7 +335,7 @@ pub enum ExternalConnectionStatus {
     AccountChanged,
     /// The document is missing or no longer in a supported format.
     SourceUnavailable,
-    /// The provider no longer declares this connection.
+    /// The provider no longer declares this connection, or its document location has changed.
     DeclarationChanged,
 }
 
@@ -388,7 +407,7 @@ pub enum ExternalAuthError {
         "this model or endpoint is not one the provider recommends for this external connection; choose a model listed for the connection in /model"
     )]
     DestinationRejected,
-    /// Consent state could not be safely persisted or read.
+    /// Consent state could not be safely persisted or read, or the application was unavailable.
     #[error("external connection state is unavailable")]
     StateUnavailable,
     /// The request is malformed.

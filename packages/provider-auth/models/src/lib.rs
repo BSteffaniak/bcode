@@ -92,7 +92,7 @@ pub enum AuthPoolPreferenceSource {
     Declarative,
     /// The model/provider auth profile selected outside the pool.
     SelectedProfile,
-    /// The first available profile in effective pool order.
+    /// The first profile in effective pool order, regardless of cooldown.
     PoolOrder,
 }
 
@@ -212,11 +212,12 @@ pub const MAX_AUTH_LABEL_BYTES: usize = 128;
 pub const MAX_AUTH_TEXT_BYTES: usize = 4 * 1024;
 /// Maximum authentication methods in one provider contribution.
 pub const MAX_AUTH_METHODS: usize = 16;
-/// Maximum secret fields in one generic enrollment method.
+/// Maximum secret fields in one generic enrollment method. Also bounds several other
+/// collections, such as credentials, prompt choices and external sources.
 pub const MAX_AUTH_SECRET_FIELDS: usize = 16;
 /// Maximum UTF-8 bytes in opaque interactive-flow state.
 pub const MAX_AUTH_FLOW_STATE_BYTES: usize = 64 * 1024;
-/// Maximum normalized effects returned by one interactive-flow step.
+/// Maximum normalized effects, and also diagnostics, returned by one interactive-flow step.
 pub const MAX_AUTH_FLOW_EFFECTS: usize = 16;
 /// Maximum wait requested by one normalized interactive-flow effect.
 pub const MAX_AUTH_WAIT_MILLIS: u64 = 5 * 60 * 1_000;
@@ -228,8 +229,8 @@ impl AuthCredentialUpdateRequest {
     ///
     /// # Errors
     ///
-    /// Returns an error for unsupported versions, invalid profile/credential IDs, an empty or
-    /// excessive credential set, or oversized credential values.
+    /// Returns an error for unsupported versions, invalid provider/profile/credential IDs, an
+    /// empty or excessive credential set, or blank or oversized credential values.
     pub fn validate(&self) -> Result<(), AuthContractError> {
         validate_schema(
             "auth credential update",
@@ -300,6 +301,8 @@ impl AuthProviderContribution {
     ///
     /// Returns an error for an unsupported schema, invalid identifier, invalid text bound,
     /// duplicate method, empty method list, excessive method count, or invalid nested method.
+    /// Also returns an error for too many external sources, or an external source that is
+    /// invalid, duplicated, or names an undeclared method.
     pub fn validate(&self) -> Result<(), AuthContractError> {
         validate_schema(
             "auth provider contribution",
@@ -394,7 +397,8 @@ impl AuthMethodContribution {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid IDs, text, field counts, or duplicate credentials.
+    /// Returns an error for invalid IDs, text, field counts, or duplicate credentials, and for
+    /// any field or credential declaration that fails its own validation.
     pub fn validate(&self) -> Result<(), AuthContractError> {
         match self {
             Self::SecretFields {
@@ -518,7 +522,8 @@ impl AuthSecretField {
     /// # Errors
     ///
     /// Returns an error for invalid credential/storage IDs, invalid prompt bounds, or invalid
-    /// validation bounds.
+    /// validation bounds. Also returns an error for too many or invalid discovery sources, or
+    /// too many, invalid, or duplicate invocation environment names.
     pub fn validate(&self) -> Result<(), AuthContractError> {
         validate_id("credential_id", &self.credential_id)?;
         validate_storage_key(&self.storage_key)?;
@@ -596,7 +601,8 @@ pub enum AuthCredentialSource {
         relative_path: String,
         /// JSON pointer to the static credential.
         pointer: String,
-        /// Optional exact discriminator required before interpreting the credential.
+        /// Optional exact `(JSON pointer, value)` discriminator required before interpreting
+        /// the credential.
         discriminator: Option<(String, String)>,
     },
 }
@@ -620,7 +626,8 @@ impl AuthSecretValidation {
     ///
     /// # Errors
     ///
-    /// Returns an error when bounds are inverted or a prefix is empty or exceeds the maximum.
+    /// Returns an error when bounds are inverted, or a prefix is blank, longer than
+    /// [`MAX_AUTH_LABEL_BYTES`], or longer than the configured maximum.
     pub fn validate(&self) -> Result<(), AuthContractError> {
         if let (Some(min), Some(max)) = (self.min_bytes, self.max_bytes)
             && min > max
@@ -745,8 +752,8 @@ impl AuthFlowResponse {
     /// # Errors
     ///
     /// Returns an error for unsupported versions, excessive payloads, invalid effects or
-    /// diagnostics, secret-bearing diagnostics, invalid credential IDs, or inconsistent terminal
-    /// state.
+    /// diagnostics, more than one effect accepting an answer, invalid credential IDs, or state,
+    /// credentials, or effects that conflict with the status.
     pub fn validate(&self) -> Result<(), AuthContractError> {
         validate_schema(
             "auth flow response",
@@ -921,11 +928,12 @@ pub enum AuthContractError {
         expected: u16,
         actual: u16,
     },
-    /// Identifier is empty or contains unsupported characters.
+    /// Identifier is empty, longer than [`MAX_AUTH_ID_BYTES`], or contains unsupported
+    /// characters.
     InvalidId { field: &'static str },
     /// A storage key is not a valid environment-shaped vault key.
     InvalidStorageKey,
-    /// Required collection is empty.
+    /// Required collection is empty, or has no required entry.
     EmptyCollection { field: &'static str },
     /// Collection exceeds a contract bound.
     CountExceeded {
@@ -933,7 +941,7 @@ pub enum AuthContractError {
         actual: usize,
         max: usize,
     },
-    /// Text exceeds a contract bound.
+    /// Text exceeds a contract bound, or required text is blank.
     LengthExceeded {
         field: &'static str,
         actual: usize,
@@ -941,13 +949,15 @@ pub enum AuthContractError {
     },
     /// A collection contains a duplicate local ID.
     DuplicateId { field: &'static str, id: String },
-    /// Configured minimum exceeds configured maximum.
+    /// Configured minimum exceeds configured maximum. Also reports a disallowed relative path,
+    /// with placeholder bounds.
     InvalidBounds {
         field: &'static str,
         min: usize,
         max: usize,
     },
-    /// Interactive-flow shape conflicts with its lifecycle operation or status.
+    /// Interactive-flow shape conflicts with its lifecycle operation or status, an answer is
+    /// not acceptable, or an external source declaration is inconsistent.
     InvalidFlowShape(&'static str),
     /// Wait effect exceeds the host contract bound.
     WaitExceeded { actual: u64, max: u64 },

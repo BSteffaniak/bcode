@@ -48,7 +48,7 @@ pub struct AccountLifecyclePreview {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountLifecycleEffect {
-    /// No mutation was attempted.
+    /// Nothing was changed: no mutation was needed or attempted, or publication was rejected.
     NotAttempted,
     /// The requested postcondition was established (possibly already absent).
     Complete,

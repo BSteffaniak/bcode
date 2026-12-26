@@ -85,7 +85,8 @@ impl Drop for SensitiveAuthInteraction {
 impl AuthSensitiveInput {
     /// Create bounded secret input; invalid input is cleared on drop.
     /// # Errors
-    /// Returns `InvalidInput` for missing/oversized identifiers or values.
+    /// Returns [`InvalidSensitiveInput`] for empty or oversized identifiers or values, or those
+    /// containing control characters.
     pub fn new(request_id: String, value: String) -> Result<Self, InvalidSensitiveInput> {
         let input = Self { request_id, value };
         if !input.is_valid() {

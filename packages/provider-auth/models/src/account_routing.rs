@@ -40,7 +40,8 @@ pub enum AccountRoutingScope {
     Both,
 }
 
-/// Set or reset routing for the session's selected model preset.
+/// Set or reset routing for a session, the new-session default of its selected model preset, or
+/// both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetAccountRoutingRequest {
     /// State to update.
