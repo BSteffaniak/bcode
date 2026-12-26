@@ -41,10 +41,10 @@ use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 
 const PLUGIN_ID: &str = "example.hello";
 
-/// Events the `emit-flood` operation emits.
+/// Most events `emit-flood` emits; it stops early at the first refused emit.
 pub const EMIT_FLOOD_EVENTS: u32 = 1024;
 
-/// How long `wait-cancelled` waits.
+/// The longest `wait-cancelled` waits for the call to be cancelled.
 const CANCELLATION_WAIT: Duration = Duration::from_secs(5);
 
 /// Example plugin used by smoke tests.
