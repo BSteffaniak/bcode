@@ -27,10 +27,10 @@
 //!   `diff_hunks` and `related_files` their file).
 //! * Guide tools (`guide.start`, `guide.write`) change only a versioned guide of the review, and
 //!   `guide_preferences` reads or changes the user's standing guide preferences: they are allowed
-//!   by default like reads, under their own permission category `code_review.guide`, which users
-//!   can set to ask. `guide.start` and `guide.plan` declare the context files they read,
-//!   `guide.write` and `guide.check` the cited files. `guide.get`, `guide.check`, `guide.plan`,
-//!   `guide.export` and `guide_status` are read-only.
+//!   by default like reads, under their own permission category `code_review.guide`. Users can set
+//!   each to ask by its exact tool name, not by the category. `guide.start` and `guide.plan`
+//!   declare the context files they read, `guide.write` and `guide.check` the cited files.
+//!   `guide.get`, `guide.check`, `guide.plan`, `guide.export` and `guide_status` are read-only.
 //! * `publish` exports the review and asks by default. An `output_path` must be a relative path
 //!   without `..`, taken from the session's working directory (symbolic links are followed); the
 //!   publish also declares that file as a write, so write path rules apply and the prompt names
@@ -68,7 +68,7 @@ pub const TOOL_PREFIX: &str = "code_review.";
 pub const CATEGORY_READ: &str = "code_review.read";
 /// Permission category of the tools that change the review.
 pub const CATEGORY_WRITE: &str = "code_review.write";
-/// Permission category of the tools that send the review out.
+/// Permission category of the tools that export the review to a local file.
 pub const CATEGORY_PUBLISH: &str = "code_review.publish";
 /// Permission category of the tools that write guided-review guides or guide preferences.
 pub const CATEGORY_GUIDE: &str = "code_review.guide";
@@ -84,7 +84,7 @@ pub enum Access {
     Read,
     /// Changes its stored state.
     Write,
-    /// Sends it out of the repository.
+    /// Previews it or exports it to a local file.
     Publish,
     /// Writes one of its guided-review guides (a derived, versioned artifact) or the user's
     /// guide preferences, allowed by default like a read.
