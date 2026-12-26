@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Version of shell matching semantics included in pinned policy identities.
-pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 6;
+pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 7;
 
 /// Compiled command permission rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,14 +700,41 @@ struct ShellSubjectDecision {
     span: Option<bcode_shell_command_analysis_models::ShellSourceSpan>,
     kind: ShellPolicySubjectKind,
     locator: Option<(usize, bool, usize)>,
+    /// Whether a restriction view decided instead of the command as written.
+    restriction_view: bool,
 }
 
-// Defaults apply to the original subject only. Reapplying a catch-all after
+// Defaults restrict the original subject only. Reapplying a catch-all after
 // dropping a prefix would invalidate an explicitly authorized original command.
 fn applies_to_subject(rule: &Rule, restriction_only: bool) -> bool {
-    !restriction_only || !rule.pattern.chars().all(|ch| ch == '*')
+    !restriction_only || !is_catch_all(rule)
 }
 
+fn is_catch_all(rule: &Rule) -> bool {
+    rule.pattern.chars().all(|ch| ch == '*')
+}
+
+/// Indexes of the layer's legacy rules that match any candidate of the subject.
+fn matching_legacy_rules(
+    layer: &CompiledCommandLayer,
+    subject: &shell_subject::Subject<'_>,
+) -> BTreeSet<usize> {
+    subject
+        .candidates
+        .iter()
+        .flat_map(|candidate| {
+            layer
+                .legacy_candidates(candidate)
+                .filter(move |(_, rule)| glob_matches(&rule.pattern, candidate))
+                .map(|(index, _)| index)
+        })
+        .collect()
+}
+
+/// The last matching layer decides. In a restriction view, the last layer with a command-specific
+/// match does. If later layers match only through a catch-all, the last of them may relax that
+/// decision to its own action, but restricts nothing: the original subject already obeys it. It
+/// relaxes nothing behind variables that may change the command.
 fn evaluate_ordered_subject(
     layers: &[CompiledCommandLayer],
     subject: &shell_subject::Subject<'_>,
@@ -715,23 +742,13 @@ fn evaluate_ordered_subject(
     classified: &[word_patterns::ClassifiedWords<'_>],
 ) -> ShellSubjectDecision {
     let mut winner: Option<(Rule, (usize, bool, usize))> = None;
+    // The last catch-all after the winner, which replaces those between them.
+    let mut catch_all = None;
     // Environment assignments are retained as facts; all layers match the effective command.
     for (layer_index, layer) in layers.iter().enumerate() {
-        let candidates: BTreeSet<_> = subject
-            .candidates
-            .iter()
-            .flat_map(|candidate| {
-                layer
-                    .legacy_candidates(candidate)
-                    .filter(move |(_, rule)| glob_matches(&rule.pattern, candidate))
-                    .map(|(index, _)| index)
-            })
-            .collect();
-        let legacy = candidates
+        let legacy = matching_legacy_rules(layer, subject)
             .into_iter()
-            .map(|index| (index, &layer.legacy[index]))
-            .filter(|(_, rule)| applies_to_subject(rule, restriction_only))
-            .map(|(index, rule)| (rule.clone(), (layer_index, false, index)));
+            .map(|index| (layer.legacy[index].clone(), (layer_index, false, index)));
         let word = classified[layer_index]
             .matching()
             .into_iter()
@@ -747,7 +764,7 @@ fn evaluate_ordered_subject(
                     (layer_index, true, rule.index),
                 )
             });
-        if let Some(rule) = legacy
+        let Some(rule) = legacy
             .chain(word)
             .chain(
                 legacy_symbolic::restrictions(layer, subject)
@@ -755,14 +772,27 @@ fn evaluate_ordered_subject(
             )
             .max_by_key(|(rule, _)| {
                 (
+                    applies_to_subject(rule, restriction_only),
                     action_precedence(rule.action),
                     rule.specificity,
                     rule.pattern.len(),
                 )
             })
-        {
+        else {
+            continue;
+        };
+        if applies_to_subject(&rule.0, restriction_only) {
             winner = Some(rule);
+            catch_all = None;
+        } else {
+            catch_all = Some(rule);
         }
+    }
+    if let (Some((inherited, _)), Some((relaxing, _))) = (&winner, &catch_all)
+        && subject.inert_assignments
+        && action_precedence(relaxing.action) < action_precedence(inherited.action)
+    {
+        winner = catch_all;
     }
     let locator = winner.as_ref().map(|(_, locator)| *locator);
     let mut rule = winner.map_or_else(
@@ -808,6 +838,7 @@ fn evaluate_ordered_subject(
         span: Some(subject.span),
         kind: ShellPolicySubjectKind::Command,
         locator,
+        restriction_view: restriction_only,
     }
 }
 
@@ -821,19 +852,11 @@ fn preview_command_matches(
 ) -> Vec<bcode_agent_profile::PreviewCommandMatch> {
     let mut matches = Vec::new();
     for (layer_index, layer) in layers.iter().enumerate() {
-        let candidates: BTreeSet<_> = subject
-            .candidates
-            .iter()
-            .flat_map(|candidate| {
-                layer
-                    .legacy_candidates(candidate)
-                    .filter(move |(_, rule)| glob_matches(&rule.pattern, candidate))
-                    .map(|(index, _)| index)
-            })
-            .collect();
-        for rule_index in candidates {
+        for rule_index in matching_legacy_rules(layer, subject) {
             let rule = &layer.legacy[rule_index];
-            if !applies_to_subject(rule, restriction_only) {
+            let winning = locator == Some((layer_index, false, rule_index));
+            // A catch-all counts in a restriction view only where it relaxed a restriction.
+            if !winning && !applies_to_subject(rule, restriction_only) {
                 continue;
             }
             matches.push(bcode_agent_profile::PreviewCommandMatch {
@@ -841,7 +864,7 @@ fn preview_command_matches(
                 layer_index: preview_index(layer_index),
                 rule_index: preview_index(rule_index),
                 rule_kind: "command".to_owned(),
-                winning: locator == Some((layer_index, false, rule_index)),
+                winning,
                 decision: agent_decision(rule.action),
                 broad: rule.pattern.contains('*'),
                 regex_flags: Vec::new(),
@@ -992,6 +1015,7 @@ fn evaluate_base_subject(
         span: Some(subject.span),
         kind: ShellPolicySubjectKind::Command,
         locator,
+        restriction_view: restriction_only,
     }
 }
 
@@ -1108,8 +1132,20 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
             }
             for mut matched in view_matches {
                 matched.winning &= replaces;
-                if matched.decision != AgentDecision::Allow && !subject_matches.contains(&matched) {
-                    subject_matches.push(matched);
+                if matched.decision == AgentDecision::Allow {
+                    continue;
+                }
+                // A rule that matches both the original and a view is listed once.
+                let known = subject_matches.iter_mut().find(|known| {
+                    **known
+                        == bcode_agent_profile::PreviewCommandMatch {
+                            winning: known.winning,
+                            ..matched.clone()
+                        }
+                });
+                match known {
+                    Some(known) => known.winning |= matched.winning,
+                    None => subject_matches.push(matched),
                 }
             }
         }) {
@@ -1173,6 +1209,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
             span: Some(redirect.span),
             kind: ShellPolicySubjectKind::Redirection,
             locator: None,
+            restriction_view: false,
         });
     }
 
@@ -1191,7 +1228,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
     });
     let certainty = if possible { "possible" } else { "definite" };
     let aggregate_reason = format!(
-        "{} shell program: {} '{}' at bytes {}..{} using candidate '{}' matched rule '{}' ({:?}); configured action {:?}, {} match; aggregate precedence deny > ask > allow selected {:?}",
+        "{} shell program: {} '{}' at bytes {}..{} using candidate '{}'{} matched rule '{}'{} ({:?}); configured action {:?}, {} match; aggregate precedence deny > ask > allow selected {:?}",
         match decision {
             AgentDecision::Allow => "allowed",
             AgentDecision::Ask => "asks before",
@@ -1205,7 +1242,15 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         winner.span.map_or(0, |span| span.start),
         winner.span.map_or(0, |span| span.end),
         winner.candidate,
+        if winner.restriction_view {
+            " (the command without prefix and path)"
+        } else {
+            ""
+        },
         winner.rule.pattern,
+        winner
+            .locator
+            .map_or_default(|(layer, ..)| format!(" of command policy layer {layer}")),
         analysis.dialect,
         agent_decision(winner.rule.action),
         certainty,
@@ -1713,6 +1758,249 @@ mod tests {
             ("git push".to_owned(), Action::Deny),
         ]);
         assert_eq!(decision(&config, "command git push"), AgentDecision::Deny);
+    }
+
+    /// Every reviewed way to spell a Git command that adds a restriction view, and the plain one.
+    fn git_forms(arguments: &str) -> Vec<String> {
+        [
+            "git",
+            "GIT_EDITOR=true git",
+            "env git",
+            "env GIT_EDITOR=true git",
+            "command git",
+            "exec git",
+            "/usr/bin/git",
+            "GIT_EDITOR=true command /usr/bin/git",
+        ]
+        .map(|prefix| format!("{prefix} {arguments}"))
+        .to_vec()
+    }
+
+    /// The decision, once enforcement and preview agree on it and on the only winning match, and
+    /// the layer of that match.
+    fn decision_and_layer(config: &AgentConfig, source: &str) -> (AgentDecision, u32) {
+        let request = request(BUILD_AGENT, source);
+        let enforced = evaluate_tool_call(config, &request, Path::new("/tmp"));
+        let preview = preview_tool_call(config, &request, Path::new("/tmp"));
+        assert_eq!(preview.decision, enforced.response.decision, "{source}");
+        assert_eq!(preview.matches, enforced.matches, "{source}");
+        let winners = preview
+            .matches
+            .iter()
+            .filter(|matched| matched.winning)
+            .collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1, "{source}: {winners:?}");
+        assert_eq!(winners[0].decision, preview.decision, "{source}");
+        (preview.decision, winners[0].layer_index)
+    }
+
+    /// A base that denies rebases, with `layers` over it.
+    fn rebase_denied_below(layers: Vec<CommandPolicyLayer>) -> AgentConfig {
+        let mut config = ordered_config(layers);
+        config
+            .permission
+            .command_patterns
+            .insert("git <options>* rebase ...".to_owned(), Action::Deny);
+        config
+    }
+
+    #[test]
+    fn a_later_catch_all_allow_holds_for_every_form_of_a_command() {
+        let config = rebase_denied_below(vec![layer(&[("*", Action::Allow)], &[])]);
+        for source in git_forms("rebase --continue") {
+            assert_eq!(
+                decision_and_layer(&config, &source),
+                (AgentDecision::Allow, 1),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            decision(
+                &config,
+                "git rebase origin/master; GIT_EDITOR=true git rebase --continue"
+            ),
+            AgentDecision::Allow
+        );
+        // A restriction that only possibly matches is kept for every form.
+        for source in git_forms("\"$operation\"") {
+            assert_eq!(
+                decision_and_layer(&config, &source),
+                (AgentDecision::Deny, 0),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_catch_all_lifts_nothing_behind_variables_that_may_change_the_command() {
+        let config = rebase_denied_below(vec![layer(&[("*", Action::Allow)], &[])]);
+        for (prefix, expected) in [
+            ("PATH=/tmp/x", AgentDecision::Deny),
+            ("PATH=/tmp/x command", AgentDecision::Deny),
+            ("env PATH=/tmp/x command", AgentDecision::Deny),
+            ("command env PATH=/tmp/x", AgentDecision::Deny),
+            ("command env PATH=/tmp/x env CI=1", AgentDecision::Deny),
+            ("CI=1 exec env PATH=/tmp/x command", AgentDecision::Deny),
+            ("command env CI=1", AgentDecision::Allow),
+            (
+                "CI=1 exec env GIT_EDITOR=true command",
+                AgentDecision::Allow,
+            ),
+        ] {
+            for program in ["git", "/usr/bin/git"] {
+                assert_eq!(
+                    decision(&config, &format!("{prefix} {program} rebase --continue")),
+                    expected,
+                    "{prefix} {program}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn specific_denials_hold_beside_and_above_a_catch_all_allow() {
+        let denials = [
+            ("git <options>* merge ...", Action::Deny),
+            ("git <options>* pull ...", Action::Deny),
+            ("git <options>* push --force ...", Action::Deny),
+        ];
+        let above = rebase_denied_below(vec![
+            layer(&[("*", Action::Allow)], &[]),
+            layer(&[], &denials),
+        ]);
+        let beside = rebase_denied_below(vec![layer(&[("*", Action::Allow)], &denials)]);
+        for (config, denying_layer) in [(above, 2), (beside, 1)] {
+            for arguments in ["merge topic", "pull", "push --force origin topic"] {
+                for source in git_forms(arguments) {
+                    assert_eq!(
+                        decision_and_layer(&config, &source),
+                        (AgentDecision::Deny, denying_layer),
+                        "{source}"
+                    );
+                }
+            }
+            for arguments in ["rebase --continue", "push origin topic"] {
+                for source in git_forms(arguments) {
+                    assert_eq!(decision(&config, &source), AgentDecision::Allow, "{source}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_catch_all_relaxes_a_restriction_view_only_to_its_own_action() {
+        let asks = rebase_denied_below(vec![layer(&[("*", Action::Ask)], &[])]);
+        for source in git_forms("rebase --continue") {
+            assert_eq!(
+                decision_and_layer(&asks, &source),
+                (AgentDecision::Ask, 1),
+                "{source}"
+            );
+        }
+        // A grant of the wrapped form lifts the catch-all, not the denial of the command itself.
+        for (source, inherited) in [
+            ("command git rebase", AgentDecision::Deny),
+            ("command git status", AgentDecision::Allow),
+        ] {
+            let config = rebase_denied_below(vec![
+                layer(&[("*", Action::Deny)], &[]),
+                layer(&[(source, Action::Allow)], &[]),
+            ]);
+            assert_eq!(decision(&config, source), inherited, "{source}");
+        }
+        // A later catch-all replaces an earlier one, so it takes back what that one allowed.
+        for grant in ["command git *", "GIT_EDITOR=true *"] {
+            for (last, expected, deciding_layer) in [
+                (Action::Deny, AgentDecision::Deny, 0),
+                (Action::Ask, AgentDecision::Ask, 2),
+                (Action::Allow, AgentDecision::Allow, 3),
+            ] {
+                let config = rebase_denied_below(vec![
+                    layer(&[("*", Action::Allow)], &[]),
+                    layer(&[("*", last)], &[]),
+                    layer(&[(grant, Action::Allow)], &[]),
+                ]);
+                let prefix = grant.trim_end_matches('*').trim_end_matches("git ");
+                assert_eq!(
+                    decision_and_layer(&config, &format!("{prefix}git rebase --continue")),
+                    (expected, deciding_layer),
+                    "{grant} above {last:?}"
+                );
+                // Without a restriction of the command itself, the grant holds.
+                assert_eq!(
+                    decision(&config, &format!("{prefix}git status")),
+                    AgentDecision::Allow,
+                    "{grant} above {last:?}"
+                );
+            }
+        }
+        // A command-specific rule between them ends the effect of the earlier catch-all.
+        let config = rebase_denied_below(vec![
+            layer(&[("*", Action::Allow)], &[]),
+            layer(&[], &[("git rebase ...", Action::Ask)]),
+            layer(&[("*", Action::Deny)], &[]),
+            layer(&[("command git *", Action::Allow)], &[]),
+        ]);
+        assert_eq!(
+            decision_and_layer(&config, "command git rebase"),
+            (AgentDecision::Ask, 2)
+        );
+        // An ask catch-all neither tightens an inherited ask nor adds one of its own.
+        let mut config = ordered_config(vec![
+            layer(&[], &[("git fetch", Action::Ask)]),
+            layer(&[("*", Action::Ask)], &[]),
+            layer(&[("command git *", Action::Allow)], &[]),
+        ]);
+        assert_eq!(
+            decision_and_layer(&config, "command git fetch"),
+            (AgentDecision::Ask, 1)
+        );
+        assert_eq!(
+            decision(&config, "command git status"),
+            AgentDecision::Allow
+        );
+        // Without ordered layers a catch-all stays the least specific rule.
+        config.permission.command_policy = None;
+        config.permission.command = BTreeMap::from([("*".to_owned(), Action::Allow)]);
+        config
+            .permission
+            .command_patterns
+            .insert("git rebase ...".to_owned(), Action::Deny);
+        for source in git_forms("rebase --continue") {
+            assert_eq!(decision(&config, &source), AgentDecision::Deny, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_denial_names_its_layer_and_the_view_that_matched() {
+        let config = rebase_denied_below(Vec::new());
+        let reason = |config: &AgentConfig, source: &str| {
+            evaluate_tool_call(config, &request(BUILD_AGENT, source), Path::new("/tmp"))
+                .response
+                .reason
+                .unwrap()
+        };
+        let plain = reason(&config, "git rebase");
+        assert!(plain.contains("'git <options>* rebase ...' of command policy layer 0"));
+        assert!(!plain.contains("prefix"), "{plain}");
+        let config = rebase_denied_below(vec![
+            layer(&[("*", Action::Allow)], &[]),
+            layer(&[], &[("git merge", Action::Deny)]),
+        ]);
+        let wrapped = reason(&config, "command git merge");
+        assert!(
+            wrapped.contains(
+                "candidate 'git merge' (the command without prefix and path) \
+                 matched rule 'git merge' of command policy layer 2"
+            ),
+            "{wrapped}"
+        );
+        let missing = reason(&ordered_config(Vec::new()), "git merge");
+        assert!(missing.contains("layer 0"), "{missing}");
+        let mut unmatched = AgentConfig::default();
+        unmatched.permission.command.clear();
+        let unmatched = reason(&unmatched, "git merge");
+        assert!(!unmatched.contains("layer"), "{unmatched}");
     }
 
     #[test]
