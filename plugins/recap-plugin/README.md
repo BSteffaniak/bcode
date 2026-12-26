@@ -1,10 +1,10 @@
 # Recap plugin
 
-`bcode.recap` contributes `recap.create`, `recap.refine`, `recap.export`, and `recap.inspect` tools and corresponding `recap-*` slash commands. All operations call `bcode_recap` directly; no standalone recap executable is launched.
+`bcode.recap` contributes `recap.create`, `recap.refine`, `recap.export`, `recap.inspect`, and `recap.resume` tools and corresponding `recap-*` slash commands. All operations call `bcode_recap` directly; no standalone recap executable is launched.
 
 ## Model admission
 
-Loading a plugin does not authorize provider spending. Creation/refinement additionally require administrator-selected model-host admission in the Bcode configuration:
+Loading a plugin does not authorize provider spending. Creation/refinement/resume additionally require administrator-selected model-host admission in the Bcode configuration:
 
 ```toml
 [plugins.config."bcode.recap".model_host]
@@ -18,7 +18,7 @@ Only set `supported_account_use` after verifying the selected account permits th
 
 ## Operations
 
-Operations are confined to the canonical workspace and use its `.recap` store. Each request includes a stable `id`; create additionally takes `source` and optionally a workspace-confined `transcript` VTT/SRT path, and refine takes `focus`. See the discoverable tool/command schemas for exact arguments. Source files must be inside the authorized workspace; YouTube acquisition requires `yt-dlp`, and media processing requires `ffmpeg` and `ffprobe`. Missing tools, missing captions, or unavailable inference fail explicitly.
+Operations are confined to the canonical workspace and use its `.recap` store. Each request includes a stable `id`; create additionally takes `source` and optionally a workspace-confined `transcript` VTT/SRT path, and refine takes `focus` (also optional on create). An `id` is 1–128 ASCII letters, digits, `_`, or `-`. Resume takes the generation's `id` (the recap `id` for a create, `<id>-r<next revision>` for a refinement) and optionally `retry_uncertain` (`true`/`false`), which permits repeating unresolved provider calls and may incur additional usage. See the discoverable tool/command schemas for exact arguments. Source files must be inside the authorized workspace; YouTube acquisition requires `yt-dlp`, and media processing requires `ffmpeg` and `ffprobe`. Missing tools or unavailable inference fail explicitly. The plugin configures no speech transcription: without a supplied `transcript` or downloaded YouTube captions, the recap has only visual evidence.
 
 Export writes `.recap/<id>.html`, a portable snapshot requiring no running Bcode session to read. Existing exports are protected against accidental overwrite. The independently usable `recap` executable offers more explicit configuration/export controls.
 
@@ -34,6 +34,12 @@ For headless user commands, use `bcode plugin command ... --deadline-ms 180000` 
 cargo build -p bcode_recap_plugin
 ```
 
-Native installation requires the built library and a platform-correct `bcode-plugin.toml` runtime library name. Static Bcode builds enable `static-bundled-recap-plugin`; aggregate bundled builds include it. Dynamic and static discovery remain subject to the configured plugin selection.
+That command builds only a Rust library (`rlib`). To package the dynamic plugin and install it into `target/debug/plugins`, run (Python 3.11+):
+
+```sh
+python3 scripts/install-bundled-plugins.py --plugin bcode_recap_plugin
+```
+
+Static Bcode builds enable `static-bundled-recap-plugin`; aggregate bundled builds include it. Dynamic and static discovery remain subject to the configured plugin selection.
 
 See `docs/recap-architecture.md` for document, persistence, export, and security boundaries.
