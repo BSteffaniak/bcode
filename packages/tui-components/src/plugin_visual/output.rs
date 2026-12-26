@@ -16,7 +16,7 @@ pub const MAX_VISUAL_ROWS: usize = 8192;
 pub const MAX_VISUAL_TEXT_BYTES: usize = 256 * 1024;
 /// Most images one plugin visual may place.
 pub const MAX_VISUAL_IMAGES: usize = 32;
-/// Most encoded bytes of all images of one plugin visual.
+/// Most payload bytes (PNG data or raw pixels) of all images of one plugin visual.
 pub const MAX_VISUAL_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Adapter rows and the correspondence captured with this exact projection.
@@ -179,6 +179,9 @@ impl PortableVisualOutput {
 
     /// Attach bounded copy intents from the exact retained source-cell geometry.
     /// Raster text is never used as copy authority. Unmapped decoration is inert.
+    ///
+    /// Adding stops at 1024 actions in all. That is more than [`Self::supported`] accepts
+    /// ([`MAX_VISUAL_ACTIONS`](super::action::MAX_VISUAL_ACTIONS)).
     #[must_use]
     pub fn with_source_copy_actions(mut self) -> Self {
         for (row, source) in &self.rows.selection {

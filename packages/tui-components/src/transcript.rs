@@ -44,7 +44,8 @@ pub enum TranscriptContainerBorder {
 /// Bounded Bcode transcript container recipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TranscriptContainerRecipe {
-    /// Container layout family.
+    /// Container layout family. [`TranscriptContainerStyle::line_frame`] only distinguishes
+    /// `Plain` from the others; the chrome comes from the remaining fields.
     pub layout: TranscriptContainerLayout,
     /// Width/fill behavior.
     pub width: TranscriptContainerWidth,
@@ -108,11 +109,12 @@ impl TranscriptContainerStyle {
 /// Compose one transcript entry through its bounded Bcode container recipe.
 ///
 /// The caller retains ownership of transcript semantics and supplies only the
-/// already-rendered entry rows plus resolved presentation.
+/// already-rendered entry rows plus resolved presentation. The entry is
+/// `rows[start..]`; a `start` past the end leaves `rows` unchanged.
 ///
-/// Decoration preserves the producer's row count. Residual overflow is
-/// truncated, never reflowed: producers must lay out text at the resolved
-/// content width.
+/// Decoration preserves the producer's content row count, though borders and
+/// padding add rows. Residual overflow is truncated, never reflowed: producers
+/// must lay out text at the resolved content width.
 pub fn apply_transcript_container(
     rows: &mut Vec<Line>,
     start: usize,

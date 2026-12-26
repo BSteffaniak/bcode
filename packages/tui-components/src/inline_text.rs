@@ -135,8 +135,8 @@ impl InlineText {
         })
     }
 
-    /// Paint the prompt `width` cells wide and at most `max_rows` tall: the buffer, sized to
-    /// its content, and where the answer's caret is.
+    /// Paint the prompt `width` cells wide and at most `max_rows` tall (never over 24 rows or
+    /// under one): the buffer, sized to its content, and where the answer's caret is.
     #[must_use]
     pub fn render(
         &self,

@@ -9,7 +9,8 @@ use bmux_tui::prelude::Modifier;
 #[cfg(feature = "syntax")]
 use bcode_syntax_render::{SyntaxHighlighter, SyntaxPalette, SyntaxStyle};
 
-/// Maximum number of source lines rendered by [`source_preview_lines`].
+/// Default for [`SourcePreviewOptions::max_lines`], the most source lines
+/// [`source_preview_lines`] renders.
 pub const DEFAULT_SOURCE_PREVIEW_MAX_LINES: usize = 30;
 
 /// Options for rendering a source-code preview block.

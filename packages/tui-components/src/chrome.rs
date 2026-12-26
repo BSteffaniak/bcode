@@ -38,7 +38,8 @@ const fn truncation(truncatable: bool) -> Overflow {
 }
 
 impl ChromeSegment {
-    /// Construct a required segment.
+    /// Construct a required segment. If `truncatable`, it can be shortened from its start behind
+    /// a leading ellipsis, keeping its end.
     #[must_use]
     pub const fn required(text: String, style: Style, truncatable: bool) -> Self {
         Self {
@@ -50,7 +51,8 @@ impl ChromeSegment {
         }
     }
 
-    /// Construct an optional segment. Lower priorities disappear first.
+    /// Construct an optional segment. Lower priorities disappear first; a priority of `u8::MAX`
+    /// makes the segment required. `truncatable` is as for [`Self::required`].
     #[must_use]
     pub const fn optional(text: String, style: Style, priority: u8, truncatable: bool) -> Self {
         Self {
@@ -80,7 +82,8 @@ impl ChromeSegment {
 
     /// Construct an optional segment that shortens before it disappears: when the line is too
     /// narrow it keeps its start behind a trailing ellipsis, and it is dropped (lower priorities
-    /// first) only when fewer than [`SHRINKABLE_MIN_CELLS`] cells would remain for it.
+    /// first) only when fewer than [`SHRINKABLE_MIN_CELLS`] cells would remain for it. Room is
+    /// shared with other shortenable segments, so beside one it can end up narrower than that.
     #[must_use]
     pub const fn shrinkable(text: String, style: Style, priority: u8) -> Self {
         Self {
@@ -175,7 +178,8 @@ impl ChromeLine {
     /// Optional segments are dropped, lowest priority first, until the line can fit. A
     /// shrinkable segment that would fit shortened stops the dropping. The remaining room is
     /// then shared among the shortenable segments: a segment that fits its share keeps its
-    /// full text and leaves the rest to the others.
+    /// full text and leaves the rest to the others. Separators and required segments that are
+    /// not truncatable are never shortened, so the result can be wider than `width`.
     #[must_use]
     pub fn spans(mut self, width: usize) -> Vec<Span> {
         while self.width() > width {

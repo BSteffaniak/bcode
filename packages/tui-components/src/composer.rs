@@ -13,7 +13,7 @@ use bmux_tui::prelude::{Line, Style};
 /// Semantic styles for Bcode's message composer shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComposerStyle {
-    /// Focused composer border.
+    /// Composer border and title.
     pub border: Style,
     /// Raised composer surface.
     pub surface: Style,
@@ -110,7 +110,8 @@ impl ComposerPanel<'_> {
         self
     }
 
-    /// Hide the `Message` title that full frames draw.
+    /// Hide the `Message` title that full frames draw. Call this after [`Self::frame`], which
+    /// restores the title for a full frame.
     #[must_use]
     pub const fn untitled(mut self) -> Self {
         self.titled = false;
@@ -118,7 +119,8 @@ impl ComposerPanel<'_> {
     }
 
     /// Draw `prompt` before the editor's first row, in the leading cells every frame keeps.
-    /// A prompt wider than [`COMPOSER_LEADING_CELLS`] is not drawn.
+    /// It paints over a left border there. A prompt wider than [`COMPOSER_LEADING_CELLS`] is not
+    /// drawn, nor is any prompt when the composer is under three rows tall.
     #[must_use]
     pub fn prompt(mut self, prompt: Line) -> Self {
         self.prompt = Some(prompt);

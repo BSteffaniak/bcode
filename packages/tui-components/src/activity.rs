@@ -59,8 +59,8 @@ pub struct GlowingLatestActivityStyle {
     pub accent: Style,
 }
 
-/// Glow intensity of a burst of activity `age` into its glow `window`: fades from the burst
-/// (clamped to 1..=8) toward 1 over the window.
+/// Glow intensity of a burst of activity `age` into its glow `window`: `burst` scaled by the
+/// share of the window that remains, rounded up, then clamped to 1..=8.
 #[must_use]
 pub fn latest_activity_effective_burst(burst: u8, age: Duration, window: Duration) -> u8 {
     let window_ms = window.as_millis().max(1);
@@ -82,7 +82,7 @@ pub fn latest_activity_frame(burst: u8) -> Duration {
 /// Render the glowing latest-activity banner at intensity `burst`.
 ///
 /// `phase` is the number of [`latest_activity_frame`] periods since the glow started. The
-/// banner is the centered message between two glow rails moving toward it.
+/// banner is the centered message between two animated glow rails.
 #[must_use]
 pub fn glowing_latest_activity_line(
     width: u16,

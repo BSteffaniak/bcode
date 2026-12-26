@@ -363,8 +363,8 @@ impl PermissionDialogState {
     }
 
     /// Whether this checkpoint offers batch choices: it belongs to a batch, unless that batch
-    /// is this one call and remember choices are offered (approving or denying the batch would
-    /// only repeat approving or denying the call).
+    /// is this one call and the permission has `remember_options` (approving or denying the
+    /// batch would only repeat approving or denying the call).
     #[must_use]
     pub fn batched(&self) -> bool {
         self.permission.batch.as_ref().is_some_and(|batch| {
@@ -618,7 +618,7 @@ impl PermissionDialogState {
 
     /// Focus a specific [`PermissionChoice`] if offered by this dialog.
     ///
-    /// Returns whether the choice exists. Clears any pending decline confirmation.
+    /// Returns whether the choice exists. If it does, clears any pending decline confirmation.
     pub fn focus_choice(&mut self, choice: PermissionChoice) -> bool {
         if self.focus_choice_raw(choice) {
             self.pending_decline = None;
@@ -642,7 +642,8 @@ impl PermissionDialogState {
 
     /// Focus one action by zero-based index.
     ///
-    /// Returns whether the requested action exists. Clears any pending decline confirmation.
+    /// Returns whether the requested action exists. If it does, clears any pending decline
+    /// confirmation.
     pub fn focus_action(&mut self, index: usize) -> bool {
         if index >= self.action_count() {
             return false;

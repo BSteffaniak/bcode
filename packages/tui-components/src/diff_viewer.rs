@@ -37,16 +37,23 @@ pub const fn with_row_text(mut style: DiffViewerStyle) -> DiffViewerStyle {
 /// Input used to render Bcode diff viewer rows.
 #[derive(Debug, Clone, Copy)]
 pub struct DiffViewerInput<'a> {
+    /// Path or language hint used for syntax highlighting.
     pub label: &'a str,
     pub old_text: &'a str,
     pub new_text: &'a str,
+    /// File line number at which `old_text` begins, counting from 1.
     pub old_start_line: u32,
+    /// File line number at which `new_text` begins, counting from 1.
     pub new_start_line: u32,
+    /// Whether the start lines are real file positions rather than placeholders.
     pub line_numbers_known: bool,
     pub title: &'a str,
     pub subtitle: Option<&'a str>,
+    /// Size of the tool arguments that describe this change, when known.
     pub argument_bytes: Option<usize>,
+    /// Whether the texts are an incomplete preview of the change.
     pub truncated: bool,
+    /// Syntax colors; `None` highlights with the default palette.
     #[cfg(feature = "syntax")]
     pub syntax_palette: Option<SyntaxPalette>,
     pub layout: DiffViewerLayout,

@@ -147,8 +147,12 @@ impl PortableVisualRegistry {
     /// Construct a bounded immutable registry with an application-owned reload generation.
     ///
     /// # Errors
-    /// Rejects duplicate references, empty identities/schemas or excessive registration
-    /// and policy sizes. Hosts must never reuse a generation for a different registry.
+    /// Rejects more than 128 registrations or entries in any policy set or list; empty policy
+    /// entries or ones over 256 bytes; duplicate references; plugin or adapter IDs that are
+    /// empty, over 128 bytes or contain `/`; and schema sets that are empty, hold more than 64
+    /// pairs, or have an empty or over-256-byte name or a version of 0.
+    ///
+    /// Hosts must never reuse a generation for a different registry.
     pub fn new(
         generation: u64,
         policy: PortableVisualPolicy,
@@ -208,7 +212,8 @@ impl PortableVisualRegistry {
 
     /// Prepare outside painting. Failed, malformed and oversized outputs advance
     /// to the next compatible candidate, using native preference semantics.
-    /// No native plugin/service fallback is executed here.
+    /// No native plugin/service fallback is executed here. Returns `None` for a zero
+    /// width, an over-budget visual, or when no candidate yields supported output.
     pub fn prepare(
         &self,
         visual: &CanonicalPluginVisual,

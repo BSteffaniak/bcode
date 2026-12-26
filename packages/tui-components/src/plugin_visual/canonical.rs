@@ -103,6 +103,9 @@ impl CanonicalToolVisual {
 
     /// Build the native draft adapter input from a draft view whose owning view item is at
     /// `revision` (the adapter's presentation revision).
+    ///
+    /// The result's [`CanonicalPluginVisual::streaming`] is `false`; only its payload says
+    /// `"streaming": true`.
     #[must_use]
     pub fn from_draft_view(
         draft: &bcode_session_view_models::ToolRequestDraftView,
@@ -197,8 +200,8 @@ impl CanonicalToolVisual {
     }
 }
 
-/// The contribution a tool invocation's plugin-owned presentation renders as: its primary
-/// result-placed contribution, or `None` without a presentation.
+/// The contribution a tool invocation's plugin-owned presentation renders as: an upsert of its
+/// `primary` contribution, or `None` without a presentation.
 #[must_use]
 pub fn presentation_contribution(
     tool: &bcode_session_view_models::ToolInvocationView,
