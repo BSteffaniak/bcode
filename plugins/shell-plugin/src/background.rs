@@ -64,7 +64,7 @@ const FIRST_OUTPUT_BYTES: u64 = 4 * 1024;
 const DEFAULT_TAIL_BYTES: u64 = 4 * 1024;
 /// Most bytes of output one `shell.job` call returns.
 pub const MAX_READ_BYTES: u64 = 64 * 1024;
-/// Default and largest `shell.job` wait.
+/// Default `shell.job` wait.
 const DEFAULT_WAIT_MS: u64 = 30_000;
 /// Largest `shell.job` wait.
 pub const MAX_WAIT_MS: u64 = 3_600_000;
@@ -297,8 +297,9 @@ fn command_preview(command: &str) -> String {
     }
 }
 
-/// Model-readable text of raw log bytes: escape sequences and control characters removed,
-/// carriage returns read as line breaks.
+/// Model-readable text of raw log bytes: CSI and OSC escape sequences and control characters
+/// other than tabs and newlines removed, carriage returns read as line breaks. Of any other
+/// escape sequence only the escape and the character after it are removed.
 #[must_use]
 pub fn readable(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -500,7 +501,8 @@ pub enum JobAction {
 }
 
 impl JobAction {
-    /// Whether the action changes anything.
+    /// Whether permission checks treat the action as mutating. Only `Terminate` is;
+    /// `LeaveRunning`, which changes whether the turn waits for the job, is not.
     #[must_use]
     pub const fn mutates(self) -> bool {
         matches!(self, Self::Terminate)

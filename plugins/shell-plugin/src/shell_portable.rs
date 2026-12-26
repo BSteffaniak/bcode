@@ -133,14 +133,23 @@ impl CommandContext {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CommandPresentationPolicy {
+    /// Policy format; the visual adapter renders only version 1.
     pub version: u32,
+    /// Whether whitespace may be reformatted; when false only syntax roles are applied.
     pub enabled: bool,
+    /// Whether programs embedded in the command are presented in their own language.
     pub embedded: bool,
+    /// Whether embedded Python is presented, given `embedded`.
     pub python: bool,
+    /// Whether embedded JavaScript is presented, given `embedded`.
     pub javascript: bool,
+    /// Whether embedded shell programs are presented, given `embedded`.
     pub nested_shell: bool,
+    /// Largest source that is parsed; the visual adapter rejects a limit above 64 KiB.
     pub max_source_bytes: usize,
+    /// Most embedded programs presented; the visual adapter rejects a limit above 128.
     pub max_regions: usize,
+    /// Deepest nesting of embedded programs; the visual adapter rejects a limit above 8.
     pub max_depth: usize,
 }
 impl Default for CommandPresentationPolicy {

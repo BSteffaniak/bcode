@@ -44,7 +44,8 @@ pub struct ShellRecordingCommit {
     pub finalized: bool,
 }
 
-/// Observer invoked from the recording worker after complete frames become readable.
+/// Observer invoked after complete frames become readable: for the initial prefix on the thread
+/// creating the writer, afterwards from the recording worker.
 pub type ShellRecordingCommitObserver = Arc<dyn Fn(ShellRecordingCommit) + Send + Sync>;
 
 const MAGIC: &[u8; 8] = b"BCSHREC\0";
@@ -328,7 +329,8 @@ enum AsyncRecordingCommand {
     },
 }
 
-/// Cloneable non-blocking resize producer for an active recording.
+/// Cloneable resize producer for an active recording. It never waits for queue capacity, but may
+/// wait for the ordering lock while another frame is being queued.
 #[derive(Clone)]
 pub struct AsyncShellRecordingResizeSender {
     sender: mpsc::SyncSender<AsyncRecordingCommand>,
@@ -376,7 +378,7 @@ impl AsyncShellRecordingResizeSender {
     }
 }
 
-/// Non-blocking producer for a shell recording writer thread.
+/// Producer for a shell recording writer thread, feeding it through a bounded queue.
 pub struct AsyncShellRecordingWriter {
     budget: Option<super::ShellExecutionBudget>,
     sender: mpsc::SyncSender<AsyncRecordingCommand>,
@@ -399,7 +401,8 @@ impl AsyncShellRecordingWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error if the partial recording or writer thread cannot be created.
+    /// Returns an error if the partial recording or writer thread cannot be created, or the
+    /// initial prefix cannot be published to `observer`.
     pub fn create_with_observer(
         path: &Path,
         columns: u16,
@@ -429,7 +432,7 @@ impl AsyncShellRecordingWriter {
         self.budget = Some(budget);
     }
 
-    /// Return a cloneable non-blocking resize producer.
+    /// Return a cloneable resize producer that never waits for queue capacity.
     #[must_use]
     pub fn resize_sender(&self) -> AsyncShellRecordingResizeSender {
         AsyncShellRecordingResizeSender {
@@ -446,7 +449,8 @@ impl AsyncShellRecordingWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error when ordering state is poisoned or the writer queue is disconnected.
+    /// Returns an error when the recording has already failed, ordering state is poisoned, or
+    /// the writer queue is disconnected.
     pub fn write_output_with(
         &mut self,
         _offset_micros: u64,
@@ -583,7 +587,9 @@ impl AsyncShellRecordingWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error after queue overflow/disconnection, writer I/O failure, or worker panic.
+    /// Returns an error after queue overflow/disconnection or another lost frame, on a poisoned
+    /// ordering lock, writer I/O failure, a frame or signal name too large to encode, or worker
+    /// panic.
     pub fn finish(
         mut self,
         _offset_micros: u64,
@@ -813,7 +819,8 @@ fn run_async_recording_writer(
     }
 }
 
-/// One decoded shell recording frame.
+/// One decoded shell recording frame. `offset_micros` is the frame's time on the recording's
+/// timeline, in microseconds from its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellRecordingFrame {
     /// Invocation recording began. Version 3 and later require this as the first frame.

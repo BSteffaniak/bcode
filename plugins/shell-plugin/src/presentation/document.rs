@@ -44,7 +44,7 @@ pub struct Correspondence {
 pub struct Source {
     /// Exact source bytes.
     pub text: String,
-    /// Original or decoded provenance.
+    /// Original, formatted or decoded provenance.
     pub origin: SourceOrigin,
     /// Certain per-scalar mapping into the immediate parent; empty means unavailable.
     pub correspondence: Vec<Correspondence>,
@@ -116,8 +116,8 @@ pub struct Line {
 /// Presentation input policy; never changes execution bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputPolicy {
-    /// Display original bytes without whitespace formatting or embedded decoding;
-    /// source-validated syntax roles remain available.
+    /// Display original bytes without whitespace formatting; source-validated syntax roles,
+    /// including those of embedded programs, remain available.
     Literal,
     /// Allow source-backed structural presentation.
     Format,
@@ -168,7 +168,8 @@ pub enum AdapterFailure {
 /// A local, source-scoped presentation limitation, never an execution outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PresentationIssue {
-    /// Original source region retaining its enclosing presentation.
+    /// Retained source, original or decoded, whose affected region keeps its enclosing
+    /// presentation.
     pub source: SourceId,
     /// Source bytes affected by the limitation.
     pub range: Range<usize>,

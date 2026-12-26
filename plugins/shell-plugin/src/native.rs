@@ -1732,8 +1732,6 @@ fn command_echo_preview(command: &str) -> (String, Option<usize>) {
     }
 }
 
-/// Inherited environment variables a shell command must not see: the daemon's own, and
-/// those configured.
 /// Variables shell commands never inherit: Bcode's own, the hosting process's
 /// ([`bcode_config::host_environment`]), and the configured `remove_env`.
 fn private_shell_environment(configured: &[String]) -> Vec<String> {
@@ -3012,6 +3010,8 @@ pub fn plugin_definition() -> bcode_plugin_sdk::definition::PluginDefinition {
 }
 bcode_plugin_sdk::__shared::packaged_entry!(plugin_definition);
 
+/// The shell's TUI registrations: its terminal key bindings and the native visual adapter for
+/// its cards.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn shell_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {

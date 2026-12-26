@@ -84,7 +84,8 @@ pub fn stop_recorded(process: &ProcessRecord, stop: Stop) -> bool {
     true
 }
 
-/// Whether the identified process still runs (zombies count as ended).
+/// Whether the identified process still runs (zombies count as ended where a start time was
+/// recorded).
 pub fn alive(identity: &ProcessIdentity) -> bool {
     let Ok(pid) = i32::try_from(identity.pid) else {
         return false;

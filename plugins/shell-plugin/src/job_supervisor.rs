@@ -30,7 +30,7 @@
 //! * `<id>.seen`: written by the plugin when the session saw the exit in a tool result;
 //! * `<id>.log`: the command's output.
 //!
-//! Every file is versioned; a reader treats an unreadable or unknown file as absent.
+//! The JSON files are versioned; a reader treats an unreadable or unknown one as absent.
 
 use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
@@ -55,7 +55,7 @@ mod platform;
 pub const PROCESS_MARKER: &str = "__bcode-shell-job-supervisor";
 /// Environment variable naming the supervised job's record.
 pub const RECORD_ENV: &str = "BCODE_SHELL_JOB_RECORD";
-/// Version of every job file this build writes and reads.
+/// Version of every JSON job file this build writes and reads.
 pub const FORMAT_VERSION: u32 = 1;
 /// How long a terminated group has before it is killed.
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -301,7 +301,8 @@ impl ExitRecord {
 /// Write `value` as JSON to `path` atomically: readers see the old file or the whole new one.
 ///
 /// # Errors
-/// Returns the I/O error of writing, syncing or renaming the file.
+/// Returns the error of serializing `value`, or the I/O error of creating, writing, syncing or
+/// renaming the file.
 pub fn write_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
     let mut temporary = path.as_os_str().to_owned();
@@ -366,7 +367,8 @@ pub enum Stop {
 ///
 /// A process counts while its chain of parents leads to the command, so it must be noted before
 /// the command ends. One that detached fully (its parent already exited) is not found. Windows
-/// needs none of this: a Job Object holds everything the command started.
+/// needs none of this: a Job Object holds everything the command started. Among Unix platforms,
+/// only Linux, Android and macOS find any.
 #[derive(Debug, Default)]
 pub struct Strays(Vec<ProcessIdentity>);
 
@@ -420,7 +422,7 @@ impl Strays {
 /// On Unix the group is signalled only while its leader, the command, is the process recorded
 /// (same id and start time), so a reused process id is never signalled. On Windows the job's
 /// named Job Object is terminated, which exists only while its supervisor runs. Returns whether
-/// anything was signalled.
+/// the group or Job Object was signalled; processes in `strays` do not count.
 #[must_use = "whether anything was signalled"]
 pub fn stop_recorded(process: &ProcessRecord, stop: Stop, strays: &mut Strays) -> bool {
     if process.command.alive() {
@@ -673,7 +675,7 @@ pub fn supervise_with_clock(record_path: &Path, clock: &dyn Fn() -> u64) -> i32 
 /// Read up to `length` bytes of `path` from `offset`.
 ///
 /// # Errors
-/// Returns the I/O error of opening or reading the file.
+/// Returns the I/O error of opening, seeking or reading the file.
 pub fn read_range(path: &Path, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Seek as _;
     let mut file = std::fs::File::open(path)?;

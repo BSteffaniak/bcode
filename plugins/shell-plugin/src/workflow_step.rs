@@ -31,7 +31,8 @@
 //! job instead of starting another; a job's result is handed out once, and the next call
 //! starts the command again, as a retry does.
 //!
-//! `abort` kills the job's process group and refuses to start it again. Jobs live in this
+//! `abort` kills the job's process group (on Windows only its `cmd` process) and refuses to
+//! start it again, remembering a bounded number of recently aborted keys. Jobs live in this
 //! process: after a restart a handle is unknown, and the step answers `handle_unknown`, so
 //! the engine fails it as `interrupted` (the kind is `unsafe`) or, for a step declared
 //! `idempotent`, starts it again.
@@ -71,7 +72,7 @@ const EXIT_POLL: Duration = Duration::from_millis(10);
 /// the pipes open.
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 
-/// Most jobs running at once.
+/// Most jobs held at once: running, or exited with the result not yet collected.
 const MAX_JOBS: usize = 256;
 
 /// Aborted keys remembered, so a run call that raced its abort does not start the command.
@@ -487,7 +488,8 @@ impl Jobs {
         }
     }
 
-    /// Whether `key`'s command is running.
+    /// Whether `key`'s job is held: its command runs, or it exited and no call has collected the
+    /// result yet.
     #[must_use]
     pub fn is_running(&self, key: &str) -> bool {
         self.lock().running.contains_key(key)
