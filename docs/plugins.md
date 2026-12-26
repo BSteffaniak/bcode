@@ -220,6 +220,7 @@ A command that declares no arguments, or one named `arguments`, splits its text 
 the whole text, unquoted and unmatched, as the argument `arguments`. `/loop`, `/goal`,
 `/milestones`, `/fork` and `/clone` do this. If it declares `arguments` as required, it does not run
 without text.
+Such a command must not declare other required arguments, because typed text only fills `arguments`.
 
 The daemon applies the rule, so it holds for every client. `args` of an invocation, such as the
 request of `bcode plugin command`, holds either the arguments by name or the typed text as
