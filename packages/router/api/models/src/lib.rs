@@ -45,8 +45,8 @@ impl ReasoningEffort {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatCompletionRequest {
     /// Configured model id, or a routing selector such as `brouter/auto`,
-    /// `group:<name>`, or `profile:<name>`. An unknown group or profile name is
-    /// ignored.
+    /// `group:<name>`, or `profile:<name>`. An unknown group is an error, but an
+    /// unknown profile name is ignored.
     pub model: String,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
@@ -82,10 +82,11 @@ pub struct ChatCompletionRequest {
     pub metadata: Option<BTreeMap<String, Value>>,
     /// Top-level fields without a dedicated field here. They are forwarded to
     /// OpenAI-compatible upstreams unless the provider is configured to omit
-    /// them. The Anthropic and Codex adapters translate the ones they know and
-    /// reject others that would change the answer.
-    /// brouter's server overwrites `service_tier` if its routing decision has
-    /// one.
+    /// them. The Anthropic and Codex adapters translate the ones they know,
+    /// reject some others that would change the answer, and drop the rest.
+    /// brouter's server sets a missing `service_tier` if its routing decision
+    /// has one, and may replace a given one with `standard` when a resource pool
+    /// runs low.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
