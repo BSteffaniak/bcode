@@ -2913,8 +2913,8 @@ fn write_mismatched_browser_bundle(directory: &Path) -> Result<()> {
 /// Whether `state` holds nothing beyond a client's pin of its executable image (image, lease, and
 /// lock files).
 ///
-/// Every client pins its image before dispatching a command, so a rejected launch may leave that
-/// pin, but no daemon record, log, or session.
+/// A client pins its image once it reaches or starts a daemon, not before dispatching a command.
+/// Any daemon record, log, or session counts as more than the pin.
 fn state_holds_only_client_image_pin(state: &Path) -> Result<bool> {
     let entries = match fs::read_dir(state) {
         Ok(entries) => entries,
