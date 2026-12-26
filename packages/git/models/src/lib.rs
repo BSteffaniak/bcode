@@ -65,7 +65,7 @@ pub enum RepoOperation {
 }
 
 impl RepoOperation {
-    /// Human-readable label.
+    /// Human-readable label; empty for [`Self::None`].
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -100,9 +100,9 @@ pub struct BranchStatus {
     pub head: Option<String>,
     /// Upstream tracking ref, if any.
     pub upstream: Option<String>,
-    /// Commits ahead of upstream.
+    /// Commits ahead of upstream; also zero without an upstream or when it no longer exists.
     pub ahead: u32,
-    /// Commits behind upstream.
+    /// Commits behind upstream; zero in the same cases.
     pub behind: u32,
 }
 
@@ -301,6 +301,8 @@ pub struct StatusSnapshot {
 #[serde(rename_all = "snake_case")]
 pub enum DiffFileStatus {
     /// Changed in place (content, mode or type); also any status without its own variant.
+    ///
+    /// A parsed patch instead shows a type change as a deletion and an addition.
     Modified,
     /// Newly added.
     Added,
@@ -333,7 +335,7 @@ pub struct DiffLine {
     pub old_line: Option<u32>,
     /// New-side line number, absent for removed lines.
     pub new_line: Option<u32>,
-    /// Content without the unified-diff marker or trailing newline.
+    /// Content without the unified-diff marker or trailing `\n`; CRLF lines keep their `\r`.
     pub content: String,
     /// Whether git marked this line with `\ No newline at end of file`.
     #[serde(default)]
@@ -378,9 +380,9 @@ pub struct DiffFile {
     pub new_path: Option<String>,
     /// File status.
     pub status: DiffFileStatus,
-    /// Old file mode, when reported.
+    /// Old file mode, only for deletions and mode changes.
     pub old_mode: Option<String>,
-    /// New file mode, when reported.
+    /// New file mode, only for additions and mode changes.
     pub new_mode: Option<String>,
     /// Added line count.
     pub additions: u32,
@@ -391,6 +393,9 @@ pub struct DiffFile {
     /// Raw header lines, from `diff --git` up to the first hunk, for patch reconstruction.
     pub header: Vec<String>,
     /// Hunks in order.
+    ///
+    /// A combined diff (`diff --cc`, as for conflicts) yields no hunks and zero line counts;
+    /// its content lines are in `header`.
     pub hunks: Vec<DiffHunk>,
 }
 
@@ -447,7 +452,8 @@ impl LineStats {
         }
     }
 
-    /// Whether nothing changed: no lines and no binary change.
+    /// Whether there are no changed lines and no binary change, as for a pure rename or mode
+    /// change.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.added == 0 && self.removed == 0 && !self.binary
@@ -631,7 +637,7 @@ pub struct ReflogEntry {
 pub struct Worktree {
     /// Worktree root.
     pub path: PathBuf,
-    /// Checked out commit, absent for bare entries.
+    /// Checked out commit, absent for bare entries. All zeros on an unborn branch.
     pub head: Option<String>,
     /// Checked out branch short name.
     pub branch: Option<String>,
@@ -684,8 +690,8 @@ pub struct Progress {
     pub percent: u8,
 }
 
-/// One git command run for the command log: running, or finished. Its terminal output is
-/// kept by the log, by [`Self::id`].
+/// One git command run for the command log: running, or finished. The log keeps the terminal
+/// output of recent commands only, by [`Self::id`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitCommandRecord {
     /// Identity within the log, increasing in start order.
@@ -735,6 +741,9 @@ impl GitCommandRecord {
     }
 
     /// Shell-like display of the command.
+    ///
+    /// Only empty arguments and those with whitespace are quoted, so it is not safe to run in
+    /// a shell.
     #[must_use]
     pub fn display(&self) -> String {
         let mut text = String::from("git");
