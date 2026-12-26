@@ -223,6 +223,29 @@ fn forward(result: notify::Result<notify::Event>, sink: &EventSink, counters: &C
     }
 }
 
+/// Longest wait for the operating system to take back a native watcher.
+const RELEASE_WAIT: Duration = Duration::from_secs(1);
+
+/// A native watcher of one tree.
+struct Native {
+    watcher: notify::RecommendedWatcher,
+    /// Disconnected once the watcher's event handler is gone, the last thing it lets go.
+    released: mpsc::Receiver<()>,
+}
+
+impl Native {
+    /// Stop watching, returning once the operating system has its resources back (at most
+    /// [`RELEASE_WAIT`] later).
+    ///
+    /// notify's inotify backend stops on a thread of its own some time after the watcher is
+    /// dropped. A user has only 128 inotify instances by default, so letting trees go and
+    /// watching others faster than those threads ran used them all up, and watching failed.
+    fn release(self) {
+        drop(self.watcher);
+        let _ = self.released.recv_timeout(RELEASE_WAIT);
+    }
+}
+
 /// One native recursive watch per tree. A tree asked for while a tree containing it is
 /// watched shares that watch.
 ///
@@ -233,7 +256,7 @@ pub struct RecursiveSource {
     sink: EventSink,
     /// Locations asked for, each with its own native watcher unless another location's
     /// covered it when it was asked for.
-    targets: BTreeMap<PathBuf, Option<notify::RecommendedWatcher>>,
+    targets: BTreeMap<PathBuf, Option<Native>>,
     counters: Arc<Counters>,
 }
 
@@ -257,13 +280,16 @@ impl RecursiveSource {
     }
 
     /// A native watcher of `path` and everything beneath it.
-    fn native(&self, path: &Path) -> Result<notify::RecommendedWatcher, SourceError> {
+    fn native(&self, path: &Path) -> Result<Native, SourceError> {
         let sink = self.sink.clone();
         let counting = self.counters.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |result| forward(result, &sink, &counting))?;
+        let (held, released) = mpsc::channel::<()>();
+        let mut watcher = notify::recommended_watcher(move |result| {
+            let _held = &held;
+            forward(result, &sink, &counting);
+        })?;
         watcher.watch(path, RecursiveMode::Recursive)?;
-        Ok(watcher)
+        Ok(Native { watcher, released })
     }
 }
 
@@ -308,7 +334,7 @@ impl ChangeSource for RecursiveSource {
                 self.targets.insert(target, Some(watcher));
             }
         }
-        drop(removed);
+        removed.release();
     }
 }
 
