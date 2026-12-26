@@ -97,6 +97,8 @@ pub struct Machines {
     owners: BTreeMap<String, String>,
     file: Option<PathBuf>,
     registered: BTreeMap<String, Machine>,
+    /// Removed machines that the file still lists, because saving failed.
+    unsaved_removals: BTreeSet<String>,
     tokens: BTreeMap<[u8; 32], Token>,
     used_assertions: BTreeMap<(String, String), u64>,
 }
@@ -140,16 +142,17 @@ fn write_registry(path: &Path, machines: &BTreeMap<String, Machine>) -> std::io:
         .parent()
         .ok_or_else(|| std::io::Error::other("registry has no directory"))?;
     std::fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec(&Registry {
+        version: REGISTRY_VERSION,
+        machines: machines.clone(),
+    })?;
+    // `read_registry` refuses a larger file, and the broker would not start with it.
+    if bytes.len() as u64 > MAXIMUM_REGISTRY_BYTES {
+        return Err(std::io::Error::other("registry is too large"));
+    }
     let staged = path.with_extension("new");
     let mut file = std::fs::File::create(&staged)?;
-    serde_json::to_writer(
-        &mut file,
-        &Registry {
-            version: REGISTRY_VERSION,
-            machines: machines.clone(),
-        },
-    )?;
-    file.flush()?;
+    file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(&staged, path)?;
@@ -167,6 +170,7 @@ impl Machines {
             owners: BTreeMap::new(),
             file: None,
             registered: BTreeMap::new(),
+            unsaved_removals: BTreeSet::new(),
             tokens: BTreeMap::new(),
             used_assertions: BTreeMap::new(),
         }
@@ -233,16 +237,18 @@ impl Machines {
     /// End a machine's access, including tokens it already holds. Returns whether it existed.
     ///
     /// # Errors
-    /// * The list could not be saved. The machine's access has still ended until a restart
+    /// * The list could not be saved. The machine's access has still ended until a restart;
+    ///   removing it again tries again to save
     pub fn remove(&mut self, id: &str) -> Result<bool, &'static str> {
         self.end_tokens(id);
         let mut changed = self.registered.clone();
-        if changed.remove(id).is_none() {
+        if changed.remove(id).is_none() && !self.unsaved_removals.contains(id) {
             return Ok(false);
         }
         if let Err(error) = self.save(changed) {
             // Removal is a security action, so it takes effect even when it cannot be recorded.
             self.registered.remove(id);
+            self.unsaved_removals.insert(id.to_owned());
             return Err(error);
         }
         Ok(true)
@@ -303,6 +309,7 @@ impl Machines {
             write_registry(file, &machines).map_err(|_| "registry_not_saved")?;
         }
         self.registered = machines;
+        self.unsaved_removals.clear();
         Ok(())
     }
 
@@ -659,6 +666,58 @@ pub(crate) mod tests {
         machines.file = Some(blocked.join("machines.json"));
         assert!(machines.register("vm-a", machine(&["openai"])).is_err());
         assert!(machines.list().is_empty());
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_saved_is_reported_until_it_is_saved() {
+        let directory = tempfile::tempdir().expect("directory");
+        let file = directory.path().join("broker/machines.json");
+        let mut machines = owned(file.clone());
+        for id in ["vm-a", "vm-b"] {
+            machines
+                .register(id, machine(&["openai"]))
+                .expect("register");
+        }
+        let (token, _) = machines
+            .sign_in(&assertion("vm-a", "one", 1_000), 1_000)
+            .expect("token");
+        // A directory in the place of the staged file makes saving fail.
+        let staged = file.with_extension("new");
+        std::fs::create_dir(&staged).expect("block");
+        for _ in 0..2 {
+            assert_eq!(machines.remove("vm-a"), Err("registry_not_saved"));
+            assert!(machines.authorize(&token, "openai", 1_001).is_err());
+            assert!(!machines.list().contains_key("vm-a"));
+        }
+        assert_eq!(machines.remove("vm-c"), Ok(false), "never registered");
+        std::fs::remove_dir(&staged).expect("unblock");
+        assert_eq!(machines.remove("vm-a"), Ok(true));
+        assert_eq!(machines.remove("vm-a"), Ok(false), "saved");
+        let restarted = owned(file);
+        assert_eq!(restarted.list().keys().collect::<Vec<_>>(), ["vm-b"]);
+    }
+
+    #[test]
+    fn a_list_too_large_to_read_is_not_written() {
+        let directory = tempfile::tempdir().expect("directory");
+        let file = directory.path().join("machines.json");
+        let names = (0..MAXIMUM_CREDENTIALS_PER_MACHINE).map(|index| format!("{index:0>128}"));
+        let mut large = machine(&[]);
+        large.credentials = names.collect();
+        let mut list = BTreeMap::new();
+        write_registry(&file, &list).expect("an empty list");
+        for index in 0..MAXIMUM_MACHINES {
+            list.insert(format!("vm-{index}"), large.clone());
+        }
+        write_registry(&file, &list).expect_err("too large");
+        assert_eq!(read_registry(&file), Ok(BTreeMap::new()), "left as it was");
+        // Whatever is written can be read.
+        while write_registry(&file, &list).is_err() {
+            for _ in 0..64 {
+                list.pop_last();
+            }
+        }
+        assert_eq!(read_registry(&file), Ok(list));
     }
 
     #[test]
