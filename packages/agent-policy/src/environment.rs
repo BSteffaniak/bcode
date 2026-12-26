@@ -18,6 +18,7 @@ pub fn effective_command(command: &ShellCommand) -> Result<Subject<'_>, &'static
             break;
         };
         subject.has_assignments |= utility.has_assignments;
+        subject.inert_assignments &= utility.inert_assignments;
         subject.executable = Cow::Borrowed(executable);
         subject.arguments = &subject.arguments[index + 1..];
         changed = true;
@@ -41,6 +42,38 @@ pub fn effective_command(command: &ShellCommand) -> Result<Subject<'_>, &'static
 pub struct Utility {
     pub executable_index: usize,
     pub has_assignments: bool,
+    pub inert_assignments: bool,
+}
+
+/// Variables that keep a command what it is, each with the exact values reviewed for it.
+///
+/// An entry needs a review of what programs do with that variable and value: it must not make any
+/// of them run, load or read something else, nor weaken what they check. Names and values match
+/// exactly, and everything that is not listed counts as able to change the command.
+const INERT: [(&str, &[&str]); 12] = [
+    // Editors that accept what is there. Git itself knows `:` as the editor that does nothing.
+    ("EDITOR", &["true"]),
+    ("VISUAL", &["true"]),
+    ("GIT_EDITOR", &["true", ":"]),
+    ("GIT_SEQUENCE_EDITOR", &["true", ":"]),
+    // Pagers that only print.
+    ("PAGER", &["cat"]),
+    ("GIT_PAGER", &["cat"]),
+    ("GH_PAGER", &["cat"]),
+    // Programs that do not wait for a person, take no optional locks and print plain text.
+    ("CI", &["1", "true"]),
+    ("GIT_TERMINAL_PROMPT", &["0"]),
+    ("GH_PROMPT_DISABLED", &["1"]),
+    ("GIT_OPTIONAL_LOCKS", &["0"]),
+    ("NO_COLOR", &["1"]),
+];
+
+/// Whether setting `name` to `value` before a command is reviewed to leave the command what it is;
+/// see [`INERT`].
+pub fn is_inert(name: &str, value: &str) -> bool {
+    INERT
+        .iter()
+        .any(|(inert, values)| *inert == name && values.contains(&value))
 }
 
 /// Parse the reviewed env launcher grammar shared by effective commands and restriction views.
@@ -48,6 +81,7 @@ pub fn utility(arguments: &[ShellWord]) -> Result<Utility, &'static str> {
     let mut index = 0;
     let mut options = true;
     let mut has_assignments = false;
+    let mut inert_assignments = true;
     while let Some(word) = arguments.get(index) {
         let value = static_value(word).ok_or("env command prefix or executable is dynamic")?;
         if options && value == "--" {
@@ -64,8 +98,9 @@ pub fn utility(arguments: &[ShellWord]) -> Result<Utility, &'static str> {
             // The option value occupies the same argv word.
         } else if options && value.starts_with('-') {
             return Err("unsupported env option; effective command cannot be determined");
-        } else if assignment(value).is_some() {
+        } else if let Some((name, value)) = assignment(value) {
             has_assignments = true;
+            inert_assignments &= is_inert(name, value);
             options = false;
         } else {
             break;
@@ -75,6 +110,7 @@ pub fn utility(arguments: &[ShellWord]) -> Result<Utility, &'static str> {
     Ok(Utility {
         executable_index: index,
         has_assignments,
+        inert_assignments,
     })
 }
 

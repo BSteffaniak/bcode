@@ -244,7 +244,7 @@ Path globs use the same syntax as ripgrep (`globset`): `*` and `**` match any nu
 
 On Unix, `shell.run` is analyzed as one complete POSIX/`sh` program before authorization. Quotes, escapes, heredoc bodies, assignment prefixes, pipelines, lists, newlines, background execution, groups, loops, conditionals, subshells, and command substitutions are interpreted as shell syntax rather than split as plain text. Every executable leaf is evaluated independently, including leaves nested in control flow and substitutions. The aggregate decision is `deny > ask > allow`, so an allowed preamble or sibling can never hide a denied command.
 
-Environment assignment prefixes do not independently change a command's permission. `MODE=test git status` and `env MODE=test git status` match ordinary rules for `git status`, preserving allow, ask, and deny. The original source and parsed assignments remain available: explicit legacy globs such as `MODE=restricted *` or `env MODE=restricted *` still participate in normal rule precedence. Structured argument patterns match effective executable/argv values, not environment assignments. No new environment-specific schema is implied.
+Environment assignment prefixes do not independently change a command's permission, except as described under [variables before a command](#variables-before-a-command). `MODE=test git status` and `env MODE=test git status` match ordinary rules for `git status`, preserving allow, ask, and deny. The original source and parsed assignments remain available: explicit legacy globs such as `MODE=restricted *` or `env MODE=restricted *` still participate in normal rule precedence. Structured argument patterns match effective executable/argv values, not environment assignments. No new environment-specific schema is implied.
 
 The recognized `env`, `/usr/bin/env`, and `/bin/env` forms support static assignments, `-i`/`--ignore-environment`, `-u NAME`/`--unset NAME`/`--unset=NAME`, and `--`. Unsupported options (including split-string execution) and unresolved dynamic `env` argv fail closed instead of hiding a utility behind the wrapper. `env` without a utility remains an environment-printing command. Dynamic executable protections and redirection checks remain unchanged; argument values use the symbolic matching described below. Substitutions in assignment values are evaluated as separate executable leaves. Variables such as `PATH`, loader options, and application configuration can alter behavior; restricting them requires explicit policy rather than an implicit ask for every assignment.
 
@@ -316,6 +316,32 @@ Existing `permission.command` and `permission.command_patterns` form an implicit
 
 Layers do not override disabled tools, resource/path/external-directory/skill authorization, invalid or incomplete shell analysis, dynamic executable identity, or unresolved dynamic execution into automatic allow. Configured legacy allows retain their behavior for environment assignments and argument expansions; possible argv denials still fail closed. Redirections retain their path rules. After leaf resolution, whole-program aggregation remains `deny > ask > allow`: `allowed; denied` cannot launder a denied sibling. Policy identities include the ordered configuration, so a pinned policy does not silently acquire later exceptions. Deploy runtime support before emitting this configuration; old binaries must not be used to interpret advanced policies.
 
+#### Variables before a command
+
+A command with variables before it is matched by every layer like the command without them. When all
+of its variables are on the short list below, the result is the same too:
+`GIT_EDITOR=true git rebase --continue` is allowed when a later layer `"*" = "allow"` allows
+`git rebase --continue`, and denied when a later layer denies that.
+
+| Variables | Values |
+|---|---|
+| `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` | `true`, `:` |
+| `EDITOR`, `VISUAL` | `true` |
+| `PAGER`, `GIT_PAGER`, `GH_PAGER` | `cat` |
+| `CI` | `1`, `true` |
+| `GIT_TERMINAL_PROMPT`, `GIT_OPTIONAL_LOCKS` | `0` |
+| `GH_PROMPT_DISABLED`, `NO_COLOR` | `1` |
+
+Names and values match exactly. Each entry was reviewed: it makes no program run, load or read
+something else, and weakens no check.
+
+Every other variable or value may change which program runs or what it does, so the command also keeps
+every restriction that names it, in whichever layer, although a later `"*" = "allow"` would lift it
+without the variable. That includes harmless ones such as `RUST_LOG=debug`, because Bcode cannot
+know what a variable means to a program. Variables that switch off a check, such as the one of TLS
+certificates, are left out on purpose. To allow such a command, name the command itself in a later
+layer.
+
 #### Compiled policy reuse
 
 The permission evaluator retains compiled command policies in the daemon's plugin
@@ -349,7 +375,7 @@ Bcode retains the exact original command subject and may add narrowly reviewed a
 The initial Git aliases remove only reviewed behavior-neutral global options before a subcommand: `--no-pager`, `--no-replace-objects`, `--literal-pathspecs`, `--no-optional-locks`, and explicit `--color=...`. Bcode does not remove behavior-changing options such as `-C`, `-c`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`, or `--namespace`. Assignment-prefixed commands use the effective command matching described above; this does not add Git-specific option stripping.
 Express policies for other Git global options explicitly, for example `"git <options>* push ..." = "deny"`. This generic options pattern deliberately retains both option/value interpretations; a deny can therefore conservatively reject a rare command whose directory or option value is named `push`. Read-only allows should use explicit option/value sequences instead of broad generic options.
 
-The permission evaluator additionally derives restriction-only views for executable basenames and reviewed `command` and `exec` launcher forms. Views are derived from parsed words, retain original diagnostic spans, and can only make the effective command decision more restrictive. They never grant basename identity or authorize a wrapper by stripping its prefix. Assignment prefixes and supported `env` forms retain the effective-command matching described above, including existing allows. Both direct and wrapped `env` use the same reviewed option grammar, including static `-C`/`--chdir` values. Restriction views do not reapply universal legacy defaults such as `* = "deny"` or `* = "ask"` to invalidate an explicit grant for the original subject; command-specific restrictions still apply using the normal specificity and ordered-layer rules. Unknown or dynamic launcher syntax fails closed; `command -v/-V` remains a nonexecuting query. Interpreter scripts and arbitrary wrappers are not recursively interpreted.
+The permission evaluator additionally derives restriction-only views for executable basenames and reviewed `command` and `exec` launcher forms. Views are derived from parsed words, retain original diagnostic spans, and can only make the effective command decision more restrictive. They never grant basename identity or authorize a wrapper by stripping its prefix. Assignment prefixes and supported `env` forms retain the effective-command matching described above, including existing allows; see [variables before a command](#variables-before-a-command) for when they also keep an earlier restriction. Both direct and wrapped `env` use the same reviewed option grammar, including static `-C`/`--chdir` values. Restriction views do not reapply universal legacy defaults such as `* = "deny"` or `* = "ask"` to invalidate an explicit grant for the original subject; command-specific restrictions still apply using the normal specificity and ordered-layer rules. Unknown or dynamic launcher syntax fails closed; `command -v/-V` remains a nonexecuting query. Interpreter scripts and arbitrary wrappers are not recursively interpreted.
 
 The optional cross-repository integration test `generated_nix_policies` accepts `BCODE_GENERATED_POLICIES_JSON`, a JSON object keyed by `normal`, `restricted`, and `yolo`, each containing the pure Nix-generated Bcode agent configuration with `bash` normalized to `command`. Run `cargo test -p bcode_agent_policy --test generated_nix_policies -- --ignored` with this environment variable set. It evaluates actual generated policies without executing their commands or activating Nix.
 

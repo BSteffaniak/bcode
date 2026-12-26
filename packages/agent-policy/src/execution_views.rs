@@ -110,7 +110,9 @@ pub fn visit(subject: &Subject<'_>, mut visitor: impl FnMut(&Subject<'_>)) -> Re
         let name = basename(value);
         if name != value || (first && subject.has_assignments) {
             work.charge(subject, executable, arguments)?;
-            let view = Subject::restriction(subject, executable, arguments, name != value);
+            let mut view = Subject::restriction(subject, executable, arguments, name != value);
+            view.without_inert_assignments =
+                first && subject.has_assignments && subject.inert_assignments && name == value;
             validate_executable(&view.executable).map_err(str::to_owned)?;
             visitor(&view);
         }

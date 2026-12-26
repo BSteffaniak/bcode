@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Version of shell matching semantics included in pinned policy identities.
-pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 5;
+pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 6;
 
 /// Built-in build agent ID.
 pub const BUILD_AGENT: &str = "build";
@@ -1054,6 +1054,16 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         let (mut result, mut subject_matches) =
             evaluate_subject(&compiled, subject, false, subject_index);
         if let Err(error) = execution_views::visit(subject, |view| {
+            // Variables that cannot change the command do not bring back a restriction that a
+            // later rule lifts from the same command without them.
+            if view.without_inert_assignments
+                && evaluate_subject(&compiled, view, false, subject_index)
+                    .0
+                    .action
+                    == Action::Allow
+            {
+                return;
+            }
             let (mut restriction, view_matches) =
                 evaluate_subject(&compiled, view, true, subject_index);
             let replaces = restriction.locator.is_some()

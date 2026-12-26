@@ -20,6 +20,12 @@ impl CommandWords for ShellCommand {
 
 pub struct Subject<'a> {
     pub has_assignments: bool,
+    /// Whether every assignment before the command is reviewed to leave the command what it is;
+    /// see [`crate::environment::is_inert`]. True without assignments.
+    pub inert_assignments: bool,
+    /// Whether this is a view of the command without its inert assignments and nothing else
+    /// changed, so rules decide it exactly as they decide the command written without them.
+    pub without_inert_assignments: bool,
     pub executable: Cow<'a, ShellWord>,
     pub arguments: &'a [ShellWord],
     pub source: &'a str,
@@ -40,6 +46,20 @@ impl<'a> Subject<'a> {
     pub fn original(command: &'a ShellCommand) -> Self {
         Self {
             has_assignments: !command.assignments.is_empty(),
+            inert_assignments: command.assignments.iter().all(|assignment| {
+                // `NAME+=value` extends a value that is not known here.
+                let extends = assignment
+                    .span
+                    .start
+                    .checked_sub(command.span.start)
+                    .and_then(|offset| command.source.get(offset as usize..))
+                    .and_then(|source| source.strip_prefix(assignment.name.as_str()))
+                    .is_none_or(|rest| !rest.starts_with('='));
+                !extends
+                    && literal(&assignment.value)
+                        .is_some_and(|value| crate::environment::is_inert(&assignment.name, value))
+            }),
+            without_inert_assignments: false,
             executable: Cow::Borrowed(&command.executable),
             arguments: &command.arguments,
             source: &command.source,
@@ -79,6 +99,8 @@ impl<'a> Subject<'a> {
             .unwrap_or(original.source);
         let mut subject = Self {
             has_assignments: false,
+            inert_assignments: true,
+            without_inert_assignments: false,
             executable,
             arguments,
             source,
