@@ -78,8 +78,10 @@ Logs are appended to `router/brouter.log` in the Bcode state directory:
 `~/.local/state/bcode`. The default telemetry database (`brouter.db`) and
 introspection cache (`introspection.json`) are in the same `router` directory.
 
-- `BROUTER_LOG_FILE`: another log path, or `off` to log to standard output.
+- `BROUTER_LOG_FILE`: another log path, or `off` to log to standard error. Logs go
+  there too if the file cannot be opened.
 - `BROUTER_LOG_FORMAT=json`: JSON logs.
-- `RUST_LOG`: log filter, default `info`.
+- `RUST_LOG`: log filter, default `info`. At `trace`, the log has the full body of each
+  chat request to an OpenAI-compatible provider, including the prompts.
 
 `serve` stops on SIGINT and SIGTERM and writes its last log lines first.

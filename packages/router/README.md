@@ -127,7 +127,7 @@ Unless configured otherwise, the telemetry database (`brouter.db`), log file
 (`brouter.log`), and introspection cache (`introspection.json`) are stored in
 `router/` under the Bcode state directory: `$BCODE_STATE_DIR`, else
 `$XDG_STATE_HOME/bcode`, else `~/.local/state/bcode`. Set `BROUTER_LOG_FILE` to
-another path, or to `off` to log to standard output. The example config sets
+another path, or to `off` to log to standard error. The example config sets
 `database_path = "brouter.db"`, which puts the database in the working directory.
 
 Then point an OpenAI-compatible client at:
@@ -334,6 +334,8 @@ For structured logs, set:
 ```sh
 BROUTER_LOG_FORMAT=json RUST_LOG=info brouter serve --config brouter.toml
 ```
+
+`RUST_LOG=trace` also logs full chat request bodies, including prompts.
 
 ## Service example
 

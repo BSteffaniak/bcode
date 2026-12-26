@@ -160,6 +160,28 @@ fn a_named_config_that_does_not_exist_is_an_error() {
     assert!(unset.status.success(), "{}", text(&unset.stderr));
 }
 
+#[test]
+fn logs_without_a_file_do_not_mix_with_results() {
+    // The provider cannot be reached, which is logged.
+    let home =
+        Home::new(&CONFIG.replace("refresh_on_startup = false", "refresh_on_startup = true"));
+    // The directory cannot be opened as a file.
+    for log_file in ["off", "."] {
+        for format in ["text", "json"] {
+            let output = home
+                .command(&["route", "hello"])
+                .env("BROUTER_LOG_FILE", log_file)
+                .env("BROUTER_LOG_FORMAT", format)
+                .output()
+                .expect("brouter should run");
+            assert!(output.status.success(), "{}", text(&output.stderr));
+            serde_json::from_slice::<Value>(&output.stdout).expect("output should be JSON");
+            let logs = text(&output.stderr);
+            assert!(logs.contains("introspection failed"), "{log_file}: {logs}");
+        }
+    }
+}
+
 /// Starts a provider that lists its models only with the right key. The first part of a
 /// path can ask for another answer. A refusal echoes the key.
 fn provider_with_key(key: &'static str) -> String {
