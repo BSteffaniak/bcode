@@ -1444,6 +1444,7 @@ async fn a_restarted_daemon_passes_the_parents_account_on() {
                 execution_descriptor: Some(Box::new(descriptor)),
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
         )
         .await

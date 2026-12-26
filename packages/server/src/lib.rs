@@ -13414,6 +13414,7 @@ async fn enqueue_prompt_submission_inner(
                 execution_descriptor: execution_descriptor.map(Box::new),
                 redirected_from: None,
                 steering_refusal,
+                work: None,
             },
         )
         .await?;
@@ -37698,6 +37699,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
         SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
+        SessionEventKind::WorkSubmissionChanged { .. } => "work_submission_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -42602,6 +42604,7 @@ abi_version = 5
                     execution_descriptor: execution_descriptor.map(Box::new),
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             )
             .await
@@ -45823,6 +45826,7 @@ library = "test"
                         execution_descriptor: None,
                         redirected_from: None,
                         steering_refusal: None,
+                        work: None,
                     },
                 )
                 .await
@@ -58816,6 +58820,7 @@ library = "libbcode_shell_plugin.dylib"
                         },
                         redirected_from: None,
                         steering_refusal: None,
+                        work: None,
                     },
                 )
                 .await
@@ -58890,6 +58895,7 @@ library = "libbcode_shell_plugin.dylib"
                     execution_descriptor: Some(Box::new(descriptor.clone())),
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             )
             .await

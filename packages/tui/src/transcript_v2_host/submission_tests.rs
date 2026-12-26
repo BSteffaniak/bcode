@@ -28,6 +28,7 @@ fn steer(id: &str, origin: Option<TurnOrigin>) -> PromptSubmission {
         },
         redirected_from: None,
         steering_refusal: None,
+        work: None,
     }
 }
 

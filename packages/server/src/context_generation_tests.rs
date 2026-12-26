@@ -29,6 +29,7 @@ async fn source_capture_excludes_pending_submission_and_pins_activation_order() 
         },
         redirected_from: None,
         steering_refusal: None,
+        work: None,
     };
     sessions
         .accept_submission(source.id, prompt.clone())

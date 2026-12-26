@@ -70,6 +70,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     COMPACTION_USER_REFERENCES,
     BACKGROUND_INTERACTIONS,
     SUBMISSION_STARTUP_RECIPE,
+    WORK_SUBMISSIONS,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -177,6 +178,16 @@ pub const SUBMISSION_STARTUP_RECIPE: StorageFeature = StorageFeature {
     class: StorageFeatureClass::Compat,
 };
 
+/// `work_submission_changed` events: queued skill invocations and compactions.
+///
+/// Builds that do not know them keep them as inert history and do not run the queued work. What
+/// started work adds to the conversation is recorded in base events, so nothing they append or
+/// derive depends on the queue.
+pub const WORK_SUBMISSIONS: StorageFeature = StorageFeature {
+    id: "work_submissions",
+    class: StorageFeatureClass::Compat,
+};
+
 /// Whether a context compaction summary uses [`COMPACTION_USER_REFERENCES_FORMAT`].
 #[must_use]
 pub fn compaction_summary_uses_user_references(summary: &str) -> bool {
@@ -208,6 +219,9 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
         crate::SessionEventKind::PageResourcesResolved { .. } => vec![PAGE_RESOURCES_RESOLVED],
         crate::SessionEventKind::DelegationQueueChanged { .. } => vec![DELEGATION_QUEUE],
         crate::SessionEventKind::OutcomeLedgerChanged { .. } => vec![OUTCOME_LEDGER],
+        // The recipe its descriptor may carry needs no feature of its own: every build that knows
+        // the event knows the recipes that are older than it.
+        crate::SessionEventKind::WorkSubmissionChanged { .. } => vec![WORK_SUBMISSIONS],
         crate::SessionEventKind::ChildSessionCreated {
             spawning: Some(spawning),
             ..

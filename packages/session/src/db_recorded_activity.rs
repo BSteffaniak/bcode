@@ -163,6 +163,9 @@ async fn pending(db: &dyn Database) -> SessionDbResult<bool> {
     {
         return Ok(true);
     }
+    if crate::db_work_submissions::unfinished(db).await? {
+        return Ok(true);
+    }
     Ok(db
         .select("runtime_work")
         .columns(&["status"])
@@ -589,6 +592,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read(db, id).await.unwrap(), None);
+    }
+
+    /// A child that ran a turn and then got a skill or a compaction is not done.
+    #[tokio::test]
+    async fn queued_and_running_work_hides_the_previous_outcome() {
+        use bcode_session_models::{
+            ClientId, PromptSubmission, SubmissionId, SubmissionPlacement, SubmissionTarget,
+            SubmissionWork, TurnAdmissionMetadata, TurnId, WorkSubmissionChange,
+            WorkSubmissionOutcome,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = create(root.path()).await;
+        turn(&store, ModelTurnOutcome::Completed).await;
+        let settled = Some(SessionActivityState::Settled);
+        let id = SubmissionId("work".into());
+        let accepted = WorkSubmissionChange::Accepted {
+            submission: Box::new(PromptSubmission {
+                id: id.clone(),
+                client_id: ClientId::new(),
+                text: "/compact".into(),
+                admission: TurnAdmissionMetadata::default(),
+                requested_placement: SubmissionPlacement::FollowUp,
+                target: SubmissionTarget::OwnTurn {
+                    turn_id: TurnId("own".into()),
+                },
+                execution_descriptor: None,
+                redirected_from: None,
+                steering_refusal: None,
+                work: Some(Box::new(SubmissionWork::Compaction)),
+            }),
+        };
+        let finished = WorkSubmissionChange::Finished {
+            outcome: WorkSubmissionOutcome::Ended,
+        };
+        for (sequence, change, expected) in [
+            (3, accepted, None),
+            (4, WorkSubmissionChange::Started, None),
+            (5, finished, settled),
+        ] {
+            append(
+                &store,
+                sequence,
+                SessionEventKind::WorkSubmissionChanged {
+                    submission_id: id.clone(),
+                    change: Box::new(change),
+                },
+            )
+            .await;
+            assert_eq!(
+                read(store.database(), store.session_id()).await.unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

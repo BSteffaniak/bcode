@@ -6159,6 +6159,7 @@ const fn event_affects_transcript_rows(event: &SessionEvent) -> bool {
         | SessionEventKind::SubmissionCancelled { .. }
         | SessionEventKind::SubmissionPendingCancelled { .. }
         | SessionEventKind::SubmissionContextObserved { .. }
+        | SessionEventKind::WorkSubmissionChanged { .. }
         | SessionEventKind::UserMessage { .. }
         | SessionEventKind::AssistantDelta { .. }
         | SessionEventKind::AssistantMessage { .. }
@@ -6340,6 +6341,7 @@ mod tests {
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,

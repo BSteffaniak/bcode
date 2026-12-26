@@ -536,6 +536,7 @@ mod tests {
                     execution_descriptor: Some(Box::new(descriptor)),
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             )
             .await

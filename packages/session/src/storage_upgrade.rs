@@ -94,6 +94,8 @@ pub const SCHEMA_STEPS: &[SchemaStep] = &[
     crate::db_durable_interaction_storage::SCHEMA_STEPS[7],
     crate::db_durable_interaction_storage::SCHEMA_STEPS[8],
     crate::db_active_skills::SCHEMA_STEP,
+    crate::db_work_submissions::SCHEMA_STEPS[0],
+    crate::db_work_submissions::SCHEMA_STEPS[1],
 ];
 
 /// A projection added after writer epoch 31, maintained by the builds that know it.
@@ -105,6 +107,14 @@ pub trait ExtensionProjection: Send + Sync {
     fn id(&self) -> &'static str;
     /// The version of its stored shape.
     fn version(&self) -> u32;
+    /// The storage feature that every event it projects records, when there is one.
+    ///
+    /// A session that does not record the feature holds no such event, so its catch-up starts at
+    /// the canonical tail without reading history. In one that does, a missing checkpoint is
+    /// damage: the projection was maintained when the feature was recorded.
+    fn feature(&self) -> Option<&'static str> {
+        None
+    }
     /// Apply one canonical event, in the transaction that stores or catches up to it.
     ///
     /// # Errors
@@ -131,6 +141,7 @@ pub static EXTENSION_PROJECTIONS: &[&dyn ExtensionProjection] = &[
     &crate::db_durable_interaction_storage::TurnContinuations,
     &crate::db_durable_interaction_storage::DurableInteractions,
     &crate::db_active_skills::ActiveSkills,
+    &crate::db_work_submissions::WorkSubmissions,
 ];
 
 /// Apply the schema steps the session lacks, in one transaction.
@@ -295,6 +306,53 @@ pub(crate) async fn maintained_through(
         .filter(|checkpoint| checkpoint.version == projection.version()))
 }
 
+/// Whether this session maintains a projection of a storage feature; `false` when it holds no
+/// event of that feature.
+///
+/// # Errors
+/// [`SessionDbError::ProjectionStale`] when the feature is recorded but the checkpoint is gone:
+/// the rows cannot be trusted, and must not read as if there were none. Malformed rows or
+/// database failures.
+pub(crate) async fn maintains_feature(
+    db: &dyn Database,
+    projection: &dyn ExtensionProjection,
+) -> SessionDbResult<bool> {
+    if maintained_through(db, projection).await?.is_some() {
+        return Ok(true);
+    }
+    if let Some(feature) = projection.feature()
+        && records_feature(db, feature).await?
+    {
+        return Err(stale(projection, None, last_sequence(db).await?));
+    }
+    Ok(false)
+}
+
+async fn records_feature(db: &dyn Database, feature: &str) -> SessionDbResult<bool> {
+    Ok(crate::db_storage_features::recorded_storage_features(db)
+        .await?
+        .iter()
+        .any(|recorded| recorded.id == feature))
+}
+
+/// Rebuild one extension projection from the whole canonical history, inside a caller's explicit
+/// maintenance transaction.
+///
+/// # Errors
+/// A non-additive schema step, events that cannot be projected, or database failures.
+pub(crate) async fn rebuild_extension_projection_within(
+    db: &dyn Database,
+    steps: &[SchemaStep],
+    projection: &dyn ExtensionProjection,
+    events: &[SessionEvent],
+) -> SessionDbResult<()> {
+    reset_extension_projections_within(db, steps, &[projection]).await?;
+    for event in events {
+        projection.project(db, event).await?;
+    }
+    set_checkpoint(db, projection, events.last().map(|event| event.sequence)).await
+}
+
 async fn set_checkpoint(
     db: &dyn Database,
     projection: &dyn ExtensionProjection,
@@ -339,8 +397,14 @@ async fn catch_up_start(
     tail: Option<u64>,
 ) -> SessionDbResult<u64> {
     let Some(checkpoint) = checkpoint(db, projection.id()).await? else {
-        // A projection this session never had is backfilled from the first event.
-        return Ok(0);
+        let Some(feature) = projection.feature() else {
+            // A projection this session never had is backfilled from the first event.
+            return Ok(0);
+        };
+        if records_feature(db, feature).await? {
+            return Err(stale(projection, None, tail));
+        }
+        return Ok(tail.map_or(0, |tail| tail + 1));
     };
     if checkpoint.version != projection.version() {
         return Err(SessionDbError::ProjectionIncompatible {
@@ -376,6 +440,13 @@ pub async fn catch_up_extension_projections(
             set_checkpoint(db, *projection, None).await?;
             continue;
         };
+        if next > tail {
+            // Nothing to project; a first checkpoint is still recorded.
+            if checkpoint(db, projection.id()).await?.is_none() {
+                set_checkpoint(db, *projection, Some(tail)).await?;
+            }
+            continue;
+        }
         while next <= tail {
             let rows = crate::db::read_canonical_payload_page(db, next, page_events.max(1)).await?;
             let Some(last) = rows.last().map(|row| row.sequence) else {

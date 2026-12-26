@@ -361,6 +361,7 @@ mod tests {
             execution_descriptor: None,
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         sessions
             .append_event(
@@ -555,6 +556,7 @@ mod tests {
                     execution_descriptor: None,
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             },
         };

@@ -789,6 +789,7 @@ fn held_submission(work: &str, key: String, turn: &str) -> bcode_session_models:
         execution_descriptor: None,
         redirected_from: None,
         steering_refusal: None,
+        work: None,
     }
 }
 

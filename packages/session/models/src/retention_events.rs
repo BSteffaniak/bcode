@@ -930,6 +930,10 @@ fn prompt_submission(
             i.optional_text(reasoning.summary.as_ref(), depth + 5)?;
         }
     }
+    if let Some(work) = &value.work {
+        let work = serde_json::to_value(work).unwrap_or(serde_json::Value::Null);
+        i.json(&work, depth + 1)?;
+    }
     Ok(())
 }
 
@@ -966,6 +970,19 @@ fn durable_composition(
         SessionEventKind::SubmissionContextObserved { submission_id, .. } => {
             i.nodes(2, 3)?;
             i.text(&submission_id.0, 3)?;
+        }
+        SessionEventKind::WorkSubmissionChanged {
+            submission_id,
+            change,
+        } => {
+            i.nodes(2, 3)?;
+            i.text(&submission_id.0, 3)?;
+            if let crate::WorkSubmissionChange::Accepted { submission } = change.as_ref() {
+                prompt_submission(i, submission, 4)?;
+            } else {
+                let change = serde_json::to_value(change).unwrap_or(serde_json::Value::Null);
+                i.json(&change, 4)?;
+            }
         }
         SessionEventKind::PermissionRequested {
             permission_id,
@@ -2065,6 +2082,7 @@ mod tests {
             execution_descriptor: None,
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         assert_eq!(
             inspect_prompt_submission(&submission, &policy),

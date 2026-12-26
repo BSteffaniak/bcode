@@ -4089,6 +4089,7 @@ mod text_update_retention_tests {
                             execution_descriptor: None,
                             redirected_from: None,
                             steering_refusal: None,
+                            work: None,
                         },
                     },
                 });
@@ -4449,6 +4450,7 @@ mod text_update_retention_tests {
                     execution_descriptor: None,
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             },
             SessionEventKind::SubmissionContextObserved {
@@ -19040,6 +19042,7 @@ mod tests {
             execution_descriptor: None,
             redirected_from: None,
             steering_refusal: refusal,
+            work: None,
         };
         assert_eq!(
             pending_submission_label(&submission(Some(SteeringRefusal::DifferentModel))),
@@ -20605,6 +20608,7 @@ mod tests {
             },
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         }
     }
 
@@ -20771,6 +20775,7 @@ mod tests {
             },
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         let mut view = SessionView::new();
         view.apply_event(&event(
@@ -20874,6 +20879,7 @@ mod tests {
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,
@@ -20976,6 +20982,7 @@ mod tests {
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: Some(SubmissionContextObservation {

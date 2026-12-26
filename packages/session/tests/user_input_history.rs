@@ -71,6 +71,7 @@ async fn accept(
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
         },
     )

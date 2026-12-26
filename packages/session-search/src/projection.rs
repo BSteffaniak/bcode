@@ -328,7 +328,8 @@ pub const fn classify_persisted_event(kind: &SessionEventKind) -> PersistedEvent
         | SessionEventKind::SessionChildrenReconciled { .. }
         | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::DelegationQueueChanged { .. }
-        | SessionEventKind::OutcomeLedgerChanged { .. } => {
+        | SessionEventKind::OutcomeLedgerChanged { .. }
+        | SessionEventKind::WorkSubmissionChanged { .. } => {
             PersistedEventClassification::MetadataOnly
         }
         SessionEventKind::InertHistory { .. }
@@ -645,7 +646,8 @@ fn project_non_transcript_event(
         | SessionEventKind::SessionChildrenReconciled { .. }
         | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::DelegationQueueChanged { .. }
-        | SessionEventKind::OutcomeLedgerChanged { .. } => {
+        | SessionEventKind::OutcomeLedgerChanged { .. }
+        | SessionEventKind::WorkSubmissionChanged { .. } => {
             EventProjection::Excluded(ProjectionExclusion::NoSearchableContent)
         }
         SessionEventKind::ExternalSubmissionAccepted { .. }
@@ -2563,6 +2565,7 @@ mod tests {
                     },
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             },
         );

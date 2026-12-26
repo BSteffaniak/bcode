@@ -703,6 +703,41 @@ existing `idx_events_event_type` index, so reading it never replays history and 
 projection. The events use the `compat` storage feature `outcome_ledger`: a build that does not
 know it keeps them as inert history, and nothing it appends or derives depends on the ledger.
 
+## Queued work
+
+A skill invocation (`/skill`) and a manual compaction (`/compact`) wait in the same queue as
+messages. Each is a submission whose `work` names what to run; its `text` is what the user typed.
+Its whole lifecycle is recorded as `work_submission_changed` events: accepted, started, finished,
+cancelled, and the recovery changes a pending message has. The acceptance is durable before the
+caller is told that the work is queued, and its sequence is the work's place among messages. The
+rules of "Prompt acceptance and conversation activation" and "Queued input after daemon loss" hold
+for it, including the execution recipe, `session pending`, `cancel-pending` and `resume-pending`.
+
+* **It runs at most once.** The start is recorded before anything the work does. Work that is
+  started, not finished, and run by no live daemon was interrupted with its daemon: before the next
+  item the session's actor records it as `finished` with outcome `interrupted` and says so in the
+  conversation. It is never run again. A skill whose own turn had already begun is an interrupted
+  turn like any other: that turn is recorded as failed, which reports it.
+* **It adds nothing to the conversation by itself.** What started work contributes has the events it
+  always had: `skill_invoked`, the skill's `user_message` and turn, and the compaction boundary.
+  Model context is therefore the same for a build that does not know queued work.
+* **Another build never takes it for a prompt.** The events use the `compat` storage feature
+  `work_submissions`: a build that does not know it keeps them as inert history, goes on reading and
+  writing the session, and runs only the messages. Work it passed over keeps waiting for a build
+  that knows it. A plain `submission_accepted` that carries `work` is refused.
+
+Queued work is stored apart from the base `submissions` projection, which every build reads as
+prompts, in the `work_submissions` extension projection (version 1, schema steps
+`work_submissions.table` and `work_submissions.operations`). Lookups and pending pages merge both by
+acceptance sequence. Only a build that maintains the projection appends its events, so a checkpoint
+behind the tail hides nothing. The first event records the feature, so a session without it holds no
+queued work. One that records the feature but lost the checkpoint reports `ProjectionStale` instead
+of an empty queue, until `bcode session reindex` rebuilds the projection with the others.
+
+A fork or other derivation does not copy these events: the work is the source session's to run.
+Restarting a compaction and rebuilding a summary stay requests of the client that waits for them
+and are not queued durably.
+
 ## Host approval decisions
 
 Event schema 61 adds `host_decisions` to managed observation-page records (native approvals the
@@ -1030,6 +1065,7 @@ older decoder cannot even preserve (for example a changed payload encoding).
 | `compaction_user_references` | `write_incompat` | `context_compacted` and `provider_context_compacted` events whose (portable) summary uses `bcode.compaction.protected.v2`: protected user records stored by reference to canonical sequences (see `docs/model-specific-context-compaction.md`). |
 | `submission_startup_recipe` | `compat` | `submission_accepted` and `submission_recovery_authorized` events whose execution descriptor carries a remembered startup choice (`startup_selection`). |
 | `background_interactions` | `read_incompat` | `durable_interaction_committed` events that create (`background`) or resolve (`settle`) an interaction the session owns instead of its invocation (see `docs/interactive-tools-architecture.md`). |
+| `work_submissions` | `compat` | `work_submission_changed` events: skill invocations and compactions waiting in the session's queue (see "Queued work"). |
 
 ### Schema steps
 
@@ -1052,6 +1088,10 @@ damage, because canonical history is authoritative. Opening the session for writ
 from its checkpoint in bounded pages before the session is used. A checkpoint ahead of the tail,
 an unknown version of a known projection id, or a missing checkpoint for a projection whose
 schema steps were applied remains `ProjectionStale` or repair-required.
+
+A projection may name the storage feature that every event it projects records. A session without
+that feature holds no such event, so the projection starts at the canonical tail without a read of
+the history; one that records the feature but has no checkpoint is damaged.
 
 New sessions are initialized with every schema step and extension projection this build
 maintains, checkpointed before their first event. Opening an existing session for writing, at

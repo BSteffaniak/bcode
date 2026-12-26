@@ -73,6 +73,7 @@ pub(crate) mod db_runtime_work;
 pub(crate) mod db_storage_features;
 pub(crate) mod db_user_input_history;
 pub(crate) mod db_validation;
+pub(crate) mod db_work_submissions;
 mod derivation;
 mod glance;
 mod glance_work;

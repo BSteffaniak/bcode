@@ -40,6 +40,169 @@ pub struct PromptSubmission {
     /// Presentation only. Uses [`crate::storage_features::SUBMISSION_STEERING_REFUSAL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering_refusal: Option<SteeringRefusal>,
+    /// Work this submission runs instead of a plain prompt; `text` is then what the user typed.
+    ///
+    /// The lifecycle of such a submission is recorded only as
+    /// [`crate::SessionEventKind::WorkSubmissionChanged`] events, which builds that do not know
+    /// them ignore. They must never read the text as a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Box<SubmissionWork>>,
+}
+
+/// Work other than a plain prompt that takes its place in the session's queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionWork {
+    /// Run a turn with a skill.
+    Skill {
+        /// The invoked skill.
+        skill_id: bcode_skill_models::SkillId,
+        /// Arguments given with the invocation.
+        arguments: String,
+        /// Where the skill came from when it was accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<bcode_skill_models::SkillSource>,
+    },
+    /// Compact the session's context.
+    Compaction,
+}
+
+/// How started work ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkSubmissionOutcome {
+    /// The work ran to its end. For a skill, its turn records its own outcome.
+    Ended,
+    /// The work could not run or failed.
+    Failed,
+    /// The daemon running it was lost. It is not run again.
+    Interrupted,
+}
+
+/// One change in the lifecycle of a submission that carries [`SubmissionWork`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkSubmissionChange {
+    /// Accepted into the queue; the event's sequence is its place in it.
+    Accepted {
+        /// The submission, with its work.
+        submission: Box<PromptSubmission>,
+    },
+    /// About to run. Recorded before any effect, so the work never runs twice.
+    Started,
+    /// The started work is over.
+    Finished {
+        /// How it ended.
+        outcome: WorkSubmissionOutcome,
+    },
+    /// Cancelled before it started.
+    Cancelled,
+    /// Cancelled before it started by a targeted operation with a durable retry identity.
+    PendingCancelled {
+        /// Acceptance the operation was aimed at.
+        expected_accepted_sequence: u64,
+        /// Retry identity of the operation.
+        operation_id: String,
+    },
+    /// An execution context was authorized for it while it was pending.
+    RecoveryAuthorized {
+        /// Acceptance the operation was aimed at.
+        expected_accepted_sequence: u64,
+        /// Retry identity of the operation.
+        operation_id: String,
+        /// The authorized context.
+        descriptor: Box<SubmissionExecutionDescriptor>,
+    },
+    /// It could not run with its recorded execution context and stays pending.
+    ContextObserved {
+        /// What is wrong with the context.
+        issue: SubmissionContextIssue,
+    },
+}
+
+impl WorkSubmissionChange {
+    /// The change that records `kind` for a submission with work, when `kind` is an event of the
+    /// lifecycle every submission has.
+    #[must_use]
+    pub fn from_submission_event(kind: crate::SessionEventKind) -> Option<(SubmissionId, Self)> {
+        use crate::SessionEventKind as Event;
+        Some(match kind {
+            Event::SubmissionAccepted { submission } => (
+                submission.id.clone(),
+                Self::Accepted {
+                    submission: Box::new(submission),
+                },
+            ),
+            Event::SubmissionActivated { submission_id, .. } => (submission_id, Self::Started),
+            Event::SubmissionCancelled { submission_id } => (submission_id, Self::Cancelled),
+            Event::SubmissionPendingCancelled {
+                submission_id,
+                expected_accepted_sequence,
+                operation_id,
+            } => (
+                submission_id,
+                Self::PendingCancelled {
+                    expected_accepted_sequence,
+                    operation_id,
+                },
+            ),
+            Event::SubmissionRecoveryAuthorized {
+                submission_id,
+                expected_accepted_sequence,
+                operation_id,
+                descriptor,
+            } => (
+                submission_id,
+                Self::RecoveryAuthorized {
+                    expected_accepted_sequence,
+                    operation_id,
+                    descriptor: Box::new(descriptor),
+                },
+            ),
+            Event::SubmissionContextObserved {
+                submission_id,
+                issue,
+            } => (submission_id, Self::ContextObserved { issue }),
+            _ => return None,
+        })
+    }
+
+    /// The event the same change has for a plain prompt. `None` for a start or an end, which
+    /// differ for work: it adds nothing to the conversation by itself.
+    #[must_use]
+    pub fn submission_event(&self, id: &SubmissionId) -> Option<crate::SessionEventKind> {
+        use crate::SessionEventKind as Event;
+        let submission_id = id.clone();
+        Some(match self {
+            Self::Accepted { submission } => Event::SubmissionAccepted {
+                submission: submission.as_ref().clone(),
+            },
+            Self::Cancelled => Event::SubmissionCancelled { submission_id },
+            Self::PendingCancelled {
+                expected_accepted_sequence,
+                operation_id,
+            } => Event::SubmissionPendingCancelled {
+                submission_id,
+                expected_accepted_sequence: *expected_accepted_sequence,
+                operation_id: operation_id.clone(),
+            },
+            Self::RecoveryAuthorized {
+                expected_accepted_sequence,
+                operation_id,
+                descriptor,
+            } => Event::SubmissionRecoveryAuthorized {
+                submission_id,
+                expected_accepted_sequence: *expected_accepted_sequence,
+                operation_id: operation_id.clone(),
+                descriptor: descriptor.as_ref().clone(),
+            },
+            Self::ContextObserved { issue } => Event::SubmissionContextObserved {
+                submission_id,
+                issue: *issue,
+            },
+            Self::Started | Self::Finished { .. } => return None,
+        })
+    }
 }
 
 /// Why requested steering could not join the running turn and runs as a turn of its own.

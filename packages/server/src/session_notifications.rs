@@ -324,6 +324,7 @@ async fn steer(
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
         )
         .await

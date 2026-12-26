@@ -1219,6 +1219,7 @@ mod tests {
                     execution_descriptor: None,
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             },
             SessionEventKind::SubmissionContextObserved {
@@ -2741,6 +2742,7 @@ mod tests {
                         execution_descriptor,
                         redirected_from: None,
                         steering_refusal: None,
+                        work: None,
                     },
                 },
             };

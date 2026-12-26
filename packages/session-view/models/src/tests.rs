@@ -24,6 +24,7 @@ fn blocked_queue(
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,

@@ -39,6 +39,7 @@ fn queued_blocker_outside_transcript_exposes_only_shared_available_controls() {
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,

@@ -576,6 +576,7 @@ fn stopped_at_tail(tail: &[SessionEvent]) -> bool {
             | SessionEventKind::AutomaticTitleUpdated { .. }
             | SessionEventKind::DelegationQueueChanged { .. }
             | SessionEventKind::OutcomeLedgerChanged { .. }
+            | SessionEventKind::WorkSubmissionChanged { .. }
             | SessionEventKind::AssistantReasoningActivity { .. }
             | SessionEventKind::PositionedAssistantReasoningActivity { .. } => {}
             SessionEventKind::AssistantMessage { .. }

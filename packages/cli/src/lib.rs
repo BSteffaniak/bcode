@@ -16431,6 +16431,9 @@ fn write_pending_submissions(
             "#{} submission {} -> {kind} {turn_id}: ",
             record.receipt.accepted_event_sequence, record.receipt.submission_id.0
         )?;
+        if record.submission.work.is_some() {
+            write!(output, "{:?} ", record.submission.text)?;
+        }
         match &record.status {
             SubmissionStatus::Pending => write!(output, "pending")?,
             SubmissionStatus::Activated {
@@ -19184,6 +19187,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
         SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
+        SessionEventKind::WorkSubmissionChanged { .. } => "work_submission_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -21153,6 +21157,25 @@ fn print_non_trace_session_event(event: &SessionEvent) {
                 pending.len(),
                 not_fetched.len()
             );
+        }
+        SessionEventKind::WorkSubmissionChanged {
+            submission_id,
+            change,
+        } => {
+            use bcode_session_models::WorkSubmissionChange as Change;
+            let state = match change.as_ref() {
+                Change::Accepted { submission } => format!("queued: {}", submission.text),
+                Change::Started => "started".to_owned(),
+                Change::Finished { outcome } => format!("over: {outcome:?}"),
+                Change::Cancelled | Change::PendingCancelled { .. } => {
+                    "cancelled before it started".to_owned()
+                }
+                Change::RecoveryAuthorized { .. } => "execution context authorized".to_owned(),
+                Change::ContextObserved { issue } => {
+                    format!("pending: execution context {issue:?}")
+                }
+            };
+            println!("#{} submission {} {state}", event.sequence, submission_id.0);
         }
         SessionEventKind::OutcomeLedgerChanged { ledger } => {
             let counts = ledger.summary().counts;
@@ -25903,6 +25926,8 @@ mod send_cli_tests {
                     execution_descriptor: None,
                     redirected_from: None,
                     steering_refusal: None,
+                    work: (sequence == 42)
+                        .then(|| Box::new(bcode_session_models::SubmissionWork::Compaction)),
                 },
                 status,
                 context_observation,
@@ -25920,7 +25945,7 @@ mod send_cli_tests {
             String::from_utf8(output).unwrap(),
             concat!(
                 "#41 submission request-41 -> steering turn active: pending; execution context Unavailable at #43\n",
-                "#42 submission request-42 -> independently queued turn queued: pending\n",
+                "#42 submission request-42 -> independently queued turn queued: \"hello\" pending\n",
                 "More pending submissions; continue with --after 42\n",
             )
         );

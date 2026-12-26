@@ -936,6 +936,7 @@ fn steer(
         },
         redirected_from: None,
         steering_refusal: None,
+        work: None,
     };
     history.push(SessionEventKind::SubmissionAccepted {
         submission: submission.clone(),

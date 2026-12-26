@@ -126,6 +126,7 @@ async fn append_excluded_turn(
                     execution_descriptor: None,
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             },
         )

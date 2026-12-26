@@ -666,6 +666,16 @@ impl PersistedSessionEvent {
                 submission.execution_descriptor.as_deref()
             }
             SessionEventKind::SubmissionRecoveryAuthorized { descriptor, .. } => Some(descriptor),
+            SessionEventKind::WorkSubmissionChanged { change, .. } => match change.as_ref() {
+                bcode_session_models::WorkSubmissionChange::Accepted { submission } => {
+                    submission.execution_descriptor.as_deref()
+                }
+                bcode_session_models::WorkSubmissionChange::RecoveryAuthorized {
+                    descriptor,
+                    ..
+                } => Some(descriptor.as_ref()),
+                _ => None,
+            },
             _ => None,
         };
         crate::submission::validate_descriptor(descriptor)
@@ -809,6 +819,10 @@ enum PersistedSessionEventKind {
     },
     OutcomeLedgerChanged {
         ledger: Box<bcode_session_models::outcome_ledger::OutcomeLedger>,
+    },
+    WorkSubmissionChanged {
+        submission_id: bcode_session_models::SubmissionId,
+        change: Box<bcode_session_models::WorkSubmissionChange>,
     },
     ModelChanged {
         provider: String,
@@ -1376,6 +1390,13 @@ impl From<&SessionEventKind> for PersistedSessionEventKind {
             SessionEventKind::OutcomeLedgerChanged { ledger } => Self::OutcomeLedgerChanged {
                 ledger: ledger.clone(),
             },
+            SessionEventKind::WorkSubmissionChanged {
+                submission_id,
+                change,
+            } => Self::WorkSubmissionChanged {
+                submission_id: submission_id.clone(),
+                change: change.clone(),
+            },
             SessionEventKind::PermissionResolved {
                 permission_id,
                 approved,
@@ -1930,6 +1951,13 @@ impl PersistedSessionEventKind {
             Self::OutcomeLedgerChanged { ledger } => {
                 SessionEventKind::OutcomeLedgerChanged { ledger }
             }
+            Self::WorkSubmissionChanged {
+                submission_id,
+                change,
+            } => SessionEventKind::WorkSubmissionChanged {
+                submission_id,
+                change,
+            },
             Self::PermissionResolved {
                 permission_id,
                 approved,

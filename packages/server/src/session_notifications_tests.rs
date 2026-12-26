@@ -522,6 +522,7 @@ async fn stranded_notification_steering_is_re_accepted_as_a_follow_up() {
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
         )
         .await
@@ -598,6 +599,7 @@ async fn stranded_user_steering_is_carried_forward_as_a_linked_follow_up() {
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
         )
         .await
@@ -834,6 +836,7 @@ async fn withdraw_a_pending_notification_by_a_result() -> (tempfile::TempDir, Se
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
         )
         .await

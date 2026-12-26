@@ -475,6 +475,7 @@ impl SessionHandle {
             memory_queue_by_turn: BTreeMap::new(),
             memory_recovery_operations: BTreeMap::new(),
             memory_submissions: BTreeMap::new(),
+            memory_started_work: BTreeMap::new(),
             memory_usage: bcode_session_models::SessionUsageSummary::default(),
             memory_usage_requests: BTreeMap::new(),
             commands: receiver,
@@ -1068,6 +1069,13 @@ impl SessionHandle {
             reply,
         })
         .await?
+    }
+
+    pub async fn started_work_submissions(
+        &self,
+    ) -> Result<Vec<bcode_session_models::SubmissionRecord>, SessionError> {
+        self.send(|reply| SessionCommand::StartedWorkSubmissions { reply })
+            .await?
     }
 
     pub async fn resolved_submissions(
@@ -1851,6 +1859,9 @@ enum SessionCommand {
         timestamp_ms: u64,
         reply: oneshot::Sender<Result<TurnAdmissionResult, SessionError>>,
     },
+    StartedWorkSubmissions {
+        reply: oneshot::Sender<Result<Vec<bcode_session_models::SubmissionRecord>, SessionError>>,
+    },
     SubmissionMutation {
         mutation: SubmissionMutation,
         timestamp_ms: u64,
@@ -2240,6 +2251,8 @@ struct SessionActor {
     memory_recovery_operations:
         BTreeMap<String, (SessionEventKind, bcode_session_models::SubmissionRecord)>,
     memory_pending_submissions: BTreeMap<u64, bcode_session_models::SubmissionId>,
+    /// Work started and not over, by acceptance.
+    memory_started_work: BTreeMap<u64, bcode_session_models::SubmissionId>,
     memory_running_turns: std::collections::BTreeSet<String>,
     memory_usage: bcode_session_models::SessionUsageSummary,
     memory_usage_requests: BTreeMap<String, bcode_session_models::SessionTokenUsage>,
@@ -2248,6 +2261,22 @@ struct SessionActor {
     ownership_release_receiver: mpsc::UnboundedReceiver<OwnershipRelease>,
     snapshot: Arc<RwLock<SessionSnapshot>>,
     activity_notifications: Arc<RwLock<Option<tokio::sync::broadcast::Sender<SessionId>>>>,
+}
+
+/// The event that records a lifecycle change of a submission.
+///
+/// Builds that do not know queued work must not take its lifecycle for a prompt's, so that of a
+/// submission that carries work has an event of its own.
+fn recorded_submission_event(kind: SessionEventKind, has_work: bool) -> Option<SessionEventKind> {
+    if !has_work {
+        return Some(kind);
+    }
+    let (submission_id, change) =
+        bcode_session_models::WorkSubmissionChange::from_submission_event(kind)?;
+    Some(SessionEventKind::WorkSubmissionChanged {
+        submission_id,
+        change: Box::new(change),
+    })
 }
 
 impl SessionActor {
@@ -2696,6 +2725,19 @@ impl SessionActor {
                 let _ = reply.send(self.mutate_submission(mutation, timestamp_ms).await);
                 false
             }),
+            SessionCommand::StartedWorkSubmissions { reply } => Box::pin(async move {
+                let result = match self.existing_session_db().await {
+                    Ok(Some(db)) => db.started_work_submissions().await.map_err(Into::into),
+                    Ok(None) => Ok(self
+                        .memory_started_work
+                        .values()
+                        .filter_map(|id| self.memory_submissions.get(id).cloned())
+                        .collect()),
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(result);
+                false
+            }),
             SessionCommand::SubmissionLookup { id, reply } => Box::pin(async move {
                 let result = match self.existing_session_db().await {
                     Ok(Some(db)) => db.submission(&id).await.map_err(Into::into),
@@ -2751,6 +2793,7 @@ impl SessionActor {
                             .values()
                             .filter(|record| {
                                 record.status != bcode_session_models::SubmissionStatus::Pending
+                                    && record.submission.work.is_none()
                                     && before.is_none_or(|before| {
                                         record.receipt.accepted_event_sequence < before
                                     })
@@ -5067,7 +5110,31 @@ impl SessionActor {
         Ok(external)
     }
 
+    /// Append an event unless `guard` or `child_transition` rules it out.
+    ///
+    /// The append holds the session's write lock, and whoever waits for that lock blocks its
+    /// thread. So the append must not hand the thread over because Tokio's cooperative budget is
+    /// used up, which the first append of a session can do: the waiter might be polled there and
+    /// keep the append from finishing until the wait times out.
     async fn append_event_conditionally(
+        &mut self,
+        kind: SessionEventKind,
+        provenance: Option<SessionEventProvenance>,
+        activity_timestamp_ms: u64,
+        guard: Option<AppendGuard>,
+        child_transition: Option<(SessionId, bool)>,
+    ) -> Result<Option<SessionEvent>, SessionError> {
+        tokio::task::unconstrained(Box::pin(self.append_event_within_lock(
+            kind,
+            provenance,
+            activity_timestamp_ms,
+            guard,
+            child_transition,
+        )))
+        .await
+    }
+
+    async fn append_event_within_lock(
         &mut self,
         mut kind: SessionEventKind,
         provenance: Option<SessionEventProvenance>,
@@ -5298,6 +5365,59 @@ impl SessionActor {
         Ok(())
     }
 
+    fn project_memory_work_submission(
+        &mut self,
+        id: &bcode_session_models::SubmissionId,
+        change: &bcode_session_models::WorkSubmissionChange,
+        sequence: u64,
+    ) -> Result<(), SessionError> {
+        let operation = change.submission_event(id).and_then(|kind| {
+            crate::submission::recovery_identity(&kind)
+                .map(str::to_owned)
+                .map(|operation_id| (operation_id, kind))
+        });
+        if operation
+            .as_ref()
+            .is_some_and(|(id, _)| self.memory_recovery_operations.contains_key(id))
+        {
+            return Err(SessionError::EventSerialization(
+                "conflicting recovery operation".into(),
+            ));
+        }
+        let prior = self.memory_submissions.get(id).cloned().map(|record| {
+            let started = self
+                .memory_started_work
+                .contains_key(&record.receipt.accepted_event_sequence);
+            (record, started)
+        });
+        let (record, started) = crate::submission::work_transition(prior, id, change, sequence)?;
+        let accepted = record.receipt.accepted_event_sequence;
+        let of_turn = self
+            .memory_pending_by_turn
+            .entry(record.submission.target.turn_id().clone())
+            .or_default();
+        if record.status == bcode_session_models::SubmissionStatus::Pending {
+            of_turn.insert(accepted, id.clone());
+            self.memory_pending_submissions.insert(accepted, id.clone());
+            self.memory_queue_visible.insert(accepted, id.clone());
+        } else {
+            of_turn.remove(&accepted);
+            self.memory_pending_submissions.remove(&accepted);
+            self.memory_queue_visible.remove(&accepted);
+        }
+        if started {
+            self.memory_started_work.insert(accepted, id.clone());
+        } else {
+            self.memory_started_work.remove(&accepted);
+        }
+        if let Some((operation_id, kind)) = operation {
+            self.memory_recovery_operations
+                .insert(operation_id, (kind, record.clone()));
+        }
+        self.memory_submissions.insert(id.clone(), record);
+        Ok(())
+    }
+
     fn project_memory_submission(&mut self, event: &SessionEvent) -> Result<(), SessionError> {
         if self.store.is_none() {
             match &event.kind {
@@ -5309,6 +5429,10 @@ impl SessionActor {
                 | SessionEventKind::SubmissionContextObserved { .. } => {
                     self.project_memory_submission_lifecycle(event)?;
                 }
+                SessionEventKind::WorkSubmissionChanged {
+                    submission_id,
+                    change,
+                } => self.project_memory_work_submission(submission_id, change, event.sequence)?,
                 SessionEventKind::ModelTurnFinished { turn_id, .. } => {
                     if let Some(index) = self
                         .memory_queue_by_turn
@@ -5539,6 +5663,12 @@ impl SessionActor {
         } else {
             self.memory_submissions.get(&id).cloned()
         };
+        let has_work = match (&mutation, &prior) {
+            (SubmissionMutation::Accept(submission), _) => submission.work.is_some(),
+            (_, prior) => prior
+                .as_ref()
+                .is_some_and(|record| record.submission.work.is_some()),
+        };
         let kind = match mutation {
             SubmissionMutation::Recover(kind) => {
                 if let Some(record) = self.recovery_mutation_retry(prior, &kind).await? {
@@ -5605,6 +5735,7 @@ impl SessionActor {
                 }
             }
         };
+        let kind = recorded_submission_event(kind, has_work).ok_or_else(invalid)?;
         let event = self.append_event(kind, None, timestamp_ms).await?;
         let record = self.projected_submission_after_mutation(&id).await?;
         Ok((record, Some(event)))
@@ -5710,6 +5841,7 @@ impl SessionActor {
             },
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         let event = self
             .append_event(

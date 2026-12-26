@@ -4,8 +4,8 @@ use crate::db::{SessionDbError, SessionDbResult};
 use crate::db_event_store::seq_to_value;
 use crate::db_row::required_string;
 use bcode_session_models::{
-    SessionEvent, SessionEventKind, SubmissionId, SubmissionReceipt, SubmissionRecord,
-    SubmissionStatus,
+    SessionEvent, SessionEventKind, SubmissionId, SubmissionPlacement, SubmissionReceipt,
+    SubmissionRecord, SubmissionStatus, SubmissionTarget, WorkSubmissionChange,
 };
 use switchy::database::{Database, query::FilterableQuery};
 
@@ -182,6 +182,86 @@ fn recover(
     Ok(record)
 }
 
+/// The record after `change` of a submission that carries work, and whether that work is started
+/// but not over.
+///
+/// `prior` is the submission as currently recorded, whatever it carries, with that same flag.
+pub fn work_transition(
+    prior: Option<(SubmissionRecord, bool)>,
+    id: &SubmissionId,
+    change: &WorkSubmissionChange,
+    sequence: u64,
+) -> SessionDbResult<(SubmissionRecord, bool)> {
+    if let WorkSubmissionChange::Accepted { submission } = change {
+        submission.admission.validate().map_err(|_| invalid())?;
+        validate_descriptor(submission.execution_descriptor.as_deref())?;
+        if prior.is_some()
+            || submission.work.is_none()
+            || submission.id != *id
+            || id.0.is_empty()
+            || id.0.len() > 256
+            || submission.requested_placement != SubmissionPlacement::FollowUp
+            || !matches!(&submission.target, SubmissionTarget::OwnTurn { turn_id } if !turn_id.0.is_empty())
+            || submission.redirected_from.is_some()
+        {
+            return Err(invalid());
+        }
+        return Ok((
+            SubmissionRecord {
+                receipt: SubmissionReceipt {
+                    submission_id: id.clone(),
+                    accepted_event_sequence: sequence,
+                },
+                submission: submission.as_ref().clone(),
+                status: SubmissionStatus::Pending,
+                context_observation: None,
+                recovery_authorization: None,
+            },
+            false,
+        ));
+    }
+    let (mut record, open) = prior.ok_or_else(invalid)?;
+    if record.submission.work.is_none() {
+        return Err(invalid());
+    }
+    if matches!(change, WorkSubmissionChange::Finished { .. }) {
+        return if open {
+            Ok((record, false))
+        } else {
+            Err(invalid())
+        };
+    }
+    if record.status != SubmissionStatus::Pending {
+        return Err(invalid());
+    }
+    match change {
+        WorkSubmissionChange::Started => {
+            record.status = SubmissionStatus::Activated {
+                turn_id: record.submission.target.turn_id().clone(),
+                conversation_sequence: sequence,
+            };
+            Ok((record, true))
+        }
+        WorkSubmissionChange::Cancelled => {
+            record.status = SubmissionStatus::Cancelled {
+                event_sequence: sequence,
+            };
+            Ok((record, false))
+        }
+        WorkSubmissionChange::ContextObserved { issue } => {
+            Ok((observe(record, *issue, sequence)?, false))
+        }
+        WorkSubmissionChange::PendingCancelled { .. }
+        | WorkSubmissionChange::RecoveryAuthorized { .. } => {
+            let kind = change.submission_event(id).ok_or_else(invalid)?;
+            Ok((recover(record, &kind, sequence)?, false))
+        }
+        WorkSubmissionChange::Accepted { .. } | WorkSubmissionChange::Finished { .. } => {
+            Err(invalid())
+        }
+    }
+}
+
 /// Reject a redirect whose stored steering it does not faithfully carry forward.
 async fn validate_stored_redirect(
     db: &dyn Database,
@@ -214,6 +294,32 @@ fn redirect_is_valid(
         })
 }
 
+/// Refuse an acceptance that is malformed, repeated, or carries work, whose lifecycle has events
+/// of its own.
+async fn validate_stored_prompt(
+    db: &dyn Database,
+    submission: &bcode_session_models::PromptSubmission,
+) -> SessionDbResult<()> {
+    submission.admission.validate().map_err(|_| invalid())?;
+    validate_descriptor(submission.execution_descriptor.as_deref())?;
+    if submission.work.is_some()
+        || submission.id.0.is_empty()
+        || submission.id.0.len() > 256
+        || submission.target.turn_id().0.is_empty()
+        || matches!(
+            (&submission.requested_placement, &submission.target),
+            (
+                bcode_session_models::SubmissionPlacement::FollowUp,
+                bcode_session_models::SubmissionTarget::Steering { .. }
+            )
+        )
+        || lookup(db, &submission.id).await?.is_some()
+    {
+        return Err(invalid());
+    }
+    validate_stored_redirect(db, submission).await
+}
+
 pub async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult<()> {
     if let SessionEventKind::ModelTurnFinished { turn_id, .. } = &event.kind {
         db.update("submissions")
@@ -230,23 +336,7 @@ pub async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult
             project_recovery(db, event, submission_id).await?
         }
         SessionEventKind::SubmissionAccepted { submission } => {
-            submission.admission.validate().map_err(|_| invalid())?;
-            validate_descriptor(submission.execution_descriptor.as_deref())?;
-            if submission.id.0.is_empty()
-                || submission.id.0.len() > 256
-                || submission.target.turn_id().0.is_empty()
-                || matches!(
-                    (&submission.requested_placement, &submission.target),
-                    (
-                        bcode_session_models::SubmissionPlacement::FollowUp,
-                        bcode_session_models::SubmissionTarget::Steering { .. }
-                    )
-                )
-                || lookup(db, &submission.id).await?.is_some()
-            {
-                return Err(invalid());
-            }
-            validate_stored_redirect(db, submission).await?;
+            validate_stored_prompt(db, submission).await?;
             SubmissionRecord {
                 receipt: SubmissionReceipt {
                     submission_id: submission.id.clone(),
@@ -382,7 +472,8 @@ pub fn memory_transition(
         SessionEventKind::SubmissionAccepted { submission } => {
             submission.admission.validate().map_err(|_| invalid())?;
             validate_descriptor(submission.execution_descriptor.as_deref())?;
-            if submission.id.0.is_empty()
+            if submission.work.is_some()
+                || submission.id.0.is_empty()
                 || submission.id.0.len() > 256
                 || submission.target.turn_id().0.is_empty()
                 || matches!(
@@ -929,6 +1020,54 @@ impl crate::SessionManager {
         }
         Ok(record)
     }
+    /// Record that started work is over.
+    /// # Errors
+    /// Returns storage errors or rejects work that is not started, or is already over.
+    pub async fn finish_work_submission(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        id: SubmissionId,
+        outcome: bcode_session_models::WorkSubmissionOutcome,
+    ) -> Result<SessionEvent, crate::SessionError> {
+        self.append_event(
+            session_id,
+            SessionEventKind::WorkSubmissionChanged {
+                submission_id: id,
+                change: Box::new(WorkSubmissionChange::Finished { outcome }),
+            },
+        )
+        .await
+    }
+
+    /// Read the work that was started and is not recorded as over, in acceptance order.
+    ///
+    /// Unless this process is running it, the daemon that did was lost.
+    ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
+    /// # Errors
+    /// Returns storage errors or stale projection errors without repairing state.
+    pub async fn started_work_submissions(
+        &self,
+        session_id: bcode_session_models::SessionId,
+    ) -> Result<Vec<SubmissionRecord>, crate::SessionError> {
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle.started_work_submissions().await;
+        }
+        let Some(store) = &self.store else {
+            return Err(crate::SessionError::NotFound(session_id));
+        };
+        if !crate::db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(crate::SessionError::NotFound(session_id));
+        }
+        let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path())
+            .await?;
+        Ok(db.started_work_submissions().await?)
+    }
+
     /// Look up one durable submission independent of history paging and compaction.
     ///
     /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
@@ -1224,6 +1363,7 @@ mod tests {
             execution_descriptor: None,
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         }
     }
 
@@ -1451,6 +1591,7 @@ mod tests {
                         execution_descriptor: descriptor.map(Box::new),
                         redirected_from: None,
                         steering_refusal: None,
+                        work: None,
                     },
                 },
             });
@@ -1498,6 +1639,7 @@ mod tests {
             execution_descriptor: None,
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         let kinds = [
             SessionEventKind::SessionCreated {
@@ -1597,6 +1739,7 @@ mod tests {
             execution_descriptor: None,
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         let seq = manager
             .accept_submission(session.id, prompt.clone())
@@ -1715,6 +1858,7 @@ mod tests {
                     execution_descriptor,
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             };
         assert_eq!(
@@ -1798,6 +1942,7 @@ mod tests {
                 execution_descriptor: Some(Box::new(descriptor())),
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             };
             accepted.push(
                 manager
@@ -2090,6 +2235,7 @@ mod tests {
                 },
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             };
             manager
                 .accept_submission(session.id, prompt.clone())
@@ -2179,6 +2325,7 @@ mod tests {
             },
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         let accepted = manager
             .accept_submission(session.id, prompt.clone())

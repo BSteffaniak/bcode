@@ -1499,6 +1499,7 @@ mod tests {
             execution_descriptor: None,
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         value.submission_queue = Some(bcode_session_models::SubmissionQueueStatus {
             oldest: Some(bcode_session_models::SubmissionRecord {

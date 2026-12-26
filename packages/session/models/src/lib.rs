@@ -1807,8 +1807,10 @@ mod checked_tool_projection_tests {
 /// reason given with an approval answer.
 pub const CURRENT_SESSION_EVENT_SCHEMA_VERSION: u16 = 61;
 
-/// Stable persisted event kinds emitted by the current session schema, except the storage-feature
-/// kinds `page_resources_resolved`, `delegation_queue_changed` and `outcome_ledger_changed`.
+/// Stable persisted event kinds emitted by the current session schema.
+///
+/// The storage-feature kinds `page_resources_resolved`, `delegation_queue_changed`,
+/// `outcome_ledger_changed` and `work_submission_changed` are left out.
 ///
 /// Historical schema ranges and conversion policy remain migration-owned. This list is the
 /// policy-free current-format capability inventory used to prevent migration classification drift.
@@ -1931,6 +1933,7 @@ pub const fn persisted_session_event_kind_name(kind: &SessionEventKind) -> &'sta
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
         SessionEventKind::OutcomeLedgerChanged { .. } => "outcome_ledger_changed",
+        SessionEventKind::WorkSubmissionChanged { .. } => "work_submission_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -5961,6 +5964,15 @@ pub enum SessionEventKind {
     OutcomeLedgerChanged {
         /// The ledger after the change.
         ledger: Box<outcome_ledger::OutcomeLedger>,
+    },
+    /// The lifecycle of a queued skill invocation or compaction moved on (storage feature
+    /// [`storage_features::WORK_SUBMISSIONS`]). Not model context: a skill's turn records its own
+    /// user message, and a compaction its own boundary.
+    WorkSubmissionChanged {
+        /// The submission that carries the work.
+        submission_id: SubmissionId,
+        /// What changed.
+        change: Box<WorkSubmissionChange>,
     },
 }
 

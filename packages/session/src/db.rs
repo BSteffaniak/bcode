@@ -1313,6 +1313,20 @@ fn runtime_work_metadata_bytes(row: &switchy::database::Row) -> SessionDbResult<
     Ok(bytes)
 }
 
+/// Join pages of messages and of queued work, which has a table of its own, in acceptance order.
+fn merge_queued_work(
+    mut records: Vec<bcode_session_models::SubmissionRecord>,
+    work: Vec<bcode_session_models::SubmissionRecord>,
+    limit: usize,
+) -> Vec<bcode_session_models::SubmissionRecord> {
+    if !work.is_empty() {
+        records.extend(work);
+        records.sort_by_key(|record| record.receipt.accepted_event_sequence);
+        records.truncate(limit.min(256));
+    }
+    records
+}
+
 impl SessionDb {
     /// Open an existing session database without applying migrations or rebuilding projections.
     ///
@@ -5033,6 +5047,7 @@ impl SessionDb {
         self.validate_write_readiness().await?;
         // Input the dispatcher passed over can be older than the activated input it ran next,
         // and an unresolved activation always comes first.
+        let mut head = None;
         for pending in [0_i64, 1] {
             if let Some(row) = self
                 .db
@@ -5045,12 +5060,19 @@ impl SessionDb {
                 .execute_first(&**self.db)
                 .await?
             {
-                return Ok(Some(serde_json::from_str(&required_string(
-                    &row, "record",
-                )?)?));
+                let record: bcode_session_models::SubmissionRecord =
+                    serde_json::from_str(&required_string(&row, "record")?)?;
+                if pending == 0 {
+                    return Ok(Some(record));
+                }
+                head = Some(record);
             }
         }
-        Ok(None)
+        let work = crate::db_work_submissions::pending(&**self.db, None, None, 1).await?;
+        Ok(head
+            .into_iter()
+            .chain(work)
+            .min_by_key(|record| record.receipt.accepted_event_sequence))
     }
 
     /// Read a bounded page of activated and cancelled submissions, latest acceptance first.
@@ -5086,6 +5108,11 @@ impl SessionDb {
         operation_id: &str,
     ) -> SessionDbResult<Option<(SessionEventKind, bcode_session_models::SubmissionRecord)>> {
         self.validate_write_readiness().await?;
+        if let Some(operation) =
+            crate::db_work_submissions::recovery_operation(&**self.db, operation_id).await?
+        {
+            return Ok(Some(operation));
+        }
         crate::submission::recovery_operation(&**self.db, operation_id).await
     }
 
@@ -5098,7 +5125,23 @@ impl SessionDb {
         id: &bcode_session_models::SubmissionId,
     ) -> SessionDbResult<Option<bcode_session_models::SubmissionRecord>> {
         self.validate_write_readiness().await?;
-        crate::submission::lookup(&**self.db, id).await
+        if let Some(record) = crate::submission::lookup(&**self.db, id).await? {
+            return Ok(Some(record));
+        }
+        Ok(crate::db_work_submissions::lookup(&**self.db, id)
+            .await?
+            .map(|(record, _)| record))
+    }
+
+    /// Read the work that was started and is not recorded as over, in acceptance order.
+    ///
+    /// # Errors
+    /// Returns an error for invalid storage, stale projections, or malformed records.
+    pub async fn started_work_submissions(
+        &self,
+    ) -> SessionDbResult<Vec<bcode_session_models::SubmissionRecord>> {
+        self.validate_write_readiness().await?;
+        crate::db_work_submissions::started(&**self.db).await
     }
 
     /// Read an acceptance-ordered pending page of at most 256 records, without replay or repair.
@@ -5120,12 +5163,14 @@ impl SessionDb {
         if let Some(after) = after {
             query = query.where_gt("accepted_seq", seq_to_value(after));
         }
-        query
+        let records = query
             .execute(&**self.db)
             .await?
             .iter()
             .map(|row| Ok(serde_json::from_str(&required_string(row, "record")?)?))
-            .collect()
+            .collect::<SessionDbResult<Vec<bcode_session_models::SubmissionRecord>>>()?;
+        let work = crate::db_work_submissions::pending(&**self.db, None, after, limit).await?;
+        Ok(merge_queued_work(records, work, limit))
     }
 
     /// Read an indexed pending page of at most 256 records for one exact resolved target.
@@ -5149,12 +5194,15 @@ impl SessionDb {
         if let Some(after) = after {
             query = query.where_gt("accepted_seq", seq_to_value(after));
         }
-        query
+        let records = query
             .execute(&**self.db)
             .await?
             .iter()
             .map(|row| Ok(serde_json::from_str(&required_string(row, "record")?)?))
-            .collect()
+            .collect::<SessionDbResult<Vec<bcode_session_models::SubmissionRecord>>>()?;
+        let work =
+            crate::db_work_submissions::pending(&**self.db, Some(turn_id), after, limit).await?;
+        Ok(merge_queued_work(records, work, limit))
     }
 
     /// Read the current activated conversation; pending submissions are excluded.
@@ -5227,8 +5275,8 @@ impl SessionDb {
         }
     }
 
-    /// Explicitly rebuild model-context, transcript and submission projections from strict
-    /// canonical history.
+    /// Explicitly rebuild model-context, transcript and submission projections, that of queued work
+    /// among them, from strict canonical history.
     ///
     /// This maintenance operation is never called by normal read or append paths.
     ///
@@ -5256,6 +5304,13 @@ impl SessionDb {
         if let Some(tail) = events.last() {
             update_projection_checkpoint(&*tx, MaterializedProjection::Submissions, tail).await?;
         }
+        crate::storage_upgrade::rebuild_extension_projection_within(
+            &*tx,
+            &crate::db_work_submissions::SCHEMA_STEPS,
+            &crate::db_work_submissions::WorkSubmissions,
+            &events,
+        )
+        .await?;
         tx.commit().await?;
         Ok(events.len())
     }

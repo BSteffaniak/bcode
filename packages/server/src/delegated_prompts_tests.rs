@@ -480,6 +480,7 @@ async fn tools_that_only_wait_answer_early_for_the_messages_that_concern_them() 
                     execution_descriptor: None,
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             )
             .await

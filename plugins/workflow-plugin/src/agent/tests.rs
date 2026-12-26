@@ -313,6 +313,7 @@ fn an_admitted_turn_is_found_by_its_producer_and_key() {
                     execution_descriptor: None,
                     redirected_from: None,
                     steering_refusal: None,
+                    work: None,
                 },
             },
         )

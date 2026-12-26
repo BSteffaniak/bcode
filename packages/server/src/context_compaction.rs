@@ -5057,6 +5057,7 @@ mod generic_result_tests {
             },
             redirected_from: None,
             steering_refusal: None,
+            work: None,
         };
         sessions
             .accept_submission(session.id, submission.clone())

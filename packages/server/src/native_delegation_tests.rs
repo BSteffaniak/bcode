@@ -1557,6 +1557,7 @@ async fn leave_turn_cut_off(state: &ServerState, child_id: SessionId, turn_id: &
                 execution_descriptor: None,
                 redirected_from: None,
                 steering_refusal: None,
+                work: None,
             },
         )
         .await

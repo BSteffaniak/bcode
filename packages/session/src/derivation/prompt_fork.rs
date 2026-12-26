@@ -140,6 +140,10 @@ impl PromptFork {
         manager: &SessionManager,
         event: &SessionEvent,
     ) -> Result<Vec<SessionEventKind>, SessionError> {
+        // Queued work is the source's to run, exactly once. What it did is in the other events.
+        if matches!(event.kind, SessionEventKind::WorkSubmissionChanged { .. }) {
+            return Ok(Vec::new());
+        }
         if !self.selected {
             return Ok(vec![event.kind.clone()]);
         }
