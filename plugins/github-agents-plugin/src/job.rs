@@ -48,8 +48,8 @@ pub struct Job {
     /// Command that puts files into their usual layout after each agent, such as a formatter. It is
     /// not used on a part that it would change already before the agent begins.
     pub tidy: Option<String>,
-    /// Commands that have to succeed after each agent, unless they fail without its changes too. It
-    /// gets one chance to repair what fails.
+    /// Commands that have to succeed after each agent, unless they fail the same way without its
+    /// changes. It gets one chance to repair what fails.
     #[serde(default, deserialize_with = "one_or_more")]
     pub check: Vec<String>,
     /// Minutes that one of these commands may take.
@@ -68,7 +68,7 @@ pub struct Job {
     pub commit: String,
     /// Model to use, unless the run names one.
     pub model: Option<String>,
-    /// Minutes one agent may take.
+    /// Minutes one agent may take, and as many again if it has to repair something.
     #[serde(default = "default_minutes")]
     pub minutes: u64,
 }
