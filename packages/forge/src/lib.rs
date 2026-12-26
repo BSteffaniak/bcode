@@ -38,8 +38,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// unavailable): one retry per entry.
 const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1500)];
 
-/// The fields of a pull request every query asks for: enough for lists, stacks, and
-/// [`parse_pull_request`].
+/// The fields of a pull request the list and single pull request queries ask for: enough for
+/// lists, stacks, and [`parse_pull_request`].
 macro_rules! pull_request_fields {
     () => {
         "number title url state isDraft
@@ -169,7 +169,8 @@ fn numbers_query(count: usize) -> String {
 const HISTORIES_PER_QUERY: usize = 20;
 
 /// The GraphQL query for the push timeline of each of `count` pull requests by number (`p<i>`
-/// for `$n<i>`): force pushes, pushed commits, and base changes, newest 100 of each.
+/// for `$n<i>`): force pushes, pushed commits, and base changes, the newest 100 of them together
+/// for each pull request.
 fn histories_query(count: usize) -> String {
     use std::fmt::Write as _;
     let mut query = String::from("query($owner: String!, $name: String!");
@@ -305,7 +306,8 @@ pub enum HistoryItem {
 /// first; `None` for a number GitHub does not know.
 ///
 /// # Errors
-/// * [`ForgeError::Failed`] when the response reports other errors or lacks the repository.
+/// * [`ForgeError::Failed`] (or the error's kind, see [`check_response`]) when the response
+///   reports errors other than unknown pull requests, or lacks the repository.
 pub fn parse_histories(
     value: &Value,
     count: usize,
@@ -462,8 +464,11 @@ fn resolve_token_with(
 /// GitHub as a [`PullRequestSource`].
 ///
 /// With the `http` feature, each host's HTTPS client and token are kept for the source's
-/// lifetime (and shared by its clones), so a series of queries, such as a stack walk, reuses one
-/// connection instead of opening one per query.
+/// lifetime (and shared by its clones), or until GitHub rejects the token, so a series of
+/// queries, such as a stack walk, reuses one connection instead of opening one per query. The
+/// client runs on its own Tokio runtime: querying through
+/// [`PullRequestSource::pull_requests`], or dropping the last clone after an HTTPS request,
+/// panics in an asynchronous context.
 #[derive(Debug, Clone)]
 pub struct GitHub {
     transport: Transport,
@@ -598,8 +603,16 @@ impl GitHub {
     ///
     /// # Errors
     /// * [`ForgeError::UnsupportedHost`] when [`PullRequestSource::serves`] is false.
-    /// * [`ForgeError::Unauthenticated`] when no credentials are available.
-    /// * [`ForgeError::Failed`] when GitHub cannot be reached or answers with an error.
+    /// * [`ForgeError::Unauthenticated`] when the HTTPS transport finds no token or GitHub
+    ///   rejects it (through `gh` alone, this is [`ForgeError::Failed`]).
+    /// * [`ForgeError::Forbidden`] when GitHub refuses the request.
+    /// * [`ForgeError::Unavailable`] when GitHub cannot be reached over HTTPS, fails on its side,
+    ///   or is rate limiting.
+    /// * [`ForgeError::Failed`] for other failures.
+    ///
+    /// # Panics
+    /// With the `http` feature, when an HTTPS request is made in an asynchronous context of a
+    /// Tokio runtime.
     pub fn open_pull_requests(
         &self,
         repository: &RepositoryRef,
@@ -615,10 +628,10 @@ impl GitHub {
     /// Pull request `number` of `repository` in any state, and the default branch.
     ///
     /// # Errors
-    /// * [`ForgeError::UnsupportedHost`] when [`PullRequestSource::serves`] is false.
-    /// * [`ForgeError::Unauthenticated`] when no credentials are available.
-    /// * [`ForgeError::Failed`] when GitHub cannot be reached or answers with an error other than
-    ///   not finding the pull request.
+    /// As [`Self::open_pull_requests`]; not finding the pull request is not an error.
+    ///
+    /// # Panics
+    /// As [`Self::open_pull_requests`].
     pub fn pull_request(
         &self,
         repository: &RepositoryRef,
@@ -638,12 +651,11 @@ impl GitHub {
 
     /// The open pull requests of `repository` whose head or base branch is `branch` (up to 50
     /// of each). Pull requests from forks are included; their head branch names a branch of the
-    /// fork.
+    /// fork. Reviews and checks are not asked for: `review` and `checks` are `None`, and
+    /// `review_requested_from_viewer` is false.
     ///
     /// # Errors
-    /// * [`ForgeError::UnsupportedHost`] when [`PullRequestSource::serves`] is false.
-    /// * [`ForgeError::Unauthenticated`] when no credentials are available.
-    /// * [`ForgeError::Failed`] when GitHub cannot be reached or answers with an error.
+    /// As [`Self::open_pull_requests`].
     pub fn branch_pull_requests(
         &self,
         repository: &RepositoryRef,
@@ -683,8 +695,8 @@ impl GitHub {
     }
 
     /// The push timeline of pull requests `numbers` of `repository` (see [`HistoryItem`]), oldest
-    /// first: 20 per GraphQL request, the requests in parallel. A number GitHub does not know is
-    /// left out.
+    /// first: 20 per GraphQL request, the requests in parallel. Only the newest 100 items of each
+    /// pull request are read. A number GitHub does not know is left out.
     ///
     /// # Errors
     /// As [`Self::branch_pull_requests`]; the first failing request fails the call.
@@ -713,7 +725,8 @@ impl GitHub {
     }
 
     /// Pull requests of `repository` by number, in any state: 50 per GraphQL request, the
-    /// requests in parallel. A number GitHub does not know maps to `None`.
+    /// requests in parallel. A number GitHub does not know maps to `None`. Reviews and checks are
+    /// not asked for, as in [`Self::branch_pull_requests`].
     ///
     /// # Errors
     /// As [`Self::branch_pull_requests`]; the first failing request fails the call.
@@ -736,8 +749,6 @@ impl GitHub {
         Ok(chunks.into_iter().flatten().collect())
     }
 
-    /// Run `query` against `repository` (its `owner` and `name` are passed as variables) with the
-    /// configured transport, returning the response and the transport that answered.
     /// Run read `query`, retrying (after [`READ_RETRY_DELAYS`]) while GitHub answers it without
     /// data because the query timed out or was rate limited ([`transient_response`]). A request
     /// that does not reach GitHub is not retried (the transports already fall back to each
@@ -754,6 +765,8 @@ impl GitHub {
         })
     }
 
+    /// Run `query` against `repository` (its `owner` and `name` are passed as variables) with the
+    /// configured transport, returning the response and the transport that answered.
     fn query_once(
         &self,
         repository: &RepositoryRef,
@@ -883,11 +896,17 @@ impl GitHub {
 
     /// Run any GraphQL request (a query or a mutation) on `host` with JSON `variables`, through
     /// the configured transport. The response is returned as GitHub sent it; a response that
-    /// reports errors is left for the caller to interpret ([`check_response`]).
+    /// reports errors is left for the caller to interpret ([`check_response`]), except that
+    /// through `gh` one without data is an error. With [`Transport::Auto`] and the `http`
+    /// feature, `gh` is tried only when HTTPS fails as unauthenticated or unavailable (which
+    /// includes server errors and rate limiting).
     ///
     /// # Errors
     /// * [`ForgeError::UnsupportedHost`] for a host this client does not serve.
     /// * The transport's failure (unauthenticated, forbidden, unavailable, failed).
+    ///
+    /// # Panics
+    /// As [`Self::open_pull_requests`].
     pub fn graphql(&self, host: &str, query: &str, variables: Value) -> Result<Value, ForgeError> {
         if !self.hosts.iter().any(|served| served == host) {
             return Err(ForgeError::UnsupportedHost(host.to_owned()));
@@ -1148,7 +1167,7 @@ fn answered_with(errors: &[&Value]) -> ForgeError {
 ///
 /// # Errors
 /// * [`ForgeError::Forbidden`] for `FORBIDDEN` errors, [`ForgeError::Unavailable`] for rate
-///   limiting, else [`ForgeError::Failed`].
+///   limiting, timeouts and unavailable service, else [`ForgeError::Failed`].
 pub fn check_response(value: &Value) -> Result<(), ForgeError> {
     response_errors(value).map_or(Ok(()), |errors| Err(answered_with(&errors)))
 }
@@ -1170,10 +1189,12 @@ fn connection_pull_requests(value: &Value, field: &str) -> Result<Vec<PullReques
         .collect())
 }
 
-/// Pull requests from a GraphQL response to [`PULL_REQUESTS_QUERY`] (or its open-only form).
+/// Pull requests from a GraphQL response to [`PULL_REQUESTS_QUERY`] (or its open-only form);
+/// unreadable ones are left out.
 ///
 /// # Errors
-/// * [`ForgeError::Failed`] when the response reports errors or lacks the repository.
+/// * [`ForgeError::Failed`] (or the error's kind, see [`check_response`]) when the response
+///   reports errors or lacks the repository.
 pub fn parse_pull_requests(value: &Value) -> Result<Vec<PullRequest>, ForgeError> {
     connection_pull_requests(value, "pullRequests")
 }
@@ -1182,7 +1203,8 @@ pub fn parse_pull_requests(value: &Value) -> Result<Vec<PullRequest>, ForgeError
 /// repository has no pull request with that number.
 ///
 /// # Errors
-/// * [`ForgeError::Failed`] when the response reports other errors or lacks the repository.
+/// * [`ForgeError::Failed`] (or the error's kind, see [`check_response`]) when the response
+///   reports other errors, lacks the repository, or holds an unreadable pull request.
 pub fn parse_single_pull_request(value: &Value) -> Result<Option<PullRequest>, ForgeError> {
     if let Some(errors) = response_errors(value) {
         let not_found = |error: &&Value| {
@@ -1212,10 +1234,11 @@ pub fn parse_single_pull_request(value: &Value) -> Result<Option<PullRequest>, F
 }
 
 /// The open pull requests from and into the branch at `index` of a response to a
-/// [`branches_query`].
+/// [`branches_query`]; unreadable ones are left out.
 ///
 /// # Errors
-/// * [`ForgeError::Failed`] when the response reports errors or lacks the repository.
+/// * [`ForgeError::Failed`] (or the error's kind, see [`check_response`]) when the response
+///   reports errors or lacks the repository.
 pub fn parse_branch_pull_requests(
     value: &Value,
     index: usize,
@@ -1230,8 +1253,8 @@ pub fn parse_branch_pull_requests(
 /// number GitHub reports it does not know.
 ///
 /// # Errors
-/// * [`ForgeError::Failed`] when the response reports other errors, lacks the repository, or
-///   holds an unreadable pull request.
+/// * [`ForgeError::Failed`] (or the error's kind, see [`check_response`]) when the response
+///   reports other errors, lacks the repository, or holds an unreadable pull request.
 pub fn parse_numbered_pull_requests(
     value: &Value,
     count: usize,
