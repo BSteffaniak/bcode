@@ -562,6 +562,19 @@ async fn command_outcome(
                         out,
                         &format!("{:<10} {}", health_label(&binding.health), binding.binding),
                     )?;
+                    if let TriggerHealth::Backoff { error, .. } | TriggerHealth::Failed { error } =
+                        &binding.health
+                    {
+                        line(out, &format!("{:<10} {error}", ""))?;
+                    }
+                    if let Some(event) = &binding.last_event
+                        && let TriggerEventOutcome::Rejected { reason } = &event.outcome
+                    {
+                        line(
+                            out,
+                            &format!("{:<10} dropped event {}: {reason}", "", event.event_id),
+                        )?;
+                    }
                 }
             }
             Ok(Outcome::Completed)

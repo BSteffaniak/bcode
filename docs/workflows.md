@@ -752,7 +752,7 @@ bcode workflows watch <run>                 # follow a run until it ends
 bcode workflows inspect <run> --json
 bcode workflows signal <run> approve approval --json '{"approved": true}'
 bcode workflows signal deploy --json '{"version": "1.2.0"}' --event-id release-1.2.0
-bcode workflows triggers                    # every trigger binding's health
+bcode workflows triggers                    # every trigger binding's health, and why it waits
 bcode workflows abort <run> --reason "superseded"
 bcode workflows                             # the interactive UI
 ```

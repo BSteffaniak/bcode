@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex};
 use bcode_workflow_ui::models::{
     Catalog, CatalogEntry, DefinitionRef, Diagnostic, DiscoveryRoot, GraphNode, NodeStatus,
     Readiness, RootKind, RunGraph, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId,
-    TaskTree, Timestamp, Workflow, outline,
+    TaskTree, Timestamp, TriggerEventOutcome, TriggerEventSummary, TriggerHealth, TriggerStatus,
+    Workflow, outline,
 };
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogSnapshot, PersonRequest, PersonRequestKind, PersonWait, RetryTarget,
-    RunList, RunSnapshot, RunSummary, SignalTarget, StartRun, TaskDetail, TaskTarget,
+    AbortTarget, CatalogSnapshot, PersonRequest, PersonRequestKind, PersonWait,
+    RetryTarget, RunList, RunSnapshot, RunSummary, SignalTarget, StartRun, TaskDetail, TaskTarget,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, WorkflowUiHost,
@@ -78,6 +79,8 @@ struct Calls {
 struct FakeHost {
     /// Snapshots each run's feed sends, in order.
     runs: Vec<(String, Vec<RunSnapshot>)>,
+    /// The bindings `triggers` lists.
+    triggers: Mutex<Option<Vec<TriggerStatus>>>,
     calls: Mutex<Calls>,
 }
 
@@ -85,6 +88,7 @@ impl FakeHost {
     fn new(runs: Vec<(String, Vec<RunSnapshot>)>) -> Arc<Self> {
         Arc::new(Self {
             runs,
+            triggers: Mutex::new(None),
             calls: Mutex::new(Calls::default()),
         })
     }
@@ -220,6 +224,11 @@ impl WorkflowUiHost for FakeHost {
 }
 
 impl WorkflowCliHost for FakeHost {
+    fn trigger_status(&self) -> HostFuture<Vec<TriggerStatus>> {
+        let triggers = self.triggers.lock().unwrap().clone();
+        Box::pin(async { triggers.ok_or_else(|| HostError::failed("this host has no triggers")) })
+    }
+
     fn preview_approvals(
         &self,
         _definition: String,
@@ -411,6 +420,64 @@ async fn a_signal_name_alone_emits_a_named_event() {
         vec![
             ("deploy".to_owned(), None, json!({"v": 1})),
             ("deploy".to_owned(), Some("e1".to_owned()), Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn triggers_say_why_they_wait_and_what_they_dropped() {
+    let host = FakeHost::new(Vec::new());
+    let status = |binding: &str, health, last_event| TriggerStatus {
+        binding: binding.into(),
+        kind: "watch".into(),
+        health,
+        lease: None,
+        cursor: None,
+        last_event,
+        restarts: 0,
+        diagnostics: Vec::new(),
+    };
+    *host.triggers.lock().unwrap() = Some(vec![
+        status(
+            "ship#waits",
+            TriggerHealth::Backoff {
+                attempt: 2,
+                retry_at: Timestamp(5),
+                error: "event e7 cannot start a run now".into(),
+            },
+            None,
+        ),
+        status(
+            "ship#wrong",
+            TriggerHealth::Failed {
+                error: "no such stream".into(),
+            },
+            None,
+        ),
+        status(
+            "ship#dropped",
+            TriggerHealth::Running,
+            Some(TriggerEventSummary {
+                event_id: "e8".into(),
+                at: Timestamp(4),
+                outcome: TriggerEventOutcome::Rejected {
+                    reason: "the run input is invalid".into(),
+                },
+            }),
+        ),
+    ]);
+    let (outcome, out, err) = exec(&host, &["triggers"]).await;
+    assert_eq!(outcome, Outcome::Completed, "{err}");
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    assert_eq!(
+        lines,
+        [
+            "backoff    ship#waits",
+            "event e7 cannot start a run now",
+            "failed     ship#wrong",
+            "no such stream",
+            "running    ship#dropped",
+            "dropped event e8: the run input is invalid",
         ]
     );
 }
