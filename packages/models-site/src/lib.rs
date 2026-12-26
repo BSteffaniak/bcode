@@ -62,6 +62,7 @@ pub fn build_app(builder: AppBuilder) -> Result<App<DefaultRenderer>, hyperchad:
 /// # Errors
 ///
 /// Returns an error if `v1` already exists or if input validation or output fails.
+/// A failure can leave an empty or partial `v1`; remove it before retrying.
 pub fn build_offline_catalog(output_dir: &std::path::Path) -> bcode_model_catalog::Result<()> {
     let source = std::path::Path::new(bcode_model_catalog::CHECKOUT_SOURCE_DIR);
     let target = output_dir.join("v1");
