@@ -461,7 +461,10 @@ impl Engine {
                 pending.remote = true;
                 pending.metadata = true;
             }
-            ["refs" | "modules", ..] | ["config"] | ["logs", "refs", "stash"] => {
+            ["refs" | "modules", ..]
+            | ["config"]
+            | ["logs", "refs"]
+            | ["logs", "refs", "stash"] => {
                 pending.metadata = true;
             }
             ["info", "exclude"] => {

@@ -50,6 +50,8 @@ struct Live {
     totals: BTreeMap<PathBuf, (Option<String>, LineStats)>,
     stats: EngineStats,
     received: usize,
+    /// Updates that reported changed metadata.
+    metadata: usize,
 }
 
 impl Live {
@@ -75,6 +77,7 @@ impl Live {
             totals: BTreeMap::new(),
             stats: EngineStats::default(),
             received: 0,
+            metadata: 0,
         };
         live.wait("the first scan", |live| live.primary.is_some());
         live
@@ -83,6 +86,7 @@ impl Live {
     fn take(&mut self, update: LiveUpdate) {
         assert!(update.errors.is_empty(), "{:?}", update.errors);
         self.received += 1;
+        self.metadata += usize::from(update.metadata);
         self.stats = update.stats;
         if update.primary.is_some() {
             self.primary = update.primary;
@@ -698,5 +702,28 @@ impl Observer {
 
     fn total(&self, root: &Path) -> Option<LineStats> {
         self.totals.get(&canonical(root)).copied()
+    }
+}
+
+/// Dropping an entry below the top changes the stash's log and nothing else that lasts.
+#[test]
+fn a_stash_dropped_below_the_top_is_seen() {
+    for source in SOURCES {
+        let repo = repository();
+        for content in ["2\n", "3\n"] {
+            std::fs::write(repo.path().join("a.txt"), content).unwrap();
+            git(repo.path(), &["stash", "push", "--quiet"]);
+        }
+        let mut live = Live::start(repo.path(), counting(), source);
+        live.quiet(Duration::from_millis(300));
+        let log = repo.path().join(".git/logs/refs/stash");
+        let entries = std::fs::read_to_string(&log).unwrap();
+        let top = entries.lines().last().unwrap();
+        // As git does it: write the lock, then rename it over the log.
+        let lock = repo.path().join(".git/logs/refs/stash.lock");
+        std::fs::write(&lock, format!("{top}\n")).unwrap();
+        std::fs::rename(&lock, &log).unwrap();
+        let before = live.metadata;
+        live.wait("the dropped stash", |live| live.metadata > before);
     }
 }

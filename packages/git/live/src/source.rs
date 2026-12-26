@@ -38,7 +38,7 @@ pub enum WatchKind {
         /// Common git directory of its repository (for `info/exclude`).
         common_dir: PathBuf,
     },
-    /// A git directory; object storage and logs inside it need no watching.
+    /// A git directory; object storage and most logs inside it need no watching.
     GitDir,
 }
 
@@ -313,7 +313,18 @@ impl ChangeSource for RecursiveSource {
 }
 
 /// Git directories whose contents never matter to live state.
-const GIT_DIR_SKIPPED: &[&str] = &["objects", "logs", "hooks", "lfs", "modules"];
+const GIT_DIR_SKIPPED: &[&str] = &["objects", "hooks", "lfs", "modules"];
+
+/// Whether a directory inside a git directory needs watching. Of the logs only the stash's
+/// matters, `logs/refs/stash`: it alone changes when an entry below the top is dropped.
+fn wants_git_dir(relative: &Path) -> bool {
+    if relative.starts_with("logs") {
+        return relative == Path::new("logs") || relative == Path::new("logs/refs");
+    }
+    !GIT_DIR_SKIPPED
+        .iter()
+        .any(|skipped| relative.starts_with(skipped))
+}
 
 enum Command {
     Watch(WatchTarget, mpsc::Sender<Result<(), SourceError>>),
@@ -526,11 +537,7 @@ impl Pruner {
             return true;
         };
         filter.as_mut().map_or_else(
-            || {
-                !GIT_DIR_SKIPPED
-                    .iter()
-                    .any(|skipped| first.as_os_str() == *skipped)
-            },
+            || wants_git_dir(relative),
             // The worktree's own git directory is watched as a git directory.
             |filter| first.as_os_str() != ".git" && !filter.is_ignored(relative, true),
         )
