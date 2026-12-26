@@ -28,10 +28,11 @@ impl RepositoryRef {
         format!("{}/{}", self.owner, self.name)
     }
 
-    /// The repository a git remote URL points at: `https://host/owner/repo(.git)`,
+    /// The repository a git remote URL points at: `http(s)://host/owner/repo(.git)`,
     /// `ssh://user@host[:port]/owner/repo(.git)`, `git://…`, or scp-like
-    /// `user@host:owner/repo(.git)`. `None` for local paths and URLs without an owner and
-    /// repository.
+    /// `[user@]host:owner/repo(.git)`. `None` for other schemes, local paths and URLs without an
+    /// owner and repository, but a path with a drive letter and forward slashes (`C:/dir/repo`)
+    /// is read as scp-like.
     #[must_use]
     pub fn from_remote_url(url: &str) -> Option<Self> {
         let url = url.trim();
@@ -174,9 +175,11 @@ pub struct PullRequest {
     pub head_oid: String,
     /// Branch the changes go into.
     pub base: String,
-    /// Review decision, when the forge reports one.
+    /// Review decision, when the forge reports one. Also `None` when the query that fetched the
+    /// pull request did not ask for it.
     pub review: Option<ReviewDecision>,
-    /// Checks on the latest commit, when there are any.
+    /// Checks on the latest commit, when there are any. Also `None` when the query that fetched
+    /// the pull request did not ask for them.
     pub checks: Option<ChecksState>,
     /// Last update, RFC 3339.
     pub updated_at: String,
@@ -187,7 +190,7 @@ pub struct PullRequest {
     #[serde(default)]
     pub base_oid: Option<String>,
     /// Whether the authenticated user is one of the requested reviewers (directly, not
-    /// through a team).
+    /// through a team). Also `false` when the query that fetched the pull request did not ask.
     #[serde(default)]
     pub review_requested_from_viewer: bool,
 }
@@ -223,7 +226,8 @@ impl Transport {
 pub struct PullRequestList {
     /// Recently updated pull requests, newest first.
     pub pull_requests: Vec<PullRequest>,
-    /// The transport that answered: [`Transport::Http`] or [`Transport::Cli`].
+    /// The transport that answered: [`Transport::Http`] or [`Transport::Cli`];
+    /// [`Transport::Auto`] when whatever built the list did not record it.
     pub via: Transport,
     /// The repository's default branch, when the forge reports it.
     #[serde(default)]
@@ -246,18 +250,18 @@ pub struct PullRequestLookup {
 /// it. Walking these from any pull request finds its whole stack.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BranchPullRequests {
-    /// Open pull requests whose head branch is the branch, newest first.
+    /// Open pull requests whose head branch is the branch, most recently updated first.
     pub with_head: Vec<PullRequest>,
-    /// Open pull requests whose base branch is the branch, newest first.
+    /// Open pull requests whose base branch is the branch, most recently updated first.
     pub with_base: Vec<PullRequest>,
 }
 
 /// Why pull requests could not be fetched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForgeError {
-    /// The repository's host is not one this source serves.
+    /// The repository's host is not one this source serves. Holds the host name, not a message.
     UnsupportedHost(String),
-    /// No credentials were found.
+    /// No credentials were found, or the forge rejected them.
     Unauthenticated(String),
     /// The request failed.
     Failed(String),
@@ -268,7 +272,8 @@ pub enum ForgeError {
 }
 
 impl ForgeError {
-    /// The same kind of error with `message` in place of its message.
+    /// The same kind of error with `message` in place of its message (for
+    /// [`Self::UnsupportedHost`], in place of the host name).
     #[must_use]
     pub fn with_message(self, message: String) -> Self {
         match self {
@@ -305,8 +310,12 @@ pub trait PullRequestSource: Send + Sync {
     ///
     /// # Errors
     /// * [`ForgeError::UnsupportedHost`] when [`Self::serves`] is false.
-    /// * [`ForgeError::Unauthenticated`] when no credentials are available.
-    /// * [`ForgeError::Failed`] when the forge cannot be reached or answers with an error.
+    /// * [`ForgeError::Unauthenticated`] when no credentials are available or the forge rejects
+    ///   them.
+    /// * [`ForgeError::Forbidden`] when the credentials may not do this.
+    /// * [`ForgeError::Unavailable`] when the forge cannot be reached, fails on its side, or is
+    ///   rate limiting.
+    /// * [`ForgeError::Failed`] when the request fails in another way.
     fn pull_requests(&self, repository: &RepositoryRef) -> Result<PullRequestList, ForgeError>;
 }
 
