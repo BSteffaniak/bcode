@@ -404,25 +404,27 @@ src/lib.rs   new since you looked: +12 −3   changed in 2 of 4 pushes · v4 ◂
 
 ## Comments in comparisons
 
-Threads keep their current placement rules (exact, moved with their code, near their code, on
-the file, on the layer), and comparisons add where the data allows:
+**Local comments** (drafts, questions asked on code, suggestions) follow their code. How is
+described in [`code-review-v2-architecture.md`](code-review-v2-architecture.md), 5.3: the file
+version a comment was made on is compared directly with the version the review shows, on the side
+of the diff the comment is on, so pushes, rebases and reverts between them do not matter. A
+comment whose lines changed, or whose place is not clear, is outdated and shows its old text; it
+is never put *near* its code. The stored anchor is not rewritten.
 
-* **Forge threads written on an older version** (`RemoteAnchor.original_commit_oid`,
-  `original_line`, `diff_hunk`): in the changes view, a thread whose original commit is the
-  baseline version (or maps to it) shows on the *before* side at its original line, mapped from
-  the original commit into the replay commit through `git diff -U0 original → replay` (which, for
-  the baseline version, is only base movement). The after side then shows what replaced that
-  code. In the full view, a thread whose lines were removed since the baseline attaches to the
-  "removed since you looked" marker that holds them, reading "its lines were removed since".
-* **Local drafts** carry `head_oid` and `blob_oid`. A draft written on an older version is
-  followed the same way: original head → that version's replay → current head (the interdiff),
-  becoming *moved with its code* when every line maps, *near its code* when its lines were
-  rewritten, and attached to a removal marker when they were removed. Its stored anchor is not
-  rewritten; the placement is computed.
-* When the original commit is not available and `diff_hunk` is, the hunk's last lines are matched
+**Forge threads** keep their own placement rules (exact, moved with their code, near their code,
+on the file, on the layer; see [`review-forge-conversation.md`](review-forge-conversation.md)).
+Line following uses one `git diff -U0` per (commit, commit) pair for all threads, as
+`conversation::place_threads` does. Comparisons would add, where the data allows (not built):
+
+* **Threads and comments written on an older version** (`RemoteAnchor.original_commit_oid`,
+  `original_line`; `head_oid` and `blob_oid` of a local comment): in the changes view, one whose
+  original commit is the baseline version (or maps to it) shows on the *before* side at its
+  original line, mapped from the original commit into the replay commit. The after side then
+  shows what replaced that code. In the full view, a thread whose lines were removed since the
+  baseline attaches to the "removed since you looked" marker that holds them, reading "its lines
+  were removed since".
+* **A missing original commit**: when `diff_hunk` is there, the hunk's last lines are matched
   against the before side text to place the thread; failing that, it stays on its file.
-* Line following uses one `git diff -U0` per (commit, commit) pair for all threads, as
-  `conversation::place_threads` does.
 
 ## Retired paths
 
@@ -578,13 +580,15 @@ Each step is independently committable with its tests, and leaves the app workin
    *Tests:* picking from/to in the picker and on the timeline updates only the intended layers;
    bucketed timeline ticks and their hit regions at small widths; file stepping overrides one
    file and is cleared by a layer change; historical views refuse comments and record no looks.
-5. **Comments that follow their code.** Before-side placement of older forge threads and drafts
-   in the changes view, removal markers holding threads whose lines were removed, and
-   `diff_hunk` matching when the original commit is missing.
-   *Tests:* a thread written on v2 shows on the before side in v2 → v3 and near its code in the
-   full view; a thread on removed lines attaches to the marker; a draft from an older head is
-   followed without rewriting its anchor; missing commits fall back to `diff_hunk`, then to the
-   file.
+5. **Comments that follow their code.** Built for local comments in the full view and in the
+   changes view's after side (see "Comments in comparisons"). Left: before-side placement of
+   older forge threads and comments in the changes view, removal markers holding threads whose
+   lines were removed, and `diff_hunk` matching when the original commit is missing.
+   *Tests:* `follow/tests.rs` (the rules, and a comparison with every best alignment of small
+   files), `data/follow/tests.rs` and `document/tests/follow.rs` (real repositories: insert and
+   delete above, edit inside, move of a block, rename, rebase, repeated lines, revert). For what
+   is left: a thread written on v2 shows on the before side in v2 → v3; a thread on removed lines
+   attaches to the marker; missing commits fall back to `diff_hunk`, then to the file.
 
 `docs/code-review-app.md` (stack and history sections, keys, configuration) is updated with
 each step that changes behavior it describes.
@@ -646,10 +650,10 @@ Built:
 
 Not built yet:
 
-* **Step 5 (comments that follow their code).** Older forge threads and drafts are not placed on
-  the before side of the changes view, threads whose lines were removed do not attach to the
-  removed-since marker, and `diff_hunk` text is not matched; such threads keep their current
-  placement (near their code, on their file, or on the layer).
+* **The rest of step 5.** Local comments follow their code. Older forge threads and comments are
+  not placed on the before side of the changes view, threads whose lines were removed do not
+  attach to the removed-since marker, and `diff_hunk` text is not matched; such forge threads
+  keep their placement (near their code, on their file, or on the layer).
 * The version picker's range-diff detail (`g`), typed durations or dates for *A time…*, and the
   push summary on hover (the keyboard cursor on the timeline says it in the status line).
 * Also not built: moved-code detection, checks per version, assistant summaries per push, and
