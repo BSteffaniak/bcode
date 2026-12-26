@@ -2,8 +2,8 @@
 //!
 //! Interactive presentation choices (the appearance picker's palette and profile) are stored in
 //! a state file instead of rewriting declarative `bcode.toml` files. Every program that presents
-//! Bcode's theme reads the same file through these functions, so a choice made in one is honored
-//! by all of them.
+//! Bcode's theme reads the same file through these functions, so Bcode's choice also applies in
+//! an app that has none of its own.
 //!
 //! The state file also holds each app's own appearance choice and state sections, and saved
 //! theme override values.

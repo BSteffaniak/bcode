@@ -93,6 +93,8 @@ pub enum LayersError {
     #[error("composition error: {message}")]
     Composition {
         /// Human-readable description of the failure.
+        ///
+        /// It can quote configuration values, which may be secrets.
         message: String,
     },
 }
@@ -111,7 +113,7 @@ fn composition(message: impl Into<String>) -> LayersError {
     }
 }
 
-/// Config loading overrides layered above discovered config files.
+/// Config layers loaded besides, or instead of, discovered config files.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ConfigLoadOverrides {
     /// Load only this required file, bypassing discovered and environment layers.
@@ -813,9 +815,9 @@ impl Layered {
 
 /// Discover, read, merge and compose configuration starting at `start`.
 ///
-/// Uses [`default_config_paths_from`] for discovery and applies `overrides`
-/// above those files; `defaults` is the lowest composition layer (pass an empty
-/// table when the caller applies its own typed defaults).
+/// Uses [`default_config_paths_from`] for discovery and applies `overrides` as
+/// [`load_raw_layers`] does; `defaults` is the lowest composition layer (pass an
+/// empty table when the caller applies its own typed defaults).
 ///
 /// # Errors
 ///
