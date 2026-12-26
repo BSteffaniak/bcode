@@ -145,7 +145,7 @@ impl AcpSession {
     /// the exact native session. Optionally applies an exact selected model before returning.
     ///
     /// # Errors
-    /// * Fails closed on invalid launch configuration, protocol mismatch, version mismatch or
+    /// * Fails closed on invalid launch configuration, malformed replies, version mismatch or
     ///   missing `session/resume` support on resume, auth failure, a rejected model, or transport
     ///   errors.
     pub fn open_with_model(
