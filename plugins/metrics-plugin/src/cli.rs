@@ -77,6 +77,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
                     StaticCliHostAction::AttachSession { session_id }
                 }
             }),
+            ..StaticCliOutcome::default()
         })
     })
 }

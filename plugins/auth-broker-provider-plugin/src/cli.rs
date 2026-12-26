@@ -164,7 +164,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
                 .write_all(output.as_bytes())
                 .map_err(|_| "output_failed".to_owned())?;
         }
-        Ok(StaticCliOutcome { host_action: None })
+        Ok(StaticCliOutcome::default())
     })
 }
 

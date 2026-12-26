@@ -313,6 +313,7 @@ fn invoke_cli(
             host_action: outcome.open_session.map(|session_id| {
                 bcode_plugin_sdk::StaticCliHostAction::OpenSessionTui { session_id }
             }),
+            ..bcode_plugin_sdk::StaticCliOutcome::default()
         })
     })
 }

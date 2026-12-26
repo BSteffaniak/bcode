@@ -551,6 +551,9 @@ async fn dispatch_selected_cli(
         if let Some(action) = outcome.host_action {
             Box::pin(perform_static_host_action(action, execution)).await?;
         }
+        if outcome.exit_code != 0 {
+            return Err(CliError::PluginCliExit(outcome.exit_code));
+        }
         return Ok(());
     }
     let cli = match Cli::from_arg_matches(matches) {

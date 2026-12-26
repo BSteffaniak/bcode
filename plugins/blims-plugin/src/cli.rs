@@ -214,7 +214,10 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
         if outcome.exit_code != 0 {
             return Err("Blims command failed".into());
         }
-        Ok(StaticCliOutcome { host_action })
+        Ok(StaticCliOutcome {
+            host_action,
+            ..StaticCliOutcome::default()
+        })
     })
 }
 

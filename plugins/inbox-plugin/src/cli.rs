@@ -102,6 +102,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
             .map_err(|error| error.to_string())?;
         Ok(StaticCliOutcome {
             host_action: outcome.host_action,
+            ..StaticCliOutcome::default()
         })
     })
 }

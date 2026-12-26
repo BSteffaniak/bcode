@@ -101,6 +101,7 @@ fn surface_outcome(kind: &str, run: Option<PathBuf>) -> StaticCliOutcome {
             repo_path: Some(PathBuf::from(".")),
             options,
         }),
+        ..StaticCliOutcome::default()
     }
 }
 

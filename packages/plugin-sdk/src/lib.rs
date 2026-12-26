@@ -2317,6 +2317,11 @@ pub enum StaticCliHostAction {
 pub struct StaticCliOutcome {
     /// Optional action for the CLI host to perform.
     pub host_action: Option<StaticCliHostAction>,
+    /// Process exit status of a command that worked and reports a result other than success.
+    ///
+    /// The command prints its own explanation. One that could not do its work returns an error.
+    #[serde(default)]
+    pub exit_code: u8,
 }
 
 /// Future returned by a statically linked plugin CLI handler.
