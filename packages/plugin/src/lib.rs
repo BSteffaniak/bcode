@@ -396,13 +396,14 @@ pub struct PluginManifest {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginCredentialDelivery {
-    /// Resolved secrets arrive in the service configuration's secret map. A plugin
-    /// with this delivery is refused invocation-bound sensitive credential reads.
+    /// The plugin reads the credentials its configuration names with the invocation's
+    /// `configured_credentials`. A plugin with this delivery is refused
+    /// invocation-bound sensitive credential reads.
     #[default]
     Configuration,
-    /// Credentials arrive only through the credential service of the invocation, for
-    /// exactly the call the host admitted; the service configuration never carries a
-    /// secret map, even when no resolver is offered.
+    /// Credentials arrive only through the invocation's `credential` read, for
+    /// exactly the call the host admitted; `configured_credentials` is refused, even
+    /// when no resolver is offered.
     Invocation,
 }
 
@@ -427,6 +428,9 @@ pub struct NativeToolPolicyDeclaration {
     /// What the tool does, for policy.
     pub operation: NativeToolOperation,
     /// Top-level input fields holding the command, paths or URL, in order.
+    ///
+    /// Only string values count, not arrays of paths. A `read` whose fields hold none is
+    /// judged as `read_only`; the other operations that need a field are left to the user.
     #[serde(default)]
     pub fields: Vec<String>,
 }
@@ -1001,7 +1005,8 @@ impl RegisteredPlugin {
 /// Invocation-time secret resolver owned by the host application.
 ///
 /// It receives the interface ID, the operation and the plugin's resolved configuration, and
-/// returns the secrets for that call or an error message.
+/// returns the secrets for that call or an error message. Secrets are keyed
+/// `plugin/provider/credential` by ID; the plugin does not get those under other keys.
 pub type PluginSecretResolver = Arc<
     dyn Fn(&str, &str, &serde_json::Value) -> Result<BTreeMap<String, String>, String>
         + Send
@@ -1261,7 +1266,7 @@ impl StaticBundledPlugin {
         self
     }
 
-    /// Attach the trusted build-time plugin package root used for external template sources.
+    /// Attach the trusted build-time plugin package root.
     #[must_use]
     pub const fn with_package_root(mut self, package_root: &'static str) -> Self {
         self.package_root = Some(package_root);
@@ -4082,7 +4087,7 @@ impl PluginServiceConfigView {
         self.runtime.executors.contains_key(plugin_id)
     }
 
-    /// Copy the host-admitted, non-secret configuration values for service composition.
+    /// Copy the host-admitted, unredacted configuration values for service composition.
     #[must_use]
     pub fn configuration_values(&self) -> BTreeMap<String, serde_json::Value> {
         self.configs
@@ -4131,12 +4136,12 @@ impl PluginServiceConfigView {
 
     /// Invoke with this view's exact configuration, resolver and state root.
     /// Configuration is captured before any resource or executor queue wait. Service policy,
-    /// resource limits, bridge validation, cancellation and executor state are unchanged.
+    /// resource limits, cancellation and executor state are unchanged.
     ///
     /// # Errors
-    /// Returns an error if the plugin or its view configuration is missing, the bridge is
-    /// incompatible, resource admission fails, or service execution fails. Missing configuration
-    /// never falls back to runtime defaults.
+    /// Returns an error if the plugin or its view configuration is missing, resource admission
+    /// fails, or service execution fails. Missing configuration never falls back to runtime
+    /// defaults.
     pub async fn invoke_service_with_bridge_scoped(
         &self,
         plugin_id: &str,
@@ -4805,8 +4810,7 @@ impl PluginRuntimeHost {
     ///
     /// # Errors
     ///
-    /// Returns an error as [`Self::invoke_service_with_events`] does, or when the bridge is
-    /// asynchronous.
+    /// Returns an error as [`Self::invoke_service_with_events`] does.
     pub async fn invoke_service_with_events_and_bridge_scoped(
         &self,
         plugin_id: &str,
@@ -5162,8 +5166,7 @@ impl PluginRuntimeHost {
     /// `response.error` before decoding content, and normalize it before exposing it.
     ///
     /// # Errors
-    /// Returns admission, invocation, cancellation or deadline failures, including bridge kinds
-    /// unsupported by the selected runtime.
+    /// Returns admission, invocation, cancellation or deadline failures.
     #[allow(clippy::too_many_arguments, clippy::significant_drop_tightening)]
     pub async fn invoke_service_response_with_bridge_scoped_cancellable(
         &self,

@@ -121,7 +121,7 @@ impl Drop for CallbackRegistration {
     }
 }
 
-/// One admitted callback. Keeps callback state alive and serializes mutable callback access.
+/// One admitted callback. Keeps callback state alive and rejects concurrent mutable access.
 pub struct CallbackGuard {
     entry: Arc<Entry>,
     _runtime_admission: Option<bmux_plugin_runtime::AdmissionGuard>,
