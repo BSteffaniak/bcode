@@ -18,7 +18,7 @@ The same provider, tool, and session building blocks are available as a lean Rus
 
 ## Run Bcode
 
-Bcode currently requires a source build with the [stable Rust toolchain](https://www.rust-lang.org/tools/install) and [Node.js](https://nodejs.org/) 20.19+ or 22.12+ with npm, which the build helper uses to build the embedded X-ray web assets:
+Bcode currently requires a source build with the [stable Rust toolchain](https://www.rust-lang.org/tools/install) and [Node.js](https://nodejs.org/) 20.19+ or 22.12+ with npm, which the build helper uses to build the embedded X-ray web assets. It also compiles native code, which needs a C/C++ compiler and libclang (`build-essential` and `libclang-dev` on Debian and Ubuntu); on Windows, install Visual Studio Build Tools with C++ support and CMake as well:
 
 ```sh
 git clone https://github.com/BSteffaniak/bcode.git
@@ -46,6 +46,8 @@ Until the crate is published, depend on the repository directly. Pin a commit fo
 [dependencies]
 bcode = { git = "https://github.com/BSteffaniak/bcode", rev = "ff33ba113c7dd5e95ed7e65d0c59d0898b31168c", default-features = false }
 ```
+
+Cargo does not apply this workspace's `[patch.crates-io]` entries to your build. Copy the ones it needs from the root `Cargo.toml` of the same commit into your own.
 
 Bcode's lean SDK accepts application-owned model providers and does not require the TUI, daemon, bundled plugins, or network access:
 
@@ -96,7 +98,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 * [Permissions](docs/permissions.md)
 * [Inbox: permissions, questions and workflow gates waiting on you](docs/inbox.md)
 * [Worktrees](docs/worktrees.md)
-* [Git client (`bcode git`)](docs/git-ui.md)
+* [Git client (`bcode git`)](docs/git-ui.md); build with `--features static-bundled-plugins,git-ui` to include it
 * [Skills](docs/skills.md)
 * [Session imports](docs/session-import-plugins.md)
 * [Managed external sessions](docs/managed-external-sessions.md)
