@@ -628,7 +628,7 @@ impl ScriptStep {
 /// A plugin-contributed step, executed by the task kind named `<plugin>.<op>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginStep {
-    /// The contributing plugin.
+    /// The namespace the kind is declared under, such as `shell`; not the plugin's id.
     pub plugin: String,
     /// The operation.
     pub op: String,

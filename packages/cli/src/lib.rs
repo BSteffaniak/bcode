@@ -3249,8 +3249,8 @@ enum Commands {
         /// Admit the turn at background scheduling priority.
         #[arg(long)]
         background: bool,
-        /// Print exact canonical `TurnAdmission` as JSON (terminal result with --wait;
-        /// submission receipt with --follow-up or --steering).
+        /// Print the session ID and canonical `TurnAdmission` as JSON (terminal result with
+        /// --wait; submission receipt with --follow-up or --steering).
         #[arg(long)]
         json: bool,
         /// Observe this exact turn's terminal outcome; timeout leaves work running by default.

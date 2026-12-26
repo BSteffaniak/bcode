@@ -2,7 +2,7 @@
 //! operations that carry them.
 //!
 //! The company keeps the domain types: the event log stores several of them as JSON
-//! (initiatives, guidance, proposals, tasks, artifacts, conversations, plans and agent stats),
+//! (those in `BlimsEventPayload`, and plans as the payload of their artifact),
 //! and that stored form is unchanged. The service contract carries the generated types, and
 //! each side converts at the boundary. The per-type conversions are mechanical, generated from
 //! the domain types.

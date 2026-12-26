@@ -624,7 +624,8 @@ fn judge_config(cfg: &LlmJudgeConfig) -> JudgeConfig {
 
 /// Returns the explicit LLM judge config or, if `default_judge` is on, a default judge.
 ///
-/// The default judge has the default settings and uses the cheapest chat-capable
+/// The default judge has the default settings, except that its time limit is
+/// [`LlmJudgeConfig::PICKED_TIMEOUT_MS`], and uses the cheapest chat-capable
 /// entry in `models` whose prices are both known, comparing input cost, then output
 /// cost, quality, and id. Returns `None` if there is no such entry or fewer than two
 /// entries are chat-capable.

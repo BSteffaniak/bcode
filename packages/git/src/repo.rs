@@ -677,8 +677,8 @@ impl Repository {
         Ok(parse::parse_name_status(&output))
     }
 
-    /// Lines added and removed per (new) path for a target. Untracked files are not
-    /// included; see [`Self::untracked_line_stats`].
+    /// Lines added and removed per (new) path for a target. Untracked files of the worktree are
+    /// not included; see [`Self::untracked_line_stats`].
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
@@ -2355,6 +2355,8 @@ impl Repository {
     /// directory with nothing but ignored files is one entry ending in `/`. Empty when the
     /// worktree's directory is gone.
     ///
+    /// `path` must be absolute: a relative one can wrongly count as gone.
+    ///
     /// # Errors
     /// * [`GitError`] when git fails.
     pub fn ignored_files(&self, path: &Path) -> Result<Vec<String>, GitError> {
@@ -2381,6 +2383,8 @@ impl Repository {
 
     /// Remove a worktree. Git deletes its ignored files without a word, so the removal stops
     /// unless `ignored` names them all (see [`Self::ignored_files`]).
+    ///
+    /// `path` must be absolute: with a relative one, ignored files can be deleted unchecked.
     ///
     /// # Errors
     /// * [`GitError::Unsupported`] when an ignored file not in `ignored` would be deleted.

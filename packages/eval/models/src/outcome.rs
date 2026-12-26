@@ -12,7 +12,10 @@ use crate::{
     EvalRegressionReport, EvalRepetitionResult, EvalRunResult, EvalVariantRunResult,
 };
 
-/// What one evaluated thing came to, in the order in which outcomes name a group.
+/// What one evaluated thing came to.
+///
+/// The outcomes after `Passed` are in the order in which they name a group. `Passed` sorts first
+/// but names a group only when everything passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalOutcome {

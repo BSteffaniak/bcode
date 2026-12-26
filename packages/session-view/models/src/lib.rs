@@ -518,7 +518,7 @@ pub struct SessionViewSnapshot {
     /// Times the native agent summarized earlier turns, dropping context the host added there.
     #[serde(default)]
     pub native_context_compactions: u64,
-    /// Generation whose native process connection ended, until a later generation resumes.
+    /// Generation whose native process connection ended, until it or a later generation resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_connection_ended: Option<u64>,
     /// Session summary metadata, when supplied by the daemon/catalog.
@@ -1775,7 +1775,7 @@ pub struct PermissionView {
     pub resolved: bool,
     /// Decision, when resolved.
     pub approved: Option<bool>,
-    /// Whether a remember option is available.
+    /// Whether the decision itself can be remembered, independent of [`Self::remember_options`].
     pub can_remember: bool,
     /// Resources the request reaches (URLs it fetches).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

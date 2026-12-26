@@ -301,7 +301,7 @@ pub struct RoutingProfile {
     pub context_policy: Option<ContextPolicy>,
 }
 
-/// Candidate excluded before scoring, with an explainable reason.
+/// Candidate excluded from selection, with an explainable reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExcludedCandidate {
     pub model_id: ModelId,
@@ -342,7 +342,7 @@ pub struct PromptFeatures {
     pub original_prompt: String,
     /// Rough estimate of one token per four characters.
     pub estimated_input_tokens: u32,
-    /// The request's `max_tokens`, or 1024 when unset.
+    /// The request's `max_completion_tokens`, else its `max_tokens`, else 1024.
     pub estimated_output_tokens: u32,
     /// Smallest context window a candidate may have. Routing adds the safety
     /// margin and session floor of the [`ContextPolicy`].
@@ -432,11 +432,11 @@ impl SelectedRequestControls {
 pub struct ModelReasoning {
     /// The model used to generate the reasoning.
     pub model_id: ModelId,
-    /// Free-text explanation of the routing decision, or a description of why
-    /// the judge's response could not be used.
+    /// Free-text explanation of the routing decision, or a note that the judge
+    /// gave no usable answer; [`Self::error`] says why.
     pub rationale: String,
-    /// The model chosen by the LLM judge. If its response was unusable, the
-    /// deterministic top pick (the judge model when there are no candidates).
+    /// The model chosen by the LLM judge. If it gave no usable answer, the
+    /// deterministic top pick.
     pub chosen_model: ModelId,
     /// Service tier chosen by the LLM judge, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]

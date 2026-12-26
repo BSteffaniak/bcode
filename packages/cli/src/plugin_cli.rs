@@ -175,8 +175,11 @@ pub fn selection_matches(
         .try_get_matches_from(selected)
 }
 
-/// Preserve leaf argv while stripping reserved host globals. Reject non-UTF8
-/// extension argv rather than silently replacing bytes before author parsing.
+/// Extract the leaf argv that follows the plugin command.
+///
+/// Host globals before the command are skipped; after it, they are rejected unless
+/// they follow `--`. Reject non-UTF8 extension argv rather than silently replacing
+/// bytes before author parsing.
 pub fn extension_arguments(command: &Command) -> Result<Vec<String>, String> {
     let argv = std::env::args_os().collect::<Vec<_>>();
     let mut root = crate::root_command_with_build_info(crate::build_info());

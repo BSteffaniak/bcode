@@ -145,10 +145,12 @@ pub struct RouteableModel {
     /// needs more than this.
     pub context_window: u32,
     /// Price in US dollars per million input tokens, used to estimate request
-    /// cost. The router counts a negative price as zero.
+    /// cost. The router counts a negative price as zero. An unknown price is
+    /// zero too; see [`ResolvedModelMetadata::has_known_price`].
     pub input_cost_per_million: f64,
     /// Price in US dollars per million output tokens, used to estimate request
-    /// cost. The router counts a negative price as zero.
+    /// cost. The router counts a negative price as zero. An unknown price is
+    /// zero too; see [`ResolvedModelMetadata::has_known_price`].
     pub output_cost_per_million: f64,
     /// Relative quality score used in ranking; higher is better.
     pub quality: u8,
@@ -158,9 +160,9 @@ pub struct RouteableModel {
     pub attributes: BTreeMap<String, String>,
     /// Labels for showing alongside the model in routing output.
     pub display_badges: Vec<String>,
-    /// Highest estimated cost in US dollars of one request to this model, or
-    /// `None` for no limit. It is the lowest of the limits that apply, and also
-    /// set for aliases and virtual variants.
+    /// Highest estimated cost in US dollars of one chat request to this model,
+    /// or `None` for no limit. It is the lowest of the limits that apply, and
+    /// also set for aliases and virtual variants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_estimated_cost: Option<f64>,
     /// Provenance of the context window, cost, and capabilities, plus the

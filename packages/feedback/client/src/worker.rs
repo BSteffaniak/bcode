@@ -8,10 +8,11 @@
 //! [`crate::adjudication`]: settling and delivering reports, and posting notices to sessions.
 //!
 //! An intake turn queued behind another keeps its submitting client's execution context. When
-//! that client is gone before the turn runs (its application closed, or the daemon restarted),
-//! the session holds the turn, and every turn queued after it, until someone restores or
-//! cancels it. The dispatcher cancels such a held turn of an item or of a batch of reports,
-//! which it owns, and delivers the item or the reports again as a new turn.
+//! that client is gone before the turn runs (its application closed, or the daemon restarted)
+//! and the context cannot be restored, the session holds the turn, and runs later ones without
+//! it, until the context is back or someone cancels the turn. The dispatcher cancels such a held
+//! turn of an item or of a batch of reports, which it owns, and delivers the item or the reports
+//! again as a new turn.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -448,8 +449,8 @@ const HELD_TURN: &str =
     "the queued intake turn could not run because the context it was submitted with is gone";
 
 /// Cancel this dispatcher's turns at the head of `session_id`'s queue that cannot run because
-/// their submitting client's context is gone, so the queue moves again. Work that waits for
-/// such a turn is recorded as never started and then delivered as a new turn.
+/// their submitting client's context is gone. Work that waits for such a turn is recorded as
+/// never started and then delivered as a new turn.
 ///
 /// A held turn that nothing waits for any more is cancelled too, such as one of an item that a
 /// person triaged or that a newer request replaced: it would hide the held turns behind it.

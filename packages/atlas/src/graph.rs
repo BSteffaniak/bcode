@@ -45,7 +45,7 @@ impl Default for GraphLimits {
 /// Discovery state of one session's direct children.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChildListing {
-    /// Whether at least one page has been read.
+    /// Whether the first page has been read and need not be read again.
     pub loaded: bool,
     /// Cursor for the next page, when more candidates remain.
     pub next_after: Option<SessionId>,

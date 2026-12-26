@@ -4541,6 +4541,10 @@ impl PluginRuntimeHost {
     /// # Errors
     /// Returns an error if a clone of this host or one of its service configuration views shares
     /// the current limiter.
+    ///
+    /// # Panics
+    /// Panics if `global` exceeds [`Semaphore::MAX_PERMITS`]. A `per_session` above it panics at
+    /// the first invocation for a session instead.
     pub fn configure_invocation_limits(
         &mut self,
         global: std::num::NonZeroUsize,

@@ -788,8 +788,8 @@ impl RowContext<'_> {
     }
 
     /// Revision of an annotation item's content: the annotations, plus the live state of an AI
-    /// card's session, so a session update lays out only that session's cards again. Zero for
-    /// other items.
+    /// card's session, so a session update lays out only that session's cards again. The cards'
+    /// revision for a pull request's card, and zero for other items.
     #[must_use]
     pub fn annotation_stamp(&self, item: &ReviewItem) -> u64 {
         match item {
@@ -2922,7 +2922,7 @@ fn suggestion_rows(
 }
 
 /// The card of an imported (read-only) thread: its provider, remote state and mapping, then
-/// each comment with its author. Imported threads have no buttons.
+/// each comment with its author. Imported threads have no buttons that change them.
 fn external_card<'a>(
     thread: &bcode_code_review::document::ThreadItem,
     external: &super::notes::ExternalThread,

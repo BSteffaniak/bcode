@@ -14,8 +14,8 @@ pub use bcode_workflow_models::step_key_problem as key_problem;
 pub struct Graph {
     /// Every key of the block.
     pub keys: BTreeSet<String>,
-    /// For each key, every step it needs directly or transitively. Empty for steps on a
-    /// cycle.
+    /// For each key, every step it needs directly or transitively. Empty for steps on or
+    /// behind a cycle.
     pub upstream: BTreeMap<String, BTreeSet<String>>,
 }
 

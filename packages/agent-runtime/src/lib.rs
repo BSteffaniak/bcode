@@ -428,7 +428,7 @@ pub enum AgentRuntimeEvent {
         /// Positioned provider-neutral output event.
         event: bcode_model::ProviderOutputEvent,
     },
-    /// Assistant text delta from a legacy v1 provider.
+    /// Assistant text delta without a position, which in-process providers can emit.
     TextDelta(String),
     /// A dedicated tool-free round is starting to produce the authoritative structured result.
     StructuredOutputFinalizationStarted,

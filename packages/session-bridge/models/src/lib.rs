@@ -376,7 +376,7 @@ pub enum BridgeRequest {
         /// The item.
         id: bcode_feedback_models::FeedbackId,
     },
-    /// List feedback items, newest first (protocol 2).
+    /// List feedback items, by default newest first (protocol 2).
     FeedbackList {
         /// Filters and page.
         query: bcode_feedback_models::FeedbackQuery,
@@ -874,7 +874,8 @@ pub struct SessionView {
     /// Whether the running turn is being cancelled.
     #[serde(default)]
     pub cancelling: bool,
-    /// Reasoning text streaming right now, bounded.
+    /// Reasoning text streaming right now, bounded. Currently not set for new turns; their
+    /// reasoning shows in streaming [`ViewItemKind::Reasoning`] items.
     #[serde(default)]
     pub thinking: Option<String>,
     /// Selected agent.

@@ -168,7 +168,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     })
 }
 
-/// Structured local handler used by the shared `bcode.cli/v1` adapter.
+/// Structured local handler used by the shared `cli-invoke/v1` adapter.
 /// Parsing stays caller-local; output crosses the extension as a value.
 ///
 /// # Errors

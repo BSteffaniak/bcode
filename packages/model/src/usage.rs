@@ -68,7 +68,10 @@ pub trait UsageDecoder: Send + Sync {
         )
     }
 
-    /// Interpret ordered, validated billing reports. Never performs I/O.
+    /// Interpret ordered billing reports. Never performs I/O.
+    ///
+    /// Stored reports are validated before, but live ones, which the default [`Self::observe`]
+    /// passes on, are not.
     ///
     /// # Errors
     ///

@@ -65,8 +65,9 @@ pub struct ManagedAuthAdmission {
 /// reading exact retained outcomes never transfers that lease.
 /// Parent or assistance hints are never execution/response/interrupt authority. The only
 /// parent-relative control is delegated control: the active authenticated tool invocation of
-/// a child's immutable canonical parent session may address that existing managed child,
-/// subject to the same per-operation policy, ownership, generation and retained-target checks.
+/// a child's immutable canonical parent session, or the [`ManagedCaller::ParentDelegation`]
+/// derived from it, may address that existing managed child, subject to the same per-operation
+/// policy, ownership, generation and retained-target checks.
 pub trait ManagedSessionAdmission: Send + Sync {
     /// Read exact retained mutation evidence after current caller, workspace, plugin/config,
     /// parent and target-association authorization, but without acquiring a live owner.
@@ -261,7 +262,8 @@ pub trait ManagedSessionBackend: Send + Sync {
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
     }
     /// Read a delegated child's exact retained routing target for its parent's invocation.
-    /// Returns `None` only when no canonical session with that identity exists yet.
+    /// The binding is `None` when no canonical session with that identity exists yet, or when it
+    /// has no native target yet.
     ///
     /// # Errors
     /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the

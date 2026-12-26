@@ -29,8 +29,6 @@ pub enum MetadataSource {
 }
 
 /// User override behavior for configured model metadata.
-///
-/// An output price override is ignored unless the input price is overridden too.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataOverrideMode {
@@ -103,7 +101,9 @@ pub struct ResolvedModelMetadata {
     /// The output token limit itself, or `None` if no source supplied one.
     pub max_output_tokens: Option<u32>,
     pub max_output_tokens_source: MetadataProvenance,
-    /// Provenance shared by the input and output costs.
+    /// Provenance of the input price, or if it is unknown, of the output price.
+    ///
+    /// The two prices can come from different sources.
     pub cost: MetadataProvenance,
     /// Whether both prices are known and valid. A price that is not counts as 0 in
     /// cost estimates, so the model only seems to be free.
@@ -134,8 +134,7 @@ pub struct CatalogModelMetadata {
     pub max_output_tokens: Option<u32>,
     /// Price per million input tokens. Routing treats `None` as zero.
     pub input_cost_per_million: Option<f64>,
-    /// Price per million output tokens. Routing treats `None` as zero, and
-    /// ignores this price for configured models if the input price is `None`.
+    /// Price per million output tokens. Routing treats `None` as zero.
     pub output_cost_per_million: Option<f64>,
     /// Capability names; unrecognized names are ignored during routing setup.
     pub capabilities: Vec<String>,

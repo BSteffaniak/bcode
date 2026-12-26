@@ -62,7 +62,7 @@ pub struct Deskewed {
     /// The rotated image, or an unrotated copy when the skew is negligible or
     /// `confidence` is below 3.
     pub image: GrayImage,
-    /// Detected skew in degrees.
+    /// Clockwise rotation in degrees that removes the detected skew.
     pub angle_degrees: f32,
     /// Detection confidence (Leptonica's score; >= 3 is reliable).
     pub confidence: f32,

@@ -83,7 +83,10 @@ pub struct Transcript {
     pub items: Vec<TranscriptItem>,
     /// Whether a turn is running.
     pub turn_active: bool,
-    /// Reasoning streaming right now.
+    /// Latest fragment of streaming reasoning, if reported.
+    ///
+    /// It can be `None` while reasoning streams; the text so far is in the
+    /// [`TranscriptItem::Reasoning`] items.
     pub thinking: Option<String>,
     /// Model in use: its id, without the provider.
     pub model: Option<String>,

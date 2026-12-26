@@ -33,7 +33,7 @@ pub const SHELL_ANALYSIS_SCHEMA_VERSION: u32 = 3;
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ShellDialect {
-    /// POSIX shell syntax compatible with Bcode's Unix `sh` execution path.
+    /// POSIX shell syntax.
     Posix,
 }
 
@@ -226,7 +226,7 @@ pub enum ShellExpansionKind {
     Unsupported,
 }
 
-/// Assignment prefix associated with a command.
+/// Assignment associated with a command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellAssignment {
     /// Assignment variable name.
@@ -275,7 +275,7 @@ pub struct ShellCommandContext {
 pub enum ShellCommandMatchCandidateKind {
     /// Exact original command source slice.
     Original,
-    /// Conservatively canonicalized syntax.
+    /// Conservatively canonicalized syntax, without redirections and process substitutions.
     Canonical,
     /// Command-domain alias (reserved for explicit, compatibility-defined adapters).
     DomainAlias,
@@ -421,9 +421,9 @@ pub enum ShellAnalysisLimitKind {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ShellAnalysisCompleteness {
     /// No gap was recorded. This does not prove that every substitution was traversed: the analyzer
-    /// does not look for them in redirection targets, here-document bodies, array assignment values,
-    /// `for` word lists, `case` subjects and patterns, or, in assignments without a command,
-    /// arithmetic and unsupported parameter expansions.
+    /// does not look for them in redirection targets, here-document bodies, array assignment
+    /// subscripts and values, `for` word lists, `case` subjects and patterns, or, in assignments
+    /// without a command, arithmetic and unsupported parameter expansions.
     Complete,
     /// Analysis produced useful facts but cannot authorize automatically.
     Incomplete { reasons: Vec<ShellIncompleteReason> },

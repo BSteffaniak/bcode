@@ -312,7 +312,7 @@ impl AttentionWatch {
             .map(origin_text)
     }
 
-    /// Sessions with pending items and how many each has.
+    /// Sessions with pending items and how many each has, when the indicator is enabled.
     #[must_use]
     pub fn sessions(&self) -> BTreeMap<SessionId, u32> {
         self.summary

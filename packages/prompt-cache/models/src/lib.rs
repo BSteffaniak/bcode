@@ -288,8 +288,10 @@ impl CacheRoundObservation {
 /// Keys are stable strings so measurements can flow into eval artifacts and JSON reports
 /// without a shared enum dependency.
 ///
-/// Missing token and point counts add as zero, and a ratio with a zero denominator is `0.0`,
-/// except where a key says otherwise.
+/// Analysis omits a token or point total that no round reported, and `LATE_UNCACHED_RATIO` or
+/// `WRITE_AMPLIFICATION` when its counts are missing or its denominator is zero. Otherwise
+/// missing counts add as zero, and a ratio with a zero denominator is `0.0`, except where a key
+/// says otherwise.
 pub mod measurement {
     /// Number of rounds observed.
     pub const ROUND_COUNT: &str = "prompt_cache.round_count";

@@ -342,7 +342,7 @@ pub struct RelocationStagingEntry {
 /// Inventory and optional cleanup outcome for staging directories.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelocationStagingReport {
-    /// Abandoned staging directories that can be pruned.
+    /// Abandoned staging directories that can be pruned, including those that this call pruned.
     pub prunable: Vec<RelocationStagingEntry>,
     /// Staging directories skipped because a live relocation still owns them.
     pub live: Vec<RelocationStagingEntry>,

@@ -14,7 +14,7 @@
 //!   those rectangles.
 //! * **Narrow degradation.** Below 100 columns the preview hides; table columns drop from the
 //!   right of their importance order (publish, sources, notes, viewed); suggestions need at least
-//!   10 body rows, and the filter row 4 rows left for the table.
+//!   10 body rows, and the filter row 3 rows left for the table.
 
 pub(crate) mod load;
 pub mod model;
@@ -141,7 +141,7 @@ struct Regions {
     preview: Option<Rect>,
 }
 
-/// Table columns, in importance order of degradation.
+/// Table columns, in the order shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
     Title,

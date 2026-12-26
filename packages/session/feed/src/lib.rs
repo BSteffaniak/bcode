@@ -200,7 +200,8 @@ impl FeedWriter {
     /// Publish one committed event, and the marker when the session's work started or stopped.
     ///
     /// # Errors
-    /// Returns an error when the feed cannot be written; the session itself is unaffected.
+    /// Returns an error when the feed cannot be written; the session itself is unaffected. The
+    /// event may then be missing from the feed: record that with [`Self::gap`].
     pub fn publish(&mut self, event: &SessionEvent) -> io::Result<()> {
         let json = serde_json::to_string(event).map_err(io::Error::other)?;
         let record = Record {

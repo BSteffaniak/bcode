@@ -47,7 +47,9 @@ pub enum PermissionDialogOutcome {
     ConfirmationCancelled(&'static str),
     /// Resolve the permission with the selected decision.
     Resolve(PermissionDialogResolution),
-    /// The action is not owned by the permission dialog.
+    /// The permission dialog does not own the action, or cannot apply it now.
+    ///
+    /// For example, a pending decline confirmation ignores the approve and deny shortcuts.
     Ignored,
 }
 

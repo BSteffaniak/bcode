@@ -30,7 +30,7 @@ pub use bpdl::session_import::{
 };
 
 impl Default for DiscoverImportableSessionsRequest {
-    /// Aggregate discovery over every registered provider, without diagnostics.
+    /// Aggregate discovery over every enabled source, without diagnostics.
     fn default() -> Self {
         Self {
             source_id: None,

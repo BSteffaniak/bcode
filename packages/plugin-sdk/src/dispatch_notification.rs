@@ -5,9 +5,10 @@
 //! reason (its worktree's filesystem is below the free-space floor, or the provider account cannot
 //! be passed to a child right now), it asks the plugin that
 //! enqueued the task to word a notification for the session that owns the queue. The plugin
-//! decides whether to notify and words the message; the host bounds it, attributes it to that
-//! plugin, and delivers it to the queue's session only, at most once per task attempt and event
-//! (a deferral at most once per episode of the same cause).
+//! decides whether to notify and words the message; the host drops it unless it is
+//! [bounded](ComposeResponse::is_bounded), attributes it to that plugin, and delivers it to the
+//! queue's session only, at most once per task attempt and event (a deferral at most once per
+//! episode of the same cause).
 //!
 //! The contract (`dispatch-notifier/v1`, [`contract`]) is declared beside the child outcome
 //! notifier, whose response it shares, in `bpdl/delegation-notifiers.bpdl`.

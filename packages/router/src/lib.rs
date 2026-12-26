@@ -238,9 +238,10 @@ impl Router {
 
     /// Returns why a model may not get a request at all, whatever it can do.
     ///
-    /// This covers what restricts where the request goes: the allowed models, the
-    /// profile, the account state, a local-only route and required attributes. It
-    /// does not cover the context window, capabilities other than local, or cost.
+    /// This covers what restricts where the request goes: the allowed models of
+    /// `options`, the profile, the account state, a local-only route and required
+    /// attributes. It does not cover a restriction by the model name of the
+    /// request, the context window, capabilities other than local, or cost.
     /// `decision` and `options` are those of the request.
     #[must_use]
     pub fn policy_exclusion(

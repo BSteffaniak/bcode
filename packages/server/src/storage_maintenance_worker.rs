@@ -1,6 +1,6 @@
 //! Lifecycle-owned automatic maintenance task.
 //!
-//! The task is started only after its caller establishes complete tracking-health coverage. This
+//! The task itself verifies tracking health and ends at once when it is not ready. This
 //! lifecycle wrapper never treats spawning a task as proof of compatible reader participation.
 
 use super::ServerState;
@@ -151,7 +151,7 @@ impl StorageMaintenanceWorker {
         );
     }
 
-    /// Start at most one worker after the caller verifies tracking-health admission.
+    /// Start at most one worker, which verifies tracking-health admission itself.
     ///
     /// No worker is started once shutdown has been requested or when scheduling is disabled.
     /// A finished task is joined before replacement so an exited worker is restartable.

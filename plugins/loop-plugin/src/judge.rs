@@ -118,7 +118,7 @@ pub struct JudgementPolicy {
     /// The model; ignored without a provider.
     #[serde(default)]
     pub model_id: Option<String>,
-    /// The account, used only with a provider and model; empty selects the daemon's
+    /// The account, used only with a provider and model; `None` or empty selects the daemon's
     /// environment credentials.
     #[serde(default)]
     pub auth_profile: Option<String>,

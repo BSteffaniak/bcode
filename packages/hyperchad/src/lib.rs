@@ -684,7 +684,7 @@ impl HyperChadAppState {
                 .is_ok_and(|origins| origins.allows(&request.headers))
     }
 
-    /// Configure exact serialized HTTP(S) origins permitted alongside the launch token.
+    /// Replace the exact serialized HTTP(S) origins permitted alongside the launch token.
     ///
     /// Clones share this policy so an actual bound listener origin can be installed before
     /// publishing its launch URL. Missing Origin remains usable by token-authenticated clients.

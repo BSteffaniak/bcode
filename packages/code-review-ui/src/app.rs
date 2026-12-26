@@ -14,9 +14,10 @@
 //!   host theme as the review does.
 //! * **Assistant.** The review assistant panel belongs to the app, not to a route
 //!   ([`crate::assistant`]): it stays open with the same conversation while the user moves
-//!   between home, the wizard and reviews. The app splits its area between the route and the
-//!   panel, gives the route the remaining rectangle, paints the Ask AI button at the end of the
-//!   route's header row, and attaches the conversation's session to the review on screen.
+//!   between home, the wizard and reviews. A review lays the panel out with its own panels;
+//!   elsewhere the app splits its area between the route and the panel. The app paints the
+//!   Ask AI button at the end of the route's header row, and attaches the conversation's session
+//!   to the review on screen.
 
 use super::appearance::{AppearanceOutcome, AppearanceOverlay};
 use super::config::ReviewViewConfig;

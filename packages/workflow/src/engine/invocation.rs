@@ -1,17 +1,17 @@
 //! Running a reserved task's phases.
 //!
 //! An invocation runs phases in sequence until the task parks, ends, or stops making durable
-//! progress. Before each phase it applies, in order:
+//! progress:
 //!
-//! 1. a task that is no longer running stops the invocation;
-//! 2. an abort mark that appeared in run mode hands the task back as `pending`, so the next
-//!    pass starts its abort handler once its owned work drained;
-//! 3. an uncaught panic faults the task;
-//! 4. a failure is retried by its retry policy when transient, and otherwise fails the task;
-//! 5. a phase that returned without changing the checkpoint faults the task;
-//! 6. a phase still running when the task's timeout passes is dropped, and the task is marked
-//!    timed out and handed back as `pending`, so its abort handler runs once its owned work
-//!    drained and it then fails with `timeout`.
+//! * a task that is no longer running stops the invocation;
+//! * an abort mark that appeared in run mode hands the task back as `pending`, so the next
+//!   pass starts its abort handler once its owned work drained;
+//! * an uncaught panic faults the task;
+//! * a failure is retried by its retry policy when transient, and otherwise fails the task;
+//! * a phase that returned without changing the checkpoint faults the task;
+//! * a phase still running when the task's timeout passes is dropped, and the task is marked
+//!   timed out and handed back as `pending`, so its abort handler runs once its owned work
+//!   drained and it then fails with `timeout`.
 
 use std::sync::Arc;
 

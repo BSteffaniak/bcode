@@ -418,6 +418,7 @@ impl ExternalBackendQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalBackendPage {
     pub events: Vec<SessionEvent>,
+    /// Cursor for the next query, which the last page can carry too; `has_more` tells the end.
     pub next_after_sequence: Option<u64>,
     pub has_more: bool,
 }

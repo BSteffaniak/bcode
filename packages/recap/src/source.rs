@@ -30,7 +30,7 @@ pub struct AcquisitionOptions {
     pub yt_dlp: PathBuf,
     /// Existing directory under caller ownership. A unique child is created.
     pub workspace: PathBuf,
-    /// Maximum downloaded video bytes; zero means no caller-imposed limit.
+    /// Maximum downloaded or local video bytes; zero means no caller-imposed limit.
     pub max_video_bytes: u64,
     /// Maximum source duration; zero means no caller-imposed limit.
     pub max_duration_seconds: f64,

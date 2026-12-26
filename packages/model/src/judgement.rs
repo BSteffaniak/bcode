@@ -215,7 +215,9 @@ pub struct PassiveOperationAggregate {
     pub trigger: TriggerDisposition,
     /// Always baseline-retained, never an inferred application.
     pub application: ApplicationDisposition,
-    /// Exact number of qualifying finalized operations.
+    /// Exact number of operations aggregated here.
+    ///
+    /// [`TurnJudgementObservation::operations`] may retain further qualifying ones.
     pub count: u64,
     /// First producer ordinal, not an event sequence.
     pub first_operation_id: u64,
@@ -540,7 +542,8 @@ pub enum OptionalRoute {
     /// A dedicated `judgement-model-provider/v1` provider, selected centrally.
     #[default]
     Judgement,
-    /// The calling session's own conversational model, asked for strict structured output.
+    /// The calling session's own conversational model, asked for strict structured output where
+    /// that is guaranteed.
     /// Only session-bound host routes (such as settled-turn reviews) can serve it; elsewhere
     /// it is unavailable.
     SessionModel,

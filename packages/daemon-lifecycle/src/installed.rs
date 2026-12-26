@@ -112,7 +112,8 @@ pub enum InstalledDaemonStartError {
 ///
 /// This is how Bcode starts its own daemon. Waits at most `timeout` for the command to finish.
 /// The daemon inherits this process's environment, except [`INHERITED_DAEMON_ENVIRONMENT`], so
-/// it serves the same state and configuration scope.
+/// it serves the state and configuration scope selected there, not a state location selected
+/// only within this process (`bcode_config::push_process_state_location`).
 ///
 /// # Errors
 ///

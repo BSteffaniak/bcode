@@ -1747,7 +1747,8 @@ enum Command {
     /// Validates the brouter TOML config.
     ///
     /// Mistakes, such as an unknown setting or name, also stop `serve`. Warnings, such as a
-    /// setting without effect, do not.
+    /// setting without effect, do not, except that `serve` needs the environment variable
+    /// that `server.api_key_env` names.
     #[command(visible_alias = "validate")]
     CheckConfig {
         /// Path to the brouter TOML config.

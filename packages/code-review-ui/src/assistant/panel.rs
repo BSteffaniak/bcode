@@ -19,9 +19,9 @@
 //!   ([`crate::agent`]): turns, reasoning, tool lines, answers, the permission prompt and a status
 //!   line while it works.
 //! * **Attachment.** The session's binding names the review its `code_review.*` tools act on by
-//!   default. It is rewritten before each message and whenever the place on screen changes: the
-//!   review on screen, or detached on home and in the wizard, so review tools never default to a
-//!   review the user has left.
+//!   default. It is rewritten whenever the place on screen changes and before a message that
+//!   changes the guide grant: the review on screen, or detached on home and in the wizard, so
+//!   review tools never default to a review the user has left.
 //! * **History.** `alt+h` (or `⟲`) opens the picker; `+ new` starts an empty conversation;
 //!   `alt+r` renames and `alt+d` deletes (after a confirmation), with Bcode's own rename and
 //!   delete; `ctrl+o` (or `↗`) opens the conversation in `bcode tui`.

@@ -51,8 +51,9 @@ impl From<PresentationClock> for FrameClock {
 /// to with the visible units and the retained layouts they paint, the latest-bar decision, the
 /// scrollbar track, the focus highlight rows, the interactive regions, the selection and the
 /// accepted activity phase. Preparing a snapshot reads derived caches only and never changes
-/// navigation (CK1, CK2); painting reads only the snapshot and the retained layouts it names,
-/// so cells, hits, focus, selection, images and damage come from the same nodes (F3, F4).
+/// navigation (CK1, CK2). Painting reads the engine's current state besides the snapshot: paint
+/// before changing the engine or preparing another frame, so cells, hits, focus, selection,
+/// images and damage come from the same nodes (F3, F4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameSnapshot {
     /// Frame identity, recorded on commit (CK3).

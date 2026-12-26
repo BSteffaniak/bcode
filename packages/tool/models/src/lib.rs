@@ -454,7 +454,9 @@ pub enum ToolContributionPersistence {
 /// Generic revision metadata for one artifact attached to a renderer contribution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolContributionArtifact {
-    /// Producer-assigned artifact identifier unique within the invocation.
+    /// Producer-assigned artifact identifier unique within the session.
+    ///
+    /// Artifact reads do not name the invocation, so derive it from the invocation ID.
     pub artifact_id: String,
     /// Stable reference key within the artifact.
     pub reference_key: String,
@@ -569,7 +571,7 @@ pub enum ToolExchangeResolution {
     TimedOut,
     /// No attached consumer supports the exchange schema/version.
     NoCompatibleConsumer,
-    /// The selected consumer detached before responding.
+    /// The last compatible consumer detached before responding.
     ConsumerDetached,
     /// The host failed to route or resolve the exchange.
     Failed { code: String, message: String },
@@ -593,7 +595,9 @@ pub struct ToolInvocationInput {
     pub invocation_id: String,
     /// Producer-assigned input identifier.
     pub input_id: String,
-    /// Plugin, host adapter, or client that owns the payload schema.
+    /// Plugin, direct tool, or adapter that owns the payload schema.
+    ///
+    /// The daemon rejects input unless this is the plugin that runs the invocation.
     pub producer_id: String,
     /// Producer-owned input schema.
     pub schema: String,

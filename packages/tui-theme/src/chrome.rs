@@ -362,7 +362,7 @@ pub struct MarkerGlyphs {
 /// Most items in a [`ChromeList`].
 pub const MAX_CHROME_LIST_ITEMS: usize = 32;
 
-/// Most bytes of all items of a [`ChromeList`].
+/// Most bytes of all items of a [`ChromeList`], counting one more for each item after the first.
 pub const MAX_CHROME_LIST_BYTES: usize = 384;
 
 /// A short list of chrome texts (spinner verbs, for example), stored inline so resolved chrome

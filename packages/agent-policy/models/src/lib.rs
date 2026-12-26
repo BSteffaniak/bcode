@@ -116,8 +116,8 @@ pub struct PermissionConfig {
     #[serde(default)]
     pub web: BTreeMap<String, Action>,
     /// Action governing file read and write paths resolving outside the session working
-    /// directory; shell commands are not checked. `allow` leaves the decision to other rules.
-    /// `ask` prompts even for a single path that a path rule denies.
+    /// directory. The check does not cover shell commands or follow symlinks. `allow` leaves
+    /// the decision to other rules. `ask` prompts even for a single path that a path rule denies.
     #[serde(default = "default_external_directory_action")]
     pub external_directory: Action,
     /// Set this for an agent that nobody attends: whatever would ask for a permission is refused

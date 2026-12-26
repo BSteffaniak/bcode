@@ -22,6 +22,9 @@ use crate::delegation::{ManagedApplication, Outcome};
 pub const LEDGER_TOOL: &str = "harness.ledger";
 
 /// `harness.ledger` input: changes applied in order, all or none; none only reads.
+///
+/// Queue tasks that cannot be linked are the exception: they are reported as `skipped`, and the
+/// changes still apply.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerInput {
@@ -134,8 +137,8 @@ pub fn ledger(app: &dyn ManagedApplication, input: &LedgerInput) -> Outcome {
     }
 }
 
-/// Shown when a delegated worker (a child with no children or queue of its own) uses the
-/// ledger. The call still applies: refusing would break a child that records outcomes just
+/// Shown when a delegated worker (a child with no active children or queue tasks of its own) uses
+/// the ledger. The call still applies: refusing would break a child that records outcomes just
 /// before it delegates, and the note steers an ordinary worker back to its handoff.
 const WORKER_NOTE: &str = "This session is a delegated worker: it has a parent and no delegated children or queued tasks of its own. The outcome ledger records the user's requested outcomes for the coordinating session, and Bcode does not continue a worker's turns for its ledger. Report your outcome, its evidence and anything unfinished or blocked in your final response, which is your handoff to the coordinator. Use the ledger only if you delegate or queue work of your own.";
 

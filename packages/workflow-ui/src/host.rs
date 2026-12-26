@@ -4,8 +4,8 @@
 //! the run list and one run's live view (as [`Feed`]s), control actions, opening child
 //! sessions, the requests a blocked agent step waits on (and deciding its permissions through
 //! their owner), opening the inbox, saving edited definitions, the theme and keymap, the
-//! clipboard, URLs, spawning work and redraw requests. Three hosts implement it: the `/workflows` plugin surface, the
-//! in-process `bcode workflows` command and the standalone `bcode-workflows` binary.
+//! clipboard, URLs, spawning work and redraw requests. `bcode_workflow_ui_client::ServiceHost`
+//! implements it over the daemon's workflow service.
 //!
 //! # Feeds
 //!
@@ -210,8 +210,9 @@ pub trait WorkflowUiHost: Send + Sync {
     }
 
     /// Decide a pending permission through its owner: approve (`remember` asks the owner to
-    /// remember the decision) or deny. Returns whether this call resolved it; `false` when it
-    /// was no longer pending. Hosts that cannot reach permission owners reject it.
+    /// remember the decision) or deny. Returns whether this call resolved it. When `false`, it
+    /// may still be pending: the owner also answers so when it refuses or cannot record the
+    /// decision. Hosts that cannot reach permission owners reject it.
     fn resolve_permission(
         &self,
         permission_id: String,

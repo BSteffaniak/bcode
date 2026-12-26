@@ -7,8 +7,8 @@
 //! declared in `bpdl/interaction-controller.bpdl`. The domain types here keep the
 //! validation, and [`wire`] converts them to and from its records. The separate opt-in
 //! durable producer service, `interaction-durable/v1` ([`durable_contract`]), is declared in
-//! the same file; its checkpoint, completion and view types are stored as JSON in the event
-//! log and the durable interaction tables, so they stay hand-written here.
+//! the same file; its checkpoint, view and input types are stored as JSON in the event log
+//! and the durable interaction tables, so they stay hand-written here.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

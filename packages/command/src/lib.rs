@@ -4,8 +4,9 @@
 
 //! Command contract types and the `commands/v1` service interface for Bcode.
 //!
-//! Plugins declare this interface in their manifest to contribute commands
-//! discoverable via the command palette and slash commands.
+//! Plugins register [`CommandContribution`]s on activation to contribute commands
+//! discoverable via the command palette and slash commands. Their manifest must declare
+//! this interface with `invoke` in `invocation_operations`, or activation fails.
 
 pub mod application;
 pub mod cli;

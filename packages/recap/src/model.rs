@@ -10,10 +10,10 @@ use crate::{contracts::Section, process::Cancellation};
 
 pub use crate::analysis_contracts::{AnalysisRequest, AnalysisResponse, AnalysisStage};
 
-/// An in-memory source image, with identity matching the document asset registry.
+/// An in-memory source frame or external illustration.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImageAsset {
-    /// Registered asset identity.
+    /// Identity in the document asset registry, except for an illustration still under review.
     pub asset_id: String,
     /// Passive raster image media type.
     pub mime_type: String,
@@ -29,7 +29,7 @@ pub struct ModelRequest {
     pub instructions: String,
     /// JSON-encoded source evidence and explicit generation/refinement preferences.
     pub input_text: String,
-    /// Actual extracted frames, not fabricated illustrations.
+    /// Actual extracted frames and, in a refinement, retained external illustrations.
     pub images: Vec<ImageAsset>,
     /// Maximum accepted serialized response bytes.
     pub max_response_bytes: usize,

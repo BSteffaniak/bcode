@@ -176,7 +176,7 @@ pub struct DaemonRecord {
     pub started_at_unix_ms: u64,
     /// Time the record was built, in Unix milliseconds; this crate does not refresh it.
     pub last_seen_unix_ms: u64,
-    /// Random per-process identity token.
+    /// Per-process identity token.
     pub instance_id: String,
 }
 
@@ -3363,9 +3363,8 @@ impl DaemonStartError {
 /// `bcode_config::default_config_dir()` resolves to `<config-home>/bcode`, so the
 /// daemon must inherit the parent of that directory for its own resolution to land on
 /// the same path. When the resolved directory has no parent — or is not the expected
-/// `bcode` leaf, which can happen for a temp-dir fallback — the directory is passed
-/// through unchanged rather than guessing, so a mismatch surfaces at the handshake
-/// instead of silently redirecting the daemon's config.
+/// `bcode` leaf — the directory is passed through unchanged rather than guessing, so a
+/// mismatch surfaces at the handshake instead of silently redirecting the daemon's config.
 fn config_home_for_daemon(config_dir: &Path) -> PathBuf {
     if config_dir.file_name().and_then(|name| name.to_str()) == Some("bcode")
         && let Some(parent) = config_dir.parent()

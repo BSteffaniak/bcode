@@ -1149,8 +1149,8 @@ impl AgentStreams {
         self.revision += 1;
     }
 
-    /// Subscribe to every session in `sessions` not observed yet. Returns whether any state
-    /// changed.
+    /// Observe exactly `sessions`: subscribe to those not observed yet and forget every other
+    /// session. Returns whether any state changed.
     pub fn ensure<'a>(
         &mut self,
         host: &UiContext,

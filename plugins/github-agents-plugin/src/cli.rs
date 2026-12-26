@@ -93,6 +93,9 @@ enum Operation {
         claude: PathBuf,
     },
     /// Commit the changes and run the job's check of the whole repository.
+    ///
+    /// If it fails, the commit before them is checked out to run it again, which discards uncommitted
+    /// changes to tracked files.
     Verify {
         /// The job.
         job: String,

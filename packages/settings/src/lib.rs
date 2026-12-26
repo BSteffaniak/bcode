@@ -81,7 +81,8 @@ impl SettingsStore {
     /// Reset the settings database and `SQLite` sidecar files.
     ///
     /// This is intended for explicit repair/reset flows only. User-editable TOML
-    /// configuration and secure auth vaults are not touched.
+    /// configuration and secure auth vaults are not touched, but remembered skill
+    /// tool decisions are lost along with the onboarding state.
     ///
     /// # Errors
     ///
@@ -242,10 +243,11 @@ impl SettingsStore {
             .transpose()
     }
 
-    /// Reconcile onboarding draft state against actual config/auth state.
+    /// Summarize actual config/auth state after setup apply.
     ///
-    /// Cached credential detections are not read, so the secure-import
-    /// reconciliation in the result is always empty.
+    /// The choices in the onboarding draft are not compared with it. Cached
+    /// credential detections are not read, so the secure-import reconciliation
+    /// in the result is always empty.
     ///
     /// # Errors
     ///
@@ -1021,7 +1023,10 @@ pub struct OnboardingSection {
     pub completed_at_ms: Option<u64>,
     /// Skip timestamp in milliseconds since Unix epoch.
     pub skipped_at_ms: Option<u64>,
-    /// Whether the user dismissed this section's recommendation.
+    /// Whether this section is marked as dismissed.
+    ///
+    /// Dismissing a recommendation sets [`SetupRecommendation::dismissed_at_ms`]
+    /// instead.
     pub dismissed: bool,
 }
 
@@ -1979,7 +1984,7 @@ impl OnboardingDraftSetup {
 /// Reconciliation result after setup apply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupApplyReconciliation {
-    /// Whether draft setup state exists and was considered.
+    /// Whether the stored draft contains any choices.
     pub draft_present: bool,
     /// Config summary after apply.
     pub config_summary: SetupConfigSummary,

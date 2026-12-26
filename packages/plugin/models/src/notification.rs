@@ -26,10 +26,9 @@
 //! # Host to client
 //!
 //! Clients receive [`PluginNotificationSnapshot`]s: complete replacements listing every loaded
-//! provider of the interface with its stream status, so provider additions and removals are
-//! pushed as well. Each provider carries a host-assigned `stream` identity and a contiguous
-//! `sequence` of notifications received on that stream. A consumer applies a provider entry as
-//! follows:
+//! provider of the interface with its stream status. Each provider carries a host-assigned
+//! `stream` identity and a contiguous `sequence` of notifications received on that stream. A
+//! consumer applies a provider entry as follows:
 //!
 //! * a provider that is new, or whose `stream` differs from the one last applied, is
 //!   resynchronized in full: its stream restarted, so changes may have been missed;

@@ -522,7 +522,7 @@ pub fn session_derivation_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegi
     fork_select::registry()
 }
 
-/// Component capabilities retained by the same shared plugin instance.
+/// Registrations of the frontend component, which is separate from [`SessionDerivationPlugin`].
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {

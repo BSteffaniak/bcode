@@ -847,7 +847,7 @@ fn config_files_in(
 
 /// Dedicated files discovered for `start`: the user file, then the repository's
 /// `bcode-git.toml` and `.bcode-git/config.toml`, then the per-clone `bcode-git.toml` in
-/// the git directory.
+/// the git directory (per worktree for linked worktrees).
 #[must_use]
 pub fn git_config_paths(start: &Path) -> Vec<PathBuf> {
     git_config_paths_in(start, &ProcessConfigEnvironment)

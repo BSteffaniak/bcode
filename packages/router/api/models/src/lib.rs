@@ -128,7 +128,8 @@ pub struct ChatMessage {
     /// Provider-specific fields that aren't part of the canonical schema
     /// (e.g. `DeepSeek`'s `reasoning_content` on assistant turns). Captured here
     /// so they round-trip through brouter to OpenAI-compatible upstreams
-    /// unchanged; the Anthropic and Codex adapters do not forward them.
+    /// unchanged; the Anthropic and Codex adapters forward only an assistant's
+    /// `refusal`, as text, and reject its `function_call` and `audio`.
     #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }

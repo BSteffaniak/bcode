@@ -53,7 +53,7 @@ pub struct AnalysisRequest {
     pub input: serde_json::Value,
     /// Trusted stage and editorial policy.
     pub instructions: String,
-    /// Actual source imagery, with host-owned asset identities.
+    /// Actual source frames or external illustrations, with host-owned asset identities.
     pub images: Vec<ImageAsset>,
     /// Hard bound applied before response JSON decoding.
     pub max_response_bytes: usize,
@@ -64,7 +64,9 @@ pub struct AnalysisRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnalysisAllowances {
-    /// Optional maximum model invocations; zero disables the operation-wide ceiling.
+    /// Optional maximum model invocations; zero disables the ceiling.
+    ///
+    /// Participant, chapter layout and external illustration requests are not counted.
     pub max_model_calls: usize,
     /// Maximum serialized input bytes per invocation.
     pub max_input_bytes: usize,

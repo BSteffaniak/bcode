@@ -656,7 +656,7 @@ fn repair_windows<'a>(
         .collect()
 }
 
-/// Preserve unrelated imagery and require actual supplied frames for all choices.
+/// Preserve unrelated imagery and allow only supplied frames and offered illustrations as choices.
 fn validate_repair_illustrations(
     document: &RecapDocument,
     replacements: &[ChapterComposition],

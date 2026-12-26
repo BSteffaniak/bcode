@@ -45,7 +45,7 @@ pub fn start(state: &Arc<ServerState>, sessions_root: PathBuf) {
     });
 }
 
-/// The feeds this daemon publishes, most recently used last.
+/// The feeds this daemon publishes, each with the clock value of its last use.
 struct Feeds {
     sessions_root: PathBuf,
     owner: FeedOwner,

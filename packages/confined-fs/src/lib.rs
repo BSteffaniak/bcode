@@ -454,7 +454,8 @@ impl Dir {
     ///
     /// # Errors
     ///
-    /// Returns an error if enumeration cannot start. Per-entry failures are yielded.
+    /// Returns an error if enumeration cannot start. Later failures are yielded; stop at
+    /// the first and treat the listing as incomplete.
     pub fn entries(&self) -> io::Result<Entries> {
         sys::entries(&self.file).map(Entries)
     }

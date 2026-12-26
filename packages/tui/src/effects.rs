@@ -19,11 +19,11 @@ use super::{
     slash_palette,
 };
 
-/// One non-resumable observation lifetime owned by a BMUX command. A pull stays
-/// alive across UI updates; cancellation discards its dedicated client connection.
 static ACTIVITY_WATCH_LIFETIMES: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(16)));
 
+/// One non-resumable observation lifetime owned by a BMUX command. A pull stays
+/// alive across UI updates; cancellation discards its dedicated client connection.
 struct ActivityWatch {
     lifetime: Option<tokio::sync::OwnedSemaphorePermit>,
     client: BcodeClient,

@@ -247,8 +247,8 @@ pub fn jobs() -> &'static BackgroundJobs {
 }
 
 /// A new job identifier, unique across processes and daemon restarts: random-looking bits from
-/// the process, the time and a per-process counter. A collision with an existing job of the
-/// session is also refused when its record is created.
+/// the process, the time and a per-process counter. [`BackgroundJobs::reserve`] draws another
+/// when an existing job of the session has it.
 fn new_job_id() -> String {
     use sha2::Digest as _;
     static COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -1084,7 +1084,8 @@ pub struct TriageDispatch {
     /// Intake turn generation, from 1.
     pub generation: u32,
     /// Failed delivery attempts since the request or the last admitted turn. When a turn ends
-    /// without triaging the item, it becomes the number of turns in the current triage round.
+    /// without triaging the item, it becomes the number of started turns in the current triage
+    /// round, or of never started ones if that turn never started.
     pub attempts: u32,
     /// When triage was first requested, in Unix milliseconds.
     pub requested_at_ms: u64,

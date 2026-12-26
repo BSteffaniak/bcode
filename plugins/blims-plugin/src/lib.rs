@@ -560,7 +560,7 @@ pub enum BlimsCommand {
     },
     /// Switch the starter office template.
     ///
-    /// The new rooms do not last, as [`WorldTemplateSelectRequest`] describes.
+    /// The new rooms replace the old ones, as [`WorldTemplateSelectRequest`] describes.
     SelectWorldTemplate {
         /// Starter template id.
         template_id: String,
@@ -795,7 +795,9 @@ pub struct OperationFailRequest {
 /// Request to run a claimed operation.
 ///
 /// Only scheduled company ticks, agent planning and task work are run. Dashboard operations need no
-/// work. An operation of another kind fails, because its details are not stored.
+/// work. An operation of another kind is refused, because its details are not stored. After an
+/// error, a claimed operation stays `running` and can be claimed again once its lease expires,
+/// unless [`OperationFailRequest`] fails it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRunClaimedRequest {
     /// Workspace or repository directory.
@@ -1148,6 +1150,8 @@ pub struct ProposalRequest {
 }
 
 /// Request to record a proposal patch artifact.
+///
+/// A proposal has one patch: recording again replaces it with a new draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalRecordPatchRequest {
     /// Workspace or repository directory.

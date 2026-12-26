@@ -934,7 +934,7 @@ pub enum AuthContractError {
     /// Identifier is empty, longer than [`MAX_AUTH_ID_BYTES`], or contains unsupported
     /// characters.
     InvalidId { field: &'static str },
-    /// A storage key is not a valid environment-shaped vault key.
+    /// A storage key or declared environment variable name is not environment-shaped.
     InvalidStorageKey,
     /// Required collection is empty, or has no required entry.
     EmptyCollection { field: &'static str },

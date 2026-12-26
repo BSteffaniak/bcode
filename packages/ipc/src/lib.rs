@@ -727,7 +727,10 @@ pub enum Request {
     CreateSession {
         name: Option<String>,
         working_directory: PathBuf,
-        /// Application that creates the session; recorded once and descriptive only.
+        /// Application that creates the session; recorded once.
+        ///
+        /// If its `app_id` is the provider id this connection registered tools as, the session is
+        /// also claimed as by [`Request::ClaimClientToolSession`].
         #[serde(default)]
         origin: Option<bcode_session_models::SessionOrigin>,
     },

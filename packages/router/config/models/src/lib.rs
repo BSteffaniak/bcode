@@ -498,9 +498,9 @@ pub struct RouterProfileConfig {
 /// Candidate selector configuration.
 ///
 /// A model must satisfy every non-empty field: be in each of the `models`, `upstream_models` and
-/// `providers` lists, and have all the capabilities and attributes. An empty selector matches all
-/// models. An unrecognized capability name fails validation, as no model can have it. `models`
-/// does not cover a listed model's aliases or virtual variants.
+/// `providers` lists, and have all the capabilities and attributes. An empty selector fails
+/// validation, as it would match all models. So does an unrecognized capability name, as no model
+/// can have it. `models` does not cover a listed model's aliases or virtual variants.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateSelectorConfig {
@@ -834,8 +834,8 @@ pub struct ProviderConfig {
     /// requests are sent without a key. `openai-codex` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    /// HTTP request timeout. For streamed chat responses it limits only the wait for the
-    /// response to start.
+    /// HTTP request timeout. Unset means no limit. For streamed chat responses it limits only the
+    /// wait for the response to start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Highest estimated cost allowed for one chat completion attempt on this provider.
@@ -931,16 +931,17 @@ fn append_missing_strings(target: &mut Vec<String>, additions: &[String]) {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderControlsConfig {
-    /// Configuration loading fills empty lists for `openai-codex` providers, unless introspection
-    /// is disabled.
+    /// Configuration loading fills empty lists for `openai-codex` providers, unless
+    /// `introspection.disabled` is set.
     #[serde(default)]
     pub virtual_variants: VirtualVariantsConfig,
     /// Request changes keyed by model attribute name, then attribute value. Not applied to
     /// Anthropic providers.
     #[serde(default)]
     pub attribute_mappings: BTreeMap<String, BTreeMap<String, AttributeRequestMapping>>,
-    /// Fields removed from OpenAI-compatible chat completion requests. When none are configured,
-    /// configuration loading adds `reasoning_effort` and `thinking` for `DeepSeek` base URLs.
+    /// Fields removed from chat completion requests, for Anthropic and `openai-codex` before they
+    /// are translated. When none are configured, configuration loading adds `reasoning_effort` and
+    /// `thinking` for `DeepSeek` base URLs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_request_fields: Vec<String>,
 }
@@ -992,9 +993,9 @@ pub struct ResourcePoolConfig {
 
 /// Configured resource selector.
 ///
-/// Every non-empty field must match, so an empty selector matches all models. Validation rejects
-/// unrecognized capability names. `models` does not cover a listed model's aliases or virtual
-/// variants.
+/// Every non-empty field must match, so an empty selector matches all models of the pool's
+/// provider. Validation rejects unrecognized capability names. `models` does not cover a listed
+/// model's aliases or virtual variants.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceSelectorConfig {
@@ -1025,10 +1026,12 @@ pub struct ProviderIntrospectionConfig {
     /// Requests the provider's model list, by default true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<bool>,
-    /// Requests account usage, by default false; supported for `OpenRouter` and `openai-codex`.
+    /// Requests account usage, by default false. Configuration loading turns it on for `OpenRouter`
+    /// and `openai-codex`, which alone support it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<bool>,
-    /// Requests usage limits, by default false; only `openai-codex` acts on it.
+    /// Requests usage limits, by default false. Configuration loading turns it on for
+    /// `openai-codex`, which alone acts on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<bool>,
     /// `openai-codex` usage URLs, or paths on `https://chatgpt.com`, tried in order. When empty,

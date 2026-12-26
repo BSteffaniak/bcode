@@ -2,9 +2,10 @@
 //!
 //! Opening it is instant; discovery then reports each source as it is checked. A choice that
 //! only changes the model of this conversation's Bcode agent applies in place, like `/model
-//! <id>`, with its reasoning effort applied once the model change lands. A choice that needs a
-//! native tool or a new conversation, and native tool setup, hand the terminal to the shell,
-//! which carries them out and returns to the conversation.
+//! <id>`, with its reasoning effort applied once the model change lands. Another model of the
+//! native tool that runs this conversation also applies in place. A choice that needs a new
+//! conversation, and native tool setup, hand the terminal to the shell, which carries them out
+//! and returns to the conversation.
 
 use crate::chat_loop::ChatLoopState;
 use crate::effects::TuiEffect;

@@ -444,7 +444,7 @@ mod tests {
         );
     }
 
-    /// A checkpoint and completion as the durable interaction store keeps them (JSON of the
+    /// A checkpoint as the durable interaction store keeps it and a completion (JSON of the
     /// domain types), crossed through the contract and back unchanged.
     #[test]
     fn stored_checkpoints_and_completions_cross_the_contract_unchanged() {

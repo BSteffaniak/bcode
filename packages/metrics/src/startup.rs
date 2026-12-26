@@ -250,7 +250,8 @@ fn micros(duration: std::time::Duration) -> u64 {
 ///
 /// Calls after a successful one ignore their arguments and return `Ok`.
 ///
-/// `started` must be captured at process/application entry. Early setup remains unattributed.
+/// `started` must be captured at process/application entry. Early setup remains unattributed unless
+/// it is recorded with [`completed_interval`].
 /// Storage is capped at 32 process reports of 512 KiB, plus fixed lock/temp files.
 ///
 /// # Errors

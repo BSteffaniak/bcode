@@ -1,4 +1,4 @@
-//! Session picker event flow for the TUI.
+//! Session attachment and switching flow for the TUI.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

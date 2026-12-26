@@ -828,13 +828,17 @@ pub fn load_released_fixture_manifest(
 pub struct ReleasedFixtureCoverageGaps {
     /// Released writer epochs absent from all fixtures.
     pub writer_epochs: BTreeSet<u32>,
-    /// Released writer/schema combinations absent from exact manifest declarations. Store-level
-    /// lifecycle tests may prove additional synthesized cross-product coverage separately.
+    /// Writer/schema combinations that no fixture declares, directly or in a lifecycle matrix that
+    /// owns them.
+    ///
+    /// Every released historical writer epoch is required with every released historical event
+    /// schema, whether or not that writer emitted it.
     pub writer_schema_pairs: BTreeSet<(u32, u16)>,
-    /// Released writer/schema/event combinations absent from exact manifest declarations. Only
-    /// event variants actually released in the schema are required. Store-level lifecycle tests
-    /// may prove additional synthesized cross-product coverage without changing this exact-claim
-    /// inventory.
+    /// Writer/schema/event combinations that no fixture declares, directly or in a lifecycle matrix
+    /// that owns them.
+    ///
+    /// Every released historical writer epoch is required with every event variant actually
+    /// released in each released historical event schema.
     pub writer_schema_event_combinations: BTreeSet<(u32, u16, String)>,
     /// Released writer migration edges absent from all fixtures.
     pub writer_edges: BTreeSet<(u32, u32)>,

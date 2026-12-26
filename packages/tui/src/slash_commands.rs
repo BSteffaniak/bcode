@@ -66,9 +66,9 @@ pub enum SlashCommandOutcome {
     PickModel,
     /// Open account-first subscriptions.
     PickAuthPool,
-    /// Preview a bundled theme without persistence.
+    /// Preview a discovered theme without persistence.
     PreviewTheme { theme_id: String },
-    /// Apply a bundled theme as the global interactive selection.
+    /// Apply a discovered theme as the global interactive selection.
     ApplyTheme { theme_id: String },
     /// List interface profiles.
     ShowProfileCatalog,

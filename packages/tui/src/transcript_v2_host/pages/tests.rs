@@ -577,7 +577,7 @@ fn enter_activates_the_focused_button_every_time() {
     );
 }
 
-/// Press and release the left button at `from`, dragging through `to` first when given.
+/// Press the left button at `from`, drag to `to` and release it there.
 fn drag(host: &mut TranscriptV2Host, from: Point, to: Point, at: Instant) {
     for (kind, point) in [
         (MouseEventKind::Down(MouseButton::Left), from),

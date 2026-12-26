@@ -27,7 +27,7 @@ pub struct SessionMilestoneContext {
     pub truncated: bool,
     /// Settled turns since the last successful evaluation checkpoint.
     pub new_turns: u32,
-    /// Normalized metered tokens since the last successful evaluation checkpoint.
+    /// Estimated normalized-text tokens since the last successful evaluation checkpoint.
     pub new_tokens: u64,
     /// Last successful evaluation time, in Unix milliseconds.
     pub last_evaluation_at_ms: Option<u64>,

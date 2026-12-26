@@ -1,9 +1,9 @@
 //! `bcode.script`: runs a script's entry point and commits what its `wf.*` calls asked for.
 //!
 //! Each phase is one execution from the top. The execution runs on a blocking thread against a
-//! snapshot of the task's committed state; then one commit creates the children it started,
-//! records its memos, documents and log, aborts what it abandoned, and either finishes the task
-//! or parks it waiting on the children it awaited.
+//! snapshot of the task's committed state; then one commit records its documents and log, aborts
+//! what it abandoned, and either finishes the task or creates the children it started, records
+//! its memos and parks the task waiting on the children it awaited.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};

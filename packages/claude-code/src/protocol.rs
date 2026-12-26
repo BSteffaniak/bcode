@@ -92,6 +92,7 @@ pub enum CallbackRequest {
 #[derive(Clone, Debug)]
 pub enum CallbackResponse {
     Allow {
+        /// The whole input that the tool runs with, also when nothing in it changed.
         updated_input: Value,
     },
     Deny {

@@ -17,7 +17,7 @@ pub struct CommandApplicationFailure {
     pub message: String,
 }
 
-/// Typed invocation with caller-scoped identity and checked workspace hints.
+/// Typed invocation with caller-scoped identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandInvocationRequest {
@@ -60,7 +60,7 @@ pub struct CommandInvocationResult {
 pub enum CommandInvocationOutcome {
     /// Plugin returned a valid command response; `success` remains authoritative.
     Completed(InvokeCommandResponse),
-    /// Host routing, request encoding, plugin execution or cancellation failed.
+    /// Host routing, request encoding or plugin execution failed, or the invocation was cancelled.
     /// This includes an expired deadline; effects may have committed.
     Failed(CommandApplicationFailure),
     /// No trustworthy settled owner response arrived. Effects may have committed.

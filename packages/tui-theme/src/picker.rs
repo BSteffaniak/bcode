@@ -843,10 +843,10 @@ impl LiveAppearance {
     /// when there are none), then `selection` with `persist`, which receives the app's own
     /// choice to write (`None` removes it, so the app follows Bcode's), and end the preview.
     /// `persist` is skipped when the choice is unchanged. The applied appearance becomes the
-    /// latest, and resolutions of the previous saved choices are ignored from now on.
-    /// `present` shows the latest appearance under the same lock as [`Self::offer`], so a
-    /// watched appearance offered meanwhile is never replaced by an older one. Returns the
-    /// applied appearance.
+    /// latest, and resolutions of the previous saved choices are ignored until a resolution of
+    /// any others is offered. `present` shows the latest appearance under the same lock as
+    /// [`Self::offer`], so a watched appearance offered meanwhile is never replaced by an older
+    /// one. Returns the applied appearance.
     ///
     /// # Errors
     ///

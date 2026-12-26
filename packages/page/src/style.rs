@@ -39,7 +39,7 @@ pub struct PagePalette {
     pub text: Option<Rgb>,
     /// Secondary text: captions, notes, labels.
     pub muted: Rgb,
-    /// Focus and links: headings, citations, diagram strokes.
+    /// Focus and links: headings, citations, diagram node borders.
     pub accent: Rgb,
     /// A second hue: file links, code.
     pub accent_alt: Rgb,
@@ -51,9 +51,9 @@ pub struct PagePalette {
     pub border: Rgb,
     /// Additions and "after".
     pub added: Rgb,
-    /// Removals and "before".
+    /// Removals, "before" and risks.
     pub removed: Rgb,
-    /// Warnings and risks.
+    /// Warnings.
     pub warning: Rgb,
 }
 

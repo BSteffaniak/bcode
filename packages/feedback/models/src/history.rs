@@ -384,7 +384,8 @@ pub struct FeedbackAnswer {
 pub struct EditFeedbackRequest {
     /// The item.
     pub id: FeedbackId,
-    /// The new text. When unchanged, nothing happens, whatever [`Self::retriage`] says.
+    /// The new text. When unchanged, nothing happens unless [`Self::retriage`] is `Some(true)`,
+    /// which triages again.
     pub text: String,
     /// Triage again: `None` re-triages an item that was triaged, or whose triage was asked for
     /// and not skipped.

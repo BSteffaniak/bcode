@@ -1,4 +1,4 @@
-//! Engine-owned behavioral coverage. Intentionally not executed during interface convergence.
+//! Engine-owned behavioral coverage.
 use super::*;
 
 pub fn request(session_id: &str, deep_capture: bool) -> XrayObserveRequest {

@@ -200,12 +200,13 @@ impl ProviderClient {
     /// Anthropic and `OpenAI` Codex requests are rebuilt. What they cannot
     /// express is an error, unless the provider's `omit_request_fields` names
     /// the field. Hints that do not change what the answer may be, such as
-    /// `seed` or `user`, are left out. For Anthropic, `temperature` is left out
-    /// while thinking is enabled, and `max_tokens` defaults to the output limit
-    /// in the metadata of the model. For `OpenAI` Codex, output limits are left
-    /// out with a warning in the log. `reasoning_effort` enables thinking only if the output
-    /// limit leaves room for it and Anthropic allows it with the tool use of
-    /// the request. [`sent_controls`] tells what is sent.
+    /// `seed` or `user`, and fields unknown to this crate are left out. For
+    /// Anthropic, `temperature` and a `top_p` below 0.95 are left out while
+    /// thinking is enabled, and `max_tokens` defaults to the output limit in the
+    /// metadata of the model. For `OpenAI` Codex, output limits are left out
+    /// with a warning in the log. `reasoning_effort` enables thinking only if
+    /// the output limit leaves room for it and Anthropic allows it with the tool
+    /// use of the request. [`sent_controls`] tells what is sent.
     ///
     /// # Errors
     ///

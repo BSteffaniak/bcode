@@ -160,7 +160,7 @@ impl CanvasColors {
     }
 }
 
-/// Where a pair's painted colors come from, before `reversed` is applied.
+/// A pair's painted colors, after `reversed` is applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairColors {
     pub(crate) fg: Option<Color>,

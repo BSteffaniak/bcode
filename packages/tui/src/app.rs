@@ -792,7 +792,7 @@ impl BmuxApp {
         true
     }
 
-    /// Return the local plugin runtime used for client-side presentation projection.
+    /// Whether a local plugin presentation is set.
     #[cfg(test)]
     #[must_use]
     pub const fn has_plugin_backend(&self) -> bool {
@@ -2183,7 +2183,8 @@ impl BmuxApp {
     /// Apply canonical session metadata from an attach/list response.
     ///
     /// Uses `SessionSummary::title()` as the single source of truth for the
-    /// resolved display name (`name` → `explicit_name` → `derived_title`).
+    /// resolved display name
+    /// (`explicit_name` → `automatic_title` → `name` → `derived_title`).
     /// This ensures that bounded first-event discovery on the server side
     /// (which may populate `explicit_name` or `derived_title`) is reflected
     /// in the TUI cache without duplicating fallback logic.

@@ -38,7 +38,7 @@ use serde::de::DeserializeOwned;
 
 /// Error code: the operation is not one the interface defines, or the provider does not serve it.
 pub const ERROR_UNSUPPORTED_OPERATION: &str = "unsupported_operation";
-/// Error code: the request could not be read.
+/// Error code: the request could not be read, or cannot be carried out as given.
 pub const ERROR_INVALID_REQUEST: &str = "invalid_request";
 
 /// A failed provider or contributor call: a stable error code and a message.

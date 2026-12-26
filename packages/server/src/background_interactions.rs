@@ -100,9 +100,9 @@ impl BackgroundInteractions {
     }
 }
 
-/// The background interactions of `session_id` whose outcome it has not been given yet, oldest
-/// first: open ones, and settled ones whose notification is still being delivered. With
-/// `turn_id`, only those that turn asked.
+/// The background interactions of `session_id` whose outcome it has not been given yet: settled
+/// ones whose notification is still being delivered, then the open ones from oldest to
+/// newest. With `turn_id`, only those that turn asked.
 ///
 /// Reads daemon memory only, so it is cheap enough for every round of a turn.
 pub async fn open_background_interactions(

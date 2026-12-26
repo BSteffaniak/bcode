@@ -253,9 +253,9 @@ impl BrowserTranscript {
     ///
     /// * A window replacement in flight: the inputs held for it are no longer contiguous, so
     ///   they are dropped and a window that lands live reloads the tail (W3, W10).
-    /// * A detached window: a `Newer` page or live-state read in flight rehydrates live state
-    ///   instead of going live with inputs buffered across the gap (W11); otherwise newer
-    ///   history loads on demand.
+    /// * A detached window: instead of going live with inputs buffered across the gap, a `Newer`
+    ///   page in flight rehydrates live state and a live-state read in flight leaves the window
+    ///   detached (W11); otherwise newer history loads on demand.
     /// * A live window reloads the tail (W10), which also rehydrates in-flight live state.
     fn resynchronize(&mut self, at: Instant) -> bool {
         if !self.attached {

@@ -143,7 +143,8 @@ pub struct Create {
     /// Semantic detail: Detailed preserves source information through analysis/audit.
     #[arg(long, default_value = "standard", value_parser = parse_depth)]
     pub depth: bcode_recap::contracts::Depth,
-    /// Detailed model-call allowance; exhaustion fails rather than downgrading.
+    /// Detailed model-call allowance, not counting participant, chapter layout and external
+    /// illustration requests; exhaustion fails rather than downgrading.
     #[arg(long)]
     pub detailed_max_model_calls: Option<u64>,
     /// Detailed source-window allowance, not an editorial chapter cap.
