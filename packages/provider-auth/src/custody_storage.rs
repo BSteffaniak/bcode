@@ -80,10 +80,6 @@ pub trait AuthCustodyStorage: Send {
         &self,
     ) -> Result<crate::operations::AuthProvisioningIntent, CustodyStorageError>;
 
-    /// Clear a fence only after caller-verified publication or source reconciliation.
-    ///
-    /// # Errors
-    /// Returns storage errors; failed removal must not be treated as acknowledged completion.
     /// Verify that no remote refresh has an unresolved outcome.
     ///
     /// # Errors
@@ -118,8 +114,11 @@ pub trait AuthCustodyStorage: Send {
 
     /// Clear the device-provisioning fence after verified completion.
     ///
+    /// Call only after caller-verified publication or source reconciliation.
+    ///
     /// # Errors
-    /// Failed removal or durability remains unresolved.
+    /// Failed removal or durability remains unresolved and must not be treated as acknowledged
+    /// completion.
     fn finish_provisioning(&self) -> Result<(), CustodyStorageError>;
 }
 
@@ -152,7 +151,8 @@ impl AuthRefreshIntent {
     }
 }
 
-/// An exclusively owned private custody directory containing only encrypted vault data.
+/// An exclusively owned private custody directory holding encrypted vault data, an owner lock,
+/// and non-secret fences.
 ///
 /// Callers must control the directory's ancestors and exclude hostile same-user filesystem
 /// mutation. The retained directory and lock confine operations after acquisition. This is

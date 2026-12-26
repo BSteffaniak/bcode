@@ -21,6 +21,8 @@ pub enum EnrollmentIntent {
 
 /// Plan an enrollment intent using the same validation as ordinary enrollment.
 ///
+/// `registration` is the owning plugin ID followed by the method ID.
+///
 /// Use `AddNamed` or `Reconnect` with an explicit destination profile for account management.
 /// After custody, use `super::complete` (not the legacy single-profile publisher).
 ///

@@ -145,7 +145,8 @@ impl<'a> AuthVaultLifecycle<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error when method/profile ownership or scheme is inconsistent.
+    /// Returns an error when method/profile ownership or scheme is inconsistent, or the backend
+    /// is not `sshenv`.
     pub fn new(
         resolved: &'a ResolvedAuthProfile,
         registered_provider_id: &str,
@@ -221,6 +222,9 @@ impl<'a> AuthVaultLifecycle<'a> {
 
     /// Check locally usable credentials without claiming remote verification.
     ///
+    /// Only secret-field methods can return `true`; interactive credentials need the provider
+    /// to assess them and are never reported as available.
+    ///
     /// # Errors
     /// Returns an error when owned credential storage is unavailable or inconsistent.
     pub fn locally_available(&self) -> Result<bool, AuthVaultLifecycleError> {
@@ -231,8 +235,9 @@ impl<'a> AuthVaultLifecycle<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error when the vault/profile cannot be read or declared ownership is invalid.
-    /// Damaged state never causes reset, mutation, or fallback.
+    /// Returns an error when the vault/profile cannot be read, declared ownership is invalid, or
+    /// refresh coordination blocks the read. Damaged state never causes reset, mutation, or
+    /// fallback.
     pub fn read(&self) -> Result<BTreeMap<String, String>, AuthVaultLifecycleError> {
         let _guard = crate::operations::refresh::native::read_guard(&self.vault_path())?;
         self.read_uncoordinated()
@@ -297,7 +302,8 @@ impl<'a> AuthVaultLifecycle<'a> {
     /// The caller must authorize secret delivery before invoking this operation.
     ///
     /// # Errors
-    /// Returns ownership mapping, custody storage, or unlock errors without changing storage.
+    /// Returns ownership mapping, custody storage, unresolved refresh, device policy, or unlock
+    /// errors without changing storage.
     pub fn read_from_custody(
         &self,
         custody: &dyn crate::custody_storage::AuthCustodyStorage,
@@ -709,8 +715,12 @@ impl<'a> AuthVaultLifecycle<'a> {
 
     /// Import static fields only after an explicit review; never replace existing fields.
     ///
+    /// Exactly one value can be imported per call, and it must satisfy every required field.
+    ///
     /// # Errors
-    /// Returns an error for incompatible fields, existing credentials, or vault failures.
+    /// Returns an error for interactive methods, incompatible or multiple fields, existing
+    /// credentials, vault failures, or unsatisfied required device-seal policy. The device-seal
+    /// check runs after the value is written.
     pub fn import_new(
         &self,
         credentials: BTreeMap<String, String>,
@@ -1011,8 +1021,8 @@ impl<'a> AuthVaultLifecycle<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error when the vault/profile cannot be read or the resulting profile cannot be
-    /// written.
+    /// Returns an error when the vault/profile cannot be read, the resulting profile cannot be
+    /// written, or refresh coordination blocks deletion.
     pub fn delete(&self) -> Result<(), AuthVaultLifecycleError> {
         let vault = self.vault_path();
         if !vault.try_exists().map_err(|_| {

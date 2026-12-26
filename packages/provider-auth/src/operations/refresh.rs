@@ -168,8 +168,8 @@ impl RetainedAuthRequestCustody {
     /// before calling; an old remote exchange must never be interpreted as the fresh enrollment.
     ///
     /// # Errors
-    /// Foreign profiles, incomplete records, unresolved device provisioning, and uncertain writes
-    /// preserve the fence. Interrupted rotation is not recovered by replaying the remote exchange.
+    /// Fails when there is no refresh fence. Foreign profiles, incomplete records, unresolved
+    /// device provisioning, and uncertain writes preserve the fence. Interrupted rotation is not recovered by replaying the remote exchange.
     pub fn reenroll_after_refresh(
         &self,
         resolved: &ResolvedAuthProfile,
@@ -263,7 +263,8 @@ impl AuthCustodyStorage for RefreshCommitStorage<'_> {
 /// Route typed refresh operations using canonical plugin/provider/profile authorization.
 ///
 /// Pass the same retained custody used for request materialization and credential updates.
-/// No custody means unsupported coordination, never an unfenced native-vault fallback.
+/// Without custody, the resolved profile's native vault is used, coordinated by a durable fence
+/// stored beside it; there is never an unfenced fallback.
 #[must_use]
 pub fn resolve_refresh_service_request_with_custody<'registry>(
     config: &bcode_config::BcodeConfig,

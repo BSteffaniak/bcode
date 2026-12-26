@@ -345,13 +345,16 @@ pub fn clear_pool_routing_cursor(pool: Option<&str>) {
     });
 }
 
-/// Remove cooldown entries for one profile or an entire pool.
+/// Remove all observed state (cooldown, priming, and usage) for one profile or an entire pool,
+/// returning the number of profile entries removed.
 #[must_use]
 pub fn reset_cooldowns(pool: &str, profile: Option<&str>) -> usize {
     mutate_state(|state| reset_cooldowns_in_state(state, pool, profile))
 }
 
 /// Load the shared auth-pool state file.
+///
+/// Falls back to the legacy file, and returns empty state if neither can be read or parsed.
 #[must_use]
 pub fn load_state() -> AuthPoolState {
     let path = state_path();
@@ -501,7 +504,8 @@ impl AuthPoolStateTransaction {
     /// Compare and publish observations atomically while retaining ownership.
     ///
     /// # Errors
-    /// Rejects changed state; publication I/O errors may have an uncertain durable outcome.
+    /// Rejects changed state or an oversized replacement; publication I/O errors may have an
+    /// uncertain durable outcome.
     pub fn commit(
         &mut self,
         expected: &AuthPoolState,

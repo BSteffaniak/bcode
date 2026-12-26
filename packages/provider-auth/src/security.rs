@@ -472,8 +472,9 @@ pub fn reconcile_auth_vault_security_report_with_options(
 /// Safely reconcile an sshenv auth profile with the requested device-seal policy.
 ///
 /// This only performs non-destructive upgrades. It may migrate a vault to v2,
-/// enable profile-key mode, and add a per-profile device seal. It will not
-/// remove an existing device seal when policy is [`AuthDeviceSealPolicy::Off`].
+/// enable profile-key mode, and add a per-profile device seal or rebind it to the
+/// configured one. It will not remove an existing device seal when policy is
+/// [`AuthDeviceSealPolicy::Off`].
 ///
 /// # Errors
 ///
@@ -496,8 +497,9 @@ pub fn reconcile_auth_vault_security(
 /// Safely reconcile an sshenv auth profile with explicit device-seal options.
 ///
 /// This only performs non-destructive upgrades. It may migrate a vault to v2,
-/// enable profile-key mode, and add a per-profile device seal. It will not
-/// remove an existing device seal when policy is [`AuthDeviceSealPolicy::Off`].
+/// enable profile-key mode, and add a per-profile device seal or rebind it to the
+/// configured one. It will not remove an existing device seal when policy is
+/// [`AuthDeviceSealPolicy::Off`].
 ///
 /// # Errors
 ///

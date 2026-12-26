@@ -329,7 +329,9 @@ impl ManagedAuthCoordinator {
     /// Begin/share with the exact initiating native instance. Compatibility callers
     /// cannot join a differently owner-bound flow.
     /// # Errors
-    /// Rejects different native owners even when credentials share a namespace.
+    /// Rejects different native owners even when credentials share a namespace, other
+    /// incompatible sharing, invalid identities, stale waiters, settled or uncertain or
+    /// cancelling flows, and exhausted allowances.
     pub fn begin_or_join_owned(
         &mut self,
         namespace: AuthNamespace,
@@ -356,7 +358,8 @@ impl ManagedAuthCoordinator {
     /// Caller must retain cross-daemon namespace/issued-claim fencing and verify the
     /// plugin's preparation-mode evidence. No process is launched by this method.
     /// # Errors
-    /// Rejects incompatible sharing, uncertainty, invalid identity or capacity exhaustion.
+    /// Rejects incompatible sharing, uncertainty, cancellation, settled flows, stale waiters,
+    /// invalid identity or capacity exhaustion.
     pub fn begin_client_terminal(
         &mut self,
         namespace: AuthNamespace,
@@ -797,7 +800,8 @@ impl ManagedAuthCoordinator {
     }
 
     /// Cancel one waiter independently. Last waiter requests native cleanup but
-    /// retains the namespace reservation until authoritative reconciliation.
+    /// retains the namespace reservation until authoritative reconciliation; a flow that
+    /// has already settled is removed instead.
     /// # Errors
     /// Rejects stale handles or non-member waiters. An in-flight command is never replayed.
     pub fn cancel_waiter(
@@ -895,7 +899,7 @@ impl ManagedAuthCoordinator {
     /// Clear an uncertain reservation only after plugin inspection verifies the old
     /// native auth operation is no longer active. This never retries native login.
     /// # Errors
-    /// Rejects absent/stale handles and any non-uncertain state.
+    /// Rejects absent/stale handles, any non-uncertain state, and unreaped terminal claims.
     pub fn reconcile_inactive(
         &mut self,
         handle: &ManagedAuthHandle,
@@ -1034,7 +1038,8 @@ impl ManagedAuthCoordinator {
     }
 
     /// Bounded sweep; expiry invalidates sensitive callbacks without claiming native
-    /// cancellation or making the namespace available for replay.
+    /// cancellation or making the namespace available for replay. Settled flows past their
+    /// deadline are removed.
     pub fn expire(&mut self, now: Instant) {
         // Only authoritative terminal entries may age out. Uncertain entries retain
         // namespace reservations indefinitely until explicit inactive reconciliation.

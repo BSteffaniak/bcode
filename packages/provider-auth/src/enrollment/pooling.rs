@@ -523,17 +523,14 @@ impl PoolPlanner<'_> {
     }
 }
 
-/// Atomically publish non-secret metadata and membership only AFTER credentials are saved.
-/// Existing standalone accounts can use this after a fresh plan without redoing OAuth.
-///
-/// # Errors
-/// Returns an error if registry changed since planning, ownership conflicts, or persistence fails.
 fn authorization(config: &BcodeConfig) -> Result<serde_json::Value, EnrollmentError> {
     serde_json::to_value((&config.auth, &config.active_context))
         .map_err(|_| EnrollmentError::PoolConflict)
 }
 
 /// Validate the plan against current configuration without filesystem or publication effects.
+///
+/// Nothing is published; the planned outcome is returned.
 ///
 /// # Errors
 /// Returns an error for configuration drift or post-plan identity/destination/policy changes.
@@ -595,8 +592,13 @@ fn validate_completion(
 
 /// Reload effective configuration, validate authorization, then atomically publish after custody.
 ///
+/// Publishes non-secret metadata and membership, so call only AFTER credentials are saved.
+/// Existing standalone accounts can use this after a fresh plan without redoing OAuth. Renewal
+/// plans and plans made while a context is active publish nothing.
+///
 /// # Errors
-/// Returns an error for configuration/registry drift, changed policy or failed persistence.
+/// Returns an error for configuration/registry drift, changed policy, ownership conflicts or
+/// failed persistence.
 pub fn complete(plan: &EnrollmentPlan) -> Result<EnrollmentResult, bcode_config::ConfigError> {
     let config = bcode_config::load_config()?;
     if matches!(

@@ -56,6 +56,8 @@ pub fn apply_auth_pool_preference(
 }
 
 /// Return portable, secret-free summaries for all configured or runtime auth pools.
+///
+/// Runtime pools are left out when a context is active.
 #[must_use]
 pub fn auth_pool_summaries(
     config: &bcode_config::BcodeConfig,
@@ -69,6 +71,8 @@ pub fn auth_pool_summaries(
 }
 
 /// Return secret-free pool details from an already-authorized configuration and registry snapshot.
+///
+/// Cooldowns are still read from the shared auth-pool state file.
 #[must_use]
 pub fn auth_pool_summaries_with_subscriptions(
     config: &bcode_config::BcodeConfig,
@@ -160,7 +164,8 @@ pub fn auth_pool_summaries_with_subscriptions(
 ///
 /// # Errors
 ///
-/// Returns an error when the pool/profile is unknown or user state cannot be written.
+/// Returns an error when the pool/profile is unknown, configuration or user state cannot be
+/// read, or user state cannot be written.
 pub fn set_auth_pool_preference(
     pool: &str,
     profile: Option<&str>,
@@ -268,7 +273,9 @@ pub fn selection_failure_reason(error: &bcode_config::ConfigError) -> String {
 ///
 /// # Errors
 /// Returns a configuration error before credential materialization if required runtime
-/// metadata is unreadable, oversized, malformed, or unsupported. External selections return
+/// metadata is unreadable, oversized, malformed, or unsupported, or if the selected account
+/// or pool is missing, inconsistent, or owned by another provider. A remembered launch
+/// environment selection that cannot be resolved is also an error. External selections return
 /// their credential-free recipe; [`external_auth::ExternalAuthStore::resolve_dispatch`]
 /// acquires them at dispatch.
 pub fn try_resolve_provider_request_context(
@@ -663,7 +670,9 @@ fn resolve_provider_request_context_with_registry_loader(
 /// Resolve provider context using caller-supplied runtime auth subscriptions.
 ///
 /// This avoids loading the runtime subscription registry from disk. It uses the same
-/// profile and pool materialization rules as [`resolve_provider_request_context`].
+/// profile and pool materialization rules as [`resolve_provider_request_context`], but does
+/// not handle external auth bindings or remembered launch environment selections. The
+/// supplied registry is ignored when a context is active.
 /// It does not isolate profile effects: `sshenv` materialization may reconcile vault
 /// security, read vault credentials, and consult process environment. Supplying a
 /// registry alone does not make authentication resolution deterministic or read-only.
@@ -969,6 +978,8 @@ pub enum AuthProviderProfileLookup {
 /// Generic provider-to-profile resolution failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthProfileResolutionError {
+    /// A provider or plugin ID is empty, or the profile name cannot be qualified for the
+    /// active context.
     #[error("auth provider and plugin IDs must not be empty")]
     InvalidOwner,
     /// A legacy name refers to different account destinations or ownership metadata.
@@ -1007,8 +1018,8 @@ pub enum AuthProfileResolutionError {
 ///
 /// # Errors
 ///
-/// Returns an error for invalid IDs, dangling selections, unverifiable ownership, or ownership
-/// mismatch.
+/// Returns an error for invalid IDs, dangling selections, unverifiable ownership, ownership
+/// mismatch, or conflicting pool registrations.
 pub fn lookup_auth_provider_profile(
     config: &bcode_config::BcodeConfig,
     provider_id: &str,
@@ -1082,6 +1093,8 @@ pub fn discover_provider_profiles(
 
 /// Discover at most `limit` account candidates using the canonical scoped resolver.
 /// No credentials are read and invalid candidates remain isolated in the result.
+/// Candidates are preselected by matching provider and plugin ownership. Only the first
+/// `limit` entries of each source are examined, so later matches can be omitted.
 #[must_use]
 pub fn discover_provider_profiles_bounded(
     config: &bcode_config::BcodeConfig,
@@ -1158,7 +1171,8 @@ pub fn discover_provider_profiles_bounded(
 ///
 /// # Errors
 ///
-/// Returns an error for missing profiles, unverifiable ownership, or provider/plugin mismatch.
+/// Returns an error for invalid IDs, missing profiles, unverifiable ownership, provider/plugin
+/// mismatch, or conflicting pool registrations.
 pub fn resolve_auth_provider_profile(
     config: &bcode_config::BcodeConfig,
     provider_id: &str,
@@ -1269,15 +1283,6 @@ pub fn resolve_auth_provider_profile(
     })
 }
 
-/// Resolve a profile that exists only as a runtime auth-pool member.
-///
-/// Subscription logins register pool members in `pools.*.profiles`; older registrations did
-/// not also write a top-level runtime profile. Pool routing already reads these members, so
-/// lifecycle operations (`status`, `logout`, credential refresh) must resolve them too, or the
-/// member becomes an orphan that routes traffic but cannot be inspected or removed.
-///
-/// Ownership is taken from the member, falling back to its pool's registration identity. A
-/// member without any verifiable owner fails closed.
 fn reject_unconfigured_context_account(
     config: &bcode_config::BcodeConfig,
     provider: &str,
@@ -1318,6 +1323,15 @@ fn context_profile_name(
         .map_err(|_| AuthProfileResolutionError::InvalidOwner)
 }
 
+/// Resolve a profile that exists only as a runtime auth-pool member.
+///
+/// Subscription logins register pool members in `pools.*.profiles`; older registrations did
+/// not also write a top-level runtime profile. Pool routing already reads these members, so
+/// lifecycle operations (`status`, `logout`, credential refresh) must resolve them too, or the
+/// member becomes an orphan that routes traffic but cannot be inspected or removed.
+///
+/// Ownership is taken from the member, falling back to its pool's registration identity. A
+/// member without any verifiable owner fails closed.
 fn resolve_runtime_pool_member_profile(
     runtime: &bcode_config::RuntimeAuthSubscriptions,
     profile_name: &str,
@@ -1428,7 +1442,8 @@ pub struct ResolvedProviderAuth {
 /// Multiple populated names for one field must agree; ambiguous keys fail closed.
 ///
 /// # Errors
-/// Returns a secret-safe error when the declaration or credential is ambiguous.
+/// Returns a secret-safe error when the declaration is invalid, the environment method is
+/// missing or ambiguous, or a credential is missing, invalid, or ambiguous.
 pub fn resolve_declared_environment_context(
     contribution: &bcode_provider_auth_models::AuthProviderContribution,
 ) -> Result<bcode_model::ProviderRequestContext, &'static str> {
@@ -1582,6 +1597,9 @@ pub fn resolve_exact_vault_credential(
 }
 
 /// Resolve one configured auth profile.
+///
+/// For the `sshenv` backend this can create the vault recipient key and upgrade vault security
+/// before reading it; security and read problems are reported as diagnostics.
 #[must_use]
 pub fn resolve_auth_profile(
     auth_profile_name: &str,

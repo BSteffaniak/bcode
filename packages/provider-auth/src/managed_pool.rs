@@ -64,6 +64,9 @@ pub(crate) fn validate_compatibility(
 
 /// Mint native-default provenance, including before the first managed pool exists.
 ///
+/// Returns `None` under an active context, without `native_defaults`, for an explicit account
+/// without a pool, or for an explicit pool not declared as automatic.
+///
 /// # Errors
 /// Returns an error for invalid plugin capability or provider ownership.
 pub fn mint_managed_default(
@@ -84,6 +87,9 @@ pub fn mint_managed_default(
 }
 
 /// Mint provenance using a trustworthy registry for explicit runtime-only managed pools.
+///
+/// Returns `None` under an active context, without `native_defaults`, for an explicit account
+/// without a pool, or for an explicit pool that is unknown or not automatic.
 ///
 /// # Errors
 /// Returns an error for incompatible markers, capability or ownership.

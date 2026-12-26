@@ -173,7 +173,7 @@ pub struct AuthPoolSelectionInput<'a> {
     pub primary_profile: Option<&'a str>,
     /// Declarative routing config.
     pub routing: &'a ProviderAuthPoolRouting,
-    /// Candidate profiles in config order.
+    /// Candidate profiles in fallback order.
     pub candidates: &'a [ProviderAuthCandidate],
 }
 
@@ -333,7 +333,7 @@ fn round_robin_ordered_candidates<'a>(
         .collect()
 }
 
-/// Return all non-selected candidate profiles in their fallback order.
+/// Return the names of all non-selected candidate profiles, deduplicated and sorted by name.
 #[must_use]
 pub fn remaining_candidate_profiles(
     selected_profile: Option<&str>,

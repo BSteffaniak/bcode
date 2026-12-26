@@ -92,7 +92,9 @@ pub enum EnrollmentError {
 /// Prepare an owned profile without creating files, reading secrets, or prompting.
 ///
 /// # Errors
-/// Returns an error for invalid registration/method or incompatible existing profile ownership.
+/// Returns an error for invalid registration/method, incompatible existing profile ownership,
+/// a vault that differs from the existing profile's, or a missing profile while a context is
+/// active.
 pub fn prepare(
     config: &BcodeConfig,
     runtime: &RuntimeAuthSubscriptions,

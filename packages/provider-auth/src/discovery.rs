@@ -23,6 +23,9 @@ pub enum CredentialSourceStatus {
 
 /// Discover a field's declared sources without exposing credential values.
 /// Disabled discovery returns before inspecting any source.
+///
+/// Each result pairs an index into the field's `discovery_sources` with its status. An invalid
+/// field declaration yields no results.
 #[must_use]
 pub fn discover(
     enabled: bool,
@@ -49,8 +52,11 @@ pub fn discover(
 
 /// Read exactly one explicitly selected, provider-declared source.
 ///
+/// Returns `None` when the source or its credential is absent or empty, or a JSON
+/// document does not match the declared discriminator.
+///
 /// # Errors
-/// Returns a secret-free unavailable status for invalid declarations, inaccessible
+/// Returns a secret-free unavailable status for invalid declarations or indexes, inaccessible
 /// or oversized files, escaping paths, malformed JSON, and invalid credentials.
 pub fn read_selected(
     home: &Path,

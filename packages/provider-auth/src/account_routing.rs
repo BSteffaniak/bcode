@@ -7,6 +7,8 @@ use bcode_provider_auth_models::{
 use std::collections::BTreeMap;
 
 /// Deduplicate configured and enrolled accounts without materializing credentials.
+///
+/// Each account's `provider_id` is its owning plugin ID; profiles without an owner are omitted.
 #[must_use]
 pub fn accounts(
     config: &bcode_config::BcodeConfig,

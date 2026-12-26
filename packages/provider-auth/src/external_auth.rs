@@ -484,6 +484,8 @@ impl ExternalAuthStore {
 
     /// Revoke an approval, including stale declarations, without reading any source.
     ///
+    /// Returns whether an approval was removed.
+    ///
     /// # Errors
     /// Fails closed on unavailable or damaged state.
     pub fn revoke(&self, binding_id: &str) -> Result<bool, ExternalAuthError> {
@@ -506,7 +508,8 @@ impl ExternalAuthStore {
     ///
     /// # Errors
     /// Rejects conflicting profile/pool/request selections, missing approval, declaration
-    /// drift, rejected destinations, account changes, and missing or invalid documents.
+    /// drift, rejected destinations, account changes, expired credentials, unavailable consent
+    /// state, and missing or invalid documents.
     pub fn resolve_dispatch(
         &self,
         request: DispatchResolution<'_>,

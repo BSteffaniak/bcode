@@ -131,7 +131,7 @@ pub(crate) fn provisioning_binding(
     Ok(hex::encode(sha2::Sha256::digest(bytes.as_slice())))
 }
 
-/// Caller-selected retrieval of an existing device factor.
+/// Caller-selected retrieval and, where supported, provisioning of device factors.
 ///
 /// Parameters are untrusted persisted metadata, not authorization. Implementations must verify
 /// factor ownership and backend policy before accessing secrets; no native fallback is implied.
@@ -152,6 +152,8 @@ pub trait AuthDeviceFactorSource: Send + Sync {
         ))
     }
     /// Allocate an identity without performing provisioning effects.
+    ///
+    /// Returns the source identity and operation identity, in that order.
     ///
     /// # Errors
     /// Rejects unsupported recovery. The source must durably prevent operation-ID reuse.
@@ -221,8 +223,9 @@ pub trait AuthCustodyKeySource: Send + Sync {
 /// Retained encrypted custody for one explicitly bound profile.
 ///
 /// Pools are intentionally unsupported by this single-profile service. Identities are zeroized
-/// on release; directory ownership is released with storage. Device factors fail closed and
-/// remote-factor limitations remain those of the lifecycle custody reader.
+/// on release; directory ownership is released with storage. Device factors fail closed unless
+/// a source is selected with [`Self::device_source`], and remote-factor limitations remain those
+/// of the lifecycle custody reader.
 pub struct RetainedAuthRequestCustody {
     storage: std::sync::Mutex<Box<dyn crate::custody_storage::AuthCustodyStorage>>,
     resolved: ResolvedAuthProfile,

@@ -80,8 +80,9 @@ pub struct RecipeNames {
 /// The names to record so [`resolve`] reproduces `original`.
 ///
 /// Pool routing replaces a context's auth profile with the member it prefers, which the
-/// configuration does not name; for a pool the configuration declares, the declared names are
-/// recorded instead, and routing picks the member again when they are resolved.
+/// configuration does not name; when the model profile (or default selection) declares the same
+/// pool, the declared names are recorded instead, and routing picks the member again when they
+/// are resolved.
 #[must_use]
 pub fn recipe_names(verified: &BcodeConfig, original: &ProviderRequestContext) -> RecipeNames {
     let recorded = RecipeNames {
