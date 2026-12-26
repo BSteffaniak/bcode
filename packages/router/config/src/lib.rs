@@ -15,7 +15,7 @@ use brouter_catalog_models::{
 };
 use brouter_config_models::{
     BrouterConfig, CandidateSelectorConfig, DenyRuleConfig, LlmJudgeConfig, ProviderConfig,
-    ProviderIntrospectionConfig, ProviderKind,
+    ProviderIntrospectionConfig, ProviderKind, non_empty_env,
 };
 use brouter_introspection_models::{CatalogModel, IntrospectionSnapshot, MetadataField};
 use brouter_provider_models::{ModelCapability, ModelId, ProviderId, RouteableModel};
@@ -310,19 +310,21 @@ fn ollama_base_url(host: Option<&str>) -> String {
 }
 
 fn apply_env_provider_autodetection(config: &mut BrouterConfig) {
-    if std::env::var_os("OPENROUTER_API_KEY").is_some() {
+    // An empty variable is no credential, so a provider would only fail with it.
+    let is_set = |name| non_empty_env(name).is_some();
+    if is_set("OPENROUTER_API_KEY") {
         insert_auto_provider(config, "openrouter", "openrouter");
     }
-    if std::env::var_os("OPENAI_API_KEY").is_some() {
+    if is_set("OPENAI_API_KEY") {
         insert_auto_provider(config, "openai", "openai");
     }
-    if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
+    if is_set("ANTHROPIC_API_KEY") {
         insert_auto_provider(config, "anthropic", "anthropic");
     }
-    if std::env::var_os("OLLAMA_HOST").is_some() {
+    if is_set("OLLAMA_HOST") {
         insert_auto_provider(config, "ollama", "ollama");
     }
-    if std::env::var_os("DEEPSEEK_API_KEY").is_some() {
+    if is_set("DEEPSEEK_API_KEY") {
         insert_auto_provider(config, "deepseek", "deepseek");
     }
 }

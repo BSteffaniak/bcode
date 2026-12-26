@@ -10,6 +10,7 @@ Build a `ProviderRegistry` from a loaded `BrouterConfig` with
 * `chat_completions_best_effort` gives up `response_format` if the provider has no
   equivalent, for internal requests such as those to an LLM judge.
 * `embeddings` works only with `open-ai-compatible` providers.
+* `check` tells whether a provider answers and accepts its credentials, or that it does not say.
 * `introspect` fetches live model catalog or account information, where the provider supports it.
 
 ## Provider kinds
@@ -61,8 +62,9 @@ preset if `kind` is set and the preset has another kind. `openai-codex` provider
 
 For `open-ai-compatible` and `anthropic` providers, `api_key_env` names the API key. If it is
 unset, no key is sent. Otherwise the environment variable of that name is used first. If it is not
-set and `auth_backend` is `sshenv` or unset, the key is read from the `auth_profile` sshenv
-profile, as `BROUTER_<name>` or `<name>`.
+set or empty and `auth_backend` is `sshenv` or unset, the key is read from the `auth_profile` sshenv
+profile, as `BROUTER_<name>` or `<name>`. If it is empty and there is no `auth_profile`, no key is
+sent.
 
 The sshenv vault is `auth_vault_path` if configured, otherwise `BROUTER_AUTH_VAULT`, otherwise
 `~/.local/state/brouter/auth/vault`.

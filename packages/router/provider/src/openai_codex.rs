@@ -23,7 +23,7 @@ use crate::answer::{
 };
 use crate::chat_input::{self, Part, ResponseFormat, ToolChoice};
 use crate::{
-    ProviderError, ProviderResponse, ProviderStreamResponse, RequestTimeoutScope,
+    ProviderCheck, ProviderError, ProviderResponse, ProviderStreamResponse, RequestTimeoutScope,
     apply_attribute_mappings, buffered_provider_response, byte_stream, error_stream_response,
     send_provider_request, unsupported_request,
 };
@@ -162,6 +162,41 @@ pub async fn introspect(
         account,
         warnings,
     })
+}
+
+/// Checks the credentials against the usage endpoints. Those are not documented, so
+/// only a refusal of the login counts as a failure, not an answer of another kind.
+pub async fn check(
+    http: &reqwest::Client,
+    provider_id: &ProviderId,
+    provider: &ProviderConfig,
+) -> Result<ProviderCheck, ProviderError> {
+    let auth = current_auth(http, provider, &introspection_model(provider_id)).await?;
+    let mut has_answer = false;
+    let mut is_refused = false;
+    let mut last_error = None;
+    for endpoint in codex_usage_endpoints(provider) {
+        match codex_usage_request(http, provider, &auth, &endpoint).await {
+            Ok(response) if response.status().is_success() => return Ok(ProviderCheck::Confirmed),
+            Ok(response) => {
+                has_answer = true;
+                is_refused |= response.status() == reqwest::StatusCode::UNAUTHORIZED;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if is_refused {
+        return Err(ProviderError::Auth {
+            provider_id: provider_id.to_string(),
+            message: "the ChatGPT/Codex login was refused with 401 Unauthorized".to_string(),
+        });
+    }
+    match last_error {
+        Some(error) if !has_answer => Err(error),
+        _ => Ok(ProviderCheck::Unconfirmed {
+            reason: "no usage endpoint accepted or refused the login",
+        }),
+    }
 }
 
 fn introspection_model(provider_id: &ProviderId) -> RouteableModel {

@@ -25,6 +25,9 @@ bcode_config = { workspace = true }
 brouter_api_models = { workspace = true }
 brouter_config = { workspace = true }
 brouter_config_models = { workspace = true }
+brouter_introspection_models = { workspace = true }
+brouter_provider = { workspace = true }
+brouter_provider_models = { workspace = true }
 brouter_server = { workspace = true }
 brouter_telemetry = { workspace = true }
 brouter_telemetry_models = { workspace = true }
@@ -50,6 +53,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 bmux_pty = { workspace = true }
+ssh-key = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
@@ -59,6 +63,9 @@ fail-on-warnings = [
     "brouter_api_models/fail-on-warnings",
     "brouter_config/fail-on-warnings",
     "brouter_config_models/fail-on-warnings",
+    "brouter_introspection_models/fail-on-warnings",
+    "brouter_provider/fail-on-warnings",
+    "brouter_provider_models/fail-on-warnings",
     "brouter_server/fail-on-warnings",
     "brouter_telemetry/fail-on-warnings",
     "brouter_telemetry_models/fail-on-warnings",

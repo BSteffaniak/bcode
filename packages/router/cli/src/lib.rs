@@ -18,11 +18,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use brouter_api_models::{ChatCompletionRequest, ChatMessage, MessageContent};
 use brouter_config::{
-    ConfigError, ConfigProblem, apply_default_config, expand_user_path,
+    ConfigError, ConfigProblem, apply_default_config, expand_user_path, hidden_price_warnings,
     llm_judge_config_or_default, load_config, resolve_config_path, routeable_models,
     routing_profiles, telemetry_database_path, validate_config_warnings,
 };
-use brouter_config_models::{BrouterConfig, ProviderConfig, ProviderKind};
+use brouter_config_models::BrouterConfig;
+use brouter_introspection_models::IntrospectionRequest;
+use brouter_provider::{ProviderCheck, ProviderClient, ProviderRegistry};
+use brouter_provider_models::ProviderId;
 use brouter_server::ExplainOptions;
 use brouter_telemetry::TelemetryStore;
 use brouter_telemetry_models::{RoutingEvent, RoutingEventKind, SessionSummary};
@@ -49,7 +52,7 @@ use zeroize::Zeroizing;
 /// * the configuration cannot be loaded (`serve` falls back to a default
 ///   configuration if no config file is found),
 /// * `check-config` finds a mistake or, with `--strict`, a warning,
-/// * `doctor` without `--json` finds a failing provider,
+/// * `doctor` finds a failing provider,
 /// * an `auth` login cannot obtain or store credentials,
 /// * `sessions` has no configured telemetry database, cannot read it, or does
 ///   not find the requested session or event (`timeline` succeeds for an unknown
@@ -260,19 +263,57 @@ fn check_config(path: Option<&Path>, strict: bool, json_output: bool) -> Result<
     Ok(())
 }
 
+/// Longest time that a provider has to answer a check.
+const CHECK_TIMEOUT_MS: u64 = 5_000;
+
+/// Reports the configuration and whether each provider works.
 async fn doctor(config: &BrouterConfig, json_output: bool) -> Result<()> {
-    let warnings = validate_config_warnings(config);
+    let mut warnings = validate_config_warnings(config);
     let models = routeable_models(config);
     let judge = llm_judge_config_or_default(config, &models);
+    if !json_output {
+        print_doctor_settings(config, judge.as_ref().map(|judge| judge.model.as_str()));
+        print_warnings(&warnings);
+    }
+    let (checks, price_warnings) = check_providers(config, |id, check| {
+        if !json_output {
+            match check {
+                Ok((true, message)) => println!("provider {id}: ok ({message})"),
+                Ok((false, message)) => println!("provider {id}: not confirmed ({message})"),
+                Err(error) => eprintln!("provider {id}: failed ({error})"),
+            }
+        }
+    })
+    .await;
+    for warning in price_warnings {
+        if !warnings
+            .iter()
+            .any(|known| known.setting == warning.setting)
+        {
+            if !json_output {
+                print_warnings(std::slice::from_ref(&warning));
+            }
+            warnings.push(warning);
+        }
+    }
+    let failures = checks.values().filter(|check| check.is_err()).count();
     if json_output {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "ok": warnings.is_empty(),
+                "ok": warnings.is_empty() && failures == 0,
                 "providers": config.providers.len(),
                 "models": config.models.len(),
                 "errors": [],
                 "warnings": warnings.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "provider_checks": checks.iter().map(|(id, check)| (id, match check {
+                    Ok((confirmed, message)) => serde_json::json!({
+                        "ok": true, "confirmed": confirmed, "message": message,
+                    }),
+                    Err(error) => serde_json::json!({
+                        "ok": false, "confirmed": false, "message": error,
+                    }),
+                })).collect::<BTreeMap<_, _>>(),
                 "introspection": {
                     "refresh_on_startup": config.router.metadata.refresh_on_startup,
                     "allow_stale_on_provider_error": config.router.metadata.allow_stale_on_provider_error,
@@ -292,13 +333,19 @@ async fn doctor(config: &BrouterConfig, json_output: bool) -> Result<()> {
                 })),
             }))?
         );
-        return Ok(());
     }
+    if failures > 0 {
+        bail!("doctor failed: {failures} provider checks failed");
+    }
+    Ok(())
+}
+
+fn print_doctor_settings(config: &BrouterConfig, judge: Option<&str>) {
     println!(
         "config ok: {} providers, {} models, {} warnings",
         config.providers.len(),
         config.models.len(),
-        warnings.len()
+        validate_config_warnings(config).len()
     );
     println!(
         "introspection: refresh_on_startup={}, cache_path={}",
@@ -320,80 +367,86 @@ async fn doctor(config: &BrouterConfig, json_output: bool) -> Result<()> {
         telemetry_database_path(config)
             .map_or_else(|| "<memory>".to_string(), |path| path.display().to_string())
     );
-    if let Some(judge) = &judge {
-        println!("judge: default/explicit model {}", judge.model);
+    if let Some(judge) = judge {
+        println!("judge: default/explicit model {judge}");
     } else {
         println!("judge: disabled or unavailable");
     }
     if let Some(path) = log_file_path() {
         println!("logs: {}", path.display());
     }
-    print_warnings(&warnings);
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let mut failures = 0_u32;
-    for (provider_id, provider) in &config.providers {
-        match check_provider(&client, config, provider_id, provider).await {
-            Ok(message) => println!("provider {provider_id}: ok ({message})"),
-            Err(error) => {
-                failures = failures.saturating_add(1);
-                eprintln!("provider {provider_id}: failed ({error})");
-            }
-        }
-    }
-
-    if failures > 0 {
-        bail!("doctor failed: {failures} provider checks failed");
-    }
-    Ok(())
 }
 
-async fn check_provider(
-    client: &reqwest::Client,
+/// Result of the check of one provider: whether its credentials are confirmed and what is
+/// known, or the reason for the failure.
+type CheckResult = Result<(bool, String), String>;
+
+/// Checks every provider in the way that the server uses it, and reports each result at
+/// once. Also returns which configured prices of 0 hide a price that a provider reports.
+async fn check_providers(
     config: &BrouterConfig,
-    provider_id: &str,
-    provider: &ProviderConfig,
-) -> Result<String> {
-    if provider.kind() == ProviderKind::OpenaiCodex {
-        let configured_models = config
-            .models
-            .values()
-            .filter(|model| model.provider == provider_id)
-            .count();
-        return Ok(format!(
-            "sshenv-backed ChatGPT/Codex provider configured, {configured_models} configured models"
-        ));
+    report: impl Fn(&str, &CheckResult),
+) -> (BTreeMap<String, CheckResult>, Vec<ConfigProblem>) {
+    let mut quick = config.clone();
+    for provider in quick.providers.values_mut() {
+        let timeout = provider.timeout_ms.unwrap_or(CHECK_TIMEOUT_MS);
+        provider.timeout_ms = Some(timeout.min(CHECK_TIMEOUT_MS));
     }
-    let base_url = provider.base_url.as_deref().unwrap_or(match provider.kind() {
-        ProviderKind::OpenAiCompatible => bail!("missing base_url"),
-        ProviderKind::Anthropic => "https://api.anthropic.com/v1",
-        ProviderKind::OpenaiCodex => unreachable!("openai-codex handled above"),
-    });
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let mut request = client.get(url);
-    if let Some(api_key_env) = &provider.api_key_env {
-        let api_key = std::env::var(api_key_env)?;
-        request = match provider.kind() {
-            ProviderKind::OpenAiCompatible => request.bearer_auth(api_key),
-            ProviderKind::Anthropic => request
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01"),
-            ProviderKind::OpenaiCodex => unreachable!("openai-codex handled above"),
+    let registry = ProviderRegistry::from_config(&quick);
+    let client = ProviderClient::new();
+    let mut checks = BTreeMap::new();
+    let mut snapshots = Vec::new();
+    for (id, provider) in &config.providers {
+        let provider_id = ProviderId::new(id.as_str());
+        let models = || config.models.values().filter(|model| &model.provider == id);
+        let configured_models = models().count();
+        let check = match client.check(&registry, &provider_id).await {
+            Ok(ProviderCheck::Confirmed) => Ok((
+                true,
+                format!("reachable, {configured_models} configured models"),
+            )),
+            Ok(ProviderCheck::Unconfirmed { reason }) => Ok((
+                false,
+                format!("reachable, but {reason}; {configured_models} configured models"),
+            )),
+            Err(error) => Err(error_with_causes(&error)),
         };
+        report(id, &check);
+        // The server learns the reported prices only from an introspected model list.
+        let introspection = &provider.introspection;
+        if check.is_ok()
+            && introspection.is_enabled()
+            && introspection.wants_catalog()
+            && models().any(|model| {
+                [model.input_cost_per_million, model.output_cost_per_million].contains(&Some(0.0))
+            })
+        {
+            let request = IntrospectionRequest {
+                include_catalog: true,
+                include_account: false,
+                include_limits: false,
+            };
+            // A provider without a list, which the check allows, reports no prices.
+            snapshots.extend(client.introspect(&registry, &provider_id, request).await);
+        }
+        checks.insert(id.clone(), check);
     }
-    let response = request.send().await?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("GET /models returned {status}");
+    (checks, hidden_price_warnings(config, &snapshots))
+}
+
+/// Returns an error with its causes, as an HTTP error alone does not say what went wrong.
+fn error_with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let message = cause.to_string();
+        if !text.contains(&message) {
+            text.push_str(": ");
+            text.push_str(&message);
+        }
+        source = cause.source();
     }
-    let configured_models = config
-        .models
-        .values()
-        .filter(|model| model.provider == provider_id)
-        .count();
-    Ok(format!("reachable, {configured_models} configured models"))
+    text
 }
 
 async fn sessions(config: &BrouterConfig, command: SessionsCommand) -> Result<()> {
@@ -1696,17 +1749,20 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
-    /// Validates config and checks provider reachability.
+    /// Validates config and checks that each provider answers and accepts its credentials.
     ///
-    /// `openai-codex` providers are not contacted, and API keys are read only from
-    /// environment variables, not the auth vault.
+    /// Credentials come from the environment or the auth vault, as for requests. An expiring
+    /// ChatGPT/Codex token is refreshed and stored. The exit status is not zero if a provider
+    /// fails; one that does not tell whether it accepts the credentials is not a failure.
     Doctor {
         /// Path to the brouter TOML config.
         ///
         /// Without it, brouter looks for one. A file that does not exist is an error.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Emit machine-readable JSON diagnostics, without checking provider reachability.
+        /// Emit machine-readable JSON diagnostics.
+        ///
+        /// The checks and the exit status are the same. The results are in `provider_checks`.
         #[arg(long)]
         json: bool,
     },

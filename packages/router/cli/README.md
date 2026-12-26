@@ -14,11 +14,14 @@ The binary is named `brouter`. Run it from the workspace with
   errors and warnings that `serve` reports at the start. `--strict` fails on
   warnings too.
 - `doctor [--config <path>] [--json]`: validate the config and check that each
-  provider's `/models` endpoint is reachable. `--json` skips the reachability
-  checks. The checks read API keys from environment variables only, not from the
-  auth vault, and `openai-codex` providers are not contacted. Currently, every
-  `open-ai-compatible` provider is reported as `failed (missing base_url)`, even
-  when `base_url` is set, so `doctor` without `--json` fails for such configs.
+  provider answers and accepts its credentials, which come from the environment or
+  the auth vault as for requests. This lists the models of a provider, with and
+  without the credentials, and asks for the account at OpenRouter and for the usage
+  at `openai-codex`, where an expiring token is refreshed and stored. It fails and
+  names the reason if a provider fails. `not confirmed` means that the provider does
+  not tell whether it accepts the credentials, as with a public model list or none;
+  that is no failure. `--json` does the same checks and has the results in
+  `provider_checks`, with `ok`, `confirmed` and `message`.
 - `print-example-config`: print an example config.
 - `route <prompt> [--config <path>] [--objective <name>] [--profile <name>]
   [--first-message=false] [--judge]`: print as JSON how a server just started with

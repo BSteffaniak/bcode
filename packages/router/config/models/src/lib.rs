@@ -829,8 +829,9 @@ pub struct ProviderConfig {
     /// API root URL. Required for OpenAI-compatible providers; `openai-codex` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    /// Environment variable holding the API key. If it is not set, the key is looked up under
-    /// this name in the `sshenv` auth profile. `openai-codex` ignores it.
+    /// Environment variable holding the API key. If it is not set or empty, the key is looked up
+    /// under this name in the `sshenv` auth profile. If it is empty and there is no profile,
+    /// requests are sent without a key. `openai-codex` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     /// HTTP request timeout. For streamed chat responses it limits only the wait for the
@@ -1085,6 +1086,16 @@ impl AttributeRequestMapping {
                 .or_insert_with(|| value.clone());
         }
     }
+}
+
+/// Returns an environment variable that a setting names, if it holds something.
+///
+/// An empty or blank value counts as unset, as does one that is not valid Unicode.
+#[must_use]
+pub fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 /// Supported provider kinds.

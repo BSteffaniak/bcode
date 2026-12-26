@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use brouter_api_models::{ChatCompletionRequest, EmbeddingsRequest, ReasoningEffort};
 use brouter_catalog_models::{MetadataProvenance, MetadataSource};
-use brouter_config_models::{BrouterConfig, ProviderConfig, ProviderKind};
+use brouter_config_models::{BrouterConfig, ProviderConfig, ProviderKind, non_empty_env};
 use brouter_introspection_models::{
     AccountSnapshot, AccountStatus, CatalogModel, IntrospectionRequest, IntrospectionSnapshot,
     IntrospectionWarning, MetadataField, ModelCatalogSnapshot, ModelMetadataFields, ResourceKind,
@@ -72,9 +72,16 @@ impl ProviderRegistry {
     }
 }
 
+/// Result of a successful [`ProviderClient::check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthHeader {
-    Bearer,
+pub enum ProviderCheck {
+    /// The provider accepted the credentials, or answered if none are configured.
+    Confirmed,
+    /// Nothing is known to be wrong, but no answer says whether requests work.
+    Unconfirmed {
+        /// Why not, as a clause about the provider.
+        reason: &'static str,
+    },
 }
 
 /// Client used to forward requests to upstream providers.
@@ -144,6 +151,40 @@ impl ProviderClient {
             }
             ProviderKind::OpenaiCodex => {
                 openai_codex::introspect(&self.http, provider_id, provider, request).await
+            }
+        }
+    }
+
+    /// Checks that a provider can be reached and accepts its credentials.
+    ///
+    /// The credentials are found in the same way as for a request. OpenAI-compatible and
+    /// Anthropic providers are asked for their models, with the credentials and then
+    /// without, as the list proves nothing if it is public. `OpenRouter` is asked for the
+    /// account instead. `OpenAI` Codex is asked for the usage; an expiring access token is
+    /// refreshed. A provider without such an endpoint is [`ProviderCheck::Unconfirmed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider is missing, required configuration is
+    /// missing, credentials are unavailable or refused, or the provider cannot be
+    /// reached, fails or does not answer like an API.
+    pub async fn check(
+        &self,
+        registry: &ProviderRegistry,
+        provider_id: &ProviderId,
+    ) -> Result<ProviderCheck, ProviderError> {
+        let provider =
+            registry
+                .provider(provider_id)
+                .ok_or_else(|| ProviderError::UnknownProvider {
+                    provider_id: provider_id.to_string(),
+                })?;
+        match provider.kind() {
+            ProviderKind::OpenAiCompatible | ProviderKind::Anthropic => {
+                self.check_api(provider_id, provider).await
+            }
+            ProviderKind::OpenaiCodex => {
+                openai_codex::check(&self.http, provider_id, provider).await
             }
         }
     }
@@ -342,13 +383,7 @@ impl ProviderClient {
         provider: &ProviderConfig,
         request: IntrospectionRequest,
     ) -> Result<IntrospectionSnapshot, ProviderError> {
-        let base_url =
-            provider
-                .base_url
-                .as_deref()
-                .ok_or_else(|| ProviderError::MissingBaseUrl {
-                    provider_id: provider_id.to_string(),
-                })?;
+        let base_url = base_url(provider_id, provider)?;
         let catalog_url = format!("{}/models", base_url.trim_end_matches('/'));
         let catalog = if request.include_catalog {
             Some(
@@ -390,9 +425,7 @@ impl ProviderClient {
         provider: &ProviderConfig,
         url: &str,
     ) -> Result<ModelCatalogSnapshot, ProviderError> {
-        let value = self
-            .get_provider_json(provider_id, provider, url, AuthHeader::Bearer)
-            .await?;
+        let value = self.get_provider_json(provider_id, provider, url).await?;
         Ok(openai_compatible_catalog(&value))
     }
 
@@ -403,9 +436,7 @@ impl ProviderClient {
         base_url: &str,
     ) -> Result<AccountSnapshot, ProviderError> {
         let url = format!("{}/auth/key", base_url.trim_end_matches('/'));
-        let value = self
-            .get_provider_json(provider_id, provider, &url, AuthHeader::Bearer)
-            .await?;
+        let value = self.get_provider_json(provider_id, provider, &url).await?;
         Ok(openrouter_account_snapshot(provider_id, &value))
     }
 
@@ -414,33 +445,87 @@ impl ProviderClient {
         provider_id: &ProviderId,
         provider: &ProviderConfig,
         url: &str,
-        auth_header: AuthHeader,
     ) -> Result<Value, ProviderError> {
+        let api_key = api_key(provider_id, provider)?;
+        let response = self.get(provider, url, api_key.as_deref()).await?;
+        json_answer(provider_id, url, response).await
+    }
+
+    /// Sends a request for information, with the API key as this kind of provider reads it.
+    async fn get(
+        &self,
+        provider: &ProviderConfig,
+        url: &str,
+        api_key: Option<&str>,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let is_anthropic = provider.kind() == ProviderKind::Anthropic;
         let mut builder = self.http.get(url);
         if let Some(timeout) = provider_timeout(provider) {
             builder = builder.timeout(timeout);
         }
-        if let Some(api_key_env) = &provider.api_key_env {
-            let api_key = resolve_api_key_from_provider(provider, api_key_env).map_err(|e| {
-                ProviderError::Auth {
-                    provider_id: provider_id.to_string(),
-                    message: e,
-                }
-            })?;
-            builder = match auth_header {
-                AuthHeader::Bearer => builder.bearer_auth(api_key),
+        if is_anthropic {
+            builder = builder.header("anthropic-version", "2023-06-01");
+        }
+        if let Some(api_key) = api_key {
+            builder = if is_anthropic {
+                builder.header("x-api-key", api_key)
+            } else {
+                builder.bearer_auth(api_key)
             };
         }
-        let response = builder.send().await?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            return Err(ProviderError::Introspection {
-                provider_id: provider_id.to_string(),
-                message: format!("GET {url} returned {status}: {body}"),
+        Ok(builder.send().await?)
+    }
+
+    /// Checks a provider with an API key by its model list. As such a list can be public,
+    /// an answer alone does not mean that the key was accepted.
+    async fn check_api(
+        &self,
+        provider_id: &ProviderId,
+        provider: &ProviderConfig,
+    ) -> Result<ProviderCheck, ProviderError> {
+        let base_url = base_url(provider_id, provider)?;
+        let api_key = api_key(provider_id, provider)?;
+        let url = format!("{}/models", base_url.trim_end_matches('/'));
+        let response = self.get(provider, &url, api_key.as_deref()).await?;
+        // Not every provider has a list, and one whose introspection is off need not.
+        let can_lack_list = is_unsupported(response.status())
+            || provider.introspection.disabled && !is_refusal(response.status());
+        let has_list = match json_answer(provider_id, &url, response).await {
+            Ok(_) => true,
+            Err(_) if can_lack_list => false,
+            Err(error) => return Err(error),
+        };
+
+        if provider.kind() == ProviderKind::OpenAiCompatible && is_openrouter_address(base_url) {
+            let url = format!("{}/auth/key", base_url.trim_end_matches('/'));
+            let response = self.get(provider, &url, api_key.as_deref()).await?;
+            if !is_unsupported(response.status()) {
+                json_answer(provider_id, &url, response).await?;
+                return Ok(ProviderCheck::Confirmed);
+            }
+        }
+        if !has_list {
+            return Ok(ProviderCheck::Unconfirmed {
+                reason: "it has no usable model list",
             });
         }
-        Ok(serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body)))
+        let anonymous_url = without_user(&url);
+        if api_key.is_none() && anonymous_url == url {
+            let reason = if provider.api_key_env.is_some() {
+                "no key is sent, as the variable that api_key_env names is empty"
+            } else if provider.auth_profile.is_some() {
+                "no key is sent, as api_key_env does not name the one in auth_profile"
+            } else {
+                return Ok(ProviderCheck::Confirmed);
+            };
+            return Ok(ProviderCheck::Unconfirmed { reason });
+        }
+        let reason = match self.get(provider, &anonymous_url, None).await {
+            Ok(response) if response.status().is_success() => "its model list is public",
+            Ok(response) if is_refusal(response.status()) => return Ok(ProviderCheck::Confirmed),
+            _ => "it is unclear whether its model list is public",
+        };
+        Ok(ProviderCheck::Unconfirmed { reason })
     }
 
     async fn anthropic_introspection(
@@ -449,40 +534,12 @@ impl ProviderClient {
         provider: &ProviderConfig,
         request: IntrospectionRequest,
     ) -> Result<IntrospectionSnapshot, ProviderError> {
-        let base_url = provider
-            .base_url
-            .as_deref()
-            .unwrap_or("https://api.anthropic.com/v1");
+        let base_url = base_url(provider_id, provider)?;
         let url = format!("{}/models", base_url.trim_end_matches('/'));
         if !request.include_catalog {
             return Ok(empty_introspection_snapshot(provider_id, &url));
         }
-        let mut builder = self
-            .http
-            .get(&url)
-            .header("anthropic-version", "2023-06-01");
-        if let Some(timeout) = provider_timeout(provider) {
-            builder = builder.timeout(timeout);
-        }
-        if let Some(api_key_env) = &provider.api_key_env {
-            let api_key = resolve_api_key_from_provider(provider, api_key_env).map_err(|e| {
-                ProviderError::Auth {
-                    provider_id: provider_id.to_string(),
-                    message: e,
-                }
-            })?;
-            builder = builder.header("x-api-key", api_key);
-        }
-        let response = builder.send().await?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            return Err(ProviderError::Introspection {
-                provider_id: provider_id.to_string(),
-                message: format!("GET /models returned {status}: {body}"),
-            });
-        }
-        let value = serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body));
+        let value = self.get_provider_json(provider_id, provider, &url).await?;
         Ok(IntrospectionSnapshot {
             provider: provider_id.clone(),
             fetched_at_ms: unix_millis(),
@@ -533,13 +590,7 @@ impl ProviderClient {
             .post(url)
             .header("anthropic-version", "2023-06-01")
             .json(&body);
-        if let Some(api_key_env) = &provider.api_key_env {
-            let api_key = resolve_api_key_from_provider(provider, api_key_env).map_err(|e| {
-                ProviderError::Auth {
-                    provider_id: model.provider.to_string(),
-                    message: e,
-                }
-            })?;
+        if let Some(api_key) = api_key(&model.provider, provider)? {
             request_builder = request_builder.header("x-api-key", api_key);
         }
         send_provider_request(request_builder, provider, timeout_scope).await
@@ -578,13 +629,7 @@ impl ProviderClient {
 
         let timer = Instant::now();
         let mut request_builder = self.http.post(url).json(&upstream_request);
-        if let Some(api_key_env) = &provider.api_key_env {
-            let api_key = resolve_api_key_from_provider(provider, api_key_env).map_err(|e| {
-                ProviderError::Auth {
-                    provider_id: model.provider.to_string(),
-                    message: e,
-                }
-            })?;
+        if let Some(api_key) = api_key(&model.provider, provider)? {
             request_builder = request_builder.bearer_auth(api_key);
         }
 
@@ -635,18 +680,97 @@ impl ProviderClient {
         if let Some(timeout) = provider_timeout(provider) {
             request_builder = request_builder.timeout(timeout);
         }
-        if let Some(api_key_env) = &provider.api_key_env {
-            let api_key = resolve_api_key_from_provider(provider, api_key_env).map_err(|e| {
-                ProviderError::Auth {
-                    provider_id: model.provider.to_string(),
-                    message: e,
-                }
-            })?;
+        if let Some(api_key) = api_key(&model.provider, provider)? {
             request_builder = request_builder.bearer_auth(api_key);
         }
 
         Ok(request_builder.send().await?)
     }
+}
+
+/// Returns the API root of a provider that has one.
+fn base_url<'a>(
+    provider_id: &ProviderId,
+    provider: &'a ProviderConfig,
+) -> Result<&'a str, ProviderError> {
+    match (&provider.base_url, provider.kind()) {
+        (Some(base_url), _) => Ok(base_url),
+        (None, ProviderKind::Anthropic) => Ok("https://api.anthropic.com/v1"),
+        (None, _) => Err(ProviderError::MissingBaseUrl {
+            provider_id: provider_id.to_string(),
+        }),
+    }
+}
+
+/// Reads an answer to introspection. A web page, for example, means that the address
+/// is not that of an API.
+///
+/// Error bodies may echo submitted credentials, so they are not shown.
+async fn json_answer(
+    provider_id: &ProviderId,
+    url: &str,
+    response: reqwest::Response,
+) -> Result<Value, ProviderError> {
+    let error = |problem: String| ProviderError::Introspection {
+        provider_id: provider_id.to_string(),
+        message: format!("GET {} {problem}", public_url(url)),
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return Err(error(format!("returned {status}")));
+    }
+    serde_json::from_str(&response.text().await?)
+        .map_err(|_| error("did not return JSON".to_string()))
+}
+
+/// Returns whether a provider refuses the credentials, or a request without them.
+const fn is_refusal(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 401 | 403)
+}
+
+/// Returns whether a provider does not have the endpoint that was asked.
+const fn is_unsupported(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 404 | 405 | 501)
+}
+
+/// Removes from a URL what can hold credentials.
+fn hide_credentials(url: &mut reqwest::Url) {
+    remove_user(url);
+    url.set_query(None);
+    url.set_fragment(None);
+}
+
+fn remove_user(url: &mut reqwest::Url) {
+    // This fails only for a URL without a host, which has no user either.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+}
+
+/// Returns a URL that can be shown.
+fn public_url(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(
+        |_| "the configured address".to_string(),
+        |mut url| {
+            hide_credentials(&mut url);
+            url.to_string()
+        },
+    )
+}
+
+/// Returns a URL without its user and password, or as it is if it has none.
+fn without_user(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            remove_user(&mut parsed);
+            parsed.to_string()
+        }
+        _ => url.to_string(),
+    }
+}
+
+fn is_openrouter_address(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .is_ok_and(|url| url.host_str().is_some_and(|host| host == "openrouter.ai"))
 }
 
 fn anthropic_request_body(
@@ -1025,7 +1149,7 @@ pub(crate) async fn send_provider_request(
     tokio::time::timeout(timeout, builder.send())
         .await
         .map_err(|_| timeout_error(timeout))?
-        .map_err(ProviderError::Http)
+        .map_err(ProviderError::from)
 }
 
 fn timeout_error(timeout: Duration) -> ProviderError {
@@ -1071,7 +1195,8 @@ pub enum ProviderError {
     /// both, for example `anthropic embeddings`.
     #[error("provider {provider_id} kind {kind} is not implemented yet")]
     UnsupportedProviderKind { provider_id: String, kind: String },
-    /// An upstream catalog or account request returned a non-success status.
+    /// An upstream catalog or account request returned a non-success status or
+    /// no JSON.
     #[error("provider {provider_id} introspection failed: {message}")]
     Introspection {
         provider_id: String,
@@ -1104,8 +1229,18 @@ pub enum ProviderError {
     /// reported as [`ProviderError::Http`].
     #[error("upstream HTTP request timed out after {timeout_ms} ms")]
     Timeout { timeout_ms: u64 },
+    /// The URL in the error has no user, password or query, which can hold credentials.
     #[error("upstream HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
+}
+
+impl From<reqwest::Error> for ProviderError {
+    fn from(mut error: reqwest::Error) -> Self {
+        if let Some(url) = error.url_mut() {
+            hide_credentials(url);
+        }
+        Self::Http(error)
+    }
 }
 
 impl ProviderError {
@@ -1206,7 +1341,21 @@ pub(crate) async fn error_stream_response(
 }
 
 pub(crate) fn byte_stream(response: reqwest::Response) -> ByteStream {
-    response.bytes_stream().map_err(ProviderError::Http).boxed()
+    response.bytes_stream().map_err(ProviderError::from).boxed()
+}
+
+/// Returns the API key to send to a provider, if it gets one.
+fn api_key(
+    provider_id: &ProviderId,
+    provider: &ProviderConfig,
+) -> Result<Option<String>, ProviderError> {
+    let Some(env_var) = &provider.api_key_env else {
+        return Ok(None);
+    };
+    resolve_api_key_from_provider(provider, env_var).map_err(|message| ProviderError::Auth {
+        provider_id: provider_id.to_string(),
+        message,
+    })
 }
 
 /// Resolves an API key from the provider configuration.
@@ -1214,16 +1363,19 @@ pub(crate) fn byte_stream(response: reqwest::Response) -> ByteStream {
 fn resolve_api_key_from_provider(
     provider: &ProviderConfig,
     env_var: &str,
-) -> Result<String, String> {
-    // First try environment variable.
-    if let Ok(api_key) = std::env::var(env_var) {
-        return Ok(api_key);
+) -> Result<Option<String>, String> {
+    if let Some(api_key) = non_empty_env(env_var) {
+        return Ok(Some(api_key));
+    }
+    // A variable that is set to nothing says that the provider needs no key.
+    if provider.auth_profile.is_none() && std::env::var(env_var).is_ok() {
+        return Ok(None);
     }
 
     // Fall back to sshenv vault if auth_backend is "sshenv".
     if provider.auth_backend.as_deref().unwrap_or("sshenv") == "sshenv" {
         let profile = provider.auth_profile.as_ref().ok_or_else(|| {
-            "provider has sshenv auth_backend but no auth_profile set".to_string()
+            format!("environment variable {env_var} is not set, and there is no auth_profile")
         })?;
         let vault = provider
             .auth_vault_path
@@ -1243,10 +1395,10 @@ fn resolve_api_key_from_provider(
         // Try with BROUTER_ prefix first, then without.
         let prefixed_key = format!("BROUTER_{env_var}");
         if let Some(value) = values.get(&prefixed_key) {
-            return Ok(value.to_string());
+            return Ok(Some(value.to_string()));
         }
         if let Some(value) = values.get(env_var) {
-            return Ok(value.to_string());
+            return Ok(Some(value.to_string()));
         }
 
         return Err(format!(
@@ -1255,7 +1407,7 @@ fn resolve_api_key_from_provider(
     }
 
     Err(format!(
-        "environment variable {env_var} is not set and no sshenv fallback configured"
+        "environment variable {env_var} is not set or empty, and no sshenv fallback is configured"
     ))
 }
 

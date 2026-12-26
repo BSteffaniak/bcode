@@ -4,6 +4,8 @@
 
 //! Tests of the `brouter` binary. They use no network beyond the local host.
 
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -158,10 +160,378 @@ fn a_named_config_that_does_not_exist_is_an_error() {
     assert!(unset.status.success(), "{}", text(&unset.stderr));
 }
 
+/// Starts a provider that lists its models only with the right key. The first part of a
+/// path can ask for another answer. A refusal echoes the key.
+fn provider_with_key(key: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port should be free");
+    let address = listener.local_addr().expect("listener has an address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                request.push(byte[0]);
+            }
+            let request = text(&request).to_lowercase();
+            // As a proxy, it gets the address of the provider too.
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            let path = path
+                .strip_prefix("http://openrouter.ai/api")
+                .unwrap_or(path);
+            let sent_key = request
+                .lines()
+                .find(|line| line.starts_with("authorization: "))
+                .unwrap_or_default();
+            let models = r#"{"data":[{"id":"paid","pricing":{"prompt":"0.000001"}}]}"#;
+            let is_known = [
+                format!("authorization: bearer {key}\r\n"),
+                format!("x-api-key: {key}\r\n"),
+            ]
+            .iter()
+            .any(|header| request.contains(header));
+            let (status, body) = match path.split('/').nth(1).unwrap_or_default() {
+                "page" => ("200 OK", "<html>"),
+                "missing" => ("404 Not Found", "{}"),
+                "broken" => ("500 Internal Server Error", "{}"),
+                _ if is_known => ("200 OK", models),
+                "public" => ("200 OK", models),
+                _ if path == "/v1/models" && request.contains("host: openrouter.ai") => {
+                    ("200 OK", models)
+                }
+                _ => ("401 Unauthorized", sent_key),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    format!("http://{address}")
+}
+
+/// Stores credentials in the default vault of a home directory.
+fn store_credentials(home: &Home, profile: &str, name: &str, value: &str) {
+    let ssh = home.path(".ssh");
+    let key_path = ssh.join("id_ed25519");
+    let vault = home.path(".local/state/brouter/auth/vault");
+    let store = sshenv_vault::SshenvStore::new(
+        sshenv_vault::SshenvStoreConfig::new(&vault).with_private_key_paths(vec![key_path.clone()]),
+    );
+    if !vault.exists() {
+        let key = ssh_key::PrivateKey::random(
+            &mut ssh_key::rand_core::OsRng,
+            ssh_key::Algorithm::Ed25519,
+        )
+        .expect("a key should be generated");
+        let public_key = key.public_key().to_openssh().expect("the key is valid");
+        std::fs::create_dir_all(&ssh).expect("the directory should be created");
+        key.write_openssh_file(&key_path, ssh_key::LineEnding::LF)
+            .expect("the key should be written");
+        std::fs::write(ssh.join("id_ed25519.pub"), &public_key).expect("the key should be written");
+        store.init(&public_key).expect("the vault should be made");
+    }
+    store
+        .set_secret(profile, name, value.to_string().into())
+        .expect("the credentials should be stored");
+}
+
+#[test]
+fn doctor_passes_for_working_providers_of_each_kind() {
+    let url = provider_with_key("right-key");
+    let home = Home::new(&format!(
+        r#"
+        [providers.compatible_env]
+        base_url = "{url}/v1"
+        api_key_env = "TEST_KEY"
+        [providers.anthropic_env]
+        kind = "anthropic"
+        base_url = "{url}/v1"
+        api_key_env = "TEST_KEY"
+        [providers.compatible_vault]
+        base_url = "{url}/v1"
+        api_key_env = "VAULT_KEY"
+        auth_profile = "keys"
+        [providers.anthropic_vault]
+        kind = "anthropic"
+        base_url = "{url}/v1"
+        api_key_env = "VAULT_KEY"
+        auth_profile = "keys"
+        [providers.openai]
+        kind = "openai-codex"
+        auth_profile = "codex"
+        introspection = {{ usage_endpoints = ["{url}/usage"] }}
+        "#
+    ));
+    store_credentials(&home, "keys", "VAULT_KEY", "right-key");
+    store_credentials(
+        &home,
+        "codex",
+        "BROUTER_OPENAI_CODEX_ACCESS_TOKEN",
+        "right-key",
+    );
+    let doctor = |arguments: &[&str]| {
+        home.command(&[&["doctor"], arguments].concat())
+            .env("TEST_KEY", "right-key")
+            .output()
+            .expect("brouter should run")
+    };
+
+    let output = doctor(&[]);
+    let shown = text(&output.stdout) + &text(&output.stderr);
+    assert!(output.status.success(), "{shown}");
+    assert_eq!(shown.matches(": ok (reachable").count(), 5, "{shown}");
+
+    let report: Value =
+        serde_json::from_slice(&doctor(&["--json"]).stdout).expect("output should be JSON");
+    assert_eq!(report["ok"], true, "{report}");
+    let check = &report["provider_checks"]["openai"];
+    assert!(
+        check["ok"] == true && check["confirmed"] == true,
+        "{report}"
+    );
+}
+
+/// Runs `doctor --json` with a right and a wrong key and returns its success and report.
+fn doctor_report(home: &Home, proxy: &str) -> (bool, Value) {
+    let output = home
+        .command(&["doctor", "--json"])
+        .env("RIGHT_KEY", "right-key")
+        .env("WRONG_KEY", "wrong-key")
+        .env("EMPTY_KEY", "")
+        .env("OPENAI_API_KEY", "")
+        .env("http_proxy", proxy)
+        .output()
+        .expect("brouter should run");
+    let report = serde_json::from_slice(&output.stdout).expect("output should be JSON");
+    (output.status.success(), report)
+}
+
+#[test]
+fn doctor_does_not_claim_what_it_cannot_confirm() {
+    let url = provider_with_key("right-key");
+    let home = Home::new(&format!(
+        r#"
+        [providers.public_compatible]
+        base_url = "{url}/public"
+        api_key_env = "WRONG_KEY"
+        [providers.public_anthropic]
+        kind = "anthropic"
+        base_url = "{url}/public"
+        api_key_env = "WRONG_KEY"
+        [providers.unused_profile]
+        base_url = "{url}/public"
+        auth_profile = "keys"
+        [providers.no_list]
+        base_url = "{url}/missing"
+        api_key_env = "RIGHT_KEY"
+        [providers.openrouter_like]
+        base_url = "{url}/missing"
+        api_key_env = "RIGHT_KEY"
+        [providers.not_introspected]
+        base_url = "{url}/broken"
+        introspection = {{ disabled = true }}
+        [providers.codex_missing]
+        kind = "openai-codex"
+        auth_profile = "codex"
+        introspection = {{ usage_endpoints = ["{url}/missing", "{url}/broken"] }}
+        [providers.codex_half_reachable]
+        kind = "openai-codex"
+        auth_profile = "codex"
+        introspection = {{ usage_endpoints = ["http://127.0.0.1:1/usage", "{url}/broken"] }}
+        "#
+    ));
+    store_credentials(&home, "codex", "BROUTER_OPENAI_CODEX_ACCESS_TOKEN", "old");
+    let (is_success, report) = doctor_report(&home, "");
+    assert!(is_success, "{report}");
+    for (provider, reason) in [
+        ("public_compatible", "list is public"),
+        ("public_anthropic", "list is public"),
+        ("unused_profile", "no key is sent"),
+        ("no_list", "no usable model list"),
+        ("openrouter_like", "no usable model list"),
+        ("not_introspected", "no usable model list"),
+        ("codex_missing", "no usage endpoint"),
+        ("codex_half_reachable", "no usage endpoint"),
+    ] {
+        let check = &report["provider_checks"][provider];
+        assert_eq!(check["ok"], true, "{provider}: {check}");
+        assert_eq!(check["confirmed"], false, "{provider}: {check}");
+        let message = check["message"].as_str().unwrap_or_default();
+        assert!(message.contains(reason), "{provider}: {message}");
+    }
+    let shown = text(&home.run(&["doctor"]).stdout);
+    assert!(shown.contains("unused_profile: not confirmed"), "{shown}");
+}
+
+#[test]
+fn doctor_asks_openrouter_for_the_account() {
+    let url = provider_with_key("right-key");
+    for (key, is_right) in [("RIGHT_KEY", true), ("WRONG_KEY", false)] {
+        let home = Home::new(&format!(
+            "[providers.any]\nbase_url = \"http://openrouter.ai/api/v1\"\napi_key_env = \"{key}\""
+        ));
+        let (is_success, report) = doctor_report(&home, &url);
+        assert_eq!(is_success, is_right, "{report}");
+        let check = &report["provider_checks"]["any"];
+        assert_eq!(check["confirmed"], is_right, "{report}");
+        let message = check["message"].as_str().unwrap_or_default();
+        assert_eq!(message.contains("/auth/key returned 401"), !is_right);
+    }
+}
+
+#[test]
+fn doctor_shows_no_secrets() {
+    let url = provider_with_key("right-key");
+    let host = url.trim_start_matches("http://");
+    let home = Home::new(&format!(
+        r#"
+        [providers.echo]
+        base_url = "{url}/v1"
+        api_key_env = "WRONG_KEY"
+        [providers.password]
+        base_url = "http://user:hunter2@{host}/v1"
+        [providers.page]
+        base_url = "http://user:hunter2@{host}/page"
+        [providers.unreachable]
+        base_url = "http://user:hunter2@127.0.0.1:1/v1"
+        [providers.codex]
+        kind = "openai-codex"
+        auth_profile = "codex"
+        introspection = {{ usage_endpoints = ["http://127.0.0.1:1/usage?token=hunter2"] }}
+        "#
+    ));
+    store_credentials(&home, "codex", "BROUTER_OPENAI_CODEX_ACCESS_TOKEN", "old");
+    let (is_success, report) = doctor_report(&home, "");
+    assert!(!is_success);
+    let checks = report["provider_checks"].as_object().expect("an object");
+    assert!(checks.values().all(|check| check["ok"] == false));
+    let shown = report.to_string();
+    for secret in ["wrong-key", "hunter2", "user:"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    assert!(shown.contains("/v1/models returned 401"), "{shown}");
+}
+
+/// An empty variable is no key, but some providers need none.
+#[test]
+fn an_empty_key_is_the_same_everywhere() {
+    let url = provider_with_key("right-key");
+    let home = Home::new(&format!(
+        "[providers.box]\nbase_url = \"{url}/public\"\napi_key_env = \"EMPTY_KEY\""
+    ));
+    let (is_success, report) = doctor_report(&home, "");
+    assert!(is_success, "{report}");
+    let check = &report["provider_checks"]["box"];
+    assert_eq!(check["confirmed"], false, "{check}");
+    let message = check["message"].as_str().unwrap_or_default();
+    assert!(message.contains("no key is sent"), "{message}");
+    // OPENAI_API_KEY is empty too, which adds no provider.
+    assert_eq!(report["providers"], 1, "{report}");
+    let warnings = report["warnings"].to_string();
+    assert!(warnings.contains("EMPTY_KEY, which is not set or empty"));
+}
+
+const ZERO_PRICE: &str = r#"
+    [models.paid]
+    provider = "box"
+    model = "paid"
+    context_window = 1000
+    input_cost_per_million = 0.0
+    capabilities = ["embeddings"]
+"#;
+
+#[test]
+fn doctor_warns_of_a_zero_that_hides_a_reported_price() {
+    let url = provider_with_key("right-key");
+    let home = Home::new(&format!(
+        "[providers.box]\nbase_url = \"{url}/public\"\nintrospection = {{ enabled = true }}\n{ZERO_PRICE}"
+    ));
+    let output = home.run(&["doctor"]);
+    let shown = text(&output.stderr);
+    let warning = "models.paid.input_cost_per_million is 0 and replaces the price of 1 ";
+    assert!(
+        output.status.success() && shown.contains(warning),
+        "{shown}"
+    );
+    let (_, report) = doctor_report(&home, "");
+    assert!(report["warnings"].to_string().contains(warning), "{report}");
+}
+
+#[test]
+fn doctor_names_the_reason_of_a_failure() {
+    let url = provider_with_key("right-key");
+    let home = Home::new(&format!(
+        r#"
+        [providers.wrong_key]
+        base_url = "{url}/v1"
+        api_key_env = "WRONG_KEY"
+        [providers.no_key]
+        base_url = "{url}/v1"
+        api_key_env = "UNSET_KEY"
+        [providers.no_profile]
+        base_url = "{url}/v1"
+        api_key_env = "UNSET_KEY"
+        auth_profile = "absent"
+        [providers.no_url]
+        kind = "open-ai-compatible"
+        [providers.no_api]
+        base_url = "{url}/page"
+        [providers.unreachable]
+        base_url = "http://127.0.0.1:1/v1"
+        [providers.codex_login]
+        kind = "openai-codex"
+        auth_profile = "codex"
+        introspection = {{ usage_endpoints = ["{url}/usage"] }}
+        [providers.codex_mixed]
+        kind = "openai-codex"
+        auth_profile = "codex"
+        introspection = {{ usage_endpoints = ["{url}/usage", "{url}/missing"] }}
+        [providers.codex_unreachable]
+        kind = "openai-codex"
+        auth_profile = "codex"
+        introspection = {{ usage_endpoints = ["http://127.0.0.1:1/usage"] }}
+        [providers.codex_none]
+        kind = "openai-codex"
+        "#
+    ));
+    store_credentials(
+        &home,
+        "codex",
+        "BROUTER_OPENAI_CODEX_ACCESS_TOKEN",
+        "old-token",
+    );
+    let output = home
+        .command(&["doctor", "--json"])
+        .env("WRONG_KEY", "wrong")
+        .output()
+        .expect("brouter should run");
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).expect("output should be JSON");
+    assert_eq!(report["ok"], false);
+    for (provider, reason) in [
+        ("wrong_key", "401"),
+        ("no_key", "UNSET_KEY is not set"),
+        ("no_profile", "profile absent was not found"),
+        ("no_url", "requires base_url"),
+        ("no_api", "did not return JSON"),
+        ("unreachable", "refused"),
+        ("codex_login", "401"),
+        ("codex_mixed", "401"),
+        ("codex_unreachable", "refused"),
+        ("codex_none", "requires auth_profile"),
+    ] {
+        let check = &report["provider_checks"][provider];
+        assert_eq!(check["ok"], false, "{provider}");
+        let message = check["message"].as_str().unwrap_or_default();
+        assert!(message.contains(reason), "{provider}: {message}");
+    }
+}
+
 #[cfg(unix)]
 mod unix {
-    use std::io::{Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::process::{Child, Stdio};
     use std::time::{Duration, Instant};
 
@@ -233,6 +603,37 @@ mod unix {
         assert!(home.path("telemetry.db").exists());
         let sessions = home.run(&["sessions", "list"]);
         assert!(text(&sessions.stdout).contains("my-session"));
+    }
+
+    #[test]
+    fn the_server_warns_of_a_zero_that_hides_a_reported_price() {
+        let url = provider_with_key("right-key");
+        // The price is reported at the start or only by a later refresh.
+        for metadata in [
+            "refresh_interval_ms = 0",
+            "refresh_on_startup = false\nrefresh_interval_ms = 50",
+        ] {
+            let home = Home::new(&format!(
+                "[telemetry]\ndisabled = true\n[router.metadata]\n{metadata}\n\
+                 [providers.box]\nbase_url = \"{url}/public\"\n\
+                 introspection = {{ enabled = true }}\n{ZERO_PRICE}"
+            ));
+            let _server = Server(
+                home.command(&["serve", "--port", "0"])
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("brouter should start"),
+            );
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let log = std::fs::read_to_string(home.path("brouter.log")).unwrap_or_default();
+                if log.contains("models.paid.input_cost_per_million is 0 and replaces") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{metadata}: {log}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]

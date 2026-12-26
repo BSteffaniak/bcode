@@ -202,11 +202,11 @@ Built-in profiles available without config: `balanced`, `cheap`, `fast`, `strong
 - `kind`: `open-ai-compatible`, `anthropic`, or `openai-codex`; defaults to that of the preset, else to `open-ai-compatible`. A `kind` that is set always applies.
 - `preset`: optional provider preset: `openrouter`, `openai`, `anthropic`, `ollama`, or `deepseek`. It fills in what is not set. Without it, a provider with one of these IDs gets that preset, unless `kind` is set to another kind than the preset has.
 - `base_url` optional string; required for OpenAI-compatible providers
-- `api_key_env` optional string
+- `api_key_env` optional string; environment variable with the API key. If that is not set or empty, the key of this name in `auth_profile` is used. If it is empty and there is no `auth_profile`, requests are sent without a key.
 - `timeout_ms` optional integer; for streamed chat responses it limits only the wait for the response to start
 - `max_estimated_cost` optional float; provider-level per-request budget
 - `auth_backend` optional string; only `sshenv` is supported
-- `auth_profile` optional string; sshenv profile containing ChatGPT/Codex tokens
+- `auth_profile` optional string; sshenv profile containing ChatGPT/Codex tokens or the key that `api_key_env` names
 - `auth_vault_path` optional string; sshenv vault path. If omitted, brouter uses `$BROUTER_AUTH_VAULT` or `~/.local/state/brouter/auth/vault`.
 - `introspection` optional live introspection settings
 - `controls` optional declarative provider controls. This is the preferred source of truth for virtual route variants and provider-specific request fields.

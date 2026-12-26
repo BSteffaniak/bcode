@@ -151,9 +151,10 @@ that make no sense. An unknown setting is reported alone, the others are listed
 at once. These are warnings: settings
 without effect, references to unknown models and providers, missing environment
 variables, models without a context window or with only one known price, and
-similar. `--strict` turns warnings into a non-zero exit. `doctor` also checks
-provider `/models` reachability, but currently reports every `open-ai-compatible`
-provider as `failed (missing base_url)`, even when `base_url` is set. Most of the
+similar. `--strict` turns warnings into a non-zero exit. `doctor` also asks every
+provider for its models, or for the usage of a ChatGPT/Codex login, with the
+credentials that requests use. It names the reason if one fails, and says so if a
+provider does not tell whether it accepts them. Most of the
 configuration schema is documented in `docs/config.md`;
 `config/models/src/lib.rs` defines all of it.
 
@@ -179,8 +180,7 @@ The environment variable takes precedence when it is set.
 | `opencode-zen` | `opencode-zen` | `OPENCODE_API_KEY` |
 | `openaicom` | `openai` | `OPENAI_API_KEY` |
 
-`doctor` looks for these keys only in the environment, so it reports a provider
-with a stored key alone as failed. An `openai-codex` provider needs
+An `openai-codex` provider needs
 `kind = "openai-codex"` and `auth_profile = "openai-max"` (the login's default),
 but no `api_key_env`.
 

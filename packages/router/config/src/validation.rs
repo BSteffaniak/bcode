@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use brouter_catalog::FallbackCatalog;
 use brouter_config_models::{
     BrouterConfig, CandidateSelectorConfig, ContextConfig, ContextReportingMode, LlmJudgeConfig,
-    ModelConfig, ProviderConfig, ProviderKind, ResourcePoolConfig,
+    ModelConfig, ProviderConfig, ProviderKind, ResourcePoolConfig, non_empty_env,
 };
 use brouter_introspection_models::IntrospectionSnapshot;
 use brouter_provider_models::{ModelCapability, RouteableModel};
@@ -550,10 +550,10 @@ fn server_warnings(config: &BrouterConfig, warnings: &mut Problems) {
 }
 
 fn missing_env_warning(setting: impl Into<String>, env_var: &str, warnings: &mut Problems) {
-    if std::env::var_os(env_var).is_none() {
+    if non_empty_env(env_var).is_none() {
         warnings.add(
             setting,
-            format!("names the environment variable {env_var}, which is not set"),
+            format!("names the environment variable {env_var}, which is not set or empty"),
         );
     }
 }
