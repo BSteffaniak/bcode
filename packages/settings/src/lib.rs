@@ -6,8 +6,8 @@
 //!
 //! User-editable Bcode configuration should remain in TOML/config layers so it
 //! can be hand-edited, merged, templated, and overridden the same way existing
-//! `bcode.toml` configuration works. This crate may grow service APIs that
-//! safely write those TOML-backed overrides through the config domain.
+//! `bcode.toml` configuration works. Service APIs here that change such
+//! overrides, such as model ignore rules, write them through the config domain.
 //!
 //! The database in this crate is for runtime/control-center state: onboarding
 //! progress, visited setup-map sections, dismissed recommendations, sanitized
@@ -143,7 +143,7 @@ impl SettingsStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when draft state cannot be decoded.
+    /// Returns an error when draft state cannot be read or decoded.
     pub fn onboarding_draft_setup(&self) -> SettingsResult<OnboardingDraftSetup> {
         self.control_state("onboarding.draft_setup")?
             .map(|value| serde_json::from_value(value.value).map_err(Into::into))
@@ -242,11 +242,14 @@ impl SettingsStore {
             .transpose()
     }
 
-    /// Reconcile applied onboarding plan state against actual config/auth state.
+    /// Reconcile onboarding draft state against actual config/auth state.
+    ///
+    /// Cached credential detections are not read, so the secure-import
+    /// reconciliation in the result is always empty.
     ///
     /// # Errors
     ///
-    /// Returns an error when detection state cannot be read.
+    /// Returns an error when draft state cannot be read or decoded.
     pub fn reconcile_setup_apply(
         &self,
         config: &bcode_config::BcodeConfig,
@@ -281,12 +284,12 @@ impl SettingsStore {
         })
     }
 
-    /// Apply a generated setup plan through available settings/domain services.
+    /// Record a generated setup plan as applied in control state.
     ///
-    /// Current mutating plan actions are represented as persisted
-    /// recommendations/control-state transitions. Secret import plans are still
-    /// explicit preview objects and must be applied by the secure auth domain so
-    /// this method never handles raw secret values.
+    /// Mutating actions are only recorded; this method does not change user
+    /// configuration. Non-mutating and launch actions are skipped. Secret
+    /// import plans are still explicit preview objects and must be applied by
+    /// the secure auth domain so this method never handles raw secret values.
     ///
     /// # Errors
     ///
@@ -344,6 +347,7 @@ impl SettingsStore {
     ///
     /// This is a user-visible settings mutation, so it writes through the
     /// config package instead of storing the ignore rule in this database.
+    /// Returns the path of the written state file.
     ///
     /// # Errors
     ///
@@ -358,6 +362,8 @@ impl SettingsStore {
     }
 
     /// Remove a model from the runtime TOML-backed ignore state.
+    ///
+    /// Returns the path of the written state file.
     ///
     /// # Errors
     ///
@@ -376,6 +382,9 @@ impl SettingsStore {
     /// This is for durable runtime/UI state that should not live in user-edited
     /// TOML config. User-configurable settings should be saved through
     /// dedicated config mutation APIs instead.
+    ///
+    /// Any existing value for `key` is replaced. The value is passed through
+    /// [`redact_secret_like_json`] before it is stored.
     ///
     /// # Errors
     ///
@@ -495,6 +504,9 @@ impl SettingsStore {
     }
 
     /// Persist the current onboarding section and mark it visited.
+    ///
+    /// This overwrites both the section state and the onboarding progress, which
+    /// is marked as not completed even if onboarding had completed before.
     ///
     /// # Errors
     ///
@@ -642,6 +654,9 @@ impl SettingsStore {
 
     /// Persist one sanitized detection cache entry.
     ///
+    /// The value is stored as given, without redaction, so the caller must
+    /// sanitize it. An entry with the same detector and key is replaced.
+    ///
     /// # Errors
     ///
     /// Returns an error when the settings database cannot be opened, migrated,
@@ -699,6 +714,9 @@ impl SettingsStore {
     }
 
     /// Persist a setup detection snapshot.
+    ///
+    /// Entries and recommendations replace stored ones with the same identity,
+    /// including any dismissal of a stored recommendation.
     ///
     /// # Errors
     ///
@@ -760,6 +778,8 @@ impl SettingsStore {
     }
 
     /// Dismiss a setup recommendation.
+    ///
+    /// Returns the updated recommendation, or `None` if the ID is unknown.
     ///
     /// # Errors
     ///
@@ -879,7 +899,10 @@ pub fn audit_no_secret_material(label: &str, payload: &str) -> SecretAuditReport
     }
 }
 
-/// Recursively redact secret-like JSON keys before storing diagnostic state.
+/// Recursively redact the values of secret-like JSON keys before storing diagnostic state.
+///
+/// A key is secret-like if it contains `secret`, `token`, `password`, `api_key`, or
+/// `apikey`, ignoring ASCII case. Strings under other keys are not inspected.
 #[must_use]
 pub fn redact_secret_like_json(value: Value) -> Value {
     match value {
@@ -1340,7 +1363,7 @@ pub struct ProviderSetupCard {
     pub configured: bool,
     /// Whether auth information exists for this provider.
     pub auth_configured: bool,
-    /// Optional story copy explaining the next action.
+    /// Story copy explaining the provider's readiness or next action.
     pub story: String,
 }
 
@@ -1567,11 +1590,13 @@ pub fn reconcile_secure_import_plans(
 /// Provider/auth setup card view model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderAuthSetupCard {
-    /// Existing configured provider/plugin identifiers.
+    /// Contains only the placeholder `configured-default` when config selects a
+    /// provider, and is empty otherwise; real provider identifiers are not listed.
     pub configured_providers: BTreeSet<String>,
     /// Draft selected provider identifiers.
     pub draft_providers: BTreeSet<String>,
-    /// Existing auth profile/subscription identifiers.
+    /// Draft selected auth profiles/subscriptions, plus the placeholder
+    /// `configured-auth` when config has any auth configuration.
     pub auth_profiles: BTreeSet<String>,
     /// Provider-specific setup copy.
     pub provider_copy: Vec<String>,
@@ -2050,7 +2075,8 @@ pub struct OnboardingQuestion {
 /// Deterministic onboarding questionnaire assembled from detection/draft state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingQuestionnaire {
-    /// Questions to ask or show in setup-map order.
+    /// Questions to ask or show, in presentation order. Questions for the same
+    /// setup section are not necessarily adjacent.
     pub questions: Vec<OnboardingQuestion>,
 }
 
@@ -2515,6 +2541,10 @@ pub struct SetupDetectionSnapshot {
 }
 
 /// Build a sanitized detection snapshot from environment variables.
+///
+/// The values of AWS profile and region variables are kept, as are the values of
+/// `BCODE_` variables whose names do not contain `KEY`, `TOKEN`, `SECRET`, or
+/// `PASSWORD`. For other detected variables only their presence is recorded.
 #[must_use]
 pub fn detect_setup_environment_from_vars(
     vars: &BTreeMap<String, String>,
@@ -2618,6 +2648,14 @@ pub fn detect_setup_environment_from_vars(
 }
 
 /// Detect setup-relevant environment state from the current process environment.
+///
+/// The snapshot is empty when config or the environment disables credential
+/// discovery, or when config cannot be loaded.
+///
+/// # Panics
+///
+/// Panics if discovery is enabled and any environment variable name or value is
+/// not valid Unicode.
 #[must_use]
 pub fn detect_setup_environment(detected_at_ms: u64) -> SetupDetectionSnapshot {
     let enabled = bcode_config::load_config().is_ok_and(|config| {
@@ -2630,6 +2668,11 @@ pub fn detect_setup_environment(detected_at_ms: u64) -> SetupDetectionSnapshot {
 
 /// Detect external credentials only when the caller's resolved policy permits it.
 /// Disabled discovery does not enumerate environment variables or access sources.
+///
+/// # Panics
+///
+/// Panics if `enabled` is true and any environment variable name or value is not
+/// valid Unicode.
 #[must_use]
 pub fn detect_setup_environment_with_policy(
     enabled: bool,
