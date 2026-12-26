@@ -20,8 +20,10 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/machine_provider.rs"));
 }
 
+mod losses;
 mod status;
 
+pub use losses::{Ending, Losses};
 pub use status::*;
 
 pub use bpdl::machine_allowances::MachineAllowance;
