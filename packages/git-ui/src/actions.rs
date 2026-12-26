@@ -251,7 +251,10 @@ impl App {
             Action::Appearance => self.appearance_picker(),
             Action::Refresh => Update::redraw().maybe(self.refresh_all()),
             Action::Push => self.push_menu(),
-            Action::Pull => self.run_ops(vec![Op::Pull { rebase: None }]),
+            Action::Pull => {
+                let pull = self.pull(None);
+                self.apply(pull)
+            }
             Action::Fetch => self.run_ops(vec![Op::Fetch(None)]),
             Action::OperationMenu => self.operation_menu(),
             Action::Undo => self.undo(),
@@ -394,6 +397,7 @@ impl App {
                     &initial,
                     PromptKind::Commit {
                         amend: false,
+                        head: None,
                         no_verify: action == Action::FileCommitNoVerify,
                         stage_all,
                         prefill,
@@ -404,7 +408,7 @@ impl App {
                 true,
                 "Amend last commit",
                 "Add the staged changes to the last commit, keeping its message?".into(),
-                Then::op(Op::Commit(
+                Then::op(self.at_seen_head(Op::Commit(
                     CommitOptions {
                         amend: true,
                         no_edit: true,
@@ -412,7 +416,7 @@ impl App {
                         ..CommitOptions::default()
                     },
                     DraftCleanup::default(),
-                )),
+                ))),
             ),
             Action::FileCommitEditor => self.launch(External {
                 command: "git commit".into(),
@@ -588,12 +592,7 @@ impl App {
             Action::BranchRebase | Action::RemoteBranchRebase => {
                 let current = self.current_branch().unwrap_or_else(|| "HEAD".into());
                 self.selected_ref().map_or_else(Update::none, |target| {
-                    self.confirm_if(
-                        true,
-                        "Rebase",
-                        format!("Rebase {current} onto {target}?"),
-                        Then::op(Op::Rebase(target)),
-                    )
+                    self.confirm_rebase(&current, &target)
                 })
             }
             Action::BranchCheckoutByName => {
@@ -786,6 +785,10 @@ impl App {
             Action::CommitMoveDown => self.move_commit(1),
             Action::CommitMoveUp => self.move_commit(-1),
             Action::CommitReword => match self.selected_commit() {
+                Some(_) if view == View::Commits && self.merge_above_selected() => {
+                    self.toast("Rewording across merge commits is not supported", true);
+                    Update::redraw()
+                }
                 Some(commit) if view == View::Commits => {
                     let message = self
                         .repo
@@ -806,7 +809,7 @@ impl App {
                     } else {
                         format!("{}^", commit.oid)
                     };
-                    self.run_ops(vec![Op::Autosquash(base)])
+                    self.run_ops(vec![self.at_seen_head(Op::Autosquash(base))])
                 }
                 _ => Update::none(),
             },
@@ -818,7 +821,7 @@ impl App {
                         "Amend the staged changes into {} {}?",
                         commit.short_oid, commit.summary
                     ),
-                    Then::op(Op::AmendInto(commit.oid)),
+                    Then::op(self.at_seen_head(Op::AmendInto(commit.oid))),
                 ),
                 _ => Update::none(),
             },
@@ -1644,7 +1647,7 @@ impl App {
             }));
             let items = vec![
                 MenuItem::new('f', "Force push (with lease)", then),
-                MenuItem::new('p', "Pull first", Then::op(Op::Pull { rebase: None })),
+                MenuItem::new('p', "Pull first", self.pull(None)),
             ];
             return self.open(Popup::Menu(Menu::new(
                 format!("{branch} is {} behind its upstream", status.behind),
@@ -1654,22 +1657,29 @@ impl App {
         self.run_ops(vec![Op::Push(PushOptions::default())])
     }
 
+    /// Pull, after asking when that would flatten merges not pushed yet. `rebase` is as in
+    /// [`Op::Pull`].
+    fn pull(&self, rebase: Option<bool>) -> Then {
+        let pull = Then::op(Op::Pull { rebase });
+        // When git cannot tell, pulling fails too and says why.
+        match self.repo.pull_flattens(rebase) {
+            Ok(merges @ 1..) => Then::Confirm {
+                title: "Pull (rebase)".into(),
+                message: format!(
+                    "Rebasing flattens {merges} merge commit(s) not pushed yet. Continue?"
+                ),
+                then: Box::new(pull),
+            },
+            _ => pull,
+        }
+    }
+
     fn operation_menu(&mut self) -> Update<Msg> {
         let operation = self.snapshot.operation;
         if operation == RepoOperation::None {
             let items = vec![
-                MenuItem::new(
-                    'p',
-                    "Pull (merge)",
-                    Then::op(Op::Pull {
-                        rebase: Some(false),
-                    }),
-                ),
-                MenuItem::new(
-                    'r',
-                    "Pull (rebase)",
-                    Then::op(Op::Pull { rebase: Some(true) }),
-                ),
+                MenuItem::new('p', "Pull (merge)", self.pull(Some(false))),
+                MenuItem::new('r', "Pull (rebase)", self.pull(Some(true))),
                 MenuItem::new('f', "Fetch all", Then::op(Op::Fetch(None))),
             ];
             return self.open(Popup::Menu(Menu::new("Sync", items)));
@@ -1821,26 +1831,23 @@ impl App {
 
     fn reset_menu(&mut self, target: &str) -> Update<Msg> {
         let short: String = target.chars().take(10).collect();
-        let hard = Then::op(Op::Reset {
-            target: target.to_owned(),
-            mode: ResetMode::Hard,
-        });
+        let reset = |mode| {
+            Then::op(self.at_seen_head(Op::Reset {
+                target: target.to_owned(),
+                mode,
+            }))
+        };
+        let hard = reset(ResetMode::Hard);
         let items = vec![
             MenuItem::new(
                 's',
                 "Soft reset (keep changes staged)",
-                Then::op(Op::Reset {
-                    target: target.to_owned(),
-                    mode: ResetMode::Soft,
-                }),
+                reset(ResetMode::Soft),
             ),
             MenuItem::new(
                 'm',
                 "Mixed reset (keep changes unstaged)",
-                Then::op(Op::Reset {
-                    target: target.to_owned(),
-                    mode: ResetMode::Mixed,
-                }),
+                reset(ResetMode::Mixed),
             ),
             MenuItem::new(
                 'h',
@@ -2052,6 +2059,45 @@ impl App {
         self.open(Popup::Menu(Menu::new(title, items)))
     }
 
+    /// Whether a merge commit is the selected commit or above it. The topmost commit alone is
+    /// amended rather than rebased, so it does not count.
+    fn merge_above_selected(&self) -> bool {
+        let Some(Row::Commit(index)) = self.selected(View::Commits) else {
+            return false;
+        };
+        index > 0 && self.snapshot.commits[..=index].iter().any(Commit::is_merge)
+    }
+
+    /// Ask before rebasing onto `target`, and what to do with merge commits when there are any.
+    fn confirm_rebase(&mut self, current: &str, target: &str) -> Update<Msg> {
+        let merges = match self.repo.merges_since(Some(target)) {
+            Ok(merges) => merges,
+            Err(error) => {
+                self.toast(error.message(), true);
+                return Update::redraw();
+            }
+        };
+        let title = format!("Rebase {current} onto {target}");
+        let rebase = |keep_merges| {
+            Then::op(Op::Rebase {
+                target: target.to_owned(),
+                keep_merges,
+            })
+        };
+        if merges == 0 {
+            return self.confirm_if(true, "Rebase", format!("{title}?"), rebase(false));
+        }
+        let items = vec![
+            MenuItem::new('r', format!("Keep {merges} merge commit(s)"), rebase(true)),
+            MenuItem::new(
+                'f',
+                format!("Flatten {merges} merge commit(s)"),
+                rebase(false),
+            ),
+        ];
+        self.open(Popup::Menu(Menu::new(title, items)))
+    }
+
     /// Rewrite history at the selected commit with a single-instruction change.
     fn rewrite(&mut self, action: RebaseAction) -> Update<Msg> {
         if self.current_view() != View::Commits {
@@ -2114,7 +2160,7 @@ impl App {
             ask || matches!(action, RebaseAction::Squash | RebaseAction::Fixup),
             &format!("{verb} commit"),
             format!("{verb} {} {}?", commit.short_oid, commit.summary),
-            Then::op(Op::RebaseTodo { base, todo }),
+            Then::op(self.at_seen_head(Op::RebaseTodo { base, todo })),
         )
     }
 
@@ -2149,7 +2195,8 @@ impl App {
             .collect();
         self.cursors.insert(View::Commits, other);
         self.keys.remove(&View::Commits);
-        self.run_ops(vec![Op::RebaseTodo { base, todo }])
+        let op = self.at_seen_head(Op::RebaseTodo { base, todo });
+        self.run_ops(vec![op])
     }
 
     fn undo(&mut self) -> Update<Msg> {
@@ -2166,6 +2213,7 @@ impl App {
                 &entry.before.oid[..10.min(entry.before.oid.len())]
             ),
             Then::Ops(vec![Op::Restore {
+                from: entry.after,
                 position: entry.before,
                 journal: crate::ops::JournalMove::Undo,
             }]),
@@ -2182,6 +2230,7 @@ impl App {
             "Redo",
             format!("Redo \"{}\"?", entry.label),
             Then::Ops(vec![Op::Restore {
+                from: entry.before,
                 position: entry.after,
                 journal: crate::ops::JournalMove::Redo,
             }]),
@@ -2393,12 +2442,25 @@ pub fn submit_prompt(app: &mut App, prompt: Prompt) -> Update<Msg> {
         PromptKind::Filter => Update::redraw(),
         PromptKind::Commit {
             amend,
+            head,
             no_verify,
             stage_all,
             prefill,
         } => {
             if prompt.summary().trim().is_empty() {
                 return summary_required(app, prompt);
+            }
+            let head = head.filter(|_| amend);
+            if let Some(head) = &head
+                && app.repo.expect_head(head).is_err()
+            {
+                // Checked here too, so that the message typed so far is not lost.
+                app.toast(
+                    "HEAD moved: turn amend off and on again to amend the new commit",
+                    true,
+                );
+                app.popups.push(Popup::Prompt(prompt));
+                return Update::redraw();
             }
             let entries = &app.snapshot.status.entries;
             if !amend && entries.is_empty() {
@@ -2447,6 +2509,13 @@ pub fn submit_prompt(app: &mut App, prompt: Prompt) -> Update<Msg> {
                 },
                 drafts,
             );
+            let commit = match head {
+                Some(head) => Op::AtHead {
+                    head,
+                    op: Box::new(commit),
+                },
+                None => commit,
+            };
             app.run_ops(if stage_all {
                 vec![Op::StageAll, commit]
             } else {

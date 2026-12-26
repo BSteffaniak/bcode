@@ -3678,3 +3678,149 @@ fn a_merge_conflict_shows_both_sides() {
         assert!(screen.contains(text), "{text}: {screen}");
     }
 }
+
+#[test]
+fn a_commit_made_elsewhere_stops_rewrites() {
+    for keys in [
+        // Move, drop, squash, amend into, hard reset, amend and undo.
+        &["4", "ctrl+j"][..],
+        &["4", "d", "enter"],
+        &["4", "s", "enter"],
+        &["4", "shift+a", "enter"],
+        &["4", "g", "h", "enter"],
+        &["2", "shift+a", "enter"],
+        &["z", "enter"],
+    ] {
+        let mut harness = Harness::new(|path| {
+            for name in ["one", "two"] {
+                commit(path, name, name, name);
+            }
+            std::fs::write(path.join("three"), "").unwrap();
+        });
+        harness.keys(&["space", "c"]);
+        harness.paste("three");
+        harness.keys(&["enter"]);
+        commit(harness.path(), "elsewhere", "", "elsewhere");
+        std::fs::write(harness.path().join("one"), "staged").unwrap();
+        git(harness.path(), &["add", "one"]);
+        harness.keys(keys);
+        let screen = harness.screen(140, 40);
+        assert!(screen.contains("HEAD moved"), "{keys:?}: {screen}");
+        assert_eq!(
+            harness.log(),
+            ["elsewhere", "three", "two", "one"],
+            "{keys:?}"
+        );
+        assert_eq!(read(&harness, "one"), "staged", "{keys:?}");
+    }
+}
+
+/// On `main` with a merge its upstream lacks, and one new commit there.
+fn merge_not_pushed(path: &Path) {
+    commit(path, "base", "", "base");
+    git(path, &["branch", "upstream"]);
+    git(path, &["checkout", "--quiet", "-b", "side"]);
+    commit(path, "side", "", "side");
+    git(path, &["checkout", "--quiet", "main"]);
+    commit(path, "ours", "", "ours");
+    git(path, &["merge", "--quiet", "--no-ff", "--no-edit", "side"]);
+    git(path, &["checkout", "--quiet", "upstream"]);
+    commit(path, "upstream", "", "upstream");
+    git(path, &["checkout", "--quiet", "main"]);
+    git(
+        path,
+        &["branch", "--quiet", "--set-upstream-to", "upstream"],
+    );
+}
+
+#[test]
+fn every_pull_asks_before_it_flattens_merges() {
+    let flatten: &[(&str, &str)] = &[("pull.rebase", "true")];
+    let branch: &[(&str, &str)] = &[("pull.rebase", "false"), ("branch.main.rebase", "true")];
+    for (config, keys) in [
+        (flatten, &["p"][..]),
+        (flatten, &["shift+p", "p"]),
+        (branch, &["p"]),
+        (&[], &["m", "r"]),
+    ] {
+        let mut harness = Harness::new(|path| {
+            merge_not_pushed(path);
+            for (key, value) in config {
+                git(path, &["config", key, value]);
+            }
+        });
+        let before = git(harness.path(), &["rev-parse", "HEAD"]);
+        harness.keys(keys);
+        let screen = harness.screen(140, 40);
+        assert!(
+            screen.contains("flattens 1 merge"),
+            "{config:?} {keys:?} {screen}"
+        );
+        assert_eq!(git(harness.path(), &["rev-parse", "HEAD"]), before);
+        harness.keys(&["y"]);
+        let merges = git(harness.path(), &["rev-list", "--merges", "upstream..HEAD"]);
+        assert_eq!(merges, "");
+        assert!(harness.path().join("upstream").exists());
+    }
+}
+
+#[test]
+fn a_pull_that_keeps_merges_does_not_ask() {
+    let keep: &[(&str, &str)] = &[("pull.rebase", "true"), ("branch.main.rebase", "merges")];
+    let remake: &[(&str, &str)] = &[("pull.rebase", "true"), ("rebase.rebaseMerges", "true")];
+    for config in [keep, remake, &[("pull.rebase", "false")]] {
+        let mut harness = Harness::new(|path| {
+            merge_not_pushed(path);
+            for (key, value) in config {
+                git(path, &["config", key, value]);
+            }
+        });
+        harness.keys(&["p"]);
+        let merges = git(harness.path(), &["rev-list", "--merges", "upstream..HEAD"]);
+        assert!(!merges.is_empty());
+        assert!(harness.path().join("upstream").exists(), "{config:?}");
+    }
+}
+
+#[test]
+fn amending_keeps_the_typed_message_when_head_moved() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "a", "one");
+        std::fs::write(path.join("a"), "b").unwrap();
+    });
+    harness.keys(&["2", "space", "c", "ctrl+a"]);
+    harness.paste(" amended");
+    commit(harness.path(), "b", "", "elsewhere");
+    harness.keys(&["enter"]);
+    assert_eq!(harness.log(), ["elsewhere", "one"]);
+    let screen = harness.screen(140, 40);
+    assert!(screen.contains("HEAD moved"), "{screen}");
+    assert!(screen.contains("one amended"), "{screen}");
+}
+
+#[test]
+fn rebasing_asks_what_to_do_with_merges() {
+    for (key, merges) in [("r", 1), ("f", 0)] {
+        let mut harness = Harness::new(|path| {
+            commit(path, "base", "", "base");
+            git(path, &["branch", "upstream"]);
+            git(path, &["checkout", "--quiet", "-b", "side"]);
+            commit(path, "side", "", "side");
+            git(path, &["checkout", "--quiet", "main"]);
+            commit(path, "ours", "", "ours");
+            git(path, &["merge", "--quiet", "--no-ff", "--no-edit", "side"]);
+            git(path, &["checkout", "--quiet", "upstream"]);
+            commit(path, "upstream", "", "upstream");
+            git(path, &["checkout", "--quiet", "main"]);
+        });
+        harness.keys(&["3", "/"]);
+        harness.paste("upstream");
+        harness.keys(&["enter", "r"]);
+        let screen = harness.screen(140, 40);
+        assert!(screen.contains("Flatten 1 merge"), "{screen}");
+        harness.keys(&[key]);
+        let found = git(harness.path(), &["rev-list", "--merges", "upstream..HEAD"]);
+        assert_eq!(found.lines().count(), merges);
+        assert!(harness.log().contains(&"upstream".to_owned()));
+    }
+}

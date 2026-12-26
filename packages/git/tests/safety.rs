@@ -4,7 +4,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use bcode_git::models::{DiffLineKind, RepoOperation, StashEntry, StatusEntryKind};
+use bcode_git::models::{
+    DiffLineKind, RebaseAction, RebaseTodoItem, RepoOperation, StashEntry, StatusEntryKind,
+};
 use bcode_git::{
     CommandLog, ConflictSide, DiffTarget, GitError, LogQuery, Repository, StashOptions,
 };
@@ -72,6 +74,11 @@ impl TempRepo {
 
     fn head(&self) -> String {
         self.repo.rev_parse("HEAD").unwrap()
+    }
+
+    fn summaries(&self) -> Vec<String> {
+        let log = self.repo.log(&LogQuery::default()).unwrap();
+        log.into_iter().map(|commit| commit.summary).collect()
     }
 
     fn stash(&self, name: &str, content: &str) {
@@ -444,6 +451,172 @@ fn a_stash_shows_the_diff_of_one_path_untracked_included() {
     assert_eq!(content("new*"), ["untracked"]);
     assert_eq!(repo.repo.diff(&target, &[], 3).unwrap().len(), 3);
     assert_eq!(repo.repo.changed_files(&target).unwrap().len(), 3);
+}
+
+fn pick(oid: &str) -> RebaseTodoItem {
+    RebaseTodoItem {
+        action: RebaseAction::Pick,
+        oid: oid.to_owned(),
+        summary: String::new(),
+    }
+}
+
+#[test]
+fn a_prepared_rebase_stops_when_a_commit_was_made_since() {
+    let repo = TempRepo::init();
+    let base = repo.commit("base", "");
+    let first = repo.commit("first", "");
+    let second = repo.commit("second", "");
+    let todo = [pick(&second), pick(&first)];
+    let third = repo.commit("third", "");
+    assert_refused(
+        repo.repo.rebase_interactive(Some(&base), &todo),
+        "HEAD moved",
+    );
+    assert_refused(repo.repo.rebase_interactive(None, &todo), "HEAD moved");
+    assert_eq!(repo.head(), third);
+
+    assert_refused(repo.repo.expect_head(&second), "HEAD moved");
+    repo.repo.expect_head(&third).unwrap();
+    // Neither does a commit come back that left the branch.
+    repo.git(&["reset", "--quiet", "--hard", &first]);
+    assert_refused(
+        repo.repo.rebase_interactive(Some(&base), &todo),
+        "HEAD moved",
+    );
+    assert_eq!(repo.head(), first);
+}
+
+/// `base`, `target`, then a merge of `side` into a line with `ours`.
+fn merged() -> (TempRepo, String) {
+    let repo = TempRepo::init();
+    repo.commit("base", "");
+    let target = repo.commit("target", "1\n");
+    repo.git(&["checkout", "--quiet", "-b", "side"]);
+    repo.commit("side", "");
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.commit("ours", "");
+    repo.git(&["merge", "--quiet", "--no-ff", "-m", "merged", "side"]);
+    (repo, target)
+}
+
+#[test]
+fn amending_into_a_commit_below_a_merge_keeps_the_merge() {
+    let (repo, target) = merged();
+    repo.write("target", "2\n");
+    repo.git(&["add", "target"]);
+    repo.repo.amend_into(&target).unwrap();
+    assert_eq!(repo.repo.merges_since(None).unwrap(), 1);
+    assert_eq!(repo.summaries()[0], "merged");
+    assert_eq!(repo.summaries().len(), 5);
+    let changed = repo.git(&["show", "--format=", "main~2:target"]);
+    assert_eq!(changed, "2");
+
+    // The fixup may also be there already, and reach down to the root commit.
+    repo.write("base", "fixed\n");
+    repo.git(&["add", "base"]);
+    let root = repo.git(&["rev-list", "--max-parents=0", "HEAD"]);
+    repo.repo.create_fixup(&root).unwrap();
+    repo.repo.autosquash("--root").unwrap();
+    assert_eq!(repo.repo.merges_since(None).unwrap(), 1);
+    assert_eq!(repo.summaries().len(), 5);
+    assert_eq!(repo.read("base"), "fixed\n");
+}
+
+#[test]
+fn a_merge_with_changes_of_its_own_is_never_made_again_without_them() {
+    let (repo, target) = merged();
+    // Part of the merge commit alone: no parent has it.
+    repo.write("only-in-merge", "precious\n");
+    repo.git(&["add", "--all"]);
+    repo.git(&["commit", "--quiet", "--amend", "--no-edit"]);
+    let head = repo.head();
+    repo.write("target", "2\n");
+    repo.git(&["add", "target"]);
+    repo.write("ours", "local\n");
+    assert_refused(repo.repo.amend_into(&target), "changes of its own");
+    assert_eq!(repo.head(), head);
+    assert_eq!(repo.read("only-in-merge"), "precious\n");
+    assert_eq!(repo.with_code("M "), ["target"], "staged again");
+    assert_eq!(repo.read("ours"), "local\n");
+    assert_eq!(repo.repo.operation(), RepoOperation::None);
+}
+
+#[test]
+fn a_refused_rewrite_gives_back_an_edit_of_a_file_only_the_merge_has() {
+    let (repo, target) = merged();
+    repo.write("only-in-merge", "precious\n");
+    repo.commit_all("merged");
+    repo.git(&["reset", "--quiet", "--soft", "HEAD~1"]);
+    repo.git(&["commit", "--quiet", "--amend", "--no-edit"]);
+    let head = repo.head();
+    repo.write("only-in-merge", "edited\n");
+    repo.write("ours", "local\n");
+    repo.write("target", "2\n");
+    repo.git(&["add", "target"]);
+    assert_refused(repo.repo.amend_into(&target), "changes of its own");
+    assert_eq!(repo.head(), head);
+    assert_eq!(repo.read("only-in-merge"), "edited\n");
+    assert_eq!(repo.read("ours"), "local\n");
+    assert_eq!(repo.with_code("M "), ["target"], "staged again");
+    assert_eq!(repo.with_code(" M"), ["only-in-merge", "ours"]);
+    assert!(repo.stashes().is_empty());
+}
+
+#[test]
+fn a_rewrite_across_a_merge_that_stops_keeps_local_changes_in_the_stash() {
+    let (repo, target) = merged();
+    repo.commit("target", "2\n");
+    let head = repo.head();
+    repo.write("ours", "local\n");
+    repo.write("target", "3\n");
+    repo.git(&["add", "target"]);
+    let error = repo.repo.amend_into(&target).unwrap_err();
+    assert!(error.message().contains("in the stash"), "{error:?}");
+    assert_eq!(repo.repo.operation(), RepoOperation::Rebasing);
+    repo.repo.abort_operation().unwrap();
+    assert_eq!(
+        repo.git(&["rev-parse", "HEAD~1"]),
+        head,
+        "the fixup is on top"
+    );
+    repo.repo.stash_apply(&repo.stashes()[0], true).unwrap();
+    assert_eq!(repo.read("ours"), "local\n");
+}
+
+#[test]
+fn rewriting_across_a_merge_or_off_the_branch_changes_nothing() {
+    let (repo, target) = merged();
+    let head = repo.head();
+    assert_refused(repo.repo.reword(&target, "new"), "merge commits");
+    assert_eq!(repo.head(), head);
+    assert_eq!(repo.repo.operation(), RepoOperation::None);
+
+    repo.git(&["checkout", "--quiet", "--orphan", "elsewhere"]);
+    let other = repo.commit_all("elsewhere");
+    assert_refused(repo.repo.reword(&target, "new"), "current branch");
+    assert_refused(repo.repo.amend_into(&target), "current branch");
+    assert_eq!(repo.head(), other);
+}
+
+#[test]
+fn rebasing_keeps_merges_when_asked() {
+    for keep in [true, false] {
+        let (repo, _) = merged();
+        repo.git(&["checkout", "--quiet", "-b", "upstream", "main~2"]);
+        repo.commit("upstream", "");
+        repo.git(&["checkout", "--quiet", "main"]);
+        // What is chosen goes before what is configured.
+        repo.git(&[
+            "config",
+            "rebase.rebaseMerges",
+            if keep { "false" } else { "true" },
+        ]);
+        repo.repo.rebase("upstream", keep).unwrap();
+        let merges = repo.repo.merges_since(Some("upstream")).unwrap();
+        assert_eq!(merges, usize::from(keep));
+        assert!(repo.exists("side") && repo.exists("upstream"));
+    }
 }
 
 #[test]

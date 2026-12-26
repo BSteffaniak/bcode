@@ -201,6 +201,8 @@ pub enum PromptKind {
     Commit {
         /// Amend `HEAD`.
         amend: bool,
+        /// `HEAD` when amending was turned on: the commit whose message is edited.
+        head: Option<String>,
         /// Skip hooks.
         no_verify: bool,
         /// Stage everything first.

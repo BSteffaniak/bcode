@@ -825,14 +825,65 @@ impl Repository {
     }
 
     /// Commit the staged changes into an older commit (`git commit --fixup` plus autosquash).
+    /// Merge commits are kept, as in [`Self::autosquash`].
     ///
     /// # Errors
+    /// * [`GitError::Unsupported`] when `oid` is not on the current branch, or merges cannot be
+    ///   kept as they are. Whenever `HEAD` is left as it was, the changes are staged again.
     /// * [`GitError`] when the rebase stops or git fails.
     pub fn amend_into(&self, oid: &str) -> Result<(), GitError> {
+        self.require_on_branch(oid)?;
+        let before = self.rev_parse("HEAD")?;
         self.create_fixup(oid)?;
+        let fixup = self.rev_parse("HEAD")?;
         let parent = format!("{oid}^");
-        self.rev_parse(&parent)
-            .map_or_else(|_| self.autosquash("--root"), |base| self.autosquash(&base))
+        let result = self
+            .rev_parse(&parent)
+            .map_or_else(|_| self.autosquash("--root"), |base| self.autosquash(&base));
+        if result.is_err()
+            && self.operation() == RepoOperation::None
+            && self.rev_parse("HEAD")? == fixup
+        {
+            self.reset(&before, ResetMode::Soft)?;
+        }
+        result
+    }
+
+    /// Stop unless `HEAD` is `oid`, the commit a choice was made from. Commits made since then
+    /// would otherwise be rewritten, or leave the branch, unseen.
+    ///
+    /// # Errors
+    /// * [`GitError::Unsupported`] when `HEAD` is another commit.
+    /// * [`GitError`] when git fails.
+    pub fn expect_head(&self, oid: &str) -> Result<(), GitError> {
+        if self.rev_parse("HEAD")? == oid {
+            Ok(())
+        } else {
+            Err(head_moved())
+        }
+    }
+
+    /// Number of merge commits reachable from `HEAD` but not `base` (from `HEAD` at all when
+    /// `None`).
+    ///
+    /// # Errors
+    /// * [`GitError`] when git fails.
+    pub fn merges_since(&self, base: Option<&str>) -> Result<usize, GitError> {
+        let range = since(base);
+        let output = self.runner.read(["rev-list", "--merges", &range, "--"])?;
+        Ok(output.lines().count())
+    }
+
+    fn require_on_branch(&self, oid: &str) -> Result<(), GitError> {
+        match self
+            .runner
+            .read(["merge-base", "--is-ancestor", oid, "HEAD"])
+        {
+            Err(GitError::Command { code: Some(1), .. }) => Err(GitError::Unsupported(
+                "The commit is no longer on the current branch; nothing was changed".into(),
+            )),
+            result => result.map(drop),
+        }
     }
 
     /// Commit history.
@@ -1435,6 +1486,8 @@ impl Repository {
     /// staged changes go into the commit too. Pre-commit and commit-msg hooks are skipped.
     ///
     /// # Errors
+    /// * [`GitError::Unsupported`] when the commit is not on the current branch, or a merge
+    ///   commit lies between it and `HEAD`.
     /// * [`GitError`] when the rebase stops or git fails.
     pub fn reword(&self, oid: &str, message: &str) -> Result<(), GitError> {
         let head = self.rev_parse("HEAD")?;
@@ -1448,6 +1501,7 @@ impl Repository {
                 no_edit: false,
             });
         }
+        self.require_on_branch(&target)?;
         let message_file = self.paths.git_dir.join("BCODE_REWORD_MSG");
         std::fs::write(&message_file, message)?;
         let quoted = shell_quote(&message_file.to_string_lossy());
@@ -1516,13 +1570,23 @@ impl Repository {
     /// keeps the message and `Squash` keeps git's combined one. `Edit` stops the rebase and
     /// returns `Ok`.
     ///
+    /// The list names every commit after `base`, dropped ones included, so that a commit made
+    /// after the list was prepared cannot fall off the branch.
+    ///
     /// # Errors
+    /// * [`GitError::Unsupported`] when the list does not name exactly the commits after `base`,
+    ///   or one of them is a merge; nothing is changed.
     /// * [`GitError`] when the rebase stops on a conflict or git fails.
     pub fn rebase_interactive(
         &self,
         base: Option<&str>,
         todo: &[RebaseTodoItem],
     ) -> Result<(), GitError> {
+        let output = self.runner.read(["rev-list", &since(base), "--"])?;
+        let current: BTreeSet<&str> = output.lines().collect();
+        if current != todo.iter().map(|item| item.oid.as_str()).collect() {
+            return Err(head_moved());
+        }
         let lines: Vec<String> = todo
             .iter()
             .map(|item| format!("{} {}", item.action.keyword(), item.oid))
@@ -1530,36 +1594,82 @@ impl Repository {
         self.run_rebase_todo(base, &lines.join("\n"), &[])
     }
 
-    /// Rebase with `--autosquash` onto `base`, applying pending fixups.
+    /// Rebase with `--autosquash` onto `base` (`--root` for all history), applying pending
+    /// fixups. Merge commits are made again, so they stay in the history.
+    ///
+    /// Folding fixups leaves the files of `HEAD` as they were. When they come out different,
+    /// making a merge again lost changes that only the merge had, and `HEAD` is put back.
+    ///
+    /// Uncommitted changes to tracked files are stashed meanwhile. When a rebase across merges
+    /// stops, they stay in the stash list, and the error says so.
     ///
     /// # Errors
+    /// * [`GitError::Unsupported`] when merges cannot be kept as they are; `HEAD` is unchanged.
     /// * [`GitError`] when the rebase stops or git fails.
     pub fn autosquash(&self, base: &str) -> Result<(), GitError> {
-        self.runner
-            .run(
-                &GitInvocation::write([
-                    "rebase",
-                    "--interactive",
-                    "--autosquash",
-                    "--autostash",
-                    base,
-                ])
-                .env("GIT_SEQUENCE_EDITOR", "true")
-                .env("GIT_EDITOR", "true"),
-            )
-            .map(drop)
+        let before = self.rev_parse("HEAD")?;
+        // `HEAD:` names the tree of `HEAD`.
+        let tree = self.rev_parse("HEAD:")?;
+        let merges = self.merges_since((base != "--root").then_some(base))? > 0;
+        let rebase = |mode| {
+            self.runner
+                .run(
+                    &GitInvocation::write(["rebase", "--interactive", "--autosquash", mode, base])
+                        .env("GIT_SEQUENCE_EDITOR", "true")
+                        .env("GIT_EDITOR", "true"),
+                )
+                .map(drop)
+        };
+        if !merges {
+            return rebase("--autostash");
+        }
+        // Not left to `--autostash`: it puts the changes back before the result can be checked,
+        // and where they conflict with it, `HEAD` could not be put back any more.
+        let stash = self.stash_all("Before autosquash")?;
+        let mut result = rebase("--rebase-merges");
+        if result.is_ok() && self.rev_parse("HEAD:")? != tree {
+            result = self.reset(&before, ResetMode::Keep).and_then(|()| {
+                Err(GitError::Unsupported(
+                    "A merge commit holds changes of its own that rewriting would lose; \
+                     history was left as it was"
+                        .into(),
+                ))
+            });
+        }
+        let Some(stash) = stash else {
+            return result;
+        };
+        if self.operation() == RepoOperation::None {
+            return self.stash_apply(&stash, true).and(result);
+        }
+        result.map_err(|error| stash_waits(error, &stash))
     }
 
-    /// Rebase the current branch onto `upstream`.
+    /// Stash every change to tracked files; `None` when there are none.
+    fn stash_all(&self, message: &str) -> Result<Option<StashEntry>, GitError> {
+        let top = || self.stashes().map(|stashes| stashes.into_iter().next());
+        let before = top()?.map(|entry| entry.oid);
+        self.stash_push(&StashOptions {
+            message: Some(message.to_owned()),
+            ..StashOptions::default()
+        })?;
+        Ok(top()?.filter(|entry| Some(&entry.oid) != before.as_ref()))
+    }
+
+    /// Rebase the current branch onto `upstream`. `keep_merges` makes its merge commits again;
+    /// otherwise it flattens them. Neither depends on `rebase.rebaseMerges`.
     ///
     /// # Errors
     /// * [`GitError`] when the rebase stops or git fails.
-    pub fn rebase(&self, upstream: &str) -> Result<(), GitError> {
+    pub fn rebase(&self, upstream: &str, keep_merges: bool) -> Result<(), GitError> {
+        let merges = if keep_merges {
+            "--rebase-merges"
+        } else {
+            "--no-rebase-merges"
+        };
+        let args = ["rebase", "--autostash", merges, upstream];
         self.runner
-            .run(
-                &GitInvocation::write(["rebase", "--autostash", upstream])
-                    .env("GIT_EDITOR", "true"),
-            )
+            .run(&GitInvocation::write(args).env("GIT_EDITOR", "true"))
             .map(drop)
     }
 
@@ -1651,6 +1761,11 @@ impl Repository {
         todo: &str,
         extra: &[&str],
     ) -> Result<(), GitError> {
+        if self.merges_since(base)? > 0 {
+            return Err(GitError::Unsupported(
+                "Rewriting across merge commits is not supported".into(),
+            ));
+        }
         let todo_file = self.paths.git_dir.join("BCODE_REBASE_TODO");
         std::fs::write(&todo_file, format!("{todo}\n"))?;
         let editor = format!("cp {}", shell_quote(&todo_file.to_string_lossy()));
@@ -1845,6 +1960,38 @@ impl Repository {
         self.runner
             .run(&GitInvocation::write(args).env("GIT_EDITOR", "true"))
             .map(drop)
+    }
+
+    /// Number of merge commits not in the upstream that [`Self::pull`] with `rebase` would
+    /// flatten. It follows git's configuration: `branch.<name>.rebase`, then `pull.rebase`, and
+    /// `rebase.rebaseMerges`. Zero without an upstream, since nothing can be pulled then.
+    ///
+    /// # Errors
+    /// * [`GitError`] when git fails.
+    pub fn pull_flattens(&self, rebase: Option<bool>) -> Result<usize, GitError> {
+        let configured = |key: &str| {
+            self.config_get(key)
+                .map(|value| value.map(|value| value.to_ascii_lowercase()))
+        };
+        let off = |value: &str| matches!(value, "false" | "no" | "off" | "0");
+        let mut mode = rebase.map(|rebase| rebase.to_string());
+        if mode.is_none()
+            && let HeadState::Branch { name } = self.head()?
+        {
+            mode = configured(&format!("branch.{name}.rebase"))?;
+        }
+        if mode.is_none() {
+            mode = configured("pull.rebase")?;
+        }
+        let rebases =
+            mode.is_some_and(|mode| !off(&mode) && !matches!(mode.as_str(), "merges" | "m"));
+        if !rebases
+            || configured("rebase.rebaseMerges")?.is_some_and(|value| !off(&value))
+            || self.rev_parse("@{upstream}").is_err()
+        {
+            return Ok(0);
+        }
+        self.merges_since(Some("@{upstream}"))
     }
 
     /// Push.
@@ -2198,6 +2345,42 @@ impl Repository {
         args.push("--");
         args.extend(paths);
         self.runner.write(args).map(drop)
+    }
+}
+
+/// The commits of `HEAD` that `base` lacks, as a revision range.
+fn since(base: Option<&str>) -> String {
+    base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"))
+}
+
+fn head_moved() -> GitError {
+    GitError::Unsupported(
+        "HEAD moved since it was last shown; nothing was changed. Look at the commits and try \
+         again"
+            .into(),
+    )
+}
+
+/// Say where the uncommitted changes are while an operation waits to be continued.
+fn stash_waits(error: GitError, stash: &StashEntry) -> GitError {
+    match error {
+        GitError::Command {
+            args,
+            code,
+            stdout,
+            stderr,
+        } => GitError::Command {
+            args,
+            code,
+            stdout,
+            stderr: format!(
+                "{}\nYour uncommitted changes are in the stash \"{}\": pop it when the rebase is \
+                 done.",
+                stderr.trim_end(),
+                stash.message
+            ),
+        },
+        other => other,
     }
 }
 

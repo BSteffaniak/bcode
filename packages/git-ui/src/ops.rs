@@ -92,7 +92,11 @@ pub enum Op {
         squash: bool,
         no_ff: bool,
     },
-    Rebase(String),
+    Rebase {
+        target: String,
+        /// Make merge commits again instead of flattening them.
+        keep_merges: bool,
+    },
     SetUpstream {
         branch: String,
         upstream: Option<String>,
@@ -193,8 +197,14 @@ pub enum Op {
     Copy(String),
     /// Start bisecting with no revisions marked yet.
     BisectBegin,
-    /// Return `HEAD` to an earlier position, for undo and redo.
+    /// Run an operation only while `HEAD` is still the commit the user saw when choosing it.
+    AtHead {
+        head: String,
+        op: Box<Self>,
+    },
+    /// Return `HEAD` to an earlier position, for undo and redo, unless it moved since `from`.
     Restore {
+        from: HeadPosition,
         position: HeadPosition,
         journal: JournalMove,
     },
@@ -245,7 +255,7 @@ impl Op {
             Self::DeleteBranch { name, .. } => format!("Deleted {name}"),
             Self::DeleteRemoteBranch { remote, name } => format!("Deleted {remote}/{name}"),
             Self::Merge { target, .. } => format!("Merged {target}"),
-            Self::Rebase(target) => format!("Rebased onto {target}"),
+            Self::Rebase { target, .. } => format!("Rebased onto {target}"),
             Self::SetUpstream {
                 upstream: Some(upstream),
                 ..
@@ -292,6 +302,7 @@ impl Op {
             Self::ResolveConflict { path, .. } => format!("Resolved {path}"),
             Self::CleanUntracked => "Deleted untracked files".into(),
             Self::Copy(_) => "Copied to clipboard".into(),
+            Self::AtHead { op, .. } => op.label(),
             Self::Restore {
                 journal: JournalMove::Undo,
                 ..
@@ -329,7 +340,10 @@ impl Op {
     /// Whether to record the operation for undo. Not every operation that can move `HEAD` is
     /// included.
     #[must_use]
-    pub const fn moves_head(&self) -> bool {
+    pub fn moves_head(&self) -> bool {
+        if let Self::AtHead { op, .. } = self {
+            return op.moves_head();
+        }
         matches!(
             self,
             Self::Commit(..)
@@ -337,7 +351,7 @@ impl Op {
                 | Self::Checkout(_)
                 | Self::CheckoutRemote(_)
                 | Self::Merge { .. }
-                | Self::Rebase(_)
+                | Self::Rebase { .. }
                 | Self::Pull { .. }
                 | Self::Reset { .. }
                 | Self::Revert(_)
@@ -459,6 +473,10 @@ fn run_worktree_op(repo: &Repository, op: &Op) -> Option<Result<(), GitError>> {
 /// * For [`Op::Copy`], a description when no clipboard command can be started or it fails.
 pub fn run(repo: &Repository, op: &Op) -> Result<Option<String>, String> {
     let message = |error: GitError| error.message();
+    if let Op::AtHead { head, op } = op {
+        repo.expect_head(head).map_err(message)?;
+        return run(repo, op);
+    }
     if let Some(result) = run_worktree_op(repo, op) {
         return result.map(|()| None).map_err(message);
     }
@@ -480,7 +498,10 @@ pub fn run(repo: &Repository, op: &Op) -> Result<Option<String>, String> {
             squash,
             no_ff,
         } => repo.merge(target, *squash, *no_ff),
-        Op::Rebase(target) => repo.rebase(target),
+        Op::Rebase {
+            target,
+            keep_merges,
+        } => repo.rebase(target, *keep_merges),
         Op::SetUpstream { branch, upstream } => repo.set_upstream(branch, upstream.as_deref()),
         Op::FastForward(branch) => repo.fast_forward(branch),
         Op::Fetch(remote) => repo.fetch(remote.as_deref()),
@@ -540,10 +561,13 @@ pub fn run(repo: &Repository, op: &Op) -> Result<Option<String>, String> {
         | Op::UnstageLines { .. }
         | Op::DiscardLines { .. }
         | Op::ApplyPatch { .. }
-        | Op::Commit(..) => unreachable!("handled by run_worktree_op"),
+        | Op::Commit(..)
+        | Op::AtHead { .. } => unreachable!("handled above"),
         Op::Copy(text) => return copy_to_clipboard(text).map(|()| None),
         Op::BisectBegin => repo.runner().write(["bisect", "start"]).map(drop),
-        Op::Restore { position, .. } => position.restore(repo),
+        Op::Restore { from, position, .. } => repo
+            .expect_head(&from.oid)
+            .and_then(|()| position.restore(repo)),
     }
     .map(|()| None)
     .map_err(message)

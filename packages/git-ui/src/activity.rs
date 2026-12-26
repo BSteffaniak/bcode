@@ -625,7 +625,7 @@ pub fn describe(op: &Op, snapshot: &Snapshot) -> Description {
             branch(name),
         ),
         Op::Merge { target, .. } => ("merging", format!("Merging {target}"), current_subject()),
-        Op::Rebase(target) => (
+        Op::Rebase { target, .. } => (
             "rebasing",
             format!("Rebasing onto {target}"),
             current_subject(),

@@ -254,6 +254,10 @@ configurable; see [Layout settings](#layout-settings).
   touches `i.ts`.
 * **Stashes** are checked by their commit: an operation stops when the list changed and the chosen
   entry is no longer in its place. A pop that cannot restore what was staged keeps the stash.
+* **History you saw**: amending, resetting, rewriting and undoing stop when `HEAD` moved since.
+* **Merge commits**: rebasing a branch that contains merges asks whether to keep or flatten them,
+  and a rebasing pull asks before it flattens ones not pushed yet. Autosquash and amending into an
+  older commit keep them. Other rewrites (reword, squash, drop, move) refuse to cross a merge.
 * **Operations in progress**: merges, rebases, cherry-picks and reverts show a banner; `m` offers
   continue, abort and skip.
 * **Undo/redo** (`z`, `ctrl+z`): a journal of `HEAD` positions for every operation that moves it.

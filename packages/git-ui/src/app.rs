@@ -1291,6 +1291,25 @@ impl App {
 
     // ----- operations -----
 
+    /// The commit the commits view shows as `HEAD`.
+    pub(crate) fn seen_head(&self) -> Option<String> {
+        self.snapshot
+            .commits
+            .first()
+            .map(|commit| commit.oid.clone())
+    }
+
+    /// `op`, to run only while `HEAD` is still the commit shown now.
+    pub(crate) fn at_seen_head(&self, op: Op) -> Op {
+        match self.seen_head() {
+            Some(head) => Op::AtHead {
+                head,
+                op: Box::new(op),
+            },
+            None => op,
+        }
+    }
+
     /// Queue operations; they run one at a time in order.
     pub(crate) fn run_ops(&mut self, ops: Vec<Op>) -> Update<Msg> {
         self.run_ops_with_output(ops, false)
@@ -1571,8 +1590,9 @@ impl App {
                 }
                 Some(Action::InputToggleAmend) => {
                     let amending = match &mut prompt.kind {
-                        PromptKind::Commit { amend, .. } => {
+                        PromptKind::Commit { amend, head, .. } => {
                             *amend = !*amend;
+                            *head = self.seen_head();
                             Some(*amend)
                         }
                         _ => None,
