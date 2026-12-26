@@ -10,6 +10,12 @@
 //! * the binding's cursor advances to the event's `cursor_after` in the same storage
 //!   transaction that admits the run.
 //!
+//! An event that can never fit (its mapping fails, or the workflow rejects its input or
+//! parameters) is consumed without a run. An event that only cannot start now, because
+//! something its run needs is missing for the moment, is not consumed: the cursor stays, the
+//! trigger fails with [`TriggerError::Unready`] and produces the event again when the
+//! supervisor restarts it.
+//!
 //! Admission and cursor therefore move together or not at all. A trigger restarted after a
 //! crash resumes from the stored cursor, so an admitted event is not produced again, and an
 //! event produced again anyway (after a crash between admission and the trigger learning of it,
@@ -76,6 +82,16 @@ pub enum TriggerError {
     /// The trigger failed; the supervisor restarts it with backoff.
     #[error("trigger failed: {0}")]
     Failed(String),
+    /// The event cannot start its run now because something the run needs is missing for the
+    /// moment, such as a step kind of a disabled plugin. Neither the cursor nor a run was
+    /// stored, so the event is admitted when it is emitted again later.
+    #[error("event {event_id} cannot start a run now and was not consumed: {reason}")]
+    Unready {
+        /// The event.
+        event_id: String,
+        /// What is missing.
+        reason: String,
+    },
     /// No binding with this identity is registered.
     #[error("binding {0} is not registered")]
     Unbound(BindingId),

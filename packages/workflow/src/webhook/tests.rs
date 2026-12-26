@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use bcode_workflow_models::{TriggerBinding, Workflow};
+use bcode_workflow_models::{PluginStep, Step, StepKind, TriggerBinding, Workflow};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -79,6 +79,51 @@ async fn run_count(storage: &dyn Storage) -> usize {
         .await
         .expect("runs")
         .len()
+}
+
+#[tokio::test]
+async fn a_delivery_that_cannot_start_now_asks_the_sender_to_come_back() {
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let engine = Engine::builder(Arc::clone(&storage), EngineConfig::new("webhooks")).build();
+    let mut workflow = Workflow::new(
+        "deploy",
+        vec![Step::new(
+            "build".into(),
+            StepKind::Plugin(PluginStep {
+                plugin: "gone".into(),
+                op: "build".into(),
+                version: 1,
+                config: Value::Null,
+            }),
+        )],
+    );
+    workflow
+        .triggers
+        .push(TriggerBinding::new("signal", json!({ "webhook": true })).named("hook"));
+    engine
+        .bind_triggers(&[TriggerSource::new(workflow)], &[])
+        .await
+        .expect("bind");
+    let listener = WebhookListener::start(engine, &config())
+        .await
+        .expect("start")
+        .expect("enabled");
+    let (status, body) = post(
+        &listener,
+        "/webhooks/hook",
+        &[("X-Bcode-Webhook-Token", TOKEN), ("X-Delivery-Id", "1")],
+        "text",
+    )
+    .await;
+    assert_eq!((status, body["error"].as_str()), (503, Some("not_ready")));
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("gone.build")
+    );
+    assert_eq!(run_count(&*storage).await, 0);
+    listener.stop().await;
 }
 
 #[tokio::test]

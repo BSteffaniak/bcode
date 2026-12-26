@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use super::super::kinds::{World, test_registry};
 use super::super::support::config;
 use crate::clock::ManualClock;
+use crate::registry::TaskRegistry;
 use crate::storage::{RunQuery, Storage, StorageReader};
 use crate::trigger::{
     BoundTrigger, TriggerError, TriggerEvent, TriggerHandle, TriggerKind, TriggerKinds,
@@ -210,10 +211,27 @@ pub fn trigger_engine_with(
     clock: &ManualClock,
     source: &Arc<Source>,
 ) -> Engine {
+    trigger_engine_on(
+        storage,
+        config,
+        clock,
+        source,
+        test_registry(&World::default()),
+    )
+}
+
+/// As [`trigger_engine_with`], running the task kinds of `registry`.
+pub fn trigger_engine_on(
+    storage: Arc<dyn Storage>,
+    config: EngineConfig,
+    clock: &ManualClock,
+    source: &Arc<Source>,
+    registry: TaskRegistry,
+) -> Engine {
     let owner = config.owner.as_str().to_owned();
     Engine::builder(storage, config)
         .clock(Arc::new(clock.clone()))
-        .registry(test_registry(&World::default()))
+        .registry(registry)
         .triggers(kinds(source, &owner))
         .build()
 }

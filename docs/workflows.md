@@ -381,11 +381,11 @@ input = "input"
 `kind = "<plugin>.<op>"`, with optional `version` (default 1) and `config`, a static value
 passed to the plugin. The plugin name `bcode` is reserved. Plugin steps validate whether or
 not their plugin is installed, but a run is admitted only while every plugin step's kind is
-provided: otherwise starting it is refused with `step_kind_unavailable`. A plugin that becomes
-unreachable during a call fails the step as a transient `plugin_unavailable`. When the
-plugin declares schemas for the step's input, config or output, a value outside them fails
-the step. See [Extending workflows with plugins](#extending-workflows-with-plugins) for
-writing one.
+provided: otherwise starting it is refused with `step_kind_unavailable`, and a trigger's event
+[waits](#delivery-guarantees). A plugin that becomes unreachable during a call fails the step
+as a transient `plugin_unavailable`. When the plugin declares schemas for the step's input,
+config or output, a value outside them fails the step. See [Extending workflows with
+plugins](#extending-workflows-with-plugins) for writing one.
 
 ### `shell.exec`
 
@@ -578,8 +578,9 @@ is bound, as far as that is possible before an event arrives:
 
 These are errors (`trigger_mapping_mismatch`): the binding does not start. What depends on the
 event is checked when the event is admitted: an event whose mapping fails, whose input or
-parameters the schemas reject, or whose working directory is not an absolute path, is consumed
-without a run, and the binding's status shows why.
+parameters the schemas reject, or whose working directory is not an absolute path, can never
+fit. It is consumed without a run, and the binding's status shows why. An event whose run only
+cannot start now is not consumed (see [Delivery guarantees](#delivery-guarantees)).
 
 Mapping parameters is how one [template](#templates) serves several triggers: bind it once
 per trigger, each binding with its own mapping. Two configured bindings of a `deploy` template
@@ -634,7 +635,11 @@ the ticks since then:
   only the newest, and `all` fires each, oldest first, up to `max_catch_up`.
 
 A binding's first start records the current time, so ticks before the binding existed are
-never missed. Each tick's event identity is its UTC time, such as `2026-01-01T03:00:00Z`.
+never missed. A tick whose run cannot start now waits as any other event does, and the policy
+decides about it when the binding starts again: with `skip`, one that waited longer than
+`grace_ms` is dropped.
+
+Each tick's event identity is its UTC time, such as `2026-01-01T03:00:00Z`.
 `event` holds `scheduled_at` (in the schedule's timezone), `scheduled_at_ms`, `fired_at_ms`,
 `missed` and `schedule`.
 
@@ -666,8 +671,10 @@ Deliveries are `POST /webhooks/<target>`, where `<target>` is a signal name or a
 identity with `#` written `%23`. Every request must carry the token, as
 `Authorization: Bearer <token>` or `X-Bcode-Webhook-Token: <token>`; anything else is refused
 with `401` before it reaches a binding. The listener answers `202` with each binding's outcome
-(`admitted` or `existing`), `404` for an unknown target and `409` for a binding that does not
-accept webhooks. Exposing it beyond the machine (a tunnel or proxy) is up to you.
+(`admitted` or `existing`), `404` for an unknown target, `409` for a binding that does not
+accept webhooks and `503` when a binding's run cannot start now: nothing keeps the delivery, so
+send it again later. Exposing it beyond the machine (a tunnel or
+proxy) is up to you.
 
 A delivery's event identity is the sender's delivery identity (`X-GitHub-Delivery`,
 `X-Delivery-Id`, `Idempotency-Key` or `X-Request-Id`), or a hash of its content when there is
@@ -713,6 +720,12 @@ config = { repo = "/Users/me/src/app", branch = "main" }
   same transaction. A crash before that transaction loses neither: the trigger restarts from
   the old position and produces the event again. A crash after it leaves both durable: the
   trigger resumes past the event, and an event produced again anyway finds its existing run.
+* **Events wait for what is missing.** An event whose run cannot start for the moment, such as
+  one of a workflow with a step of a disabled plugin, is not consumed: the cursor stays, and the
+  binding backs off with the reason. Once the plugin is enabled again the event starts its run.
+  Only an event that can never fit is dropped, and `bcode workflows triggers` shows it. Signals
+  and webhooks have no queue: the sender gets the reason and sends the event again, under the
+  same identity.
 * **One owner per binding.** Daemons sharing a store take a lease per binding, so one daemon at
   a time runs each trigger; another takes over when the holder stops or its lease expires.
   A daemon that lost a binding can neither admit runs for it nor move its cursor. Signals and

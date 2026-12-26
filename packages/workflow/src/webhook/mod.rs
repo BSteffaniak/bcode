@@ -322,6 +322,11 @@ async fn deliver(
         Err(error @ TriggerError::NotExternal(_)) => {
             problem(StatusCode::CONFLICT, "not_accepted", error.to_string())
         }
+        Err(error @ TriggerError::Unready { .. }) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_ready",
+            error.to_string(),
+        ),
         Err(error) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "delivery_failed",

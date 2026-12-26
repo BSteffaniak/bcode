@@ -207,6 +207,9 @@ impl Engine {
     /// * [`TriggerError::UnknownSignal`] when nothing registered matches `target`.
     /// * [`TriggerError::NotExternal`] when every binding `target` names is unusable or without
     ///   ingress.
+    /// * [`TriggerError::Unready`] when a binding's run cannot start now. Every other binding got
+    ///   the event; nothing keeps it for this one, so emit it again under the same identity
+    ///   later.
     /// * [`TriggerError::Engine`] for an empty event identity and storage failures.
     /// * [`TriggerError::Failed`] when a binding's cursor keeps moving under concurrent writers.
     pub async fn emit_trigger_event(
@@ -217,14 +220,19 @@ impl Engine {
     ) -> Result<Vec<EmittedEvent>, TriggerError> {
         let event = TriggerEvent::new(event_id, json!({ "last_event": event_id }), payload);
         let mut emitted = Vec::new();
+        let mut unready = None;
         for bound in self.ingress_targets(target, false)? {
-            let outcome = admit_event(&self.core, &bound, event.clone(), None).await?;
-            emitted.push(EmittedEvent {
-                binding: bound.trigger.id.clone(),
-                outcome,
-            });
+            match admit_event(&self.core, &bound, event.clone(), None).await {
+                Err(error @ TriggerError::Unready { .. }) => {
+                    unready.get_or_insert(error);
+                }
+                admitted => emitted.push(EmittedEvent {
+                    binding: bound.trigger.id.clone(),
+                    outcome: admitted?,
+                }),
+            }
         }
-        Ok(emitted)
+        unready.map_or(Ok(emitted), Err)
     }
 
     /// Deliver a webhook to the bindings `target` names that accept webhooks.
@@ -254,6 +262,7 @@ impl Engine {
         });
         let event = TriggerEvent::new(&event_id, json!({ "last_event": event_id }), payload);
         let mut emitted = Vec::new();
+        let mut unready = None;
         for bound in self.ingress_targets(target, true)? {
             let policy = self
                 .core
@@ -262,21 +271,26 @@ impl Engine {
                 .get(&bound.trigger.binding.kind)
                 .and_then(|kind| kind.ingress(&bound.trigger.binding))
                 .and_then(|ingress| ingress.webhook);
-            let outcome = if policy.is_some_and(|policy| policy.require_verified_token)
+            let admitted = if policy.is_some_and(|policy| policy.require_verified_token)
                 && !delivery.token_verified
             {
-                TriggerEventOutcome::Rejected {
+                Ok(TriggerEventOutcome::Rejected {
                     reason: "the delivery's token was not verified".into(),
-                }
+                })
             } else {
-                admit_event(&self.core, &bound, event.clone(), None).await?
+                admit_event(&self.core, &bound, event.clone(), None).await
             };
-            emitted.push(EmittedEvent {
-                binding: bound.trigger.id.clone(),
-                outcome,
-            });
+            match admitted {
+                Err(error @ TriggerError::Unready { .. }) => {
+                    unready.get_or_insert(error);
+                }
+                admitted => emitted.push(EmittedEvent {
+                    binding: bound.trigger.id.clone(),
+                    outcome: admitted?,
+                }),
+            }
         }
-        Ok(emitted)
+        unready.map_or(Ok(emitted), Err)
     }
 
     /// The usable bindings with ingress that `target` names, restricted to webhook ingress when

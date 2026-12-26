@@ -73,11 +73,14 @@ impl TriggerSink {
 
     /// Admit `event` and advance the cursor to its `cursor_after`, atomically. Returns once
     /// both are durable. An event admitted before returns its existing run; an event whose
-    /// input is rejected is consumed without a run.
+    /// mapping fails or whose input is rejected is consumed without a run.
     ///
     /// # Errors
     ///
     /// * [`TriggerError::Fenced`] when another engine holds the binding.
+    /// * [`TriggerError::Unready`] when the event's run cannot start now. The cursor stays: a
+    ///   trigger should fail with this error, so that it is restarted and produces the event
+    ///   again.
     /// * [`TriggerError::Unbound`] when the binding is no longer registered.
     /// * [`TriggerError::EngineGone`] and [`TriggerError::Engine`].
     pub async fn emit(&self, event: TriggerEvent) -> Result<TriggerEventOutcome, TriggerError> {

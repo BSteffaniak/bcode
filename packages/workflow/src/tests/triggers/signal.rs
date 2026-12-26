@@ -8,10 +8,13 @@ use bcode_workflow_models::{
 };
 use serde_json::{Value, json};
 
-use super::support::{Source, cursor_of, health_of, runs, sources, status_of, trigger_engine};
+use super::support::{
+    Source, cursor_of, health_of, runs, sources, status_of, trigger_engine, trigger_engine_on,
+};
 use crate::Engine;
 use crate::clock::ManualClock;
-use crate::tests::support::{Backend, START, Store};
+use crate::registry::TaskRegistry;
+use crate::tests::support::{Backend, START, Store, config, plugin};
 use crate::trigger::TriggerError;
 
 fn deploy() -> Workflow {
@@ -219,7 +222,53 @@ async fn webhooks_follow_their_binding_terms(backend: Backend) {
     ));
 }
 
+async fn a_signal_that_cannot_start_now_is_refused_and_can_be_sent_again(backend: Backend) {
+    let store = Store::new(backend).await;
+    let mut waiting = deploy();
+    waiting.steps = vec![plugin("build", "echo", json!({}))];
+    let bound = sources(&[waiting, audit()]);
+    let off = trigger_engine_on(
+        Arc::clone(&store.storage),
+        config("off"),
+        &ManualClock::new(START),
+        &Arc::new(Source::default()),
+        TaskRegistry::with_builtins(),
+    );
+    off.bind_triggers(&bound, &[]).await.expect("bind");
+    let refused = off
+        .emit_trigger_event("deploy", "e1", json!({ "ref": "main" }))
+        .await
+        .expect_err("one binding cannot start");
+    assert!(
+        matches!(&refused, TriggerError::Unready { event_id, reason }
+            if event_id == "e1" && reason.contains("step kind test.echo")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        cursor_of(&*store.storage, "deploy-flow#deploy").await,
+        None,
+        "the event is not consumed"
+    );
+    assert_eq!(runs(&*store.storage).await.len(), 1, "the other one got it");
+
+    let on = trigger_engine(
+        Arc::clone(&store.storage),
+        "on",
+        &ManualClock::new(START),
+        &Arc::new(Source::default()),
+    );
+    on.bind_triggers(&bound, &[]).await.expect("bind");
+    let sent = outcomes(
+        &on.emit_trigger_event("deploy", "e1", json!({ "ref": "main" }))
+            .await
+            .expect("emit again"),
+    );
+    assert!(matches!(sent[0].1, TriggerEventOutcome::Existing { .. }));
+    assert!(matches!(sent[1].1, TriggerEventOutcome::Admitted { .. }));
+}
+
 both_backends!(
+    a_signal_that_cannot_start_now_is_refused_and_can_be_sent_again,
     signals_are_idempotent_and_fan_out_by_name,
     webhooks_follow_their_binding_terms,
 );

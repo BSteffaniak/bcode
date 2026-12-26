@@ -69,6 +69,20 @@ fn map_event(core: &Core, bound: &Bound, event: &TriggerEvent) -> Result<Mapped,
     Ok((input, params, working_directory))
 }
 
+/// What `event` maps to when the workflow accepts it, or why it can never have a run.
+fn fit_event(core: &Core, bound: &Bound, event: &TriggerEvent) -> Result<Mapped, String> {
+    let mapped = map_event(core, bound, event)?;
+    let invalid = validate::check_run_values(&bound.workflow, &mapped.0, &mapped.1);
+    if invalid.is_empty() {
+        Ok(mapped)
+    } else {
+        Err(format!(
+            "the run input or parameters are invalid: {}",
+            validate::summarize(&invalid)
+        ))
+    }
+}
+
 /// The cursor after the stored one, at `value`.
 async fn next_cursor(
     core: &Core,
@@ -129,9 +143,10 @@ pub async fn advance_cursor(
 
 /// Admit `event` for `bound` and advance its cursor in one transaction.
 ///
-/// An event whose run already exists only advances the cursor. An event whose input or
-/// parameters mapping fails, or whose input or parameters the workflow rejects, is consumed:
-/// the cursor advances without a run.
+/// An event whose run already exists only advances the cursor. An event whose mapping fails, or
+/// whose input or parameters the workflow rejects, can never fit and is consumed: the cursor
+/// advances without a run. An event whose run cannot start for any other reason is not consumed
+/// ([`TriggerError::Unready`]).
 pub async fn admit_event(
     core: &Core,
     bound: &Bound,
@@ -156,8 +171,7 @@ pub async fn admit_event(
         .await?;
         TriggerEventOutcome::Existing { run_id }
     } else {
-        let prepared = match map_event(core, bound, &event) {
-            Err(reason) => Err(reason),
+        match fit_event(core, bound, &event) {
             Ok((input, params, working_directory)) => {
                 let submission = Submission {
                     target: SubmissionTarget::Reference {
@@ -174,18 +188,24 @@ pub async fn admit_event(
                     pre_approved_tools: Vec::new(),
                     launch_context: None,
                 };
-                match admission::prepare(core, submission).await {
-                    Ok(admission) => Ok(admission),
-                    Err(EngineError::Validation(diagnostics)) => Err(format!(
-                        "the run input or parameters are invalid: {}",
-                        validate::summarize(&diagnostics)
-                    )),
-                    Err(other) => return Err(other.into()),
-                }
+                let admission = admission::prepare(core, submission)
+                    .await
+                    .map_err(|error| match error {
+                        EngineError::Validation(diagnostics) => TriggerError::Unready {
+                            event_id: event.event_id.clone(),
+                            reason: validate::summarize(&diagnostics),
+                        },
+                        other => other.into(),
+                    })?;
+                admit_with_cursor(core, id, admission, &event, lease).await?
             }
-        };
-        match prepared {
             Err(reason) => {
+                tracing::warn!(
+                    binding = %id,
+                    event = event.event_id,
+                    reason,
+                    "a trigger event that can never fit was dropped"
+                );
                 advance_cursor(
                     core,
                     id,
@@ -196,7 +216,6 @@ pub async fn admit_event(
                 .await?;
                 TriggerEventOutcome::Rejected { reason }
             }
-            Ok(admission) => admit_with_cursor(core, id, admission, &event, lease).await?,
         }
     };
     core.triggers.record_event(

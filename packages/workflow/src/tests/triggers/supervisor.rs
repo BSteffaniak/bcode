@@ -4,16 +4,17 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bcode_workflow_models::{TriggerHealth, Workflow};
+use bcode_workflow_models::{Schema, TriggerEventOutcome, TriggerHealth, Workflow};
 use serde_json::json;
 
 use super::support::{
     Source, cursor_of, eventually, health_of, keys, sources, status_of, trigger_engine,
-    trigger_engine_with, watched,
+    trigger_engine_on, trigger_engine_with, watched,
 };
 use crate::Engine;
 use crate::clock::ManualClock;
-use crate::tests::support::{Backend, START, Store, TTL, config};
+use crate::registry::TaskRegistry;
+use crate::tests::support::{Backend, START, Store, TTL, config, plugin};
 use crate::trigger::TriggerBackoff;
 
 const BINDING: &str = "watched#repo";
@@ -228,9 +229,95 @@ async fn a_wrong_configuration_waits_for_its_change(backend: Backend) {
     engine.stop_triggers().await.expect("stop");
 }
 
+async fn events_wait_for_a_missing_step_kind(backend: Backend) {
+    let store = Store::new(backend).await;
+    let clock = ManualClock::new(START);
+    let source = Arc::new(Source::default());
+    let mut workflow = watched(json!({}));
+    workflow.steps = vec![plugin("build", "echo", json!({}))];
+    source.push_many(2);
+
+    // The plugin that provides `test.echo` is off.
+    let off = trigger_engine_on(
+        Arc::clone(&store.storage),
+        config("off"),
+        &clock,
+        &source,
+        TaskRegistry::with_builtins(),
+    );
+    off.bind_triggers(&sources(&[workflow.clone()]), &[])
+        .await
+        .expect("bind");
+    until_failed(&off).await;
+    let health = health_of(&off, BINDING).await;
+    assert!(
+        matches!(&health, TriggerHealth::Backoff { error, .. }
+            if error.contains("changes-2") && error.contains("step kind test.echo")
+                && !error.contains("input")),
+        "{health:?}"
+    );
+    assert_eq!(cursor_of(&*store.storage, BINDING).await, None);
+    assert_eq!(keys(&*store.storage).await, Vec::<String>::new());
+    off.stop_triggers().await.expect("stop");
+
+    // On again: the event starts its run.
+    let on = trigger_engine(Arc::clone(&store.storage), "on", &clock, &source);
+    on.bind_triggers(&sources(&[workflow]), &[])
+        .await
+        .expect("bind");
+    on.supervise_triggers().await.expect("pass");
+    wait_for_cursor(&store, 2).await;
+    assert_eq!(
+        keys(&*store.storage).await,
+        ["trigger/watched#repo/changes-2"]
+    );
+    on.stop_triggers().await.expect("stop");
+}
+
+async fn an_event_that_never_fits_is_dropped_and_shown(backend: Backend) {
+    let store = Store::new(backend).await;
+    let clock = ManualClock::new(START);
+    let source = Arc::new(Source::default());
+    let mut workflow = watched(json!({ "batch": 1 }));
+    workflow.input = Some(Schema(json!({
+        "type": "object",
+        "properties": {"changes": {"type": "array", "items": {"type": "integer"}}}
+    })));
+    source.push(json!("not a number"));
+    let engine = trigger_engine(Arc::clone(&store.storage), "a", &clock, &source);
+    engine
+        .bind_triggers(&sources(&[workflow]), &[])
+        .await
+        .expect("bind");
+    engine.supervise_triggers().await.expect("pass");
+    wait_for_cursor(&store, 1).await;
+    let probe = engine.clone();
+    eventually("the dropped event to be shown", || {
+        let engine = probe.clone();
+        async move {
+            let status = status_of(&engine, BINDING).await;
+            matches!(
+                status.last_event.map(|event| event.outcome),
+                Some(TriggerEventOutcome::Rejected { reason }) if reason.contains("the run input")
+            )
+        }
+    })
+    .await;
+    assert_eq!(health_of(&engine, BINDING).await, TriggerHealth::Running);
+    source.push(json!(1));
+    wait_for_cursor(&store, 2).await;
+    assert_eq!(
+        keys(&*store.storage).await,
+        ["trigger/watched#repo/changes-2"]
+    );
+    engine.stop_triggers().await.expect("stop");
+}
+
 both_backends!(
     a_panicked_trigger_is_shown_and_restarted,
     a_wrong_configuration_waits_for_its_change,
+    events_wait_for_a_missing_step_kind,
+    an_event_that_never_fits_is_dropped_and_shown,
     failed_triggers_restart_with_backoff,
     changed_configuration_restarts_the_handle,
 );
