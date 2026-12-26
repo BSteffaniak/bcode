@@ -394,8 +394,8 @@ agent = { model = "sonnet" }
 * The tool must be installed and signed in there. On a new machine it may answer slowly at first, so
   Bcode tries for some minutes, but never gives a task twice. When a task cannot begin, the machine
   stays, and you are told how to give the task later, and whether an agent may have it already.
-* `bcode machine sessions` shows which sessions are `working` and which `waits for you`. Open one to
-  answer it.
+* `bcode machine sessions` shows which sessions are `working`, which `waits for you` and which `waits
+  for its limit`, with the time. Open one to answer it.
 * What the agent should do besides the task, such as how to hand in its work, belongs in your
   [instructions](#instructions).
 
@@ -567,6 +567,11 @@ when something changed, and twice shortly before the end.
 * **Otherwise** `bcode machine continue NAME` goes on whenever you like, on a new machine or, with
   `--as`, under another name. Saved work is kept for 30 days, or until `delete NAME`.
 
+**What could not be saved** is told, as with files of another user that cannot be read. The rest of
+such a checkout is saved. Bcode then does not delete the machine: agents work on until its time is up,
+and the work moves on after that. `bcode machine list` names the checkouts, and so does the machine
+that goes on.
+
 Running programs do not move: an agent's turn is ended and it is asked to go on. A checkout whose
 remote no longer has the commits it builds on cannot be put back; what was saved of it is then in
 `~/unrestored`.
@@ -575,6 +580,36 @@ The machine only gets links that store these two files and expire with it. The s
 unpublished work, so keep it private. `save_work = true` also saves the work of machines that keep
 their disk, for `continue` to copy; `save_work = false` turns all of this off, and
 `auto_continue = false` leaves going on to you.
+
+## Usage limits
+
+When the usage limit of a subscription is reached, the agents that use it wait and [go on by
+themselves](../../docs/managed-external-sessions.md#usage-limits) after the reset. A machine on which
+nothing else happens does not have to run meanwhile:
+
+* **It stops**, and is started again after the reset, for its usual number of hours. `bcode machine
+  list` and `sessions` tell when. `bcode machine start NAME` starts it earlier, and one that you
+  `stop` yourself stays off.
+* **One that keeps nothing** when it is off runs on, unless you set `delete_for_limits = true`. Then
+  its work is saved and it is deleted, if its work [moves on by
+  itself](#machines-that-run-out-of-time). After the reset, a new machine under the same name goes
+  on with it, or earlier with `bcode machine continue NAME`. What is not saved is lost: files that
+  Git ignores, such as `.env`, and everything outside of checkouts.
+* **Only when nobody uses it.** No agent there works or asks something, also none that another
+  session began. No terminal is open there, not even a detached one of `tmux`, and no `bcode machine`
+  command of this computer is connected. Anything else that runs there ends with the machine, such as
+  a server or a long build.
+* **Only when it is worth it.** The time of the reset is known for all sessions that wait, and the
+  first is at least ten minutes away.
+* **Only when nothing is lost by it.** A provider may say that stopping or starting loses something. Its
+  machines run on, as nobody is there to be asked.
+
+`bcode machine status` shows until when such a machine is off, and `bcode machine wait` waits on.
+
+The process in the background that moves work on does this too, so this computer has to run. It looks
+at each running machine that it may stop every five minutes. When this computer was off at the
+reset, the machine starts as soon as Bcode runs again, within a day. The computers you `add` are
+never stopped. `stop_for_limits = false` leaves machines running.
 
 ## Configuration
 
@@ -602,6 +637,8 @@ claude = "subscription"   # or "broker" or "none"; see below
 setup = "/home/me/machine-setup.sh"   # local script, run on each new machine
 save_work = true      # or `false`; by default for machines that keep nothing
 auto_continue = true  # work in progress there moves on to a new machine by itself
+stop_for_limits = true   # off while every agent there waits for a usage limit; see above
+delete_for_limits = false   # the same for machines that keep nothing: `true` saves and deletes them
 
 [plugins.config."bcode.machines".broker]
 url = "https://broker.example"

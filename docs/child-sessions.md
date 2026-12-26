@@ -100,7 +100,7 @@ Hierarchy is explored incrementally, including loaded collapsed coordinators. Co
 
 ## Activity and authority
 
-Running, queued, permission wait, input wait, idle, failed, interrupted, and unknown are normalized observations; multiple facts may coexist. Idle does not mean accepted or completed, and an idle coordinator can have active descendants. Assignment acceptance remains orchestration-owned.
+Running, queued, permission wait, input wait, limit wait, idle, failed, interrupted, and unknown are normalized observations; multiple facts may coexist. Idle does not mean accepted or completed, and an idle coordinator can have active descendants. Assignment acceptance remains orchestration-owned.
 
 **Settled** means the latest recorded turn completed with no newer pending work. It is not assignment acceptance. A later turn, queue entry, or request for input takes precedence. A released scheduler alone is neither evidence of failure nor proof of completion.
 
