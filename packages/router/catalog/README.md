@@ -1,6 +1,6 @@
 # brouter_catalog
 
-Curated fallback model catalog for brouter. For configured models, this catalog is only used when provider APIs/cache, the model's own settings, and user overrides do not provide metadata.
+Curated fallback model catalog for brouter. For configured models, this catalog is only used when provider APIs/cache, the model's own settings, and user overrides do not provide metadata. A model whose `input_cost_per_million` and `output_cost_per_million` are both zero counts as having no price in its own settings, so catalog prices can apply to it.
 
 It also adds its entries for a configured provider as routeable models, named `<provider id>/<upstream model>`, unless that provider already has the upstream model configured or discovered. Setting `allow_fallback_catalog = false` under `[router.metadata]` stops these additions, but configured models still get fallback metadata.
 
