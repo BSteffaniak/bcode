@@ -27,7 +27,8 @@ pub enum SessionStorageRelocation {
     DestinationConflict,
 }
 
-/// Return whether a session at an explicitly supplied root currently has a live owner.
+/// Return whether a session at an explicitly supplied root currently has an owner that is live or
+/// cannot be classified.
 ///
 /// # Errors
 ///

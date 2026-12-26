@@ -126,7 +126,7 @@ pub enum SessionLeaseError {
         /// Session whose lease identity was incomplete.
         session_id: SessionId,
     },
-    /// Another daemon with an incompatible storage writer currently has the session open.
+    /// Another registration, such as one from another daemon instance, still holds the session.
     #[error("session {session_id} is open in another incompatible Bcode writer{owner_summary}")]
     OwnedByOtherDaemon {
         /// Session whose access could not be registered.
@@ -245,7 +245,8 @@ pub struct SessionOwnerObservation {
 ///
 /// # Errors
 ///
-/// Returns an error when the owner directory cannot be inspected.
+/// Returns an error when reading an owner directory entry fails. A directory that cannot be
+/// opened is reported as having no owners.
 pub fn session_owner_observations(
     root: &Path,
     session_id: SessionId,
@@ -275,11 +276,13 @@ pub fn session_owner_observations(
     Ok(observations)
 }
 
-/// Return live owner metadata for one session without mutating owner records.
+/// Return metadata of one session's owners that are live or cannot be classified, without
+/// mutating owner records.
 ///
 /// # Errors
 ///
-/// Returns an error when the owner directory cannot be inspected.
+/// Returns an error when reading an owner directory entry fails. A directory that cannot be
+/// opened is reported as having no owners.
 pub fn active_session_owners(
     root: &Path,
     session_id: SessionId,
@@ -313,16 +316,17 @@ pub fn active_session_owners(
 
 /// Register ownership for a session.
 ///
-/// This briefly takes the coordinator lock, removes dead process registrations, rejects a live
-/// owner from another daemon instance or writer epoch, and writes this process registration.
+/// This briefly takes the coordinator lock, removes dead process registrations, rejects a
+/// remaining owner that is not the same daemon instance, and writes this process registration.
 /// Multiple registrations are allowed only for the same explicit daemon instance so many clients
 /// can continue routing through one owning daemon.
 ///
 /// # Errors
 ///
-/// Returns an error if the coordinator lock cannot be opened/locked, the lock stays contended for
-/// the bounded wait budget, owner metadata cannot be
-/// read/written, or an incompatible live build is already registered for the session.
+/// Returns an error if the context has no storage writer epoch, the coordinator lock cannot be
+/// opened/locked, the lock stays contended for the bounded wait budget, owner metadata is
+/// malformed or cannot be read/written, or another daemon instance is registered for the
+/// session.
 pub fn acquire_session_lease(
     root: &Path,
     session_id: SessionId,
@@ -364,10 +368,12 @@ pub fn acquire_session_lease(
     })
 }
 
-/// Report whether exclusive session maintenance currently holds the coordinator lock.
+/// Report whether the coordinator lock is currently held, as it is during exclusive session
+/// maintenance.
 ///
-/// This is a non-mutating admission check. A `false` result is not a lease: callers that need
-/// exclusive maintenance must still acquire and retain [`SessionMaintenanceGuard`].
+/// Lease registration and session writes also hold the lock briefly, so `true` can be reported
+/// for them too. This is a non-mutating admission check. A `false` result is not a lease: callers
+/// that need exclusive maintenance must still acquire and retain [`SessionMaintenanceGuard`].
 ///
 /// # Errors
 ///
@@ -435,7 +441,8 @@ fn abort_at_lease_handoff_boundary() {
 ///
 /// # Errors
 ///
-/// Returns an error if writer identity is missing or owner metadata cannot be written.
+/// Returns an error if writer identity is missing, another owner record is present, or owner
+/// metadata cannot be read or written.
 pub fn transition_session_maintenance_to_lease(
     maintenance: SessionMaintenanceGuard,
     root: &Path,

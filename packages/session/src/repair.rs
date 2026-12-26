@@ -120,7 +120,8 @@ pub enum SessionRepairError {
 ///
 /// # Errors
 ///
-/// Returns an error if filesystem inspection fails.
+/// Returns an error if filesystem inspection fails or a valid database's projection status cannot
+/// be read.
 pub async fn doctor_session(
     root: &Path,
     session_id: SessionId,
@@ -132,7 +133,8 @@ pub async fn doctor_session(
 ///
 /// # Errors
 ///
-/// Returns an error if filesystem operations, backup creation, or lease acquisition fail.
+/// Returns an error if filesystem operations, backup creation, or lease acquisition fail, or a
+/// valid database's projection status cannot be read.
 pub async fn repair_session(
     root: &Path,
     session_id: SessionId,

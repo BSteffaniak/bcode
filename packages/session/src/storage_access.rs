@@ -84,7 +84,7 @@ pub fn record_session_access(
 ///
 /// # Errors
 /// Rejects missing canonical storage, unsafe tracking paths, hard links, corruption, contention,
-/// unsupported platforms or IO. Only a missing tracking file yields `Unknown`.
+/// unsupported platforms or IO. Only a missing or empty tracking file yields `Unknown`.
 pub fn observe_session_access(
     root: &Path,
     session_id: SessionId,

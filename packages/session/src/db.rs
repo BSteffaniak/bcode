@@ -1895,7 +1895,7 @@ impl SessionDb {
             .await
     }
 
-    /// Return all tool-run projection rows for `tool_call_id`.
+    /// Return the tool-run projection row for `tool_call_id`, if any.
     ///
     /// # Errors
     ///
@@ -4465,12 +4465,16 @@ impl SessionDb {
         Ok(first.zip(last))
     }
 
-    /// Return all canonical events in sequence order, preserving unknown or
-    /// future semantic events as inert legacy history.
+    /// Return all canonical events in sequence order, verifying each row's sequence and session
+    /// identity.
+    ///
+    /// Events of unknown kinds that list an unknown storage feature this build may read past are
+    /// preserved as inert history.
     ///
     /// # Errors
     ///
-    /// Returns an error if the query fails or a persisted envelope is malformed.
+    /// Returns an error if the query fails, an event cannot be decoded, or a row's sequence or
+    /// session identity does not match.
     pub async fn all_events(&self) -> SessionDbResult<Vec<SessionEvent>> {
         let rows = self
             .db
@@ -4488,8 +4492,8 @@ impl SessionDb {
     /// Return all canonical events in sequence order using strict persisted DTO
     /// decoding.
     ///
-    /// Repair, doctor, reindex, and migration flows should use this instead of
-    /// [`Self::all_events`] so damaged records are surfaced rather than skipped.
+    /// Events are decoded as by [`Self::all_events`], but row sequences and session identities
+    /// are not checked against the decoded events.
     ///
     /// # Errors
     ///
@@ -4498,11 +4502,6 @@ impl SessionDb {
         strict_events(&**self.db).await
     }
 
-    /// Return a bounded history page from canonical DB events.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if event queries or deserialization fail.
     /// Read an initial observation page with aggregate decode admission.
     /// Ordinary history reads retain their existing API and policy.
     /// # Errors
@@ -4974,11 +4973,12 @@ impl SessionDb {
         Ok(events)
     }
 
-    /// Return model-context events from canonical DB events and indexed compaction metadata.
+    /// Return the next queue-visible submission: the earliest accepted one that is no longer
+    /// pending, else the earliest accepted pending one.
     ///
     /// # Errors
     ///
-    /// Returns an error if event queries or deserialization fail.
+    /// Returns an error if write readiness validation, the query, or record decoding fails.
     pub(crate) async fn submission_queue_head(
         &self,
     ) -> SessionDbResult<Option<bcode_session_models::SubmissionRecord>> {
@@ -5400,7 +5400,8 @@ impl SessionDb {
         Ok(latest)
     }
 
-    /// Return events from the canonical event table for the inclusive sequence range.
+    /// Return events from the canonical event table for the inclusive sequence range, at most
+    /// `max_events` of them from the start of the range.
     ///
     /// # Errors
     ///

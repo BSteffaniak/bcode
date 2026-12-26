@@ -70,8 +70,9 @@ impl SessionDb {
     /// Read the bounded card-band projection from maintained derived rows.
     ///
     /// # Errors
-    /// Fails only when the selected-model row cannot be read; stale usage or transcript
-    /// projections are reported as issues in the result.
+    /// Fails when the selected-model row, canonical tail or transcript projection cannot be read.
+    /// Unavailable usage and a transcript projection behind history are reported as issues in the
+    /// result.
     pub async fn glance_projection(&self) -> SessionDbResult<SessionGlanceProjection> {
         let database = self.database();
         let mut projection = SessionGlanceProjection::default();

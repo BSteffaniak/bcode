@@ -878,12 +878,8 @@ impl SessionManager {
         Ok(Self::from_store(store, sessions, true))
     }
 
-    /// Create a session manager backed by a session store root with metrics and shared migration
-    /// operation coordination.
-    ///
-    /// # Errors
-    ///
-    /// Create a session manager backed by a session store root with lease owner metadata.
+    /// Create a session manager backed by a session store root with metrics and lease owner
+    /// metadata.
     ///
     /// # Errors
     ///
@@ -925,7 +921,7 @@ impl SessionManager {
         Self::from_store(store, BTreeMap::new(), false)
     }
 
-    /// Create a lazy persistent session manager with lease owner metadata and shared migration
+    /// Create a session manager around an already configured session store.
     fn from_store(
         store: SessionStore,
         sessions: BTreeMap<SessionId, SessionState>,
@@ -970,14 +966,16 @@ impl SessionManager {
         }
     }
 
-    /// Start or join server-owned preparation for opening one persistent session.
+    /// Classify whether one session can be opened, without spawning work or migrating storage.
     ///
-    /// Current storage returns a terminal ready snapshot without spawning work. Known legacy
-    /// storage starts one detached, per-session migration operation that survives observer loss.
+    /// Returns a terminal snapshot: ready, or the reason the session cannot be opened normally
+    /// (incompatible writer, read-only, newer storage features, or repair required).
     ///
     /// # Errors
     ///
-    /// Returns an error if bounded storage classification fails or the session does not exist.
+    /// Returns [`SessionError::NotFound`] when the session does not exist,
+    /// [`SessionError::StorageMigrationRequired`] for known legacy storage that is not owned by
+    /// this manager, or a database error when the session database cannot be opened.
     pub async fn prepare_session_open(
         &self,
         session_id: SessionId,
@@ -1900,7 +1898,8 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when provenance is invalid or targets a different parent.
+    /// Returns an error when provenance is invalid or targets a different parent, or the parent
+    /// session is unavailable.
     pub async fn admit_shared_execution_session(
         &self,
         parent: SessionId,
@@ -1933,8 +1932,8 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when the parent is unavailable, provenance is invalid, or persistence
-    /// fails.
+    /// Returns an error when the parent is unavailable, provenance is invalid, the requested
+    /// directory differs from the parent's, or persistence fails.
     pub async fn create_fresh_execution_session(
         &self,
         name: Option<String>,
@@ -1966,13 +1965,14 @@ impl SessionManager {
 
     /// Create a fresh isolated execution session in an explicitly declared worktree.
     ///
-    /// This low-level boundary accepts only a path already validated by the owning worktree
-    /// domain. Product hosts must call `bcode_worktree::validate_registered_worktree` first.
+    /// This low-level boundary expects a path already validated by the owning worktree domain and
+    /// does not check it. Product hosts must call `bcode_worktree::validate_registered_worktree`
+    /// first.
     ///
     /// # Errors
     ///
-    /// Returns an error when the parent is unavailable, the worktree directory is not an existing
-    /// directory, provenance is invalid, or persistence fails.
+    /// Returns an error when the parent is unavailable, provenance is invalid, or persistence
+    /// fails.
     pub async fn create_fresh_execution_session_in_worktree(
         &self,
         name: Option<String>,
@@ -2109,8 +2109,8 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when the parent generation changed, the worktree directory is invalid,
-    /// provenance is invalid, or persistence fails.
+    /// Returns an error when the parent generation changed, provenance is invalid, or persistence
+    /// fails. The worktree directory is not checked here.
     pub async fn create_fixed_generation_execution_session_in_worktree(
         &self,
         name: Option<String>,
@@ -2304,7 +2304,8 @@ impl SessionManager {
     /// Return one stable bounded page of native session summaries ordered by update time and ID.
     ///
     /// An empty `session_ids` set selects from the complete native catalog. The cursor is exclusive.
-    /// This method retains at most `limit + 1` summaries while scanning the loaded catalog.
+    /// This method retains at most `limit + 1` summaries while scanning the loaded catalog, and
+    /// returns all of them, so a result longer than `limit` means that more follow.
     pub async fn session_summaries_page(
         &self,
         session_ids: &BTreeSet<SessionId>,
@@ -2391,6 +2392,9 @@ impl SessionManager {
         selected.into_values().collect()
     }
 
+    /// Return catalog entries, including load status, for all sessions currently in memory.
+    ///
+    /// Starts the background catalog load if needed but does not wait for it.
     pub async fn all_session_catalog_entries(&self) -> Vec<SessionCatalogEntry> {
         self.start_catalog_load();
         let handles = {
@@ -2867,7 +2871,8 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns [`SessionError::NotFound`] when the session does not exist.
+    /// Returns [`SessionError::NotFound`] when the session does not exist, or an error if the
+    /// requested limit exceeds the normal-read bound or canonical events cannot be read.
     pub async fn session_history_page(
         &self,
         session_id: SessionId,
@@ -3322,7 +3327,8 @@ impl SessionManager {
             .await
     }
 
-    /// Return source events in an inclusive sequence range.
+    /// Return source events in an inclusive sequence range, at most `max_events` of them from
+    /// the start of the range.
     ///
     /// # Errors
     ///
