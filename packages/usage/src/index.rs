@@ -465,7 +465,7 @@ impl UsageIndex {
 
     /// Remove unverifiable source contributions and invalidate report cursors atomically.
     /// # Errors
-    /// Returns an error for unavailable storage or revision overflow.
+    /// Returns an error for missing, incompatible, or unavailable storage, or revision overflow.
     pub async fn invalidate(&self, session_id: SessionId) -> Result<(), String> {
         let (_lock, db) = self.open(false).await?;
         let tx = db.begin_transaction().await.map_err(error)?;

@@ -164,6 +164,8 @@ fn csv_cell(value: &str) -> String {
 }
 
 /// Export normalized request estimates without mixing currencies or treating unknown cost as zero.
+///
+/// Only `report.requests` is exported, so an accumulated summary yields just the header.
 #[must_use]
 pub fn export_csv(report: &UsageReport) -> String {
     use std::fmt::Write;
