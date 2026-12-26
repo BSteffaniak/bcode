@@ -66,7 +66,7 @@ use bmux_tui::composition::TextBlock;
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, Text, TextWrap};
 
-use super::common::{self, HeaderSegment, SourceText, TextSource};
+use super::common::{self, HeaderSegment, SourceText, TextSource, sanitize};
 use super::group::{
     ActivitySlots, DisclosureRow, ItemStack, marker_header_line, place, placed_width,
     raised_surface, role_style, status_title_role,
@@ -309,18 +309,6 @@ pub struct ToolAnatomy {
 }
 
 // ---- untrusted text ----------------------------------------------------------------------
-
-/// Replace control characters with spaces byte-for-byte, so byte offsets into the original
-/// text stay valid (A15).
-fn sanitize(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            let replaced = c.is_control();
-            let count = if replaced { c.len_utf8() } else { 1 };
-            std::iter::repeat_n(if replaced { ' ' } else { c }, count)
-        })
-        .collect()
-}
 
 /// The newline-separated source text of consecutive `lines` of `text` (from [`source_lines`]):
 /// the logical text a copy of their block reads (C34).
@@ -1317,9 +1305,9 @@ impl Composer<'_> {
                         );
                     } else if let Some(label) = &header.label {
                         segments.push(if header.tool.is_none() {
-                            HeaderSegment::required(label.clone(), label_style).truncatable()
+                            HeaderSegment::required(sanitize(label), label_style).truncatable()
                         } else {
-                            HeaderSegment::optional(label.clone(), label_style, 2)
+                            HeaderSegment::optional(sanitize(label), label_style, 2)
                         });
                     }
                 }
@@ -1343,7 +1331,7 @@ impl Composer<'_> {
                 }
                 "status" => {
                     if let Some(status) = &header.status_text {
-                        segments.push(HeaderSegment::optional(status.clone(), meta, 4));
+                        segments.push(HeaderSegment::optional(sanitize(status), meta, 4));
                     }
                 }
                 "timing" if timing_visible => {
@@ -1385,8 +1373,9 @@ impl Composer<'_> {
         HeaderValues {
             tool_name: presentation
                 .display_name
-                .clone()
-                .or_else(|| header.tool.clone()),
+                .as_ref()
+                .or(header.tool.as_ref())
+                .map(|name| sanitize(name)),
             bullet: bullet_glyph(self.theme).to_owned(),
             elapsed_text: header.duration_ms.map(common::elapsed_label),
         }
@@ -1425,13 +1414,16 @@ impl Composer<'_> {
                     .clone()
                     .or_else(|| header.label.clone())
                     .map(|text| (sanitize(&text), label_style)),
-                "tool" => tool_name.clone().map(|text| (sanitize(&text), label_style)),
+                "tool" => tool_name.clone().map(|text| (text, label_style)),
                 "target" => header
                     .target
                     .as_ref()
                     .map(|text| (sanitize(text), self.style("tool.argument"))),
                 "title" => header.title.as_ref().map(|text| (sanitize(text), meta)),
-                "status" => header.status_text.clone().map(|text| (text, meta)),
+                "status" => header
+                    .status_text
+                    .as_ref()
+                    .map(|text| (sanitize(text), meta)),
                 "timing" if timing_visible => header.timing.clone().map(|text| (text, meta)),
                 "elapsed" if timing_visible => elapsed_text.clone().map(|text| (text, meta)),
                 "count" => header.count.map(|count| {
@@ -1517,7 +1509,7 @@ impl Composer<'_> {
         let marker = common::disclosure_marker(Disclosure::Collapsed, self.theme.chrome.icons);
         let spans = vec![
             common::span(format!("{marker} "), meta),
-            common::span(label, self.style("tool.label")),
+            common::span(sanitize(label), self.style("tool.label")),
             common::span(format!(" · {count} {unit}"), meta),
         ];
         if self.connector.is_some() {
@@ -1547,7 +1539,7 @@ impl Composer<'_> {
                     self.style("tool.metadata"),
                 ));
             }
-            spans.push(common::span(label.clone(), self.style("tool.label")));
+            spans.push(common::span(sanitize(label), self.style("tool.label")));
             let target = first.then(|| self.section_target(&section.name));
             self.label_row(spans, target);
         }
