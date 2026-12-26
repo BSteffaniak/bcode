@@ -82,7 +82,8 @@ impl<K> Default for LiveScheduler<K> {
 }
 
 impl<K: Clone + Ord + Send + 'static> LiveScheduler<K> {
-    /// Whether `page` runs scripts under `scripts` (`[page] js`), cached per rendering.
+    /// Whether `page` runs scripts under `scripts` (`[page] js`), cached per rendering: the
+    /// cache does not distinguish values of `scripts`.
     pub fn scripted(&mut self, scripts: bool, page: &PageRef) -> bool {
         let key = page.render_key();
         if let Some(scripted) = self.scripted.get(&key) {

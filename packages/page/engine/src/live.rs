@@ -37,9 +37,11 @@ pub const BRIDGE_METHODS: [&str; 1] = ["send"];
 pub const MIN_TICK_INTERVAL: Duration = Duration::from_millis(33);
 /// Most input events queued for pages before older ones are dropped.
 pub const MAX_QUEUED_EVENTS: usize = 256;
-/// Most bytes of one bridge message delivered to the session.
+/// Most bytes of a [`PageMessage`] body (a `bcode.send` payload or submitted form) before it
+/// is truncated; the message's heading and truncation mark come on top.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-/// Most bridge messages one page delivers per job.
+/// Most messages a host delivers for one page per job. Hosts enforce it: the activations of
+/// a [`LiveOutcome`] are not capped.
 pub const MAX_MESSAGES_PER_JOB: usize = 4;
 
 /// The most `[page.limits] library_mb` admits: what the page store keeps of one asset.
@@ -190,8 +192,8 @@ pub fn document_base(page: &PageRef) -> String {
     )
 }
 
-/// The storage file of a page in `session` under the session's page store, when its policy
-/// persists storage.
+/// The storage file of a page in `session` under the session's page store, when there is a
+/// session and the page's policy persists storage.
 #[must_use]
 pub fn storage_file(session: Option<SessionId>, page: &PageRef) -> Option<PathBuf> {
     (page.policy.storage == StoragePolicy::Persisted).then_some(())?;
@@ -236,7 +238,8 @@ fn has_script(html: &str) -> bool {
         })
 }
 
-/// The DOM key value of a key press the page should see.
+/// The key event, with its DOM key value, for a key press the page should see; `None` for
+/// other keys.
 #[must_use]
 pub fn dom_key(stroke: KeyStroke) -> Option<InputEvent> {
     let modifiers = Modifiers {
@@ -314,7 +317,8 @@ pub struct LiveOutcome<K> {
     pub background: Vec<Activation>,
     /// The document's focused node after the input.
     pub focus: Option<bmux_html::models::NodeId>,
-    /// Whether input changed the focus (the host then mirrors it).
+    /// Whether input was dispatched, so `focus` is current, changed or not (the host then
+    /// mirrors it).
     pub focus_changed: bool,
     /// When the document next needs a tick.
     pub next_wake: Option<Instant>,
@@ -350,7 +354,11 @@ impl<K: Send + 'static> LiveWork<K> {
         }
     }
 
-    /// Run the job on a blocking task.
+    /// Run the job on a blocking task. The completion has no outcomes if that task fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when polled outside a Tokio runtime.
     pub async fn run(self) -> LiveCompletion<K> {
         let id = self.id;
         tokio::task::spawn_blocking(move || self.run_blocking())

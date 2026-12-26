@@ -46,7 +46,8 @@ pub trait LibraryReader: Send + Sync {
 /// Reads page libraries through the daemon's bounded session artifact ranges.
 ///
 /// The page artifact's references serve its libraries from the session's page store. Layout
-/// calls it from blocking workers, never the draw path.
+/// calls it from blocking workers, never the draw path. A read blocks on the runtime, so it
+/// panics when made from an asynchronous task.
 #[derive(Clone)]
 pub struct ClientLibraryReader {
     client: bcode_client::BcodeClient,
@@ -195,9 +196,10 @@ impl PageLibraries {
     ///
     /// # Errors
     ///
-    /// Returns an error when a library exceeds the library cap, the page names no artifact
-    /// serving its libraries, no reader is installed, a read fails, or the bytes do not
-    /// match the library's digest.
+    /// Returns an error when a library exceeds the library cap or has an invalid digest. For
+    /// a library not in the cache, also when no reader is installed, there is no session, the
+    /// page names no artifact serving its libraries, a read fails or ends early, or the bytes
+    /// do not match the library's digest.
     pub fn load(
         &self,
         session: Option<SessionId>,

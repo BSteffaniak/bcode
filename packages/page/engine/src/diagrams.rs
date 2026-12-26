@@ -294,7 +294,8 @@ impl DiagramRenderer {
     /// `page` with its diagram blocks drawn as SVG in both `light` and `dark` palettes, for a
     /// reader whose color scheme is not known (a browser view or an export): each block
     /// becomes both drawings ([`bcode_page::style::schemed_diagram`]), and the page's browser
-    /// stylesheet shows one. `page` itself when it has none.
+    /// stylesheet shows one. The page's own diagram theme is not used. `page` itself when it
+    /// has none.
     #[must_use]
     pub fn expand_schemes(
         &self,

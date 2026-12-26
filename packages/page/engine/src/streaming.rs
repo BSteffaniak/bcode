@@ -33,7 +33,8 @@ pub const MAX_STREAMING_DOCUMENTS: usize = 8;
 pub enum StreamingLayout {
     /// The page laid out from the source of this request.
     Laid(crate::PageRendering),
-    /// A newer request for the same stream overtook this one; it lays the page out instead.
+    /// A newer request for the same stream overtook this one and lays the page out instead,
+    /// or the stream was dropped while this request waited.
     Superseded,
 }
 

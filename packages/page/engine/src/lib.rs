@@ -185,8 +185,9 @@ impl PageLayoutWorker {
         }
     }
 
-    /// The same engine under `config`, with no loaded documents (and the same library
-    /// reader).
+    /// This worker unchanged when it already runs under `config`; otherwise a new one over
+    /// the same engine with the same library reader and palette, but no session, loaded
+    /// documents or streams.
     #[must_use]
     pub fn with_config(self, config: PageEngineConfig) -> Self {
         if self.inner.config == config {
@@ -250,7 +251,8 @@ impl PageLayoutWorker {
         &self.inner.config
     }
 
-    /// The session whose page store keeps persisted page storage.
+    /// The session whose page store keeps persisted page storage and whose artifacts serve
+    /// page libraries.
     pub fn set_session(&self, session: Option<bcode_session_models::SessionId>) {
         *self
             .inner
@@ -503,11 +505,14 @@ impl PageLayoutWorker {
     /// Lay out the page of stream `key` from `html`, the sanitized source written so far,
     /// `width` cells wide, waiting so layouts of the stream start at least `interval` apart.
     ///
-    /// The stream keeps one document from its first layout to [`Self::finalize_streaming`];
+    /// The stream keeps one document from its first layout to [`Self::finalize_streaming`],
+    /// unless it is dropped as the least recently used
+    /// ([`streaming::MAX_STREAMING_DOCUMENTS`]);
     /// each layout reconciles it with the new source. The page runs no scripts, loads nothing
     /// and shows its diagram blocks as placeholders; without styles of its own it gets the
     /// base stylesheet like a complete page ([`Self::prepared`]). Call it off the draw path:
-    /// it may wait up to `interval`.
+    /// it blocks while an earlier layout of the stream runs, and may then wait up to
+    /// `interval`.
     ///
     /// # Errors
     ///
