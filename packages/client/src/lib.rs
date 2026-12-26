@@ -2620,6 +2620,8 @@ pub enum DaemonAvailability {
 }
 
 /// Event-driven session catalog watcher.
+///
+/// Discard the watcher after cancelling one of its waits, which can leave an event partly read.
 #[derive(Debug)]
 pub struct SessionCatalogWatcher {
     connection: ClientConnection,
@@ -2759,6 +2761,9 @@ pub enum SessionWatchEvent {
 }
 
 /// Event-driven session watcher initialized with bounded recent history.
+///
+/// Discard the watcher after cancelling one of its waits or after a wait timed out, which can
+/// leave an event partly read.
 #[derive(Debug)]
 pub struct SessionWatcher {
     connection: ClientConnection,
@@ -2916,6 +2921,8 @@ fn matching_turn_outcome(
 }
 
 /// Event-driven runtime-work watcher.
+///
+/// Discard the watcher after cancelling one of its waits, which can leave an event partly read.
 #[derive(Debug)]
 pub struct RuntimeWorkWatcher {
     connection: ClientConnection,
@@ -3658,7 +3665,7 @@ impl BcodeClient {
         Ok(status)
     }
 
-    /// Request graceful local server shutdown.
+    /// Request local server shutdown regardless of connected clients or active work.
     ///
     /// # Errors
     ///
@@ -8379,6 +8386,9 @@ impl ClientConnection {
     /// starts it again (here or in another process of this build); then it reconnects, restores
     /// the connection's subscriptions and attachment, and delivers a resync. A daemon lost
     /// without saying so is replaced, as a crash during work needs.
+    ///
+    /// Keep the future alive until completion; cancelling a partial envelope read requires
+    /// discarding this connection.
     ///
     /// # Errors
     ///

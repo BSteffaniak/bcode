@@ -188,6 +188,9 @@ impl ClientToolProvider {
 
     /// Wait for the daemon's next request to this provider.
     ///
+    /// Discard the provider after cancelling this wait, which can leave a request partly read;
+    /// [`ClientToolRequests::recv`] can be cancelled.
+    ///
     /// # Errors
     ///
     /// Returns an error when the connection closes. The daemon then fails this connection's
