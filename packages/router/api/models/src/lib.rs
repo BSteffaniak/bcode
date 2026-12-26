@@ -40,6 +40,8 @@ impl ReasoningEffort {
 /// Chat completion request compatible with the `OpenAI` chat completions API.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatCompletionRequest {
+    /// Configured model id, or a routing selector such as `brouter/auto`,
+    /// `group:<name>`, or `profile:<name>`.
     pub model: String,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
@@ -59,8 +61,13 @@ pub struct ChatCompletionRequest {
     pub tool_choice: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Value>,
+    /// Free-form request metadata, from which brouter reads routing hints and
+    /// session identifiers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, Value>>,
+    /// Top-level fields without a dedicated field here. They are forwarded to
+    /// OpenAI-compatible upstreams unless the provider is configured to omit
+    /// them; the Anthropic and Codex adapters do not forward them wholesale.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -86,7 +93,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     /// Provider-specific fields that aren't part of the canonical schema
     /// (e.g. `DeepSeek`'s `reasoning_content` on assistant turns). Captured here
-    /// so they round-trip through brouter to the upstream provider unchanged.
+    /// so they round-trip through brouter to OpenAI-compatible upstreams
+    /// unchanged; the Anthropic and Codex adapters do not forward them.
     #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
@@ -96,12 +104,17 @@ pub struct ChatMessage {
 #[serde(untagged)]
 pub enum MessageContent {
     Text(String),
+    /// Array of raw content-part objects, such as text or image parts.
     Parts(Vec<Value>),
+    /// Explicit `null`, as on assistant turns that only call tools.
     Null,
 }
 
 impl MessageContent {
-    /// Converts message content into plain text for prompt classification.
+    /// Converts message content into plain text.
+    ///
+    /// Only parts of type `text` are kept from [`Self::Parts`], joined with
+    /// newlines. [`Self::Null`] yields an empty string.
     #[must_use]
     pub fn as_text(&self) -> String {
         match self {
@@ -130,12 +143,16 @@ fn extract_text_part(value: &Value) -> Option<String> {
 /// OpenAI-compatible embeddings request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EmbeddingsRequest {
+    /// Configured embedding model id, or `auto` / `brouter/auto` to use the
+    /// first configured model with the embeddings capability.
     pub model: String,
+    /// Raw input to embed, such as a string or an array; not validated here.
     pub input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<u32>,
+    /// Fields without a dedicated field here, kept so they reach the upstream.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -148,7 +165,8 @@ pub struct ModelListResponse {
 }
 
 impl ModelListResponse {
-    /// Creates a model list response.
+    /// Creates a model list response with an empty `object` name; use
+    /// [`Self::model_list`] for the OpenAI-compatible `"list"`.
     #[must_use]
     pub const fn new(data: Vec<ModelObject>) -> Self {
         Self {
@@ -172,6 +190,7 @@ impl ModelListResponse {
 pub struct ModelObject {
     pub id: String,
     pub object: String,
+    /// Creation time as a Unix timestamp; [`Self::new`] sets it to `0`.
     pub created: u64,
     pub owned_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +214,9 @@ impl ModelObject {
     }
 
     /// Adds OpenRouter-compatible context metadata.
+    ///
+    /// Any existing `top_provider` is replaced, clearing its
+    /// `max_completion_tokens`.
     #[must_use]
     pub const fn with_context_length(mut self, context_length: u32) -> Self {
         self.context_length = Some(context_length);
@@ -249,6 +271,7 @@ pub struct ErrorObject {
     pub message: String,
     #[serde(rename = "type")]
     pub error_type: String,
+    /// HTTP status code of the error.
     pub code: u16,
 }
 
