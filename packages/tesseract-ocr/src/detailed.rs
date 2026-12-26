@@ -5,6 +5,7 @@
 //! [`Error::LinkedRuntimeUnavailable`].
 
 use crate::{Backend, Error, ImageView, PageSegMode, Result, TesseractEngine};
+use std::borrow::Cow;
 
 /// A rectangle in image pixel coordinates (`right`/`bottom` exclusive).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -121,13 +122,13 @@ impl TesseractEngine {
         };
         // `TessBaseAPISetRectangle` yields correct boxes but garbage text with
         // the LSTM engine (5.5.x), so recognize a sub-view of the buffer
-        // instead (rows stay contiguous; nothing is copied) and shift boxes back.
+        // instead and shift boxes back.
         let Some(sub) = sub_view(image, rect) else {
             return Ok(DetailedPage::default());
         };
         let mut page = linked::recognize_detailed(
             self.handle,
-            sub.view,
+            sub.view(),
             &DetailedOptions {
                 rectangle: None,
                 ..options.clone()
@@ -144,12 +145,29 @@ impl TesseractEngine {
 }
 
 struct SubView<'a> {
-    view: ImageView<'a>,
+    bytes: Cow<'a, [u8]>,
+    width: i32,
+    height: i32,
+    bytes_per_pixel: i32,
+    bytes_per_line: i32,
     left: i32,
     top: i32,
 }
 
-/// The part of `image` inside `rect` (clamped), as a view into the same buffer.
+impl SubView<'_> {
+    fn view(&self) -> ImageView<'_> {
+        ImageView {
+            bytes: &self.bytes,
+            width: self.width,
+            height: self.height,
+            bytes_per_pixel: self.bytes_per_pixel,
+            bytes_per_line: self.bytes_per_line,
+        }
+    }
+}
+
+/// The part of `image` inside `rect` (clamped). It borrows the same buffer, except where
+/// one-bit pixels do not start at a whole byte.
 fn sub_view(image: ImageView<'_>, rect: BoundingBox) -> Option<SubView<'_>> {
     let left = rect.left.clamp(0, image.width);
     let top = rect.top.clamp(0, image.height);
@@ -160,25 +178,46 @@ fn sub_view(image: ImageView<'_>, rect: BoundingBox) -> Option<SubView<'_>> {
         return None;
     }
     // Offsets of a large image exceed `i32`.
-    let offset = |rows: i32, columns: i32| {
-        let rows = usize::try_from(rows).ok()?;
-        let columns = usize::try_from(columns).ok()?;
-        let line = usize::try_from(image.bytes_per_line).ok()?;
-        let pixel = usize::try_from(image.bytes_per_pixel).ok()?;
-        rows.checked_mul(line)?
-            .checked_add(columns.checked_mul(pixel)?)
+    let line = usize::try_from(image.bytes_per_line).ok()?;
+    let bits_per_pixel = match usize::try_from(image.bytes_per_pixel).ok()? {
+        0 => 1,
+        bytes => bytes * 8,
     };
-    let start = offset(top, left)?;
-    let len = offset(height - 1, width)?;
-    let bytes = image.bytes.get(start..start + len)?;
+    let start_bit = usize::try_from(left).ok()?.checked_mul(bits_per_pixel)?;
+    let row_len = usize::try_from(width)
+        .ok()?
+        .checked_mul(bits_per_pixel)?
+        .div_ceil(8);
+    let start = usize::try_from(top)
+        .ok()?
+        .checked_mul(line)?
+        .checked_add(start_bit / 8)?;
+    let last_row = usize::try_from(height - 1).ok()?.checked_mul(line)?;
+    let shift = start_bit % 8;
+    let (bytes, bytes_per_line) = if shift == 0 {
+        let len = last_row.checked_add(row_len)?;
+        let bytes = image.bytes.get(start..start.checked_add(len)?)?;
+        (Cow::Borrowed(bytes), image.bytes_per_line)
+    } else {
+        // The first pixel is the highest bit of a byte.
+        let source_len = (shift + usize::try_from(width).ok()?).div_ceil(8);
+        let mut bytes = Vec::new();
+        for offset in (0..=last_row).step_by(line) {
+            let row = start.checked_add(offset)?;
+            let row = image.bytes.get(row..row.checked_add(source_len)?)?;
+            bytes.extend((0..row_len).map(|index| {
+                let next = row.get(index + 1).map_or(0, |next| next >> (8 - shift));
+                (row[index] << shift) | next
+            }));
+        }
+        (Cow::Owned(bytes), i32::try_from(row_len).ok()?)
+    };
     Some(SubView {
-        view: ImageView {
-            bytes,
-            width,
-            height,
-            bytes_per_pixel: image.bytes_per_pixel,
-            bytes_per_line: image.bytes_per_line,
-        },
+        bytes,
+        width,
+        height,
+        bytes_per_pixel: image.bytes_per_pixel,
+        bytes_per_line,
         left,
         top,
     })
@@ -217,12 +256,9 @@ mod tests {
             },
         )
         .expect("sub view");
-        assert_eq!(
-            (sub.view.width, sub.view.height, sub.left, sub.top),
-            (8, 2, 2, 3)
-        );
-        assert_eq!(sub.view.bytes[0], 32);
-        assert_eq!(*sub.view.bytes.last().expect("byte"), 49);
+        assert_eq!((sub.width, sub.height, sub.left, sub.top), (8, 2, 2, 3));
+        assert_eq!(sub.bytes[0], 32);
+        assert_eq!(*sub.bytes.last().expect("byte"), 49);
         assert!(
             sub_view(
                 image,
@@ -235,6 +271,56 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn sub_view_of_one_bit_pixels_starts_at_the_left_edge() {
+        // Two rows of 20 pixels in lines of four bytes.
+        let bytes = [
+            0b1010_0110,
+            0b0101_1100,
+            0b1001_0000,
+            0,
+            0b0110_1001,
+            0b1111_0000,
+            0b0110_0000,
+        ];
+        let image = ImageView {
+            bytes: &bytes,
+            width: 20,
+            height: 2,
+            bytes_per_pixel: 0,
+            bytes_per_line: 4,
+        };
+        let pixel = |view: &ImageView<'_>, column: i32, row: i32| {
+            let byte = row * view.bytes_per_line + column / 8;
+            view.bytes[usize::try_from(byte).expect("offset")] >> (7 - column % 8) & 1
+        };
+        for left in 0..20 {
+            for right in left + 1..=20 {
+                for (top, bottom) in [(0, 1), (0, 2), (1, 2)] {
+                    let rect = BoundingBox {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    let sub = sub_view(image, rect).expect("sub view");
+                    let view = sub.view();
+                    view.validate().expect("readable");
+                    assert_eq!((view.width, view.height), (rect.width(), rect.height()));
+                    for row in top..bottom {
+                        for column in left..right {
+                            assert_eq!(
+                                pixel(&view, column - left, row - top),
+                                pixel(&image, column, row),
+                                "{rect:?} at {column}, {row}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
