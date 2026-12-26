@@ -1746,8 +1746,8 @@ pub struct PermissionView {
     pub tool_name: String,
     /// Plugin that provides the requested tool, when known.
     ///
-    /// Projected from the owning tool invocation; `None` when the invocation was not observed
-    /// before the permission request or its producer is unknown.
+    /// The producer named by the permission request, else that of the owning tool invocation when
+    /// it was observed before the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer_plugin_id: Option<String>,
     /// Raw tool argument JSON.
@@ -2408,7 +2408,9 @@ pub enum SessionViewActionOutcome {
         /// Exact validated response to the retained request.
         response: Box<ManagedComposerResponse>,
     },
-    /// A prompt was accepted and may have created a session.
+    /// A skill invocation was accepted.
+    ///
+    /// Submitted prompts report [`Self::SubmissionAccepted`] instead.
     MessageAccepted {
         /// Session that received the message.
         session_id: SessionId,
