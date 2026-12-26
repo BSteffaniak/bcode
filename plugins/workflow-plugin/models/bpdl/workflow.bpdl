@@ -70,10 +70,11 @@ interface workflow {
         @default diagnostics: list<model.diagnostic>,
     }
 
-    /// Write a definition to disk.
+    /// Write a definition to disk, replacing the file in one step. A path that is not a
+    /// definition file (a script, a package manifest or anything unknown) is refused.
     record save-definition-request {
-        /// Where to write, absolute. When absent the file is
-        /// `<workspace>/.bcode/workflows/<name>.workflow.toml`.
+        /// Where to write, absolute, in the format of its name. When absent the file is
+        /// `<workspace>/.bcode/workflows/<name>.workflow.toml`, which must not exist yet.
         path: string?,
         /// The workspace a pathless save goes to.
         workspace: string?,

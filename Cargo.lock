@@ -4944,6 +4944,7 @@ dependencies = [
  "bcode_client",
  "bcode_command",
  "bcode_config",
+ "bcode_confined_fs",
  "bcode_daemon_lifecycle",
  "bcode_inbox_plugin_models",
  "bcode_ipc",

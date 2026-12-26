@@ -24,6 +24,7 @@ bcode_agent_profile = { workspace = true }
 bcode_client = { workspace = true }
 bcode_command = { workspace = true }
 bcode_config = { workspace = true }
+bcode_confined_fs = { workspace = true }
 bcode_daemon_lifecycle = { workspace = true }
 bcode_inbox_plugin_models = { workspace = true }
 bcode_ipc = { workspace = true }
@@ -48,6 +49,7 @@ clap = { workspace = true, features = ["std"] }
 futures = { workspace = true, features = ["executor", "std"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = [
     "macros",
     "rt",
@@ -63,7 +65,6 @@ uuid = { workspace = true, features = ["v4"] }
 bcode_shell_plugin = { workspace = true, features = ["native"] }
 bcode_workflow     = { workspace = true, features = ["testing"] }
 bmux_keyboard      = { workspace = true }
-tempfile           = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

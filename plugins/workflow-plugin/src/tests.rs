@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bcode_workflow::models::{OwnerId, RunId, RunStatus, SignalDelivery, TriggerEventOutcome};
+use bcode_workflow::models::{
+    Format, OwnerId, RunId, RunStatus, SignalDelivery, TriggerEventOutcome,
+};
 use bcode_workflow_plugin_models::{
-    AbortRequest, CatalogRequest, EmitTriggerEventRequest, SignalRequest, StartRunRequest,
-    ValidateRequest, WatchRunRequest,
+    AbortRequest, CatalogRequest, EmitTriggerEventRequest, SaveDefinitionRequest, SignalRequest,
+    StartRunRequest, ValidateRequest, WatchRunRequest,
 };
 use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
 use bcode_workflow_ui_models::{
@@ -1573,6 +1575,159 @@ async fn the_catalog_and_validation_read_the_workspace() {
         .await
         .unwrap_err();
     assert!(relative.is_rejection(), "{relative:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_writes_only_definition_files_in_their_own_format() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let workflows = fixture.workspace.join(".bcode").join("workflows");
+    let package = workflows.join("tools");
+    std::fs::create_dir_all(&package).expect("package");
+    let member = "name: lint\nsteps: []\n";
+    let others = [
+        ("ship.workflow.js", "export default async () => 1;\n"),
+        ("ship.workflow.lua", "return function() return 1 end\n"),
+        ("notes.md", "keep me\n"),
+        ("settings.toml", "theme = \"dark\"\n"),
+        (
+            "tools/workflow-package.yaml",
+            "name: tools\nversion: 1.0.0\n",
+        ),
+        ("tools/broken.yaml", "name: broken\nsteps: 3\n"),
+    ];
+    for (name, text) in others {
+        std::fs::write(workflows.join(name), text).expect("write");
+    }
+    std::fs::write(package.join("lint.yaml"), member).expect("write");
+
+    let save = |path: Option<PathBuf>, name: &str| {
+        let workflow = bcode_workflow::models::Workflow::new(name, Vec::new());
+        SaveDefinitionRequest {
+            path: path.map(|path| path.to_string_lossy().into_owned()),
+            workspace: Some(fixture.workspace.to_string_lossy().into_owned()),
+            workflow: serde_json::to_value(workflow).expect("json"),
+        }
+    };
+    for (name, text) in others {
+        let path = workflows.join(name);
+        let refused = client
+            .save_definition(&save(Some(path.clone()), "ship"))
+            .await
+            .unwrap_err();
+        assert!(refused.is_rejection(), "{name}: {refused:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            text,
+            "{name}"
+        );
+    }
+    let missing = workflows.join("new.txt");
+    client
+        .save_definition(&save(Some(missing.clone()), "ship"))
+        .await
+        .unwrap_err();
+    assert!(!missing.exists());
+
+    // What the editor does not show is not lost, and the refusal says what it is.
+    let unknown = "name = \"x\"\nsteps = []\ntimeuot = 3\n";
+    for (name, text, reason) in [
+        ("tools/typo.toml", unknown, "timeuot"),
+        ("typo.workflow.toml", unknown, "timeuot"),
+        ("half.workflow.toml", "name = ", "syntax"),
+    ] {
+        let path = workflows.join(name);
+        std::fs::write(&path, text).expect("write");
+        let refused = client
+            .save_definition(&save(Some(path.clone()), "x"))
+            .await
+            .unwrap_err();
+        assert!(refused.is_rejection(), "{name}: {refused:?}");
+        assert!(refused.message.contains(reason), "{name}: {refused:?}");
+        assert!(
+            !refused.message.contains("not a workflow definition file"),
+            "{name}: {refused:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
+    }
+
+    // A package member keeps its format, and a workflow without a file gets one of its own.
+    client
+        .save_definition(&save(Some(package.join("lint.yaml")), "linted"))
+        .await
+        .expect("save a member");
+    let saved = std::fs::read_to_string(package.join("lint.yaml")).expect("read");
+    let document = bcode_workflow::representation::parse(&saved, Format::Yaml).expect("YAML");
+    assert_eq!(document.workflow.name, "linted");
+    let created = client
+        .save_definition(&save(None, "fresh"))
+        .await
+        .expect("create");
+    assert_eq!(
+        PathBuf::from(created.path),
+        workflows.join("fresh.workflow.toml")
+    );
+    let taken = client.save_definition(&save(None, "review")).await;
+    assert!(taken.unwrap_err().is_rejection());
+    assert_eq!(
+        std::fs::read_to_string(workflows.join("review.workflow.toml")).expect("read"),
+        REVIEW
+    );
+    let leftovers: Vec<_> = [&workflows, &package]
+        .into_iter()
+        .flat_map(|directory| std::fs::read_dir(directory).expect("list"))
+        .map(|entry| entry.expect("entry").file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".saving"))
+        .collect();
+    assert_eq!(leftovers, Vec::<std::ffi::OsString>::new());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_replaces_the_file_whole_and_keeps_its_link_and_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let host = fixture.host("daemon-a");
+    let workflows = fixture.workspace.join(".bcode").join("workflows");
+    let link = workflows.join("review.workflow.toml");
+    let real = fixture.root.join("shared.workflow.toml");
+    std::fs::rename(&link, &real).expect("move");
+    std::os::unix::fs::symlink(&real, &link).expect("link");
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    let mut reader = std::fs::File::open(&real).expect("open");
+
+    let client = client(&host);
+    let save = |name: &str| SaveDefinitionRequest {
+        path: Some(link.to_string_lossy().into_owned()),
+        workspace: None,
+        workflow: serde_json::to_value(bcode_workflow::models::Workflow::new(name, Vec::new()))
+            .expect("json"),
+    };
+    client
+        .save_definition(&save("changed"))
+        .await
+        .expect("save");
+
+    assert!(link.is_symlink());
+    assert!(
+        std::fs::read_to_string(&real)
+            .expect("read")
+            .contains("changed")
+    );
+    let mode = std::fs::metadata(&real).expect("metadata").permissions();
+    assert_eq!(mode.mode() & 0o777, 0o640);
+    let mut before = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut before).expect("read");
+    assert_eq!(before, REVIEW, "a reader never sees a file half written");
+
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o440)).expect("mode");
+    let kept = std::fs::read_to_string(&real).expect("read");
+    assert!(client.save_definition(&save("protected")).await.is_err());
+    assert_eq!(std::fs::read_to_string(&real).expect("read"), kept);
 }
 
 #[tokio::test(flavor = "multi_thread")]

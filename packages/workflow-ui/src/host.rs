@@ -239,7 +239,8 @@ pub trait WorkflowUiHost: Send + Sync {
     }
 
     /// Save an edited definition, to `path` or (when `None`) wherever the host chooses;
-    /// returns where it was written.
+    /// returns where it was written. A host refuses a path that is not a definition file, such
+    /// as a script, and never replaces a file it chose itself.
     fn save_definition(&self, path: Option<PathBuf>, workflow: Workflow) -> HostFuture<PathBuf>;
 
     /// Copy `text` to the clipboard.

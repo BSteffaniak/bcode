@@ -326,9 +326,101 @@ async fn validate(hosted: &Hosted, request: ValidateRequest) -> Result<ValidateR
     })
 }
 
+/// The format the name of `path` says a definition there has. `None` for the names of scripts,
+/// package manifests and anything unknown.
+fn saved_format(path: &Path) -> Option<Format> {
+    if Format::from_manifest_file_name(path.file_name()?.to_str()?).is_some() {
+        return None;
+    }
+    Format::from_workflow_path(path).or_else(|| Format::from_extension(path.extension()?.to_str()?))
+}
+
+/// The definition a save at `path` replaces, or `None` when no file is there.
+///
+/// # Errors
+///
+/// * The file cannot be read, is not a definition, or has something the editor did not show,
+///   such as an unknown field, which the save would lose.
+fn replaced_definition(
+    path: &Path,
+    format: Format,
+) -> Result<Option<bcode_workflow::models::Workflow>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(failure) => {
+            return Err(ServiceFailure::new(
+                error::FAILED,
+                format!("{} cannot be read: {failure}", path.display()),
+            ));
+        }
+    };
+    let document = representation::parse(&text, format).map_err(|diagnostics| {
+        rejected(format!(
+            "{} does not hold a workflow definition now: {}",
+            path.display(),
+            bcode_workflow::validate::summarize(&diagnostics)
+        ))
+    })?;
+    if document.diagnostics.is_empty() {
+        return Ok(Some(document.workflow));
+    }
+    Err(rejected(format!(
+        "{} has parts that a save would lose; fix them in the file first: {}",
+        path.display(),
+        bcode_workflow::validate::summarize(&document.diagnostics)
+    )))
+}
+
+/// Write `text` to `path` in one step, so no reader and no crash sees half a file. A file that
+/// is there is replaced (behind a link, and with its permissions kept) only when `replace` is
+/// set.
+fn write_definition(path: &Path, text: &str, replace: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let directory = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the path has no directory"))?;
+    std::fs::create_dir_all(directory)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".saving-");
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt as _;
+        // As `File::create`: the process's umask applies.
+        std::fs::Permissions::from_mode(0o666)
+    };
+    #[cfg(unix)]
+    builder.permissions(permissions);
+    let mut temporary = builder.tempfile_in(directory)?;
+    temporary.write_all(text.as_bytes())?;
+    if replace {
+        if let Ok(existing) = std::fs::metadata(&target) {
+            // A rename would replace a write-protected file, which a plain write refuses.
+            if existing.permissions().readonly() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            temporary
+                .as_file()
+                .set_permissions(existing.permissions())?;
+        }
+        temporary.as_file().sync_all()?;
+        bcode_confined_fs::persist(temporary, &target)?;
+    } else {
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist_noclobber(&target)
+            .map_err(|failure| failure.error)?;
+    }
+    Ok(())
+}
+
+/// Save a definition at the path the request names, or as a new file in the workspace.
 fn save_definition(request: SaveDefinitionRequest) -> Result<SaveDefinitionResponse> {
     let workflow: bcode_workflow::models::Workflow = serde_json::from_value(request.workflow)
         .map_err(|failure| rejected(format!("invalid definition: {failure}")))?;
+    let named = request.path.is_some();
     let path = match (
         absolute(request.path, "path")?,
         absolute(request.workspace, "workspace")?,
@@ -340,15 +432,35 @@ fn save_definition(request: SaveDefinitionRequest) -> Result<SaveDefinitionRespo
             .join(format!("{}.workflow.toml", workflow.name)),
         (None, None) => return Err(rejected("a save needs a path or a workspace")),
     };
-    let format = Format::from_workflow_path(&path).unwrap_or(Format::Toml);
+    let not_a_definition = || {
+        rejected(format!(
+            "{} is not a workflow definition file; edit it in its own format",
+            path.display()
+        ))
+    };
+    let format = saved_format(&path).ok_or_else(not_a_definition)?;
+    if named {
+        let replaced = replaced_definition(&path, format)?;
+        // A package member may have any name, so only its file tells that it is a definition.
+        if replaced.is_none() && Format::from_workflow_path(&path).is_none() {
+            return Err(not_a_definition());
+        }
+    }
     let text = representation::to_string(&workflow, format)
         .map_err(|failure| rejected(failure.to_string()))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|failure| ServiceFailure::new(error::FAILED, failure.to_string()))?;
-    }
-    std::fs::write(&path, text)
-        .map_err(|failure| ServiceFailure::new(error::FAILED, failure.to_string()))?;
+    write_definition(&path, &text, named).map_err(|failure| {
+        if failure.kind() == std::io::ErrorKind::AlreadyExists {
+            rejected(format!(
+                "{} exists already; open that workflow to edit it",
+                path.display()
+            ))
+        } else {
+            ServiceFailure::new(
+                error::FAILED,
+                format!("cannot save {}: {failure}", path.display()),
+            )
+        }
+    })?;
     Ok(SaveDefinitionResponse {
         path: path.to_string_lossy().into_owned(),
     })
