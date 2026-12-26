@@ -108,8 +108,10 @@ pub enum ChangeKind {
 }
 
 impl ChangeKind {
-    /// Whether the version changes what the layer does (as opposed to only where it sits).
-    /// [`Self::Unavailable`] does not count.
+    /// Whether the version may change what the layer does (as opposed to only where it sits).
+    ///
+    /// [`Self::Retargeted`] counts even when only the base moved, since that kind does not tell
+    /// whether the content changed too. [`Self::Unavailable`] does not count.
     #[must_use]
     pub const fn changes_content(self) -> bool {
         matches!(

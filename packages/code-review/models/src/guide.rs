@@ -85,7 +85,7 @@ pub const GUIDE_CITE_ADJUSTED: &str = "adjusted";
 /// enough that the citation was moved there; its excerpt is the file's text, not the quote.
 pub const GUIDE_CITE_SNAPPED: &str = "snapped";
 
-/// A guide: one per review and scope.
+/// A guide of one review and scope, which can have several guides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewGuide {
     /// Stable guide id.
