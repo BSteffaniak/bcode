@@ -1408,7 +1408,7 @@ fn openai_request_projection(
                 used_previous_response_id: previous_response_id.is_some(),
                 detail: Some(format!(
                     "explicit cache points are not supported by this API shape; prompt_cache_key={}; reasoning_context={}; provider_reasoning_state={}",
-                    dialect.uses_codex_request_shape(),
+                    dialect.uses_codex_request_shape() && request.prompt_cache.mode.is_enabled(),
                     dialect.uses_codex_request_shape(),
                     had_provider_reasoning_state
                 )),
@@ -3835,6 +3835,7 @@ async fn try_auth_candidate(
 
 fn prepare_session_request(request: &ModelTurnRequest) -> Result<ModelTurnRequest, ProviderError> {
     let mut prepared = request.clone();
+    prepared.enforce_prompt_cache_mode();
     bcode_provider_auth::session_routing::prepare_session_auth_pool(
         &request.session_id.to_string(),
         &mut prepared.provider_context,
@@ -4432,7 +4433,7 @@ fn verification_turn_request(request: &bcode_model::VerifyModelRequest) -> Model
             max_output_tokens: Some(16),
             ..bcode_model::ModelParameters::default()
         },
-        prompt_cache: bcode_model::PromptCacheHints::default(),
+        prompt_cache: bcode_model::PromptCacheHints::off(),
         conversation_reuse: bcode_model::ConversationReuseHints::default(),
         metadata: BTreeMap::from([(
             "bcode_request_kind".to_string(),
@@ -6131,6 +6132,7 @@ fn openai_usage_context(request: &ModelTurnRequest) -> OpenAiUsageContext {
                 | OpenAiServiceTier::Ultrafast => None,
             }),
         prompt_cache_retention: options
+            .filter(|_| request.prompt_cache.mode.is_enabled())
             .and_then(|options| options.prompt_cache_retention)
             .map(|retention| match retention {
                 OpenAiPromptCacheRetention::InMemory => "in_memory",
@@ -6524,9 +6526,9 @@ fn build_responses_request_with_representation(
         text: responses_text_options(settings, request)?,
         reasoning: responses_reasoning_options(settings, request),
         include: responses_include(settings.dialect.reasoning_request_shape(), request),
-        prompt_cache_key: capabilities
-            .supports_prompt_cache_key
-            .then(|| request.session_id.to_string()),
+        prompt_cache_key: (capabilities.supports_prompt_cache_key
+            && request.prompt_cache.mode.is_enabled())
+        .then(|| request.session_id.to_string()),
         prompt_cache_options: None,
         temperature: request.parameters.temperature,
         max_output_tokens: capabilities
@@ -6544,7 +6546,30 @@ fn build_responses_request_with_representation(
     })?;
     apply_openai_typed_request_options(&mut body, &request.provider_context)?;
     merge_provider_request_options(&mut body, &request.provider_context.request)?;
+    if !request.prompt_cache.mode.is_enabled() {
+        remove_prompt_cache_options(&mut body);
+    }
     Ok((body, projection.context_representation))
+}
+
+/// Remove everything that asks for prompt caching, whichever option set it.
+///
+/// A configured explicit cache mode stays, without its lifetime: a request in that mode that has
+/// no breakpoint is how a caller opts out of the caching that newer models do on their own.
+fn remove_prompt_cache_options(body: &mut serde_json::Value) {
+    let Some(body) = body.as_object_mut() else {
+        return;
+    };
+    body.remove("prompt_cache_key");
+    body.remove("prompt_cache_retention");
+    if let Some(options) = body.remove("prompt_cache_options")
+        && options["mode"] == "explicit"
+    {
+        body.insert(
+            "prompt_cache_options".to_string(),
+            serde_json::json!({"mode": "explicit"}),
+        );
+    }
 }
 
 fn apply_openai_typed_request_options(
@@ -14019,6 +14044,183 @@ mod tests {
             .collect();
         assert_eq!(projections.len(), 1);
         assert_eq!(projections[0].serialized_body_bytes, Some(bytes as u64));
+    }
+
+    /// The body of the one request that `request` makes when the whole plugin serves it.
+    async fn served_body(mut request: ModelTurnRequest) -> serde_json::Value {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            let mut reader = std::io::BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                let read = std::io::BufRead::read_line(&mut reader, &mut line).expect("header");
+                if read == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().expect("length");
+                }
+            }
+            let mut body = vec![0; length];
+            std::io::Read::read_exact(&mut reader, &mut body).expect("body");
+            std::io::Write::write_all(
+                reader.get_mut(),
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .expect("response");
+            serde_json::from_slice(&body).expect("JSON body")
+        });
+        request
+            .provider_context
+            .settings
+            .insert("base_url".into(), format!("http://{address}"));
+        let plugin = OpenAiCompatibleProviderPlugin::default();
+        let served = plugin
+            .run_turn(
+                &Call::detached(),
+                request,
+                TurnEvents::new(|_| Ok(())),
+                ServiceCancellation::default(),
+            )
+            .await
+            .expect("turn is served");
+        assert_eq!(served.stop_reason, Some(StopReason::Error));
+        plugin.release().await.unwrap();
+        // A turn that made no request fails here instead of leaving the listener waiting.
+        drop(std::net::TcpStream::connect(address));
+        worker.join().expect("request captured")
+    }
+
+    fn codex_body(request: &ModelTurnRequest) -> serde_json::Value {
+        let request = prepare_session_request(request).expect("request prepares");
+        let settings = settings_for_context(&request.provider_context);
+        assert_eq!(settings.dialect, OpenAiCompatibleDialect::ChatGptCodex);
+        build_responses_request(&settings, &request, "model").expect("request builds")
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_caching_off_sends_no_cache_mark_in_any_dialect() {
+        for (dialect, marks) in [
+            ("chat_completions", [].as_slice()),
+            (
+                "responses_api",
+                &[
+                    "prompt_cache_breakpoint",
+                    "prompt_cache_key",
+                    "prompt_cache_options",
+                    "prompt_cache_retention",
+                ],
+            ),
+            (
+                "chatgpt_codex",
+                &["prompt_cache_breakpoint", "prompt_cache_key"],
+            ),
+        ] {
+            // The ChatGPT dialect always calls the real service, so only its body is built.
+            let codex = dialect == "chatgpt_codex";
+            let mut request = test_request(vec![ModelMessage {
+                role: MessageRole::User,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "hello".to_string(),
+                    },
+                    ContentBlock::CachePoint {
+                        hint: bcode_model::PromptCachePoint::default(),
+                    },
+                ],
+            }]);
+            request.system_prompt = Some("stable instructions".to_string());
+            request.prompt_cache.key = Some("session".to_string());
+            request.prompt_cache.cache_system_prompt = true;
+            request.provider_context.settings =
+                BTreeMap::from([("dialect".into(), dialect.into())]);
+            let credential = if codex { "access_token" } else { "api_key" };
+            request.provider_context.auth = Some(bcode_model::ProviderAuthContext {
+                credentials: BTreeMap::from([(
+                    credential.to_string(),
+                    bcode_model::ProviderAuthCredential {
+                        value: "test".to_string(),
+                        source: None,
+                    },
+                )]),
+                ..bcode_model::ProviderAuthContext::default()
+            });
+            if dialect == "responses_api" {
+                request.provider_context.request = BTreeMap::from([
+                    (
+                        "prompt_cache_key".into(),
+                        bcode_model::ProviderRequestValue::from(serde_json::json!("configured")),
+                    ),
+                    (
+                        "prompt_cache_options".into(),
+                        bcode_model::ProviderRequestValue::from(
+                            serde_json::json!({"mode": "implicit", "ttl": "30m"}),
+                        ),
+                    ),
+                ]);
+                request
+                    .provider_context
+                    .set_extension(&OpenAiResponsesRequestOptions {
+                        prompt_cache_retention: Some(OpenAiPromptCacheRetention::TwentyFourHours),
+                        ..OpenAiResponsesRequestOptions::default()
+                    })
+                    .expect("typed extension encodes");
+            }
+            let cache_marks = |body: &serde_json::Value| {
+                let body = body.to_string();
+                [
+                    "cache_control",
+                    "prompt_cache_breakpoint",
+                    "prompt_cache_key",
+                    "prompt_cache_options",
+                    "prompt_cache_retention",
+                ]
+                .into_iter()
+                .filter(|mark| body.contains(&format!("\"{mark}\"")))
+                .collect::<Vec<_>>()
+            };
+
+            // The same hints and options do mark the request while caching is on.
+            let body = if codex {
+                codex_body(&request)
+            } else {
+                served_body(request.clone()).await
+            };
+            assert_eq!(cache_marks(&body), marks, "{dialect}");
+
+            request.prompt_cache.mode = bcode_model::PromptCacheMode::Off;
+            assert_eq!(openai_usage_context(&request).prompt_cache_retention, None);
+            let body = if codex {
+                codex_body(&request)
+            } else {
+                served_body(request).await
+            };
+            assert_eq!(cache_marks(&body), [] as [&str; 0], "{dialect}: {body}");
+        }
+    }
+
+    #[test]
+    fn caching_off_keeps_a_configured_opt_out_of_implicit_caching() {
+        let settings = test_settings(test_api_key_auth(), OpenAiCompatibleDialect::ResponsesApi);
+        let mut request = test_request(vec![text_message(MessageRole::User, "hello")]);
+        request.prompt_cache = bcode_model::PromptCacheHints::off();
+        request.provider_context.request = BTreeMap::from([(
+            "prompt_cache_options".into(),
+            bcode_model::ProviderRequestValue::from(
+                serde_json::json!({"mode": "explicit", "ttl": "30m"}),
+            ),
+        )]);
+        let body = build_responses_request(&settings, &request, "model").unwrap();
+        assert_eq!(
+            body["prompt_cache_options"],
+            serde_json::json!({"mode": "explicit"})
+        );
     }
 
     #[tokio::test]

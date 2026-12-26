@@ -403,6 +403,47 @@ fn http_tool_round_trip_streams_each_page_and_releases_every_turn() {
 }
 
 #[test]
+fn a_turn_with_caching_off_sends_the_broker_no_cache_point() {
+    let mock = Mock::new(vec![
+        step(
+            "/v1/turns",
+            200,
+            serde_json::json!({"turn_id":"turn-1"}),
+            // Exactly the text block is left of the message.
+            check_start,
+        ),
+        step(
+            "/v1/turns/turn-1/poll",
+            200,
+            page(
+                1,
+                vec![model::ProviderTurnEvent::TurnFinished {
+                    stop_reason: model::StopReason::EndTurn,
+                }],
+                true,
+            ),
+            check_after_0,
+        ),
+        ack("/v1/turns/turn-1/finish", 200),
+    ]);
+    let mut request = initial();
+    request.prompt_cache.mode = model::PromptCacheMode::Off;
+    request.prompt_cache.cache_tools = true;
+    request.messages[0]
+        .content
+        .push(model::ContentBlock::CachePoint {
+            hint: model::PromptCachePoint::default(),
+        });
+    let plugin = AuthBrokerProviderPlugin::default();
+    let (response, _) = serve(&plugin, &request, mock.broker.clone(), None);
+    assert_eq!(
+        stop_reason(&response.expect("turn")),
+        Some(model::StopReason::EndTurn)
+    );
+    mock.finish();
+}
+
+#[test]
 fn cancelled_invocation_cancels_and_releases_the_broker_turn() {
     let mock = Mock::new(vec![
         step(

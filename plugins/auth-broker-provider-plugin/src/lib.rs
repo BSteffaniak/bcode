@@ -214,6 +214,9 @@ fn start_body(request: &model::ModelTurnRequest) -> Result<StartBody, Failure> {
     {
         return Err("broker_unsupported_parameters");
     }
+    // The broker sees no cache mode, so a point left in a message would ask it for caching.
+    let mut request = request.clone();
+    request.enforce_prompt_cache_mode();
     let mut messages = Vec::new();
     if let Some(text) = &request.system_prompt {
         messages.push(model::ModelMessage {
@@ -221,12 +224,12 @@ fn start_body(request: &model::ModelTurnRequest) -> Result<StartBody, Failure> {
             content: vec![model::ContentBlock::Text { text: text.clone() }],
         });
     }
-    messages.extend(request.messages.iter().cloned());
+    messages.extend(request.messages);
     let body = StartBody {
-        request_id: request.turn_id.clone(),
+        request_id: request.turn_id,
         messages,
-        tools: request.tools.clone(),
-        tool_call_policy: request.tool_call_policy.clone(),
+        tools: request.tools,
+        tool_call_policy: request.tool_call_policy,
         tool_schema_mode: request.tool_schema_mode,
         max_output_tokens: request.parameters.max_output_tokens,
     };

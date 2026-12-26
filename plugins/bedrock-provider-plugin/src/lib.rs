@@ -256,7 +256,7 @@ impl BedrockProviderPlugin {
     /// reaches a terminal event. The turn is finished as this call unwinds.
     async fn serve_turn(
         &self,
-        request: ModelTurnRequest,
+        mut request: ModelTurnRequest,
         events: &TurnEvents,
         cancellation: &ServiceCancellation,
     ) -> RunTurnResponse {
@@ -277,6 +277,7 @@ impl BedrockProviderPlugin {
         {
             turn.enable_original_usage();
         }
+        request.enforce_prompt_cache_mode();
         if let Ok(route) = resolve_bedrock_route(&request, &Settings::resolve(Some(&request))) {
             turn.push(ProviderTurnEvent::RequestProjection {
                 projection: bedrock_request_projection(&request, route),
@@ -769,7 +770,7 @@ async fn stream_bedrock_converse_turn(
             prompt_cache_known_unsupported(discovery, selection.cache_key.as_ref(), model_id);
         let request_for_model = if needs_cache_disabled {
             effective_request = request.clone();
-            disable_prompt_cache(&mut effective_request);
+            effective_request.disable_prompt_cache();
             &effective_request
         } else {
             request
@@ -1102,10 +1103,13 @@ fn build_mantle_openai_request(
                 .or_else(|| request.metadata.get("prompt_cache_key").cloned())
                 .unwrap_or_else(|| mantle_openai_stable_prefix_key(request))
         }),
-        prompt_cache_options: mantle_openai_explicit_prompt_cache_enabled(request).then_some(
+        // These models cache on their own, and bill the writes, unless a request asks for explicit
+        // mode. With caching off that mode stays, and without a breakpoint it caches nothing.
+        prompt_cache_options: mantle_openai_declares_explicit_prompt_cache(request).then_some(
             bcode_openai_responses::ResponsesPromptCacheOptions {
                 mode: "explicit",
-                ttl: (request.prompt_cache.ttl_seconds == Some(30 * 60)).then_some("30m"),
+                ttl: (explicit_prompt_cache && request.prompt_cache.ttl_seconds == Some(30 * 60))
+                    .then_some("30m"),
             },
         ),
         temperature: request.parameters.temperature,
@@ -1129,6 +1133,9 @@ fn build_mantle_openai_request(
 }
 
 fn requested_mantle_cache_retention(request: &ModelTurnRequest) -> Option<&str> {
+    if !request.prompt_cache.mode.is_enabled() {
+        return None;
+    }
     match request.prompt_cache.ttl_seconds {
         Some(1_800) => Some("30m"),
         Some(3_600) => Some("1h"),
@@ -1139,17 +1146,21 @@ fn requested_mantle_cache_retention(request: &ModelTurnRequest) -> Option<&str> 
     }
 }
 
-/// Return whether the resolved model capabilities authorize explicit prompt caching.
+/// Return whether this request caches through explicit breakpoints.
 fn mantle_openai_explicit_prompt_cache_enabled(request: &ModelTurnRequest) -> bool {
-    request.prompt_cache.mode.is_enabled()
-        && request
-            .metadata
-            .get("model_cache_capabilities")
-            .is_some_and(|capabilities| {
-                capabilities
-                    .split(',')
-                    .any(|capability| capability == "explicit_cache_points")
-            })
+    request.prompt_cache.mode.is_enabled() && mantle_openai_declares_explicit_prompt_cache(request)
+}
+
+/// Return whether the resolved model capabilities authorize explicit prompt caching.
+fn mantle_openai_declares_explicit_prompt_cache(request: &ModelTurnRequest) -> bool {
+    request
+        .metadata
+        .get("model_cache_capabilities")
+        .is_some_and(|capabilities| {
+            capabilities
+                .split(',')
+                .any(|capability| capability == "explicit_cache_points")
+        })
 }
 
 /// Partition cache entries by the byte-stable instruction and tool prefix rather than by session.
@@ -2170,15 +2181,6 @@ async fn handle_bedrock_turn_error(
         );
     }
     TurnAttempt::Completed(Err(error))
-}
-
-fn disable_prompt_cache(request: &mut ModelTurnRequest) {
-    request.prompt_cache = bcode_model::PromptCacheHints::default();
-    for message in &mut request.messages {
-        message
-            .content
-            .retain(|block| !matches!(block, ContentBlock::CachePoint { .. }));
-    }
 }
 
 async fn bedrock_client(settings: &Settings) -> Client {
@@ -8584,6 +8586,165 @@ mod tests {
         };
         assert_eq!(first_key, second_key);
         assert_ne!(first_input, second_input);
+    }
+
+    /// Accept one HTTP request, refuse it, and return its path and JSON body.
+    fn refuse_one_request(listener: &std::net::TcpListener) -> (String, serde_json::Value) {
+        use std::io::{BufRead as _, Read as _, Write as _};
+
+        let (stream, _) = listener.accept().expect("request accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("request line");
+        let path = line.split(' ').nth(1).expect("request path").to_string();
+        let mut length = 0;
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).expect("request header"), 0);
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().expect("content length");
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).expect("request body");
+        reader
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+            )
+            .expect("response writes");
+        (path, serde_json::from_slice(&body).expect("JSON body"))
+    }
+
+    /// Serve `request` through the whole plugin and return the HTTP request that it made.
+    async fn served_request(request: ModelTurnRequest) -> (String, serde_json::Value) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener address");
+        let captured = std::thread::spawn(move || refuse_one_request(&listener));
+        let mut request = request;
+        for key in ["mantle_base_url", "endpoint_url"] {
+            request
+                .provider_context
+                .settings
+                .insert(key.to_string(), format!("http://{address}"));
+        }
+        let response = BedrockProviderPlugin::default()
+            .serve_turn(
+                request,
+                &TurnEvents::new(|_| Ok(())),
+                &ServiceCancellation::default(),
+            )
+            .await;
+        assert_eq!(response.stop_reason, Some(StopReason::Error));
+        // A turn that made no request fails here instead of leaving the listener waiting.
+        drop(std::net::TcpStream::connect(address));
+        captured.join().expect("request captured")
+    }
+
+    /// Every mark that makes a Bedrock request cache something.
+    fn cache_marks(body: &serde_json::Value) -> Vec<&'static str> {
+        let body = body.to_string();
+        [
+            "cachePoint",
+            "cache_control",
+            "prompt_cache_breakpoint",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+        ]
+        .into_iter()
+        .filter(|mark| body.contains(&format!("\"{mark}\"")))
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_caching_off_sends_no_cache_mark_on_any_route() {
+        use bcode_model::ModelApiSurface::{Messages, Responses};
+
+        for (transport, surface, path, marks) in [
+            (
+                "runtime",
+                None,
+                "/converse-stream",
+                ["cachePoint"].as_slice(),
+            ),
+            (
+                "runtime",
+                Some(Messages),
+                "/invoke-with-response-stream",
+                &["cache_control"],
+            ),
+            (
+                "mantle_anthropic",
+                Some(Messages),
+                "/v1/messages",
+                &["cache_control"],
+            ),
+            (
+                "mantle_openai",
+                Some(Responses),
+                "/v1/responses",
+                &["prompt_cache_breakpoint", "prompt_cache_key"],
+            ),
+        ] {
+            let mut request = test_model_turn_request();
+            enable_explicit_prompt_cache(&mut request);
+            request.prompt_cache.key = Some("session".to_string());
+            request.prompt_cache.ttl_seconds = None;
+            request.prompt_cache.cache_system_prompt = true;
+            request.prompt_cache.cache_tools = true;
+            request.system_prompt = Some("stable instructions".to_string());
+            request.tools = vec![bcode_model::ToolDefinition {
+                name: "read".to_string(),
+                description: "Read a file".to_string(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }];
+            request.messages = vec![ModelMessage {
+                role: MessageRole::User,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "hello".to_string(),
+                    },
+                    ContentBlock::CachePoint {
+                        hint: bcode_model::PromptCachePoint::default(),
+                    },
+                ],
+            }];
+            request.provider_context.api_surface = surface;
+            request.provider_context.settings = BTreeMap::from([
+                ("transport".to_string(), transport.to_string()),
+                ("region".to_string(), "us-east-1".to_string()),
+            ]);
+            request.provider_context.auth = Some(bcode_model::ProviderAuthContext {
+                credentials: BTreeMap::from([(
+                    "bearer_token".to_string(),
+                    bcode_model::ProviderAuthCredential {
+                        value: "test-token".to_string(),
+                        source: Some("test".to_string()),
+                    },
+                )]),
+                ..bcode_model::ProviderAuthContext::default()
+            });
+
+            // The same hints do mark the request while caching is on.
+            let (requested, body) = served_request(request.clone()).await;
+            assert!(requested.ends_with(path), "{requested}");
+            assert_eq!(cache_marks(&body), marks, "{path}");
+
+            request.prompt_cache.mode = bcode_model::PromptCacheMode::Off;
+            let (requested, body) = served_request(request).await;
+            assert!(requested.ends_with(path), "{requested}");
+            assert_eq!(cache_marks(&body), [] as [&str; 0], "{path}: {body}");
+            // Explicit mode without a breakpoint keeps the model from caching on its own.
+            assert_eq!(
+                body.get("prompt_cache_options"),
+                (surface == Some(Responses))
+                    .then(|| serde_json::json!({"mode": "explicit"}))
+                    .as_ref()
+            );
+        }
     }
 
     /// Live acceptance test for Bedrock's cache contract.

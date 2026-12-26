@@ -3424,10 +3424,11 @@ impl ModelProvider for FakeProviderPlugin {
     async fn run_turn(
         &self,
         cx: &Call,
-        request: ModelTurnRequest,
+        mut request: ModelTurnRequest,
         events: TurnEvents,
         cancellation: ServiceCancellation,
     ) -> author::Result<RunTurnResponse> {
+        request.enforce_prompt_cache_mode();
         // A call without a host has no state root and no bridge, which says so when used.
         let (config, bridge) = bcode_plugin_sdk::definition::product_invocation(cx)
             .map_or_default(|invocation| (invocation.config, invocation.bridge));
@@ -3723,6 +3724,49 @@ mod tests {
         ));
         let emitted = std::mem::take(&mut *emitted.lock().expect("events"));
         (response, emitted)
+    }
+
+    #[test]
+    fn a_turn_with_caching_off_emits_no_cache_point_and_counts_no_cache_tokens() {
+        let mut request: ModelTurnRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "00000000-0000-0000-0000-000000000001",
+            "turn_id": "cache-off",
+            "model_id": prompt_cache::FAKE_CACHE_EXPLICIT_MODEL_ID,
+            "messages": []
+        }))
+        .unwrap();
+        request.system_prompt = Some("stable instructions ".repeat(2_000));
+        request.messages = vec![ModelMessage {
+            role: MessageRole::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "hello".to_string(),
+                },
+                ContentBlock::CachePoint {
+                    hint: bcode_model::PromptCachePoint::default(),
+                },
+            ],
+        }];
+        request.prompt_cache.cache_system_prompt = true;
+        let served = |mode| {
+            let mut request = request.clone();
+            request.prompt_cache.mode = mode;
+            let (response, events) = run_fake_turn(&FakeProviderPlugin::default(), &request);
+            assert_eq!(response.unwrap().stop_reason, Some(StopReason::EndTurn));
+            let points = events.iter().find_map(|event| match event {
+                ProviderTurnEvent::RequestProjection { projection } => {
+                    projection.emitted_cache_point_count
+                }
+                _ => None,
+            });
+            let written = events.iter().find_map(|event| match event {
+                ProviderTurnEvent::Usage { usage } => usage.cache_write_input_tokens,
+                _ => None,
+            });
+            (points, written.is_some())
+        };
+        assert_eq!(served(bcode_model::PromptCacheMode::Auto), (Some(1), true));
+        assert_eq!(served(bcode_model::PromptCacheMode::Off), (Some(0), false));
     }
 
     /// An always-ready event stream and what it received.
