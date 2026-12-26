@@ -59,10 +59,15 @@ pub struct QuestionSnapshot {
     /// Whether the producer has already proposed completion; hosts commit resolution.
     #[serde(default)]
     pub closed: bool,
-    /// Monotonic controller presentation revision.
+    /// Controller presentation revision.
+    ///
+    /// It only grows within one controller, but restoring a durable checkpoint starts it over, so
+    /// different committed snapshots of a durable interaction can have the same revision.
     pub revision: u64,
-    /// Monotonic revision that renderers remeasure on, advanced when a `Change` or `Submit`
-    /// input has an effect. An `Activate` that adds or clears a validation error leaves it as is.
+    /// Revision that renderers remeasure on.
+    ///
+    /// It advances when a `Change` or `Submit` input has an effect, and starts over with
+    /// `revision`. An `Activate` that adds or clears a validation error leaves it as is.
     pub layout_revision: u64,
     /// Original normalized request.
     pub request: NormalizedQuestionRequest,
