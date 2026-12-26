@@ -398,11 +398,16 @@ fn price_per_million_micros(price: &str, unit: &str) -> Option<u64> {
     let (whole, fractional) = price.split_once('.').unwrap_or((price, ""));
     let digits = fractional.len().min(12);
     let scale = 10_u128.checked_pow(u32::try_from(digits).ok()?)?;
+    // A whole price has no fraction, and an empty string is not a number.
+    let fraction = match fractional.get(..digits)? {
+        "" => 0,
+        fraction => fraction.parse::<u128>().ok()?,
+    };
     let numerator = whole
         .parse::<u128>()
         .ok()?
         .checked_mul(scale)?
-        .checked_add(fractional.get(..digits)?.parse::<u128>().ok()?)?;
+        .checked_add(fraction)?;
     let micros = numerator
         .checked_mul(1_000_000)?
         .checked_mul(1_000_000)?
@@ -695,6 +700,10 @@ mod tests {
             price_per_million_micros("3.00", "1M tokens"),
             Some(3_000_000)
         );
+        assert_eq!(price_per_million_micros("3", "1M tokens"), Some(3_000_000));
+        assert_eq!(price_per_million_micros("0", "1K tokens"), Some(0));
+        assert_eq!(price_per_million_micros("", "1M tokens"), None);
+        assert_eq!(price_per_million_micros("3.x", "1M tokens"), None);
         assert_eq!(price_per_million_micros("1", "image"), None);
     }
 }
