@@ -12,6 +12,7 @@ use bcode_tool::{
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde_json::{Value, json};
 
+/// The question plugin: serves its tools and the interaction controller contracts.
 #[derive(Debug, Default)]
 pub struct QuestionPlugin;
 
@@ -34,7 +35,7 @@ impl Plugin for QuestionPlugin {
     }
 }
 
-/// The question tool.
+/// The `question` and `question.manage` tools.
 impl bcode_tool::contract::v2::Tool for QuestionPlugin {
     fn list_tools(&self, _cx: &Call) -> impl Future<Output = author::Result<ToolList>> + Send {
         std::future::ready(Ok(list_tools()))
@@ -434,6 +435,8 @@ bcode_plugin_sdk::declared_plugin!(
     frontend = product_registrations(),
 );
 
+/// Declare that `platform_id` can answer question exchanges. Only the `tui` platform is given
+/// a terminal surface kind.
 #[must_use]
 pub fn question_interaction_adapter(
     platform_id: &str,
@@ -450,6 +453,7 @@ pub fn question_interaction_adapter(
     }
 }
 
+/// A registry holding the question interaction controller.
 #[must_use]
 pub fn question_interaction_registry() -> bcode_plugin_sdk::interaction::PluginInteractionRegistry {
     let mut registry = bcode_plugin_sdk::interaction::PluginInteractionRegistry::default();
@@ -457,6 +461,8 @@ pub fn question_interaction_registry() -> bcode_plugin_sdk::interaction::PluginI
     registry
 }
 
+/// The terminal frontend: question key bindings, the interactive question surface and the
+/// question outcome visual.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn question_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {

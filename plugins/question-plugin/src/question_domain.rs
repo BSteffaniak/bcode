@@ -176,7 +176,13 @@ pub fn format_question_outcome_output(outcome: &QuestionToolOutcome) -> String {
 /// Normalize and validate a bounded question request.
 ///
 /// # Errors
-/// Returns a diagnostic for unsupported fields, controls, modes, or invalid limits.
+/// Returns a diagnostic when the input, `questions`, a question or its `options` has the wrong
+/// type, a control or mode is unsupported, there are no questions or too many of them or of
+/// their options, a question text or option label is missing, blank or too long, or a question
+/// has neither options nor a custom answer. Unknown fields are ignored.
+///
+/// `submit_on_choice` in the input currently has no effect: key normalization removes its
+/// underscores before it is looked up, so the result never submits on choice.
 pub fn parse_question_request(value: Value) -> Result<NormalizedQuestionRequest, String> {
     let value = normalize_value_keys(value);
     let submit_on_choice = value

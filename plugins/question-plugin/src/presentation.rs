@@ -15,6 +15,7 @@ use crate::question_tui::QuestionTerminalRenderer;
 /// Result of translating a BMUX event, before producer controller application.
 #[cfg(feature = "tui")]
 pub use bcode_plugin_sdk::tui::TerminalInteractionInput as QuestionInputResult;
+/// Result of translating a BMUX event, before producer controller application.
 #[cfg(not(feature = "tui"))]
 #[derive(Debug)]
 pub enum QuestionInputResult {
@@ -226,16 +227,23 @@ impl QuestionPresentation {
         self.renderer.set_component_theme(theme);
     }
     /// Refresh labels and layout from the host's current bindings before measurement.
+    /// Returns whether the labels changed.
     pub fn prepare(&mut self, port: &dyn QuestionInputPort) -> bool {
         self.renderer.refresh_keymap(port)
     }
 
     /// Measure the same logical rows used by native question rendering.
+    ///
+    /// # Panics
+    /// Can panic if `snapshot` has fewer answers than its request has questions.
     #[must_use]
     pub fn preferred_height(&mut self, snapshot: &QuestionSnapshot, width: u16) -> u16 {
         self.renderer.height(snapshot, width)
     }
     /// Focus anchor in logical source rows.
+    ///
+    /// # Panics
+    /// As [`Self::preferred_height`].
     #[must_use]
     pub fn focused_rows(
         &mut self,
@@ -245,6 +253,12 @@ impl QuestionPresentation {
         self.renderer.focus_rows(snapshot, width)
     }
     /// Paint a clipped logical slice through the caller's root BMUX paint context.
+    ///
+    /// # Panics
+    /// Can panic if `snapshot`'s answers or selections do not cover its questions. Layout is
+    /// cached by `layout_revision` and width, so a snapshot that changes the layout without
+    /// changing either can panic too, for instance after an `Activate` that adds or clears a
+    /// validation error (debug assertions).
     pub fn render_slice(
         &mut self,
         snapshot: &QuestionSnapshot,
@@ -255,6 +269,9 @@ impl QuestionPresentation {
         self.renderer.paint_slice(snapshot, offset, area, cx);
     }
     /// Translate an event without changing authoritative controller state.
+    ///
+    /// # Panics
+    /// Can panic if `snapshot`'s focus or answers do not match its request.
     pub fn input(
         &mut self,
         event: &Event,
@@ -264,6 +281,9 @@ impl QuestionPresentation {
         self.renderer.route_input(event, snapshot, port, true)
     }
     /// Apply a translated event to a local producer controller. The caller owns submission transport.
+    ///
+    /// # Panics
+    /// As [`QuestionInteractionController::handle_input`].
     pub fn handle_event(
         &mut self,
         event: &Event,

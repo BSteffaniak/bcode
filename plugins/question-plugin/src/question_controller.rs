@@ -228,7 +228,8 @@ fn question_transition(
 ///
 /// # Errors
 /// Rejects unsupported versions/routes, invalid identities/checkpoints, nonterminal
-/// completion, inconsistent outcomes and oversized serialized messages.
+/// completion, inconsistent outcomes and oversized serialized messages. Also rejects
+/// responses the form would not submit, and responding to or cancelling a terminal checkpoint.
 pub fn durable_transition(
     request: DurableInteractionRequest,
 ) -> Result<DurableInteractionResponse, QuestionControllerError> {
@@ -602,7 +603,8 @@ fn invalid() -> author::Error {
 /// Open or advance a bounded serialized producer controller.
 ///
 /// # Errors
-/// Rejects unsupported routes/versions, malformed state, and oversized transitions.
+/// Rejects unsupported routes/versions, invalid opening payloads, malformed state, and
+/// oversized transitions.
 pub fn transition(
     request: InteractionControllerRequest,
 ) -> Result<InteractionControllerTransition, QuestionControllerError> {

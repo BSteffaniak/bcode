@@ -61,7 +61,8 @@ pub fn payload(request: &NormalizedQuestionRequest) -> Value {
 ///
 /// # Errors
 ///
-/// Returns the reason when the host refused the question; nothing was asked.
+/// Returns the reason when the request cannot be encoded, the host cannot be reached, refuses
+/// or cancels the question, or answers unexpectedly.
 pub fn open(
     bridge: &ServiceBridge,
     invocation_id: &str,

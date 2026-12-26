@@ -61,7 +61,8 @@ pub struct QuestionSnapshot {
     pub closed: bool,
     /// Monotonic controller presentation revision.
     pub revision: u64,
-    /// Monotonic revision for content that can change logical layout.
+    /// Monotonic revision that renderers remeasure on, advanced when a `Change` or `Submit`
+    /// input has an effect. An `Activate` that adds or clears a validation error leaves it as is.
     pub layout_revision: u64,
     /// Original normalized request.
     pub request: NormalizedQuestionRequest,
@@ -77,7 +78,8 @@ pub struct QuestionSnapshot {
     pub focus: QuestionFocusTarget,
     /// Current focused control id.
     pub focused_control_id: InteractionControlId,
-    /// First required question that currently fails validation.
+    /// Question the validation error is about: the first unanswered required one at a refused
+    /// submission, or one given a custom answer over the size limit.
     pub invalid_question_index: Option<usize>,
 }
 
@@ -112,7 +114,9 @@ impl QuestionInteractionController {
     /// Reuse the presentation for the same identity to preserve editor history/selection.
     ///
     /// # Errors
-    /// Rejects malformed requests, answers, selection identities, focus or revisions.
+    /// Rejects malformed requests, answers, selection identities, focus or revisions. A request
+    /// that submits on choice is rejected too, because [`super::parse_question_request`] does
+    /// not preserve that setting.
     pub fn from_snapshot(snapshot: QuestionSnapshot) -> Result<Self, QuestionSnapshotError> {
         let request = super::parse_question_request(
             serde_json::to_value(&snapshot.request).map_err(|_| QuestionSnapshotError)?,
@@ -534,6 +538,9 @@ impl QuestionInteractionController {
     /// Apply input only when it was translated from the current snapshot.
     /// Stale input and input after a producer completion proposal are ignored.
     /// The host still owns committing the authoritative exchange resolution.
+    ///
+    /// # Panics
+    /// As [`Self::handle_input`].
     pub fn handle_input_at_revision(
         &mut self,
         revision: u64,
@@ -559,6 +566,10 @@ impl QuestionInteractionController {
     }
 
     /// Apply one producer-owned semantic transition.
+    ///
+    /// # Panics
+    /// Deserializing a controller does not validate it: deselecting an option of a multiple
+    /// choice question can panic if the state holds out-of-range selected option indices.
     pub fn handle_input(&mut self, input: InteractionInput) -> InteractionOutput {
         if self.closed {
             return InteractionOutput::None;
