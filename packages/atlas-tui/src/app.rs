@@ -9,7 +9,7 @@
 //! 3. The frames the camera (and its flight target) sees are flattened into anchor
 //!    coordinates; the residency planner assigns each node a band and a data tier, and the
 //!    coordinator's commands go to the host (window follows become panel feeds).
-//! 4. The plane paints every node at its band through [`crate::bands::content`], zones
+//! 4. The plane paints every node at its band through [`crate::bands::faded_band_content`], zones
 //!    behind, connectors between, and the snapped panel's subtree on top.
 //! 5. Inline child slots are measured from the transcript rows just painted.
 //!

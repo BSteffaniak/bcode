@@ -2,7 +2,7 @@
 //!
 //! Plugin visual adapters run host-side, outside drawing (D9): the host resolves the adapter
 //! (E1), renders it with the unit's resolved presentation (E6), validates and bounds the rows,
-//! and accepts them into [`crate::layout::PluginVisualState`] for an exact item revision,
+//! and accepts them into [`crate::layout::context::PluginVisualState`] for an exact item revision,
 //! together with everything else the adapter returned ([`AcceptedPluginVisual`]): its render
 //! mode, header title and timeout, operation target, one-line summary, named sections,
 //! anchors and selection rows. This producer only consumes accepted visuals:

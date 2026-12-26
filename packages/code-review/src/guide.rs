@@ -13,7 +13,7 @@
 //!   section catalog; [`context`] lists and reads the configured context files.
 //! * [`plan`] decides, deterministically, between one agent and a fan-out, and partitions a
 //!   fan-out.
-//! * [`write`] applies a batch of write operations under the writer's grant; [`lint`] reports
+//! * [`mod@write`] applies a batch of write operations under the writer's grant; [`lint`] reports
 //!   what a writer should fix; [`export`] renders a version as markdown or as one HTML page.
 //! * [`html`] reads and rewrites the bridge elements (`bc-cite`, `bc-file`, `bc-section`) of
 //!   HTML section bodies.

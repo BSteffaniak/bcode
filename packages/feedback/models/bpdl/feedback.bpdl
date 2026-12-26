@@ -96,10 +96,10 @@ interface feedback {
     /// How an intake turn that did not triage its item ended.
     enum intake-turn-ending {
         /// The model or its provider failed; deliver a new generation after a growing delay, up
-        /// to [`MAX_FAILED_TRIAGE_TURNS`] turns.
+        /// to [`crate::MAX_FAILED_TRIAGE_TURNS`] turns.
         failed,
         /// The turn finished without triaging; deliver a new generation, up to
-        /// [`MAX_TRIAGE_GENERATIONS`] turns.
+        /// [`crate::MAX_TRIAGE_GENERATIONS`] turns.
         untriaged,
         /// A person cancelled it; delivery is blocked until they ask again.
         cancelled,
@@ -236,8 +236,8 @@ interface feedback {
         merged_into: feedback-id?,
         /// A person verified it fixed, and it was reported again since; awaiting their decision.
         @default suspected_regression: bool,
-        /// Latest occurrences, newest first, at most [`MAX_ITEM_OCCURRENCES`]. Filled when one
-        /// item is read, empty in lists.
+        /// Latest occurrences, newest first, at most [`crate::MAX_ITEM_OCCURRENCES`]. Filled when
+        /// one item is read, empty in lists.
         @default occurrences: list<occurrence>,
     }
 
@@ -303,7 +303,7 @@ interface feedback {
         description: string?,
         /// Withhold its location from models.
         @default sensitive: bool,
-        /// Absolute path of the stored copy, or [`REDACTED_VALUE`] for models.
+        /// Absolute path of the stored copy, or [`crate::REDACTED_VALUE`] for models.
         path: string,
         /// When it was attached, in Unix milliseconds.
         created_at_ms: u64,
@@ -340,7 +340,8 @@ interface feedback {
 
     /// The kind half of a canonical fingerprint `kind:subject`.
     ///
-    /// The vocabulary is versioned by [`FINGERPRINT_VOCABULARY_VERSION`]; adding a kind raises it.
+    /// The vocabulary is versioned by [`crate::FINGERPRINT_VOCABULARY_VERSION`]; adding a kind
+    /// raises it.
     enum fingerprint-kind {
         /// Instructions or docs mention a tool the agent was not offered, or the model called one.
         tool_unavailable,
@@ -725,7 +726,8 @@ interface feedback {
 
     /// Application-provided key/value context, such as `bcode.model` or `bdata.connection`.
     ///
-    /// Sensitive values are stored but replaced by [`REDACTED_VALUE`] wherever a model reads them.
+    /// Sensitive values are stored but replaced by [`crate::REDACTED_VALUE`] wherever a model reads
+    /// them.
     record facet {
         /// Namespaced key in `[a-z0-9._-]`, such as `bdata.connection`.
         key: string,
@@ -814,7 +816,7 @@ interface feedback {
         holder: string,
         /// How long the lease lasts, at most [`crate::MAX_LEASE_MS`].
         lease_ms: u64,
-        /// Most reports, at most [`MAX_ADJUDICATION_BATCH`].
+        /// Most reports, at most [`crate::MAX_ADJUDICATION_BATCH`].
         limit: u64,
         /// Lease even before a retry delay passed, as a dispatcher that just started does.
         @default ignore_retry_delay: bool,
@@ -955,7 +957,7 @@ interface feedback {
 
     /// List untriaged items whose intake turn was admitted, oldest first.
     record started-triage-query {
-        /// Most items, at most [`MAX_DISPATCH_BATCH`].
+        /// Most items, at most [`crate::MAX_DISPATCH_BATCH`].
         limit: u64,
     }
 
@@ -991,7 +993,7 @@ interface feedback {
     record triage-lease {
         /// The item, as stored.
         item: feedback-item,
-        /// The generation to deliver; its intake turn uses [`TriageLease::idempotency_key`].
+        /// The generation to deliver; its intake turn uses [`crate::TriageLease::idempotency_key`].
         generation: u32,
         /// The reporting application's instructions for the intake agent.
         instructions: string?,
@@ -1003,9 +1005,9 @@ interface feedback {
     record lease-due-triage-request {
         /// Who is dispatching, unique per dispatcher.
         holder: string,
-        /// How long each lease lasts, at most [`MAX_LEASE_MS`].
+        /// How long each lease lasts, at most [`crate::MAX_LEASE_MS`].
         lease_ms: u64,
-        /// Most items, at most [`MAX_DISPATCH_BATCH`].
+        /// Most items, at most [`crate::MAX_DISPATCH_BATCH`].
         limit: u64,
         /// Lease queued items even before their retry delay passed, as a dispatcher that just
         /// started does: the outage that delayed them may be over.
@@ -1018,7 +1020,7 @@ interface feedback {
         id: feedback-id,
         /// Who is dispatching, unique per dispatcher.
         holder: string,
-        /// How long the lease lasts, at most [`MAX_LEASE_MS`].
+        /// How long the lease lasts, at most [`crate::MAX_LEASE_MS`].
         lease_ms: u64,
     }
 

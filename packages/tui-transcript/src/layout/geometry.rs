@@ -1,8 +1,8 @@
 //! Per-item geometry derived from one retained layout (B3, B6, B12, L6).
 //!
 //! Source mappings, focus targets, hit regions, selection fragments, content keys and paint
-//! slots are all read from the same [`LayoutNode`] that measured the item and that paints it.
-//! Nothing here re-wraps or re-measures text.
+//! slots are all read from the same [`LayoutNode`](bmux_tui::component::LayoutNode) that measured
+//! the item and that paints it. Nothing here re-wraps or re-measures text.
 
 use std::ops::Range;
 

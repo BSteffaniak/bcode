@@ -23,7 +23,7 @@ pub const LOOK_REF_NAMESPACE: &str = "refs/bcode-review/looked";
 /// Most distinct heads whose looks are kept per pull request; older heads are pruned.
 pub const MAX_LOOK_HEADS_PER_PULL: usize = 32;
 
-/// Most layers one [`ReviewCompareLayersRequest`] compares.
+/// Most layers one [`ReviewCompareLayersRequest`](crate::ReviewCompareLayersRequest) compares.
 pub const REVIEW_COMPARE_MAX_LAYERS: usize = 256;
 
 impl ReviewCompareChoice {

@@ -9,8 +9,8 @@
 //! enforces the job's `timeout_ms`, when it has one, and records the exit.
 //!
 //! Before the command starts, the job is registered with the host through
-//! [`bcode_plugin_sdk::background_job::HOST_INTERFACE_ID`]; the host binds it to the session
-//! that owns the invocation, keeps the registration across daemon restarts and asks
+//! [`bcode_plugin_sdk::background_job::host_contract::INTERFACE_ID`]; the host binds it to the
+//! session that owns the invocation, keeps the registration across daemon restarts and asks
 //! [`BackgroundJobs::status`] about it until it exits. The exit notification is worded here and
 //! sent only when the session has not already seen the exit in a tool result.
 //!

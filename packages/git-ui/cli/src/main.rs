@@ -30,7 +30,7 @@ struct Args {
     #[arg(long)]
     print_config_paths: bool,
     /// Print the effective git UI settings as a bcode-git config file and exit. Keybindings and
-    /// theme from the [tui] sections of bcode.toml are not included.
+    /// theme from the `[tui]` sections of bcode.toml are not included.
     #[arg(long)]
     print_config: bool,
     /// Print settings converted from a lazygit config.yml (found automatically when no path

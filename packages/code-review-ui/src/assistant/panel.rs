@@ -9,10 +9,10 @@
 //!   ([`Assistant::paint`]); the host tells it where it is ([`Assistant::set_placement`]) and
 //!   runs the window commands its keys ask for ([`Outcome::PanelCommand`]).
 //! * **Size.** Until resized, the panel takes `assistant.width` or `assistant.height` from
-//!   configuration ([`DockLength`], 40% by default). A resized share is the app's (saved
-//!   app-wide in the review store once a drag ends, and restored on the next run), and every
-//!   host lays the panel out at it; with `assistant.size_scope = "review"` a review keeps the
-//!   panel's size with its own layout instead. `assistant_reset_size` forgets it.
+//!   configuration ([`DockLength`](super::profile::DockLength), 40% by default). A resized share is
+//!   the app's (saved app-wide in the review store once a drag ends, and restored on the next run),
+//!   and every host lays the panel out at it; with `assistant.size_scope = "review"` a review keeps
+//!   the panel's size with its own layout instead. `assistant_reset_size` forgets it.
 //! * **Conversation.** The first message of a new conversation creates a Bcode session with the
 //!   review app's origin, tagged with the review and stack layer on screen (or none on home and
 //!   in the wizard), and sends the message. The panel follows the active session like an AI card

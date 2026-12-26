@@ -4,8 +4,8 @@
 //! staged and has not seen accepted ("You · sending", "queued") and process-local notices
 //! (errors, slash-command output, plugin activity). The engine never derives these rows from
 //! the session view; the host passes them as plain data through
-//! [`crate::engine::TranscriptEngine::set_local_rows`], and they become [`UnitKey::Local`]
-//! units placed relative to the canonical items.
+//! [`crate::engine::TranscriptEngine::set_local_rows`], and they become
+//! [`UnitKey::Local`](super::UnitKey::Local) units placed relative to the canonical items.
 
 use std::fmt;
 

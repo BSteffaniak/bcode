@@ -94,7 +94,8 @@ pub struct CommitSeriesResolution {
     pub contiguous: bool,
 }
 
-/// Upper bound on the commit count reported by [`ReviewRepoStateResponse::ahead`].
+/// Upper bound on the commit count reported by
+/// [`ReviewRepoStateResponse::ahead`](crate::ReviewRepoStateResponse::ahead).
 pub const REVIEW_REPO_STATE_MAX_AHEAD: u32 = 10_000;
 
 impl ReviewChangeCount {
@@ -140,7 +141,7 @@ impl ReviewIndexEntry {
 
 /// Maximum paths one `patch-ids-get` request may name.
 pub const REVIEW_PATCH_IDS_MAX_PATHS: usize = 500;
-/// Upper bound on [`ReviewRevisionsCompareResponse::commits_ahead`].
+/// Upper bound on [`crate::ReviewRevisionsCompareResponse::commits_ahead`].
 pub const REVIEW_REVISIONS_MAX_AHEAD: u32 = 10_000;
 
 /// Whether a source kind is resolved by a review-source provider plugin.

@@ -1,4 +1,4 @@
-//! Crossing [`HostSessionRequest`] and [`HostSessionResponse`] as
+//! Crossing [`HostSessionRequest`](Q) and [`HostSessionResponse`](R) as
 //! `product-host-session/v1` operations.
 //!
 //! A request crosses as the operation it is, carrying that operation's checked request

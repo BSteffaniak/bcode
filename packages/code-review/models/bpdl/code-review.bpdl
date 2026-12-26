@@ -680,14 +680,14 @@ interface review-model {
 
     /// Panel visibility and sizes.
     ///
-    /// Sizes chosen by resizing are shares of the review body (parts of [`PANEL_SHARE_SCALE`]), so
-    /// panels keep their proportions when the terminal is resized. Since schema version 3 the
-    /// panels' arrangement, sizes and window state are kept in `panel_save`; schema 2 kept them
-    /// in `layout`, a snapshot of a layout with one panel per possible place, and schema 1 in the
-    /// per-place `*_share` fields and `*_minimized` flags, which are read when there is no newer
-    /// form. State saved before sizes were proportional carries cell counts instead
-    /// (`file_panel_width`, `threads_panel_size`); the review converts them to shares at the body
-    /// size it first lays them out at.
+    /// Sizes chosen by resizing are shares of the review body (parts of
+    /// [`crate::PANEL_SHARE_SCALE`]), so panels keep their proportions when the terminal is
+    /// resized. Since schema version 3 the panels' arrangement, sizes and window state are kept in
+    /// `panel_save`; schema 2 kept them in `layout`, a snapshot of a layout with one panel per
+    /// possible place, and schema 1 in the per-place `*_share` fields and `*_minimized` flags,
+    /// which are read when there is no newer form. State saved before sizes were proportional
+    /// carries cell counts instead (`file_panel_width`, `threads_panel_size`); the review converts
+    /// them to shares at the body size it first lays them out at.
     record review-panel-state {
         /// Whether the file panel is visible.
         @default file_panel_visible: bool?,
@@ -722,10 +722,10 @@ interface review-model {
         /// Whether the guide panel is minimized to its title row (or a strip, side by side).
         @default guide_panel_minimized: bool?,
         /// The review assistant's width beside the document, of the body width (parts of
-        /// [`PANEL_SHARE_SCALE`]), when its size is kept per review.
+        /// [`crate::PANEL_SHARE_SCALE`]), when its size is kept per review.
         @default assistant_right_share: u16?,
         /// The review assistant's height under the document, of the body height (parts of
-        /// [`PANEL_SHARE_SCALE`]), when its size is kept per review.
+        /// [`crate::PANEL_SHARE_SCALE`]), when its size is kept per review.
         @default assistant_bottom_share: u16?,
         /// The review body's panel layout (schema 2): every place a panel can take with its size
         /// (a share of the body once the user sized it), and the minimized panels. Read when there
@@ -849,8 +849,8 @@ interface review-model {
     record viewed-mark {
         /// Display path of the file.
         path: string,
-        /// Old-side blob identity when marked: an object id, [`VIEWED_ABSENT_SIDE`], or `None` when
-        /// unknown (legacy mark or working-tree content).
+        /// Old-side blob identity when marked: an object id, [`crate::VIEWED_ABSENT_SIDE`], or
+        /// `None` when unknown (legacy mark or working-tree content).
         old_oid: string?,
         /// New-side blob identity when marked; same encoding as `old_oid`.
         new_oid: string?,
@@ -1342,7 +1342,7 @@ interface review-model {
         deletions: u32,
     }
 
-    /// Request payload for [`create_review`].
+    /// Request payload for [`create_review`](super::code_review::client::create_review).
     record create-review-request {
         /// Repository path where Git commands should run.
         repo_path: string,
@@ -1360,7 +1360,7 @@ interface review-model {
     record review-conversation-snapshot {
         /// Threads, in the review's order.
         @default threads: list<pull-thread-record>,
-        /// Threads left out past [`MAX_SNAPSHOT_THREADS`].
+        /// Threads left out past [`crate::MAX_SNAPSHOT_THREADS`].
         @default omitted: u64,
         /// When the app read them, in milliseconds since the Unix epoch.
         @default read_at_ms: u64,
@@ -1368,7 +1368,7 @@ interface review-model {
 
     /// One pull request thread as the review last read and placed it.
     record pull-thread-record {
-        /// The id agents use ([`pull_thread_ref`]).
+        /// The id agents use ([`crate::pull_thread_ref`]).
         id: string,
         /// Provider id.
         provider: string,
@@ -2056,8 +2056,8 @@ interface review-model {
         /// The workspace as the caller last read or wrote it. With a base, only what the caller
         /// changed from it is written: every other field (and every other file's and thread's viewed
         /// state) keeps what the store holds now, and a saved review that no longer exists fails
-        /// with [`REVIEW_WORKSPACE_DELETED`] instead of being written again. Without one the whole
-        /// workspace is written, and created when missing.
+        /// with [`crate::REVIEW_WORKSPACE_DELETED`] instead of being written again. Without one the
+        /// whole workspace is written, and created when missing.
         base: review-workspace?,
     }
 
@@ -2145,7 +2145,7 @@ interface review-model {
         @default additions: u32,
         /// Lines removed since `HEAD`.
         @default deletions: u32,
-        /// The file is over [`REVIEW_WORKTREE_MARKS_MAX_BYTES`]; nothing is marked.
+        /// The file is over [`crate::REVIEW_WORKTREE_MARKS_MAX_BYTES`]; nothing is marked.
         @default too_large: bool,
         /// The file is binary and its content changed since `HEAD`: no lines are marked.
         @default binary: bool,
@@ -2166,7 +2166,7 @@ interface review-model {
     record review-worktree-marks-request {
         /// Absolute repository path.
         repo_path: string,
-        /// Repository-relative file paths (at most [`REVIEW_WORKTREE_MARKS_MAX_PATHS`]).
+        /// Repository-relative file paths (at most [`crate::REVIEW_WORKTREE_MARKS_MAX_PATHS`]).
         paths: list<string>,
     }
 
@@ -2181,7 +2181,7 @@ interface review-model {
         /// The best match only partly matches what was asked (part of a word, or scattered
         /// letters, as `auth` in `oauth-client`): confirm it with the user before acting on it.
         @default weak: bool,
-        /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`].
+        /// The path index stopped at [`crate::REVIEW_PATH_INDEX_MAX_PATHS`].
         @default truncated: bool,
     }
 
@@ -2223,7 +2223,7 @@ interface review-model {
         @default kinds: list<review-path-match-kind>,
         /// Also search ignored paths.
         @default include_ignored: bool,
-        /// Matches returned at most ([`REVIEW_PATHS_FIND_DEFAULT_LIMIT`] when unset).
+        /// Matches returned at most ([`crate::REVIEW_PATHS_FIND_DEFAULT_LIMIT`] when unset).
         limit: u32?,
     }
 
@@ -2237,8 +2237,9 @@ interface review-model {
         total: u32,
         /// Of `total`, files changed since `HEAD` (untracked files included).
         @default changed: u32,
-        /// Counts are lower bounds: the path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`], or
-        /// an ignored folder held more than [`REVIEW_FILES_MAX_FILES_LIMIT`] files.
+        /// Counts are lower bounds: the path index stopped at
+        /// [`crate::REVIEW_PATH_INDEX_MAX_PATHS`], or an ignored folder held more than
+        /// [`crate::REVIEW_FILES_MAX_FILES_LIMIT`] files.
         @default truncated: bool,
     }
 
@@ -2274,7 +2275,7 @@ interface review-model {
         total_matches: u32,
         /// The query was a glob.
         @default glob: bool,
-        /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`].
+        /// The path index stopped at [`crate::REVIEW_PATH_INDEX_MAX_PATHS`].
         @default truncated: bool,
     }
 
@@ -2335,7 +2336,8 @@ interface review-model {
         next_cursor: string?,
         /// Children across all pages.
         total_entries: u32,
-        /// The path index stopped at [`REVIEW_PATH_INDEX_MAX_PATHS`]; counts are lower bounds.
+        /// The path index stopped at [`crate::REVIEW_PATH_INDEX_MAX_PATHS`]; counts are lower
+        /// bounds.
         @default truncated: bool,
     }
 
@@ -2367,7 +2369,7 @@ interface review-model {
     record review-versions-keep-request {
         /// Absolute repository path.
         repo_path: string,
-        /// Commits to keep under [`LOOK_REF_NAMESPACE`] (those missing locally are skipped).
+        /// Commits to keep under [`crate::LOOK_REF_NAMESPACE`] (those missing locally are skipped).
         keep: list<string>,
         /// Commits to stop keeping.
         @default release: list<string>,
@@ -2501,7 +2503,7 @@ interface review-model {
     record review-compare-layers-request {
         /// Absolute repository path.
         repo_path: string,
-        /// Layers to compare (at most [`REVIEW_COMPARE_MAX_LAYERS`]).
+        /// Layers to compare (at most [`crate::REVIEW_COMPARE_MAX_LAYERS`]).
         pairs: list<layer-pair>,
     }
 
@@ -2525,8 +2527,8 @@ interface review-model {
         base: revision-ref,
         /// Head side.
         head: revision-ref,
-        /// Repository-relative paths (at most [`REVIEW_PATCH_IDS_MAX_PATHS`]); a renamed file is
-        /// named by either path.
+        /// Repository-relative paths (at most [`crate::REVIEW_PATCH_IDS_MAX_PATHS`]); a renamed
+        /// file is named by either path.
         paths: list<string>,
     }
 
@@ -2553,7 +2555,7 @@ interface review-model {
         /// Whether the old commit is an ancestor of the new one (a fast-forward update).
         fast_forward: bool,
         /// Commits reachable from the new commit but not the old one, capped at
-        /// [`REVIEW_REVISIONS_MAX_AHEAD`]; `None` when the old commit is missing.
+        /// [`crate::REVIEW_REVISIONS_MAX_AHEAD`]; `None` when the old commit is missing.
         commits_ahead: u32?,
     }
 
@@ -2578,7 +2580,8 @@ interface review-model {
         @default base: string?,
         /// Merge base of `base` and `HEAD`.
         @default merge_base_oid: string?,
-        /// Commits on `HEAD` that are not on `base`, capped at [`REVIEW_REPO_STATE_MAX_AHEAD`].
+        /// Commits on `HEAD` that are not on `base`, capped at
+        /// [`crate::REVIEW_REPO_STATE_MAX_AHEAD`].
         @default ahead: u32?,
         /// Unstaged changes (index to working tree; untracked files excluded).
         @default unstaged: review-change-count,
@@ -2703,7 +2706,7 @@ interface review-model {
         revision: revision-ref?,
         /// Cursor from the previous page.
         cursor: string?,
-        /// Page size; clamped to [`REVIEW_SEARCH_MAX_PAGE_SIZE`].
+        /// Page size; clamped to [`crate::REVIEW_SEARCH_MAX_PAGE_SIZE`].
         limit: u32?,
     }
 
@@ -2745,7 +2748,7 @@ interface review-model {
         query: string?,
         /// Cursor from the previous page.
         cursor: string?,
-        /// Page size; clamped to [`REVIEW_SEARCH_MAX_PAGE_SIZE`].
+        /// Page size; clamped to [`crate::REVIEW_SEARCH_MAX_PAGE_SIZE`].
         limit: u32?,
     }
 
@@ -2797,7 +2800,7 @@ interface review-model {
         @default kinds: list<review-ref-kind>,
         /// Cursor from the previous page.
         cursor: string?,
-        /// Page size; clamped to [`REVIEW_SEARCH_MAX_PAGE_SIZE`].
+        /// Page size; clamped to [`crate::REVIEW_SEARCH_MAX_PAGE_SIZE`].
         limit: u32?,
     }
 
@@ -2822,7 +2825,7 @@ interface review-model {
         blob: review-blob-selector,
         /// First line to return (1-based).
         start_line: u32,
-        /// Lines to return; clamped to [`REVIEW_BLOB_LINES_MAX_COUNT`].
+        /// Lines to return; clamped to [`crate::REVIEW_BLOB_LINES_MAX_COUNT`].
         count: u32,
     }
 
@@ -2885,11 +2888,11 @@ interface review-model {
         path: string,
         /// Old path for renames and copies.
         old_path: string?,
-        /// Context lines around each hunk; defaults to [`REVIEW_HUNKS_DEFAULT_CONTEXT`].
+        /// Context lines around each hunk; defaults to [`crate::REVIEW_HUNKS_DEFAULT_CONTEXT`].
         context_lines: u32?,
         /// Ignore whitespace changes (`git diff -w`).
         @default ignore_whitespace: bool,
-        /// Diff-line budget; defaults to [`REVIEW_HUNKS_DEFAULT_MAX_LINES`].
+        /// Diff-line budget; defaults to [`crate::REVIEW_HUNKS_DEFAULT_MAX_LINES`].
         max_lines: u32?,
     }
 
@@ -3049,7 +3052,7 @@ interface review-model {
         repo_path: string,
         /// Resolved sources to list, in the order to answer them.
         sources: list<resolved-source>,
-        /// Page size of each first page; clamped to [`REVIEW_INDEX_MAX_PAGE_SIZE`].
+        /// Page size of each first page; clamped to [`crate::REVIEW_INDEX_MAX_PAGE_SIZE`].
         limit: u32?,
     }
 
@@ -3061,7 +3064,7 @@ interface review-model {
         source: resolved-source,
         /// Cursor from the previous page; `None` for the first page.
         cursor: string?,
-        /// Page size; clamped to [`REVIEW_INDEX_MAX_PAGE_SIZE`].
+        /// Page size; clamped to [`crate::REVIEW_INDEX_MAX_PAGE_SIZE`].
         limit: u32?,
     }
 
@@ -3134,7 +3137,7 @@ interface review-model {
     record browse-options {
         /// List ignored files in folder, glob, and repository sources.
         @default include_ignored: bool,
-        /// Files one source lists at most ([`REVIEW_FILES_DEFAULT_MAX_FILES`] when unset).
+        /// Files one source lists at most ([`crate::REVIEW_FILES_DEFAULT_MAX_FILES`] when unset).
         @default max_files: u32?,
     }
 
@@ -3198,7 +3201,7 @@ interface review-model {
         /// Summary body (markdown), possibly empty.
         @default body: string,
         /// The head the review was made against; providers reject a stale head with
-        /// [`REVIEW_SOURCE_ERROR_STALE`] when they can tell.
+        /// [`crate::REVIEW_SOURCE_ERROR_STALE`] when they can tell.
         head_oid: string?,
         /// New inline comments, with their diff lines (the bundle's threads; summary-only threads
         /// go into the body).

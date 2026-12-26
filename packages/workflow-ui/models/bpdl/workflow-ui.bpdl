@@ -274,7 +274,7 @@ interface workflow-ui-model {
 
     /// What a gate asks for.
     enum gate-kind {
-        /// A yes or no answer ([`approval_value`]).
+        /// A yes or no answer ([`crate::approval_value`]).
         approval,
         /// A value matching the gate's schema.
         input,
