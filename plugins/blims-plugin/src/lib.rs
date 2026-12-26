@@ -1193,7 +1193,9 @@ pub struct InitiativeInspectRequest {
 
 /// Request to import an AI-generated plan for an initiative.
 ///
-/// The initiative is not checked to exist. It takes one plan: a second import fails.
+/// The initiative is not checked to exist. A later import replaces the plan's artifact with a new
+/// draft and updates tasks of the same title, which keep their status and blocker. Tasks that the
+/// new plan leaves out stay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitiativeImportPlanRequest {
     /// Workspace or repository directory.
@@ -5740,41 +5742,37 @@ fn import_initiative_plan(
     with_database(&request.working_directory, move |database| {
         Box::pin(async move {
             let event_context = event_context.checked(database).await?;
-            let payload_json = serde_json::to_string(&plan)?;
-            let artifact_id = format!("plan-{initiative_id}");
             let artifact = ArtifactDetail {
-                id: artifact_id.clone(),
+                id: format!("plan-{initiative_id}"),
                 initiative_id: initiative_id.clone(),
                 kind: "ai_plan".to_string(),
                 title: "AI-generated initiative plan".to_string(),
                 status: "draft".to_string(),
-                payload_json: payload_json.clone(),
+                payload_json: serde_json::to_string(&plan)?,
             };
-            database
-                .insert("artifacts")
-                .value("id", artifact_id)
-                .value("initiative_id", initiative_id.clone())
-                .value("kind", "ai_plan")
-                .value("title", "AI-generated initiative plan")
-                .value("status", "draft")
-                .value("payload_json", payload_json)
-                .execute(database)
-                .await?;
+            let existing_tasks = load_tasks(database).await?;
             let mut task_summaries = Vec::new();
             for task in &plan.tasks {
                 let task_id = format!("{}-{}", initiative_id, stable_slug(&task.title));
-                let task_summary = TaskSummary {
+                // A revised plan does not undo the work on a task it keeps.
+                let (status, blocker) = existing_tasks
+                    .iter()
+                    .find(|existing| existing.id == task_id)
+                    .map_or_else(
+                        || ("proposed".to_string(), String::new()),
+                        |existing| (existing.status.clone(), existing.blocker.clone()),
+                    );
+                task_summaries.push(TaskSummary {
                     id: task_id,
                     initiative_id: initiative_id.clone(),
                     title: task.title.clone(),
                     description: task.description.clone(),
-                    status: "proposed".to_string(),
+                    status,
                     assigned_agent_id: task.suggested_agent_id.clone().unwrap_or_default(),
                     rationale: task.rationale.clone(),
-                    blocker: String::new(),
+                    blocker,
                     priority: task.priority,
-                };
-                task_summaries.push(task_summary);
+                });
             }
             append_event(
                 database,

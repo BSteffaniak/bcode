@@ -330,9 +330,12 @@ fn run_command(office: &Office, operation: &str) {
             drop(office.command::<client::InitiativeResumeEndpoint, _>(initiative));
         }
         "initiative-import-plan" => {
-            let mut other = plan("second", &["Build", "Ship"]);
-            other["initiative_id"] = json!("second");
-            drop(office.command::<client::InitiativeImportPlanEndpoint, _>(other));
+            drop(
+                office.command::<client::InitiativeImportPlanEndpoint, _>(plan(
+                    "second",
+                    &["Build", "Ship"],
+                )),
+            );
         }
         "guidance-set" => {
             drop(office.command::<client::GuidanceSetEndpoint, _>(json!({"guidance": "Be kind"})));
@@ -733,6 +736,35 @@ fn a_suspended_or_fired_agent_does_not_start_to_work_again() {
     office.command::<client::WorldTickEndpoint, _>(json!({"tick_id": "one"}));
     assert_eq!((agent("pip"), agent("mira")), (pip, mira));
     assert_ne!(agent("jules"), jules);
+}
+
+#[test]
+fn a_later_plan_keeps_the_work_on_its_tasks() {
+    let office = Office::with_plan();
+    office.command::<client::TaskRecordOutcomeEndpoint, _>(
+        json!({"task_id": "launch-build", "success": true, "summary": "shipped"}),
+    );
+    office.command::<client::ArtifactApproveEndpoint, _>(json!({"artifact_id": "plan-launch"}));
+    office.command::<client::InitiativeImportPlanEndpoint, _>(plan("second", &["Build", "Ship"]));
+
+    let tasks = office
+        .query::<client::TaskListEndpoint>(json!({}))
+        .into_iter()
+        .map(|task| (task.id, (task.status, task.description)))
+        .collect::<BTreeMap<_, _>>();
+    let state = |status: &str, plan: &str| (status.to_string(), plan.to_string());
+    assert_eq!(
+        tasks,
+        BTreeMap::from([
+            ("launch-build".to_string(), state("completed", "second")),
+            ("launch-polish".to_string(), state("proposed", "first")),
+            ("launch-ship".to_string(), state("proposed", "second")),
+        ])
+    );
+    let plan =
+        office.query::<client::ArtifactInspectEndpoint>(json!({"artifact_id": "plan-launch"}));
+    assert_eq!(plan.status, "draft");
+    assert!(plan.payload_json.contains("second"));
 }
 
 #[test]
