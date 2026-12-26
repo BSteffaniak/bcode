@@ -181,7 +181,9 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   `occurrence_summary` (count, sessions, first and last seen), `suspected_regression`,
   `merged_into` and recent `occurrences`, and may have the `merged` status. A connection that
   negotiated protocol 4 or earlier never receives merged items in lists, and reading one alone
-  fails with `feedback_status_unsupported`; protocol 2 now falls outside the window.
+  fails with `feedback_status_unsupported`; a request that changed one succeeds and returns it
+  as `dismissed`, and items returned alone come without the history changes those protocols
+  lack; protocol 2 now falls outside the window.
   Protocol 6 adds the `host_confirmed` tool policy for an application that confirms each call
   itself; an application must not declare it on a connection that negotiated an earlier
   version (`HOST_CONFIRMED_PROTOCOL_VERSION`). The window grew to three earlier versions with
@@ -206,7 +208,10 @@ Related contracts: [session persistence](session-persistence-architecture.md),
 * Observation is snapshot-only: every `observation` event carries a complete view that replaces
   the previous one, with a per-observation sequence; changes within 50 ms coalesce. The bridge
   follows the session with the session view follower, which reattaches after daemon restarts.
-  After `observation_ended`, the application observes again.
+  After `observation_ended`, the application observes again, with growing pauses, unless
+  `summary` answers `session_not_found`: a session that Bcode does not find, as after it was
+  deleted, ends its observations for good.
+  `bcode_session_bridge_assistant` does this for its application.
 * Listing waits up to five seconds while discovery is still loading and nothing was found; a
   page reports `degraded` whenever discovery is not complete (for example a fresh store before
   its first discovery) and `unclassified` for candidates an origin filter could not read.

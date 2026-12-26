@@ -59,7 +59,7 @@ pub enum BridgeClientError {
     /// The bridge rejected the request; its code is stable.
     #[error(transparent)]
     Bridge(#[from] BridgeError),
-    /// The bridge answered with a response of another kind.
+    /// The bridge answered with a response of another kind, or one this version cannot decode.
     #[error("the Bcode session bridge sent an unexpected response")]
     UnexpectedResponse,
     /// A frame could not be encoded or written.
@@ -79,7 +79,48 @@ impl BridgeClientError {
 }
 
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
-type Routes = Arc<Mutex<BTreeMap<u64, oneshot::Sender<BridgeResult>>>>;
+type Answer = Result<BridgeResult, BridgeClientError>;
+
+/// Where answers go. Closing it and adding a request exclude each other, so no request is left
+/// waiting for a reader that already ended.
+#[derive(Clone, Default)]
+struct Routes(Arc<Mutex<RouteTable>>);
+
+#[derive(Default)]
+struct RouteTable {
+    waiting: BTreeMap<u64, oneshot::Sender<Answer>>,
+    /// The reader ended: nothing will be answered any more.
+    closed: bool,
+}
+
+impl Routes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RouteTable> {
+        self.0.lock().expect("bridge routes poisoned")
+    }
+
+    /// Wait for the answer to request `id`; `None` once the reader ended.
+    fn add(&self, id: u64) -> Option<oneshot::Receiver<Answer>> {
+        let (route, answer) = oneshot::channel();
+        let mut table = self.lock();
+        if table.closed {
+            return None;
+        }
+        table.waiting.insert(id, route);
+        drop(table);
+        Some(answer)
+    }
+
+    fn remove(&self, id: u64) -> Option<oneshot::Sender<Answer>> {
+        self.lock().waiting.remove(&id)
+    }
+
+    /// Fail every waiting request, and every later one, as closed.
+    fn close(&self) {
+        let mut table = self.lock();
+        table.closed = true;
+        table.waiting.clear();
+    }
+}
 
 struct Shared {
     writer: tokio::sync::Mutex<Option<Writer>>,
@@ -148,6 +189,9 @@ pub struct BridgeClient {
 
 /// The installed Bcode executable: `BCODE_BIN` when set, else the first `bcode` on `PATH`.
 ///
+/// The path is absolute (a relative one counts from the current directory), so starting it runs
+/// the file found here: not another `bcode` on `PATH`, nor one in the child's directory.
+///
 /// # Errors
 ///
 /// * [`BridgeClientError::InvalidOverride`] when `BCODE_BIN` is set, and not empty, but is not
@@ -156,8 +200,8 @@ pub struct BridgeClient {
 ///   on `PATH`.
 pub fn installed_bcode_executable() -> Result<PathBuf, BridgeClientError> {
     if let Some(value) = std::env::var_os(BCODE_BIN_ENV).filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(value);
-        return if is_executable(&path) {
+        let path = std::path::absolute(&value).unwrap_or_else(|_| PathBuf::from(value));
+        return if path.is_absolute() && is_executable(&path) {
             Ok(path)
         } else {
             Err(BridgeClientError::InvalidOverride(path))
@@ -166,7 +210,10 @@ pub fn installed_bcode_executable() -> Result<PathBuf, BridgeClientError> {
     std::env::var_os("PATH")
         .iter()
         .flat_map(std::env::split_paths)
-        .map(|directory| directory.join(if cfg!(windows) { "bcode.exe" } else { "bcode" }))
+        .filter_map(|directory| {
+            let name = if cfg!(windows) { "bcode.exe" } else { "bcode" };
+            std::path::absolute(directory.join(name)).ok()
+        })
         .find(|candidate| is_executable(candidate))
         .ok_or(BridgeClientError::NotInstalled)
 }
@@ -268,7 +315,7 @@ impl BridgeClient {
     {
         let routes = Routes::default();
         let (events, receiver) = mpsc::channel(EVENT_BUFFER);
-        let reader = tokio::spawn(read_frames(reader, Arc::clone(&routes), events));
+        let reader = tokio::spawn(read_frames(reader, routes.clone(), events));
         let shared = Arc::new(Shared {
             writer: tokio::sync::Mutex::new(Some(Box::new(writer))),
             routes,
@@ -796,7 +843,8 @@ impl BridgeClient {
     ///
     /// Returns `not_found`, `unsupported_request`, or a transport error. Below protocol 5, an
     /// item with a newer status, such as `merged`, is refused with
-    /// `feedback_status_unsupported`, as by the other methods returning a feedback item.
+    /// `feedback_status_unsupported`; the methods that change such an item return it as
+    /// `dismissed`.
     pub async fn feedback_get(
         &self,
         id: models::bcode_feedback_models::FeedbackId,
@@ -1015,42 +1063,50 @@ async fn send(
     let mut line = serde_json::to_vec(&ClientFrame { id, request })
         .map_err(|error| BridgeClientError::Write(std::io::Error::other(error)))?;
     line.push(b'\n');
-    let (route, response) = oneshot::channel();
-    shared
-        .routes
-        .lock()
-        .expect("bridge routes poisoned")
-        .insert(id, route);
-    let written = {
+    let mut answer = shared.routes.add(id).ok_or(BridgeClientError::Closed)?;
+    let write = async {
         let mut writer = shared.writer.lock().await;
         match writer.as_mut() {
-            Some(writer) => match writer.write_all(&line).await {
-                Ok(()) => writer.flush().await,
-                Err(error) => Err(error),
-            },
+            Some(writer) => {
+                writer.write_all(&line).await?;
+                writer.flush().await
+            }
             None => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
         }
     };
-    if let Err(error) = written {
-        shared
-            .routes
-            .lock()
-            .expect("bridge routes poisoned")
-            .remove(&id);
-        return Err(if error.kind() == std::io::ErrorKind::BrokenPipe {
-            BridgeClientError::Closed
-        } else {
-            BridgeClientError::Write(error)
-        });
-    }
-    match response.await.map_err(|_| BridgeClientError::Closed)? {
+    // A bridge that closed its output may also have stopped reading, which blocks the write; the
+    // closed route ends the wait then.
+    let answered = tokio::select! {
+        biased;
+        answered = &mut answer => answered,
+        written = write => {
+            if let Err(error) = written {
+                shared.routes.remove(id);
+                return Err(if error.kind() == std::io::ErrorKind::BrokenPipe {
+                    BridgeClientError::Closed
+                } else {
+                    BridgeClientError::Write(error)
+                });
+            }
+            answer.await
+        }
+    };
+    match answered.map_err(|_| BridgeClientError::Closed)?? {
         BridgeResult::Ok(response) => Ok(*response),
         BridgeResult::Error(error) => Err(error.into()),
     }
 }
 
-/// Route responses to their requests and forward events. Lines this version cannot decode are
-/// skipped rather than ending the connection.
+/// The request a response line answers, for one this version cannot decode otherwise.
+fn answered_request(line: &str) -> Option<u64> {
+    let frame = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    (frame.get("frame")?.as_str()? == "response")
+        .then(|| frame.get("id")?.as_u64())
+        .flatten()
+}
+
+/// Route responses to their requests and forward events. Lines this version cannot decode do not
+/// end the connection: a response fails its request, and anything else is skipped.
 async fn read_frames<R>(reader: R, routes: Routes, events: mpsc::Sender<BridgeEvent>)
 where
     R: AsyncRead + Unpin,
@@ -1059,20 +1115,22 @@ where
     while let Ok(Some(line)) = lines.next_line().await {
         match serde_json::from_str::<BridgeFrame>(&line) {
             Ok(BridgeFrame::Response { id, result }) => {
-                let route = routes.lock().expect("bridge routes poisoned").remove(&id);
-                if let Some(route) = route {
-                    let _ = route.send(result);
+                if let Some(route) = routes.remove(id) {
+                    let _ = route.send(Ok(result));
                 }
             }
             // An application that dropped its event stream still gets its responses.
             Ok(BridgeFrame::Event { event }) => {
                 let _ = events.send(event).await;
             }
-            Err(_) => {}
+            Err(_) => {
+                if let Some(route) = answered_request(&line).and_then(|id| routes.remove(id)) {
+                    let _ = route.send(Err(BridgeClientError::UnexpectedResponse));
+                }
+            }
         }
     }
-    // Dropping the routes fails every waiting request as closed.
-    routes.lock().expect("bridge routes poisoned").clear();
+    routes.close();
 }
 
 #[cfg(test)]
@@ -1141,6 +1199,66 @@ mod tests {
         let (connected, _bridge) = scripted(vec![mismatch]).await;
         let error = connected.expect_err("rejected");
         assert_eq!(error.code(), Some("version_mismatch"));
+    }
+
+    const HELLO: &str = r#"{"frame":"response","id":ID,"ok":{"kind":"hello","version":1,"bridge_versions":{"min":1,"max":1},"bcode_version":"test"}}"#;
+
+    async fn in_time<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), future)
+            .await
+            .expect("the request ends")
+    }
+
+    #[tokio::test]
+    async fn a_request_after_the_bridge_closed_its_output_fails_although_it_can_be_written() {
+        let (to_client, client_read) = tokio::io::duplex(1024);
+        // The other end stays open and is never read: writes work until the pipe is full.
+        let (client_write, _unread) = tokio::io::duplex(1024);
+        let mut to_client = to_client;
+        to_client
+            .write_all(HELLO.replace("ID", "1").as_bytes())
+            .await
+            .expect("hello");
+        to_client.write_all(b"\n").await.expect("hello");
+        let (client, mut events) = in_time(BridgeClient::connect(
+            client_read,
+            client_write,
+            "test",
+            VersionRange::supported(),
+        ))
+        .await
+        .expect("connected");
+
+        // One request fills the pipe, so its write blocks until the bridge closes its output.
+        let blocked = tokio::spawn({
+            let client = client.clone();
+            async move { client.summary(&"s".repeat(4096)).await }
+        });
+        tokio::task::yield_now().await;
+        drop(to_client);
+        assert!(in_time(events.recv()).await.is_none());
+        assert!(matches!(
+            in_time(blocked).await.expect("request"),
+            Err(BridgeClientError::Closed)
+        ));
+        assert!(matches!(
+            in_time(client.list_agents()).await,
+            Err(BridgeClientError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_decoded_fails_its_request() {
+        let garbled = r#"{"frame":"response","id":ID,"ok":{"kind":"agents","agents":7}}"#;
+        let agents = r#"{"frame":"response","id":ID,"ok":{"kind":"agents","agents":[]}}"#;
+        let (connected, _bridge) = scripted(vec![HELLO, garbled, agents]).await;
+        let (client, _events) = connected.expect("connected");
+        assert!(matches!(
+            in_time(client.list_agents()).await,
+            Err(BridgeClientError::UnexpectedResponse)
+        ));
+        let listed = in_time(client.list_agents()).await;
+        assert_eq!(listed.expect("still connected"), []);
     }
 
     #[tokio::test]

@@ -18,7 +18,8 @@ tokio                       = { workspace = true, features = ["io-util", "proces
 tracing                     = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
+tempfile = { workspace = true }
+tokio    = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
 
 [features]
 default = []

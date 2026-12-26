@@ -28,6 +28,7 @@ mod transcript;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use bcode_session_bridge::BridgeEvents;
 pub use bcode_session_bridge::models::ContextBlock;
@@ -46,6 +47,13 @@ pub use tools::{Host, ToolError, ToolSpec, Tools};
 
 /// Longest origin context value Bcode accepts.
 const MAX_CONTEXT_VALUE: usize = 256;
+
+/// Pause before following a conversation again after its observation ended; it doubles with each
+/// further end, up to [`MAX_FOLLOW_PAUSE`].
+const FIRST_FOLLOW_PAUSE: Duration = Duration::from_millis(250);
+/// Longest pause before following again. An observation that lasted this long worked, so the
+/// pauses start over after it.
+const MAX_FOLLOW_PAUSE: Duration = Duration::from_secs(30);
 
 /// Words in an environment variable's name that mark it as a credential.
 const SECRET_WORDS: &[&str] = &[
@@ -167,10 +175,73 @@ fn is_credential(name: &str) -> bool {
     SECRET_WORDS.iter().any(|word| name.contains(word))
 }
 
+/// An observation that ended.
+#[derive(Debug, Clone)]
+struct Ended {
+    observation: String,
+    reason: String,
+}
+
 #[derive(Debug, Default)]
 struct State {
     session_id: Option<String>,
+    /// The observation following the conversation. One that ended stays here until another
+    /// replaces it.
     observation: Option<String>,
+    /// The last observation that ended while another one, or none, was following. The end of an
+    /// observation can be handled before the answer that names it.
+    ended: Option<Ended>,
+    /// When [`Self::observation`] began.
+    since: Option<tokio::time::Instant>,
+    /// Observations of the conversation that ended soon after they began, in a row.
+    short: u32,
+}
+
+impl State {
+    /// Follow `session_id` from now on (nothing when `None`); returns the observation to stop.
+    fn switch(&mut self, session_id: Option<&str>) -> Option<String> {
+        self.session_id = session_id.map(str::to_owned);
+        self.short = 0;
+        self.observation.take()
+    }
+
+    /// Take `observation` as the one following `session_id`; returns its end when that was
+    /// already handled. Gives it back when the conversation is no longer open, or followed
+    /// already.
+    fn follow(&mut self, session_id: &str, observation: String) -> Result<Option<Ended>, String> {
+        if self.session_id.as_deref() != Some(session_id) || self.observation.is_some() {
+            return Err(observation);
+        }
+        self.since = Some(tokio::time::Instant::now());
+        let ended = self.ended.take_if(|ended| ended.observation == observation);
+        self.observation = Some(observation);
+        Ok(ended)
+    }
+
+    /// The open conversation and the pause before following it again, when `ended` followed it.
+    fn pause_after(&mut self, ended: &Ended) -> Option<(String, Duration)> {
+        if self.observation.as_ref() != Some(&ended.observation) {
+            self.ended = Some(ended.clone());
+            return None;
+        }
+        let session_id = self.session_id.clone()?;
+        Some((session_id, self.pause()))
+    }
+
+    /// Count the end of the current observation; returns the pause before following again.
+    fn pause(&mut self) -> Duration {
+        if self
+            .since
+            .is_some_and(|since| since.elapsed() >= MAX_FOLLOW_PAUSE)
+        {
+            self.short = 0;
+        }
+        let pause = FIRST_FOLLOW_PAUSE
+            .saturating_mul(1_u32.checked_shl(self.short).unwrap_or(u32::MAX))
+            .min(MAX_FOLLOW_PAUSE);
+        self.short = self.short.saturating_add(1);
+        pause
+    }
 }
 
 struct Inner<T: Tools> {
@@ -338,27 +409,72 @@ impl<T: Tools> Assistant<T> {
     }
 
     async fn observe(&self, session_id: &str) -> Result<(), String> {
-        let previous = {
-            let mut state = lock(&self.inner.state);
-            state.session_id = Some(session_id.to_owned());
-            state.observation.take()
-        };
+        let previous = lock(&self.inner.state).switch(Some(session_id));
         if let Some(previous) = previous {
             let _ = self.inner.bridge.stop_observing(&previous).await;
         }
+        if let Some(ended) = self.start_observing(session_id).await? {
+            self.follow_again(ended);
+        }
+        Ok(())
+    }
+
+    /// Observe `session_id`, unless another conversation is opened meanwhile. Returns the
+    /// observation when it has already ended.
+    async fn start_observing(&self, session_id: &str) -> Result<Option<Ended>, String> {
         let observation = self
             .inner
             .bridge
             .observe(session_id)
             .await
             .map_err(|e| e.to_string())?;
-        {
-            let mut state = lock(&self.inner.state);
-            if state.session_id.as_deref() == Some(session_id) {
-                state.observation = Some(observation);
+        let followed = lock(&self.inner.state).follow(session_id, observation);
+        match followed {
+            Ok(ended) => Ok(ended),
+            Err(unwanted) => {
+                let _ = self.inner.bridge.stop_observing(&unwanted).await;
+                Ok(None)
             }
         }
-        Ok(())
+    }
+
+    /// Observe the open conversation again in the background when `ended` was following it.
+    fn follow_again(&self, ended: Ended) {
+        // Weak, so that a long pause does not keep an assistant the application dropped.
+        tokio::spawn(follow_again(Arc::downgrade(&self.inner), ended));
+    }
+
+    /// Observe the open conversation again now, or close it when Bcode does not find it.
+    /// Returns the new observation when it has already ended.
+    async fn retry(&self, session_id: &str, ended: &Ended) -> Option<Ended> {
+        let current = |state: &State| state.observation.as_ref() == Some(&ended.observation);
+        if !current(&lock(&self.inner.state)) {
+            return None;
+        }
+        let missing = self.inner.bridge.is_missing(session_id).await;
+        {
+            let mut state = lock(&self.inner.state);
+            if !current(&state) {
+                return None;
+            }
+            state.observation = None;
+            if missing {
+                state.switch(None);
+            }
+        }
+        let reason = &ended.reason;
+        let error = if missing {
+            format!("the conversation was not found ({reason})")
+        } else {
+            match self.start_observing(session_id).await {
+                Ok(ended) => return ended,
+                Err(error) => {
+                    format!("lost the conversation ({reason}) and could not reopen it: {error}")
+                }
+            }
+        };
+        let _ = self.inner.events.send(AssistantEvent::Error(error));
+        None
     }
 
     /// The application's saved conversations, newest first; also sent as
@@ -428,8 +544,7 @@ impl<T: Tools> Assistant<T> {
         let observation = {
             let mut state = lock(&self.inner.state);
             if state.session_id.as_deref() == Some(session_id) {
-                state.session_id = None;
-                state.observation.take()
+                state.switch(None)
             } else {
                 None
             }
@@ -531,6 +646,27 @@ fn runtime_label(bridge: &Bridge) -> String {
     format!("{runtime} · bcode {}", bridge.hello().bcode_version)
 }
 
+/// Follow the open conversation again after `ended`, with growing pauses, until an observation
+/// holds, the conversation is not found, or another one is opened.
+async fn follow_again<T: Tools>(inner: Weak<Inner<T>>, mut ended: Ended) {
+    loop {
+        let Some((session_id, pause)) = inner
+            .upgrade()
+            .and_then(|inner| lock(&inner.state).pause_after(&ended))
+        else {
+            return;
+        };
+        tokio::time::sleep(pause).await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        match (Assistant { inner }).retry(&session_id, &ended).await {
+            Some(again) => ended = again,
+            None => return,
+        }
+    }
+}
+
 /// Turn bridge reports into app events.
 async fn pump<T: Tools>(
     inner: Weak<Inner<T>>,
@@ -554,21 +690,9 @@ async fn pump<T: Tools>(
                 observation_id,
                 reason,
             } => {
-                let current = {
-                    let state = lock(&assistant.inner.state);
-                    (state.observation.as_deref() == Some(observation_id.as_str()))
-                        .then(|| state.session_id.clone())
-                        .flatten()
-                };
-                let Some(session_id) = current else { continue };
-                // Observe again in the background; the bridge keeps serving.
-                let again = assistant;
-                tokio::spawn(async move {
-                    if let Err(error) = again.observe(&session_id).await {
-                        let _ = again.inner.events.send(AssistantEvent::Error(format!(
-                            "lost the conversation ({reason}) and could not reopen it: {error}"
-                        )));
-                    }
+                assistant.follow_again(Ended {
+                    observation: observation_id,
+                    reason,
                 });
                 continue;
             }
@@ -868,6 +992,93 @@ mod tests {
         }
         let ops = ops(&requests);
         assert_eq!(ops[ops.len() - 2..], ["register_tools", "claim_session"]);
+    }
+
+    /// A Bcode where every observation ends at once.
+    fn ending(op: &str, n: usize) -> Vec<Value> {
+        if op == "observe" {
+            vec![event(&json!({
+                "event": "observation_ended",
+                "observation_id": format!("o{n}"),
+                "reason": "gone"
+            }))]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn count(requests: &Requests, op: &str) -> usize {
+        ops(requests).iter().filter(|seen| *seen == op).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_conversation_that_cannot_be_followed_is_tried_again_with_growing_pauses() {
+        let (bridge, events, requests) = scripted(app(), ending).await;
+        let (assistant, _events) = Assistant::start(bridge, events, PathBuf::from("/w"), ShopTools)
+            .await
+            .expect("starts");
+        assistant.open_conversation("s1").await.expect("opens");
+        let mut previous = Duration::ZERO;
+        for attempt in 2..=12 {
+            let waiting = tokio::time::Instant::now();
+            while count(&requests, "observe") < attempt {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let pause = waiting.elapsed();
+            assert!(
+                pause > previous || pause >= MAX_FOLLOW_PAUSE,
+                "attempt {attempt} came after {pause:?}, the one before after {previous:?}"
+            );
+            assert!(pause < MAX_FOLLOW_PAUSE + Duration::from_secs(1));
+            previous = pause;
+        }
+        assert_eq!(assistant.session_id().as_deref(), Some("s1"));
+
+        // Opening another conversation ends the attempts for this one.
+        assistant.open_conversation("s2").await.expect("opens");
+        let before = count(&requests, "observe");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(count(&requests, "observe") > before);
+        assert!(
+            lock(&requests)
+                .iter()
+                .filter(|r| r["op"] == "observe")
+                .skip(before)
+                .all(|r| r["session_id"] == "s2")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_conversation_that_is_not_found_is_closed_and_not_followed_again() {
+        let (bridge, events, requests) = scripted(app(), ending).await;
+        let (assistant, mut events) =
+            Assistant::start(bridge, events, PathBuf::from("/w"), ShopTools)
+                .await
+                .expect("starts");
+        assistant
+            .open_conversation(testing::MISSING_SESSION)
+            .await
+            .expect("opens");
+        let error = loop {
+            if let AssistantEvent::Error(error) = events.recv().await.expect("still open") {
+                break error;
+            }
+        };
+        assert!(error.contains("not found"), "{error}");
+        assert_eq!(assistant.session_id(), None);
+        tokio::time::sleep(MAX_FOLLOW_PAUSE * 4).await;
+        assert_eq!(count(&requests, "observe"), 1);
+    }
+
+    #[test]
+    fn an_observation_that_lasted_starts_the_pauses_over() {
+        let mut state = State::default();
+        assert_eq!(state.pause(), FIRST_FOLLOW_PAUSE);
+        assert_eq!(state.pause(), FIRST_FOLLOW_PAUSE * 2);
+        state.short = 100;
+        assert_eq!(state.pause(), MAX_FOLLOW_PAUSE);
+        state.since = tokio::time::Instant::now().checked_sub(MAX_FOLLOW_PAUSE);
+        assert_eq!(state.pause(), FIRST_FOLLOW_PAUSE);
     }
 
     #[tokio::test]

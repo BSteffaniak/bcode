@@ -99,9 +99,10 @@ pub struct SessionCatalogChange {
   batch or a catalog page, and treat a missing session as removed.
 * **Client checks.** `next_change` accepts a delta only when `from_revision` is not later than
   the revision the watcher last observed (from `initial_snapshot` or a previous change), and
-  only within one connection lifetime. After a reconnect to a replacement daemon, whose
-  revisions restart, the first change reports `changed: None`. `next_revision` and
-  `next_snapshot` keep their revision-only behavior.
+  only within one connection lifetime. Reaching a replacement daemon, whose revisions restart,
+  is itself a change with revision 0 and `changed: None`, because changes made before the
+  watcher subscribed again are not announced. `next_revision` and `next_snapshot` report the
+  replacement in the same way.
 
 ## Bounded subtree probe
 

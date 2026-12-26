@@ -3762,7 +3762,7 @@ pub fn apply_effect_result_with_frontend(
             message,
         } => {
             if chat.attached_session_id() == Some(session_id) {
-                chat.app.set_status(message.to_owned());
+                chat.app.set_status(message);
             }
         }
         TuiEffectResult::WorkspacePeeked { request, result } => {

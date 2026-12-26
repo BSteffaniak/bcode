@@ -34,7 +34,7 @@ use bcode_session_bridge_models::{
     negotiate,
 };
 use bcode_session_models::{
-    ProjectionWindowAnchor, ProjectionWindowDirection, ProjectionWindowLimits,
+    PermissionSummary, ProjectionWindowAnchor, ProjectionWindowDirection, ProjectionWindowLimits,
     ProjectionWindowRequest, ProjectionWindowTarget, SessionCatalogQuery, SessionDiscoveryScope,
     SessionId, SessionOrigin, SessionOriginFilter, SessionProjectionKind, SessionVisibility,
     TurnAdmission, TurnAdmissionMetadata, TurnContext, TurnContextBlock, TurnExecutionOptions,
@@ -195,7 +195,9 @@ where
                 while handlers.try_join_next().is_some() {}
                 let bridge = Arc::clone(&bridge);
                 handlers.spawn(async move {
-                    let result = feedback::for_version(bridge.handle(request).await, version);
+                    let changes = !matches!(request, BridgeRequest::FeedbackGet { .. });
+                    let result =
+                        feedback::for_version(bridge.handle(request).await, version, changes);
                     bridge.respond(frame.id, result).await;
                 });
             }
@@ -274,6 +276,30 @@ fn absolute(path: &str) -> Result<PathBuf, BridgeError> {
             "working directories and paths must be absolute",
         ))
     }
+}
+
+/// The pending requests to answer in session `only`, or all of them. As in the session's view, a
+/// child's request that is routed to the session belongs to it too.
+fn pending_permissions(
+    permissions: Vec<PermissionSummary>,
+    only: Option<SessionId>,
+) -> Vec<bcode_session_bridge_models::PendingPermission> {
+    permissions
+        .into_iter()
+        .filter(|permission| only.is_none_or(|id| permission.is_addressed_to(id)))
+        .map(
+            |permission| bcode_session_bridge_models::PendingPermission {
+                permission_id: permission.permission_id,
+                session_id: Some(permission.session_id.to_string()),
+                tool_name: permission.tool_name,
+                arguments: bcode_session_bridge_models::bounded_text(
+                    &permission.arguments_json,
+                    bcode_session_bridge_models::MAX_TOOL_TEXT_BYTES,
+                ),
+                title: permission.policy_reason,
+            },
+        )
+        .collect()
 }
 
 type Handled = Result<BridgeResponse, BridgeError>;
@@ -462,22 +488,7 @@ impl Bridge {
                 let only = only.as_deref().map(session_id).transpose()?;
                 let permissions = client.list_permissions().await.map_err(client_error)?;
                 Ok(BridgeResponse::Permissions {
-                    permissions: permissions
-                        .into_iter()
-                        .filter(|permission| only.is_none_or(|id| permission.session_id == id))
-                        .map(
-                            |permission| bcode_session_bridge_models::PendingPermission {
-                                permission_id: permission.permission_id,
-                                session_id: Some(permission.session_id.to_string()),
-                                tool_name: permission.tool_name,
-                                arguments: bcode_session_bridge_models::bounded_text(
-                                    &permission.arguments_json,
-                                    bcode_session_bridge_models::MAX_TOOL_TEXT_BYTES,
-                                ),
-                                title: permission.policy_reason,
-                            },
-                        )
-                        .collect(),
+                    permissions: pending_permissions(permissions, only),
                 })
             }
             BridgeRequest::ResolvePermission {
@@ -1136,4 +1147,57 @@ fn summary(session: &bcode_session_models::SessionSummary) -> SessionSummary {
 #[allow(clippy::cast_precision_loss)]
 fn view_dollars(micros: u64) -> f64 {
     micros as f64 / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcode_session_models::ExecutionInteractionRoute;
+
+    #[test]
+    fn a_session_filter_keeps_what_the_session_s_view_shows() {
+        let [parent, child, other] = [(); 3].map(|()| SessionId::new());
+        let permission = |id: &str, session_id, destination: Option<SessionId>| PermissionSummary {
+            interaction_route: destination.map(|destination_session_id| {
+                ExecutionInteractionRoute {
+                    version: 1,
+                    destination_session_id,
+                }
+            }),
+            permission_id: id.to_owned(),
+            session_id,
+            tool_call_id: "call".to_owned(),
+            tool_name: "shell.run".to_owned(),
+            arguments_json: "{}".to_owned(),
+            batch: None,
+            agent_id: "build".to_owned(),
+            policy_source: None,
+            policy_reason: None,
+            can_remember_policy: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
+            owner: None,
+        };
+        let pending = vec![
+            permission("own", parent, None),
+            permission("routed", child, Some(parent)),
+            permission("unrelated", other, None),
+        ];
+        let listed = |only: Option<SessionId>| -> Vec<String> {
+            pending_permissions(pending.clone(), only)
+                .into_iter()
+                .map(|permission| permission.permission_id)
+                .collect()
+        };
+        for session in [parent, child, other] {
+            let shown: Vec<String> =
+                bcode_session_view::follow::permission_views(pending.clone(), session)
+                    .into_iter()
+                    .map(|permission| permission.permission_id)
+                    .collect();
+            assert_eq!(listed(Some(session)), shown);
+        }
+        assert_eq!(listed(Some(parent)), ["own", "routed"]);
+        assert_eq!(listed(None).len(), 3);
+    }
 }

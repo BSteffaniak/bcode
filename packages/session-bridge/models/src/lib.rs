@@ -280,7 +280,8 @@ pub enum BridgeRequest {
     },
     /// Permission requests waiting for an answer.
     PendingPermissions {
-        /// Only this session's requests.
+        /// Only the requests this session's view shows: its own, and those of its children that
+        /// are routed to it.
         #[serde(default)]
         session_id: Option<String>,
     },

@@ -35,8 +35,7 @@ pub struct UsageQuery {
     pub providers: BTreeSet<String>,
     /// Optional drill-down scope.
     pub session_id: Option<SessionId>,
-    /// UTC-aligned bucket duration in milliseconds. The buckets containing the two `range`
-    /// timestamps, including the exclusive end, must be at most 365 apart.
+    /// UTC-aligned bucket duration in milliseconds. `range` may touch at most 366 buckets.
     pub bucket_ms: u64,
     /// Exclusive reporting row cursor.
     pub after: Option<u64>,
@@ -79,7 +78,8 @@ impl UsageQuery {
         {
             return Err("unsupported or oversized usage query".into());
         }
-        if self.range.to_timestamp_ms / self.bucket_ms
+        // The end is exclusive, and after the start.
+        if (self.range.to_timestamp_ms - 1) / self.bucket_ms
             - self.range.from_timestamp_ms / self.bucket_ms
             > 365
         {
@@ -159,4 +159,31 @@ pub struct UsageReport {
     pub next_after: Option<u64>,
     /// Explicit coverage/status description. Reports are never provider invoices.
     pub coverage: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_may_touch_exactly_366_buckets() {
+        let query = |from, to| UsageQuery {
+            version: USAGE_VERSION,
+            range: SessionCostRange {
+                from_timestamp_ms: from,
+                to_timestamp_ms: to,
+            },
+            models: BTreeSet::new(),
+            providers: BTreeSet::new(),
+            session_id: None,
+            bucket_ms: 10,
+            after: None,
+            revision: None,
+            limit: 1,
+        };
+        assert_eq!(query(0, 3660).validate(), Ok(()));
+        assert_eq!(query(9, 3651).validate(), Ok(()));
+        assert!(query(0, 3661).validate().is_err());
+        assert!(query(9, 3661).validate().is_err());
+    }
 }

@@ -352,6 +352,19 @@ impl Bridge {
         Ok(self.client.stop_observing(observation_id).await?)
     }
 
+    /// Whether Bcode says that it does not find a conversation: it was deleted, or its storage
+    /// cannot be reached. Its claim is forgotten then.
+    pub(crate) async fn is_missing(&self, session_id: &str) -> bool {
+        let missing = matches!(
+            self.client.summary(session_id).await,
+            Err(error) if error.code() == Some("session_not_found")
+        );
+        if missing {
+            lock(&self.claimed).remove(session_id);
+        }
+        missing
+    }
+
     /// Send a message with its context blocks, as the application's agent, with
     /// `choice`'s model (when `None`, the one selected in the conversation, else Bcode's
     /// default). Unclaimed conversations are claimed first. Returns the turn id.

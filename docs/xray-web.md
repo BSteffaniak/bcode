@@ -58,6 +58,8 @@ Over SSH, the launcher avoids opening the remote machine's browser and prints a
 single-port forwarding command. Deliberately supply your SSH destination, retain
 the printed local port and open the printed URL locally. Enter a pairing code only
 if `--require-pairing` was enabled.
+The inspector itself never writes to the terminal: it hands its address and warnings to its
+launcher. `bcode xray` prints them on standard error, and the TUI shows them as a notice.
 No SSH destination is guessed. `--local-browser` explicitly opts into opening a
 browser on the serving host.
 

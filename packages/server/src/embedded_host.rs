@@ -76,11 +76,6 @@ impl EmbeddedDaemonHost {
     ///   registered through `bcode_daemon_lifecycle` directly.
     ///
     /// A failed first registration is final: later calls return the same error.
-    ///
-    /// # Panics
-    ///
-    /// Panics instead of returning [`EmbeddedDaemonHostError::AlreadyRegistered`] when that
-    /// failure happens inside a Tokio runtime.
     pub fn register(
         options: EmbeddedDaemonHostOptions,
     ) -> Result<&'static Self, EmbeddedDaemonHostError> {
@@ -126,6 +121,9 @@ impl EmbeddedDaemonHost {
                 Ok(())
             }));
         if !registered {
+            // Dropping a runtime waits for its threads, which panics inside async code. This one
+            // never ran anything.
+            host.runtime.shutdown_background();
             return Err(EmbeddedDaemonHostError::AlreadyRegistered);
         }
         Ok(host)
