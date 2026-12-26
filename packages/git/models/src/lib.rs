@@ -227,7 +227,8 @@ pub struct StatusEntry {
     /// unmerged code instead.
     pub index: ChangeKind,
     /// Change between the index and the worktree. For a conflicted path, their side of the
-    /// `XY` unmerged code instead.
+    /// `XY` unmerged code instead. [`ChangeKind::Unmodified`] for an untracked path; see
+    /// [`Self::has_unstaged`].
     pub worktree: ChangeKind,
     /// Whether the path is a submodule.
     pub submodule: bool,
