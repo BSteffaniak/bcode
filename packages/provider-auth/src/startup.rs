@@ -20,8 +20,9 @@ static ENABLED_PROVIDERS: OnceLock<RwLock<EnabledProviderDeclarations>> = OnceLo
 /// Register enabled host-owned declarations for this client process only.
 ///
 /// Callers must obtain ownership from the authenticated plugin host registry, not
-/// from durable startup state. Replaces the previous snapshot, so disabled plugins
-/// never remain authorized. No credentials are retained.
+/// from durable startup state. Success replaces the previous snapshot, so disabled
+/// plugins do not remain authorized; an error leaves it in force. No credentials are
+/// retained.
 ///
 /// # Errors
 /// Returns a secret-safe error for malformed or duplicate contributions or poisoned registry state.

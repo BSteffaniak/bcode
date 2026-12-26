@@ -32,7 +32,7 @@ pub enum PoolEnrollment {
     /// Join/create an explicitly marked compatible default pool, if supported by the plugin.
     #[default]
     Automatic,
-    /// Join exactly this pool, never an inferred default.
+    /// Join/create exactly this pool, never an inferred default.
     Explicit(String),
     /// Register only this account; no pool membership changes.
     Standalone,
