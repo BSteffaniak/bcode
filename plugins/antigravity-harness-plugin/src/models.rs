@@ -54,7 +54,11 @@ pub fn parse_agy_models_output(output: &str) -> Vec<HarnessModel> {
 
 impl AntigravityHarness {
     /// Serve one admitted `harness-models/v1` request.
-    pub(crate) fn serve_models(
+    ///
+    /// # Errors
+    /// * Fails once the plugin is released, or if the response would violate the contract. Native
+    ///   failures are answers.
+    pub fn serve_models(
         &self,
         request: &HarnessModelsRequest,
         context: &NativeServiceContext,

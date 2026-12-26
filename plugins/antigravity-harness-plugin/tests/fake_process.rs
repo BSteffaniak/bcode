@@ -11,13 +11,14 @@ use bcode_antigravity_harness_plugin::transport::{
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding, HarnessAuthCustody,
     HarnessCompleteness, HarnessConnectivity, HarnessControlRequest, HarnessExecutionEvent,
-    HarnessInstance, HarnessObservation, HarnessObservationKind, HarnessObserveRequest,
-    HarnessOpenRequest, HarnessPermissionMode, HarnessPlacement, HarnessRequest,
-    HarnessRequestKind, HarnessResponse, HarnessResponseValue, HarnessServiceResponseKind,
-    HarnessSessionBinding, HarnessSessionSetting, HarnessSessionTarget, HarnessSubmission,
-    HarnessTerminalDisposition, MANAGED_TOOL_BRIDGE_VERSION, ManagedToolAdvertisement,
-    ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest, ManagedToolQueueResponse,
-    ManagedToolQueueScope, ManagedToolResponse,
+    HarnessFailure, HarnessInstance, HarnessModelSelection, HarnessModelsRequest,
+    HarnessModelsRequestKind, HarnessModelsResponseKind, HarnessObservation,
+    HarnessObservationKind, HarnessObserveRequest, HarnessOpenRequest, HarnessPermissionMode,
+    HarnessPlacement, HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
+    HarnessServiceResponseKind, HarnessSessionBinding, HarnessSessionSetting, HarnessSessionTarget,
+    HarnessSubmission, HarnessTerminalDisposition, MANAGED_TOOL_BRIDGE_VERSION,
+    ManagedToolAdvertisement, ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest,
+    ManagedToolQueueResponse, ManagedToolQueueScope, ManagedToolResponse,
 };
 use bcode_plugin_sdk::{
     NativeServiceContext, PluginConfigContext, ServiceBridge, ServiceCancellation, ServiceRequest,
@@ -613,19 +614,8 @@ fn plugin_instance(launch: &Launch) -> HarnessInstance {
     }
 }
 
-fn invoke_harness(
-    harness: &AntigravityHarness,
-    instance: &HarnessInstance,
-    request_id: &str,
-    kind: HarnessRequestKind,
-) -> HarnessServiceResponseKind {
-    let request = HarnessRequest {
-        schema_version: HARNESS_SCHEMA_VERSION,
-        request_id: request_id.into(),
-        instance: instance.clone(),
-        kind,
-    };
-    let context = NativeServiceContext {
+fn service_context() -> NativeServiceContext {
+    NativeServiceContext {
         plugin_id: "bcode.antigravity-harness".into(),
         request: ServiceRequest {
             interface_id: String::new(),
@@ -638,8 +628,25 @@ fn invoke_harness(
         bridge: ServiceBridge::default(),
         host: bcode_plugin_sdk::InvocationHostPort::default(),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+    }
+}
+
+fn invoke_harness(
+    harness: &AntigravityHarness,
+    instance: &HarnessInstance,
+    request_id: &str,
+    kind: HarnessRequestKind,
+) -> HarnessServiceResponseKind {
+    let request = HarnessRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: request_id.into(),
+        instance: instance.clone(),
+        kind,
     };
-    harness.serve(&request, &context).expect("served").kind
+    harness
+        .serve(&request, &service_context())
+        .expect("served")
+        .kind
 }
 
 fn invoke_tool_queue(
@@ -1270,6 +1277,7 @@ fn session_close_shuts_down_mcp_bridge_listener_cleanly() {
         false,
         None,
         Some(Arc::clone(&queue)),
+        &mut None,
     )
     .expect("open with bridge");
     let addr = session.mcp_bridge_addr().expect("bridge listener active");
@@ -1425,4 +1433,79 @@ fn a_program_that_keeps_the_output_open_does_not_outlast_the_time_limit() {
             .status()
             .expect("kill");
     }
+}
+
+fn open_selected(
+    harness: &AntigravityHarness,
+    launch: &Launch,
+    session_id: &str,
+    model_id: &str,
+) -> HarnessModelsResponseKind {
+    let request = HarnessModelsRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: session_id.into(),
+        instance: plugin_instance(launch),
+        kind: HarnessModelsRequestKind::OpenSelected {
+            open: Box::new(HarnessOpenRequest {
+                context: None,
+                open_id: session_id.into(),
+                session_id: session_id.into(),
+                generation: 1,
+                working_directory: launch.working_directory.to_string_lossy().into_owned(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            }),
+            selection: HarnessModelSelection {
+                model_id: model_id.into(),
+            },
+        },
+    };
+    harness
+        .serve_models(&request, &service_context())
+        .expect("served")
+        .kind
+}
+
+#[test]
+fn a_refused_model_leaves_at_most_one_native_session() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let harness = test_harness();
+    let created = || {
+        std::fs::read_to_string(launch.gemini_dir.join("created_sessions"))
+            .expect("created sessions")
+            .lines()
+            .count()
+    };
+    // The same conversation again, or another one: every attempt gets the same clear answer.
+    for session_id in ["first", "first", "second"] {
+        assert!(matches!(
+            open_selected(&harness, &launch, session_id, "invalid-model"),
+            HarnessModelsResponseKind::Failure {
+                response: HarnessFailure::Policy
+            }
+        ));
+        assert_eq!(created(), 1);
+    }
+    // A model that works continues the session, which then belongs to that conversation alone.
+    let opened = |session_id: &str| {
+        assert!(matches!(
+            open_selected(&harness, &launch, session_id, "gemini-4-neon-medium"),
+            HarnessModelsResponseKind::Selected { .. }
+        ));
+    };
+    opened("third");
+    assert_eq!(created(), 1);
+    opened("fourth");
+    assert_eq!(created(), 2);
+    // A session that the agent no longer has is replaced.
+    assert!(matches!(
+        open_selected(&harness, &launch, "fifth", "invalid-model"),
+        HarnessModelsResponseKind::Failure { .. }
+    ));
+    assert_eq!(created(), 3);
+    std::fs::write(launch.gemini_dir.join("FORGET_SESSIONS"), "").expect("forget");
+    opened("sixth");
+    assert_eq!(created(), 4);
 }

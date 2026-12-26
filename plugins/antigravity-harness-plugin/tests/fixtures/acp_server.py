@@ -433,6 +433,8 @@ def main():
                     "error": {"code": -32000, "message": "Authentication required"},
                 })
             else:
+                with open(os.path.join(gemini_dir, "created_sessions"), "a") as created:
+                    created.write(session_id + "\n")
                 mcp_client = perform_mcp_handshake(gemini_dir, params.get("mcpServers") or [])
                 send({
                     "jsonrpc": "2.0",
@@ -445,7 +447,7 @@ def main():
                 })
         elif method == "session/resume":
             requested = params.get("sessionId")
-            if requested != session_id:
+            if requested != session_id or os.path.exists(os.path.join(gemini_dir, "FORGET_SESSIONS")):
                 send({
                     "jsonrpc": "2.0",
                     "id": req_id,

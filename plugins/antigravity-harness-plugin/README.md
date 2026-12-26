@@ -56,6 +56,8 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
 * An open that fails before any native session could exist (spawn, handshake, version or
   capability mismatch, `session/new` rejection, resume), or because `agy` rejects the selected
   model, can be retried; otherwise it stays uncertain until a later generation supersedes it.
+  The native session that a refused model leaves behind is continued by the next new session in
+  the same working directory, so repeated attempts do not add one each.
 * `agy models` accepts no `--gemini-dir` and reads `.gemini` in the user's home directory. For an
   instance with another directory it runs with a temporary home directory whose `.gemini` links to
   that directory (Unix only; elsewhere the models of such an instance cannot be listed). On macOS

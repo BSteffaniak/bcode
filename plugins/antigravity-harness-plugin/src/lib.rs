@@ -121,6 +121,9 @@ pub(crate) struct PluginState {
     /// Short-TTL cache for `agy models` discovery, keyed by `(executable, config_namespace)`.
     cached_models:
         BTreeMap<(String, String), (Instant, String, Vec<bcode_harness_models::HarnessModel>)>,
+    /// Native sessions left behind by an open whose model `agy` refused, keyed by
+    /// `(executable, config_namespace, working_directory)`. The next open there continues one.
+    unused_sessions: BTreeMap<(String, String, String), String>,
     /// Per-session ephemeral host-issued managed-tool queues (`harness-tool-queue/v1`).
     tool_queues: BTreeMap<String, Arc<Mutex<tool_bridge::Queue>>>,
 }
@@ -705,7 +708,21 @@ impl AntigravityHarness {
         open: &HarnessOpenRequest,
         selection: Option<&bcode_harness_models::HarnessModelSelection>,
     ) -> Result<(HarnessSessionBinding, Option<String>), AcpError> {
-        let plan = self.lock()?.prepare_open(instance, open, selection)?;
+        let place = (
+            instance.executable.clone(),
+            instance.config_namespace.clone(),
+            open.working_directory.clone(),
+        );
+        let (plan, mut unused) = {
+            let mut state = self.lock()?;
+            let plan = state.prepare_open(instance, open, selection)?;
+            // Taken, so that no two conversations continue the same native session.
+            let unused = (open.resume.is_none() && matches!(plan, OpenPlan::Spawn(..)))
+                .then(|| state.unused_sessions.remove(&place))
+                .flatten();
+            drop(state);
+            (plan, unused)
+        };
         let (mut launch, binding, tool_queue) = match plan {
             OpenPlan::Existing(binding, model) => return Ok((binding, model)),
             OpenPlan::Spawn(launch, binding, tool_queue) => (launch, binding, tool_queue),
@@ -717,9 +734,18 @@ impl AntigravityHarness {
             open.resume.is_some(),
             selection.map(|selected| selected.model_id.as_str()),
             tool_queue,
+            &mut unused,
         );
         match self.lock() {
-            Ok(mut state) => state.finish_open(open, result),
+            Ok(mut state) => {
+                if let Some(unused) = unused {
+                    if state.unused_sessions.len() >= MAX_OWNERS {
+                        state.unused_sessions.pop_first();
+                    }
+                    state.unused_sessions.insert(place, unused);
+                }
+                state.finish_open(open, result)
+            }
             Err(error) => {
                 // Released while the session opened: this operation ends its process.
                 if let Ok(session) = result {

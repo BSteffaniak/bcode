@@ -96,7 +96,8 @@ pub struct AcpSession {
 /// native session was created (spawn, handshake, version/capability checks, an explicit
 /// `session/new` rejection), when the request was an exact resume, which a retry repeats
 /// without creating anything new, or when the agent rejected the `session/set_model` that
-/// follows a successful `session/new`.
+/// follows a successful `session/new`: the next open then uses that session (see
+/// [`AcpSession::open_tracked`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenFailure {
     /// Error category reported to the host.
@@ -110,6 +111,15 @@ impl OpenFailure {
         Self {
             error,
             native_session_possible: false,
+        }
+    }
+
+    /// Only an unresumed open can create a native session; an explicit JSON-RPC rejection of
+    /// `session/new` proves none was created.
+    fn created(error: AcpError, resume: bool) -> Self {
+        Self {
+            error,
+            native_session_possible: !resume && error != AcpError::Rejected,
         }
     }
 }
@@ -152,12 +162,17 @@ impl AcpSession {
         resume: bool,
         selected_model: Option<&str>,
     ) -> Result<Self, AcpError> {
-        Self::open_tracked(launch, binding, resume, selected_model, None)
+        Self::open_tracked(launch, binding, resume, selected_model, None, &mut None)
             .map_err(|failure| failure.error)
     }
 
     /// Like [`Self::open_with_model`], also reporting whether a native session may exist and
     /// starting a loopback MCP tool bridge over `tool_queue` when one is given.
+    ///
+    /// `unused` names a native session of the same working directory that no conversation uses.
+    /// An open that is no resume continues it instead of creating another, unless the agent no
+    /// longer has it. When the agent refuses the selected model, `unused` names the session that
+    /// this open leaves behind, so that further attempts do not add one each.
     ///
     /// # Errors
     /// * Same conditions as [`Self::open_with_model`].
@@ -168,6 +183,7 @@ impl AcpSession {
         resume: bool,
         selected_model: Option<&str>,
         tool_queue: Option<Arc<Mutex<ToolQueue>>>,
+        unused: &mut Option<String>,
     ) -> Result<Self, OpenFailure> {
         let mut server = AcpServer::spawn(launch).map_err(OpenFailure::definite)?;
         let native_version = server.initialize(launch).map_err(OpenFailure::definite)?;
@@ -190,41 +206,13 @@ impl AcpSession {
             .map(McpBridgeServer::mcp_server_config)
             .into_iter()
             .collect();
-        // Only an unresumed open can create a native session; an explicit JSON-RPC rejection
-        // of `session/new` proves none was created.
-        let created = |error: AcpError| OpenFailure {
-            error,
-            native_session_possible: !resume && error != AcpError::Rejected,
-        };
-
-        let open_result = if resume {
-            server
-                .call(
-                    "session/resume",
-                    &json!({
-                        "sessionId": binding.native_session_id,
-                        "cwd": cwd,
-                        "mcpServers": mcp_servers,
-                    }),
-                )
-                .map_err(OpenFailure::definite)?
-        } else {
-            server
-                .call(
-                    "session/new",
-                    &json!({
-                        "cwd": cwd,
-                        "mcpServers": mcp_servers,
-                    }),
-                )
-                .map_err(created)?
-        };
-
-        let native_session_id =
-            bounded_id(open_result.get("sessionId")).ok_or_else(|| created(AcpError::Protocol))?;
-        if resume && native_session_id != binding.native_session_id {
-            return Err(OpenFailure::definite(AcpError::Protocol));
-        }
+        let (open_result, native_session_id) = Self::open_native(
+            &mut server,
+            resume.then_some(binding.native_session_id.as_str()),
+            cwd,
+            &mcp_servers,
+            unused,
+        )?;
 
         binding.schema_version = HARNESS_SCHEMA_VERSION;
         binding.native_session_id = native_session_id;
@@ -248,7 +236,12 @@ impl AcpSession {
                         "modelId": model_id,
                     }),
                 )
-                .map_err(created)?;
+                .map_err(|error| {
+                    if !resume && error == AcpError::Rejected {
+                        *unused = Some(binding.native_session_id.clone());
+                    }
+                    OpenFailure::created(error, resume)
+                })?;
             display.set_model(Some(model_id));
         }
 
@@ -271,6 +264,60 @@ impl AcpSession {
             .pending_instructions
             .clone_from(&launch.instructions);
         Ok(session)
+    }
+
+    /// Resume `resume`, or else continue `unused` or create a session. Returns the agent's reply
+    /// and the native session's ID.
+    fn open_native(
+        server: &mut AcpServer,
+        resume: Option<&str>,
+        cwd: &str,
+        mcp_servers: &[Value],
+        unused: &mut Option<String>,
+    ) -> Result<(Value, String), OpenFailure> {
+        let created = |error| OpenFailure::created(error, resume.is_some());
+        let resume_params = |native_session_id: &str| {
+            json!({
+                "sessionId": native_session_id,
+                "cwd": cwd,
+                "mcpServers": mcp_servers,
+            })
+        };
+        let mut expected = resume.map(str::to_owned);
+        let mut opened = None;
+        if let Some(id) = resume {
+            let result = server.call("session/resume", &resume_params(id));
+            opened = Some(result.map_err(OpenFailure::definite)?);
+        } else if let Some(id) = unused.clone().filter(|_| server.capabilities().resume) {
+            match server.call("session/resume", &resume_params(&id)) {
+                Ok(result) => {
+                    opened = Some(result);
+                    expected = Some(id);
+                }
+                // The agent no longer has it.
+                Err(AcpError::Rejected) => {}
+                Err(error) => return Err(OpenFailure::definite(error)),
+            }
+        }
+        let open_result = match opened {
+            Some(result) => result,
+            None => server
+                .call(
+                    "session/new",
+                    &json!({
+                        "cwd": cwd,
+                        "mcpServers": mcp_servers,
+                    }),
+                )
+                .map_err(created)?,
+        };
+        *unused = None;
+        let native_session_id =
+            bounded_id(open_result.get("sessionId")).ok_or_else(|| created(AcpError::Protocol))?;
+        if expected.is_some_and(|expected| expected != native_session_id) {
+            return Err(OpenFailure::definite(AcpError::Protocol));
+        }
+        Ok((open_result, native_session_id))
     }
 
     fn from_parts(
