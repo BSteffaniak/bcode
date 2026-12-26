@@ -24,6 +24,8 @@ pub trait WorktreeApplication: Sync {
     ) -> impl Future<Output = Result<crate::WorktreeListResponse, WorktreeApplicationFailure>> + Send;
     /// Remove an unused worktree; sessions rooted within it prevent removal.
     ///
+    /// Pass an absolute `path`: a relative one is not resolved against `cwd`.
+    ///
     /// # Errors
     ///
     /// Fails when the host is unavailable, a session is rooted within the worktree, the target is

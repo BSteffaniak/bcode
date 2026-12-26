@@ -14,12 +14,13 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeBaseRef {
-    /// Use context-sensitive defaults.
+    /// Behaves like [`Self::DefaultBranch`] when creating a worktree.
     #[default]
     Auto,
     /// Use the repository default branch when possible.
     ///
-    /// It is named by `origin/HEAD`, falling back to the current checkout's branch.
+    /// It is named by `origin/HEAD`, falling back to the current checkout's branch. The `origin/`
+    /// prefix is dropped, so the base is the local branch, not the remote-tracking one.
     DefaultBranch,
     /// Use the current checkout's `HEAD`.
     Head,
@@ -64,16 +65,18 @@ pub struct WorktreeListResponse {
 #[allow(clippy::struct_excessive_bools)]
 pub struct WorktreeCreateRequest {
     /// Human/task name used for default path and branch derivation, and as the title of a session
-    /// created by `new_session`. It must not be blank.
+    /// created by `new_session`. It must not be blank. Derivation keeps only ASCII letters, digits,
+    /// `-`, `_`, and `.`, replacing other characters with `-`.
     pub name: String,
-    /// Directory to discover the source repository from. Defaults to caller cwd.
+    /// Directory to discover the source repository from. The daemon client defaults it to the
+    /// caller cwd; direct Git creation takes the directory as an argument and ignores this.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     /// Explicit target path. Defaults to configured worktree root plus slug. A relative path is
     /// resolved against the main worktree.
     #[serde(default)]
     pub path: Option<PathBuf>,
-    /// Existing branch to check out.
+    /// Existing branch to check out. Cannot be combined with `new_branch`.
     #[serde(default)]
     pub branch: Option<String>,
     /// New branch name to create. Defaults to configured prefix plus slug.
@@ -86,7 +89,7 @@ pub struct WorktreeCreateRequest {
     /// in the source repository, and cannot be combined with `branch` or `base_ref`.
     #[serde(default)]
     pub revision: Option<String>,
-    /// Create a detached worktree.
+    /// Create a detached worktree. Cannot be combined with `branch` or `new_branch`.
     #[serde(default)]
     pub detach: bool,
     /// Force git worktree creation.
@@ -212,10 +215,12 @@ pub struct WorktreeRemoveRequest {
     /// Directory to discover the source repository from. Defaults to caller cwd.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Worktree path to remove.
+    /// Worktree path to remove. Pass an absolute path: removal does not resolve a relative one
+    /// against `cwd`.
     pub path: PathBuf,
     /// Force removal, skipping the checks for unfinished Git operations, uncommitted or ignored
-    /// files, and an unretained `HEAD`. The main worktree is still refused.
+    /// files, and an unretained `HEAD`. The main worktree is still refused, and the daemon still
+    /// refuses a worktree with a session rooted in it.
     #[serde(default)]
     pub force: bool,
 }
