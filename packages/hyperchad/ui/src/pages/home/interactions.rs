@@ -2,7 +2,7 @@
 
 use super::theme::{accent, color, radius, space, surface, typeface};
 use crate::context::{PresentationAction, PresentationContext};
-use bcode_session_view_models::InteractionViewSummary;
+use bcode_session_view_models::{InteractionViewSummary, SessionViewSnapshot};
 use hyperchad::template::{Containers, container};
 use serde::Deserialize;
 
@@ -70,6 +70,99 @@ struct QuestionAnswer {
     custom: Option<String>,
 }
 
+/// The kind of the interactions that show questions with their options.
+pub(super) const QUESTION_KIND: &str = "bcode.question";
+
+fn question_snapshot(interaction: &InteractionViewSummary) -> Option<QuestionSnapshot> {
+    serde_json::from_value(interaction.snapshot.clone()?).ok()
+}
+
+fn custom_answer(snapshot: &QuestionSnapshot, question_index: usize) -> Option<&str> {
+    snapshot
+        .answers
+        .iter()
+        .find(|answer| answer.question_index == question_index)
+        .and_then(|answer| answer.custom.as_deref())
+}
+
+/// Whether the user can answer `interaction`, which is a question.
+fn is_open_question(interaction: &InteractionViewSummary) -> bool {
+    interaction.kind == QUESTION_KIND
+        && matches!(
+            effective_interaction_state(interaction),
+            bcode_session_view_models::InteractionViewState::Pending
+                | bcode_session_view_models::InteractionViewState::ValidationError
+        )
+}
+
+/// Render the parts of every open question that an answer to it changes: what is wrong, and which
+/// options are chosen.
+///
+/// Each replaces its counterpart in a page, so that the fields which people type in stay.
+#[must_use]
+pub fn question_updates(
+    snapshot: &SessionViewSnapshot,
+    context: &impl PresentationContext,
+) -> Containers {
+    let mut updates = Vec::new();
+    let Some(session_id) = snapshot.session_id else {
+        return updates;
+    };
+    for interaction in snapshot
+        .interactions
+        .iter()
+        .filter(|it| is_open_question(it))
+    {
+        let Some(question) = question_snapshot(interaction) else {
+            continue;
+        };
+        updates.extend(question_error(&question, interaction));
+        for (question_index, asked) in question.request.questions.iter().enumerate() {
+            for (option_index, option) in asked.options.iter().enumerate() {
+                updates.extend(question_option(
+                    &question,
+                    interaction,
+                    session_id,
+                    context,
+                    question_index,
+                    option_index,
+                    asked.control,
+                    option,
+                ));
+            }
+        }
+    }
+    updates
+}
+
+/// Render the custom answer that choosing the option `control_id` has emptied, if it did.
+#[must_use]
+pub fn emptied_custom_answer(
+    snapshot: &SessionViewSnapshot,
+    interaction_id: &str,
+    control_id: &str,
+    context: &impl PresentationContext,
+) -> Containers {
+    let emptied = || {
+        let session_id = snapshot.session_id?;
+        let interaction = snapshot
+            .interactions
+            .iter()
+            .find(|it| it.interaction_id == interaction_id && is_open_question(it))?;
+        let question_index = control_id
+            .strip_prefix("question-")?
+            .split_once(".option-")?
+            .0
+            .parse()
+            .ok()?;
+        let question = question_snapshot(interaction)?;
+        let asked: &Question = question.request.questions.get(question_index)?;
+        (asked.custom && matches!(asked.custom_mode, QuestionCustomMode::Exclusive))
+            .then(|| question_custom_answer(interaction, session_id, context, question_index, None))
+    };
+    emptied().unwrap_or_default()
+}
+
 const fn effective_interaction_state(
     interaction: &InteractionViewSummary,
 ) -> bcode_session_view_models::InteractionViewState {
@@ -100,7 +193,15 @@ pub(super) fn interaction_request(
     context: &impl PresentationContext,
 ) -> Containers {
     let item_id = semantic_dom_id("interaction", &interaction.interaction_id);
-    let state = effective_interaction_state(interaction);
+    let state = match effective_interaction_state(interaction) {
+        // The question says itself what is wrong, in a part that changes on its own.
+        bcode_session_view_models::InteractionViewState::ValidationError
+            if interaction.kind == QUESTION_KIND =>
+        {
+            bcode_session_view_models::InteractionViewState::Pending
+        }
+        state => state,
+    };
     let detail = (state == interaction.state)
         .then_some(interaction.status_detail.as_deref())
         .flatten();
@@ -148,8 +249,8 @@ pub(super) fn interaction_request(
                 ))
             }
         } @else {
-            @if interaction.kind == "bcode.question" {
-                @if let Some(snapshot) = interaction.snapshot.as_ref().and_then(|value| serde_json::from_value::<QuestionSnapshot>(value.clone()).ok()) {
+            @if interaction.kind == QUESTION_KIND {
+                @if let Some(snapshot) = question_snapshot(interaction) {
                     (question_interaction(&snapshot, interaction, input_session_id, context))
                 } @else if let Some(snapshot) = &interaction.snapshot {
                     (json_panel("controller snapshot", snapshot))
@@ -222,6 +323,23 @@ fn generic_interaction_controls(
     }
 }
 
+/// What is wrong with the answers. This part is always there, so that it can be replaced.
+fn question_error(snapshot: &QuestionSnapshot, interaction: &InteractionViewSummary) -> Containers {
+    let error = snapshot
+        .validation_error
+        .as_ref()
+        .filter(|_| is_open_question(interaction));
+    container! {
+        div id=(semantic_dom_id("question-error", &interaction.interaction_id)) {
+            @if let Some(error) = error {
+                div color=(color::ERROR) background=(surface::ERROR_INSET) border=((1, color::ERROR_BORDER)) border-radius=((radius::CONTROL)) padding=((space::SM)) {
+                    "Validation error: " (error)
+                }
+            }
+        }
+    }
+}
+
 fn question_interaction(
     snapshot: &QuestionSnapshot,
     interaction: &InteractionViewSummary,
@@ -230,13 +348,7 @@ fn question_interaction(
 ) -> Containers {
     container! {
         div gap=((space::MD)) {
-            @if interaction.state == bcode_session_view_models::InteractionViewState::ValidationError {
-                @if let Some(validation_error) = &snapshot.validation_error {
-                    div color=(color::ERROR) background=(surface::ERROR_INSET) border=((1, color::ERROR_BORDER)) border-radius=((radius::CONTROL)) padding=((space::SM)) {
-                        "Validation error: " (validation_error)
-                    }
-                }
-            }
+            (question_error(snapshot, interaction))
             @for (question_index, question) in snapshot.request.questions.iter().enumerate() {
                 div background=(surface::APP) border=((1, surface::BORDER)) border-radius=((radius::CONTROL)) padding=((space::S10)) {
                     @if let Some(header) = &question.header {
@@ -276,11 +388,11 @@ fn question_interaction(
                             }
                             @if question.custom || question.options.is_empty() {
                                 (question_custom_answer(
-                                    snapshot,
                                     interaction,
                                     session_id,
                                     context,
                                     question_index,
+                                    custom_answer(snapshot, question_index),
                                 ))
                             }
                         }
@@ -305,11 +417,7 @@ fn question_read_only_answers(
     question_index: usize,
 ) -> Containers {
     let selected = snapshot.selected_option_indices.get(question_index);
-    let custom = snapshot
-        .answers
-        .iter()
-        .find(|answer| answer.question_index == question_index)
-        .and_then(|answer| answer.custom.as_deref());
+    let custom = custom_answer(snapshot, question_index);
     container! {
         div gap=((space::S6)) {
             @for (option_index, option) in question.options.iter().enumerate() {
@@ -347,8 +455,12 @@ fn question_option(
         &format!("question-{question_index}-option-{option_index}-label"),
         &interaction.interaction_id,
     );
+    let row_id = semantic_dom_id(
+        &format!("question-{question_index}-option-{option_index}"),
+        &interaction.interaction_id,
+    );
     container! {
-        form hx-post=(context.action_target(PresentationAction::ResolveInteraction)) hx-target="#bcode-web-shell" hx-swap=this {
+        form id=(row_id) hx-post=(context.action_target(PresentationAction::ResolveInteraction)) hx-target="#bcode-web-shell" hx-swap=this {
             input type=hidden name="session_id" value=(session_id.to_string());
             input type=hidden name="interaction_id" value=(interaction.interaction_id.clone());
             input type=hidden name="kind" value="activate";
@@ -372,30 +484,34 @@ fn question_option(
 }
 
 fn question_custom_answer(
-    snapshot: &QuestionSnapshot,
     interaction: &InteractionViewSummary,
     session_id: bcode_session_models::SessionId,
     context: &impl PresentationContext,
     question_index: usize,
+    custom: Option<&str>,
 ) -> Containers {
-    let value = snapshot
-        .answers
-        .iter()
-        .find(|answer| answer.question_index == question_index)
-        .and_then(|answer| answer.custom.as_deref())
-        .unwrap_or_default();
+    let value = custom.unwrap_or_default();
+    let control_id = format!("question-{question_index}.custom");
+    // What was typed counts without "set" too, when the answers are submitted or an option of
+    // another question is chosen.
+    let save =
+        context.interaction_value_target(session_id, &interaction.interaction_id, &control_id);
     let custom_label_id = semantic_dom_id(
         &format!("question-{question_index}-custom-label"),
         &interaction.interaction_id,
     );
+    let field_id = semantic_dom_id(
+        &format!("question-{question_index}-custom"),
+        &interaction.interaction_id,
+    );
     container! {
-        form hx-post=(context.action_target(PresentationAction::ResolveInteraction)) hx-target="#bcode-web-shell" hx-swap=this direction=row gap=((space::S6)) {
+        form id=(field_id) hx-post=(context.action_target(PresentationAction::ResolveInteraction)) hx-target="#bcode-web-shell" hx-swap=this direction=row gap=((space::S6)) {
             input type=hidden name="session_id" value=(session_id.to_string());
             input type=hidden name="interaction_id" value=(interaction.interaction_id.clone());
             input type=hidden name="kind" value="change";
-            input type=hidden name="control_id" value=(format!("question-{question_index}.custom"));
+            input type=hidden name="control_id" value=(control_id);
             div id=(custom_label_id.clone()) color=(color::MUTED) font-size=((typeface::DETAIL)) { "Custom answer" }
-            input name="value" type=text value=(value) placeholder="custom answer" data-label-id=(custom_label_id) flex=1 padding=((space::SM)) border=((1, surface::BORDER)) border-radius=((radius::CONTROL)) background=(surface::INSET) color=(color::TEXT);
+            input name="value" type=text value=(value) placeholder="custom answer" hx-post=(save) hx-trigger="change" hx-target="#bcode-web-shell" hx-swap=this data-label-id=(custom_label_id) flex=1 padding=((space::SM)) border=((1, surface::BORDER)) border-radius=((radius::CONTROL)) background=(surface::INSET) color=(color::TEXT);
             button type=submit background=(surface::ACTIVE) color=(color::ON_ACCENT) border-radius=((radius::CONTROL)) padding="10, 14" { "set" }
         }
     }

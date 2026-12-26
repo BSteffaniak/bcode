@@ -1859,7 +1859,7 @@ fn question_snapshot_renders_polished_controls_and_generic_fallback() {
             &crate::context::tests::GuardedTestContext
         )
     );
-    assert!(rendered.contains("validation error"));
+    assert!(rendered.contains("pending response"));
     assert!(rendered.contains("Validation error"));
     assert!(rendered.contains("Please answer required question 1 before submitting."));
     assert!(rendered.contains("Proceed?"));
@@ -3999,5 +3999,135 @@ fn permission_requests_offer_the_policy_remember_choices() {
         "\"hosts\"",
     ] {
         assert!(rendered.contains(expected), "{expected}: {rendered}");
+    }
+}
+
+/// A session that asks for a shade with a typed answer, or one of two options, and for a shape.
+fn questions(
+    custom: Option<&str>,
+    selected: &[usize],
+    validation_error: Option<&str>,
+    header: &str,
+) -> SessionViewSnapshot {
+    let question = |header: &str| {
+        serde_json::json!({
+            "header": header, "question": "Which?", "required": true,
+            "control": "radio", "selection_mode": "single",
+            "custom": true, "custom_mode": "exclusive",
+            "options": [{"label": "One"}, {"label": "Two"}],
+        })
+    };
+    let state = if validation_error.is_some() {
+        "validation_error"
+    } else {
+        "pending"
+    };
+    let mut snapshot = SessionViewSnapshot::empty();
+    snapshot.session_id = Some("00000000-0000-0000-0000-000000000001".parse().expect("id"));
+    snapshot.interactions = vec![
+        serde_json::from_value(serde_json::json!({
+            "interaction_id": "questions",
+            "kind": "bcode.question",
+            "required": true,
+            "resolved": false,
+            "state": state,
+            "status_detail": validation_error,
+            "snapshot": {
+                "request": {"questions": [question(header), question("Shape")]},
+                "revision": custom.map_or(0, str::len),
+                "answers": [{"question_index": 0, "selected": [], "custom": custom}],
+                "selected_option_indices": [selected, []],
+                "validation_error": validation_error,
+            },
+        }))
+        .expect("interaction"),
+    ];
+    snapshot
+}
+
+fn identities(containers: &[hyperchad::transformer::Container]) -> Vec<String> {
+    containers
+        .iter()
+        .flat_map(|container| {
+            container
+                .str_id
+                .clone()
+                .into_iter()
+                .chain(identities(&container.children))
+        })
+        .collect()
+}
+
+#[test]
+fn an_answer_to_one_question_leaves_the_fields_of_the_others() {
+    use crate::context::ShownRequests;
+
+    let context = crate::context::tests::GuardedTestContext;
+    let name = |snapshot: &SessionViewSnapshot| ShownRequests::of(snapshot);
+    let typed = questions(Some("teal"), &[], None, "Shade");
+    for before in [
+        // "submit answers" was pressed too early.
+        questions(None, &[], Some("Please answer question 1"), "Shade"),
+        // The typed answer takes the place of an option.
+        questions(None, &[1], None, "Shade"),
+        questions(Some("te"), &[], None, "Shade"),
+    ] {
+        assert_eq!(name(&before), name(&typed));
+        // Each part that changes instead is in the page, whatever it shows.
+        let region = identities(&request_region(
+            RequestKind::Interactions,
+            &before,
+            &context,
+        ));
+        let updates = question_updates(&typed, &context);
+        assert_eq!(updates.len(), 5, "what is wrong, and four options");
+        for update in &updates {
+            assert!(region.contains(update.str_id.as_ref().expect("identity")));
+        }
+        let updates = format!("{updates:?}");
+        assert!(!updates.contains("/actions/interaction-value/"), "no field");
+        assert!(!updates.contains("Validation error"));
+        assert!(!updates.contains("◉"));
+    }
+    let wrong = questions(None, &[1], Some("Please answer question 2"), "Shade");
+    let updates = format!("{:?}", question_updates(&wrong, &context));
+    assert!(updates.contains("Please answer question 2"));
+    assert!(updates.contains("◉"));
+
+    let other = questions(Some("teal"), &[], None, "Colour");
+    assert_ne!(name(&other), name(&typed), "another question");
+    let mut submitting = typed.clone();
+    submitting.interactions[0].state = bcode_session_view_models::InteractionViewState::Submitting;
+    assert_ne!(name(&submitting), name(&typed));
+    assert_eq!(
+        identities(&question_updates(&submitting, &context)),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn choosing_an_option_empties_the_custom_answer_that_it_replaces() {
+    let context = crate::context::tests::GuardedTestContext;
+    let snapshot = questions(None, &[1], None, "Shade");
+    let emptied = |interaction: &str, control: &str| {
+        emptied_custom_answer(&snapshot, interaction, control, &context)
+    };
+    let field = emptied("questions", "question-0.option-1");
+    assert_eq!(field.len(), 1);
+    assert!(
+        identities(&request_region(
+            RequestKind::Interactions,
+            &snapshot,
+            &context
+        ))
+        .contains(field[0].str_id.as_ref().expect("identity"))
+    );
+    for (interaction, control) in [
+        ("questions", "question-0.custom"),
+        ("questions", "question-7.option-0"),
+        ("questions", "submit"),
+        ("other", "question-0.option-1"),
+    ] {
+        assert!(emptied(interaction, control).is_empty(), "{control}");
     }
 }

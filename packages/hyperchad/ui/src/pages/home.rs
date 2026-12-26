@@ -32,6 +32,7 @@ fn content_hash(content: &[u8]) -> u64 {
     })
 }
 
+pub use interactions::{emptied_custom_answer, question_updates};
 pub use regions::{ACTION_NOTICE_ID, PageRegion, RequestKind, history_refresh, liveness_region};
 pub use shell::{
     action_notice, composer_identity, composer_region, history_window, home, home_content,

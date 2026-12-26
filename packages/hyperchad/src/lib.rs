@@ -66,6 +66,8 @@ pub struct HyperChadAppState {
     live_sessions: Arc<live_sessions::LiveSessions>,
     interaction_controllers: Arc<Mutex<LocalInteractionControllers>>,
     interaction_submissions: Arc<Mutex<BTreeSet<String>>>,
+    /// Interactions with an input under way, so that the next input waits for it.
+    interaction_turns: Arc<Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     /// Bounded exact HTML confirmations, retained across live updates.
     managed_composer_pending:
         Arc<Mutex<BTreeMap<SessionId, bcode_session_models::ExternalHarnessRequest>>>,
@@ -88,6 +90,7 @@ impl std::fmt::Debug for HyperChadAppState {
             .field("watched_session_count", &self.live_sessions.len())
             .field("interaction_controllers", &self.interaction_controllers)
             .field("interaction_submissions", &self.interaction_submissions)
+            .field("interaction_turns", &self.interaction_turns)
             .field(
                 "managed_composer_pending",
                 &"[bounded retained native input]",
@@ -115,6 +118,9 @@ pub(crate) struct LocalInteractionControllers {
     /// is applied over the committed view rather than committed with it.
     attachment_focus: BTreeMap<String, bcode_tool::InteractionControlId>,
     legacy_sessions: BTreeSet<SessionId>,
+    /// Held while the pending interactions of a session are discovered, and from discovery to the
+    /// input that relies on it. Discovery for one session forgets what is known of the others.
+    discovery: Arc<tokio::sync::Mutex<()>>,
     durable_queries: BTreeMap<SessionId, DurableInteractionQuery>,
     durable_sessions: BTreeSet<SessionId>,
     pending_operations: BTreeMap<String, DurableInteractionInput>,
@@ -371,6 +377,11 @@ struct InteractionForm {
     direction: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct InteractionValueForm {
+    value: String,
+}
+
 fn permission_action(form: PermissionForm) -> Result<(SessionId, SessionViewAction), &'static str> {
     let Some(session_id) = parse_session_id(&form.session_id) else {
         return Err("invalid session id");
@@ -525,6 +536,7 @@ impl HyperChadAppState {
             live_sessions: Arc::default(),
             interaction_controllers: Arc::new(Mutex::new(LocalInteractionControllers::default())),
             interaction_submissions: Arc::new(Mutex::new(BTreeSet::new())),
+            interaction_turns: Arc::default(),
             managed_composer_pending: Arc::new(Mutex::new(BTreeMap::new())),
             reasoning_presentation_policy,
             streaming_presentation_policy: streaming_presentation_policy.normalized(),
@@ -1109,6 +1121,44 @@ impl LocalInteractionControllers {
         Ok(Some(operation))
     }
 
+    /// Forget `operation` if `error` says that the daemon refused it.
+    ///
+    /// Repeating it would only fail again, and it would be in the way of any other input. After
+    /// every other error nobody knows whether it was applied, so only its repetition may follow.
+    fn settle_failure(
+        &mut self,
+        operation: &DurableInteractionInput,
+        error: InteractionControllerError,
+    ) {
+        let refused = matches!(
+            error,
+            InteractionControllerError::Conflict
+                | InteractionControllerError::NotPending
+                | InteractionControllerError::InvalidContract
+                | InteractionControllerError::LimitExceeded
+        );
+        let id = &operation.binding.exchange_id;
+        if refused && self.pending_operations.get(id) == Some(operation) {
+            self.pending_operations.remove(id);
+        }
+    }
+
+    /// Forget `operation` in favor of another input, now that its interaction was discovered.
+    ///
+    /// If it was applied, the interaction has moved on, and the other input meets what it is now.
+    /// If it still arrives, both expect the same revision, so the daemon applies only one of them.
+    fn give_up(&mut self, operation: &DurableInteractionInput) {
+        let id = &operation.binding.exchange_id;
+        if self
+            .durable
+            .get(id)
+            .is_some_and(|view| view.binding == operation.binding)
+            && self.pending_operations.get(id) == Some(operation)
+        {
+            self.pending_operations.remove(id);
+        }
+    }
+
     fn accept_receipt(
         &mut self,
         receipt: DurableInteractionReceipt,
@@ -1140,7 +1190,63 @@ impl LocalInteractionControllers {
 }
 
 impl HyperChadAppState {
-    // None means discovery explicitly selected the legacy Unsupported route.
+    /// Deliver `input` to a durable interaction after discovering what it is now.
+    ///
+    /// Typed text with an unknown outcome is saved before that. Any other such input is given up,
+    /// because its user was told that it failed, and does something else now.
+    ///
+    /// Returns whether the interaction is a durable one.
+    async fn discovered_interaction_input(
+        &self,
+        session_id: SessionId,
+        interaction_id: &str,
+        input: bcode_tool::InteractionInput,
+    ) -> Result<bool, ClientError> {
+        let _discovery = hold_interaction_discovery(&self.interaction_controllers).await?;
+        let pending = || {
+            self.interaction_controllers
+                .lock()
+                .map(|controllers| controllers.pending_operations.get(interaction_id).cloned())
+                .map_err(|_| durable_failure(InteractionControllerError::Unavailable))
+        };
+        let earlier = pending()?;
+        // A retained network retry must reach its original receipt even after
+        // terminal discovery no longer lists the exchange.
+        if earlier.as_ref().map(|operation| &operation.input) != Some(&input) {
+            // Rejoin obtains the binding from canonical discovery before legacy input.
+            discover_pending_interactions(
+                &self.client,
+                session_id,
+                &mut SessionView::new(),
+                &self.interaction_controllers,
+            )
+            .await?;
+            if let Some(earlier) = earlier {
+                if matches!(earlier.input, bcode_tool::InteractionInput::Change { .. }) {
+                    let text = earlier.input;
+                    let repeated = self
+                        .durable_interaction_input(session_id, interaction_id, text.clone())
+                        .await;
+                    if let Err(error) = repeated {
+                        if pending()?.is_some() {
+                            return Err(error);
+                        }
+                        // It was refused for its outdated revision.
+                        self.durable_interaction_input(session_id, interaction_id, text)
+                            .await?;
+                    }
+                } else {
+                    self.interaction_controllers
+                        .lock()
+                        .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
+                        .give_up(&earlier);
+                }
+            }
+        }
+        self.durable_interaction_input(session_id, interaction_id, input)
+            .await
+    }
+
     async fn durable_interaction_input(
         &self,
         session_id: SessionId,
@@ -1173,15 +1279,22 @@ impl HyperChadAppState {
             .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
             .prepare_operation(session_id, interaction_id, input)
             .map_err(durable_failure)?;
+        // None means discovery explicitly selected the legacy Unsupported route.
         let Some(operation) = operation else {
             return Ok(false);
         };
         let consumer = self.client.interaction_controller_consumer().await?;
         // The retained operation survives uncertain delivery, including reconnect.
-        let receipt = consumer
-            .durable_input(operation)
-            .await
-            .map_err(durable_failure)?;
+        let receipt = match consumer.durable_input(operation.clone()).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                self.interaction_controllers
+                    .lock()
+                    .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
+                    .settle_failure(&operation, error);
+                return Err(durable_failure(error));
+            }
+        };
         self.interaction_controllers
             .lock()
             .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
@@ -1323,6 +1436,47 @@ mod durable_browser_consumer_tests {
             Err(InteractionControllerError::NotPending)
         );
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn a_refused_operation_is_not_in_the_way_of_the_next_input() {
+        let session_id = SessionId::new();
+        let mut cache = LocalInteractionControllers::default();
+        cache
+            .accept_page(
+                session_id,
+                &query(),
+                DurableInteractionPage {
+                    generation: 7,
+                    views: vec![committed(session_id)],
+                    next_after_event_sequence: None,
+                },
+            )
+            .unwrap();
+        let typed = bcode_tool::InteractionInput::Change {
+            control_id: bcode_tool::InteractionControlId::new("question-0.custom"),
+            value: bcode_tool::InteractionValue::String("teal".to_owned()),
+        };
+        let saved = cache
+            .prepare_operation(session_id, "exchange", typed)
+            .unwrap()
+            .unwrap();
+        for uncertain in [
+            InteractionControllerError::Unavailable,
+            InteractionControllerError::Unauthorized,
+            InteractionControllerError::Unsupported,
+        ] {
+            cache.settle_failure(&saved, uncertain);
+            assert_eq!(cache.pending_operations["exchange"], saved);
+        }
+        cache.settle_failure(&saved, InteractionControllerError::Conflict);
+        let submit = cache
+            .prepare_operation(session_id, "exchange", bcode_tool::InteractionInput::Submit)
+            .unwrap()
+            .unwrap();
+        // A late refusal says nothing about the operation that followed.
+        cache.settle_failure(&saved, InteractionControllerError::NotPending);
+        assert_eq!(cache.pending_operations["exchange"], submit);
     }
 
     #[test]
@@ -1518,6 +1672,30 @@ mod durable_browser_consumer_tests {
 }
 
 async fn hydrate_pending_interactions(
+    client: &BcodeClient,
+    session_id: SessionId,
+    view: &mut SessionView,
+    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
+) -> Result<(), ClientError> {
+    let _discovery = hold_interaction_discovery(interaction_controllers).await?;
+    discover_pending_interactions(client, session_id, view, interaction_controllers).await
+}
+
+/// Keep others from discovering interactions while this is held.
+async fn hold_interaction_discovery(
+    interaction_controllers: &Arc<Mutex<LocalInteractionControllers>>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ClientError> {
+    let discovery = Arc::clone(
+        &interaction_controllers
+            .lock()
+            .map_err(|_| durable_failure(InteractionControllerError::Unavailable))?
+            .discovery,
+    );
+    Ok(discovery.lock_owned().await)
+}
+
+/// Load the pending interactions of a session while the caller holds the discovery.
+async fn discover_pending_interactions(
     client: &BcodeClient,
     session_id: SessionId,
     view: &mut SessionView,
@@ -2440,9 +2618,10 @@ impl HyperChadAppState {
                 resolved_count,
             }) => {
                 let status = format!("resolved {resolved_count} batched permissions");
-                self.completed_request(session_id, &status, kind).await
+                self.completed_request(session_id, &status, kind, None)
+                    .await
             }
-            Ok(_) => self.completed_request(session_id, status, kind).await,
+            Ok(_) => self.completed_request(session_id, status, kind, None).await,
             Err(error) => {
                 self.failed_session_action(Some(session_id), &client_error_message(&error))
             }
@@ -2641,7 +2820,6 @@ impl HyperChadAppState {
         Ok(output)
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn handle_interaction(&self, request: RouteRequest) -> Content {
         if !self.authorizes(&request) {
             return Self::unauthorized_action();
@@ -2652,45 +2830,106 @@ impl HyperChadAppState {
         let Some(session_id) = parse_session_id(&form.session_id) else {
             return Self::failed_action("invalid session id");
         };
-        let failed = |message: &str| self.failed_session_action(Some(session_id), message);
-        let completed =
-            |status| self.completed_request(session_id, status, RequestKind::Interactions);
-        let input = match interaction_input_from_form(&form) {
-            Ok(input) => input,
-            Err(message) => {
-                return failed(&message);
+        match self.deliver_interaction(session_id, &form).await {
+            Ok(status) => {
+                let chosen = matches!(form.kind, InteractionInputKind::Activate)
+                    .then_some(form.control_id.as_deref())
+                    .flatten()
+                    .map(|control_id| (form.interaction_id.as_str(), control_id));
+                self.completed_request(session_id, status, RequestKind::Interactions, chosen)
+                    .await
             }
+            Err(message) => self.failed_session_action(Some(session_id), &message),
+        }
+    }
+
+    /// Save what was typed in one control of an interaction, when its user leaves it.
+    ///
+    /// The user goes on with the next control or button meanwhile. So the answer changes nothing
+    /// in the page, unless saving fails.
+    pub(crate) async fn handle_interaction_value(&self, request: RouteRequest) -> Content {
+        if !self.authorizes(&request) {
+            return Self::unauthorized_action();
+        }
+        let Some(session_id) = request
+            .path
+            .strip_prefix("/actions/interaction-value/")
+            .and_then(parse_session_id)
+        else {
+            return Self::failed_action("invalid session path");
         };
+        let named = |name: &str| request.query.get(name).cloned();
+        let (Some(interaction_id), Some(control_id), Ok(typed)) = (
+            named("interaction_id"),
+            named("control_id"),
+            request.parse_form::<InteractionValueForm>(),
+        ) else {
+            return Self::unreadable_form();
+        };
+        let form = InteractionForm {
+            session_id: session_id.to_string(),
+            interaction_id,
+            kind: InteractionInputKind::Change,
+            control_id: Some(control_id),
+            value: Some(typed.value),
+            value_is_json: false,
+            direction: None,
+        };
+        match self.deliver_interaction(session_id, &form).await {
+            Ok(_) => {
+                self.keep_live(session_id).refresh();
+                View::builder()
+                    .with_fragments(bcode_hyperchad_ui::pages::home::action_notice(None))
+                    .build()
+                    .into()
+            }
+            Err(message) => self.failed_session_action(Some(session_id), &message),
+        }
+    }
+
+    /// Wait until every earlier input to the interaction was delivered.
+    ///
+    /// Leaving a text field for a button sends the text and the click right after each other.
+    async fn interaction_turn(&self, interaction_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self
+                .interaction_turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            let turn = turns
+                .get(interaction_id)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_default();
+            turns.insert(interaction_id.to_owned(), Arc::downgrade(&turn));
+            turn
+        };
+        turn.lock_owned().await
+    }
+
+    /// Deliver one input to an interaction. Returns what to say about it.
+    #[allow(clippy::too_many_lines)]
+    async fn deliver_interaction(
+        &self,
+        session_id: SessionId,
+        form: &InteractionForm,
+    ) -> Result<&'static str, String> {
+        let _turn = self.interaction_turn(&form.interaction_id).await;
+        let input = interaction_input_from_form(form)?;
         let interaction_id = form.interaction_id.clone();
-        let Ok(semantic) = interaction_input_from_form(&form) else {
-            return Self::failed_action("invalid interaction input");
-        };
-        // A retained network retry must reach its original receipt even after
-        // terminal discovery no longer lists the exchange.
-        let retry = match self.interaction_controllers.lock() {
-            Ok(controllers) => controllers.pending_operations.contains_key(&interaction_id),
-            Err(_) => return Self::failed_action("interaction controller state is unavailable"),
-        };
-        if !retry {
-            // Rejoin obtains the binding from canonical discovery before legacy input.
-            if let Err(error) = self.session_snapshot(session_id).await {
-                return failed(&client_error_message(&error));
-            }
-        }
-        match self
-            .durable_interaction_input(session_id, &interaction_id, semantic)
+        let semantic = interaction_input_from_form(form)?;
+        if self
+            .discovered_interaction_input(session_id, &interaction_id, semantic)
             .await
+            .map_err(|error| interaction_error_message(&error))?
         {
-            Ok(true) => return completed("").await,
-            Err(error) => return failed(&client_error_message(&error)),
-            Ok(false) => {}
+            return Ok("");
         }
-        let exchanges = match self.client.list_pending_tool_exchanges().await {
-            Ok(exchanges) => exchanges,
-            Err(error) => {
-                return failed(&client_error_message(&error));
-            }
-        };
+        let exchanges = self
+            .client
+            .list_pending_tool_exchanges()
+            .await
+            .map_err(|error| client_error_message(&error))?;
         let Some(exchange) = exchanges
             .into_iter()
             .find(|pending| {
@@ -2698,7 +2937,7 @@ impl HyperChadAppState {
             })
             .map(|pending| pending.request)
         else {
-            return failed(INTERACTION_ALREADY_RESOLVED);
+            return Err(INTERACTION_ALREADY_RESOLVED.to_owned());
         };
         // Fence controller mutation as well as the subsequent canonical resolution.
         let _submission = match InteractionSubmissionGuard::acquire(
@@ -2707,22 +2946,22 @@ impl HyperChadAppState {
         ) {
             Ok(guard) => guard,
             Err(InteractionSubmissionError::Unavailable) => {
-                return Self::failed_action(
-                    "Interaction submission state is unavailable. Reopen the frontend to retry.",
+                return Err(
+                    "Interaction submission state is unavailable. Reopen the frontend to retry."
+                        .to_owned(),
                 );
             }
             Err(InteractionSubmissionError::Busy) => {
-                return failed("Interaction response is already being submitted.");
+                return Err("Interaction response is already being submitted.".to_owned());
             }
         };
-        let controller_output = match self.apply_local_interaction_input(&exchange, input) {
-            Ok(output) => output,
-            Err(error) => return failed(&client_error_message(&error)),
-        };
+        let controller_output = self
+            .apply_local_interaction_input(&exchange, input)
+            .map_err(|error| client_error_message(&error))?;
         let resolution_and_status = if let Some(output) = controller_output {
             match output {
                 bcode_tool::InteractionOutput::None | bcode_tool::InteractionOutput::Redraw => {
-                    return completed("interaction input accepted").await;
+                    return Ok("interaction input accepted");
                 }
                 bcode_tool::InteractionOutput::Submitted { payload } => (
                     bcode_session_models::ToolExchangeResolution::Responded { payload },
@@ -2734,17 +2973,10 @@ impl HyperChadAppState {
                 ),
             }
         } else {
-            match generic_interaction_resolution(&form) {
-                Ok(Some(resolution)) => resolution,
-                Ok(None) => {
-                    return failed(
-                        "This interaction supports only submit or cancel in the generic controls.",
-                    );
-                }
-                Err(message) => {
-                    return failed(&message);
-                }
-            }
+            generic_interaction_resolution(form)?.ok_or_else(|| {
+                "This interaction supports only submit or cancel in the generic controls."
+                    .to_owned()
+            })?
         };
         let (resolution, status) = resolution_and_status;
         // Scope the per-request client so its runtime context is dropped before the tail renders;
@@ -2759,22 +2991,14 @@ impl HyperChadAppState {
             };
             Box::pin(client.resolve_tool_exchange(exchange.exchange_id.clone(), resolution)).await
         };
-        match result {
-            Ok(resolved) => {
-                if let Err(error) = release_interaction_controller(
-                    &self.interaction_controllers,
-                    &exchange.exchange_id,
-                ) {
-                    return failed(&client_error_message(&error));
-                }
-                if resolved {
-                    completed(status).await
-                } else {
-                    failed(INTERACTION_ALREADY_RESOLVED)
-                }
-            }
-            // The answer that was typed stays, so that it can be sent again.
-            Err(error) => failed(&client_error_message(&error)),
+        // When this fails, what was typed stays, so that it can be sent again.
+        let resolved = result.map_err(|error| client_error_message(&error))?;
+        release_interaction_controller(&self.interaction_controllers, &exchange.exchange_id)
+            .map_err(|error| client_error_message(&error))?;
+        if resolved {
+            Ok(status)
+        } else {
+            Err(INTERACTION_ALREADY_RESOLVED.to_owned())
         }
     }
 
@@ -2902,6 +3126,18 @@ impl HyperChadAppState {
                 }
         };
         PageRegion::NativeComposer.wrap(Some(session_id), controls)
+    }
+}
+
+/// Explain why an input to an interaction failed.
+fn interaction_error_message(error: &ClientError) -> String {
+    match error {
+        ClientError::Protocol(message)
+            if message == InteractionControllerError::NotPending.message() =>
+        {
+            "This request is already closed. Your last input does not count.".to_owned()
+        }
+        error => client_error_message(error),
     }
 }
 

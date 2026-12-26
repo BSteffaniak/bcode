@@ -98,6 +98,20 @@ impl PresentationContext for HtmlActixPresentationContext {
         Some(format!("/artifacts/{session_id}?{query}"))
     }
 
+    fn interaction_value_target(
+        &self,
+        session_id: SessionId,
+        interaction_id: &str,
+        control_id: &str,
+    ) -> String {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", &self.access_token)
+            .append_pair("interaction_id", interaction_id)
+            .append_pair("control_id", control_id)
+            .finish();
+        format!("/actions/interaction-value/{session_id}?{query}")
+    }
+
     fn liveness_target(&self, session_id: SessionId, seen: SeenState) -> Option<String> {
         Some(format!(
             "/live/session/{session_id}?token={}&seen={}&interactions={}&permissions={}&streaming={}",

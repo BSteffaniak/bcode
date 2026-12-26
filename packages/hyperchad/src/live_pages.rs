@@ -6,8 +6,9 @@ use std::time::Duration;
 use bcode_client::ClientError;
 use bcode_hyperchad_ui::context::{HistoryPosition, PresentationContext, SeenState, ShownRequests};
 use bcode_hyperchad_ui::pages::home::{
-    self, PageRegion, RequestKind, action_notice, history_window, live_regions, liveness_region,
-    request_content, request_region, status_regions,
+    self, PageRegion, RequestKind, action_notice, emptied_custom_answer, history_window,
+    live_regions, liveness_region, question_updates, request_content, request_region,
+    status_regions,
 };
 use bcode_session_models::{ProjectionWindowAnchor, ProjectionWindowDirection, SessionId};
 use bcode_session_view_models::{
@@ -48,7 +49,9 @@ fn replace_regions(regions: Containers) -> View {
 /// The regions that show `state` in every page. None is one that people type in.
 fn state_regions(state: &LiveState, context: &impl PresentationContext) -> Containers {
     if state.loaded {
-        live_regions(&state.snapshot, &state.sessions, context)
+        let mut regions = live_regions(&state.snapshot, &state.sessions, context);
+        regions.extend(question_updates(&state.snapshot, context));
+        regions
     } else {
         status_regions(&state.snapshot)
     }
@@ -107,11 +110,19 @@ fn replace_page(page: Containers) -> View {
     replace_regions(page)
 }
 
-/// Add the routes that open pages ask on their own.
+/// Add the routes that open pages ask on their own, or while their user does something else.
 pub fn with_routes(router: Router, state: &HyperChadAppState) -> Router {
     let liveness_state = state.clone();
     let history_state = state.clone();
+    let value_state = state.clone();
     router
+        .with_route(
+            RoutePath::LiteralPrefix("/actions/interaction-value/".to_owned()),
+            move |request| {
+                let state = value_state.clone();
+                async move { Box::pin(state.handle_interaction_value(request)).await }
+            },
+        )
         .with_route(
             RoutePath::LiteralPrefix("/live/session/".to_owned()),
             move |request| {
@@ -367,22 +378,36 @@ impl HyperChadAppState {
     ///
     /// Requests of that kind come with the answer if they changed, so that nobody has to act on an
     /// outdated one. Those of the other kind stay as they are, with what was typed in them.
+    /// `chosen` names the interaction and its control when the action was to choose an option.
     pub(crate) async fn completed_request(
         &self,
         session_id: SessionId,
         status: &str,
         kind: RequestKind,
+        chosen: Option<(&str, &str)>,
     ) -> Content {
         let live = self.keep_live(session_id);
         let before = live.state();
         live.refresh();
         let state = live.state_after(before.revision, PATIENCE).await;
         let shown = |state: &LiveState| kind.shown_in(ShownRequests::of(&state.snapshot));
-        let changed = if before.loaded && state.loaded && shown(&before) != shown(&state) {
-            request_region(kind, &state.snapshot, &self.presentation_context(true))
-        } else {
-            Vec::new()
-        };
+        let context = self.presentation_context(true);
+        let mut changed = Vec::new();
+        if before.loaded && state.loaded && shown(&before) != shown(&state) {
+            changed = request_region(kind, &state.snapshot, &context);
+        } else if state.loaded {
+            if state.revision > before.revision {
+                changed = question_updates(&state.snapshot, &context);
+            }
+            if let Some((interaction_id, control_id)) = chosen {
+                changed.extend(emptied_custom_answer(
+                    &state.snapshot,
+                    interaction_id,
+                    control_id,
+                    &context,
+                ));
+            }
+        }
         replace_regions(outcome_regions(&state, status, changed)).into()
     }
 

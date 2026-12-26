@@ -84,6 +84,16 @@ pub trait PresentationContext {
         reference_key: &str,
     ) -> Option<String>;
 
+    /// Resolve the request that saves the value typed in one control of an interaction.
+    ///
+    /// The control sends nothing but its value, so the target names the control.
+    fn interaction_value_target(
+        &self,
+        session_id: SessionId,
+        interaction_id: &str,
+        control_id: &str,
+    ) -> String;
+
     /// Resolve the request with which an open page keeps its session watched and catches up.
     ///
     /// Renderers whose host sees its viewers leave return `None`.
@@ -139,5 +149,14 @@ impl PresentationContext for StaticPresentationContext {
         _reference_key: &str,
     ) -> Option<String> {
         None
+    }
+
+    fn interaction_value_target(
+        &self,
+        session_id: SessionId,
+        _interaction_id: &str,
+        _control_id: &str,
+    ) -> String {
+        format!("/actions/interaction-value/{session_id}")
     }
 }

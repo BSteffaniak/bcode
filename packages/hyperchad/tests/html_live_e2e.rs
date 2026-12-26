@@ -129,6 +129,15 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> TestResult<Self> {
+        Self::start_through(endpoint, |_| ()).await
+    }
+
+    /// Start with an application that reaches the daemon through another endpoint, which `serve`
+    /// provides.
+    async fn start_through(
+        reached_at: fn(&Path) -> bcode_ipc::IpcEndpoint,
+        serve: impl FnOnce(PathBuf),
+    ) -> TestResult<Self> {
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = tempfile::tempdir()?;
@@ -147,7 +156,7 @@ impl Fixture {
             },
         );
         let client = BcodeClient::for_state_location(
-            endpoint(root.path()),
+            reached_at(root.path()),
             locations(root.path())?.primary(),
         )
         .with_runtime_context(Some(bcode_ipc::ClientRuntimeContext {
@@ -160,6 +169,7 @@ impl Fixture {
             ..bcode_ipc::ClientRuntimeContext::default()
         }));
         let daemon = Daemon::spawn(root.path())?;
+        serve(root.path().to_path_buf());
         ready(&client).await?;
 
         let state = HyperChadAppState::new_in_working_directory(
@@ -322,6 +332,34 @@ fn interactions(html: &str, session_id: SessionId) -> Option<String> {
         .filter(|id| id.starts_with(&region))
         .last()
         .map(ToOwned::to_owned)
+}
+
+/// The identity of the interaction that is asked in `html`.
+fn interaction_id(html: &str) -> Option<String> {
+    let (before, _) = html.split_once("\" name=\"interaction_id\"")?;
+    before.rsplit('"').next().map(ToOwned::to_owned)
+}
+
+/// Have the fake model ask a question with two options and a custom answer.
+async fn ask_colour(viewer: &Viewer) -> TestResult<()> {
+    let question = serde_json::json!({"wait": true, "questions": [{
+        "header": "Colour", "question": "Which colour?", "required": true,
+        "control": "radio", "selection_mode": "single",
+        "custom": true, "custom_mode": "exclusive",
+        "options": [{"label": "Red", "value": "red"}, {"label": "Blue", "value": "blue"}],
+    }]});
+    let prompt = format!("tool-call question {question}");
+    viewer.send("ask", &prompt).await?;
+    Ok(())
+}
+
+/// Where the last custom answer in `html` is saved.
+fn save_target(html: &str) -> Option<String> {
+    html.split("hx-post=\"")
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|target| target.starts_with("/actions/interaction-value/"))
+        .last()
+        .map(|target| target.replace("&amp;", "&"))
 }
 
 /// The regions that `answer` replaces.
@@ -686,23 +724,11 @@ async fn a_typed_answer_stays_until_its_question_changes() -> TestResult<()> {
     let region = format!("live-interactions-{session_id}");
     typist.ask().await?;
 
-    let question = serde_json::json!({"wait": true, "questions": [{
-        "header": "Colour", "question": "Which colour?", "required": true,
-        "control": "radio", "selection_mode": "single",
-        "custom": true, "custom_mode": "exclusive",
-        "options": [{"label": "Red", "value": "red"}, {"label": "Blue", "value": "blue"}],
-    }]});
-    unreached
-        .send("ask", &format!("tool-call question {question}"))
-        .await?;
+    ask_colour(&unreached).await?;
     typist.wait_for_update("name=\"interaction_id\"").await?;
     let updates = typist.updates();
     let shown = interactions(&updates, session_id).ok_or("no question")?;
-    let interaction_id = updates
-        .split_once("\" name=\"interaction_id\"")
-        .and_then(|(before, _)| before.rsplit('"').next())
-        .ok_or("no interaction id")?
-        .to_owned();
+    let interaction_id = interaction_id(&updates).ok_or("no interaction id")?;
     typist.forget_updates();
 
     // From here the user types. Whatever is replaced must not be what the page shows.
@@ -834,4 +860,292 @@ async fn a_page_without_updates_keeps_asking_often_after_its_actions() -> TestRe
         Ok(answer.contains("second-prompt"))
     })
     .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_answer_counts_without_being_set() -> TestResult<()> {
+    let fixture = Fixture::start().await?;
+    let session_id = fixture.session("session with a custom answer").await?;
+    let typist = Viewer::open(&fixture, session_id).await?;
+    ask_colour(&typist).await?;
+    typist.wait_for_update("name=\"interaction_id\"").await?;
+    let updates = typist.updates();
+    let shown = interactions(&updates, session_id).ok_or("no question")?;
+    let interaction_id = interaction_id(&updates).ok_or("no interaction id")?;
+    let save = save_target(&updates).ok_or("the custom answer is not saved")?;
+    let act = async |fields: &[(&str, &str)]| {
+        let session = session_id.to_string();
+        let mut form = vec![
+            ("session_id", session.as_str()),
+            ("interaction_id", &interaction_id),
+        ];
+        form.extend(fields);
+        typist.post("interaction", &form).await
+    };
+    typist.forget_updates();
+    // Choosing an option leaves the fields alone, except for the answer that it replaces.
+    let option = [("kind", "activate"), ("control_id", "question-0.option-1")];
+    let chosen = act(&option).await?;
+    assert!(!chosen.contains("Action failed"), "{chosen}");
+    assert!(save_target(&chosen).is_some(), "{chosen}");
+    assert_eq!(interactions(&chosen, session_id), None);
+    typist.wait_for_update("◉").await?;
+    assert_eq!(
+        save_target(&typist.updates()),
+        None,
+        "no update has a field"
+    );
+    typist.forget_updates();
+
+    // The browser sends the value of the field alone when its user leaves it.
+    let address = fixture.address;
+    let saved = http(address, "POST", &save, false, "value=dark+teal")
+        .await?
+        .1;
+    assert_eq!(replaced(&saved), ["action-notice"], "{saved}");
+    assert!(!saved.contains("Action failed"), "{saved}");
+    // Nothing replaces the question, whose next field or button is being used. The option that
+    // the typed answer replaces is not chosen any more.
+    wait_until("the option is not chosen", || async {
+        let updates = typist.updates();
+        Ok(updates
+            .rsplit("<!--hyperchad-fragment-->")
+            .find(|fragment| fragment.contains("question-0.option-1"))
+            .is_some_and(|option| option.contains("○")))
+    })
+    .await?;
+    assert_eq!(save_target(&typist.updates()), None);
+    typist.send("meanwhile", "sent-meanwhile").await?;
+    typist.wait_for_update("sent-meanwhile").await?;
+    assert_eq!(interactions(&typist.updates(), session_id), None);
+    assert!(!replaced(&typist.ask().await?).contains(&shown.as_str()));
+    // A page that opens now shows it.
+    let late = Viewer::open(&fixture, session_id).await?;
+    assert!(late.page.contains("dark teal"));
+    assert_eq!(interactions(&late.page, session_id), Some(shown));
+
+    // A click on the button leaves the field and submits at almost the same time.
+    let saving =
+        tokio::spawn(async move { http(address, "POST", &save, false, "value=pale+teal").await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let submitted = act(&[("kind", "submit")]).await?;
+    assert!(!submitted.contains("Action failed"), "{submitted}");
+    assert!(!saving.await??.1.contains("Action failed"));
+    wait_until("the typed answer is submitted", || async {
+        let snapshot = fixture.state.session_snapshot(session_id).await?;
+        Ok(snapshot.interactions.iter().any(|interaction| {
+            interaction.interaction_id == interaction_id
+                && format!("{:?}", interaction.resolution).contains("pale teal")
+        }))
+    })
+    .await
+}
+
+fn relayed_endpoint(root: &Path) -> bcode_ipc::IpcEndpoint {
+    bcode_ipc::IpcEndpoint::unix_socket(root.join("ipc/relay.sock"))
+}
+
+/// What a relay does with a message that it was told to lose.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lose {
+    Message,
+    Answer,
+}
+
+/// Which message is lost, by a text in it.
+type Lost = Arc<Mutex<Option<(String, Lose)>>>;
+
+/// Relay every connection to the daemon, and break the one that first carries `lost.0`.
+async fn relay(root: PathBuf, lost: Lost) -> TestResult<()> {
+    let listener = tokio::net::UnixListener::bind(root.join("ipc/relay.sock"))?;
+    loop {
+        let (mut client, _) = listener.accept().await?;
+        let lost = Arc::clone(&lost);
+        let daemon = root.join("ipc/test.sock");
+        tokio::spawn(async move {
+            let Ok(mut daemon) = tokio::net::UnixStream::connect(daemon).await else {
+                return;
+            };
+            let (mut asked, mut answered) = (vec![0; 256 * 1024], vec![0; 256 * 1024]);
+            loop {
+                tokio::select! {
+                    read = client.read(&mut asked) => {
+                        let Ok(read @ 1..) = read else { return };
+                        let message = &asked[..read];
+                        let losing = lost.lock().expect("lost").take_if(|(text, _)| {
+                            message.windows(text.len()).any(|part| part == text.as_bytes())
+                        });
+                        if matches!(losing, Some((_, Lose::Message))) {
+                            return;
+                        }
+                        if daemon.write_all(message).await.is_err() {
+                            return;
+                        }
+                        if losing.is_some() {
+                            // The daemon answers, which means that it has applied the message.
+                            let _ = daemon.read(&mut answered).await;
+                            return;
+                        }
+                    }
+                    read = daemon.read(&mut answered) => {
+                        let Ok(read @ 1..) = read else { return };
+                        if client.write_all(&answered[..read]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// A question of a page whose connection to the daemon can break.
+struct RelayedQuestion {
+    fixture: Fixture,
+    typist: Viewer,
+    interaction_id: String,
+    save: String,
+    lost: Lost,
+}
+
+impl RelayedQuestion {
+    async fn ask() -> TestResult<Self> {
+        let lost = Lost::default();
+        let relayed = Arc::clone(&lost);
+        let fixture = Fixture::start_through(relayed_endpoint, move |root| {
+            tokio::spawn(relay(root, relayed));
+        })
+        .await?;
+        let session_id = fixture.session("session with a lost answer").await?;
+        let typist = Viewer::open(&fixture, session_id).await?;
+        ask_colour(&typist).await?;
+        typist.wait_for_update("name=\"interaction_id\"").await?;
+        let updates = typist.updates();
+        Ok(Self {
+            fixture,
+            typist,
+            interaction_id: interaction_id(&updates).ok_or("no interaction id")?,
+            save: save_target(&updates).ok_or("the custom answer is not saved")?,
+            lost,
+        })
+    }
+
+    async fn save(&self, text: &str) -> TestResult<String> {
+        let body = format!("value={}", text.replace(' ', "+"));
+        Ok(http(self.fixture.address, "POST", &self.save, false, &body)
+            .await?
+            .1)
+    }
+
+    async fn press(&self, kind: &str) -> TestResult<String> {
+        let session_id = self.typist.session_id.to_string();
+        let fields = [
+            ("session_id", session_id.as_str()),
+            ("interaction_id", &self.interaction_id),
+            ("kind", kind),
+        ];
+        self.typist.post("interaction", &fields).await
+    }
+
+    /// Lose the next message with `text` in it.
+    fn lose(&self, text: &str, lose: Lose) {
+        *self.lost.lock().expect("lost") = Some((text.to_owned(), lose));
+    }
+
+    /// Check that an action failed because its message was lost.
+    fn assert_lost(&self, answer: &str) {
+        assert!(answer.contains("Action failed"), "{answer}");
+        assert!(
+            self.lost.lock().expect("lost").is_none(),
+            "nothing was lost"
+        );
+    }
+
+    /// How the question was settled, once it is.
+    async fn resolution(&self) -> TestResult<String> {
+        let settled = Mutex::new(None);
+        wait_until("the question is settled", || async {
+            let snapshot = self
+                .fixture
+                .state
+                .session_snapshot(self.typist.session_id)
+                .await?;
+            let resolution = snapshot
+                .interactions
+                .iter()
+                .find(|interaction| interaction.interaction_id == self.interaction_id)
+                .and_then(|interaction| interaction.resolution.as_ref());
+            *settled.lock().expect("settled") = resolution.map(|it| format!("{it:?}"));
+            Ok(resolution.is_some())
+        })
+        .await?;
+        Ok(settled
+            .into_inner()
+            .expect("settled")
+            .ok_or("no resolution")?)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_answer_lost_on_its_way_does_not_block_its_question() -> TestResult<()> {
+    for lose in [Lose::Message, Lose::Answer] {
+        let question = RelayedQuestion::ask().await?;
+        question.lose("dark teal", lose);
+        question.assert_lost(&question.save("dark teal").await?);
+        let submitted = question.press("submit").await?;
+        assert!(!submitted.contains("Action failed"), "{submitted}");
+        assert!(question.resolution().await?.contains("dark teal"));
+    }
+    Ok(())
+}
+
+/// Press the button `lost`, whose message does not arrive, then correct the answer and submit it.
+async fn correct_after_losing(lost: &str) -> TestResult<()> {
+    let question = RelayedQuestion::ask().await?;
+    let saved = question.save("dark teal").await?;
+    assert!(!saved.contains("Action failed"), "{saved}");
+    question.lose(&question.interaction_id, Lose::Message);
+    question.assert_lost(&question.press(lost).await?);
+
+    let corrected = question.save("pale teal").await?;
+    assert!(!corrected.contains("Action failed"), "{lost}: {corrected}");
+    let submitted = question.press("submit").await?;
+    assert!(!submitted.contains("Action failed"), "{lost}: {submitted}");
+    let resolution = question.resolution().await?;
+    assert!(resolution.contains("pale teal"), "{lost}: {resolution}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_submit_is_not_sent_with_the_next_input() -> TestResult<()> {
+    Box::pin(correct_after_losing("submit")).await?;
+
+    // Its user can also cancel instead.
+    let question = RelayedQuestion::ask().await?;
+    question.save("dark teal").await?;
+    question.lose(&question.interaction_id, Lose::Message);
+    question.assert_lost(&question.press("submit").await?);
+    let cancelled = question.press("cancel").await?;
+    assert!(!cancelled.contains("Action failed"), "{cancelled}");
+    let resolution = question.resolution().await?;
+    assert!(!resolution.contains("dark teal"), "{resolution}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_cancel_is_not_sent_with_the_next_input() -> TestResult<()> {
+    Box::pin(correct_after_losing("cancel")).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_after_an_unnoticed_submit_says_that_the_question_is_closed() -> TestResult<()>
+{
+    let question = RelayedQuestion::ask().await?;
+    question.save("dark teal").await?;
+    question.lose(&question.interaction_id, Lose::Answer);
+    question.assert_lost(&question.press("submit").await?);
+    let corrected = question.save("pale teal").await?;
+    assert!(corrected.contains("already closed"), "{corrected}");
+    assert!(question.resolution().await?.contains("dark teal"));
+    Ok(())
 }

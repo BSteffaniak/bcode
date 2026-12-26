@@ -47,4 +47,15 @@ impl PresentationContext for GuardedTestContext {
             "/artifacts/{session_id}?test-capability=opaque&artifact_id={artifact_id}&reference_key={reference_key}"
         ))
     }
+
+    fn interaction_value_target(
+        &self,
+        session_id: SessionId,
+        interaction_id: &str,
+        control_id: &str,
+    ) -> String {
+        format!(
+            "/actions/interaction-value/{session_id}?test-capability=opaque&interaction_id={interaction_id}&control_id={control_id}"
+        )
+    }
 }

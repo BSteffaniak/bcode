@@ -13,10 +13,13 @@
 use super::{content_hash, semantic_dom_id};
 use crate::context::{HistoryPosition, PresentationContext, SeenState, ShownRequests};
 use bcode_session_models::SessionId;
-use bcode_session_view_models::SessionViewSnapshot;
+use bcode_session_view_models::{
+    InteractionViewState, InteractionViewSummary, SessionViewSnapshot,
+};
 use hyperchad::template::{Containers, container};
 
 use super::components::Moved;
+use super::interactions::QUESTION_KIND;
 
 /// One replaceable region of a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,13 +130,40 @@ impl RequestKind {
 
 impl ShownRequests {
     /// Name the pending requests of `snapshot`.
+    ///
+    /// The answers to an open question are no part of the name, like the draft of a composer:
+    /// giving one must not replace the fields for the others. [`question_updates`] renders what an
+    /// answer changes.
+    ///
+    /// [`question_updates`]: super::question_updates
     #[must_use]
     pub fn of(snapshot: &SessionViewSnapshot) -> Self {
+        let interactions = snapshot
+            .interactions
+            .iter()
+            .map(without_answers)
+            .collect::<Vec<_>>();
         Self {
-            interactions: name_of(&snapshot.interactions),
+            interactions: name_of(&interactions),
             permissions: name_of(&snapshot.permissions),
         }
     }
+}
+
+/// What a page shows of `interaction`, except for the answers to an open question.
+fn without_answers(interaction: &InteractionViewSummary) -> InteractionViewSummary {
+    let mut interaction = interaction.clone();
+    if interaction.kind == QUESTION_KIND
+        && !interaction.resolved
+        && let Some(serde_json::Value::Object(question)) = &mut interaction.snapshot
+    {
+        question.retain(|name, _| name == "request");
+        if interaction.state == InteractionViewState::ValidationError {
+            interaction.state = InteractionViewState::Pending;
+            interaction.status_detail = None;
+        }
+    }
+    interaction
 }
 
 fn name_of(requests: &impl serde::Serialize) -> u64 {
