@@ -124,6 +124,19 @@ fn failure() -> Error {
     )
 }
 
+/// The symbol that [`keysym`] gives for the character of `symbol`.
+///
+/// Keymaps name the letters of many scripts with keysyms older than Unicode, in the range here.
+/// Keysyms above it also stand for functions and for keypad keys, which are no text.
+fn canonical(symbol: Keysym) -> Keysym {
+    if !(0x0100..0x2100).contains(&symbol) {
+        return symbol;
+    }
+    xkeysym::Keysym::new(symbol)
+        .key_char()
+        .map_or(symbol, keysym)
+}
+
 const fn keysym(character: char) -> u32 {
     let value = character as u32;
     if value <= 255 {
@@ -223,14 +236,14 @@ impl Keyboard {
                 .map_or(0, |entry| usize::from(entry.level));
             if let Some(&symbol) = symbols.first().filter(|symbol| **symbol != 0) {
                 chords
-                    .entry(symbol)
+                    .entry(canonical(symbol))
                     .or_insert_with(|| vec![u32::from(code)]);
                 if shift.is_none() && SHIFT_KEYS.contains(&symbol) && shifts.contains(&code) {
                     shift = Some(code);
                 }
             }
             if let Some(&symbol) = symbols.get(level).filter(|symbol| **symbol != 0) {
-                shifted.push((symbol, code));
+                shifted.push((canonical(symbol), code));
             }
         }
         if let Some(shift) = shift {
@@ -633,6 +646,28 @@ mod tests {
             assert_eq!(reason, "a key is held down");
             assert!(matches!(after_typing(failure(), typed), Error::Backend(_)));
         }
+    }
+
+    #[test]
+    fn letters_with_keysyms_older_than_unicode_can_be_typed() {
+        // ecaron and Ecaron, Cyrillic_a and Cyrillic_A, Greek_alpha and Greek_ALPHA
+        let types = [kind(ModMask::SHIFT, true)];
+        let keys = [
+            key(0, 1, 1, &[SHIFT_L]),
+            key(0, 1, 2, &[0x01ec, 0x01cc]),
+            key(0, 1, 2, &[0x06c1, 0x06e1]),
+            key(0, 1, 2, &[0x07e1, 0x07c1]),
+            // KP_Add is a function of the keypad to some programs.
+            key(0, 1, 1, &[0xffab]),
+        ];
+        let chords = Keyboard::new(8, &types, &keys, &modifiers(&[(SHIFT, &[8])]))
+            .expect("valid keymap")
+            .chords;
+        for (plain, shifted, code) in [('ě', 'Ě', 9), ('а', 'А', 10), ('α', 'Α', 11)] {
+            assert_eq!(chords[&keysym(plain)], [code]);
+            assert_eq!(chords[&keysym(shifted)], [8, code]);
+        }
+        assert!(!chords.contains_key(&keysym('+')));
     }
 
     #[test]

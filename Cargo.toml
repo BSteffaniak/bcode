@@ -277,6 +277,7 @@ wayland-client = { version = "0.31.15", default-features = false }
 wayland-protocols = { version = "0.32.13", default-features = false }
 wayland-protocols-misc = { version = "0.3.12", default-features = false }
 x11rb = { version = "0.14.0", default-features = false }
+xkeysym = { version = "0.2.1", default-features = false }
 
 # Internal bcode packages
 bcode_agent_permissions                 = { version = "0.0.1-alpha.1", default-features = false, path = "packages/agent-permissions" }

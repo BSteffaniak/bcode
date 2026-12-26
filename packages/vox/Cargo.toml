@@ -58,6 +58,7 @@ wayland-protocols-misc = { workspace = true, features = [
     "client",
 ], optional = true }
 x11rb = { workspace = true, features = ["xtest", "xkb"], optional = true }
+xkeysym = { workspace = true, optional = true }
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["fs", "process", "std"] }
@@ -77,4 +78,4 @@ wayland = [
     "dep:wayland-protocols-misc",
     "dep:wayland-protocols",
 ]
-x11 = ["dep:x11rb"]
+x11 = ["dep:x11rb", "dep:xkeysym"]
