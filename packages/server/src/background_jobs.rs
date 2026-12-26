@@ -84,6 +84,11 @@ const FIRST_ROUND_PAUSE: Duration = Duration::from_millis(10);
 /// Longest pause before this daemon takes up a job it released.
 const MAX_ROUND_PAUSE: Duration = Duration::from_mins(30);
 
+/// Pause before registrations that could not be read are read again: a daemon may be writing them.
+const REREAD_PAUSE: Duration = Duration::from_millis(25);
+/// Times they are read again.
+const MAX_REREADS: u32 = 20;
+
 /// One durable registration, as stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -422,11 +427,13 @@ pub enum Registered {
 /// The sessions of all jobs that may still run, whether this daemon follows them, released them,
 /// or another daemon follows them or will.
 ///
-/// A registration that names no session is passed over: it is damaged for good, or a daemon is
-/// writing it at this moment, and then a turn of its session runs there.
+/// A registration that names no session may be one that a daemon writes at this moment, so it is
+/// read again shortly after. One that stays so is passed over as damaged, unless a live process
+/// holds it: then a job is followed whose session cannot be told.
 ///
 /// # Errors
-/// Fails when the registrations cannot be listed or read.
+/// Fails when the registrations cannot be listed or read, or a live process holds one that names no
+/// session.
 pub async fn registered_sessions(
     state: &ServerState,
 ) -> std::io::Result<BTreeMap<SessionId, Registered>> {
@@ -449,9 +456,14 @@ fn stored_sessions(dir: &Path) -> std::io::Result<BTreeMap<SessionId, Registered
         _ => Err(error),
     };
     let mut sessions = BTreeMap::new();
+    let mut add = |(session, registered): (SessionId, Registered)| {
+        let known = sessions.entry(session).or_insert(registered);
+        *known = registered.max(*known);
+    };
+    let mut unreadable = Vec::new();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) => return existing(error).map(|()| sessions),
+        Err(error) => return existing(error).map(|()| BTreeMap::new()),
     };
     for entry in entries {
         let path = entry?.path();
@@ -459,11 +471,36 @@ fn stored_sessions(dir: &Path) -> std::io::Result<BTreeMap<SessionId, Registered
             continue;
         }
         match stored_session(&path) {
-            Ok(Some((session, registered))) => {
-                let known = sessions.entry(session).or_insert(registered);
-                *known = registered.max(*known);
+            Ok(Some(owner)) => add(owner),
+            Ok(None) => unreadable.push(path),
+            Err(error) => existing(error)?,
+        }
+    }
+    for _ in 0..MAX_REREADS {
+        if unreadable.is_empty() {
+            break;
+        }
+        std::thread::sleep(REREAD_PAUSE);
+        for path in std::mem::take(&mut unreadable) {
+            match stored_session(&path) {
+                Ok(Some(owner)) => add(owner),
+                Ok(None) => unreadable.push(path),
+                Err(error) => existing(error)?,
             }
-            Ok(None) => {}
+        }
+    }
+    for path in unreadable {
+        // Its writer would have locked it long ago, so trying the lock does not get in its way.
+        match std::fs::File::open(&path).map(|file| file.try_lock_shared()) {
+            Ok(Err(std::fs::TryLockError::WouldBlock)) => {
+                return Err(std::io::Error::other(format!(
+                    "a running daemon holds {}, which names no session",
+                    path.display()
+                )));
+            }
+            Ok(_) => {
+                tracing::warn!(path = %path.display(), "background job registration names no session");
+            }
             Err(error) => existing(error)?,
         }
     }
@@ -480,12 +517,8 @@ fn stored_session(path: &Path) -> std::io::Result<Option<(SessionId, Registered)
     let mut file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let owner = match serde_json::from_slice::<Owner>(&bytes) {
-        Ok(owner) => owner,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "background job registration names no session");
-            return Ok(None);
-        }
+    let Ok(owner) = serde_json::from_slice::<Owner>(&bytes) else {
+        return Ok(None);
     };
     // Only a complete registration is tried, because its writer has locked it already. The lock
     // is given back at once; a daemon that wants to follow the job just then tries again later.

@@ -894,3 +894,35 @@ fn successive_sweeps_reach_every_registration() {
 
 #[path = "background_job_operations_tests.rs"]
 mod operations;
+
+#[test]
+fn a_registration_being_rewritten_still_counts_as_followed() {
+    let directory = tempfile::tempdir().unwrap();
+    let registration = Registration {
+        version: REGISTRATION_VERSION,
+        plugin_id: "test.jobs".to_owned(),
+        job_id: "job-1".to_owned(),
+        session_id: SessionId::new(),
+        holds_turn: true,
+    };
+    let mut claim = Claim::create(directory.path(), &registration).unwrap();
+    let followed = BTreeMap::from([(registration.session_id, Registered::Followed)]);
+    assert_eq!(stored_sessions(directory.path()).unwrap(), followed);
+
+    // The reader comes between the truncation and the write.
+    claim.file.set_len(0).unwrap();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| stored_sessions(directory.path()));
+        std::thread::sleep(REREAD_PAUSE * 4);
+        claim.write(&registration).unwrap();
+        assert_eq!(reader.join().unwrap().unwrap(), followed);
+    });
+
+    // The writer stops in the middle of it: the job is followed, but nobody can say whose it is.
+    claim.file.set_len(10).unwrap();
+    assert!(stored_sessions(directory.path()).is_err());
+
+    // Without a holder it is damaged and must not get in the way for ever.
+    drop(claim);
+    assert_eq!(stored_sessions(directory.path()).unwrap(), BTreeMap::new());
+}
