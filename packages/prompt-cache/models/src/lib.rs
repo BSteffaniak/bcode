@@ -88,10 +88,12 @@ pub struct PromptCacheExpectations {
     pub thresholds: PromptCacheThresholds,
 }
 
-/// Cache-write tokens attributed to one confirmed TTL.
+/// Cache-write tokens attributed to one TTL.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheWriteTtlTokens {
-    /// Confirmed cache TTL for the written tokens, when the provider reported one.
+    /// Cache TTL for the written tokens, when the provider plugin reported one.
+    ///
+    /// Like [`CacheRoundObservation::cache_ttl_seconds`], it may only repeat the request.
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
     /// Tokens written with this TTL.
@@ -117,10 +119,13 @@ pub struct CacheRoundObservation {
     pub uncached_input_tokens: Option<u32>,
     /// Whether cache subsets fit inside the complete input count.
     pub valid_input_breakdown: bool,
-    /// Cache TTL confirmed by the provider for this round, when reported.
+    /// Cache TTL the provider plugin reported for this round, if any.
+    ///
+    /// Plugins may fall back to the requested TTL or a default, so it does not prove that the
+    /// provider applied that TTL.
     #[serde(default)]
     pub cache_ttl_seconds: Option<u64>,
-    /// Cache-write tokens grouped by confirmed TTL, from detailed usage buckets.
+    /// Cache-write tokens grouped by reported TTL, from detailed usage buckets.
     #[serde(default)]
     pub cache_write_tokens_by_ttl: Vec<CacheWriteTtlTokens>,
     /// Cache-read tokens from detailed usage buckets.
@@ -202,7 +207,7 @@ impl CacheRoundObservation {
         }
     }
 
-    /// Mark whether this round ended in a tool call.
+    /// Mark whether this round belongs to a tool loop.
     #[must_use]
     pub const fn with_tool_round(mut self, tool_round: bool) -> Self {
         self.tool_round = tool_round;
