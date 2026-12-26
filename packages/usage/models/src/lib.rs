@@ -48,7 +48,8 @@ pub struct UsageQuery {
 impl UsageQuery {
     /// Check supported compatibility and bounded request size.
     /// # Errors
-    /// Rejects unsupported versions, ranges, filters, bucket counts, and page sizes.
+    /// Rejects unsupported versions, ranges, filters, bucket counts, and page sizes, a zero
+    /// bucket duration, and a continuation cursor without an index revision.
     pub fn validate(&self) -> Result<(), String> {
         if self.after.is_some() && self.revision.is_none() {
             return Err("usage continuation requires an index revision".into());
@@ -137,14 +138,14 @@ pub struct UsageRequestRow {
     pub entry: SessionUsageEntry,
 }
 
-/// Consistent report from one explicitly collected generation.
+/// Consistent report from one index revision of explicitly collected snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageReport {
     /// Snapshot index revision. Not a durable resume token.
     pub revision: u64,
     /// Contract version.
     pub version: u32,
-    /// Known filtered totals.
+    /// Known filtered totals for this page only, or for the whole range in an accumulated summary.
     pub totals: UsageTotals,
     /// All model rows represented by this report page.
     pub models: Vec<UsageModelRow>,

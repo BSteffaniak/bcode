@@ -20,7 +20,8 @@ pub trait UsageApplication: Sync {
     ///
     /// # Errors
     /// Rejects stopped applications, unsupported or invalid queries, unavailable reporting
-    /// state, incompatible session drill-downs, and changed snapshot revisions.
+    /// state, incompatible session drill-downs, changed snapshot revisions, and failed
+    /// application connections.
     fn usage_report(
         &self,
         query: crate::UsageQuery,
