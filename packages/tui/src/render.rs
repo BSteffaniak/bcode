@@ -979,6 +979,7 @@ fn queue_resume_settings_require_complete_presentation_and_survive_resize() {
             reasoning: None,
             config_identity: "digest".to_owned(),
             account_reference: None,
+            startup_selection: None,
             recovery_recipe: None,
         },
     });

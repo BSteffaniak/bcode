@@ -96,9 +96,9 @@ pub fn capture(
     bcode_provider_auth::recovery::capture_policy(config, context)
         .map_err(ExecutionRecipeError::ProviderPolicy)?;
     let names = bcode_provider_auth::recovery::recipe_names(config, context);
-    let config_source = serde_json::to_value(&reference)
-        .and_then(serde_json::from_value)
-        .map_err(|error| ExecutionRecipeError::ConfigurationSource(error.to_string()))?;
+    let (config_source, startup_selection) =
+        bcode_session_models::SubmissionConfigSource::from_reference(&reference)
+            .map_err(|error| ExecutionRecipeError::ConfigurationSource(error.to_string()))?;
     Ok(SubmissionExecutionDescriptor {
         version: 2,
         provider: provider.to_owned(),
@@ -108,6 +108,7 @@ pub fn capture(
         auth_profile: names.auth_profile.clone(),
         config_identity: reference.execution_digest,
         account_reference: None,
+        startup_selection,
         recovery_recipe: Some(Box::new(SubmissionRecoveryRecipe {
             version: 1,
             config_source,
@@ -212,4 +213,62 @@ fn offer_to_save_environment_credential(error: &ExecutionRecipeError) -> bool {
         .args(["auth", "import", "--selected"])
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use bcode_config::startup::StartupSelection;
+
+    /// The portable type has every field of the remembered choice.
+    #[test]
+    fn a_reference_with_every_field_of_a_remembered_choice_is_portable() {
+        let text = |value: &str| Some(value.to_owned());
+        let reference = bcode_config::recovery::ConfigRecoveryReference {
+            schema_version: 1,
+            sources: bcode_config::recovery::ConfigRecoverySources {
+                cwd: std::env::temp_dir(),
+                startup_selection: Some(StartupSelection {
+                    provider_plugin_id: "provider".to_owned(),
+                    model_id: "model".to_owned(),
+                    base_url: text("https://api.example.com"),
+                    dialect: text("dialect"),
+                    auth_mode: text("mode"),
+                    catalog_provider_id: text("catalog"),
+                    auth_profile: text("account"),
+                    external_auth_binding: text("binding"),
+                    environment_variable: text("KEY"),
+                    environment_auth_provider: text("auth"),
+                    environment_method: text("method"),
+                    environment_credential: text("credential"),
+                    context: text("context"),
+                    settings: [("region".to_owned(), "eu-west-1".to_owned())].into(),
+                }),
+                ..Default::default()
+            },
+            execution_digest: "a".repeat(64),
+            source_presence: Vec::new(),
+        };
+        let (config_source, startup_selection) =
+            bcode_session_models::SubmissionConfigSource::from_reference(&reference).unwrap();
+        assert!(startup_selection.is_some());
+        let descriptor = super::SubmissionExecutionDescriptor {
+            version: 2,
+            provider: "provider".to_owned(),
+            model: "model".to_owned(),
+            reasoning: None,
+            model_profile: None,
+            auth_profile: None,
+            config_identity: "a".repeat(64),
+            account_reference: None,
+            startup_selection,
+            recovery_recipe: Some(Box::new(super::SubmissionRecoveryRecipe {
+                version: 1,
+                config_source,
+                model_profile: None,
+                auth_profile: None,
+                auth_pool: None,
+            })),
+        };
+        assert_eq!(descriptor.config_reference().unwrap(), Some(reference));
+    }
 }

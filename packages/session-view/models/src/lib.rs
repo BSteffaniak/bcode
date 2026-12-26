@@ -2441,7 +2441,7 @@ pub enum SessionViewActionOutcome {
     /// Read-only exact settings prepared for explicit confirmation.
     SubmissionResumePrepared {
         /// Secret-free execution confirmation; preparation never starts work.
-        confirmation: bcode_session_models::SubmissionResumeConfirmation,
+        confirmation: Box<bcode_session_models::SubmissionResumeConfirmation>,
     },
     /// Targeted durable queue recovery result.
     SubmissionRecovered {

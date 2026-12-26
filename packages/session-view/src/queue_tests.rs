@@ -66,6 +66,7 @@ fn displayed_descriptor() -> SubmissionExecutionDescriptor {
         reasoning: None,
         config_identity: "digest".to_owned(),
         account_reference: None,
+        startup_selection: None,
         recovery_recipe: None,
     }
 }
@@ -113,12 +114,12 @@ async fn queue_hydration_and_targeted_actions_use_only_bounded_application_opera
         let SessionViewActionOutcome::SubmissionResumePrepared { confirmation } = prepared else {
             panic!("prepare result");
         };
-        assert_eq!(confirmation, expected_confirmation);
+        assert_eq!(*confirmation, expected_confirmation);
         let resumed = execute_session_view_action(
             &client,
             SessionViewAction::ResumeSubmission {
                 session_id,
-                confirmation,
+                confirmation: *confirmation,
                 operation_id: "resume-operation".to_owned(),
             },
         )

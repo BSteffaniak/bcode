@@ -256,6 +256,64 @@ fn verified_recipe_reconstructs_original_config_not_daemon_defaults() {
     );
 }
 
+#[test]
+fn a_remembered_choice_is_recovered_without_reading_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bcode.toml");
+    std::fs::write(&path, "[worktree]\nbranch_prefix = 'me/'\n").unwrap();
+    let mut environment = bcode_config::ConfigEnvironmentSnapshot::isolated(directory.path());
+    environment.set_var("BCODE_CONFIG", &path);
+    let choice = bcode_config::startup::StartupSelection {
+        settings: [("region".to_owned(), "eu-west-1".to_owned())].into(),
+        ..bcode_config::startup::StartupSelection::new("bcode.fake-provider", "fake-echo")
+    };
+    let state = bcode_config::startup::path_with_environment(&environment);
+    bcode_config::startup::save_to(&state, &choice).unwrap();
+    let overrides = bcode_config::ConfigLoadOverrides {
+        env_config_path: Some(path.clone()),
+        ..Default::default()
+    };
+    let (mut config, launch) =
+        bcode_config::recovery::load_config_with_recovery_context(&environment, &overrides)
+            .unwrap();
+    assert!(config.startup_selection_applied);
+    // The daemon's copy of a client's configuration has no provenance of its own.
+    config.startup_selection_applied = false;
+    let selection = SessionModelSelection {
+        provider_plugin_id: Some("bcode.fake-provider".into()),
+        model_id: Some("fake-echo".into()),
+        provider_context: bcode_provider_auth::recovery::resolve(&config, None, None, None)
+            .unwrap(),
+        ..Default::default()
+    };
+    let descriptor = crate::execution_descriptor_with_recipe(&selection, &config, Some(&launch))
+        .unwrap_or_else(|error| panic!("{}", error.reason()));
+    std::fs::remove_file(&state).unwrap();
+    // As a session or a workflow stores it.
+    let stored = serde_json::to_string(&descriptor).unwrap();
+    let descriptor: bcode_session_models::SubmissionExecutionDescriptor =
+        serde_json::from_str(&stored).unwrap();
+    let recover = |descriptor: &bcode_session_models::SubmissionExecutionDescriptor| {
+        verified_submission_runtime_context(
+            descriptor,
+            directory.path(),
+            &bcode_config::ConfigRecoveryConfig::default(),
+        )
+    };
+    let recovered = recover(&descriptor).unwrap();
+    assert_eq!(recovered.selected_model_id.as_deref(), Some("fake-echo"));
+    assert_eq!(recovered.provider_context.settings["region"], "eu-west-1");
+    // A build that does not know the field drops it, and refuses instead of guessing.
+    let older = bcode_session_models::SubmissionExecutionDescriptor {
+        startup_selection: None,
+        ..descriptor
+    };
+    assert!(matches!(
+        recover(&older),
+        Err(bcode_session_models::SubmissionContextIssue::Incompatible)
+    ));
+}
+
 fn recovery_fixture(
     directory: &Path,
 ) -> (

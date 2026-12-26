@@ -69,6 +69,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     SUBMISSION_STEERING_REFUSAL,
     COMPACTION_USER_REFERENCES,
     BACKGROUND_INTERACTIONS,
+    SUBMISSION_STARTUP_RECIPE,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -166,6 +167,16 @@ pub const BACKGROUND_INTERACTIONS: StorageFeature = StorageFeature {
     class: StorageFeatureClass::ReadIncompat,
 };
 
+/// Submission execution descriptors that carry a remembered startup choice.
+///
+/// See [`crate::SubmissionExecutionDescriptor::startup_selection`]. Builds that do not know the
+/// field ignore it. The configuration they replay then has no model and does not match the
+/// recipe's digest, so they leave the input pending and never run it with other settings.
+pub const SUBMISSION_STARTUP_RECIPE: StorageFeature = StorageFeature {
+    id: "submission_startup_recipe",
+    class: StorageFeatureClass::Compat,
+};
+
 /// Whether a context compaction summary uses [`COMPACTION_USER_REFERENCES_FORMAT`].
 #[must_use]
 pub fn compaction_summary_uses_user_references(summary: &str) -> bool {
@@ -208,14 +219,10 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
             vec![DELEGATION_NOTIFY_OPT_OUT]
         }
         crate::SessionEventKind::SubmissionAccepted { submission } => {
-            let mut features = Vec::new();
-            if submission
+            let mut features = submission
                 .execution_descriptor
-                .as_ref()
-                .is_some_and(|descriptor| descriptor.account_reference.is_some())
-            {
-                features.push(SUBMISSION_ACCOUNT_RECIPE);
-            }
+                .as_deref()
+                .map_or_else(Vec::new, descriptor_storage_features);
             if submission.redirected_from.is_some() {
                 features.push(SUBMISSION_STEERING_REDIRECT);
             }
@@ -243,13 +250,24 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
         {
             vec![BACKGROUND_INTERACTIONS]
         }
-        crate::SessionEventKind::SubmissionRecoveryAuthorized { descriptor, .. }
-            if descriptor.account_reference.is_some() =>
-        {
-            vec![SUBMISSION_ACCOUNT_RECIPE]
+        crate::SessionEventKind::SubmissionRecoveryAuthorized { descriptor, .. } => {
+            descriptor_storage_features(descriptor)
         }
         _ => Vec::new(),
     }
+}
+
+fn descriptor_storage_features(
+    descriptor: &crate::SubmissionExecutionDescriptor,
+) -> Vec<StorageFeature> {
+    let mut features = Vec::new();
+    if descriptor.account_reference.is_some() {
+        features.push(SUBMISSION_ACCOUNT_RECIPE);
+    }
+    if descriptor.startup_selection.is_some() {
+        features.push(SUBMISSION_STARTUP_RECIPE);
+    }
+    features
 }
 
 /// A feature recorded by a session or listed by one of its events.

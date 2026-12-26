@@ -5628,6 +5628,7 @@ mod projection_paging_tests {
                 auth_profile: None,
                 config_identity: "digest".to_owned(),
                 account_reference: None,
+                startup_selection: None,
                 recovery_recipe: None,
             },
         };
@@ -5676,7 +5677,7 @@ mod projection_paging_tests {
         else {
             panic!("expected read-only prepared confirmation");
         };
-        assert_eq!(confirmation, expected);
+        assert_eq!(*confirmation, expected);
         assert!(status.oldest.is_none());
     }
 }

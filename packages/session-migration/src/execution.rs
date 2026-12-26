@@ -2717,6 +2717,7 @@ mod tests {
             auth_profile: Some("work".into()),
             config_identity: "config-digest".into(),
             account_reference: None,
+            startup_selection: None,
             recovery_recipe: None,
         };
         for execution_descriptor in [None, Some(Box::new(descriptor))] {

@@ -344,6 +344,14 @@ before. Builds that predate the field would ignore it and replay the recipe with
 so an event whose descriptor names one uses the `write_incompat` storage feature
 `submission_account_recipe`. External auth bindings remain unrecoverable.
 
+When no configuration file selects the model and the remembered startup choice does, the
+descriptor carries that choice by value as `startup_selection`: provider, model, account name and
+nonsecret settings. Replay applies it to the recipe's configuration sources, where a model that
+they select meanwhile still wins and makes the digest differ. `startup.toml` is not read again.
+Builds that predate the field ignore it; the configuration they replay has no model, so the digest
+differs and the input stays pending. This is the `compat` storage feature
+`submission_startup_recipe`.
+
 Runnable pending input runs in acceptance order. An item whose recipe is missing or changed
 stays pending, visible and unmodified, but does not hold up the items behind it: the
 dispatcher passes over it and tries it again with a bounded backoff (5 seconds doubling to
@@ -1010,6 +1018,7 @@ older decoder cannot even preserve (for example a changed payload encoding).
 | `delegation_queue` | `compat` | `delegation_queue_changed` events: a coordinator's delegation work queue (see "Delegation work queue"). |
 | `outcome_ledger` | `compat` | `outcome_ledger_changed` events: a coordinator's outcome ledger (see "Outcome ledger"). |
 | `compaction_user_references` | `write_incompat` | `context_compacted` and `provider_context_compacted` events whose (portable) summary uses `bcode.compaction.protected.v2`: protected user records stored by reference to canonical sequences (see `docs/model-specific-context-compaction.md`). |
+| `submission_startup_recipe` | `compat` | `submission_accepted` and `submission_recovery_authorized` events whose execution descriptor carries a remembered startup choice (`startup_selection`). |
 | `background_interactions` | `read_incompat` | `durable_interaction_committed` events that create (`background`) or resolve (`settle`) an interaction the session owns instead of its invocation (see `docs/interactive-tools-architecture.md`). |
 
 ### Schema steps

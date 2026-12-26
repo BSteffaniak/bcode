@@ -712,6 +712,7 @@ fn recipe(model: &str) -> Box<bcode_session_models::SubmissionExecutionDescripto
         auth_profile: Some("openai".into()),
         config_identity: "0".repeat(64),
         account_reference: None,
+        startup_selection: None,
         recovery_recipe: None,
     })
 }

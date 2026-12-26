@@ -113,6 +113,7 @@ fn descriptor() -> SubmissionExecutionDescriptor {
         auth_profile: None,
         config_identity: "config".into(),
         account_reference: None,
+        startup_selection: None,
         recovery_recipe: Some(Box::new(SubmissionRecoveryRecipe {
             version: 1,
             model_profile: None,

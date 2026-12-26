@@ -105,9 +105,15 @@ pub async fn execute_session_view_action(
             submission_id,
             expected_accepted_sequence,
         } => Ok(SessionViewActionOutcome::SubmissionResumePrepared {
-            confirmation: client
-                .prepare_submission_resume(session_id, submission_id, expected_accepted_sequence)
-                .await?,
+            confirmation: Box::new(
+                client
+                    .prepare_submission_resume(
+                        session_id,
+                        submission_id,
+                        expected_accepted_sequence,
+                    )
+                    .await?,
+            ),
         }),
         SessionViewAction::ResumeSubmission {
             session_id,

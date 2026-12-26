@@ -2,6 +2,7 @@
 
 use crate::{ClientId, TurnAdmissionMetadata, TurnId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Caller-chosen stable identity for idempotent prompt submission.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -205,6 +206,116 @@ pub struct SubmissionExecutionDescriptor {
     /// `submission_account_recipe` storage feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_reference: Option<String>,
+    /// The remembered startup choice that supplied the model, when no configuration file does.
+    ///
+    /// Belongs to the recipe's configuration sources and is replayed with them; see
+    /// [`Self::config_reference`]. It is here, not in the strictly decoded
+    /// [`SubmissionConfigSources`], so that builds that predate it still read the descriptor.
+    /// They replay a configuration without a model, whose digest differs, and leave the input
+    /// pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_selection: Option<Box<SubmissionStartupSelection>>,
+}
+
+impl SubmissionExecutionDescriptor {
+    /// The recipe's configuration reference as its owner, the config domain, represents it, or
+    /// `None` without a recipe.
+    ///
+    /// # Errors
+    /// Returns an error when `T` does not accept the reference.
+    pub fn config_reference<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<Option<T>, serde_json::Error> {
+        let Some(recipe) = &self.recovery_recipe else {
+            return Ok(None);
+        };
+        let mut reference = serde_json::to_value(&recipe.config_source)?;
+        if let Some(choice) = &self.startup_selection {
+            reference["sources"][STARTUP_SELECTION] = serde_json::to_value(choice)?;
+        }
+        serde_json::from_value(reference).map(Some)
+    }
+}
+
+/// Key of the remembered choice in the config domain's sources.
+const STARTUP_SELECTION: &str = "startup_selection";
+const MAX_STARTUP_SETTINGS: usize = 32;
+
+/// Portable form of the config domain's remembered startup choice. Holds references and
+/// nonsecret settings, never credentials; config owns replay validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmissionStartupSelection {
+    pub provider_plugin_id: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_auth_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_variable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_auth_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_credential: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
+}
+
+impl SubmissionStartupSelection {
+    /// Every text in the choice.
+    pub fn texts(&self) -> impl Iterator<Item = &String> {
+        [&self.provider_plugin_id, &self.model_id]
+            .into_iter()
+            .chain(
+                [
+                    &self.base_url,
+                    &self.dialect,
+                    &self.auth_mode,
+                    &self.catalog_provider_id,
+                    &self.auth_profile,
+                    &self.external_auth_binding,
+                    &self.environment_variable,
+                    &self.environment_auth_provider,
+                    &self.environment_method,
+                    &self.environment_credential,
+                    &self.context,
+                ]
+                .into_iter()
+                .flatten(),
+            )
+            .chain(
+                self.settings
+                    .iter()
+                    .flat_map(|(key, value)| std::iter::once(key).chain(std::iter::once(value))),
+            )
+    }
+
+    /// Check bounds without interpreting the choice.
+    /// # Errors
+    /// Rejects empty or overlong texts and too many settings.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.settings.len() > MAX_STARTUP_SETTINGS
+            || self
+                .texts()
+                .any(|text| text.is_empty() || text.len() > 1024)
+        {
+            return Err("invalid remembered startup choice");
+        }
+        Ok(())
+    }
 }
 
 /// Portable source provenance. Paths are references, never configuration or credentials.
@@ -233,6 +344,25 @@ pub struct SubmissionConfigSource {
 }
 
 impl SubmissionConfigSource {
+    /// Take the portable parts from a configuration reference of the config domain: the file
+    /// sources, and the remembered choice for
+    /// [`SubmissionExecutionDescriptor::startup_selection`].
+    ///
+    /// # Errors
+    /// Returns an error when the reference has a part that is not portable.
+    pub fn from_reference(
+        reference: &impl Serialize,
+    ) -> Result<(Self, Option<Box<SubmissionStartupSelection>>), serde_json::Error> {
+        let mut reference = serde_json::to_value(reference)?;
+        let choice = reference
+            .get_mut("sources")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|sources| sources.remove(STARTUP_SELECTION))
+            .map(serde_json::from_value)
+            .transpose()?;
+        Ok((serde_json::from_value(reference)?, choice))
+    }
+
     /// Validate the portable envelope without opening files or interpreting config.
     /// # Errors
     /// Rejects unknown versions, dynamic overrides, malformed digests, empty or overlong context

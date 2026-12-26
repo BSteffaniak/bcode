@@ -297,6 +297,7 @@ fn inspect_submission_queue(
                 config_identity,
                 recovery_recipe,
                 account_reference,
+                startup_selection,
             } = &authorization.descriptor;
             for text in [provider, model, config_identity] {
                 walker.text(text, 7)?;
@@ -311,6 +312,11 @@ fn inspect_submission_queue(
             if let Some(reasoning) = reasoning {
                 walker.optional_text(reasoning.effort.as_ref(), 8)?;
                 walker.optional_text(reasoning.summary.as_ref(), 8)?;
+            }
+            if let Some(choice) = startup_selection {
+                for text in choice.texts() {
+                    walker.text(text, 8)?;
+                }
             }
             if let Some(recipe) = recovery_recipe {
                 inspect_recovery_recipe(walker, recipe, 8)?;

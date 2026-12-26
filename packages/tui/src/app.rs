@@ -3159,7 +3159,7 @@ impl BmuxApp {
             confirmation,
         } = outcome
         {
-            self.prepare_queue_confirmation(confirmation);
+            self.prepare_queue_confirmation(*confirmation);
         } else {
             self.dismiss_queue_confirmation();
         }
@@ -6266,6 +6266,7 @@ mod tests {
                 reasoning: None,
                 config_identity: "digest".to_owned(),
                 account_reference: None,
+                startup_selection: None,
                 recovery_recipe: None,
             },
         };
@@ -6361,7 +6362,7 @@ mod tests {
         assert!(!app.apply_queue_recovery_result(
             generation,
             bcode_session_view_models::SessionViewActionOutcome::SubmissionResumePrepared {
-                confirmation: confirmation.clone()
+                confirmation: Box::new(confirmation.clone())
             },
             SubmissionQueueStatus {
                 oldest: Some(record.clone()),
@@ -6377,7 +6378,7 @@ mod tests {
         assert!(!app.apply_queue_recovery_result(
             generation,
             bcode_session_view_models::SessionViewActionOutcome::SubmissionResumePrepared {
-                confirmation: confirmation.clone()
+                confirmation: Box::new(confirmation.clone())
             },
             SubmissionQueueStatus {
                 oldest: Some(record.clone()),

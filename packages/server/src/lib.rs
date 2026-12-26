@@ -12702,6 +12702,7 @@ fn submission_execution_descriptor(
         config_identity,
         recovery_recipe: None,
         account_reference: None,
+        startup_selection: None,
     })
 }
 
@@ -12784,11 +12785,10 @@ fn execution_descriptor_with_recipe(
     let reference =
         bcode_config::recovery::capture(config, launch).map_err(RecipeUnavailable::ConfigSource)?;
     if let Some(account) = context.account_reference.clone() {
-        let config_source = serde_json::to_value(&reference)
-            .and_then(serde_json::from_value)
-            .map_err(|_| {
-                RecipeUnavailable::ProviderPolicy("the recovery reference is not portable")
-            })?;
+        let (config_source, startup_selection) =
+            bcode_session_models::SubmissionConfigSource::from_reference(&reference).map_err(
+                |_| RecipeUnavailable::ProviderPolicy("the recovery reference is not portable"),
+            )?;
         return Ok(bcode_session_models::SubmissionExecutionDescriptor {
             version: 2,
             provider,
@@ -12808,14 +12808,16 @@ fn execution_descriptor_with_recipe(
                 auth_pool: None,
             })),
             account_reference: Some(account),
+            startup_selection,
         });
     }
     bcode_provider_auth::recovery::capture_policy(config, context)
         .map_err(RecipeUnavailable::ProviderPolicy)?;
     let names = bcode_provider_auth::recovery::recipe_names(config, context);
-    let config_source = serde_json::to_value(&reference)
-        .and_then(serde_json::from_value)
-        .map_err(|_| RecipeUnavailable::ProviderPolicy("the recovery reference is not portable"))?;
+    let (config_source, startup_selection) =
+        bcode_session_models::SubmissionConfigSource::from_reference(&reference).map_err(|_| {
+            RecipeUnavailable::ProviderPolicy("the recovery reference is not portable")
+        })?;
     Ok(bcode_session_models::SubmissionExecutionDescriptor {
         version: 2,
         provider,
@@ -12835,6 +12837,7 @@ fn execution_descriptor_with_recipe(
             auth_pool: names.auth_pool,
         })),
         account_reference: None,
+        startup_selection,
     })
 }
 
@@ -14122,11 +14125,10 @@ fn verified_submission_runtime_context(
         .config_source
         .validate()
         .map_err(|_| SubmissionContextIssue::Incompatible)?;
-    let reference: bcode_config::recovery::ConfigRecoveryReference = serde_json::from_value(
-        serde_json::to_value(&recipe.config_source)
-            .map_err(|_| SubmissionContextIssue::Incompatible)?,
-    )
-    .map_err(|_| SubmissionContextIssue::Incompatible)?;
+    let reference: bcode_config::recovery::ConfigRecoveryReference = descriptor
+        .config_reference()
+        .map_err(|_| SubmissionContextIssue::Incompatible)?
+        .ok_or(SubmissionContextIssue::Unavailable)?;
     if reference.execution_digest != descriptor.config_identity {
         return Err(SubmissionContextIssue::Incompatible);
     }
@@ -42513,6 +42515,7 @@ abi_version = 5
                 auth_profile: None,
                 config_identity: "identity".into(),
                 account_reference: None,
+                startup_selection: None,
                 recovery_recipe: None,
             }),
         )

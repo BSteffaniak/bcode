@@ -53,6 +53,13 @@ pub fn validate_descriptor(
             }
             r.config_source.validate().map_err(|_| invalid())?;
         }
+        // The remembered choice belongs to the recipe's configuration sources.
+        if let Some(choice) = &d.startup_selection {
+            if d.recovery_recipe.is_none() {
+                return Err(invalid());
+            }
+            choice.validate().map_err(|_| invalid())?;
+        }
         // An exact account is the whole auth policy: it needs a recipe to resolve its
         // configuration from and is never combined with profile or pool names.
         if let Some(account) = &d.account_reference
@@ -1643,6 +1650,7 @@ mod tests {
             auth_profile: Some("work".into()),
             config_identity: "config-digest".into(),
             account_reference: None,
+            startup_selection: None,
             recovery_recipe: None,
         }
     }
@@ -1716,6 +1724,42 @@ mod tests {
         assert_eq!(
             bcode_session_models::event_storage_features(&accepted(Some(Box::new(descriptor())))),
             Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_remembered_choice_needs_a_recipe_and_records_its_feature() {
+        let choice = bcode_session_models::SubmissionStartupSelection {
+            provider_plugin_id: "provider".into(),
+            model_id: "model".into(),
+            ..Default::default()
+        };
+        let with = |choice, base| bcode_session_models::SubmissionExecutionDescriptor {
+            startup_selection: Some(Box::new(choice)),
+            ..base
+        };
+        let recipe = || bcode_session_models::SubmissionExecutionDescriptor {
+            account_reference: None,
+            ..account_descriptor()
+        };
+        let remembered = with(choice.clone(), recipe());
+        assert!(validate_descriptor(Some(&remembered)).is_ok());
+        assert!(validate_descriptor(Some(&with(choice.clone(), descriptor()))).is_err());
+        let overlong = bcode_session_models::SubmissionStartupSelection {
+            settings: [("region".to_owned(), "r".repeat(1025))].into(),
+            ..choice
+        };
+        assert!(validate_descriptor(Some(&with(overlong, recipe()))).is_err());
+        assert_eq!(
+            bcode_session_models::event_storage_features(
+                &bcode_session_models::SessionEventKind::SubmissionRecoveryAuthorized {
+                    submission_id: SubmissionId("s".into()),
+                    operation_id: "operation".into(),
+                    expected_accepted_sequence: 1,
+                    descriptor: remembered,
+                }
+            ),
+            vec![bcode_session_models::SUBMISSION_STARTUP_RECIPE]
         );
     }
 
