@@ -2105,6 +2105,7 @@ dependencies = [
  "bcode_code_review_models",
  "bcode_code_review_provider",
  "bcode_config",
+ "bcode_confined_fs",
  "bcode_forge_models",
  "bcode_git",
  "bcode_page",
