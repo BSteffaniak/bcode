@@ -422,7 +422,8 @@ pub enum ShellAnalysisLimitKind {
 pub enum ShellAnalysisCompleteness {
     /// No gap was recorded. This does not prove that every substitution was traversed: the analyzer
     /// does not look for them in redirection targets, here-document bodies, array assignment values,
-    /// `for` word lists, or `case` subjects and patterns.
+    /// `for` word lists, `case` subjects and patterns, or, in assignments without a command,
+    /// arithmetic and unsupported parameter expansions.
     Complete,
     /// Analysis produced useful facts but cannot authorize automatically.
     Incomplete { reasons: Vec<ShellIncompleteReason> },
