@@ -136,7 +136,8 @@ impl ManagedToolNameMap {
     /// Resolve either a wire name or an exact canonical name to the canonical Bcode tool name.
     ///
     /// Wire names are checked first so a collision-disambiguated wire name always maps back to
-    /// its exact canonical source.
+    /// its exact canonical source. A canonical name that is also another tool's wire name therefore
+    /// resolves to that other tool.
     #[must_use]
     pub fn resolve_canonical(&self, wire_or_canonical: &str) -> Option<&str> {
         if let Some(canonical) = self.wire_to_canonical.get(wire_or_canonical) {

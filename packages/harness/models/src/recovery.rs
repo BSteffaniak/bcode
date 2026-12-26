@@ -22,6 +22,8 @@ impl HarnessRecoveryRequestKind {
 
 impl HarnessRecoveryRequest {
     /// Check compatibility, correlation and the selected instance before reading evidence.
+    ///
+    /// The open or control request carried by `kind` is not validated beyond its encoded size.
     /// # Errors
     /// Rejects unknown versions, malformed identities, invalid instances or excessive payloads.
     pub fn validate(&self) -> Result<(), HarnessContractError> {

@@ -86,6 +86,9 @@ impl HarnessLoginPlan {
 impl HarnessLoginReply {
     /// Check that this reply answers `request` with a valid plan.
     ///
+    /// Only `request_id` is compared with `request`. The host must still bind the plan's
+    /// namespace and executable to the selected instance.
+    ///
     /// # Errors
     ///
     /// Rejects unknown versions, a different correlation, an invalid plan and an oversized

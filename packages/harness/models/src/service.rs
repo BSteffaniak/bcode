@@ -196,6 +196,10 @@ impl HarnessRequestKind {
 }
 impl HarnessRequest {
     /// Validate size, compatibility, identity and internal ownership consistency.
+    ///
+    /// An observe request needs a `limit` from 1 to [`MAX_HARNESS_OBSERVATIONS`] and a
+    /// `wait_millis` of at most 30000. A `respond` answer is not checked against its
+    /// interaction; see [`crate::HarnessResponse::validate_for`].
     /// # Errors
     /// Rejects unknown versions, invalid shape/identity, wrong owners, stale generations and
     /// excessive payloads.
@@ -313,6 +317,8 @@ impl HarnessObservationPage {
 
 impl HarnessServiceResponse {
     /// Validate bounded data and compatibility independent of a pending request.
+    ///
+    /// The `admission` evidence of an auth status is not checked beyond its encoded size.
     /// # Errors
     /// Rejects unknown versions, invalid identities or shapes, inconsistent embedded evidence
     /// and excessive pages/payloads.
