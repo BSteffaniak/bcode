@@ -12,7 +12,7 @@ use bcode_harness_models::{
     HarnessPlacement, HarnessReceipt, HarnessResponse, HarnessResponseValue, HarnessSessionBinding,
     HarnessSubmission, HarnessTerminalDisposition,
 };
-use bcode_provider_auth_models::managed::{AuthCustodyMode, AuthReadiness};
+use bcode_provider_auth_models::managed::{AuthCustodyMode, AuthReadiness, ManagedAuthFailure};
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -1010,6 +1010,92 @@ fn native_device_login_returns_sensitive_auth_effect_and_correlated_completion()
 }
 
 #[test]
+fn a_refused_login_says_so_and_the_next_attempt_starts_fresh() {
+    let (temp, launch) = fixture();
+    let refuse = temp.path().join("refuse-login");
+    std::fs::write(&refuse, "").unwrap();
+    let binding = HarnessAuthBinding {
+        provider_id: "codex".into(),
+        profile: "native".into(),
+        credential_namespace: launch.codex_home.to_string_lossy().into_owned(),
+        custody: AuthCustodyMode::NativeManaged,
+    };
+    let mut auth = CodexAuth::open(&launch, binding).unwrap();
+    for flow in ["first", "second"] {
+        let step = auth.begin(flow, "browser").unwrap();
+        assert!(step.complete && step.interaction.is_none());
+        assert_eq!(
+            step.status.readiness,
+            AuthReadiness::Blocked {
+                failure: ManagedAuthFailure::Rejected
+            }
+        );
+        assert_eq!(auth.poll(flow).unwrap(), step);
+    }
+    std::fs::remove_file(refuse).unwrap();
+    let step = auth.begin("third", "browser").unwrap();
+    assert!(!step.complete && step.interaction.is_some());
+}
+
+/// A login whose outcome is lost ends with its app-server, which is replaced.
+#[test]
+fn a_lost_login_ends_and_the_next_attempt_starts_fresh() {
+    let lost = AuthReadiness::Blocked {
+        failure: ManagedAuthFailure::Uncertain,
+    };
+    for failure in ["exit-on-login", "malformed-login", "silent-login"] {
+        let (temp, mut launch) = fixture();
+        if failure == "silent-login" {
+            launch.timeout = Duration::from_secs(2);
+        }
+        let marker = temp.path().join(failure);
+        std::fs::write(&marker, "").unwrap();
+        let binding = HarnessAuthBinding {
+            provider_id: "codex".into(),
+            profile: "native".into(),
+            credential_namespace: launch.codex_home.to_string_lossy().into_owned(),
+            custody: AuthCustodyMode::NativeManaged,
+        };
+        let mut auth = CodexAuth::open(&launch, binding).unwrap();
+        let step = auth.begin("first", "browser").unwrap();
+        assert!(step.complete && step.interaction.is_none(), "{failure}");
+        assert_eq!(step.status.readiness, lost, "{failure}");
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(
+            auth.status().unwrap().readiness,
+            AuthReadiness::LoginRequired,
+            "{failure}"
+        );
+        assert_eq!(auth.poll("first").unwrap(), step, "{failure}");
+
+        // The app-server is lost while the user signs in.
+        std::fs::write(temp.path().join("pending-login"), "").unwrap();
+        let step = auth.begin("second", "browser").unwrap();
+        assert!(!step.complete && step.interaction.is_some(), "{failure}");
+        let pid = std::fs::read_to_string(temp.path().join("server.pid")).unwrap();
+        assert!(
+            std::process::Command::new("kill")
+                .arg(pid.trim())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let step = loop {
+            let step = auth.poll("second").unwrap();
+            if step.complete {
+                break step;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(step.status.readiness, lost, "{failure}");
+        let step = auth.begin("third", "browser").unwrap();
+        assert!(!step.complete && step.interaction.is_some(), "{failure}");
+    }
+}
+
+#[test]
 fn next_turn_is_admitted_only_after_the_previous_completion_is_observed() {
     let (temp, launch) = fixture();
     let mut session = CodexSession::open(&launch, binding(), false).unwrap();
@@ -1247,7 +1333,6 @@ fn blocked_writer_timeout_fences_later_delivery_and_drop_does_not_wait() {
 
 #[test]
 fn login_cancel_distinguishes_not_found_and_does_not_replay() {
-    use bcode_provider_auth_models::managed::ManagedAuthFailure;
     for not_found in [false, true] {
         let (temp, launch) = fixture();
         std::fs::write(temp.path().join("pending-login"), "").unwrap();

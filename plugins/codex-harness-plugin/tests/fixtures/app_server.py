@@ -70,6 +70,14 @@ for line in sys.stdin:
         if params["type"] == "apiKey":
             ready = True
             result(request, {"type": "apiKey"})
+        elif os.path.exists("exit-on-login"):
+            sys.exit(12)
+        elif os.path.exists("malformed-login"):
+            result(request, {"type": params["type"]})
+        elif os.path.exists("silent-login"):
+            pass
+        elif os.path.exists("refuse-login"):
+            emit({"id": request["id"], "error": {"code": -32600, "message": "sensitive login refusal"}})
         else:
             result(request, {"type": params["type"], "loginId": "native-login",
                              "authUrl": "https://fixture.invalid/sensitive", "verificationUrl": "https://fixture.invalid/device",

@@ -60,6 +60,9 @@ const LIVE_COALESCE: Duration = Duration::from_millis(10);
 const FIRST_TOKEN_IDLE_WINDOW: Duration = Duration::from_millis(80);
 /// Short in-memory TTL for read-only native version inspection per `(executable, namespace)`.
 const INSPECT_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Time allowed for each call of a sign-in. Shorter than the 30 seconds the host allows for a
+/// whole step, so that the host still learns how a sign-in that Codex does not answer ended.
+const AUTH_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Retained configure replies per owner (identical retries return the recorded outcome).
 const MAX_RETAINED_CONFIGURES: usize = 64;
 
@@ -1365,7 +1368,11 @@ impl PluginState {
             }
             // Never inherit the plugin process cwd.
             let cwd = configuration.auth_working_directory(instance);
-            let auth = CodexAuth::open(&launch(instance, cwd)?, instance.auth.clone())?;
+            let launch = Launch {
+                timeout: AUTH_CALL_TIMEOUT,
+                ..launch(instance, cwd)?
+            };
+            let auth = CodexAuth::open(&launch, instance.auth.clone())?;
             self.auth.insert(
                 instance.instance_id.clone(),
                 AuthOwner {

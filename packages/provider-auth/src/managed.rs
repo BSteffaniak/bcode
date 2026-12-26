@@ -332,7 +332,8 @@ impl ManagedAuthCoordinator {
     /// # Errors
     /// Rejects different native owners even when credentials share a namespace, other
     /// incompatible sharing, invalid identities, stale waiters, settled or uncertain or
-    /// cancelling flows, and exhausted allowances.
+    /// cancelling flows, and exhausted allowances. A flow that settled as blocked is replaced
+    /// instead when `waiter` is its only waiter.
     pub fn begin_or_join_owned(
         &mut self,
         namespace: AuthNamespace,
@@ -403,6 +404,7 @@ impl ManagedAuthCoordinator {
             return Err(CoordinationError::Invalid);
         }
         self.expire(now);
+        self.replace_failed(&namespace, &waiter);
         if let Some(flow) = self.flows.get_mut(&namespace) {
             if flow.custody != custody
                 || flow.method != method
@@ -481,6 +483,19 @@ impl ManagedAuthCoordinator {
                 state: None,
             }),
         })
+    }
+
+    /// Remove a flow that ended blocked, as [`Self::acknowledge_terminal`] would: `waiter`, which
+    /// begins anew, is the only one it still informs. Its handle stays invalid.
+    fn replace_failed(&mut self, namespace: &AuthNamespace, waiter: &AuthWaiter) {
+        if self.flows.get(namespace).is_some_and(|flow| {
+            flow.phase == ManagedFlowPhase::Settled
+                && matches!(flow.readiness, AuthReadiness::Blocked { .. })
+                && flow.preparation == AuthPreparationMode::NativeProtocol
+                && flow.waiters.iter().eq([waiter])
+        }) {
+            self.flows.remove(namespace);
+        }
     }
 
     /// Claim a prepared terminal interaction exactly once before returning its plan.
@@ -1761,6 +1776,50 @@ mod tests {
             .acknowledge_terminal(&handle, &waiter("owner"))
             .unwrap();
         assert!(registry.snapshot(&handle, &waiter("owner")).is_err());
+    }
+
+    #[test]
+    fn the_only_waiter_of_a_failed_flow_begins_anew_without_acknowledging_it() {
+        let now = Instant::now();
+        for failure in [ManagedAuthFailure::Rejected, ManagedAuthFailure::Uncertain] {
+            let mut registry = registry();
+            let failed = begin(&mut registry, "a", now);
+            begin(&mut registry, "b", now);
+            registry
+                .accept(
+                    &failed.command.unwrap().ticket,
+                    terminal(AuthReadiness::Blocked { failure }),
+                    now,
+                )
+                .unwrap();
+            let again = |registry: &mut ManagedAuthCoordinator, session: &str, method: &str| {
+                registry.begin_or_join(
+                    namespace(),
+                    AuthCustodyMode::NativeManaged,
+                    method.into(),
+                    waiter(session),
+                    now,
+                )
+            };
+            // The other session has not seen the outcome yet.
+            let handle = failed.snapshot.handle;
+            assert!(matches!(
+                again(&mut registry, "a", "native-login"),
+                Err(CoordinationError::Terminal)
+            ));
+            registry
+                .acknowledge_terminal(&handle, &waiter("a"))
+                .unwrap();
+            assert!(again(&mut registry, "a", "native-login").is_err());
+
+            let next = again(&mut registry, "b", "another-login").unwrap();
+            assert!(next.command.is_some());
+            assert_ne!(next.snapshot.handle, handle);
+            assert!(matches!(
+                registry.snapshot(&handle, &waiter("b")),
+                Err(CoordinationError::NotFound)
+            ));
+        }
     }
 
     #[test]

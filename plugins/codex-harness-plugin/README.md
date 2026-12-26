@@ -176,8 +176,10 @@ registered only with an explicit validated host assistance grant.
 ## Authentication
 
 Browser/device login uses supported public native RPC; URL/code are returned only through
-sensitive auth effects. Readiness is `Ready` for a signed-in account or a configuration that
-needs no OpenAI login. Scoped vault-key delivery requires effective
+sensitive auth effects. A login that Codex refuses to start ends at once as blocked (`rejected`).
+One whose app-server does not answer, answers unusably or is lost ends as blocked (`uncertain`)
+together with that app-server. After either, the next attempt starts a new login. Readiness is
+`Ready` for a signed-in account or a configuration that needs no OpenAI login. Scoped vault-key delivery requires effective
 `cli_auth_credentials_store=ephemeral` and explicit uncustomized OpenAI provider selection.
 Local readiness never means remote verification.
 

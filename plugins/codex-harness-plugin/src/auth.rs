@@ -1,4 +1,5 @@
 //! Native authentication on a dedicated app-server, in the same `CODEX_HOME` namespace.
+use crate::recovery::{REAP_WAIT, wait_reaped};
 use crate::transport::{AppServer, CodexError, Launch};
 use bcode_harness_models::{HarnessAuthBinding, HarnessAuthStep};
 use bcode_provider_auth_models::managed::{
@@ -7,6 +8,7 @@ use bcode_provider_auth_models::managed::{
 };
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 struct AuthFlow {
     login_id: String,
@@ -16,6 +18,7 @@ struct AuthFlow {
 
 /// Ephemeral native login coordinator, never persisted or replayed after daemon restart.
 pub struct CodexAuth {
+    launch: Launch,
     server: AppServer,
     binding: HarnessAuthBinding,
     flows: BTreeMap<String, AuthFlow>,
@@ -38,6 +41,18 @@ impl CodexAuth {
         {
             return Err(CodexError::Configuration);
         }
+        let (server, ephemeral_verified) = Self::connect(launch)?;
+        Ok(Self {
+            launch: launch.clone(),
+            server,
+            binding,
+            flows: BTreeMap::new(),
+            ephemeral_verified,
+        })
+    }
+
+    /// Start an app-server and report whether its credential storage is verified as ephemeral.
+    fn connect(launch: &Launch) -> Result<(AppServer, bool), CodexError> {
         let mut server = AppServer::spawn(launch)?;
         server.initialize(launch)?;
         let ephemeral_verified = if launch.ephemeral_credentials {
@@ -59,12 +74,39 @@ impl CodexAuth {
         } else {
             false
         };
-        Ok(Self {
-            server,
-            binding,
-            flows: BTreeMap::new(),
-            ephemeral_verified,
-        })
+        Ok((server, ephemeral_verified))
+    }
+
+    /// End the unfinished login of an app-server that is gone, and report whether it is gone.
+    ///
+    /// Codex runs a login inside its app-server, so once that process is reaped the login cannot
+    /// finish any more. What it did before is unknown, hence blocked as uncertain.
+    ///
+    /// # Errors
+    /// Uncertain while a closed app-server is not yet known to have ended.
+    fn settle_lost_server(&mut self) -> Result<bool, CodexError> {
+        let (_, closed) = self.server.health()?;
+        if !closed {
+            return Ok(false);
+        }
+        if !wait_reaped(&self.server.reap_flag(), Instant::now() + REAP_WAIT) {
+            return Err(CodexError::Uncertain);
+        }
+        let lost = self.status_value(AuthReadiness::Blocked {
+            failure: ManagedAuthFailure::Uncertain,
+        });
+        for flow in self.flows.values_mut() {
+            flow.terminal.get_or_insert_with(|| lost.clone());
+        }
+        Ok(true)
+    }
+
+    /// Replace an app-server that is gone, so that its end does not block what follows.
+    fn ensure_server(&mut self) -> Result<(), CodexError> {
+        if self.settle_lost_server()? {
+            (self.server, self.ephemeral_verified) = Self::connect(&self.launch)?;
+        }
+        Ok(())
     }
 
     /// Inspect local readiness; refresh is not remote verification.
@@ -72,6 +114,7 @@ impl CodexAuth {
     /// # Errors
     /// Returns normalized transport or protocol failures without native account details.
     pub fn status(&mut self) -> Result<ManagedAuthStatus, CodexError> {
+        self.ensure_server()?;
         let mut result = self
             .server
             .call("account/read", json!({"refreshToken":false}))?;
@@ -103,10 +146,13 @@ impl CodexAuth {
 
     /// Begin supported native browser/device login. Sensitive URL/code is returned only as an auth effect.
     ///
+    /// A login that Codex refuses to start is a complete step, blocked as rejected: nothing is
+    /// in progress, and another flow may begin. The same holds, blocked as uncertain, if no usable
+    /// reply arrives: the app-server is then ended, and the login with it.
+    ///
     /// # Errors
-    /// Rejects wrong custody, unsupported methods, duplicate flows or native failure. Also
-    /// fails while another flow is unfinished, or if the native login reply is malformed or
-    /// out of bounds.
+    /// Rejects wrong custody, unsupported methods, duplicate flows or an app-server that cannot
+    /// be started or ended. Also fails while another flow is unfinished.
     pub fn begin(&mut self, flow_id: &str, method: &str) -> Result<HarnessAuthStep, CodexError> {
         if self.binding.custody != AuthCustodyMode::NativeManaged {
             return Err(CodexError::Unsupported);
@@ -114,6 +160,7 @@ impl CodexAuth {
         if self.flows.contains_key(flow_id) {
             return Err(CodexError::Stale);
         }
+        self.ensure_server()?;
         if self.flows.values().any(|flow| flow.terminal.is_none()) {
             return Err(CodexError::Uncertain);
         }
@@ -133,6 +180,14 @@ impl CodexAuth {
                 terminal: None,
             },
         );
+        match self.start_login(flow_id, kind) {
+            Ok(step) => Ok(step),
+            Err(CodexError::Rejected) => self.settle_rejected(flow_id),
+            Err(_) => self.end_lost_login(flow_id),
+        }
+    }
+
+    fn start_login(&mut self, flow_id: &str, kind: &str) -> Result<HarnessAuthStep, CodexError> {
         let mut result = self
             .server
             .call("account/login/start", json!({"type":kind}))?;
@@ -172,9 +227,9 @@ impl CodexAuth {
     /// Poll readiness only; native browser/device completion is owned by Codex.
     ///
     /// # Errors
-    /// Unknown/restarted flows are rejected, never recreated. A flow whose start was never
-    /// acknowledged, or whose completion may be lost to an event gap or closed transport, is
-    /// uncertain.
+    /// Unknown/restarted flows are rejected, never recreated. A flow whose completion may be lost
+    /// to an event gap or closed transport ends, blocked as uncertain, once its app-server has
+    /// ended; until then it fails as uncertain.
     pub fn poll(&mut self, flow_id: &str) -> Result<HarnessAuthStep, CodexError> {
         let flow = self.flows.get(flow_id).ok_or(CodexError::Stale)?;
         if let Some(status) = &flow.terminal {
@@ -187,17 +242,18 @@ impl CodexAuth {
         }
         let login_id = flow.login_id.clone();
         if login_id.is_empty() {
-            return Err(CodexError::Uncertain);
+            return self.end_lost_login(flow_id);
         }
         if flow.completion.is_none() {
             let (events, gap, closed) = self.server.events(128)?;
-            if gap || closed {
-                return Err(CodexError::Uncertain);
-            }
-            if let Some(event) = events.iter().find(|event| {
+            let completed = events.iter().find(|event| {
                 event["method"] == "account/login/completed"
                     && event["params"]["loginId"].as_str() == Some(login_id.as_str())
-            }) {
+            });
+            if completed.is_none() && (gap || closed) {
+                return self.end_lost_login(flow_id);
+            }
+            if let Some(event) = completed {
                 // Retain terminal evidence before any fallible follow-up status RPC.
                 self.flows
                     .get_mut(flow_id)
@@ -216,14 +272,36 @@ impl CodexAuth {
         };
         // The correlated success is durable only for this live flow. Readiness reinspection
         // may fail, but must not erase this completion and wait for a second notification.
-        let status = if success {
-            self.status()
-                .unwrap_or_else(|_| self.status_value(AuthReadiness::Unknown))
-        } else {
-            self.status_value(AuthReadiness::Blocked {
-                failure: ManagedAuthFailure::Rejected,
-            })
-        };
+        if !success {
+            return self.settle_rejected(flow_id);
+        }
+        let status = self
+            .status()
+            .unwrap_or_else(|_| self.status_value(AuthReadiness::Unknown));
+        self.settle(flow_id, status)
+    }
+
+    /// End a login whose outcome can no longer be learned, by ending its app-server.
+    fn end_lost_login(&mut self, flow_id: &str) -> Result<HarnessAuthStep, CodexError> {
+        self.server.fence();
+        self.settle_lost_server()?;
+        self.poll(flow_id)
+    }
+
+    /// End a flow whose login Codex answered with a refusal.
+    fn settle_rejected(&mut self, flow_id: &str) -> Result<HarnessAuthStep, CodexError> {
+        let status = self.status_value(AuthReadiness::Blocked {
+            failure: ManagedAuthFailure::Rejected,
+        });
+        self.settle(flow_id, status)
+    }
+
+    /// Retain `status` as the terminal outcome of a flow and report it.
+    fn settle(
+        &mut self,
+        flow_id: &str,
+        status: ManagedAuthStatus,
+    ) -> Result<HarnessAuthStep, CodexError> {
         self.flows
             .get_mut(flow_id)
             .ok_or(CodexError::Stale)?
@@ -275,16 +353,7 @@ impl CodexAuth {
             }),
             _ => return Err(CodexError::Protocol),
         };
-        self.flows
-            .get_mut(flow_id)
-            .ok_or(CodexError::Stale)?
-            .terminal = Some(status.clone());
-        Ok(HarnessAuthStep {
-            flow_id: flow_id.to_owned(),
-            status,
-            interaction: None,
-            complete: true,
-        })
+        self.settle(flow_id, status)
     }
 
     /// Deliver a host-scoped vault key only after native ephemeral storage is verified.
@@ -301,6 +370,7 @@ impl CodexAuth {
         {
             return Err(CodexError::Configuration);
         }
+        self.ensure_server()?;
         self.server
             .call("account/login/start", json!({"type":"apiKey","apiKey":key}))?;
         self.status()
