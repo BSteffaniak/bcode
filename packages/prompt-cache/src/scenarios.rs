@@ -2,8 +2,8 @@
 //!
 //! The suite works against any [`BlockingModelProviderInvoker`]: an in-process adapter, a loaded
 //! native plugin, or a CLI plugin host. It sends only normalized [`bcode_model`] requests and
-//! judges only normalized usage and request-projection events, so it verifies the provider's
-//! caching behavior as Bcode observes it rather than any wire format.
+//! judges only normalized provider events (such as usage, request projections, and errors), so it
+//! verifies the provider's caching behavior as Bcode observes it rather than any wire format.
 
 use crate::analysis::{analyze_rounds, analyze_warm_repeat};
 use crate::expectations::{PromptCacheExpectationOverrides, expectations_from_claims};
@@ -33,7 +33,7 @@ use std::time::Duration;
 
 /// Stable scenario identifiers.
 pub mod scenario {
-    /// Cold request: points accounted, no drops, coherent usage.
+    /// Cold request: points accounted, no drops, coherent usage, no cached input.
     pub const COLD_REQUEST: &str = "cold_request";
     /// Identical repeat of the cold request reads from cache.
     pub const WARM_SAME_PREFIX: &str = "warm_same_prefix";
@@ -41,9 +41,10 @@ pub mod scenario {
     pub const GROWING_CONVERSATION: &str = "growing_conversation";
     /// Tool call / result continuation rounds keep hitting the cache.
     pub const TOOL_LOOP: &str = "tool_loop";
-    /// Every advertised TTL is accepted and echoed; unadvertised TTLs fail closed.
+    /// Every advertised TTL is accepted and not contradicted by reported cache writes;
+    /// unadvertised TTLs fail closed.
     pub const TTL_MATRIX: &str = "ttl_matrix";
-    /// `PromptCacheMode::Off` emits no points and claims no cached tokens.
+    /// `PromptCacheMode::Off` plans and emits no points, and explicit caches report no writes.
     pub const MODE_OFF: &str = "mode_off";
     /// Over-budget explicit points are dropped with accounting, not an error.
     pub const BUDGET_OVERFLOW: &str = "budget_overflow";
@@ -93,14 +94,16 @@ impl Default for PromptCacheScenarioOptions {
 /// Failure that prevents the scenario suite from producing a report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptCacheScenarioError {
-    /// A typed provider operation could not be invoked or decoded.
+    /// A typed provider operation could not be invoked or decoded, or discovery did not find the
+    /// model to test.
     Invocation {
         /// Scenario that was running.
         scenario: &'static str,
         /// Invoker error message.
         message: String,
     },
-    /// The provider emitted events that violate the provider contract.
+    /// The provider emitted events that violate the provider contract, or a turn that had to
+    /// complete ended in error or cancellation, or without a usage snapshot.
     Contract {
         /// Scenario that was running.
         scenario: &'static str,
@@ -146,7 +149,8 @@ impl std::error::Error for PromptCacheScenarioError {}
 /// # Errors
 ///
 /// Returns an error when discovery fails, a provider operation cannot be invoked, the provider
-/// violates the event contract, or a turn does not terminate within `turn_timeout`.
+/// violates the event contract, a turn that had to complete ends in error or cancellation or
+/// without a usage snapshot, or a turn does not terminate within `turn_timeout`.
 pub fn run_prompt_cache_scenarios<I>(
     invoker: &mut I,
     options: &PromptCacheScenarioOptions,

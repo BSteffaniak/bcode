@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 /// most this many points forward through the conversation.
 pub const MAX_CONVERSATION_CACHE_POINTS: usize = 3;
 
-/// Explicit cache-point budget assumed for one request when the model does not declare one.
+/// Explicit cache-point budget the planner assumes for every request.
 ///
 /// Anthropic-style explicit caches allow four breakpoints per request. The planner spends one on
 /// the system prompt and one on tool definitions when present, and gives the remainder to the
@@ -42,10 +42,13 @@ pub struct PromptCachePlanInput<'a> {
     pub cache: &'a ModelCacheInfo,
     /// Stable system prompt that precedes the conversation, when present.
     ///
-    /// Only its length matters to planning: together with the tool definitions it determines
-    /// whether the request prefix is long enough to be cacheable at all.
+    /// Its length, together with the tool definitions, determines whether the request prefix is
+    /// long enough to be cacheable at all. A prompt that is not blank also reserves one cache
+    /// point of the request budget.
     pub system_prompt: Option<&'a str>,
     /// Estimated tokens contributed by tool definitions ahead of the conversation.
+    ///
+    /// Any non-zero value reserves one cache point of the request budget.
     pub tool_definition_tokens: u64,
 }
 
@@ -126,11 +129,12 @@ pub fn plan_prompt_cache(
 
 /// Return message indices that should end with a conversation-prefix cache point.
 ///
-/// Candidates are completed user messages and completed tool results, excluding the mutable tail
-/// (the newest non-tool message, which changes every round). The newest candidates win so the
-/// rolling breakpoint advances through tool-loop history. A candidate is skipped when the
-/// estimated prefix through it is shorter than `min_prefix_tokens`, and at most `max_points`
-/// indices are returned.
+/// Candidates are user messages with non-blank text and tool messages with a tool result,
+/// excluding the mutable tail (the last message, unless it is a tool message). The newest
+/// candidates win so the rolling breakpoint advances through tool-loop history. A candidate is
+/// skipped when the estimated prefix through it is shorter than `min_prefix_tokens`, and at most
+/// `max_points` indices are returned, in ascending order. None are returned for fewer than
+/// [`MIN_MESSAGES_FOR_CONVERSATION_CACHE`] messages.
 #[must_use]
 pub fn conversation_cache_point_indices(
     messages: &[ModelMessage],
@@ -201,7 +205,7 @@ pub fn estimated_tool_definition_tokens(tools: &[bcode_model::ToolDefinition]) -
     })
 }
 
-/// Convenience set of TTLs to request: the longest supported TTL, if any.
+/// The TTL to request out of `supported`: the longest one, if any.
 #[must_use]
 pub fn preferred_ttl_seconds(supported: &BTreeSet<u64>) -> Option<u64> {
     supported.iter().next_back().copied()

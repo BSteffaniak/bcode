@@ -10,7 +10,8 @@
 //! * prefixes shorter than the configured minimum are never cached;
 //! * requests carrying more explicit points than the budget drop the oldest points and report
 //!   the drop through [`ProviderRequestProjection`];
-//! * TTLs outside the configured set are rejected with an `UnsupportedFeature` error;
+//! * [`PromptCacheSimulator::validate`] rejects TTLs outside the configured set with an
+//!   `UnsupportedFeature` error ([`PromptCacheSimulator::serve`] does not check them);
 //! * `PromptCacheMode::Off` disables reads and writes.
 //!
 //! Token counts come from a whitespace-token estimate of the serialized request so results are
@@ -90,8 +91,8 @@ impl PromptCacheSimulator {
     ///
     /// # Errors
     ///
-    /// Returns an `UnsupportedFeature` error when a requested TTL is outside the profile's set or
-    /// when explicit points are supplied to an automatic-prefix profile.
+    /// Returns an `UnsupportedFeature` error when, with caching enabled, a requested TTL is
+    /// outside the profile's set or explicit points are supplied to an automatic-prefix profile.
     pub fn validate(
         profile: &PromptCacheSimulatorProfile,
         request: &ModelTurnRequest,

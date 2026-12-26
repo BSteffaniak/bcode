@@ -54,7 +54,8 @@ pub fn measure_rounds(rounds: &[CacheRoundObservation]) -> BTreeMap<String, f64>
 
 /// Judge a sequence of rounds that all share one stable prefix.
 ///
-/// Round zero is the cold request; every later round is eligible for a cache read. Checks:
+/// Round zero is the cold request; every later round is eligible for a cache read. An empty
+/// sequence fails. Checks:
 ///
 /// * every round has a coherent input breakdown;
 /// * no explicit cache points were dropped (when reported);
@@ -155,6 +156,10 @@ pub fn analyze_rounds(
 }
 
 /// Judge a cold request followed by one warm repeat of the identical prefix.
+///
+/// Applies the checks of [`analyze_rounds`] to the pair, then also requires the warm read ratio
+/// to meet its threshold and, when the expectations say writes are reported, the cold request to
+/// report one.
 #[must_use]
 pub fn analyze_warm_repeat(
     cold: &CacheRoundObservation,
