@@ -316,8 +316,8 @@ unsupported or finds nothing, the outcome remains explicit uncertainty.
 to opt-in author extensions; existing synchronous extension behavior remains the
 default. B3 can capture/store the independent context while that method's call is
 live. `ProductExtensions::with_product_host_session(client)` attaches the same
-negotiated author capability. Host-side `product_host_session()` still fails closed
-unless B4 provides its real typed ledger override. No automatic opener, global
+negotiated author capability. Without it, `product_host_session()` returns the session
+`packages/plugin` binds to the selected component. No automatic opener, global
 resolver, pointer encoding, or expired-invocation fallback is installed.
 
 Runtime reservation authority remains B4's existing ledger, including conflicting
@@ -329,7 +329,7 @@ yet; an unrecovered ambiguous begin is never a request to replay effects.
 ## Boundary and migration limits
 
 Clap commands/matches and native TUI/controller/paint traits remain Rust-local.
-Only `StaticCliOutcome` and its product host action have gained serialization for
-the portable CLI owner; parser layouts do not enter the ABI. Existing product
+The portable CLI carries `bcode_command::cli::CliOutcome` and its `CliHostAction`, not
+`StaticCliOutcome`; parser layouts do not enter the ABI. Existing product
 contracts (providers, tools, auth, generation, interaction, composer and
 workspace grants) retain their payloads and authorization semantics.
