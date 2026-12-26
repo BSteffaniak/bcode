@@ -1313,7 +1313,8 @@ pub fn routeable_models(config: &BrouterConfig) -> Vec<RouteableModel> {
 ///   `allow_fallback_catalog` is enabled.
 /// * Virtual service tier and reasoning effort variants of the above.
 ///
-/// A configured model whose context window cannot be resolved gets `0`.
+/// A configured model whose context window cannot be resolved gets `0`. For any model,
+/// a price that cannot be resolved is `0` too, so cost estimates treat it as free.
 #[must_use]
 pub fn routeable_models_with_introspection(
     config: &BrouterConfig,
