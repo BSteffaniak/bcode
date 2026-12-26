@@ -47,14 +47,26 @@ fn model_unavailable(host_code: Option<&str>) -> String {
         Some("tool_capabilities_unavailable") => {
             "the capabilities of the admitted profile's model could not be determined; check that its provider is available"
         }
-        Some("model_unavailable" | "fixed_model_resolution_mismatch" | "provider_unavailable") => {
+        Some("model_unavailable" | "provider_unavailable") => {
+            "the model of the admitted profile could not be resolved; check that its provider is reachable and offers the model"
+        }
+        Some("fixed_model_resolution_mismatch") => {
             "the provider of the admitted profile does not offer its configured model"
+        }
+        Some("start_failed_no_retry") => {
+            "the provider of the admitted profile could not start the request; check that it is running and reachable"
+        }
+        Some("provider_stream_failed") => {
+            "the response of the admitted profile's provider broke off; check its connection"
+        }
+        Some("start_envelope_rejected") => {
+            "the model host rejected the request; its model_host declaration must allow a max_scope_seconds of at least 120, and the daemon must not be shutting down"
         }
         Some(code) if code == "auth_unavailable" || code.starts_with("custody_") => {
             "the credentials of the admitted profile are unavailable; sign in again or check its auth profile"
         }
         _ => {
-            "select an admitted executor supporting the requested mode; Detailed requires typed analysis and never falls back to Standard"
+            "the model host could not complete the request; check the admitted profile, its provider and the daemon log"
         }
     };
     format!("recap_model_unavailable: {cause}")
@@ -76,7 +88,7 @@ fn process(error: &ProcessError) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn unsupported_analysis_is_actionable_without_a_standard_fallback() {
+    fn an_unavailable_model_is_explained_by_the_known_host_code() {
         let message = |code| {
             super::engine(
                 bcode_recap::engine::EngineError::Composition(
@@ -88,12 +100,16 @@ mod tests {
             )
         };
         assert!(message(None).starts_with("recap_model_unavailable:"));
-        assert!(message(None).contains("never falls back to Standard"));
+        assert!(message(None).contains("could not complete the request"));
         for (code, cause) in [
             ("model_profile_incomplete", "model_id"),
             ("image_input_not_guaranteed", "image input"),
             ("structured_output_not_guaranteed", "JSON-schema"),
             ("custody_unavailable", "credentials"),
+            ("model_unavailable", "could not be resolved"),
+            ("start_failed_no_retry", "could not start"),
+            ("provider_stream_failed", "broke off"),
+            ("start_envelope_rejected", "max_scope_seconds"),
         ] {
             assert!(message(Some(code)).starts_with("recap_model_unavailable:"));
             assert!(message(Some(code)).contains(cause), "{code}");

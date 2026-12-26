@@ -38,6 +38,16 @@ impl HostExecutor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+    /// Release a turn whose outcome is settled. A failure here does not replace the reason why the
+    /// turn itself failed.
+    fn clean_up<E: wire::TypedServiceEndpoint>(&self, request: &E::Request) {
+        let refusal = self.refusal();
+        let _ = self.call::<E>(request);
+        *self
+            .refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = refusal;
+    }
     /// Call `E` over the bridge with its generated request frame.
     fn call<E: wire::TypedServiceEndpoint>(
         &self,
@@ -215,11 +225,10 @@ impl HostExecutor {
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         // Finish is explicit and never triggers retry of an uncertain model operation.
-        let _ = self.call::<client::CancelTurnEndpoint>(&client::CancelTurnRequest {
+        self.clean_up::<client::CancelTurnEndpoint>(&client::CancelTurnRequest {
             request: turn.clone(),
         });
-        let _ =
-            self.call::<client::FinishTurnEndpoint>(&client::FinishTurnRequest { request: turn });
+        self.clean_up::<client::FinishTurnEndpoint>(&client::FinishTurnRequest { request: turn });
         cancel.activity(bcode_recap::activity::Activity::Finished {
             id: call_id,
             succeeded: result.is_ok(),
@@ -380,6 +389,55 @@ mod tests {
             )
             .await;
         assert_eq!(result, Err(ModelError::Cancelled));
+    }
+
+    /// Host that starts a turn, fails it, and then cannot finish it.
+    #[derive(Debug)]
+    struct FailingHost;
+    impl bcode_plugin_sdk::ProductHostBridge for FailingHost {
+        fn request(
+            &self,
+            request: &ServiceBridgeRequest,
+        ) -> Result<ServiceBridgeResponse, bcode_plugin_sdk::ServiceBridgeError> {
+            let ServiceBridgeRequest::InvokeService(request) = request;
+            let failed = |code: &str| ToolInvocationServiceResolution::Failed {
+                code: code.into(),
+                message: String::new(),
+            };
+            let operation = request.operation.as_str();
+            let resolution = if operation == wire::contract::OP_START_STRUCTURED_TURN.as_str() {
+                ToolInvocationServiceResolution::Responded {
+                    payload: serde_json::json!({"turn_id": "turn"}),
+                }
+            } else if operation == wire::contract::OP_POLL_TURN_EVENTS.as_str() {
+                failed("start_failed_no_retry")
+            } else {
+                failed("cleanup_pending")
+            };
+            Ok(ServiceBridgeResponse::Service(resolution))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_clean_up_does_not_hide_why_the_turn_failed() {
+        let executor = HostExecutor {
+            bridge: ServiceBridge::from_owned(
+                std::sync::Arc::new(FailingHost),
+                ServiceCancellation::default(),
+            ),
+            invocation_id: "failing-test".into(),
+            cancellation: ServiceCancellation::default(),
+            refusal: std::sync::Mutex::default(),
+        };
+        let request = ModelRequest {
+            instructions: "policy".into(),
+            input_text: "{}".into(),
+            images: vec![],
+            max_response_bytes: 1024,
+        };
+        let result = executor.execute(request, &Cancellation::default()).await;
+        assert_eq!(result, Err(ModelError::Unavailable));
+        assert_eq!(executor.refusal().as_deref(), Some("start_failed_no_retry"));
     }
 
     #[test]
