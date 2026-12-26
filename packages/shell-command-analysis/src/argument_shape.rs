@@ -19,8 +19,8 @@ pub fn shape(pieces: &[WordPieceWithSource]) -> ShellArgumentShape {
 }
 
 /// The literal text before the first pattern or brace character of a word that expands only as
-/// a pattern. Every path it matches starts with that text, and so does the word itself, which
-/// stands when nothing matches.
+/// a pattern. Every path it matches starts with that text, up to letter case, and so does the
+/// word itself, which stands when nothing matches.
 fn pattern_prefix(pieces: &[WordPieceWithSource]) -> Option<String> {
     let mut prefix = String::new();
     let mut pattern = false;
