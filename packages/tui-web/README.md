@@ -30,7 +30,8 @@ These hashes detect corruption/mixing; they are not publisher authentication.
 The manifest is an asset inventory, not an asserted native-parity feature list.
 
 For a checkout-built executable with the web-renderer feature
-(`cargo xtask build --features web-renderer`), use:
+(`cargo xtask build --features static-bundled-plugins,web-renderer`; without
+`static-bundled-plugins` it has no model providers or tools), use:
 
 ```sh
 /path/to/bcode web --tui-assets /absolute/path/to/NEW_OUTPUT_DIRECTORY --session UUID
