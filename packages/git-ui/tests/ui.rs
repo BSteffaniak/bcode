@@ -3853,3 +3853,50 @@ fn rebasing_asks_what_to_do_with_merges() {
         assert!(harness.log().contains(&"upstream".to_owned()));
     }
 }
+
+/// Live state that only counts how often it is asked to scan everything.
+struct Asked(Arc<std::sync::atomic::AtomicUsize>);
+
+impl bcode_git_live::LiveSession for Asked {
+    fn request(&self, request: bcode_git_live::Request) {
+        if request == bcode_git_live::Request::Full {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn watching(&self) -> bool {
+        true
+    }
+}
+
+/// While live state says that something is not watched, the UI asks at intervals, and stops
+/// once everything is watched again.
+#[test]
+fn a_lost_watch_is_made_up_for_by_asking_at_intervals() {
+    use bcode_git_ui::app::Msg;
+    let mut harness = Harness::new(panel_repo);
+    let mut config = LoadedConfig::default();
+    config.ui.refresh.poll_seconds = 1;
+    harness.app = launch(harness.path(), config, None, harness.state.path());
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    harness.app.set_live_session(Box::new(Asked(asked.clone())));
+    harness.app.set_watching(true);
+    let mut tick_after_interval = |watching: Option<bool>| {
+        if let Some(watching) = watching {
+            harness.send(RuntimeEvent::Message(Msg::Live(Box::new(
+                bcode_git_live::LiveUpdate {
+                    watching,
+                    ..bcode_git_live::LiveUpdate::default()
+                },
+            ))));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+        let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+        harness.send(RuntimeEvent::Message(Msg::Tick));
+        asked.load(std::sync::atomic::Ordering::SeqCst) - before
+    };
+    assert_eq!(tick_after_interval(None), 0);
+    assert_eq!(tick_after_interval(Some(false)), 1);
+    assert_eq!(tick_after_interval(None), 1);
+    assert_eq!(tick_after_interval(Some(true)), 0);
+}

@@ -110,7 +110,7 @@ fn unreported(churn: bool) -> (usize, Option<PathBuf>, usize) {
                 source.watch(&target(other)).unwrap();
             }
             for other in &others {
-                source.unwatch(other);
+                source.unwatch(other).unwrap();
             }
         } else {
             std::thread::sleep(Duration::from_millis(10));
@@ -162,6 +162,33 @@ fn trees_let_go_leave_no_native_watchers_behind() {
         if let Err(error) = source.watch(&target(&root)) {
             panic!("round {round}: {error}");
         }
-        source.unwatch(&root);
+        source.unwatch(&root).unwrap();
     }
+}
+
+/// A tree watched through another's watch gets its own when the other is let go. When that
+/// cannot start, the source says so and can be asked to try again.
+#[test]
+fn a_tree_that_loses_its_cover_is_missing_until_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (outer, away) = (root.join("outer"), root.join("away"));
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    let (sender, events) = mpsc::channel();
+    let mut source = RecursiveSource::new(Arc::new(move |event| {
+        let _ = sender.send(event);
+    }))
+    .unwrap();
+    source.watch(&target(&outer)).unwrap();
+    source.watch(&target(&inner)).unwrap();
+
+    std::fs::rename(&inner, &away).unwrap();
+    assert!(source.unwatch(&outer).is_err());
+    assert!(source.restore().is_err());
+    std::fs::rename(&away, &inner).unwrap();
+    source.restore().unwrap();
+    let file = inner.join("file");
+    std::fs::write(&file, "").unwrap();
+    until_marker(&events, &inner, &file);
 }

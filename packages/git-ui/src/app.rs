@@ -2786,6 +2786,9 @@ impl App {
         if let Some(error) = live.errors.first() {
             self.toast(error.clone(), true);
         }
+        // A watch can be lost, and come back, at any time; without all of them the tick asks
+        // at intervals.
+        self.watching = live.watching;
         if let Some(health) = live.watch {
             if health.is_polling() {
                 self.toast(health.to_string(), true);

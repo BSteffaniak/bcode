@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,11 @@ const QUIET: Duration = Duration::from_millis(15);
 /// Longest a change waits while events keep arriving.
 const LATEST: Duration = Duration::from_millis(100);
 
+/// First wait before watches that could not start are tried again; it doubles each time.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+/// Longest wait between such tries.
+const RETRY_LONGEST: Duration = Duration::from_secs(60);
+
 /// Receives a subscriber's updates, from the hub's thread.
 pub type UpdateSink = Arc<dyn Fn(LiveUpdate) + Send + Sync>;
 
@@ -30,10 +35,9 @@ pub trait LiveSession: Send {
     /// Ask for work beyond reacting to changes.
     fn request(&self, request: Request);
 
-    /// Whether the watcher started (otherwise only requests bring updates).
-    ///
-    /// Stays `true` when it then cannot watch the worktree, which [`LiveUpdate::errors`]
-    /// reports.
+    /// Whether every change is watched now (otherwise only requests are sure to bring
+    /// updates). Watches can be lost and come back; an update with the new
+    /// [`LiveUpdate::watching`] tells of each change.
     fn watching(&self) -> bool;
 }
 
@@ -53,7 +57,7 @@ enum Input {
 /// then gets what changed for it. Dropping the hub stops it.
 pub struct Hub {
     inputs: mpsc::Sender<Input>,
-    watching: bool,
+    watching: Arc<AtomicBool>,
     next: AtomicU64,
 }
 
@@ -93,11 +97,12 @@ impl Hub {
             .map_err(|error| errors.push(error.to_string()))
             .ok()
         });
-        let watching = source.is_some();
+        let watching = Arc::new(AtomicBool::new(source.is_some()));
         let engine = Engine::new(repo, scanner);
+        let shared = watching.clone();
         let spawned = std::thread::Builder::new()
             .name("bcode-git-live".into())
-            .spawn(move || Loop::new(engine, source, errors, retain).run(&receiver));
+            .spawn(move || Loop::new(engine, source, shared, errors, retain).run(&receiver));
         drop(spawned);
         Self {
             inputs,
@@ -106,10 +111,10 @@ impl Hub {
         }
     }
 
-    /// Whether the watcher started (see [`LiveSession::watching`]).
+    /// Whether every change is watched now (see [`LiveSession::watching`]).
     #[must_use]
-    pub const fn watching(&self) -> bool {
-        self.watching
+    pub fn watching(&self) -> bool {
+        self.watching.load(Ordering::Acquire)
     }
 
     /// Serve a client whose own worktree is `repo`, wanting `config`, reporting to `sink`.
@@ -146,13 +151,26 @@ struct Client {
     repo: Repository,
     subscriber: Subscriber,
     sink: UpdateSink,
-    /// Has not been told anything yet.
-    new: bool,
+    /// [`LiveUpdate::watching`] as last told; `None` before it was told anything.
+    told_watching: Option<bool>,
+}
+
+/// Some watches are missing, and when they are tried again.
+struct Retry {
+    at: Instant,
+    /// Wait after the next failure.
+    wait: Duration,
+    /// Clients were told why.
+    told: bool,
 }
 
 struct Loop {
     engine: Engine,
     source: Option<Box<dyn ChangeSource>>,
+    /// Whether every change is watched, for [`Hub::watching`].
+    watching: Arc<AtomicBool>,
+    /// Set while the source cannot watch everything.
+    retry: Option<Retry>,
     clients: BTreeMap<u64, Client>,
     errors: Vec<String>,
     /// How long departed subscribers' interests are kept.
@@ -164,6 +182,8 @@ struct Loop {
 #[derive(Default)]
 struct Round {
     pending: Pending,
+    /// Locations whose watch was lost.
+    lost: Vec<std::path::PathBuf>,
     interests: bool,
 }
 
@@ -171,12 +191,15 @@ impl Loop {
     fn new(
         engine: Engine,
         source: Option<Box<dyn ChangeSource>>,
+        watching: Arc<AtomicBool>,
         errors: Vec<String>,
         retain: Duration,
     ) -> Self {
         Self {
             engine,
             source,
+            watching,
+            retry: None,
             clients: BTreeMap::new(),
             errors,
             retain,
@@ -190,6 +213,7 @@ impl Loop {
                 .retained
                 .values()
                 .map(|(_, until)| *until)
+                .chain(self.retry.as_ref().map(|retry| retry.at))
                 .chain(self.engine.retry_at())
                 .min();
             let first = match expiry {
@@ -216,8 +240,9 @@ impl Loop {
             let before = self.retained.len();
             self.retained.retain(|_, (_, until)| *until > now);
             round.interests |= self.retained.len() != before;
+            let restored = self.retry_watches(now, &mut round.pending);
             let due = self.engine.retry_at().is_some_and(|at| at <= now);
-            if !woken && !round.interests && !due {
+            if !woken && !round.interests && !restored && !due {
                 continue;
             }
             let started = Instant::now();
@@ -240,6 +265,43 @@ impl Loop {
         }
     }
 
+    /// Remember that something is not watched, for clients to know and to try again; `told`
+    /// when clients are told why.
+    fn lost_watch(&mut self, told: bool) {
+        self.watching.store(false, Ordering::Release);
+        let retry = self.retry.get_or_insert_with(|| Retry {
+            at: Instant::now() + RETRY_FIRST,
+            wait: RETRY_FIRST * 2,
+            told,
+        });
+        retry.told |= told;
+    }
+
+    /// Try missing watches again when that is due. Once none is missing, everything is
+    /// checked again, since changes went unseen meanwhile. Whether there is anything to do or
+    /// to tell.
+    fn retry_watches(&mut self, now: Instant, pending: &mut Pending) -> bool {
+        let (Some(retry), Some(source)) = (&mut self.retry, &mut self.source) else {
+            return false;
+        };
+        if retry.at > now {
+            return false;
+        }
+        if let Err(error) = source.restore() {
+            retry.at = Instant::now() + retry.wait;
+            retry.wait = (retry.wait * 2).min(RETRY_LONGEST);
+            let told = std::mem::replace(&mut retry.told, true);
+            if !told {
+                self.errors.push(error.to_string());
+            }
+            return !told;
+        }
+        self.retry = None;
+        self.watching.store(true, Ordering::Release);
+        self.engine.rescan(None, pending);
+        true
+    }
+
     /// Add one input to `round`; `false` to stop.
     fn take(&mut self, round: &mut Round, input: Input) -> bool {
         match input {
@@ -253,7 +315,14 @@ impl Loop {
             Input::Source(SourceEvent::Rescan(path)) => {
                 self.engine.rescan(path.as_deref(), &mut round.pending);
             }
-            Input::Source(SourceEvent::Degraded(message)) => self.errors.push(message),
+            Input::Source(SourceEvent::Degraded(message)) => {
+                self.errors.push(message);
+                self.lost_watch(true);
+            }
+            Input::Source(SourceEvent::Lost(path)) => {
+                Engine::lost(&mut round.pending);
+                round.lost.push(path);
+            }
             Input::Source(SourceEvent::Health(health)) => self.engine.note_health(health),
             Input::Subscribe(id, repo, config, sink) => {
                 let root = Engine::root_of(&repo);
@@ -265,7 +334,7 @@ impl Loop {
                         repo,
                         subscriber,
                         sink,
-                        new: true,
+                        told_watching: None,
                     },
                 );
                 round.interests = true;
@@ -335,32 +404,39 @@ impl Loop {
         // Watch newly kept worktrees before scanning them, so no change slips between.
         self.engine.prepare(&mut round.pending);
         self.register();
+        // A worktree that was removed is not wanted any more.
+        if round.lost.iter().any(|path| self.engine.watches(path)) {
+            self.lost_watch(false);
+        }
         let mut applied = self.engine.apply(round.pending);
         self.register();
-        applied
-            .errors
-            .extend(self.errors.drain(..).map(|message| (None, message)));
-        self.report(&applied);
+        self.report(&mut applied);
         self.track();
         // Clients have their own worktrees; the others' totals follow.
         if self.engine.owes_scans() {
             self.engine.prepare_owed();
             self.register();
-            let applied = self.engine.scan_owed();
-            self.report(&applied);
+            let mut applied = self.engine.scan_owed();
+            self.report(&mut applied);
             self.track();
         }
     }
 
-    /// Tell each client what changed for it in the round that produced `applied`.
-    fn report(&mut self, applied: &Applied) {
+    /// Tell each client what changed for it in the round that produced `applied`, and what
+    /// failed since the last report.
+    fn report(&mut self, applied: &mut Applied) {
+        applied
+            .errors
+            .extend(self.errors.drain(..).map(|message| (None, message)));
+        let watching = self.watching.load(Ordering::Acquire);
         if let Some(source) = &self.source {
             self.engine.note_watching(source.counters());
         }
         for client in self.clients.values_mut() {
-            let update = client.subscriber.report(&self.engine, applied);
-            if client.new || !update.is_empty() {
-                client.new = false;
+            let mut update = client.subscriber.report(&self.engine, applied);
+            update.watching = watching;
+            if client.told_watching != Some(watching) || !update.is_empty() {
+                client.told_watching = Some(watching);
                 (client.sink)(update);
             }
         }
@@ -377,7 +453,7 @@ impl Loop {
             source.track(&root, &tracked);
         }
         if !errors.is_empty() {
-            self.report(&Applied {
+            self.report(&mut Applied {
                 errors: errors.into_iter().map(|message| (None, message)).collect(),
                 ..Applied::default()
             });
@@ -390,15 +466,19 @@ impl Loop {
         let Some(source) = self.source.as_mut() else {
             return;
         };
+        let mut lost = false;
         for change in changes {
-            match change {
-                WatchChange::Watch(target) => {
-                    if let Err(error) = source.watch(&target) {
-                        self.errors.push(error.to_string());
-                    }
-                }
+            let result = match change {
+                WatchChange::Watch(target) => source.watch(&target),
                 WatchChange::Unwatch(path) => source.unwatch(&path),
+            };
+            if let Err(error) = result {
+                self.errors.push(error.to_string());
+                lost = true;
             }
+        }
+        if lost {
+            self.lost_watch(true);
         }
     }
 }
