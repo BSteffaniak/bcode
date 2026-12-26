@@ -2,9 +2,10 @@
 //!
 //! Serves `filesystem-paths/v1` (`bcode_filesystem_models::contract`), declared in BPDL.
 //! Authorization is NOT part of the caller's payload: the invocation-bound host
-//! bridge must implement `workspace-access/v1` `authorize`.
+//! bridge must implement `workspace-access/v1` `authorize`, `authorize-resource` and
+//! `authorize-external-resource`.
 //! It must verify the invocation identity, derive canonical workspace context,
-//! evaluate canonical enumeration/read policy facts, and return `SearchPathsGrant`
+//! evaluate canonical enumeration/read policy facts, and return grants
 //! only after authorization. Unsupported/denied/missing bridges fail closed.
 //! Only separately authorized, bounded ignore/Git metadata reads are performed.
 //! No content is returned or attached. Unsupported ignore syntax fails closed.
