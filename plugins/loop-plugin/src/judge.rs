@@ -84,13 +84,13 @@ pub struct Verdict {
     /// A short summary.
     #[serde(default)]
     pub summary: String,
-    /// The handoff to the next iteration.
+    /// The handoff to the next iteration; without one the iteration counts as progress.
     #[serde(default)]
     pub feedback: Option<Feedback>,
     /// Who blocks the loop from outside, if anyone.
     #[serde(default)]
     pub external_blocker: Blocker,
-    /// Goal checkpoints, when the loop tracks them.
+    /// Goal checkpoints, when the loop tracks them; `None` keeps the previous ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<Vec<Checkpoint>>,
 }
@@ -122,7 +122,7 @@ pub struct JudgementPolicy {
     /// environment credentials.
     #[serde(default)]
     pub auth_profile: Option<String>,
-    /// The completion probability the model must reach.
+    /// The completion probability the model must reach, in percent, clamped to 1 to 100.
     #[serde(default)]
     pub threshold_percent: Option<u8>,
     /// What an unavailable judgement means.
@@ -137,10 +137,11 @@ pub struct JudgeInput {
     pub stop_condition: String,
     /// The iteration, from 0.
     pub iteration: u32,
-    /// The iteration allowance.
+    /// The iteration allowance, [`DEFAULT_MAX_ITERATIONS`] when `None`; 0 counts as 1.
     #[serde(default)]
     pub max_iterations: Option<u32>,
-    /// Consecutive iterations without progress before stopping.
+    /// Consecutive iterations without progress before stopping, [`DEFAULT_MAX_STALLED`] when
+    /// `None`; 0 counts as 1.
     #[serde(default)]
     pub max_stalled: Option<u32>,
     /// The evaluator's answer.
@@ -213,7 +214,7 @@ pub struct JudgeOutput {
 /// What the judgement model said, as far as the judge needs it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModelJudgement {
-    /// The model's completion probability.
+    /// The model's completion probability, from 0 to 1.
     Probability(f64),
     /// The model could not answer.
     Unavailable,

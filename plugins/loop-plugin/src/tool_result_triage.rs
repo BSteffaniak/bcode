@@ -60,7 +60,7 @@ const fn no_advice(trigger: Option<TriggerDisposition>) -> TriageResponse {
 ///
 /// # Errors
 /// Returns `invalid_request` for an unsupported or oversized request, or a blank invocation ID
-/// or tool name.
+/// or tool name. Those two are limited to 256 bytes each, the excerpt to [`MAX_EXCERPT_BYTES`].
 pub fn respond(
     context: &NativeServiceContext,
     input: &TriageRequest,

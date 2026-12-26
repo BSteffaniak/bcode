@@ -198,7 +198,8 @@ impl<A: PluginApplication> Workflows<A> {
         .await
     }
 
-    /// Wait for a run's commits after `after_seq`.
+    /// Wait up to five seconds for a run's commits after `after_seq`; the response has no
+    /// snapshot when none arrived. `None` answers at once with the current snapshot.
     ///
     /// # Errors
     ///
@@ -270,8 +271,10 @@ impl<A: PluginApplication> Workflows<A> {
     }
 
     /// Start the run that continues the finished `template` run `run`, granting
-    /// `max_iterations`. It acts with `launch`'s model selection, and works in `launch`'s
-    /// workspace when `run` recorded no directory.
+    /// `max_iterations` (the template's default when `None`). It acts with `launch`'s model
+    /// selection, and works in `launch`'s workspace when `run` recorded no directory; the rest
+    /// of `launch` is ignored. Continuing `run` again returns the run that already continues it,
+    /// whatever the new arguments.
     ///
     /// # Errors
     ///
@@ -329,7 +332,7 @@ impl<A: PluginApplication> Workflows<A> {
 /// What starting a loop or goal needs besides its parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Launch {
-    /// The workspace the run works in.
+    /// The workspace the run works in; the service refuses a relative path.
     pub workspace: Option<PathBuf>,
     /// The session the run belongs to.
     pub session: Option<String>,
@@ -365,7 +368,7 @@ impl From<Option<bcode_command::CallerExecution>> for LaunchExecution {
 
 impl LaunchExecution {
     /// This process's own model selection, offering on an interactive terminal to save an
-    /// environment-variable credential to the vault first.
+    /// environment-variable credential to the vault first and switch the model selection to it.
     #[must_use]
     pub fn current() -> Self {
         match bcode_client::execution_recipe::current_offering_to_save() {
@@ -432,7 +435,8 @@ pub enum PreApproval {
 }
 
 impl PreApproval {
-    /// The choice `--pre-approve` values and `--pre-approve-listed` make.
+    /// The choice `--pre-approve` values (comma-separated tool names) and `--pre-approve-listed`
+    /// make; any named tool overrides `listed`.
     #[must_use]
     pub fn from_flags<S: AsRef<str>>(named: &[S], listed: bool) -> Self {
         let named = bcode_workflow_plugin_models::approvals::parse_tool_list(named);

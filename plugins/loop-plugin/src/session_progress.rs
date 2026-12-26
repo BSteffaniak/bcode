@@ -221,7 +221,9 @@ fn apply_optional(input: &ProgressRequest, response: OptionalResponse) -> Progre
 ///
 /// # Errors
 /// Returns `invalid_request` for an unsupported or oversized request, one with blank text or a
-/// zero sequence, or one whose observations are not in increasing sequence order.
+/// zero sequence, or one whose observations are not in increasing sequence order. Besides
+/// [`MAX_INPUT_BYTES`] and [`MAX_OBSERVATIONS`], text is limited in bytes: 4096 for the
+/// objective, 1024 for a summary, 256 for the session ID and an action, 128 for a key.
 pub fn respond(
     context: &NativeServiceContext,
     input: &ProgressRequest,

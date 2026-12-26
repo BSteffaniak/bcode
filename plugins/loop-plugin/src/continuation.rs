@@ -163,6 +163,9 @@ fn carry_goal(
 /// Why `snapshot` cannot be continued, or the start request of the run that continues it,
 /// granting `max_iterations` iterations (the template's default when `None`).
 ///
+/// The request carries no model selection or pre-approved tools. Its idempotency key makes a
+/// second start for the same run return the first continuation.
+///
 /// # Errors
 ///
 /// * The run is not a loop or goal run, is still active, already reached its objective, has
