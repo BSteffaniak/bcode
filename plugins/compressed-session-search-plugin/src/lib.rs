@@ -6,6 +6,9 @@
 //! `index_milestones` setting is off, session milestones.
 //!
 //! The provider accepts only portable projected records. It never opens canonical session storage.
+//!
+//! Purge and rebuild delete the whole `storage_root` directory. This includes files the provider did
+//! not write.
 
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
