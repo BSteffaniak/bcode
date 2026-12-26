@@ -556,7 +556,19 @@ mod tests {
         let result = plugin.model_list(&request).await;
         assert_ne!(result.models, []);
         for model in result.models {
-            assert_eq!(model.cache, bcode_model::ModelCacheInfo::default());
+            // Only the replay of reasoning that the catalog documents is declared.
+            let capabilities = if model.model_id == "gemini-4-argon" {
+                Vec::new()
+            } else {
+                vec![bcode_model::ModelCacheCapability::ProviderState]
+            };
+            assert_eq!(
+                model.cache,
+                bcode_model::ModelCacheInfo {
+                    capabilities,
+                    ..bcode_model::ModelCacheInfo::default()
+                }
+            );
         }
         let bcode_model::ModelCatalogPolicy::ExpandSupported {
             provider_id,

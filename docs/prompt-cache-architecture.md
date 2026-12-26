@@ -224,6 +224,11 @@ Retained items are bounded per conversation (`MAX_RETAINED_REASONING_ITEMS`,
 bound at once, so the resulting prefix break happens rarely instead of on every later response.
 The state remains provider-private: the host stores and returns it without interpreting it.
 
+The host keeps one opaque state per session, provider plugin, model, account and context format.
+A change of system prompt, tools or parameters such as the effort keeps it, because the messages it
+belongs to stay as well. The response that `previous_response_id` continues is stored separately,
+under a key that includes those three. Compaction discards both.
+
 ## Claude thinking replay on Bedrock
 
 Claude expects the thinking of a response that called tools back together with the tool results,

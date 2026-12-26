@@ -3268,6 +3268,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tokio",
 ]
 
@@ -3882,6 +3883,7 @@ dependencies = [
  "bcode_model_catalog",
  "bcode_model_catalog_models",
  "bcode_model_provider_runtime",
+ "bcode_openai_compatible_provider_plugin",
  "bcode_page_models",
  "bcode_pi_session_import_plugin",
  "bcode_plugin",

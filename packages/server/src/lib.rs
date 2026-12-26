@@ -1128,6 +1128,9 @@ struct ModelRequestAttempt {
     pricing_target: Option<Box<bcode_session_models::SessionPricingTarget>>,
     catalog_api_surface: Option<bcode_model::ModelApiSurface>,
     reuse_key: Option<String>,
+    /// Where the provider's opaque state is kept, if the request may reuse any.
+    provider_state_key: Option<String>,
+    /// Canonical messages in the request, without request-only context.
     request_message_count: usize,
     /// Exact canonical event boundary captured while this request was projected.
     context_through_sequence: u64,
@@ -1346,10 +1349,39 @@ struct ProviderStateKey {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ProviderContinuationState {
     provider_response_id: String,
-    reusable_message_count: usize,
+    /// Canonical messages in the request this response answered, without request-only context.
+    /// The response's own output follows them in later projections.
+    request_message_count: usize,
+    /// Every tool call the response holds, including calls that never ran. A request that
+    /// continues the response must answer all of them.
+    tool_call_ids: BTreeSet<String>,
     updated_sequence: u64,
     #[serde(default)]
     rebase_on_next_projection: bool,
+}
+
+/// What continuing a stored response needs to know about one canonical message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanonicalMessage {
+    role: MessageRole,
+    /// Calls this message answers with a structured result.
+    answered_calls: Vec<String>,
+}
+
+impl From<&ModelMessage> for CanonicalMessage {
+    fn from(message: &ModelMessage) -> Self {
+        Self {
+            role: message.role,
+            answered_calls: message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { result } => Some(result.call_id.clone()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1396,29 +1428,51 @@ impl ProviderStateStore {
         self.save();
     }
 
+    /// The stored response to continue, if any, and the first canonical message it does not cover.
+    ///
+    /// `messages` are the canonical messages of the projection, in order. There is nothing to
+    /// continue when no tool result or user message followed the stored response. The response is
+    /// not continued either while one of its calls has no structured result after it: the
+    /// provider refuses such a request, and would refuse every later one.
     fn continuation_for_projection(
         &mut self,
         reuse_key: &str,
-        message_count: usize,
-    ) -> Option<ProviderContinuationState> {
-        let mut rebased = false;
-        let continuation = self
-            .records
-            .get_mut(reuse_key)
-            .and_then(|record| record.continuation.as_mut())
-            .and_then(|continuation| {
-                if continuation.rebase_on_next_projection {
-                    continuation.reusable_message_count = message_count;
-                    continuation.updated_sequence = message_count.try_into().unwrap_or(u64::MAX);
-                    continuation.rebase_on_next_projection = false;
-                    rebased = true;
-                }
-                (continuation.reusable_message_count <= message_count).then(|| continuation.clone())
-            });
+        messages: &[CanonicalMessage],
+    ) -> Option<(String, usize)> {
+        let continuation = self.records.get_mut(reuse_key)?.continuation.as_mut()?;
+        let rebased = continuation.rebase_on_next_projection;
+        if rebased {
+            // The replacement projection renumbered history, and the response's output is last.
+            let output = messages
+                .iter()
+                .rposition(|message| message.role == MessageRole::Assistant)?;
+            continuation.request_message_count = output;
+            continuation.updated_sequence = output.try_into().unwrap_or(u64::MAX);
+            continuation.rebase_on_next_projection = false;
+        }
+        let continuation = continuation.clone();
         if rebased {
             self.save();
         }
-        continuation
+        let following = messages.get(continuation.request_message_count..)?;
+        let new = following
+            .iter()
+            .position(|message| matches!(message.role, MessageRole::User | MessageRole::Tool))?;
+        let answered = following[new..]
+            .iter()
+            .flat_map(|message| &message.answered_calls)
+            .collect::<BTreeSet<_>>();
+        if !continuation
+            .tool_call_ids
+            .iter()
+            .all(|call| answered.contains(call))
+        {
+            return None;
+        }
+        Some((
+            continuation.provider_response_id,
+            continuation.request_message_count.saturating_add(new),
+        ))
     }
 
     fn save(&self) {
@@ -21227,7 +21281,17 @@ async fn run_model_turn_round(
             .and_then(|json| serde_json::from_str(json).ok()),
         catalog_api_surface: catalog_identity.and_then(|identity| identity.api_surface),
         reuse_key: request.conversation_reuse.key.clone(),
-        request_message_count: request.messages.len(),
+        provider_state_key: request.conversation_reuse.key.as_ref().and_then(|_| {
+            request
+                .metadata
+                .get(PROVIDER_STATE_KEY_METADATA_KEY)
+                .cloned()
+        }),
+        request_message_count: request
+            .metadata
+            .get(CANONICAL_MESSAGE_COUNT_METADATA_KEY)
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(request.messages.len()),
         context_through_sequence: context_projection.context_through_sequence,
         portable_context: canonical_portable_context(
             state,
@@ -21467,12 +21531,18 @@ async fn run_model_turn_round(
         false
     };
     if round_succeeded && let Some(response_id) = outcome.pending_provider_response_id.take() {
-        update_provider_metadata_state(
+        let tool_call_ids = outcome
+            .pending_tool_calls
+            .iter()
+            .map(|call| &call.id)
+            .chain(&outcome.incomplete_tool_calls)
+            .cloned()
+            .collect();
+        store_provider_continuation(
             state,
             session_id,
-            "provider_response_id",
             response_id,
-            Some(request.messages.len().saturating_add(1)),
+            tool_call_ids,
             managed_compaction_persisted,
         )
         .await;
@@ -23637,7 +23707,7 @@ async fn handle_provider_metadata_event(
     if key == "provider_response_id" {
         outcome.pending_provider_response_id = Some(value);
     } else {
-        update_provider_metadata_state(state, session_id, &key, value, None, false).await;
+        update_provider_metadata_state(state, session_id, &key, &value).await;
     }
 }
 
@@ -24072,49 +24142,50 @@ async fn update_provider_metadata_state(
     state: &ServerState,
     session_id: SessionId,
     key: &str,
-    value: String,
-    reusable_message_count: Option<usize>,
-    rebase_on_next_projection: bool,
+    value: &str,
 ) {
-    let reuse_key = state
+    if key != "provider_state" {
+        return;
+    }
+    let Some(state_key) = state
         .active_model_turn_snapshot(session_id)
         .await
-        .and_then(|turn| turn.reuse_key);
-    let Some(reuse_key) = reuse_key else {
+        .and_then(|turn| turn.provider_state_key)
+    else {
         return;
     };
-
-    if key == "provider_state" {
-        let Ok(provider_state_value) = serde_json::from_str::<serde_json::Value>(&value) else {
-            return;
-        };
-        let mut provider_state = state.provider_state.lock().await;
-        let record = provider_state.records.entry(reuse_key).or_default();
-        record.session_id = Some(session_id);
-        record.provider_state = Some(provider_state_value);
-        provider_state.save();
-        drop(provider_state);
+    let Ok(provider_state_value) = serde_json::from_str::<serde_json::Value>(value) else {
         return;
-    }
-
-    if key != "provider_response_id" {
-        return;
-    }
-    let reusable_message_count = match reusable_message_count {
-        Some(message_count) => message_count,
-        None => state
-            .active_model_turn_snapshot(session_id)
-            .await
-            .map_or(0, |turn| turn.request_message_count.saturating_add(1)),
     };
+    let mut provider_state = state.provider_state.lock().await;
+    let record = provider_state.records.entry(state_key).or_default();
+    record.session_id = Some(session_id);
+    record.provider_state = Some(provider_state_value);
+    provider_state.save();
+}
 
+/// Remember the response a later request of this conversation may continue.
+async fn store_provider_continuation(
+    state: &ServerState,
+    session_id: SessionId,
+    provider_response_id: String,
+    tool_call_ids: BTreeSet<String>,
+    rebase_on_next_projection: bool,
+) {
+    let Some(turn) = state.active_model_turn_snapshot(session_id).await else {
+        return;
+    };
+    let Some(reuse_key) = turn.reuse_key else {
+        return;
+    };
     let mut provider_state = state.provider_state.lock().await;
     let record = provider_state.records.entry(reuse_key).or_default();
     record.session_id = Some(session_id);
     record.continuation = Some(ProviderContinuationState {
-        provider_response_id: value,
-        reusable_message_count,
-        updated_sequence: reusable_message_count.try_into().unwrap_or(u64::MAX),
+        provider_response_id,
+        request_message_count: turn.request_message_count,
+        tool_call_ids,
+        updated_sequence: turn.request_message_count.try_into().unwrap_or(u64::MAX),
         rebase_on_next_projection,
     });
     provider_state.save();
@@ -25355,6 +25426,9 @@ struct PreparedModelRequest {
     structured_output_execution: Option<bcode_model::CapabilityExecution>,
 }
 
+/// Request metadata naming how many messages are canonical, without request-only context.
+const CANONICAL_MESSAGE_COUNT_METADATA_KEY: &str = "bcode_canonical_message_count";
+
 #[derive(Clone)]
 struct StaticModelTurnContext {
     /// Exact request owner retained from preparation, never discovered from a later current turn.
@@ -26224,6 +26298,13 @@ async fn assemble_model_turn_request(
         metric_labels.clone(),
     );
     let request_only_start = messages.len();
+    // Turn-static context ends the converted projection but is request-only as well.
+    let canonical_messages = messages
+        [..request_only_start.saturating_sub(static_context.system_messages.len())]
+        .iter()
+        .map(CanonicalMessage::from)
+        .collect::<Vec<_>>();
+    let mut supplemental_evidence = 0..0;
     let mut incorporated_lineage = context_lineage::Incorporated::default();
     if projection_only {
         messages.extend(context_compaction_request_budget::request_only());
@@ -26295,6 +26376,7 @@ async fn assemble_model_turn_request(
                 &cancel,
             )
             .await;
+            let count_before = messages.len();
             let history_lineage = judgement_history::append(
                 state,
                 session_id,
@@ -26306,6 +26388,8 @@ async fn assemble_model_turn_request(
             )
             .await;
             incorporated_lineage.merge(history_lineage);
+            supplemental_evidence =
+                judgement_history::inserted_range(&messages, messages.len() - count_before);
         }
     }
     // Recovery observations must follow historical snapshots to supersede them.
@@ -26424,7 +26508,8 @@ async fn assemble_model_turn_request(
         state,
         config.model.effective_conversation_reuse_mode(),
         &projection,
-        messages.len(),
+        &canonical_messages,
+        &supplemental_evidence,
         Some(&model_cache_info),
     ))
     .await;
@@ -26473,6 +26558,10 @@ async fn assemble_model_turn_request(
             static_context.tool_description_overrides.join(","),
         );
     }
+    metadata.insert(
+        CANONICAL_MESSAGE_COUNT_METADATA_KEY.to_owned(),
+        canonical_messages.len().to_string(),
+    );
     metadata.insert(
         "bcode_context_through_sequence".to_string(),
         context_through_sequence.to_string(),
@@ -27555,6 +27644,9 @@ fn model_round_from_turn_id(turn_id: &str) -> Option<u32> {
         .and_then(|round| round.parse().ok())
 }
 
+/// Request metadata that names the record of the provider's opaque state.
+const PROVIDER_STATE_KEY_METADATA_KEY: &str = "provider_state_key";
+
 #[derive(Debug, Clone)]
 struct ConversationProjection {
     key: ProviderStateKey,
@@ -27596,8 +27688,26 @@ impl ConversationProjection {
         }
     }
 
+    /// Key of the stored response a request may continue. Such a response is bound to the prompt,
+    /// tools and parameters it was made with.
     fn reuse_key(&self) -> String {
         stable_json_hash(&self.key)
+    }
+
+    /// Key of the provider's opaque state.
+    ///
+    /// The state belongs to the conversation with one model of one account. It stays when prompt,
+    /// tools or parameters change, since the messages it belongs to stay as well.
+    fn provider_state_key(&self) -> String {
+        stable_json_hash(&(
+            "provider_state",
+            self.key.session_id,
+            &self.key.provider_plugin_id,
+            &self.key.model_id,
+            &self.key.auth_profile,
+            self.key.context_format_version,
+            &self.key.compatibility_key,
+        ))
     }
 
     fn metadata(&self) -> BTreeMap<String, String> {
@@ -27636,6 +27746,10 @@ impl ConversationProjection {
                 self.conversation_hash.clone(),
             ),
             ("conversation_reuse_key".to_string(), self.reuse_key()),
+            (
+                PROVIDER_STATE_KEY_METADATA_KEY.to_string(),
+                self.provider_state_key(),
+            ),
         ])
     }
 }
@@ -27656,7 +27770,8 @@ async fn plan_conversation_reuse(
     state: &ServerState,
     mode: bcode_model::ConversationReuseMode,
     projection: &ConversationProjection,
-    message_count: usize,
+    canonical_messages: &[CanonicalMessage],
+    supplemental_evidence: &std::ops::Range<usize>,
     cache_info: Option<&bcode_model::ModelCacheInfo>,
 ) -> bcode_model::ConversationReuseHints {
     if !mode.is_enabled() || !supports_provider_conversation_reuse(cache_info) {
@@ -27664,22 +27779,31 @@ async fn plan_conversation_reuse(
     }
 
     let reuse_key = projection.reuse_key();
-    let (record, previous) = {
-        let mut provider_state = state.provider_state.lock().await;
-        let previous = provider_state.continuation_for_projection(&reuse_key, message_count);
-        (provider_state.records.get(&reuse_key).cloned(), previous)
+    let (opaque_state, previous) = {
+        let mut store = state.provider_state.lock().await;
+        let previous = store.continuation_for_projection(&reuse_key, canonical_messages);
+        let opaque_state = |key: &str| store.records.get(key)?.provider_state.clone();
+        // Earlier versions kept the state in the record of the response to continue.
+        let opaque_state =
+            opaque_state(&projection.provider_state_key()).or_else(|| opaque_state(&reuse_key));
+        drop(store);
+        (opaque_state, previous)
     };
 
     bcode_model::ConversationReuseHints {
         mode,
         key: Some(reuse_key),
-        previous_provider_response_id: previous
-            .as_ref()
-            .map(|continuation| continuation.provider_response_id.clone()),
-        new_messages_start_index: previous
-            .as_ref()
-            .and_then(|continuation| u64::try_from(continuation.reusable_message_count).ok()),
-        provider_state: record.and_then(|record| record.provider_state),
+        previous_provider_response_id: previous.as_ref().map(|(id, _)| id.clone()),
+        new_messages_start_index: previous.and_then(|(_, start)| {
+            // Evidence inserted into covered history moves the first new message back.
+            let start = if supplemental_evidence.start < start {
+                start.saturating_add(supplemental_evidence.len())
+            } else {
+                start
+            };
+            u64::try_from(start).ok()
+        }),
+        provider_state: opaque_state,
     }
 }
 
@@ -29365,11 +29489,7 @@ async fn invocation_service_host_context_with(
 struct ServerToolInvoker<'a> {
     state: &'a Arc<ServerState>,
     session_id: SessionId,
-    working_directory: &'a Path,
     cancel_state: &'a TurnCancelState,
-    output_positions:
-        Option<&'a BTreeMap<String, (String, bcode_session_models::TurnOutputPosition)>>,
-    persist_requests: bool,
     persist_lifecycle: bool,
     /// Explicit host provenance for non-model invocations; never inferred from a model turn.
     invocation_provenance: Option<PluginInvocationScope>,
@@ -29380,16 +29500,12 @@ impl<'a> ServerToolInvoker<'a> {
     const fn new(
         state: &'a Arc<ServerState>,
         session_id: SessionId,
-        working_directory: &'a Path,
         cancel_state: &'a TurnCancelState,
     ) -> Self {
         Self {
             state,
             session_id,
-            working_directory,
             cancel_state,
-            output_positions: None,
-            persist_requests: false,
             persist_lifecycle: true,
             invocation_provenance: None,
             record_dispatch_start: true,
@@ -29409,12 +29525,7 @@ impl<'a> ServerToolInvoker<'a> {
         }
     }
 
-    const fn for_production_batch(
-        mut self,
-        output_positions: &'a BTreeMap<String, (String, bcode_session_models::TurnOutputPosition)>,
-    ) -> Self {
-        self.output_positions = Some(output_positions);
-        self.persist_requests = true;
+    const fn for_production_batch(mut self) -> Self {
         self.persist_lifecycle = false;
         self
     }
@@ -29423,7 +29534,7 @@ impl<'a> ServerToolInvoker<'a> {
     /// offered to this turn; a re-registration during the turn never changes how its calls are
     /// authorized. A provider that is no longer connected fails at invocation as unavailable,
     /// so the call is still authorized and recorded like any other.
-    async fn prepare_client_tool(
+    fn prepare_client_tool(
         &self,
         tool: &RegisteredTool,
         read_only: bool,
@@ -29443,33 +29554,12 @@ impl<'a> ServerToolInvoker<'a> {
             } else {
                 bcode_tool::client_tool::ClientToolPolicy::Mutating
             });
-        let preparation =
-            client_tools::preparation(request, &tool.definition, policy).map_err(|message| {
-                RuntimeError::ToolPreparation {
-                    tool_name: tool_name.clone(),
-                    message,
-                }
-            })?;
-        if self.persist_requests {
-            append_tool_request_event(
-                self.state,
-                self.session_id,
-                self.output_positions.and_then(|positions| {
-                    positions.get(&request.invocation.invocation_id).cloned()
-                }),
-                AppendToolCallRequestedInput {
-                    tool_call_id: request.invocation.invocation_id.clone(),
-                    tool_name: tool_name.clone(),
-                    arguments_json: serde_json::to_string(&request.invocation.arguments)
-                        .unwrap_or_default(),
-                    producer_plugin_id: None,
-                    working_directory: None,
-                },
-                self.working_directory,
-            )
-            .await;
-        }
-        Ok(preparation)
+        client_tools::preparation(request, &tool.definition, policy).map_err(|message| {
+            RuntimeError::ToolPreparation {
+                tool_name: tool_name.clone(),
+                message,
+            }
+        })
     }
 }
 
@@ -29544,9 +29634,7 @@ impl ToolInvoker for ServerToolInvoker<'_> {
     ) -> RuntimeFuture<'a, ToolPreparationResponse> {
         Box::pin(async move {
             if let ToolSource::Client { read_only, .. } = &tool.source {
-                return self
-                    .prepare_client_tool(tool, *read_only, request, scope)
-                    .await;
+                return self.prepare_client_tool(tool, *read_only, request, scope);
             }
             let ToolSource::Plugin { plugin_id } = &tool.source else {
                 return Err(RuntimeError::ToolPreparation {
@@ -29583,25 +29671,6 @@ impl ToolInvoker for ServerToolInvoker<'_> {
                 tool_name: request.invocation.tool_name.clone(),
                 message,
             })?;
-            if self.persist_requests {
-                append_tool_request_event(
-                    self.state,
-                    self.session_id,
-                    self.output_positions.and_then(|positions| {
-                        positions.get(&request.invocation.invocation_id).cloned()
-                    }),
-                    AppendToolCallRequestedInput {
-                        tool_call_id: request.invocation.invocation_id.clone(),
-                        tool_name: request.invocation.tool_name.clone(),
-                        arguments_json: serde_json::to_string(&request.invocation.arguments)
-                            .unwrap_or_default(),
-                        producer_plugin_id: Some(plugin_id.clone()),
-                        working_directory: None,
-                    },
-                    self.working_directory,
-                )
-                .await;
-            }
             Ok(preparation)
         })
     }
@@ -31741,6 +31810,45 @@ fn execute_model_tool_batch_with_catalog<'a>(
     })
 }
 
+/// Record every call of a batch, in the order of the model, before any of them is prepared.
+///
+/// A call that fails in preparation, or names no known tool, then keeps its place in history and
+/// its error answers it like any other result.
+async fn record_model_tool_calls(
+    state: &ServerState,
+    session_id: SessionId,
+    catalog: &UnifiedToolCatalog,
+    calls: &[bcode_model::ToolCall],
+    output_positions: &BTreeMap<String, (String, bcode_session_models::TurnOutputPosition)>,
+    working_directory: &std::path::Path,
+) {
+    for call in calls {
+        let tool = catalog.find_tool(&call.name);
+        let arguments = tool.as_ref().map_or_else(
+            || call.arguments.clone(),
+            |tool| bcode_agent_runtime::canonical_tool_call(call, &tool.definition).arguments,
+        );
+        let producer_plugin_id = tool.and_then(|tool| match tool.source {
+            ToolSource::Plugin { plugin_id } => Some(plugin_id),
+            _ => None,
+        });
+        append_tool_request_event(
+            state,
+            session_id,
+            output_positions.get(&call.id).cloned(),
+            AppendToolCallRequestedInput {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                arguments_json: serde_json::to_string(&arguments).unwrap_or_default(),
+                producer_plugin_id,
+                working_directory: None,
+            },
+            working_directory,
+        )
+        .await;
+    }
+}
+
 fn dispatch_prepared_model_tool_batch<'a>(
     input: ModelToolBatchInput<'a, '_>,
     catalog: UnifiedToolCatalog,
@@ -31763,6 +31871,15 @@ fn dispatch_prepared_model_tool_batch<'a>(
     let allow_user_questions = execution.allow_user_questions;
     let pre_approved_tools = execution.pre_approved_tools.clone();
     Box::pin(async move {
+        record_model_tool_calls(
+            state,
+            session_id,
+            &catalog,
+            &calls,
+            output_positions,
+            &working_directory,
+        )
+        .await;
         let sink_capacity = calls.len().saturating_mul(256).max(1_024);
         let (sink, sink_receiver) = SessionInvocationSink::new(sink_capacity);
         let sink_drain = drain_session_invocation_sink(state, session_id, sink_receiver);
@@ -31772,8 +31889,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
             sink.clone(),
         );
         let invoker =
-            ServerToolInvoker::new(state, session_id, &working_directory, cancel_state.as_ref())
-                .for_production_batch(output_positions);
+            ServerToolInvoker::new(state, session_id, cancel_state.as_ref()).for_production_batch();
         let coordinator = ServerAuthorizationCoordinator {
             allow_user_questions,
             pre_approved_tools: &pre_approved_tools,
@@ -32029,7 +32145,6 @@ async fn execute_model_tool(
     state: &Arc<ServerState>,
     session_id: SessionId,
     call: bcode_model::ToolCall,
-    working_directory: std::path::PathBuf,
     tool: RegisteredTool,
     preparation: ToolPreparationResponse,
     cancel_state: Arc<TurnCancelState>,
@@ -32056,7 +32171,6 @@ async fn execute_model_tool(
     let (invoker,) = (ServerToolInvoker::new(
         state,
         session_id,
-        &working_directory,
         cancel_state.as_ref(),
     ),);
     let result = invoker
@@ -38988,8 +39102,10 @@ mod tests {
     mod bedrock_prompt_cache;
     mod bedrock_thinking;
     mod cancellation;
+    mod chat_reasoning;
     mod judgement_quality;
     mod provider_retry;
+    mod response_continuation;
     mod tool_argument_repetition;
 
     #[tokio::test]
@@ -41584,7 +41700,7 @@ abi_version = 5
         finish_server_registered_tool(
             &ServerToolInvoker {
                 persist_lifecycle: false,
-                ..ServerToolInvoker::new(state, SessionId::new(), Path::new("."), cancel)
+                ..ServerToolInvoker::new(state, SessionId::new(), cancel)
             },
             call,
             result,
@@ -41937,7 +42053,7 @@ abi_version = 5
             .unwrap()
             .insert(session, window);
         let cancel = TurnCancelState::default();
-        let invoker = ServerToolInvoker::new(&state, session, Path::new("."), &cancel);
+        let invoker = ServerToolInvoker::new(&state, session, &cancel);
         let call = bcode_model::ToolCall {
             id: "progress-call".into(),
             name: "fixture.test".into(),
@@ -45764,11 +45880,142 @@ library = "test"
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One history grows through every kind of next request.
+    fn continuation_starts_at_the_first_message_after_the_stored_output() {
+        let session_id = SessionId::new();
+        let context = prefix_test_context();
+        let mut history = Vec::new();
+        let push = |history: &mut Vec<_>, kind| {
+            let sequence = history.len() as u64;
+            history.push(session_event(session_id, sequence, kind));
+        };
+        let user = |text: &str| SessionEventKind::UserMessage {
+            client_id: ClientId::new(),
+            text: text.into(),
+            admission: bcode_session_models::TurnAdmissionMetadata::default(),
+        };
+        let assistant = |text: &str| SessionEventKind::AssistantMessage { text: text.into() };
+        let snapshot = || SessionEventKind::SystemMessage {
+            text: format!(
+                "{}facts",
+                bcode_session_models::TURN_ENVIRONMENT_SNAPSHOT_PREFIX
+            ),
+        };
+        let call = |id: &str| SessionEventKind::ToolCallRequested {
+            tool_call_id: id.into(),
+            producer_plugin_id: None,
+            working_directory: None,
+            tool_name: "lookup".into(),
+            arguments_json: "{}".into(),
+        };
+        let result = |id: &str| SessionEventKind::ToolInvocationResultRecorded {
+            record: bcode_session_models::ToolInvocationResultRecord {
+                invocation_id: id.into(),
+                model_output: "found".into(),
+                is_error: false,
+                presentation: None,
+                result: None,
+                content: Vec::new(),
+            },
+        };
+        let canonical = |history: &[bcode_session_models::SessionEvent]| {
+            let mut messages = session_events_to_model_messages_with_turn_context(
+                history,
+                1000,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1000,
+                Some((0, &context.system_messages)),
+                None,
+            );
+            messages.truncate(messages.len() - context.system_messages.len());
+            messages
+        };
+        let next = |history: &[_], answered: &[_], calls: &[&str]| {
+            let messages = canonical(history);
+            let mut store = ProviderStateStore {
+                path: std::env::temp_dir().join(format!("bcode-unused-{}.json", SessionId::new())),
+                records: BTreeMap::from([(
+                    "key".to_string(),
+                    ProviderStateRecord {
+                        continuation: Some(ProviderContinuationState {
+                            provider_response_id: "resp".into(),
+                            request_message_count: canonical(answered).len(),
+                            tool_call_ids: calls.iter().map(|id| (*id).to_owned()).collect(),
+                            ..ProviderContinuationState::default()
+                        }),
+                        ..ProviderStateRecord::default()
+                    },
+                )]),
+            };
+            let outline = messages
+                .iter()
+                .map(CanonicalMessage::from)
+                .collect::<Vec<_>>();
+            store
+                .continuation_for_projection("key", &outline)
+                .map(|(_, start)| messages[start].clone())
+        };
+
+        push(&mut history, user("start"));
+        push(&mut history, snapshot());
+        let first_request = history.clone();
+        assert_eq!(
+            next(&history, &first_request, &[]),
+            None,
+            "nothing new to send"
+        );
+
+        // With and without text before the calls, the results are the first new message.
+        for text in [None, Some("looking")] {
+            let mut history = first_request.clone();
+            if let Some(text) = text {
+                push(&mut history, assistant(text));
+            }
+            push(&mut history, call("a"));
+            push(&mut history, result("a"));
+            let message = next(&history, &first_request, &["a"]).expect("tool results are new");
+            assert!(matches!(
+                &message.content[0],
+                ContentBlock::ToolResult { result } if result.call_id == "a"
+            ));
+
+            // A call without a structured result would make the provider refuse the request, also
+            // when its error reached history as text.
+            push(&mut history, result("unrecorded"));
+            assert_eq!(next(&history, &first_request, &["a", "unrecorded"]), None);
+
+            // The next user message is not skipped either.
+            let second_request = history.clone();
+            push(&mut history, assistant("done"));
+            push(&mut history, user("again"));
+            push(&mut history, snapshot());
+            let message = next(&history, &second_request, &[]).expect("the user message is new");
+            assert_eq!(message.role, MessageRole::User);
+        }
+    }
+
+    fn canonical_messages(roles: &[MessageRole]) -> Vec<CanonicalMessage> {
+        roles
+            .iter()
+            .map(|role| CanonicalMessage {
+                role: *role,
+                answered_calls: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
     fn managed_compaction_continuation_rebases_to_replacement_projection() {
+        use MessageRole::{Assistant, System, Tool, User};
         let record = ProviderStateRecord {
             continuation: Some(ProviderContinuationState {
                 provider_response_id: "post-compaction-response".to_string(),
-                reusable_message_count: 42,
+                request_message_count: 42,
+                tool_call_ids: BTreeSet::new(),
                 updated_sequence: 42,
                 rebase_on_next_projection: true,
             }),
@@ -45781,15 +46028,11 @@ library = "test"
             path: path.clone(),
             records: BTreeMap::from([("key".to_string(), record)]),
         };
-        let continuation = store
-            .continuation_for_projection("key", 3)
-            .expect("continuation");
-
+        let mut messages = canonical_messages(&[System, Assistant, Assistant, Tool]);
         assert_eq!(
-            continuation.provider_response_id,
-            "post-compaction-response"
+            store.continuation_for_projection("key", &messages),
+            Some(("post-compaction-response".to_string(), 3))
         );
-        assert_eq!(continuation.reusable_message_count, 3);
         assert!(
             !store.records["key"]
                 .continuation
@@ -45797,10 +46040,11 @@ library = "test"
                 .expect("persisted continuation")
                 .rebase_on_next_projection
         );
-        let next = store
-            .continuation_for_projection("key", 5)
-            .expect("continuation remains reusable");
-        assert_eq!(next.reusable_message_count, 3);
+        messages.extend(canonical_messages(&[Assistant, User]));
+        assert_eq!(
+            store.continuation_for_projection("key", &messages),
+            Some(("post-compaction-response".to_string(), 3))
+        );
         let reloaded = ProviderStateStore::load(path.clone());
         assert!(
             !reloaded.records["key"]
@@ -46372,7 +46616,8 @@ library = "test"
                     session_id: Some(session_id),
                     continuation: Some(ProviderContinuationState {
                         provider_response_id: "post-compaction-response".to_string(),
-                        reusable_message_count: 12,
+                        request_message_count: 12,
+                        tool_call_ids: BTreeSet::new(),
                         updated_sequence: 12,
                         rebase_on_next_projection: true,
                     }),
@@ -46383,13 +46628,17 @@ library = "test"
         store.save();
 
         let mut restarted = ProviderStateStore::load(path.clone());
-        assert!(
-            restarted
-                .continuation_for_projection(&reuse_key, 4)
-                .is_some_and(|continuation| continuation.provider_response_id
-                    == "post-compaction-response"
-                    && continuation.reusable_message_count == 4
-                    && !continuation.rebase_on_next_projection)
+        assert_eq!(
+            restarted.continuation_for_projection(
+                &reuse_key,
+                &canonical_messages(&[
+                    MessageRole::User,
+                    MessageRole::Assistant,
+                    MessageRole::System,
+                    MessageRole::User,
+                ]),
+            ),
+            Some(("post-compaction-response".to_string(), 3))
         );
         let restarted_again = ProviderStateStore::load(path.clone());
         assert!(
@@ -46398,7 +46647,7 @@ library = "test"
                 .get(&reuse_key)
                 .is_some_and(|record| {
                     record.continuation.as_ref().is_some_and(|continuation| {
-                        continuation.reusable_message_count == 4
+                        continuation.request_message_count == 1
                             && !continuation.rebase_on_next_projection
                     })
                 })
@@ -46463,7 +46712,8 @@ library = "test"
                         session_id: Some(first_session),
                         continuation: Some(ProviderContinuationState {
                             provider_response_id: "stale".to_string(),
-                            reusable_message_count: 1,
+                            request_message_count: 1,
+                            tool_call_ids: BTreeSet::new(),
                             updated_sequence: 1,
                             rebase_on_next_projection: false,
                         }),
@@ -46523,6 +46773,7 @@ library = "test"
             pricing_target: None,
             catalog_api_surface: None,
             reuse_key: Some("reuse-key".to_owned()),
+            provider_state_key: Some("state-key".to_owned()),
             request_message_count: 4,
             context_through_sequence: 7,
             portable_context: "portable".to_owned(),
@@ -46577,6 +46828,7 @@ library = "test"
             })).unwrap()),
             catalog_provider_id: Some("provider-one".into()), catalog_entry_id: Some("model-one".into()),
             catalog_family: None, pricing_target: None, catalog_api_surface: None, reuse_key: None,
+            provider_state_key: None,
             request_message_count: 1, context_through_sequence: 0, portable_context: String::new(),
             local_estimate: bcode_session_models::LocalContextEstimate { tokens: 100, algorithm_version: 1 }, original_usage: None, managed_compaction_persisted: false,
         }
@@ -46803,6 +47055,43 @@ library = "test"
         });
 
         assert_ne!(first.reuse_key(), second.reuse_key());
+        assert_ne!(first.provider_state_key(), second.provider_state_key());
+    }
+
+    #[test]
+    fn opaque_state_key_ignores_prompt_tools_and_parameters() {
+        let session_id = SessionId::new();
+        let projection = |system_prompt, tools: &[bcode_model::ToolDefinition], effort| {
+            ConversationProjection::new(&ConversationProjectionInput {
+                session_id,
+                provider_plugin_id: "provider",
+                model_id: "model",
+                auth_profile: None,
+                context_format_version: None,
+                compatibility_key: None,
+                system_prompt,
+                tools,
+                parameters: &ModelParameters {
+                    reasoning_effort: effort,
+                    ..ModelParameters::default()
+                },
+                messages: &[],
+            })
+        };
+        let tool = bcode_model::ToolDefinition {
+            name: "lookup".to_owned(),
+            description: "Look something up".to_owned(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let first = projection("system", &[], None);
+        for changed in [
+            projection("other", &[], None),
+            projection("system", &[tool], None),
+            projection("system", &[], Some(ReasoningEffort::High)),
+        ] {
+            assert_ne!(first.reuse_key(), changed.reuse_key());
+            assert_eq!(first.provider_state_key(), changed.provider_state_key());
+        }
     }
 
     #[test]
@@ -57184,7 +57473,6 @@ library = "libbcode_shell_plugin.dylib"
             &state,
             session.id,
             call,
-            root,
             tool,
             preparation,
             Arc::new(TurnCancelState::default()),
@@ -60282,7 +60570,6 @@ library = "libbcode_shell_plugin.dylib"
         state: &Arc<ServerState>,
         session_id: SessionId,
         call: bcode_model::ToolCall,
-        working_directory: PathBuf,
         expected_plugin_id: &str,
         cancel_state: Arc<TurnCancelState>,
     ) -> Option<ToolFinishedEventInput> {
@@ -60293,16 +60580,7 @@ library = "libbcode_shell_plugin.dylib"
             &tool.source,
             ToolSource::Plugin { plugin_id } if plugin_id == expected_plugin_id
         ));
-        execute_model_tool(
-            state,
-            session_id,
-            call,
-            working_directory,
-            tool,
-            preparation,
-            cancel_state,
-        )
-        .await
+        execute_model_tool(state, session_id, call, tool, preparation, cancel_state).await
     }
 
     #[cfg(unix)]
@@ -60382,7 +60660,6 @@ library = "libbcode_shell_plugin.dylib"
             &state,
             session_id,
             call,
-            workspace.path().to_path_buf(),
             tool,
             preparation,
             Arc::new(TurnCancelState::default()),
@@ -60462,7 +60739,6 @@ library = "libbcode_shell_plugin.dylib"
             &state,
             SessionId::new(),
             call,
-            workspace.path().to_path_buf(),
             tool,
             preparation,
             Arc::new(TurnCancelState::default()),
@@ -60502,7 +60778,6 @@ library = "libbcode_shell_plugin.dylib"
                 name: "filesystem.list".to_owned(),
                 arguments: serde_json::json!({"path": workspace.path(), "max_entries": 10}),
             },
-            workspace.path().to_path_buf(),
             "bcode.filesystem",
             Arc::new(TurnCancelState::default()),
         )
@@ -60568,7 +60843,6 @@ library = "libbcode_shell_plugin.dylib"
                 name: "shell.run".to_owned(),
                 arguments: serde_json::json!({"command": "printf server-contribution"}),
             },
-            workspace.path().to_path_buf(),
             "bcode.shell",
             Arc::new(TurnCancelState::default()),
         )
@@ -60679,7 +60953,6 @@ library = "libbcode_shell_plugin.dylib"
                     "steps": [{"ex": "%s/foo/bar/"}]
                 }),
             },
-            workspace.path().to_path_buf(),
             "bcode.vim-edit",
             Arc::new(TurnCancelState::default()),
         )
@@ -60779,7 +61052,6 @@ library = "libbcode_shell_plugin.dylib"
                 name: "shell.run".to_owned(),
                 arguments: serde_json::json!({"command": "false"}),
             },
-            workspace.path().to_path_buf(),
             "bcode.shell",
             Arc::new(TurnCancelState::default()),
         )
@@ -60846,7 +61118,6 @@ library = "libbcode_shell_plugin.dylib"
             &state,
             session_id,
             call,
-            workspace.path().to_path_buf(),
             "bcode.shell",
             Arc::clone(&cancel_state),
         );
@@ -60970,12 +61241,7 @@ library = "libbcode_shell_plugin.dylib"
         };
         let turn_scope = TurnScope::without_events("server-scope-cancel", TurnGeneration::new(1));
         let invocation_scope = InvocationScope::new(turn_scope, call.id.clone());
-        let (invoker,) = (ServerToolInvoker::new(
-            &state,
-            session_id,
-            workspace.path(),
-            &cancel_state,
-        ),);
+        let (invoker,) = (ServerToolInvoker::new(&state, session_id, &cancel_state),);
         let invoke = invoker.invoke_tool(&tool, &invocation, &invocation_scope);
         let cancel = async {
             loop {
@@ -62015,6 +62281,16 @@ library = "libbcode_shell_plugin.dylib"
             .session_history(session_id)
             .await
             .expect("registry mixed history");
+        let requested = history
+            .iter()
+            .filter_map(|event| match &event.kind {
+                SessionEventKind::ToolCallRequested { tool_call_id, .. } => {
+                    Some(tool_call_id.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(requested, ["unknown-first", "known-second"]);
         assert!(history.iter().any(|event| matches!(
             &event.kind,
             SessionEventKind::ToolInvocationResultRecorded { record }
@@ -76631,6 +76907,40 @@ library = "libbcode_shell_plugin.dylib"
         }
     }
 
+    /// Store a response to `request` that makes `calls`, as a finished provider round does.
+    async fn store_prefix_response(
+        state: &ServerState,
+        session_id: SessionId,
+        request: &ModelTurnRequest,
+        calls: &[String],
+    ) -> String {
+        let response_id = format!("resp-{}", uuid::Uuid::new_v4());
+        let mut store = state.provider_state.lock().await;
+        let key = request.conversation_reuse.key.clone().expect("reuse key");
+        let record = store.records.entry(key).or_default();
+        record.session_id = Some(session_id);
+        record.continuation = Some(ProviderContinuationState {
+            provider_response_id: response_id.clone(),
+            request_message_count: request.metadata[CANONICAL_MESSAGE_COUNT_METADATA_KEY]
+                .parse()
+                .unwrap(),
+            tool_call_ids: calls.iter().cloned().collect(),
+            ..ProviderContinuationState::default()
+        });
+        drop(store);
+        response_id
+    }
+
+    /// The first message `request` adds to the stored response it continues.
+    fn first_new_message<'a>(request: &'a ModelTurnRequest, response_id: &str) -> &'a ModelMessage {
+        let reuse = &request.conversation_reuse;
+        assert_eq!(
+            reuse.previous_provider_response_id.as_deref(),
+            Some(response_id)
+        );
+        &request.messages[usize::try_from(reuse.new_messages_start_index.unwrap()).unwrap()]
+    }
+
     fn assert_request_context_not_persisted(history: &[bcode_session_models::SessionEvent]) {
         let serialized = serde_json::to_string(history).unwrap();
         assert!(!serialized.contains("repository snapshot"));
@@ -76638,13 +76948,14 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One conversation, checked request by request.
     async fn ordinary_turn_request_keeps_request_only_context_after_paired_history() {
         let sessions = SessionManager::default();
         let summary = sessions
             .create_session(Some("prefix".into()), PathBuf::from("."))
             .await
             .unwrap();
-        let state = test_server_state_with_fake_provider(sessions);
+        let state = response_continuation::continuing_state(sessions);
         let trigger = append_prefix_user(&state, summary.id, "inspect repository").await;
         let selection = prefix_test_selection();
         let mut context = prefix_test_context();
@@ -76678,19 +76989,39 @@ library = "libbcode_shell_plugin.dylib"
         context.prefix_context = Some(config_selection_message_for_test());
         let first = build(&trigger, 0, &context, None).await;
         assert_eq!(first.messages[0], context.prefix_context.clone().unwrap());
+        assert_eq!(first.conversation_reuse.previous_provider_response_id, None);
         let mut previous = first.clone();
         for round in 1..=3 {
+            let call_id = format!("prefix-call-{round}");
+            let response = store_prefix_response(
+                &state,
+                summary.id,
+                &previous,
+                std::slice::from_ref(&call_id),
+            )
+            .await;
             append_prefix_exchange(&state, summary.id, round).await;
             let next = build(&trigger, round, &context, None).await;
             assert_prefix_exchange_preserves_history(&previous, &next, &first, &context, round);
+            assert!(matches!(&first_new_message(&next, &response).content[0],
+                ContentBlock::ToolResult { result } if result.call_id == call_id));
             previous = next;
         }
+        let response = store_prefix_response(&state, summary.id, &previous, &[]).await;
         let next_trigger =
             append_prefix_user(&state, summary.id, "continue with fresh facts").await;
         context.system_messages[0].content = vec![ContentBlock::Text {
             text: "timestamp and repository snapshot B".into(),
         }];
         let fresh = build(&next_trigger, 0, &context, Some("retry guidance")).await;
+        let new_message = first_new_message(&fresh, &response);
+        assert_eq!(new_message.role, MessageRole::User);
+        assert_eq!(
+            new_message.content,
+            [ContentBlock::Text {
+                text: "continue with fresh facts".into()
+            }]
+        );
         assert_eq!(fresh.messages[0], first.messages[0]);
         assert_eq!(fresh.messages[1].role, MessageRole::User);
         let retained_history_len = previous.messages.len() - 1;
@@ -77127,16 +77458,8 @@ library = "libbcode_shell_plugin.dylib"
         let _ = coordinator;
         cancel_state.close();
 
-        let result = execute_model_tool(
-            &state,
-            session.id,
-            call,
-            test_working_directory(),
-            tool,
-            preparation,
-            cancel_state,
-        )
-        .await;
+        let result =
+            execute_model_tool(&state, session.id, call, tool, preparation, cancel_state).await;
 
         assert!(result.is_none());
         let history = state
