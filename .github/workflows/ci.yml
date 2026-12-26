@@ -137,6 +137,7 @@ jobs:
           --test provider_plugin_conformance
           --test provider_setup_report
           --test session_import_daemon
+          --test session_start
           --test workflow_daemon
 
   workspace:
