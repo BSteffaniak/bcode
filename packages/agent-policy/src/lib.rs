@@ -38,6 +38,7 @@ pub const PLAN_AGENT: &str = "plan";
 pub struct Rule {
     pub pattern: String,
     pub action: Action,
+    /// Rank among matching rules; higher wins. See [`rule_specificity`].
     pub specificity: usize,
 }
 
@@ -45,7 +46,12 @@ pub struct Rule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyEvaluation {
     pub response: EvaluateToolCallResponse,
+    /// The rule behind the decision, when one is named: usually its pattern. A tool rule is
+    /// named by its tool ID, a shell redirection as `redirection:<path>`, and a shell command
+    /// that no rule matches as `<missing-rule>`.
     pub matched_rule: Option<String>,
+    /// The shell command or redirection target that decided a shell evaluation, or the path
+    /// for which a path rule asked or denied.
     pub command_part: Option<String>,
     /// Secret-safe command rule locators collected during evaluation.
     pub matches: Vec<bcode_agent_profile::PreviewCommandMatch>,
@@ -57,9 +63,10 @@ pub struct PolicyEvaluation {
 pub struct PolicyPreview {
     /// The decision returned by normal tool-call evaluation.
     pub decision: AgentDecision,
-    /// Whether evaluation selected a configured rule.
+    /// Whether evaluation named a rule. This can be `true` for a shell decision that no
+    /// configured rule matched; see [`PolicyEvaluation::matched_rule`].
     pub matched_rule: bool,
-    /// Matching configured rules, without rule text or command values.
+    /// Matching configured command rules, without rule text or command values.
     pub matches: Vec<bcode_agent_profile::PreviewCommandMatch>,
 }
 
@@ -153,8 +160,9 @@ pub fn active_tools_for(config: &AgentConfig) -> Vec<String> {
 /// Evaluate a Bcode tool call against an agent policy.
 ///
 /// When an operation made only of web reads is asked about, the response lists its URLs and
-/// proposes remembering the approval as `web` rules: for exactly those URLs, or for every
-/// URL on their hosts.
+/// proposes remembering the approval as `web` rules: for exactly those URLs or, when each has
+/// a `scheme://host[:port]` origin without user information, for every URL that starts with
+/// one of those origins followed by `/`.
 #[must_use]
 pub fn evaluate_tool_call(
     config: &AgentConfig,
@@ -199,7 +207,7 @@ fn web_operation_urls(operation: &ToolPolicyOperation) -> Option<Vec<String>> {
     (!urls.is_empty()).then_some(urls)
 }
 
-/// `scheme://host[:port]/` of a URL, when it has one.
+/// `scheme://host[:port]` of a URL, when it has one without user information.
 fn url_origin_prefix(url: &str) -> Option<&str> {
     let scheme_end = url.find("://")?;
     let authority_start = scheme_end + 3;
@@ -1300,6 +1308,8 @@ fn external_path(
 }
 
 /// Return candidate path resources produced by the tool owner.
+///
+/// Only read and write operations yield paths; compound and process operations yield none.
 #[must_use]
 pub fn candidate_paths(request: &EvaluateToolCallRequest) -> Vec<String> {
     match &request.operation {
@@ -1311,6 +1321,9 @@ pub fn candidate_paths(request: &EvaluateToolCallRequest) -> Vec<String> {
 }
 
 /// Return true when a path resolves outside `cwd`.
+///
+/// Resolution is lexical: `.` and `..` are folded without consulting the filesystem, so
+/// symlinks are not followed.
 #[must_use]
 pub fn is_external_path(path: &str, cwd: &Path) -> bool {
     let resolved_cwd = absolutize(cwd, Path::new("."));
@@ -1356,6 +1369,8 @@ fn tool_aliases(request: &EvaluateToolCallRequest) -> Vec<String> {
 }
 
 /// Compile command glob rules.
+///
+/// Only `permission.command` is compiled, not `command_patterns` or `command_policy`.
 #[must_use]
 pub fn compile_rules(config: &AgentConfig) -> Vec<Rule> {
     config
@@ -1381,6 +1396,10 @@ pub fn matching_rule(command: &str, rules: &[Rule]) -> Option<Rule> {
 }
 
 /// Match a Pi/OpenCode-style glob. Only `*` is special.
+///
+/// Matching does not backtrack: each literal part after a `*` is taken at its first
+/// occurrence. A pattern that does not end in `*` therefore fails to match when its last
+/// part first occurs before the end of the value; `a*b` does not match `abxb`.
 #[must_use]
 pub fn glob_matches(pattern: &str, value: &str) -> bool {
     if pattern == "*" {
@@ -1409,17 +1428,20 @@ pub fn glob_matches(pattern: &str, value: &str) -> bool {
 }
 
 /// Return Pi/OpenCode-style rule specificity.
+///
+/// This is the number of characters other than `*`, plus 1000 for a pattern without `*`.
 #[must_use]
 pub fn rule_specificity(pattern: &str) -> usize {
     let exact_bonus = if pattern.contains('*') { 0 } else { 1_000 };
     exact_bonus + pattern.chars().filter(|char| *char != '*').count()
 }
 
-/// Compiled filesystem path rule.
+/// Compiled glob rule for filesystem paths or web URLs.
 #[derive(Debug, Clone)]
 pub struct PathRule {
     pub pattern: String,
     pub action: Action,
+    /// Rank given by [`path_rule_specificity`]; higher ranks are tried first.
     pub specificity: usize,
     matcher: globset::GlobMatcher,
 }
@@ -1438,6 +1460,9 @@ impl Eq for PathRule {}
 ///
 /// Invalid glob patterns are silently skipped so a single malformed entry
 /// cannot disable the rest of an agent's policy.
+///
+/// `*` also matches `/`. Rules are ordered by descending specificity, then descending
+/// pattern length, then pattern.
 #[must_use]
 pub fn compile_path_rules(rules: &BTreeMap<String, Action>) -> Vec<PathRule> {
     let mut compiled: Vec<PathRule> = rules
@@ -1465,6 +1490,9 @@ pub fn compile_path_rules(rules: &BTreeMap<String, Action>) -> Vec<PathRule> {
 }
 
 /// Return the highest-specificity compiled path rule matching `path`.
+///
+/// `rules` must keep the order given by [`compile_path_rules`]. `path` is matched as written,
+/// without normalization.
 #[must_use]
 pub fn matching_path_rule<'a>(rules: &'a [PathRule], path: &str) -> Option<&'a PathRule> {
     rules.iter().find(|rule| rule.matcher.is_match(path))
