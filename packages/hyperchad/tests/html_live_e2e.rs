@@ -313,6 +313,14 @@ impl Viewer {
         let query = target.split_once('?').ok_or("no query")?.1;
         let (_, page) = http(fixture.address, "GET", target, true, "").await?;
 
+        // What follows is up to the script of the page, so it has to know the event stream.
+        let script = page
+            .split("src=\"")
+            .find_map(|rest| rest.split('"').next().filter(|src| src.starts_with("/js/")))
+            .ok_or("the page has no script")?;
+        let (_, script) = http(fixture.address, "GET", script, true, "").await?;
+        assert!(script.contains("/$sse"), "the page does not listen");
+
         let mut connection = tokio::net::TcpStream::connect(fixture.address).await?;
         connection
             .write_all(
