@@ -107,6 +107,8 @@ pub struct LiveUpdate {
     /// [`Request::Full`] do not set this.
     pub files: bool,
     /// Failures, as messages.
+    ///
+    /// Failures to scan another worktree are left out: its total may then be missing or wrong.
     pub errors: Vec<String>,
     /// How changes are watched, when that changed (a new client is told unless native).
     #[serde(default, skip_serializing_if = "Option::is_none")]

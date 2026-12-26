@@ -119,6 +119,9 @@ impl Hub {
 
     /// Serve a client whose own worktree is `repo`, wanting `config`, reporting to `sink`.
     /// It first gets everything known, then changes. Returns its id.
+    ///
+    /// While not every change is watched (see [`Self::watching`]), what is known may be what
+    /// was found for an earlier client; [`Request::Full`] brings it up to date.
     pub fn subscribe(&self, repo: &Repository, config: EngineConfig, sink: UpdateSink) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let _ = self
