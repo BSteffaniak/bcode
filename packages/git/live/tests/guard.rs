@@ -83,7 +83,8 @@ fn names(event: &SourceEvent, path: &Path) -> bool {
 fn silent_native_events_fall_back_to_polling_and_recover() {
     let (_dir, path) = worktree();
     let muted = Arc::new(AtomicBool::new(true));
-    let (_source, events) = start(&path, &muted);
+    let (source, events) = start(&path, &muted);
+    assert!(!source.prunes());
 
     expect(
         &events,
@@ -93,6 +94,8 @@ fn silent_native_events_fall_back_to_polling_and_recover() {
     expect(&events, "a rescan after falling back", |event| {
         matches!(event, SourceEvent::Rescan(None))
     });
+    // The poller skips ignored directories: what is tracked in them is asked for after this.
+    assert!(source.prunes());
     let polled = path.join("polled.txt");
     std::fs::write(&polled, "1\n").unwrap();
     expect(&events, "the edit, found by polling", |event| {

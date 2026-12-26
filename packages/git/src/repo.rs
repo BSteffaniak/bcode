@@ -465,6 +465,26 @@ impl Repository {
         Ok(entries)
     }
 
+    /// Paths in the index that git's ignore rules match, as after `git add -f`: git follows
+    /// them all the same.
+    ///
+    /// # Errors
+    /// * [`GitError`] when git fails.
+    pub fn ignored_index_paths(&self) -> Result<Vec<String>, GitError> {
+        let output = self.runner.read([
+            "ls-files",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ])?;
+        Ok(output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// Paths whose content differs between two commits, both sides of renames included.
     ///
     /// # Errors

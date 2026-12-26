@@ -336,6 +336,27 @@ impl Engine {
         std::mem::take(&mut self.watch_changes)
     }
 
+    /// Tracked paths that ignore rules match (relative), of each scanned worktree where they
+    /// may have changed since last asked, by its root; and failures to read them. Reading them
+    /// matches every index entry against the rules, so only ask for a source that needs them.
+    pub fn take_ignored_tracked(&mut self) -> (BTreeMap<PathBuf, BTreeSet<PathBuf>>, Vec<String>) {
+        let mut tracked = BTreeMap::new();
+        let mut errors = Vec::new();
+        for (root, worktree) in &mut self.worktrees {
+            if !worktree.loaded {
+                continue;
+            }
+            match worktree.take_ignored_tracked() {
+                Ok(Some(paths)) => {
+                    tracked.insert(root.clone(), paths);
+                }
+                Ok(None) => {}
+                Err(error) => errors.push(error.message()),
+            }
+        }
+        (tracked, errors)
+    }
+
     /// The root (as change events name it) of the worktree containing `repo`.
     #[must_use]
     pub fn root_of(repo: &Repository) -> PathBuf {
@@ -430,7 +451,9 @@ impl Engine {
                 .insert(parent);
         } else if name == ".gitmodules" {
             pending.metadata = true;
-        } else if worktree.filter.is_ignored(relative, path.is_dir()) {
+        } else if worktree.filter.is_ignored(relative, path.is_dir()) && !worktree.tracks(&text) {
+            // Git follows what the index holds whatever the rules say (`git add -f`). An index
+            // written but not read yet does no harm: its own event has its paths checked.
             return;
         }
         pending.paths.entry(root.clone()).or_default().insert(text);
@@ -767,7 +790,7 @@ fn narrowed(
 ) -> Result<bool, bcode_git::GitError> {
     let mut paths = pending.paths.remove(root).unwrap_or_default();
     if let Some(directories) = pending.ignore_dirs.remove(root) {
-        worktree.filter.reset();
+        worktree.ignore_rules_changed();
         paths.extend(directories);
     }
     if pending.check || pending.index.contains(root) {

@@ -11,6 +11,7 @@
 //! natively again and reports [`WatchHealth::Native`]. Each switch is followed by
 //! [`SourceEvent::Rescan`] of everything, since changes made around it may have been missed.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -211,6 +212,20 @@ impl ChangeSource for GuardedSource {
         if let Some(backend) = state.backend.as_mut() {
             backend.source_mut().unwatch(path);
         }
+    }
+
+    // Neither is kept for the next backend: the rescan after a switch has it asked for anew.
+    fn track(&mut self, root: &Path, paths: &BTreeSet<PathBuf>) {
+        if let Some(backend) = lock(&self.state).backend.as_mut() {
+            backend.source_mut().track(root, paths);
+        }
+    }
+
+    fn prunes(&self) -> bool {
+        lock(&self.state)
+            .backend
+            .as_ref()
+            .is_some_and(|backend| backend.source().prunes())
     }
 }
 
