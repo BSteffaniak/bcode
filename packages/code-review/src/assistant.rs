@@ -30,20 +30,22 @@ pub use fit::MAX_THREADS_OUTPUT_BYTES;
 pub use pull_threads::{PullThreadQuery, PullThreadView, PullThreadsView, ThreadOrigin};
 
 use crate::data::DataError;
-use crate::document::REVIEW_LEVEL_PATH;
+use crate::document::{AnchorTarget, REVIEW_LEVEL_PATH, target_of};
+use crate::places::CurrentPlace;
 use crate::store::StoreError;
 use crate::viewed::{EntryIdentity, ViewedReset, ViewedState};
 use crate::{ReviewData, ReviewStore};
 use bcode_code_review_models::{
     DraftAnchor, DraftComment, GetReviewAssistantRequest, GetReviewConversationRequest,
     GetReviewWorkspaceRequest, ListDraftsRequest, ListReviewSuggestionsRequest,
-    ListReviewWorkspacesRequest, PublishReviewRequest, ResolveReviewSourcesRequest,
-    ResolveThreadRequest, ResolvedReviewStack, ResolvedSource, ResolvedSourceMode,
-    ReviewAnchorKind, ReviewAssistantLookup, ReviewBlobLinesRequest, ReviewBlobRef,
-    ReviewBlobSelector, ReviewConversationSnapshot, ReviewFileHunksRequest, ReviewFileStatus,
-    ReviewIndexEntry, ReviewIndexRequest, ReviewLineKind, ReviewPatchIdsRequest, ReviewScope,
-    ReviewSourceKind, ReviewSuggestion, ReviewSuggestionStatus, ReviewTarget, ReviewThreadKind,
-    ReviewThreadSeverity, ReviewWorkspace, RevisionRef, SaveDraftRequest,
+    ListReviewWorkspacesRequest, PublishBundleRequest, PublishReviewRequest,
+    ResolveReviewSourcesRequest, ResolveThreadRequest, ResolvedReviewStack, ResolvedSource,
+    ResolvedSourceMode, ReviewAnchorKind, ReviewAssistantLookup, ReviewBlobLinesRequest,
+    ReviewBlobRef, ReviewBlobSelector, ReviewContentPinRequest, ReviewConversationSnapshot,
+    ReviewFileHunksRequest, ReviewFileStatus, ReviewIndexEntry, ReviewIndexRequest, ReviewLineKind,
+    ReviewLineSide, ReviewPatchIdsRequest, ReviewPinnedLine, ReviewScope, ReviewSourceKind,
+    ReviewSuggestion, ReviewSuggestionStatus, ReviewTarget, ReviewThreadKind, ReviewThreadSeverity,
+    ReviewWorkspace, RevisionRef, SaveDraftRequest, SavePublishRecordRequest,
     SaveReviewSuggestionRequest, UpdateReviewWorkspaceRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -414,8 +416,20 @@ pub struct ThreadView {
     /// Always [`ThreadOrigin::Local`].
     #[serde(default)]
     pub origin: ThreadOrigin,
-    /// Where it is (see [`location_label`]).
+    /// Where it is now (see [`location_label`]); its file when it is outdated.
     pub location: String,
+    /// Where it was made, when that is another place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_at: Option<String>,
+    /// Whether the commented lines changed since, or were not found for certain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
+    /// Whether the content it is about could not be read now: `location` is where it was made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub place_unknown: bool,
+    /// The commented lines as they were, for an outdated thread, marked as in a diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
     /// Kind.
     pub kind: ReviewThreadKind,
     /// Severity.
@@ -434,8 +448,14 @@ pub struct ThreadView {
 pub struct SuggestionView {
     /// Suggestion id.
     pub suggestion_id: String,
-    /// Where it is.
+    /// Where it is now; its file when it is outdated.
     pub location: String,
+    /// Whether the lines it is about changed since, or were not found for certain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
+    /// Whether the content it is about could not be read now: `location` is where it was made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub place_unknown: bool,
     /// Body.
     pub body: String,
 }
@@ -1522,22 +1542,14 @@ impl<'a> ReviewTools<'a> {
     /// # Errors
     ///
     /// * [`AssistantError::Store`] when stored state cannot be read.
+    /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn threads(
         &self,
         review: &OpenReview,
         query: &PullThreadQuery,
     ) -> Result<ThreadsView, AssistantError> {
         let include_resolved = query.include_resolved;
-        let drafts: Vec<DraftComment> = self
-            .drafts(review)?
-            .into_iter()
-            .filter(|draft| {
-                query
-                    .path
-                    .as_deref()
-                    .is_none_or(|path| draft.anchor.file_path == path)
-            })
-            .collect();
+        let drafts = self.drafts(review)?;
         let mut order: Vec<String> = Vec::new();
         let mut grouped: BTreeMap<String, Vec<DraftComment>> = BTreeMap::new();
         for draft in drafts {
@@ -1549,13 +1561,26 @@ impl<'a> ReviewTools<'a> {
                 .or_default()
                 .push(draft);
         }
+        let anchors: Vec<&DraftAnchor> = order
+            .iter()
+            .map(|thread_id| &first_comment(&grouped[thread_id]).anchor)
+            .collect();
+        let places = self.places(review, &anchors);
         let mut threads = Vec::new();
         let mut omitted = 0;
-        for thread_id in order {
+        for (thread_id, place) in order.into_iter().zip(places) {
             let Some(mut comments) = grouped.remove(&thread_id) else {
                 continue;
             };
             comments.sort_by_key(|comment| (comment.created_at_ms, comment.comment_id.clone()));
+            let at = ThreadAt::new(&comments[0].anchor, place.as_ref());
+            if query
+                .path
+                .as_deref()
+                .is_some_and(|path| at.path != path && comments[0].anchor.file_path != path)
+            {
+                continue;
+            }
             let resolved = comments
                 .iter()
                 .all(|comment| comment.resolved_at_ms.is_some());
@@ -1567,7 +1592,11 @@ impl<'a> ReviewTools<'a> {
             threads.push(ThreadView {
                 thread_id,
                 origin: ThreadOrigin::Local,
-                location: location_label(&first.anchor),
+                location: at.location,
+                made_at: at.made_at,
+                outdated: at.outdated,
+                place_unknown: at.place_unknown,
+                original: at.original,
                 kind: first.thread_kind,
                 severity: first.severity,
                 resolved,
@@ -1578,23 +1607,7 @@ impl<'a> ReviewTools<'a> {
                 comments_omitted: 0,
             });
         }
-        let (target, scope) = review.scope();
-        let suggestions = self
-            .store
-            .list_suggestions(&ListReviewSuggestionsRequest {
-                repo_path: review.repo_root.display().to_string(),
-                target,
-                scope: Some(scope),
-            })?
-            .suggestions
-            .into_iter()
-            .filter(|suggestion| suggestion.status == ReviewSuggestionStatus::Suggested)
-            .map(|suggestion| SuggestionView {
-                suggestion_id: suggestion.suggestion_id,
-                location: location_label(&suggestion.anchor),
-                body: bounded(&suggestion.body, MAX_BODY_BYTES),
-            })
-            .collect();
+        let suggestions = self.pending_suggestions(review)?;
         let snapshot = self.conversation(review)?;
         let mut pull_request_threads = pull_threads::page(snapshot.as_ref(), query);
         if snapshot.is_none() && has_pull_requests(review) {
@@ -1611,6 +1624,44 @@ impl<'a> ReviewTools<'a> {
         Ok(view)
     }
 
+    /// The pending suggestions of `review`, where their lines are now.
+    fn pending_suggestions(
+        &self,
+        review: &OpenReview,
+    ) -> Result<Vec<SuggestionView>, AssistantError> {
+        let (target, scope) = review.scope();
+        let suggested: Vec<ReviewSuggestion> = self
+            .store
+            .list_suggestions(&ListReviewSuggestionsRequest {
+                repo_path: review.repo_root.display().to_string(),
+                target,
+                scope: Some(scope),
+            })?
+            .suggestions
+            .into_iter()
+            .filter(|suggestion| suggestion.status == ReviewSuggestionStatus::Suggested)
+            .collect();
+        let anchors: Vec<&DraftAnchor> = suggested
+            .iter()
+            .map(|suggestion| &suggestion.anchor)
+            .collect();
+        let places = self.places(review, &anchors);
+        Ok(suggested
+            .iter()
+            .zip(places)
+            .map(|(suggestion, place)| {
+                let at = ThreadAt::new(&suggestion.anchor, place.as_ref());
+                SuggestionView {
+                    suggestion_id: suggestion.suggestion_id.clone(),
+                    location: at.location,
+                    outdated: at.outdated,
+                    place_unknown: at.place_unknown,
+                    body: bounded(&suggestion.body, MAX_BODY_BYTES),
+                }
+            })
+            .collect())
+    }
+
     /// One thread of `review` in full: a local thread (by its id), or a pull request thread
     /// (by the id `code_review.list_threads` gives it) with the diff hunk it was written on.
     ///
@@ -1619,6 +1670,7 @@ impl<'a> ReviewTools<'a> {
     /// * [`AssistantError::NotFound`] for an unknown thread, or a pull request thread while the
     ///   review app has not read the review's pull request threads.
     /// * [`AssistantError::Store`] when stored state cannot be read.
+    /// * [`AssistantError::Data`] when the repository cannot be read.
     pub fn thread(
         &self,
         review: &OpenReview,
@@ -1655,10 +1707,16 @@ impl<'a> ReviewTools<'a> {
                 "no thread {thread_id} in this review (code_review.list_threads lists them)"
             ))
         })?;
+        let place = self.places(review, &[&first.anchor]).pop().flatten();
+        let at = ThreadAt::new(&first.anchor, place.as_ref());
         let mut view = ThreadView {
             thread_id: thread_id.to_owned(),
             origin: ThreadOrigin::Local,
-            location: location_label(&first.anchor),
+            location: at.location,
+            made_at: at.made_at,
+            outdated: at.outdated,
+            place_unknown: at.place_unknown,
+            original: at.original,
             kind: first.thread_kind,
             severity: first.severity,
             resolved: comments
@@ -1672,6 +1730,125 @@ impl<'a> ReviewTools<'a> {
         };
         fit::local_thread(&mut view, MAX_THREADS_OUTPUT_BYTES);
         Ok(ThreadDetail::Local(view))
+    }
+
+    /// Where the code of `anchors` is in the versions under review (see
+    /// [`crate::places::current_places`]).
+    fn places(&self, review: &OpenReview, anchors: &[&DraftAnchor]) -> Vec<Option<CurrentPlace>> {
+        crate::places::current_places(
+            self.data,
+            &review.repo_root.display().to_string(),
+            &review.resolved,
+            |anchor| review.groups_of(anchor),
+            anchors,
+        )
+    }
+
+    /// Where the thread made at `anchor` is now, for a message.
+    fn place_label(&self, review: &OpenReview, anchor: &DraftAnchor) -> String {
+        let place = self.places(review, &[anchor]).pop().flatten();
+        let at = ThreadAt::new(anchor, place.as_ref());
+        if at.outdated {
+            format!("{} (outdated)", at.location)
+        } else if at.place_unknown {
+            format!("{} (where it was made)", at.location)
+        } else {
+            at.location
+        }
+    }
+
+    /// [`Self::anchor`] for something that is saved: uncommitted content it is on is kept as a
+    /// Git object, so it can be followed once the file changes. Where that is not possible, such
+    /// as in a repository that cannot be written, the comment records no content.
+    fn kept_anchor(
+        &self,
+        review: &OpenReview,
+        location: &Location,
+    ) -> Result<DraftAnchor, AssistantError> {
+        let (mut anchor, mapped) = self.anchor_and_lines(review, location)?;
+        let AnchorTarget::Lines(lines) = target_of(&anchor) else {
+            return Ok(anchor);
+        };
+        let path = anchor.file_path.clone();
+        let (_, entry) = self.find_file(review, &path, location.source.as_deref())?;
+        let blob = |side| -> Option<String> {
+            let blob = match side {
+                ReviewLineSide::Old => &entry.old_blob,
+                ReviewLineSide::New => &entry.new_blob,
+            };
+            if *blob != ReviewBlobRef::WorkingTree {
+                return blob.oid().map(str::to_owned);
+            }
+            // The line numbers are of the content read above; a file saved since is not pinned
+            // when they name other text in it.
+            self.data
+                .content_pin(&ReviewContentPinRequest {
+                    repo_path: review.repo_root.display().to_string(),
+                    path: path.clone(),
+                    lines: self.new_texts(review, &entry, &mapped)?,
+                })
+                .ok()?
+                .blob_oid
+        };
+        let (other, both) = match lines.end_side {
+            ReviewLineSide::Old => (ReviewLineSide::New, lines.new.is_some()),
+            ReviewLineSide::New => (ReviewLineSide::Old, lines.old.is_some()),
+        };
+        anchor.blob_oid = blob(lines.end_side);
+        if lines.is_range && both {
+            anchor.other_blob_oid = blob(other);
+        }
+        Ok(anchor)
+    }
+
+    /// The new-side lines among `mapped` with their text: an added line's from the diff, an
+    /// unchanged one's from the base. `None` when the base cannot be read.
+    fn new_texts(
+        &self,
+        review: &OpenReview,
+        entry: &ReviewIndexEntry,
+        mapped: &[MappedText],
+    ) -> Option<Vec<ReviewPinnedLine>> {
+        let unread: Vec<u32> = mapped
+            .iter()
+            .filter(|(at, text)| at.new.is_some() && text.is_none())
+            .filter_map(|(at, _)| at.old)
+            .collect();
+        let mut base = BTreeMap::new();
+        if let (Some(&first), Some(&last)) = (unread.iter().min(), unread.iter().max()) {
+            let mut next = first;
+            while next <= last {
+                let page = self
+                    .data
+                    .blob_lines_get(&ReviewBlobLinesRequest {
+                        repo_path: review.repo_root.display().to_string(),
+                        blob: ReviewBlobSelector::Object {
+                            oid: entry.old_blob.oid()?.to_owned(),
+                        },
+                        start_line: next,
+                        count: (last - next + 1).min(MAX_CONTENT_LINES),
+                    })
+                    .ok()?;
+                if page.lines.is_empty() {
+                    return None;
+                }
+                for text in page.lines {
+                    base.insert(next, text);
+                    next += 1;
+                }
+            }
+        }
+        mapped
+            .iter()
+            .filter_map(|(at, text)| Some((at.new?, at.old, text)))
+            .map(|(line, old, text)| {
+                let text = text.as_ref().or_else(|| base.get(&old?))?;
+                Some(ReviewPinnedLine {
+                    line,
+                    text: text.strip_suffix('\r').unwrap_or(text).to_owned(),
+                })
+            })
+            .collect()
     }
 
     /// The review's pull request threads as the review app last read them; none for a review
@@ -1723,6 +1900,15 @@ impl<'a> ReviewTools<'a> {
         review: &OpenReview,
         location: &Location,
     ) -> Result<DraftAnchor, AssistantError> {
+        Ok(self.anchor_and_lines(review, location)?.0)
+    }
+
+    /// [`Self::anchor`] with the lines it covers.
+    fn anchor_and_lines(
+        &self,
+        review: &OpenReview,
+        location: &Location,
+    ) -> Result<(DraftAnchor, Vec<MappedText>), AssistantError> {
         let mut anchor = DraftAnchor {
             group: None,
             kind: ReviewAnchorKind::Review,
@@ -1750,7 +1936,7 @@ impl<'a> ReviewTools<'a> {
             .as_deref()
             .filter(|path| !path.trim().is_empty())
         else {
-            return Ok(anchor);
+            return Ok((anchor, Vec::new()));
         };
         let (index, entry) = self.find_file(review, path, location.source.as_deref())?;
         let resolved = &review.resolved[index];
@@ -1763,7 +1949,7 @@ impl<'a> ReviewTools<'a> {
         }
         anchor.head_oid = resolved.head.commit_oid().map(str::to_owned);
         let Some(start) = location.line else {
-            return Ok(anchor);
+            return Ok((anchor, Vec::new()));
         };
         let end = location.end_line.unwrap_or(start);
         if start == 0 || end < start {
@@ -1811,7 +1997,14 @@ impl<'a> ReviewTools<'a> {
             &entry.new_blob
         };
         anchor.blob_oid = blob.oid().map(str::to_owned);
-        Ok(anchor)
+        let lines = lines
+            .into_iter()
+            .map(|line| {
+                let text = line.new.and_then(|new| map.added.get(&new)).cloned();
+                (line, text)
+            })
+            .collect();
+        Ok((anchor, lines))
     }
 
     /// Line numbers of one file on both sides, from its hunks.
@@ -1847,6 +2040,11 @@ impl<'a> ReviewTools<'a> {
                 hunk.new_count,
             ));
             for line in hunk.lines {
+                if line.kind == ReviewLineKind::Added
+                    && let Some(new) = line.new_line
+                {
+                    map.added.insert(new, line.content);
+                }
                 map.changed.push(Mapped {
                     old: line.old_line,
                     new: line.new_line,
@@ -1871,9 +2069,9 @@ impl<'a> ReviewTools<'a> {
         classification: Option<(ReviewThreadKind, ReviewThreadSeverity)>,
     ) -> Result<Written, AssistantError> {
         let body = checked_body(body)?;
-        let anchor = self.anchor(review, location)?;
+        let anchor = self.kept_anchor(review, location)?;
         let label = location_label(&anchor);
-        let saved = self.save_draft(review, anchor.clone(), body)?;
+        let saved = self.save_draft(review, anchor.clone(), None, body)?;
         if let Some((thread_kind, severity)) = classification {
             let (target, scope) = review.scope();
             self.store
@@ -1882,7 +2080,7 @@ impl<'a> ReviewTools<'a> {
                     target,
                     scope: Some(scope),
                     anchor,
-                    thread_id: None,
+                    thread_id: Some(saved.thread_id.clone()),
                     thread_kind,
                     severity,
                 })?;
@@ -1898,6 +2096,7 @@ impl<'a> ReviewTools<'a> {
         &self,
         review: &OpenReview,
         anchor: DraftAnchor,
+        thread_id: Option<&str>,
         body: String,
     ) -> Result<DraftComment, AssistantError> {
         let (target, scope) = review.scope();
@@ -1908,7 +2107,7 @@ impl<'a> ReviewTools<'a> {
                 target,
                 scope: Some(scope),
                 anchor,
-                thread_id: None,
+                thread_id: thread_id.map(str::to_owned),
                 body,
             })?
             .draft)
@@ -1946,8 +2145,8 @@ impl<'a> ReviewTools<'a> {
         refuse_pull_thread(thread_id, "reply to")?;
         let body = checked_body(body)?;
         let anchor = self.thread_anchor(review, thread_id)?;
-        let label = location_label(&anchor);
-        let saved = self.save_draft(review, anchor, body)?;
+        let label = self.place_label(review, &anchor);
+        let saved = self.save_draft(review, anchor, Some(thread_id), body)?;
         Ok(Written {
             message: format!("replied in the thread at {label}"),
             thread_id: Some(saved.thread_id),
@@ -1969,14 +2168,14 @@ impl<'a> ReviewTools<'a> {
     ) -> Result<Written, AssistantError> {
         refuse_pull_thread(thread_id, if resolved { "resolve" } else { "reopen" })?;
         let anchor = self.thread_anchor(review, thread_id)?;
-        let label = location_label(&anchor);
+        let label = self.place_label(review, &anchor);
         let (target, scope) = review.scope();
         let response = self.store.resolve_thread(ResolveThreadRequest {
             repo_path: review.repo_root.display().to_string(),
             target,
             scope: Some(scope),
             anchor,
-            thread_id: None,
+            thread_id: Some(thread_id.to_owned()),
             resolved,
         })?;
         Ok(Written {
@@ -2176,7 +2375,7 @@ impl<'a> ReviewTools<'a> {
             text.push_str("\n```");
         }
         let text = checked_body(&text)?;
-        let anchor = self.anchor(review, location)?;
+        let anchor = self.kept_anchor(review, location)?;
         let label = location_label(&anchor);
         let suggestion_id = format!(
             "suggestion-{}-{now_ms}",
@@ -2235,7 +2434,7 @@ impl<'a> ReviewTools<'a> {
     /// # Errors
     ///
     /// * [`AssistantError::Store`] for an unknown publisher, or when the bundle cannot be built
-    ///   or written.
+    ///   or written, also because the place of an unresolved comment could not be read.
     pub fn publish(
         &mut self,
         review: &OpenReview,
@@ -2255,8 +2454,44 @@ impl<'a> ReviewTools<'a> {
             publisher_id: publisher_id.to_owned(),
             options,
         };
+        let workspace = request.workspace.clone();
+        let (publisher_id, options) = (request.publisher_id.clone(), request.options.clone());
+        let mut bundle = self.store.unplaced_review_bundle(request)?;
+        crate::places::check_sources(&review.workspace.sources, &review.resolved, &bundle)
+            .map_err(StoreError::from)?;
+        // The store cannot resolve pull requests; the open review has.
+        crate::places::place_bundle(
+            self.data,
+            &bundle.repo_root.clone(),
+            &review.resolved,
+            |anchor| review.groups_of(anchor),
+            &mut bundle,
+        )
+        .map_err(StoreError::from)?;
+        let request = PublishBundleRequest {
+            publisher_id,
+            bundle,
+            options,
+        };
         if submit {
-            let response = self.store.publish_submit(request)?;
+            let response = crate::store::submit_bundle(&request)?;
+            if let Some(workspace) = workspace {
+                self.store.save_publish_record(SavePublishRecordRequest {
+                    workspace,
+                    review_id: request.bundle.review_id,
+                    publisher_id: response.publisher_id.clone(),
+                    submitted: response.submitted,
+                    published_thread_anchors: request
+                        .bundle
+                        .threads
+                        .iter()
+                        .filter_map(|thread| thread.comments.first())
+                        .map(|comment| comment.anchor.clone())
+                        .collect(),
+                    output: response.output.clone(),
+                    message: response.message.clone(),
+                })?;
+            }
             Ok(format!(
                 "{}{}",
                 response.message,
@@ -2265,11 +2500,49 @@ impl<'a> ReviewTools<'a> {
                     .map_or_default(|output| format!("\n{output}"))
             ))
         } else {
-            let response = self.store.publish_preview(request)?;
-            Ok(response.preview)
+            Ok(crate::store::preview_bundle(&request)?.preview)
         }
     }
 }
+
+/// The first comment of a thread, which carries its anchor.
+fn first_comment(comments: &[DraftComment]) -> &DraftComment {
+    comments
+        .iter()
+        .min_by_key(|comment| (comment.created_at_ms, &comment.comment_id))
+        .expect("a thread has a comment")
+}
+
+/// Where a thread is, as a [`ThreadView`] says it.
+struct ThreadAt {
+    path: String,
+    location: String,
+    made_at: Option<String>,
+    outdated: bool,
+    place_unknown: bool,
+    original: Option<String>,
+}
+
+impl ThreadAt {
+    fn new(made: &DraftAnchor, place: Option<&CurrentPlace>) -> Self {
+        let now = place.map_or(made, |place| &place.anchor);
+        let location = location_label(now);
+        let made_at = location_label(made);
+        Self {
+            path: now.file_path.clone(),
+            made_at: (made_at != location).then_some(made_at),
+            location,
+            outdated: place.is_some_and(|place| place.outdated),
+            place_unknown: place.is_some_and(|place| place.unknown),
+            original: place
+                .filter(|place| place.outdated && !place.original.is_empty())
+                .map(|place| place.original_text().join("\n")),
+        }
+    }
+}
+
+/// A line with its text when the diff shows it as added.
+type MappedText = (Mapped, Option<String>);
 
 /// A file line on both sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2296,6 +2569,8 @@ struct LineMap {
     /// `(old_start, old_count, new_start, new_count)` of each hunk.
     hunks: Vec<(u32, u32, u32, u32)>,
     changed: Vec<Mapped>,
+    /// Text of the added lines, by number.
+    added: BTreeMap<u32, String>,
     exists_old: bool,
     exists_new: bool,
 }

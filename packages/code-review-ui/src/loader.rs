@@ -45,6 +45,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// Where annotations whose file changed are now, as asked for one document.
+#[derive(Debug)]
+pub struct Followed {
+    /// Document generation the question was asked for.
+    pub generation: u64,
+    /// Ticket of the question.
+    pub ticket: Ticket,
+    /// The question.
+    pub request: bcode_code_review_models::ReviewCommentsFollowRequest,
+    /// The answer, or why there is none.
+    pub result: Result<bcode_code_review_models::ReviewCommentsFollowResponse, String>,
+}
+
 /// Results delivered from spawned work to the surface.
 #[derive(Debug)]
 pub enum Message {
@@ -127,6 +140,9 @@ pub enum Message {
         /// Outcome.
         result: NeedResult,
     },
+    /// Where annotations whose file changed are now (see
+    /// [`bcode_code_review::document::ReviewDocument::take_follow`]).
+    Followed(Box<Followed>),
     /// Whole text of one blob side, for highlighting.
     BlobText {
         /// Cache key of the highlight to produce.

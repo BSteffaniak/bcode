@@ -146,6 +146,8 @@ mod agent;
 pub mod card;
 pub mod compare;
 pub mod file;
+mod follow;
+pub use follow::UNKNOWN_PLACE;
 pub mod lift;
 pub mod thread_card;
 
@@ -2542,7 +2544,8 @@ const fn outdated_label(reason: bcode_code_review::document::OutdatedReason) -> 
     match reason {
         OutdatedReason::FileMissing => "outdated: file not in review",
         OutdatedReason::LineMissing => "outdated: line removed",
-        OutdatedReason::LineChanged => "outdated: line changed",
+        OutdatedReason::LineChanged => "outdated: lines changed",
+        OutdatedReason::PlaceUnclear => "outdated: place not clear",
         OutdatedReason::RevisionChanged => "outdated: older revision",
         OutdatedReason::ContentChanged => "outdated: file changed",
     }
@@ -2568,13 +2571,25 @@ fn thread_rows(
     let look = Look::of(&thread.thread_id, folds, theme);
     let layout = card.layout(indent, width);
     let inner = layout.inner();
-    if let Some(external) = notes.external(&thread.thread_id) {
-        return external_card(thread, external, notes, &look, theme, inner).rows(layout, theme);
+    let mut card = match (
+        notes.external(&thread.thread_id),
+        notes.remote(&thread.thread_id),
+    ) {
+        (Some(external), _) => external_card(thread, external, notes, &look, theme, inner),
+        (None, Some(remote)) => remote_card(thread, remote, notes, &look, theme, inner),
+        (None, None) => local_card(thread, notes, &look, theme, inner),
+    };
+    let was = follow::old_text(thread.placement, thread.original.as_deref(), theme, inner);
+    if !was.is_empty() {
+        card.sections.insert(
+            0,
+            thread_card::Section {
+                lines: was,
+                actions: Vec::new(),
+            },
+        );
     }
-    if let Some(remote) = notes.remote(&thread.thread_id) {
-        return remote_card(thread, remote, notes, &look, theme, inner).rows(layout, theme);
-    }
-    local_card(thread, notes, &look, theme, inner).rows(layout, theme)
+    card.rows(layout, theme)
 }
 
 /// What a thread card shows besides its comments: folded, viewed, new.
@@ -2766,12 +2781,11 @@ fn local_title(
             Span::styled("open", theme.badge_open)
         }],
     ];
-    if let bcode_code_review::document::AnchorPlacement::Outdated(reason) = thread.placement {
-        title.push(vec![Span::styled(
-            outdated_label(reason),
-            theme.badge_outdated,
-        )]);
-    }
+    title.extend(follow::chip(
+        thread.placement,
+        thread.original.as_deref(),
+        theme,
+    ));
     if comments
         .iter()
         .any(|comment| super::notes::is_local(&comment.comment_id))
@@ -2973,12 +2987,11 @@ fn external_card<'a>(
             )]);
         }
     }
-    if let bcode_code_review::document::AnchorPlacement::Outdated(reason) = thread.placement {
-        title.push(vec![Span::styled(
-            outdated_label(reason),
-            theme.badge_outdated,
-        )]);
-    }
+    title.extend(follow::chip(
+        thread.placement,
+        thread.original.as_deref(),
+        theme,
+    ));
     let mut sections = Vec::new();
     if let Some(message) = &external.message {
         sections.push(thread_card::Section {

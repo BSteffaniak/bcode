@@ -428,7 +428,7 @@ fn a_card_goes_with_its_thread_near_its_code_on_its_file_and_on_its_layer() {
     assert_eq!(card.exchange_id.as_deref(), Some(exchange_id.as_str()));
     assert_eq!(
         card.placement,
-        AnchorPlacement::Outdated(OutdatedReason::RevisionChanged)
+        AnchorPlacement::Outdated(OutdatedReason::LineChanged)
     );
 }
 
@@ -486,6 +486,43 @@ fn thread_path(setup: &Setup, thread_id: &str) -> String {
         .clone()
 }
 
+fn assert_panel_lists_the_question_after_its_thread(setup: &mut Setup) {
+    setup.scenario.key("shift+t");
+    let screen = stable(&mut setup.scenario);
+    let pane = setup
+        .scenario
+        .surface()
+        .body_area(crate::surface::THREADS_PANE_ID)
+        .expect("threads panel");
+    let rows: Vec<String> = (pane.y + 1..pane.bottom() - 1)
+        .map(|y| screen.text_in(pane, y))
+        .filter(|row| row.contains("open note") || row.contains("Is this note right?"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{}", screen.text());
+    assert!(rows[0].contains("open note"), "{rows:?}");
+    assert!(rows[1].contains("Is this note right?"), "{rows:?}");
+    setup.scenario.key("shift+t");
+    stable(&mut setup.scenario);
+}
+
+fn delete_drafts(setup: &Setup) {
+    let scope = NoteScope::for_workspace(&setup.workspace);
+    let drafts: ListDraftsResponse = setup.backend.call_now(ListDraftsRequest {
+        repo_path: scope.repo_path.display().to_string(),
+        target: scope.target.clone(),
+        scope: scope.scope.clone(),
+    });
+    for draft in drafts.drafts {
+        let _: bcode_code_review_models::DeleteDraftResponse =
+            setup.backend.call_now(DeleteDraftRequest {
+                repo_path: scope.repo_path.display().to_string(),
+                target: scope.target.clone(),
+                scope: scope.scope.clone(),
+                comment_id: draft.comment_id,
+            });
+    }
+}
+
 #[test]
 fn a_card_asked_from_a_local_thread_stays_with_it_until_the_thread_is_deleted() {
     let fixture = interaction::fixture();
@@ -504,54 +541,73 @@ fn a_card_asked_from_a_local_thread_stays_with_it_until_the_thread_is_deleted() 
         assert_eq!(placed, AnchorPlacement::Line);
     }
 
-    // The threads panel lists the question right after its thread.
-    setup.scenario.key("shift+t");
-    let screen = stable(&mut setup.scenario);
-    let pane = setup
-        .scenario
-        .surface()
-        .body_area(crate::surface::THREADS_PANE_ID)
-        .expect("threads panel");
-    let rows: Vec<String> = (pane.y + 1..pane.bottom() - 1)
-        .map(|y| screen.text_in(pane, y))
-        .filter(|row| row.contains("open note") || row.contains("Is this note right?"))
-        .collect();
-    assert_eq!(rows.len(), 2, "{}", screen.text());
-    assert!(rows[0].contains("open note"), "{rows:?}");
-    assert!(rows[1].contains("Is this note right?"), "{rows:?}");
-    setup.scenario.key("shift+t");
-    stable(&mut setup.scenario);
+    assert_panel_lists_the_question_after_its_thread(&mut setup);
 
-    // The file changes: the thread is outdated on its file, and the card stays with it.
+    // The file changes elsewhere: the thread stays on its line, moved down with it, and the
+    // card with the thread.
     let path = thread_path(&setup, &thread_id);
     push_edit(&fixture, HEAD_BRANCH, &path, |text| {
-        format!("{text}// edited\n")
+        format!("// first\n{text}// edited\n")
     });
-    let setup = interaction::setup_with_backend(&fixture, &setup, 170, 50);
+    let made = setup.scenario.surface().notes().thread(&thread_id)[0]
+        .anchor
+        .clone();
+    let made_line = made.new_line.expect("on an added line");
+    let mut setup = interaction::setup_with_backend(&fixture, &setup, 170, 50);
+    {
+        let doc = setup.scenario.surface().document().expect("document");
+        let (placed, lines) = assert_card_follows_doc(doc, &asked.exchange_id);
+        assert_eq!(placed, AnchorPlacement::Line);
+        let moved = made_line + 1;
+        assert_eq!(lines, Some((ReviewLineSide::New, moved, moved)));
+    }
+    let at = index_of(&setup.scenario, &first_thread(&setup.scenario));
+    move_to(&mut setup.scenario, at);
+    let shown = stable(&mut setup.scenario).text();
+    assert!(
+        shown.contains(&format!("moved from L{made_line}")),
+        "{shown}"
+    );
+
+    // Its line changes: thread and card are outdated on the file, with the old line shown.
+    let mut old_line = String::new();
+    push_edit(&fixture, HEAD_BRANCH, &path, |text| {
+        text.lines()
+            .enumerate()
+            .map(|(index, line)| {
+                if index == usize::try_from(made_line).expect("line") {
+                    line.clone_into(&mut old_line);
+                    "rewritten since\n".to_owned()
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect()
+    });
+    let mut setup = interaction::setup_with_backend(&fixture, &setup, 170, 50);
     {
         let doc = setup.scenario.surface().document().expect("document");
         assert_eq!(
             assert_card_follows_doc(doc, &asked.exchange_id).0,
-            AnchorPlacement::Outdated(OutdatedReason::ContentChanged)
+            AnchorPlacement::Outdated(OutdatedReason::LineChanged)
         );
     }
+    let at = index_of(&setup.scenario, &first_thread(&setup.scenario));
+    move_to(&mut setup.scenario, at);
+    let shown = stable(&mut setup.scenario).text();
+    assert!(shown.contains("outdated: lines changed"), "{shown}");
+    assert!(shown.contains(old_line.trim()), "{shown}");
+    // What is stored is where it was made.
+    assert_eq!(
+        setup.scenario.surface().notes().thread(&thread_id)[0].anchor,
+        made
+    );
+    setup.scenario.key("shift+t");
+    let panel = stable(&mut setup.scenario).text();
+    assert!(panel.contains("outdated open"), "{panel}");
 
     // The thread is deleted: the card stays, at the anchor it was asked about.
-    let scope = NoteScope::for_workspace(&setup.workspace);
-    let drafts: ListDraftsResponse = setup.backend.call_now(ListDraftsRequest {
-        repo_path: scope.repo_path.display().to_string(),
-        target: scope.target.clone(),
-        scope: scope.scope.clone(),
-    });
-    for draft in drafts.drafts {
-        let _: bcode_code_review_models::DeleteDraftResponse =
-            setup.backend.call_now(DeleteDraftRequest {
-                repo_path: scope.repo_path.display().to_string(),
-                target: scope.target.clone(),
-                scope: scope.scope.clone(),
-                comment_id: draft.comment_id,
-            });
-    }
+    delete_drafts(&setup);
     let setup = interaction::setup_with_backend(&fixture, &setup, 170, 50);
     let doc = setup.scenario.surface().document().expect("document");
     assert!(
@@ -566,7 +622,7 @@ fn a_card_asked_from_a_local_thread_stays_with_it_until_the_thread_is_deleted() 
         .expect("the card is still shown");
     assert_eq!(
         card.placement,
-        AnchorPlacement::Outdated(OutdatedReason::ContentChanged)
+        AnchorPlacement::Outdated(OutdatedReason::LineChanged)
     );
 }
 

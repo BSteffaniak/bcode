@@ -153,6 +153,10 @@ mod tests {
             thread_id: format!("t{index}"),
             origin: ThreadOrigin::Local,
             location: "src/lib.rs:1".to_owned(),
+            made_at: None,
+            outdated: false,
+            place_unknown: false,
+            original: None,
             kind: ReviewThreadKind::default(),
             severity: ReviewThreadSeverity::default(),
             resolved: false,
@@ -185,6 +189,8 @@ mod tests {
                 .map(|index| SuggestionView {
                     suggestion_id: format!("s{index}"),
                     location: "src/lib.rs:1".to_owned(),
+                    outdated: false,
+                    place_unknown: false,
                     body: "s".repeat(1024),
                 })
                 .collect(),

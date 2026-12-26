@@ -18,6 +18,7 @@ mod compare;
 mod conversation;
 mod feed;
 mod files;
+mod follow;
 mod guide;
 mod guide_assistant;
 mod guide_fanout;

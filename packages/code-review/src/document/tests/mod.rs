@@ -5,6 +5,7 @@ mod benchmark;
 mod chrome;
 mod compare;
 mod expansion;
+mod follow;
 mod integration;
 mod navigation;
 mod sequence;

@@ -394,8 +394,7 @@ impl ReviewSurface {
         let duplicate = self.notes.suggestions().iter().any(|suggestion| {
             suggestion.status == ReviewSuggestionStatus::Suggested
                 && suggestion.body.trim() == answer
-                && notes::anchor_identity(&suggestion.anchor)
-                    == notes::anchor_identity(&exchange.anchor)
+                && suggestion.anchor.same_place(&exchange.anchor)
         });
         if duplicate {
             self.set_status("this answer is already suggested", StatusSeverity::Info);
@@ -436,8 +435,7 @@ impl ReviewSurface {
             .file
             .as_ref()
             .map_or_else(|| "the review".to_owned(), |file| file.path.clone());
-        let draft = self.persisted_anchor(&anchor);
-        self.notes.add_draft(draft, body, None, None, now_ms());
+        self.draft_at(&anchor, body, None, now_ms());
         self.sync_notes();
         self.set_status("drafted the assistant's answer", StatusSeverity::Success);
         Ok(format!("drafted a comment on {label}"))
@@ -448,10 +446,10 @@ impl ReviewSurface {
         let Some((exchange, answer)) = self.answer_at_cursor() else {
             return;
         };
-        let identity = notes::anchor_identity(&exchange.anchor);
-        let duplicate = self.notes.drafts().iter().any(|draft| {
-            draft.body.trim() == answer && notes::anchor_identity(&draft.anchor) == identity
-        });
+        let duplicate =
+            self.notes.drafts().iter().any(|draft| {
+                draft.body.trim() == answer && draft.anchor.same_place(&exchange.anchor)
+            });
         if duplicate {
             self.set_status(
                 "this answer is already a draft comment",
@@ -552,7 +550,10 @@ impl ReviewSurface {
                     .thread(&thread_id)
                     .first()
                     .map(|first| first.anchor.clone())?;
-                Some((self.doc_anchor(&first), Some(thread_id)))
+                let key = ItemKey::Thread {
+                    thread_id: thread_id.clone(),
+                };
+                Some((self.anchor_now(&key, &first), Some(thread_id)))
             }
             // An answer to a question asked from a thread: about that thread, where it is now.
             Some(Target::Agent {
@@ -562,7 +563,8 @@ impl ReviewSurface {
                 let exchange = self.notes.exchange(&exchange_id)?;
                 let anchor = self.notes.exchange_anchor(exchange).clone();
                 let thread = self.notes.exchange_thread(exchange).map(str::to_owned);
-                Some((self.doc_anchor(&anchor), thread))
+                let key = ItemKey::AgentThread { id: exchange_id };
+                Some((self.anchor_now(&key, &anchor), thread))
             }
             _ => self.cursor_anchor().map(|anchor| (anchor, None)),
         }
@@ -952,7 +954,7 @@ impl ReviewSurface {
             let _ = writeln!(
                 out,
                 "### {} · {} · {} · {}",
-                super::annotate::location_label(&first.anchor),
+                self.thread_place(thread, &first.anchor),
                 notes::kind_label(first.thread_kind),
                 notes::severity_label(first.severity),
                 if first.resolved_at_ms.is_some() {

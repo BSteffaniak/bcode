@@ -489,6 +489,24 @@ impl Fake {
     ///
     /// Panics when the synthetic data is inconsistent (a test bug).
     pub fn settle(&self, doc: &mut ReviewDocument) {
+        // Synthetic blobs are in no repository, so nothing made on another blob is followed.
+        while let Some((ticket, request)) = doc.take_follow() {
+            let unavailable = |comment: &bcode_code_review_models::ReviewFollowComment| {
+                bcode_code_review_models::ReviewFollowedComment {
+                    outcome: bcode_code_review_models::ReviewFollowOutcome::Unavailable,
+                    path: comment.path.clone(),
+                    old_start: None,
+                    old_end: None,
+                    new_start: None,
+                    new_end: None,
+                    original: Vec::new(),
+                    omitted: 0,
+                }
+            };
+            let comments = request.comments.iter().map(unavailable).collect();
+            let response = bcode_code_review_models::ReviewCommentsFollowResponse { comments };
+            doc.accept_follow(ticket, &request, response);
+        }
         for _ in 0..10_000 {
             let needs = doc.take_needs();
             if needs.is_empty() {

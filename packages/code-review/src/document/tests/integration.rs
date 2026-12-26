@@ -14,7 +14,11 @@ use bcode_code_review_models::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn serve(service: &ReviewData, doc: &mut ReviewDocument) {
+pub(super) fn serve(service: &ReviewData, doc: &mut ReviewDocument) {
+    while let Some((ticket, request)) = doc.take_follow() {
+        let response = service.comments_follow(&request).expect("follow");
+        doc.accept_follow(ticket, &request, response);
+    }
     for _ in 0..1_000 {
         let needs = doc.take_needs();
         if needs.is_empty() {
@@ -69,7 +73,11 @@ fn lines_at(fixture: &GitFixture, revision: &RevisionRef, path: &str) -> Vec<Str
         .collect()
 }
 
-fn resolve(service: &ReviewData, repo: &Path, sources: Vec<ReviewSource>) -> Vec<ResolvedSource> {
+pub(super) fn resolve(
+    service: &ReviewData,
+    repo: &Path,
+    sources: Vec<ReviewSource>,
+) -> Vec<ResolvedSource> {
     service
         .resolve_sources(&ResolveReviewSourcesRequest {
             browse: bcode_code_review_models::BrowseOptions::default(),
@@ -81,7 +89,11 @@ fn resolve(service: &ReviewData, repo: &Path, sources: Vec<ReviewSource>) -> Vec
         .sources
 }
 
-fn inputs(service: &ReviewData, repo: &Path, resolved: Vec<ResolvedSource>) -> Vec<SourceInput> {
+pub(super) fn inputs(
+    service: &ReviewData,
+    repo: &Path,
+    resolved: Vec<ResolvedSource>,
+) -> Vec<SourceInput> {
     resolved
         .into_iter()
         .map(|source| {
