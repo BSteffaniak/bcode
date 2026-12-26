@@ -19,7 +19,8 @@ struct Args {
     /// Run as if started in this directory.
     #[arg(short = 'C', long = "path", value_name = "DIR")]
     path: Option<PathBuf>,
-    /// Print which configuration files are read, in order, and exit.
+    /// Print which configuration files are read for the current directory, in order, and exit,
+    /// ignoring any subcommand.
     #[arg(long)]
     print_config_paths: bool,
     /// Start with every review's agents in permission bypass: their tools run without asking.
@@ -58,7 +59,8 @@ fn chosen_bcode(option: Option<PathBuf>, bcode_bin: Option<OsString>) -> ReviewB
 ///
 /// # Panics
 ///
-/// Panics if printing to standard output or standard error fails.
+/// Panics if printing to standard output or standard error fails, or if the app or `publish` runs
+/// outside a Tokio runtime.
 pub async fn run(embed_bcode: impl FnOnce() -> Result<(), String>) -> ExitCode {
     let args = Args::parse();
     if let Some(path) = &args.path
