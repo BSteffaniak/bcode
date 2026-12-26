@@ -42,6 +42,8 @@ impl std::fmt::Debug for UsageRecorder<'_> {
 
 impl<'a> UsageRecorder<'a> {
     /// Create a recorder with explicit capture opt-in and already resolved billing settings.
+    ///
+    /// Invalid `requested` settings are discarded and recorded as a capture failure.
     #[must_use]
     pub fn new(
         provider: &str,
@@ -297,6 +299,8 @@ impl<F: Fn(ProviderTurnEvent)> std::ops::DerefMut for ScopedUsageRecorder<'_, F>
 }
 
 /// Shared offline dispatch: identity validation and decoder selection are not plugin boilerplate.
+///
+/// While the evidence is not marked `complete`, output and total token counts are withheld.
 ///
 /// # Errors
 ///

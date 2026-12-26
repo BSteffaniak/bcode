@@ -251,10 +251,13 @@ pub struct StructuredJsonCandidate {
 /// complete objects and arrays, bounds both work and memory, and records containment ranges so the
 /// application can prefer maximal candidates after canonical schema validation.
 ///
+/// Values over 256 KiB, and embedded values in a code fence labeled other than `json`, are skipped
+/// without an error.
+///
 /// # Errors
 ///
-/// Returns an error when the response exceeds its byte bound, candidate enumeration exceeds its
-/// bound, or a parsed candidate cannot be canonically encoded.
+/// Returns an error when the response exceeds 1 MiB, candidate enumeration exceeds 128, or a
+/// parsed candidate cannot be canonically encoded.
 pub fn catalog_structured_json_candidates(
     text: &str,
 ) -> Result<Vec<StructuredJsonCandidate>, String> {
@@ -888,6 +891,8 @@ impl Drop for TurnStore {
 impl TurnStore {
     /// Insert a new turn and return its provider turn id and state.
     ///
+    /// The turn's `TurnStarted` event is already queued.
+    ///
     /// # Panics
     ///
     /// Panics before modifying the store if the turn identity space is exhausted.
@@ -897,7 +902,8 @@ impl TurnStore {
 
     /// Insert a request with explicit originating capture, including at a plugin boundary.
     /// Request identity must already be present in the supplied capture correlation. This does
-    /// not derive identity from metadata or enable observation implicitly.
+    /// not derive identity from metadata or enable observation implicitly. As with
+    /// [`Self::insert_started`], `TurnStarted` is already queued.
     ///
     /// # Panics
     /// Panics before modifying the store if the turn identity space is exhausted.
@@ -992,7 +998,7 @@ const SENSITIVE_DIAGNOSTIC_KEYS: &[&str] = &[
 ///
 /// Adapters must apply this before copying an upstream message into `ProviderError::message`,
 /// `provider_message`, or a preserved source. The sanitizer recognizes common header, JSON, form,
-/// query-string, URL-userinfo, bearer/basic-token, and AWS access-key shapes. It deliberately does
+/// query-string, URL-password, bearer/basic-token, and AWS access-key shapes. It deliberately does
 /// not promise reversible or lossless diagnostics.
 #[must_use]
 pub fn sanitize_provider_diagnostic(message: &str) -> String {

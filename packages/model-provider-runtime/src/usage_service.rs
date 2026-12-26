@@ -5,9 +5,11 @@ use bmux_plugin_sdk::author;
 
 /// Answer `normalize_usage` from the provider's registered decoders.
 ///
+/// While the evidence is not marked `complete`, output and total token counts are withheld.
+///
 /// # Errors
 ///
-/// Returns `usage_normalization_failed` when the evidence is incomplete, unsupported or
+/// Returns `usage_normalization_failed` when the evidence is incompletely captured, unsupported or
 /// invalid.
 pub fn normalize_usage_service(
     provider: &str,

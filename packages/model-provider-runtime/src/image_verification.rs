@@ -48,7 +48,8 @@ pub struct ImageVerificationOptions {
     pub provider_context: ProviderRequestContext,
     /// Catalog-resolved model, not an ad-hoc model identifier match.
     pub model: ModelInfo,
-    /// Ordered authorized image fixtures. These are not persisted by the harness.
+    /// Ordered authorized image fixtures, at most 8 with 5 MiB of base64 data in total. These are
+    /// not persisted by the harness.
     pub images: Vec<ImageContent>,
     /// Which independently negotiated message shape to probe.
     pub source: ImageVerificationSource,

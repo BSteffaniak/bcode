@@ -5,6 +5,10 @@ use bcode_session_models::OriginalUsage;
 /// Accept original reports only from the provider that owns this request attempt.
 /// Both regular turns and compaction use this boundary rather than trusting event labels.
 ///
+/// `Ok` does not mean the reports were kept: past the evidence limits, on conflicting requested
+/// settings, or after an earlier capture failure, they are dropped and `target`'s `capture_issue`
+/// records a failure.
+///
 /// # Errors
 ///
 /// Rejects foreign provider attribution, an API shape differing from the evidence already in
