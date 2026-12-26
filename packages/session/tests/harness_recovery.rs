@@ -390,6 +390,7 @@ fn empty_page(retained: Option<&str>) -> HarnessObservationPage {
             completeness: HarnessCompleteness::Complete,
         },
         live: Vec::new(),
+        approval_inputs: Vec::new(),
     }
 }
 

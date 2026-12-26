@@ -188,6 +188,7 @@ impl Fixture {
                     completeness: HarnessCompleteness::Complete,
                     status: idle(),
                     live: Vec::new(),
+                    approval_inputs: Vec::new(),
                 },
                 host_decisions: Vec::new(),
             },

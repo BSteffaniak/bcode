@@ -316,6 +316,7 @@ fn confirmation_is_fenced_to_exact_prepared_selection_and_native_evidence() {
         HarnessServiceResponseKind::Observations {
             response: HarnessObservationPage {
                 live: Vec::new(),
+                approval_inputs: Vec::new(),
                 retention: None,
                 hydration_requests: Vec::new(),
                 inventory_page: None,

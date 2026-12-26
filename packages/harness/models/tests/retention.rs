@@ -205,6 +205,7 @@ fn page_digest_and_duplicate_lookup_requests_are_checked() {
     let observations = vec![observation("a")];
     let mut page = HarnessObservationPage {
         live: Vec::new(),
+        approval_inputs: Vec::new(),
         retention: Some(HarnessRetentionPage {
             connection_id: "connection".into(),
             page_id: "page".into(),

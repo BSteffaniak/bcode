@@ -4151,6 +4151,7 @@ impl SessionDb {
         state(db, &owner).await?.ok_or_else(invalid)?;
         let mut page = HarnessObservationPage {
             live: Vec::new(),
+            approval_inputs: Vec::new(),
             retention: None,
             hydration_requests: Vec::new(),
             inventory_page: None,
@@ -4533,6 +4534,7 @@ impl SessionDb {
             .await?;
         let mut page = HarnessObservationPage {
             live: Vec::new(),
+            approval_inputs: Vec::new(),
             retention: None,
             hydration_requests: Vec::new(),
             inventory_page: None,

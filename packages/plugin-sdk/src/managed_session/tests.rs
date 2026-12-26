@@ -518,6 +518,7 @@ fn delegated_history_requests_and_pages_are_bounded_and_session_scoped() {
         completeness: bcode_harness_models::HarnessCompleteness::Complete,
         status,
         live: Vec::new(),
+        approval_inputs: Vec::new(),
     };
     assert_eq!(request.validate_page(&page), Ok(()));
     page.observations.push(observation("child", "two"));

@@ -198,6 +198,7 @@ fn approval_page(owner: &ExternalHarnessOwner) -> HarnessObservationPage {
     };
     HarnessObservationPage {
         live: Vec::new(),
+        approval_inputs: Vec::new(),
         retention: None,
         hydration_requests: vec![],
         inventory_page: None,

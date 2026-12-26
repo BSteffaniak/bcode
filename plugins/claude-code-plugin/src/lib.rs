@@ -257,6 +257,7 @@ impl StreamState {
             response: HarnessObservationPage {
                 // Transient: offered once, never retained and not covered by the digest.
                 live: self.normalizer.take_live(),
+                approval_inputs: self.normalizer.approval_inputs(&observations),
                 retention,
                 hydration_requests,
                 inventory_page: self.normalizer.inventory_page(),

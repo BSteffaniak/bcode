@@ -453,7 +453,7 @@ async fn single_hop_auto_approval_matches_claude_and_antigravity_manifests_only_
 
     // Unbound: every harness plugin leaves the approval for the user.
     for plugin_id in ALL_HARNESS_PLUGIN_IDS {
-        let unbound = decide_page(&state, session.id, plugin_id, &observations).await;
+        let unbound = decide_page(&state, session.id, plugin_id, &observations, &[]).await;
         assert_eq!(
             unbound,
             Vec::new(),
@@ -465,7 +465,7 @@ async fn single_hop_auto_approval_matches_claude_and_antigravity_manifests_only_
     // does not auto-approve an MCP-prefixed native approval.
     queue_live.store(true, Ordering::SeqCst);
     for plugin_id in [CLAUDE_PLUGIN_ID, ANTIGRAVITY_PLUGIN_ID] {
-        let bound = decide_page(&state, session.id, plugin_id, &observations).await;
+        let bound = decide_page(&state, session.id, plugin_id, &observations, &[]).await;
         assert_eq!(
             bound,
             vec![HostApprovalDecision {
@@ -477,7 +477,7 @@ async fn single_hop_auto_approval_matches_claude_and_antigravity_manifests_only_
             "{plugin_id}: bound queue must auto-approve mcp__bcode-tools__ocr_extract"
         );
     }
-    let codex_bound = decide_page(&state, session.id, CODEX_PLUGIN_ID, &observations).await;
+    let codex_bound = decide_page(&state, session.id, CODEX_PLUGIN_ID, &observations, &[]).await;
     drop(state);
     assert_eq!(
         codex_bound,

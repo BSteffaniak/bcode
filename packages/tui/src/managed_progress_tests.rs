@@ -150,6 +150,7 @@ impl Session {
                     completeness: HarnessCompleteness::Complete,
                 },
                 live: Vec::new(),
+                approval_inputs: Vec::new(),
             },
             host_decisions: Vec::new(),
         })

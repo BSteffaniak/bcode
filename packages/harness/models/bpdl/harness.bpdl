@@ -352,6 +352,14 @@ interface harness {
         text: string,
     }
 
+    /// The whole input of the native tool that one approval asks for.
+    @strict
+    record harness-approval-input {
+        request_id: string,
+        /// The input as compact JSON.
+        input_json: string,
+    }
+
     /// Kind of native entity a hydration request names.
     enum harness-native-reference-kind { turn, item, process, agent }
 
@@ -607,6 +615,9 @@ interface harness {
         status: harness-execution-status,
         /// Transient live text appends, never persisted nor covered by the digest.
         @default live: list<harness-live-update>,
+        /// Transient whole inputs of approvals in this page whose `input_preview` is shortened,
+        /// for the host's permission rules. Never persisted nor covered by the digest.
+        @default approval_inputs: list<harness-approval-input>,
     }
 
     /// No-effect proof is explicit and separate from unknown delivery.

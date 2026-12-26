@@ -556,6 +556,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 .observation_page(owner, previous_after.as_deref(), &page)
                 .await?;
             host_decisions = committed.host_decisions;
+            page.approval_inputs.clear();
             if let Ok(mut replaced) = self.replaced_pages.lock() {
                 match (&committed.replaced, page.retention.take()) {
                     (Some(_), Some(offered)) => replaced.insert(owner.session_id, offered),

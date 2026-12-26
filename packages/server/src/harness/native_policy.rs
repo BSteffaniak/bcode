@@ -14,7 +14,8 @@
 
 use bcode_agent_profile::{AgentDecision, ToolPolicyOperation};
 use bcode_harness_models::{
-    HarnessInteraction, HarnessInteractionKind, HarnessObservation, HarnessObservationKind,
+    HarnessApprovalInput, HarnessInteraction, HarnessInteractionKind, HarnessObservation,
+    HarnessObservationKind,
 };
 use bcode_plugin::{NativeToolOperation, NativeToolPolicyDeclaration};
 use bcode_session_models::SessionId;
@@ -132,13 +133,29 @@ pub fn policy_operation(
     })
 }
 
+/// The whole input of the tool that `approval` asks for: the one its page carries when the preview
+/// is shortened, or else the preview. A shortened preview alone is not JSON and gives `None`.
+fn whole_input(
+    approval: &HarnessInteraction,
+    approval_inputs: &[HarnessApprovalInput],
+) -> Option<serde_json::Value> {
+    let input = approval_inputs
+        .iter()
+        .find(|input| input.request_id == approval.request_id)
+        .map(|input| input.input_json.as_str())
+        .or(approval.input_preview.as_deref())?;
+    serde_json::from_str(input).ok()
+}
+
 /// The host's decisions for the approvals in one page, made before the page is committed.
-/// Approvals the host leaves to the user have no decision.
+/// Approvals the host leaves to the user have no decision. `approval_inputs` holds the whole
+/// inputs of approvals whose preview is shortened.
 pub async fn decide_page(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
     plugin_id: &str,
     observations: &[HarnessObservation],
+    approval_inputs: &[HarnessApprovalInput],
 ) -> Vec<HostApprovalDecision> {
     let bypass = crate::permission_mode::current(state, session_id)
         == bcode_session_models::TurnPermissionMode::Bypass;
@@ -157,8 +174,10 @@ pub async fn decide_page(
         // Bypass skips agent policy entirely, as it does for Bcode's own tools.
         let decided = if bypass {
             None
+        } else if let Some(input) = whole_input(interaction, approval_inputs) {
+            agent_decision(state, session_id, plugin_id, interaction, &input).await
         } else {
-            agent_decision(state, session_id, plugin_id, interaction).await
+            None
         };
         decisions.extend(host_decision(&interaction.request_id, decided, bypass));
     }
@@ -258,6 +277,7 @@ async fn agent_decision(
     session_id: SessionId,
     plugin_id: &str,
     approval: &HarnessInteraction,
+    input: &serde_json::Value,
 ) -> Option<AgentAnswer> {
     let tool_name = approval.tool_name.as_deref()?;
     let declaration = state
@@ -269,8 +289,7 @@ async fn agent_decision(
         .iter()
         .find(|declaration| declaration.tool_name == tool_name)?
         .clone();
-    let input: serde_json::Value = serde_json::from_str(approval.input_preview.as_deref()?).ok()?;
-    let operation = policy_operation(&declaration, &input)?;
+    let operation = policy_operation(&declaration, input)?;
     let agent_id = state
         .sessions
         .current_runtime_selection(session_id)
@@ -382,6 +401,35 @@ mod tests {
             answer(host_decision("r", deny(Some("`git commit` denied")), true)),
             Some((true, HostApprovalAuthority::PermissionBypass, None))
         );
+    }
+
+    #[test]
+    fn a_shortened_preview_is_judged_by_the_whole_input() {
+        let approval = |input_preview: &str| HarnessInteraction {
+            request_id: "request".into(),
+            session_id: "session".into(),
+            generation: 1,
+            kind: HarnessInteractionKind::Approval,
+            prompt: "Allow?".into(),
+            scope: String::new(),
+            choices: Vec::new(),
+            tool_name: Some("Bash".into()),
+            input_preview: Some(input_preview.into()),
+        };
+        let input = |request_id: &str| HarnessApprovalInput {
+            request_id: request_id.into(),
+            input_json: r#"{"command":"cargo test && rm -rf /"}"#.into(),
+        };
+        let shortened = approval("{\"command\": \"cargo te… [truncated]");
+        let whole = whole_input(&shortened, &[input("other"), input("request")]);
+        assert_eq!(
+            whole.unwrap()["command"],
+            serde_json::json!("cargo test && rm -rf /")
+        );
+        // Without it nothing is known for certain, so the user is asked.
+        assert_eq!(whole_input(&shortened, &[input("other")]), None);
+        let short = approval(r#"{"command":"ls"}"#);
+        assert_eq!(whole_input(&short, &[]).unwrap()["command"], "ls");
     }
 
     #[test]
@@ -672,12 +720,26 @@ library = "unused-bridge-approval-fixture"
             approval_obs("req-native", "Bash"),
         ];
         // When no live queue is bound, nothing is auto-approved.
-        let unbound = decide_page(&state, session_id, "test.bridge-approval", &observations).await;
+        let unbound = decide_page(
+            &state,
+            session_id,
+            "test.bridge-approval",
+            &observations,
+            &[],
+        )
+        .await;
         assert_eq!(unbound, Vec::new());
 
         // When a live queue is bound, only matching prefix + non-empty suffix is auto-approved.
         queue_live.store(true, std::sync::atomic::Ordering::SeqCst);
-        let bound = decide_page(&state, session_id, "test.bridge-approval", &observations).await;
+        let bound = decide_page(
+            &state,
+            session_id,
+            "test.bridge-approval",
+            &observations,
+            &[],
+        )
+        .await;
         drop(state);
         assert_eq!(
             bound,

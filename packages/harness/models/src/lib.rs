@@ -45,9 +45,9 @@ pub mod bpdl {
 /// Interface identity, operations and endpoints of `harness/v1`.
 pub use bpdl::harness as contract;
 pub use bpdl::harness::{
-    HarnessActivity, HarnessAssistanceGrant, HarnessAttemptIdentity, HarnessAttention,
-    HarnessAuthAdmissionEvidence, HarnessAuthBinding, HarnessAuthRequest, HarnessAuthStep,
-    HarnessCanonicalAck, HarnessCapabilities, HarnessCapability, HarnessChoice,
+    HarnessActivity, HarnessApprovalInput, HarnessAssistanceGrant, HarnessAttemptIdentity,
+    HarnessAttention, HarnessAuthAdmissionEvidence, HarnessAuthBinding, HarnessAuthRequest,
+    HarnessAuthStep, HarnessCanonicalAck, HarnessCapabilities, HarnessCapability, HarnessChoice,
     HarnessCompleteness, HarnessCompletionRequirement, HarnessConfigureRequest,
     HarnessConnectivity, HarnessContext, HarnessContinuation, HarnessControlRequest,
     HarnessDeliveryState, HarnessExecutionEvent, HarnessExecutionStatus, HarnessFailure,
@@ -135,6 +135,8 @@ pub const MAX_HARNESS_VENDOR_BYTES: usize = 16 * 1024;
 pub const MAX_HARNESS_TOOL_INPUT_BYTES: usize = 16 * 1024;
 /// Maximum UTF-8 bytes of an interaction's display-only native input preview.
 pub const MAX_HARNESS_PREVIEW_BYTES: usize = 8 * 1024;
+/// Largest total size of the whole approval inputs ([`HarnessApprovalInput`]) in one page.
+pub const MAX_HARNESS_APPROVAL_INPUT_BYTES: usize = 256 * 1024;
 /// Maximum transient live updates carried beside one observation page.
 pub const MAX_HARNESS_LIVE_UPDATES: usize = 128;
 

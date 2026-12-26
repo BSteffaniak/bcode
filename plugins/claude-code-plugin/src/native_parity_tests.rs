@@ -270,6 +270,34 @@ fn approvals_carry_tool_name_and_bounded_pretty_preview_without_dispatch() {
 }
 
 #[test]
+fn a_shortened_approval_brings_its_whole_input() {
+    let mut normalizer = normalizer();
+    let short = normalizer.event(callback("Bash", json!({"command":"cargo test"})));
+    assert_eq!(normalizer.approval_inputs(&short), Vec::new());
+
+    normalizer.complete_callback("callback");
+    let input =
+        json!({"command": format!("cat <<'E'\n{}\nE", "é".repeat(MAX_HARNESS_PREVIEW_BYTES))});
+    let long = normalizer.event(callback("Bash", input.clone()));
+    let inputs = normalizer.approval_inputs(&long);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].request_id, "callback");
+    assert_eq!(
+        serde_json::from_str::<Value>(&inputs[0].input_json).unwrap(),
+        input
+    );
+
+    // An answered approval is not judged again, and one that does not fit is the user's.
+    normalizer.complete_callback("callback");
+    assert_eq!(normalizer.approval_inputs(&long), Vec::new());
+    let huge = normalizer.event(callback(
+        "Bash",
+        json!({"command": "x".repeat(bcode_harness_models::MAX_HARNESS_APPROVAL_INPUT_BYTES)}),
+    ));
+    assert_eq!(normalizer.approval_inputs(&huge), Vec::new());
+}
+
+#[test]
 fn every_question_form_is_answerable() {
     let mut normalizer = normalizer();
     // A multi-select question offers its options; several may be typed in one answer.

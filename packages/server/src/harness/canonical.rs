@@ -956,10 +956,16 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
                 owner.session_id,
                 &plugin_id,
                 &page.observations,
+                &page.approval_inputs,
             )
             .await
         } else {
             Vec::new()
+        };
+        // Whole inputs serve the decision only; the record keeps the bounded preview.
+        let page = &HarnessObservationPage {
+            approval_inputs: Vec::new(),
+            ..page.clone()
         };
         let durable = self.durable(owner)?;
         let error = match state

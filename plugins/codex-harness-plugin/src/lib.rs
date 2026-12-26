@@ -1195,6 +1195,7 @@ impl PluginState {
         if !transfers {
             return Ok(HarnessServiceResponseKind::Observations {
                 response: HarnessObservationPage {
+                    approval_inputs: Vec::new(),
                     live,
                     retention: None,
                     hydration_requests,
@@ -1213,6 +1214,7 @@ impl PluginState {
             binding.generation, owner.page_number
         ));
         let page = HarnessObservationPage {
+            approval_inputs: Vec::new(),
             live,
             retention,
             hydration_requests,

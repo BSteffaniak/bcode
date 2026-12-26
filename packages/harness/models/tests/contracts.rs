@@ -118,6 +118,7 @@ fn native_result_does_not_imply_settlement_and_page_is_bounded() {
         kind: HarnessServiceResponseKind::Observations {
             response: HarnessObservationPage {
                 live: Vec::new(),
+                approval_inputs: Vec::new(),
                 retention: None,
                 hydration_requests: Vec::new(),
                 inventory_page: None,
@@ -156,6 +157,7 @@ fn stale_observation_and_duplicate_identity_are_rejected() {
         kind: HarnessServiceResponseKind::Observations {
             response: HarnessObservationPage {
                 live: Vec::new(),
+                approval_inputs: Vec::new(),
                 retention: None,
                 hydration_requests: Vec::new(),
                 inventory_page: None,
@@ -488,6 +490,7 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
         kind: HarnessServiceResponseKind::Observations {
             response: HarnessObservationPage {
                 live: Vec::new(),
+                approval_inputs: Vec::new(),
                 retention,
                 hydration_requests: Vec::new(),
                 inventory_page: None,

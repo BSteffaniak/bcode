@@ -503,6 +503,7 @@ fn confirmation_page(
     };
     HarnessObservationPage {
         live: Vec::new(),
+        approval_inputs: Vec::new(),
         retention: None,
         hydration_requests: vec![],
         inventory_page: None,

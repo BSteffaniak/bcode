@@ -332,6 +332,7 @@ impl ManagedHarnessStore for Store {
         std::future::poll_fn(move |_| {
             std::task::Poll::Ready(Ok(HarnessObservationPage {
                 live: Vec::new(),
+                approval_inputs: Vec::new(),
                 retention: None,
                 hydration_requests: vec![],
                 inventory_page: None,

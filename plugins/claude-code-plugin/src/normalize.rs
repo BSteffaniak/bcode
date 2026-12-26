@@ -10,12 +10,13 @@ mod retention;
 
 use bcode_claude_code::{CallbackRequest, CallbackResponse, Event, NativeMessage, Settlement};
 use bcode_harness_models::{
-    HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAssistanceGrant, HarnessAttention,
-    HarnessChoice, HarnessCompleteness, HarnessConnectivity, HarnessContinuation,
+    HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessApprovalInput, HarnessAssistanceGrant,
+    HarnessAttention, HarnessChoice, HarnessCompleteness, HarnessConnectivity, HarnessContinuation,
     HarnessContractError, HarnessExecutionStatus, HarnessInteraction, HarnessInteractionKind,
     HarnessObservation, HarnessObservationKind, HarnessResponse, HarnessResponseValue,
-    HarnessSessionBinding, HarnessSessionTarget, HarnessSubmission, MAX_HARNESS_ID_BYTES,
-    MAX_HARNESS_ITEMS, MAX_HARNESS_TEXT_BYTES,
+    HarnessSessionBinding, HarnessSessionTarget, HarnessSubmission,
+    MAX_HARNESS_APPROVAL_INPUT_BYTES, MAX_HARNESS_ID_BYTES, MAX_HARNESS_ITEMS,
+    MAX_HARNESS_TEXT_BYTES,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -94,6 +95,45 @@ impl Normalizer {
     /// Whether pending live text should flush immediately (first token after idle).
     pub fn live_should_flush_immediately(&self) -> bool {
         self.live.should_flush_immediately()
+    }
+    /// The whole inputs of the approvals among `observations` that still wait and whose preview is
+    /// shortened, so that the host's rules judge what would run. One that does not fit is left out,
+    /// and its approval is then the user's to answer.
+    pub fn approval_inputs(
+        &self,
+        observations: &[HarnessObservation],
+    ) -> Vec<HarnessApprovalInput> {
+        let mut room = MAX_HARNESS_APPROVAL_INPUT_BYTES;
+        observations
+            .iter()
+            .filter_map(|observation| {
+                let HarnessObservationKind::Interaction { interaction } = &observation.kind else {
+                    return None;
+                };
+                let (_, CallbackRequest::CanUseTool { input, .. }) =
+                    self.pending.get(&interaction.request_id)?
+                else {
+                    return None;
+                };
+                if interaction.kind != HarnessInteractionKind::Approval
+                    || interaction
+                        .input_preview
+                        .as_deref()
+                        .is_some_and(|preview| serde_json::from_str::<Value>(preview).is_ok())
+                {
+                    return None;
+                }
+                let input_json = serde_json::to_string(input).ok()?;
+                // Measured as the page is, where the text is escaped once more.
+                let size = serde_json::to_string(&input_json).ok()?.len();
+                room = room.checked_sub(size)?;
+                Some(HarnessApprovalInput {
+                    request_id: interaction.request_id.clone(),
+                    input_json,
+                })
+            })
+            .take(MAX_HARNESS_ITEMS)
+            .collect()
     }
     /// Take pending live updates for one page; they are never offered twice.
     pub fn take_live(&mut self) -> Vec<bcode_harness_models::HarnessLiveUpdate> {

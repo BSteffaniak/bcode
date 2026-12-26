@@ -279,6 +279,7 @@ fn live_sidecar_is_bounded_and_excluded_from_the_retention_digest() {
         next_after: None,
         completeness: HarnessCompleteness::Partial,
         status: status(),
+        approval_inputs: Vec::new(),
         live: vec![HarnessLiveUpdate {
             stream: HarnessLiveStream::Text,
             segment_id: "segment".into(),
@@ -297,6 +298,16 @@ fn live_sidecar_is_bounded_and_excluded_from_the_retention_digest() {
         Err(HarnessContractError::BoundsExceeded)
     );
     page.live.clear();
+    // A whole input belongs to an approval of its page.
+    page.approval_inputs = vec![HarnessApprovalInput {
+        request_id: "request".into(),
+        input_json: "{}".into(),
+    }];
+    assert_eq!(
+        page.validate_retention(),
+        Err(HarnessContractError::InvalidShape)
+    );
+    page.approval_inputs.clear();
     let mut encoded = serde_json::to_value(&page).unwrap();
     encoded.as_object_mut().unwrap().remove("live");
     let decoded: HarnessObservationPage = serde_json::from_value(encoded).unwrap();

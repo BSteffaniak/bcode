@@ -283,9 +283,10 @@ impl HarnessRequest {
 
 impl HarnessObservationPage {
     /// Validate optional retention, hydration requests, non-atomic inventory progress, live
-    /// updates and the page's encoded size.
+    /// updates, whole approval inputs and the page's encoded size.
     /// # Errors
-    /// Rejects excessive/duplicate requests, malformed metadata or live updates, mismatched
+    /// Rejects excessive/duplicate requests, malformed metadata or live updates, approval inputs
+    /// that are excessive or belong to no approval of the page, mismatched
     /// digest, observations that cannot be digested when `retention` is present, or an
     /// oversized page.
     pub fn validate_retention(&self) -> Result<(), HarnessContractError> {
@@ -311,7 +312,35 @@ impl HarnessObservationPage {
             inventory.validate()?;
         }
         crate::validate_live_updates(&self.live)?;
+        self.validate_approval_inputs()?;
         wire(self, MAX_HARNESS_WIRE_BYTES)
+    }
+
+    /// Whole approval inputs are bounded together, and each belongs to one approval of this page.
+    fn validate_approval_inputs(&self) -> Result<(), HarnessContractError> {
+        let bytes = self.approval_inputs.iter().fold(0_usize, |sum, input| {
+            sum.saturating_add(input.input_json.len())
+        });
+        if self.approval_inputs.len() > crate::MAX_HARNESS_ITEMS
+            || bytes > crate::MAX_HARNESS_APPROVAL_INPUT_BYTES
+        {
+            return Err(HarnessContractError::BoundsExceeded);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for input in &self.approval_inputs {
+            let approval = self.observations.iter().any(|observation| {
+                matches!(
+                    &observation.kind,
+                    HarnessObservationKind::Interaction { interaction }
+                        if interaction.kind == crate::HarnessInteractionKind::Approval
+                            && interaction.request_id == input.request_id
+                )
+            });
+            if !approval || !seen.insert(&input.request_id) {
+                return Err(HarnessContractError::InvalidShape);
+            }
+        }
+        Ok(())
     }
 }
 
