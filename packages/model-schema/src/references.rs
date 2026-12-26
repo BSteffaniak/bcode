@@ -6,10 +6,16 @@ use serde_json::Value;
 ///
 /// Annotations adjacent to a reference override target annotations. Semantic siblings
 /// reject rather than being incorrectly merged. Literal annotation data is not traversed.
+/// `$defs` and `definitions` are removed from the result.
+///
+/// `max_bytes` bounds the work rather than the size of the result: every schema visited,
+/// including each nested subschema and reference target, is charged its serialized size.
 ///
 /// # Errors
 /// Rejects unsupported dialects, recursive/external/unresolved references, semantic
-/// reference siblings, and expansion beyond `max_bytes` or 128 levels of nesting.
+/// reference siblings, annotations beside a reference to a boolean schema, `$id`, `$anchor`,
+/// `$dynamicRef` or `$dynamicAnchor`, an exhausted `max_bytes` budget, and more than 128
+/// levels of nesting, counting followed references.
 pub fn inline_local_references(
     schema: &Value,
     max_bytes: usize,

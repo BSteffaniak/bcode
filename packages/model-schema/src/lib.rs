@@ -51,7 +51,8 @@ pub enum ReferenceSiblingPolicy {
     /// Preserve all siblings allowed by general JSON Schema.
     #[default]
     Preserve,
-    /// Remove annotation-only siblings and reject semantic siblings whose behavior cannot be kept.
+    /// Remove `description`, `title`, `$comment`, `deprecated`, `examples` and `default`
+    /// siblings, and reject any other sibling.
     RemoveAnnotationsRejectSemantic,
 }
 
@@ -62,7 +63,9 @@ pub enum OneOfPolicy {
     /// Preserve general JSON Schema `oneOf` unions.
     #[default]
     Preserve,
-    /// Collapse branches made only of `const` plus annotations into an equivalent `enum`.
+    /// Replace a `oneOf` with an `enum` of its branches' `const` values. Each branch must have a
+    /// `const` and may otherwise hold only `type`, `description`, `title` and `$comment`, which
+    /// are discarded; any other `oneOf` array is rejected.
     CollapseAnnotatedConstants,
 }
 
@@ -137,7 +140,11 @@ impl SchemaPortabilityError {
         }
     }
 
-    /// JSON pointer identifying the rejected schema location.
+    /// JSON pointer identifying the rejected location.
+    ///
+    /// Errors from [`ObjectMapEncoding::decode`] point into the value being decoded, not the
+    /// schema. [`inline_local_references`] reports only the empty pointer or `/$ref`, wherever
+    /// in the schema it failed.
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
@@ -162,9 +169,12 @@ impl std::error::Error for SchemaPortabilityError {}
 ///
 /// # Errors
 ///
-/// Returns an error for rejected keywords, unsupported `minItems` values, external references,
-/// missing local reference targets, recursive local references, unsupported source dialects,
-/// nested dialect declarations, or non-schema values in schema positions.
+/// Returns an error for rejected keywords, unsupported `minItems` values, missing local
+/// reference targets, unsupported source dialects, nested dialect declarations, or non-schema
+/// values in schema positions. Depending on `dialect`, it also returns an error for external
+/// references, recursive local references, untyped schemas, `oneOf` unions that cannot be
+/// collapsed, semantic `$ref` siblings, and dynamic maps (an object-valued
+/// `additionalProperties`) in objects that must be closed.
 /// Source dialects supported: draft-07, 2019-09 and 2020-12 (default when `$schema` is absent).
 /// Unknown extension keywords are preserved as opaque data; this is not a metaschema validator.
 pub fn normalize(schema: &Value, dialect: &SchemaDialect) -> Result<Value, SchemaPortabilityError> {

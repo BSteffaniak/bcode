@@ -12,14 +12,18 @@ const MAX_DEPTH: usize = 128;
 /// Remove `null` values that stand for omitted optional properties.
 ///
 /// A property value is removed when it is `null`, the canonical `schema` does not list the
-/// property in `required`, and the property's schema does not itself accept `null`. Such a
-/// value can only mean "not given", so removing it never changes the meaning of a value the
-/// canonical schema accepts. Nested objects and array items are restored recursively, local
-/// `$ref`s are followed, and a nullable `anyOf` is followed through its non-null branch.
+/// property in `required`, and the property's schema is not recognized as accepting `null`.
+/// It is recognized when it is `true` or `{}`, names `null` in `type`, `const` or `enum`, or
+/// has such a branch in `anyOf` or `oneOf`. A property's own local `$ref` is resolved first,
+/// but references inside those branches are not. Other schemas that accept `null`, such as one
+/// holding only a `description`, also have their `null` removed.
 ///
-/// Parts of the value the schema does not describe unambiguously (other unions, unresolvable
-/// references, or nesting beyond the walk bound) are returned unchanged; the caller still
-/// validates the result against the canonical schema.
+/// Nested objects and array items are restored recursively, local `$ref`s are followed, and a
+/// nullable `anyOf` or `oneOf` is followed through its non-null branch.
+///
+/// Parts of the value the walk cannot follow (other unions, `additionalProperties`, tuple
+/// `items`, unresolvable references, or nesting beyond the walk bound) are returned unchanged;
+/// the caller still validates the result against the canonical schema.
 #[must_use]
 pub fn omit_null_optional_properties(schema: &Value, value: Value) -> Value {
     restore(schema, schema, value, 0)
@@ -30,6 +34,11 @@ pub fn omit_null_optional_properties(schema: &Value, value: Value) -> Value {
 /// Values produced against a [`crate::ObjectPropertyPolicy::RequireAllAndClose`]
 /// normalization of such a schema may contain `null`s that [`omit_null_optional_properties`]
 /// must remove before they are valid canonical values.
+///
+/// Only `properties`, single-schema `items`, `additionalProperties`, `anyOf`, `oneOf`, `allOf`
+/// and local `$ref`s are searched, up to the walk bound. Acceptance of `null` is recognized as
+/// described for [`omit_null_optional_properties`], which cannot restore values in every place
+/// searched here.
 #[must_use]
 pub fn has_optional_properties(schema: &Value) -> bool {
     let mut stack = Vec::new();

@@ -17,8 +17,11 @@ impl ObjectMapEncoding {
     /// Compile dynamic maps to key/value arrays without changing the canonical schema.
     ///
     /// # Errors
-    /// Rejects map shapes whose semantics cannot be represented losslessly, including
-    /// mixed fixed/dynamic properties and maps underneath non-nullable composition.
+    /// Rejects unsupported source dialects and map shapes whose semantics cannot be represented
+    /// losslessly, including mixed fixed/dynamic properties and maps without an explicit object
+    /// type. A schema containing a map is also rejected if the encoded root is not an object,
+    /// if it fails [`normalize`](crate::normalize) with the default dialect, or if it uses
+    /// unsupported composition anywhere, such as an `anyOf` other than a nullable pair.
     pub fn compile(schema: &Value) -> Result<Self, SchemaPortabilityError> {
         let draft = traversal::Draft::from_schema(schema)?;
         let mut wire = schema.clone();
@@ -55,8 +58,14 @@ impl ObjectMapEncoding {
     /// Decode a provider value into the canonical representation.
     ///
     /// # Errors
-    /// Rejects malformed records, duplicate keys, unsupported references and excessive
-    /// nesting. The caller must still validate the result against the canonical schema.
+    /// Rejects malformed maps or records, duplicate keys, unresolved references, unsupported
+    /// composition and excessive nesting. Composition can be rejected even when
+    /// [`is_adapted`](Self::is_adapted) is false. The caller must still validate the result
+    /// against the canonical schema.
+    ///
+    /// # Panics
+    /// Panics if a non-null value meets an `anyOf` whose two branches both have type `null`.
+    /// [`compile`](Self::compile) accepts such a union in a schema without maps.
     pub fn decode(&self, value: Value) -> Result<Value, SchemaPortabilityError> {
         decode_value(&self.canonical, &self.canonical, value, "", 0)
     }
