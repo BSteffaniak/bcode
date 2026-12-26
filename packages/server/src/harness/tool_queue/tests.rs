@@ -100,7 +100,7 @@ impl StartQueueState {
                 }
                 ManagedToolQueueResponse::Revoked
             }
-            ManagedToolQueueRequest::Drain { scope } => {
+            ManagedToolQueueRequest::Drain { scope, .. } => {
                 if FAIL_DRAIN.swap(false, Ordering::SeqCst) {
                     ManagedToolQueueResponse::Rejected
                 } else if self.scope.as_ref() == Some(&scope) {
@@ -700,6 +700,7 @@ async fn failed_queue_journey(
                 "test.start-queue",
                 &ManagedToolQueueRequest::Drain {
                     scope: last.scope.clone(),
+                    wait_millis: 0,
                 },
             )
             .await
@@ -827,6 +828,7 @@ fn cancelled_bind_journey(
                     "test.start-queue",
                     &ManagedToolQueueRequest::Drain {
                         scope: scope.clone(),
+                        wait_millis: 0,
                     },
                 )
                 .await
@@ -899,7 +901,7 @@ impl BypassQueuePlugin {
                 }
                 ManagedToolQueueResponse::Revoked
             }
-            ManagedToolQueueRequest::Drain { scope } => {
+            ManagedToolQueueRequest::Drain { scope, .. } => {
                 if bound.as_ref() == Some(&scope) {
                     ManagedToolQueueResponse::Requests { requests: vec![] }
                 } else {

@@ -548,6 +548,12 @@ impl CodexSession {
         self.tool_queue.bind(scope)
     }
 
+    /// Wait for a change after which a tool queue drain may answer differently.
+    #[must_use]
+    pub fn tool_queue_changes(&self) -> bcode_plugin_sdk::harness::ToolQueueWait {
+        self.tool_queue.changes()
+    }
+
     /// Drain queued managed-tool requests for the exact bound scope.
     ///
     /// Returns `None` if the scope is not the bound one, or after an observation gap or

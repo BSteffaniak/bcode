@@ -40,7 +40,7 @@ use bcode_harness_models::{
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::product_service_context;
-use bcode_plugin_sdk::harness::admit_harness_request;
+use bcode_plugin_sdk::harness::{ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain};
 use bcode_plugin_sdk::{NativeServiceContext, ServiceEventEmitter, activation};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
 use config::{Config, InstanceConfig, InvocationCredential};
@@ -417,6 +417,15 @@ impl PluginState {
         Some(bcode_harness_models::ManagedToolQueueResponse::Completed)
     }
 
+    fn attempt_tool_queue(&mut self, request: ManagedToolQueueRequest) -> ToolQueueAttempt {
+        let wait_millis = request.wait_millis();
+        let changes = self
+            .tool_queues
+            .get(&request.scope().session_id)
+            .and_then(|queue| queue.lock().ok().map(|queue| queue.changes()));
+        ToolQueueAttempt::new(self.tool_queue(request), wait_millis, changes)
+    }
+
     fn tool_queue(
         &mut self,
         request: bcode_harness_models::ManagedToolQueueRequest,
@@ -659,10 +668,10 @@ macro_rules! tool_queue_operations {
         impl bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue for ClaudeCodePlugin {
             $(async fn $operation(
                 &self,
-                _cx: &Call,
+                cx: &Call,
                 request: ManagedToolQueueRequest,
             ) -> author::Result<ManagedToolQueueResponse> {
-                self.serve_tool_queue(stringify!($operation), request).await
+                self.serve_tool_queue(cx, stringify!($operation), request).await
             })+
         }
     };
@@ -768,14 +777,8 @@ impl ClaudeCodePlugin {
         F: Future<Output = T> + Send + 'static,
     {
         let state = Arc::clone(&self.state);
-        self.on_runtime(async move {
-            let state = StateGuard(state.lock_owned().await);
-            if state.failed {
-                return Err(state_unavailable());
-            }
-            Ok(work(state).await)
-        })
-        .await?
+        self.on_runtime(async move { Ok(work(StateGuard::lock(state).await?).await) })
+            .await?
     }
 
     async fn serve(
@@ -873,16 +876,32 @@ impl ClaudeCodePlugin {
         .await?
     }
 
+    /// Serve one tool queue request; a drain the host lets wait is held outside the state lock
+    /// until a request is queued or the binding ends.
     async fn serve_tool_queue(
         &self,
+        cx: &Call,
         operation: &str,
         request: ManagedToolQueueRequest,
     ) -> author::Result<ManagedToolQueueResponse> {
         if request.validate().is_err() || request.operation() != operation {
             return Ok(ManagedToolQueueResponse::Rejected);
         }
-        self.on_state(move |mut state| async move { state.tool_queue(request) })
+        let state = Arc::clone(&self.state);
+        let cancellation = cx.cancellation().cloned().unwrap_or_default();
+        let hold = Duration::from_millis(u64::from(request.wait_millis()));
+        self.on_runtime(async move {
+            hold_tool_queue_drain(
+                || {
+                    let (state, request) = (Arc::clone(&state), request.clone());
+                    async move { Ok(StateGuard::lock(state).await?.attempt_tool_queue(request)) }
+                },
+                tokio::time::sleep(hold),
+                &cancellation,
+            )
             .await
+        })
+        .await?
     }
 
     async fn serve_recovery(
@@ -921,6 +940,16 @@ impl ClaudeCodePlugin {
 
 /// The retained state held by one operation, marked failed when that operation panics.
 struct StateGuard(tokio::sync::OwnedMutexGuard<PluginState>);
+
+impl StateGuard {
+    async fn lock(state: Arc<tokio::sync::Mutex<PluginState>>) -> author::Result<Self> {
+        let state = Self(state.lock_owned().await);
+        if state.failed {
+            return Err(state_unavailable());
+        }
+        Ok(state)
+    }
+}
 
 impl std::ops::Deref for StateGuard {
     type Target = PluginState;

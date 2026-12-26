@@ -1035,7 +1035,10 @@ interface harness-tool-queue {
     @tag("operation")
     variant managed-tool-queue-request {
         bind { scope: managed-tool-queue-scope },
-        drain { scope: managed-tool-queue-scope },
+        /// `wait_millis` is a bounded long poll, as for `observe`: with nothing queued, answer
+        /// once a request is, the binding ends, or the wait elapses (then with no requests).
+        /// Zero answers at once. A plugin that ignores it stays correct.
+        drain { scope: managed-tool-queue-scope, wait_millis: u32 },
         complete { scope: managed-tool-queue-scope, response: managed-tool-response },
         revoke { scope: managed-tool-queue-scope },
     }
@@ -1053,7 +1056,7 @@ interface harness-tool-queue {
 
     /// Bind the queue to a session bridge.
     command bind(request: managed-tool-queue-request) -> managed-tool-queue-response;
-    /// Take pending tool requests.
+    /// Take pending tool requests, waiting a bounded time for the first one.
     command drain(request: managed-tool-queue-request) -> managed-tool-queue-response;
     /// Complete one tool request.
     command complete(request: managed-tool-queue-request) -> managed-tool-queue-response;

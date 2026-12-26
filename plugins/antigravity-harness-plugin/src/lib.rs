@@ -31,7 +31,7 @@ use bcode_harness_models::{
 };
 use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::definition::product_service_context;
-use bcode_plugin_sdk::harness::admit_harness_request;
+use bcode_plugin_sdk::harness::{ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain};
 use bcode_plugin_sdk::{NativeServiceContext, ServiceCancellation, ServiceEventEmitter};
 use bcode_provider_auth_models::managed::{
     AuthCustodyMode, AuthNamespace, AuthReadiness, ManagedAuthStatus, SensitiveAuthInteraction,
@@ -230,6 +230,41 @@ impl AntigravityHarnessPlugin {
         .await
     }
 
+    /// Serve one tool queue request; a drain the host lets wait is held, without a thread or the
+    /// state lock, until a request is queued or the binding ends.
+    async fn serve_tool_queue(
+        &self,
+        cx: &Call,
+        operation: &str,
+        request: ManagedToolQueueRequest,
+    ) -> author::Result<ManagedToolQueueResponse> {
+        if request.validate().is_err() || request.operation() != operation {
+            return Ok(ManagedToolQueueResponse::Rejected);
+        }
+        let harness = Arc::clone(&self.harness);
+        let cancellation = cx.cancellation().cloned().unwrap_or_default();
+        let hold = Duration::from_millis(u64::from(request.wait_millis()));
+        self.runtime
+            .get()
+            .map_err(|_| state_unavailable())?
+            .execute(async move {
+                hold_tool_queue_drain(
+                    || {
+                        let (harness, request) = (Arc::clone(&harness), request.clone());
+                        let look = tokio::task::spawn_blocking(move || {
+                            harness.attempt_tool_queue(request)
+                        });
+                        async move { look.await.map_err(|_| state_unavailable()) }
+                    },
+                    tokio::time::sleep(hold),
+                    &cancellation,
+                )
+                .await
+            })
+            .await
+            .map_err(|_| state_unavailable())?
+    }
+
     async fn serve_models(
         &self,
         cx: &Call,
@@ -366,16 +401,7 @@ macro_rules! tool_queue_operations {
                 cx: &Call,
                 request: ManagedToolQueueRequest,
             ) -> author::Result<ManagedToolQueueResponse> {
-                if request.validate().is_err() || request.operation() != stringify!($operation) {
-                    return Ok(ManagedToolQueueResponse::Rejected);
-                }
-                self.run(
-                    cx,
-                    bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
-                    stringify!($operation),
-                    move |harness, _| Ok(harness.tool_queue(request)),
-                )
-                .await
+                self.serve_tool_queue(cx, stringify!($operation), request).await
             })+
         }
     };
@@ -483,6 +509,16 @@ impl AntigravityHarness {
             )
         })?;
         Ok(response)
+    }
+
+    /// Look once at the tool queue for one valid request the host may let the plugin hold.
+    fn attempt_tool_queue(&self, request: ManagedToolQueueRequest) -> ToolQueueAttempt {
+        let wait_millis = request.wait_millis();
+        let changes = self.lock().ok().and_then(|state| {
+            let queue = state.tool_queues.get(&request.scope().session_id)?;
+            queue.lock().ok().map(|queue| queue.changes())
+        });
+        ToolQueueAttempt::new(self.tool_queue(request), wait_millis, changes)
     }
 
     /// Serve one valid tool queue request; every refusal is `Rejected`.
@@ -1706,7 +1742,8 @@ mod tests {
         );
         assert_eq!(
             invoke_queue(ManagedToolQueueRequest::Drain {
-                scope: scope.clone()
+                scope: scope.clone(),
+                wait_millis: 0
             }),
             ManagedToolQueueResponse::Requests {
                 requests: Vec::new()
@@ -1719,7 +1756,10 @@ mod tests {
             ManagedToolQueueResponse::Revoked
         );
         assert_eq!(
-            invoke_queue(ManagedToolQueueRequest::Drain { scope }),
+            invoke_queue(ManagedToolQueueRequest::Drain {
+                scope,
+                wait_millis: 0
+            }),
             ManagedToolQueueResponse::Rejected
         );
     }

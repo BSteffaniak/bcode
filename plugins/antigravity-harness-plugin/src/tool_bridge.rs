@@ -15,6 +15,7 @@ use bcode_harness_models::{
     ManagedToolAdvertisement, ManagedToolNameMap, ManagedToolOperation, ManagedToolOutcome,
     ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
 };
+use bcode_plugin_sdk::harness::{ToolQueueSignal, ToolQueueWait};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -120,6 +121,9 @@ pub struct Queue {
     scope: Option<ManagedToolQueueScope>,
     revoked: bool,
     queued: VecDeque<ManagedToolRequest>,
+    /// Wakes a held drain; notified on every queued request and when the binding or
+    /// everything queued ends.
+    changed: ToolQueueSignal,
     pending: BTreeMap<String, PendingCall>,
     next: u64,
 }
@@ -167,6 +171,12 @@ impl Queue {
         self.scope = Some(scope);
         self.revoked = false;
         true
+    }
+
+    /// Wait for a change after which a drain may answer differently. Take it before draining.
+    #[must_use]
+    pub fn changes(&self) -> ToolQueueWait {
+        self.changed.wait()
     }
 
     /// Drain queued requests for the exact bound scope.
@@ -226,6 +236,7 @@ impl Queue {
                     },
                 );
                 self.queued.push_back(request);
+                self.changed.notify();
             }
             (PendingOperation::Catalog, ManagedToolOutcome::Catalog { tools, next }) => {
                 let mapped = self.map_catalog_tools(tools);
@@ -301,6 +312,7 @@ impl Queue {
         self.scope = None;
         self.revoked = true;
         self.queued.clear();
+        self.changed.notify();
         for pending in std::mem::take(&mut self.pending).into_values() {
             pending
                 .waiter
@@ -442,6 +454,7 @@ impl Queue {
             },
         );
         self.queued.push_back(request);
+        self.changed.notify();
         EnqueueAction::Wait {
             request_id,
             waiter,
@@ -519,6 +532,7 @@ impl Queue {
             },
         );
         self.queued.push_back(request);
+        self.changed.notify();
         EnqueueAction::Wait {
             request_id,
             waiter,
@@ -1239,6 +1253,42 @@ mod tests {
                 }
             }),
         }
+    }
+
+    #[test]
+    fn a_held_drain_answers_once_a_call_is_queued_or_the_binding_is_revoked() {
+        use bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue as _;
+        use bcode_harness_models::{ManagedToolQueueRequest, ManagedToolQueueResponse};
+        use bmux_plugin_sdk::author::Call;
+        let plugin = crate::AntigravityHarnessPlugin::default();
+        let cx = Call::detached();
+        let drain = || ManagedToolQueueRequest::Drain {
+            scope: scope(),
+            wait_millis: bcode_harness_models::MAX_MANAGED_TOOL_DRAIN_WAIT_MILLIS,
+        };
+        futures::executor::block_on(async {
+            let bind = ManagedToolQueueRequest::Bind { scope: scope() };
+            assert_eq!(
+                plugin.bind(&cx, bind).await.unwrap(),
+                ManagedToolQueueResponse::Bound
+            );
+            let call = async {
+                let queue = Arc::clone(&plugin.harness.lock().unwrap().tool_queues["session-1"]);
+                let params = json!({"name": "ocr_extract", "arguments": {"path": "a.png"}});
+                queue.lock().unwrap().enqueue_tools_call(json!(1), &params)
+            };
+            let (drained, _action) = futures::join!(plugin.drain(&cx, drain()), call);
+            let ManagedToolQueueResponse::Requests { requests } = drained.unwrap() else {
+                panic!("a queued call must be drained");
+            };
+            assert_eq!(requests.len(), 1);
+
+            let revoke = ManagedToolQueueRequest::Revoke { scope: scope() };
+            let (drained, revoked) =
+                futures::join!(plugin.drain(&cx, drain()), plugin.revoke(&cx, revoke));
+            assert_eq!(revoked.unwrap(), ManagedToolQueueResponse::Revoked);
+            assert_eq!(drained.unwrap(), ManagedToolQueueResponse::Rejected);
+        });
     }
 
     fn raw_http_request(

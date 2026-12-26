@@ -828,6 +828,7 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
             &harness,
             &ManagedToolQueueRequest::Drain {
                 scope: scope.clone(),
+                wait_millis: 0,
             },
         ) else {
             panic!("expected Requests");
@@ -899,6 +900,7 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
             &harness,
             &ManagedToolQueueRequest::Drain {
                 scope: scope.clone(),
+                wait_millis: 0,
             },
         ) else {
             panic!("expected Requests");
@@ -940,6 +942,7 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
         &harness,
         &ManagedToolQueueRequest::Drain {
             scope: scope.clone(),
+            wait_millis: 0,
         },
     ) else {
         panic!("expected Invoke");
@@ -1002,6 +1005,7 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
             &harness,
             &ManagedToolQueueRequest::Drain {
                 scope: scope.clone(),
+                wait_millis: 0,
             },
         ) else {
             panic!("expected Requests");
@@ -1120,7 +1124,8 @@ fn empty_bridged_tools_passes_empty_mcp_servers_and_keeps_queue_service_bindable
         invoke_tool_queue(
             &harness,
             &ManagedToolQueueRequest::Drain {
-                scope: scope.clone()
+                scope: scope.clone(),
+                wait_millis: 0
             }
         ),
         ManagedToolQueueResponse::Requests {

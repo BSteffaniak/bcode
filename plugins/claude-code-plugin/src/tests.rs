@@ -1398,11 +1398,53 @@ async fn deactivation_ends_the_runtime_and_later_operations_are_refused() {
             generation: 1,
             bridge_id: "host-issued".into(),
         },
+        wait_millis: 0,
     };
     assert_eq!(
         refusal(plugin.drain(&Call::detached(), request).await),
         "unavailable"
     );
+}
+
+#[tokio::test]
+async fn a_held_drain_leaves_the_state_free_and_ends_with_a_call_or_the_binding() {
+    use bcode_harness_models::tool_queue_contract::v1::HarnessToolQueue as _;
+    let plugin = ClaudeCodePlugin::default();
+    let cx = Call::detached();
+    let scope = || bcode_harness_models::ManagedToolQueueScope {
+        session_id: "session".into(),
+        generation: 1,
+        bridge_id: "host-issued".into(),
+    };
+    let drain = || ManagedToolQueueRequest::Drain {
+        scope: scope(),
+        wait_millis: bcode_harness_models::MAX_MANAGED_TOOL_DRAIN_WAIT_MILLIS,
+    };
+    let bind = ManagedToolQueueRequest::Bind { scope: scope() };
+    assert_eq!(
+        plugin.bind(&cx, bind).await.unwrap(),
+        ManagedToolQueueResponse::Bound
+    );
+    // Queueing the call takes the plugin's state, which the held drain must not keep.
+    let call = plugin.on_state(|state| async move {
+        let request = bcode_claude_code::CallbackRequest::McpMessage {
+            server_name: tool_bridge::SERVER.into(),
+            message: json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        };
+        let mut queue = state.tool_queues["session"].lock().unwrap();
+        queue.callback("catalog", &request).is_some()
+    });
+    let (drained, queued) = tokio::join!(plugin.drain(&cx, drain()), call);
+    assert!(queued.unwrap());
+    let ManagedToolQueueResponse::Requests { requests } = drained.unwrap() else {
+        panic!("a queued call must be drained");
+    };
+    assert_eq!(requests.len(), 1);
+
+    let revoke = ManagedToolQueueRequest::Revoke { scope: scope() };
+    let (drained, revoked) = tokio::join!(plugin.drain(&cx, drain()), plugin.revoke(&cx, revoke));
+    assert_eq!(revoked.unwrap(), ManagedToolQueueResponse::Revoked);
+    assert_eq!(drained.unwrap(), ManagedToolQueueResponse::Rejected);
 }
 
 #[tokio::test]

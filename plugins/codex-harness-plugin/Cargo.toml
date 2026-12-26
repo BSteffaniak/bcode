@@ -30,6 +30,7 @@ bmux_plugin_sdk              = { workspace = true }
 serde                        = { workspace = true, features = ["derive", "std"] }
 serde_json                   = { workspace = true }
 thiserror                    = { workspace = true }
+tokio                        = { workspace = true, features = ["rt", "time"] }
 uuid                         = { workspace = true, features = ["v4"] }
 zeroize                      = { workspace = true }
 

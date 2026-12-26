@@ -542,7 +542,7 @@ async fn pump(
                 if !endpoint_live(&endpoint).await { break "endpoint_not_live"; }
                 if pending.len() >= MAX_MANAGED_TOOL_QUEUE { continue; }
                 let Ok(ManagedToolQueueResponse::Requests { requests }) = queue_call(&state, &plugin,
-                    &ManagedToolQueueRequest::Drain { scope: live.scope.clone() }).await else { break "drain_rejected"; };
+                    &ManagedToolQueueRequest::Drain { scope: live.scope.clone(), wait_millis: 0 }).await else { break "drain_rejected"; };
                 if requests.len() > MAX_MANAGED_TOOL_QUEUE || pending.len() + requests.len() > MAX_MANAGED_TOOL_QUEUE { break "capacity"; }
                 for request in requests {
                     let endpoint = endpoint.clone();

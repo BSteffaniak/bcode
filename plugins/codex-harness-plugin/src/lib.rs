@@ -33,7 +33,7 @@ use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::activation;
 use bcode_plugin_sdk::definition::invocation_services::ConfiguredCredentials;
 use bcode_plugin_sdk::definition::product_service_context;
-use bcode_plugin_sdk::harness::admit_harness_request;
+use bcode_plugin_sdk::harness::{ToolQueueAttempt, admit_harness_request, hold_tool_queue_drain};
 use bcode_plugin_sdk::{NativeServiceContext, ServiceCancellation, ServiceEventEmitter};
 use bcode_provider_auth_models::managed::AuthCustodyMode;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Error, Plugin};
@@ -293,6 +293,49 @@ impl CodexHarnessPlugin {
         .await
     }
 
+    /// Serve one tool queue request; a drain the host lets wait is held, without a thread or the
+    /// state lock, until a request is queued or the binding ends.
+    async fn serve_tool_queue(
+        &self,
+        cx: &Call,
+        operation: &str,
+        request: ManagedToolQueueRequest,
+    ) -> author::Result<ManagedToolQueueResponse> {
+        if request.validate().is_err() || request.operation() != operation {
+            return Ok(ManagedToolQueueResponse::Rejected);
+        }
+        let context = product_service_context(
+            cx,
+            PLUGIN_ID,
+            bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
+            operation,
+            ServiceEventEmitter::default(),
+        )?;
+        let harness = Arc::clone(&self.harness);
+        let cancellation = cx.cancellation().cloned().unwrap_or_default();
+        let hold = Duration::from_millis(u64::from(request.wait_millis()));
+        self.runtime
+            .get()
+            .map_err(|_| state_unavailable())?
+            .execute(async move {
+                hold_tool_queue_drain(
+                    || {
+                        let (harness, request) = (Arc::clone(&harness), request.clone());
+                        let invocation = context.cancellation.clone();
+                        let look = tokio::task::spawn_blocking(move || {
+                            harness.attempt_tool_queue(request, &invocation)
+                        });
+                        async move { look.await.map_err(|_| state_unavailable())? }
+                    },
+                    tokio::time::sleep(hold),
+                    &cancellation,
+                )
+                .await
+            })
+            .await
+            .map_err(|_| state_unavailable())?
+    }
+
     async fn serve_models(
         &self,
         cx: &Call,
@@ -437,17 +480,7 @@ macro_rules! tool_queue_operations {
                 cx: &Call,
                 request: ManagedToolQueueRequest,
             ) -> author::Result<ManagedToolQueueResponse> {
-                if request.validate().is_err() || request.operation() != stringify!($operation) {
-                    return Ok(ManagedToolQueueResponse::Rejected);
-                }
-                self.run(
-                    cx,
-                    bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
-                    stringify!($operation),
-                    None,
-                    move |harness, context, _| harness.tool_queue(request, &context.cancellation),
-                )
-                .await
+                self.serve_tool_queue(cx, stringify!($operation), request).await
             })+
         }
     };
@@ -516,6 +549,23 @@ impl CodexHarness {
             self.wait_for_observations(&request.instance, observe, &context.cancellation);
         }
         self.lock()?.serve(request, context, key)
+    }
+
+    /// Look once at the tool queue for one valid request the host may let the plugin hold.
+    fn attempt_tool_queue(
+        &self,
+        request: ManagedToolQueueRequest,
+        cancellation: &ServiceCancellation,
+    ) -> author::Result<ToolQueueAttempt> {
+        let wait_millis = request.wait_millis();
+        let changes = self
+            .lock()?
+            .owners
+            .get(&request.scope().session_id)
+            .and_then(|owner| owner.session.as_ref())
+            .map(CodexSession::tool_queue_changes);
+        let response = self.tool_queue(request, cancellation)?;
+        Ok(ToolQueueAttempt::new(response, wait_millis, changes))
     }
 
     /// Serve one valid tool queue request.
@@ -1022,7 +1072,7 @@ impl PluginState {
         let session = owner.session.as_mut()?;
         match request {
             Request::Bind { scope } => session.bind_tool_queue(scope).then_some(Response::Bound),
-            Request::Drain { scope } => session
+            Request::Drain { scope, .. } => session
                 .drain_tool_queue(&scope)
                 .map(|requests| Response::Requests { requests }),
             Request::Complete { scope, response } => session

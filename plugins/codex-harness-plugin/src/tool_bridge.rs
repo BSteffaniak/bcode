@@ -10,6 +10,7 @@ use bcode_harness_models::{
     MAX_MANAGED_TOOL_QUEUE, ManagedToolAdvertisement, ManagedToolNameMap, ManagedToolOperation,
     ManagedToolOutcome, ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
 };
+use bcode_plugin_sdk::harness::{ToolQueueSignal, ToolQueueWait};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -111,6 +112,9 @@ pub struct Queue {
     name_map: ManagedToolNameMap,
     pending: BTreeMap<String, Pending>,
     queued: VecDeque<ManagedToolRequest>,
+    /// Wakes a held drain; notified on every queued request and when the binding or
+    /// everything queued ends.
+    changed: ToolQueueSignal,
     next: u64,
 }
 
@@ -168,6 +172,12 @@ impl Queue {
         }
         self.scope = Some(scope);
         true
+    }
+
+    /// Wait for a change after which a drain may answer differently. Take it before draining.
+    #[must_use]
+    pub fn changes(&self) -> ToolQueueWait {
+        self.changed.wait()
     }
 
     /// Drain queued managed-tool requests for the exact bound scope.
@@ -249,6 +259,7 @@ impl Queue {
             },
         );
         self.queued.push_back(request);
+        self.changed.notify();
         ToolCallAction::Queued
     }
 
@@ -300,6 +311,7 @@ impl Queue {
                     },
                 );
                 self.queued.push_back(request);
+                self.changed.notify();
                 Ok(None)
             }
             (Operation::Invoke, ManagedToolOutcome::Recorded { result }) => {
@@ -330,6 +342,7 @@ impl Queue {
         }
         self.scope = None;
         self.queued.clear();
+        self.changed.notify();
         Some(
             std::mem::take(&mut self.pending)
                 .into_values()
@@ -361,6 +374,7 @@ impl Queue {
     pub fn clear_pending(&mut self) {
         self.pending.clear();
         self.queued.clear();
+        self.changed.notify();
     }
 }
 
@@ -423,6 +437,61 @@ mod tests {
         assert_eq!(
             names,
             vec!["bcode_parent_assistance", "ocr_extract", "harness_delegate"]
+        );
+    }
+
+    #[test]
+    fn a_held_drain_answers_once_a_call_is_queued_or_the_binding_is_revoked() {
+        use bcode_harness_models::ManagedToolQueueResponse;
+        use bcode_plugin_sdk::harness::{ToolQueueAttempt, hold_tool_queue_drain};
+        use std::task::{Context, Poll, Waker};
+        let queue = std::sync::Mutex::new(Queue::default());
+        queue
+            .lock()
+            .unwrap()
+            .seed_advertisements(&[ad("ocr.extract", "ocr_extract")]);
+        assert!(queue.lock().unwrap().bind(scope()));
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
+        let new_drain = || {
+            Box::pin(hold_tool_queue_drain(
+                || {
+                    let mut queue = queue.lock().unwrap();
+                    let changes = queue.changes();
+                    let response = queue
+                        .drain(&scope())
+                        .map_or(ManagedToolQueueResponse::Rejected, |requests| {
+                            ManagedToolQueueResponse::Requests { requests }
+                        });
+                    drop(queue);
+                    let attempt = ToolQueueAttempt::new(response, 1, Some(changes));
+                    std::future::ready(Ok::<_, ()>(attempt))
+                },
+                std::future::pending(),
+                &cancellation,
+            ))
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut held = new_drain();
+        assert!(held.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            queue
+                .lock()
+                .unwrap()
+                .enqueue_tool_call(json!(1), "call", "ocr_extract", json!({})),
+            ToolCallAction::Queued
+        );
+        assert!(matches!(
+            held.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(ManagedToolQueueResponse::Requests { requests })) if requests.len() == 1
+        ));
+
+        let mut held = new_drain();
+        assert!(held.as_mut().poll(&mut cx).is_pending());
+        assert!(queue.lock().unwrap().revoke(&scope()).is_some());
+        assert_eq!(
+            held.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(ManagedToolQueueResponse::Rejected))
         );
     }
 

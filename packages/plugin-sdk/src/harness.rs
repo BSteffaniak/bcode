@@ -7,6 +7,7 @@
 
 pub use bcode_harness_models::*;
 use bmux_plugin_sdk::author;
+use std::task::Poll;
 
 /// Refuse a request that is not a valid `operation` addressed to `plugin_id`.
 ///
@@ -31,6 +32,108 @@ pub fn admit_harness_request(
         ));
     }
     Ok(())
+}
+
+/// Tells held drains of one tool queue that the queue changed.
+///
+/// The queue keeps it beside its state and calls [`Self::notify`] under the queue's own lock
+/// whenever a drain might now answer differently: a request was queued, or the binding ended.
+/// Dropping the queue notifies too.
+#[derive(Debug, Default)]
+pub struct ToolQueueSignal(bmux_plugin_sdk::ServiceCancellation);
+
+impl ToolQueueSignal {
+    /// Wake every wait taken before now.
+    pub fn notify(&mut self) {
+        std::mem::take(&mut self.0).cancel();
+    }
+
+    /// Wait for the next change. Take it before looking at the queue, so that no change between
+    /// the look and the wait is missed.
+    #[must_use]
+    pub fn wait(&self) -> ToolQueueWait {
+        ToolQueueWait(self.0.waiter())
+    }
+}
+
+impl Drop for ToolQueueSignal {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// A wait for one change of a tool queue; see [`ToolQueueSignal::wait`].
+#[derive(Debug)]
+pub struct ToolQueueWait(bmux_plugin_sdk::CancellationWaiter);
+
+/// What one look at the tool queue found.
+#[derive(Debug)]
+pub enum ToolQueueAttempt {
+    /// Answer the host now.
+    Answer(ManagedToolQueueResponse),
+    /// Nothing is queued: look again once the queue changes.
+    Wait(ToolQueueWait),
+}
+
+impl ToolQueueAttempt {
+    /// Answer with `response`, unless it is an empty drain the host lets the plugin hold for
+    /// `wait_millis` and `changes`, taken before the look, announces the queue's next change.
+    #[must_use]
+    pub fn new(
+        response: ManagedToolQueueResponse,
+        wait_millis: u32,
+        changes: Option<ToolQueueWait>,
+    ) -> Self {
+        match (&response, changes) {
+            (ManagedToolQueueResponse::Requests { requests }, Some(changes))
+                if requests.is_empty() && wait_millis > 0 =>
+            {
+                Self::Wait(changes)
+            }
+            _ => Self::Answer(response),
+        }
+    }
+}
+
+/// Serve a tool queue request the host may let the plugin hold: look with `attempt` until it has
+/// an answer, waiting for queue changes in between. `attempt` must not leave the queue locked.
+///
+/// Answers without requests when `deadline` completes (the host's `wait_millis`) or the
+/// invocation is cancelled.
+///
+/// # Errors
+/// Returns the first error of `attempt`.
+pub async fn hold_tool_queue_drain<E, F>(
+    mut attempt: impl FnMut() -> F + Send,
+    deadline: impl Future<Output = ()> + Send,
+    cancellation: &bmux_plugin_sdk::ServiceCancellation,
+) -> Result<ManagedToolQueueResponse, E>
+where
+    F: Future<Output = Result<ToolQueueAttempt, E>> + Send,
+{
+    let mut deadline = std::pin::pin!(deadline);
+    let cancelled = cancellation.waiter();
+    loop {
+        let changed = match attempt().await? {
+            ToolQueueAttempt::Answer(response) => return Ok(response),
+            ToolQueueAttempt::Wait(ToolQueueWait(changed)) => changed,
+        };
+        let look_again = std::future::poll_fn(|cx| {
+            if cancelled.poll_cancelled(cx).is_ready() {
+                Poll::Ready(false)
+            } else if changed.poll_cancelled(cx).is_ready() {
+                Poll::Ready(true)
+            } else {
+                deadline.as_mut().poll(cx).map(|()| false)
+            }
+        })
+        .await;
+        if !look_again {
+            return Ok(ManagedToolQueueResponse::Requests {
+                requests: Vec::new(),
+            });
+        }
+    }
 }
 
 /// Provide `harness/v1` through one inherent method:
@@ -103,5 +206,131 @@ mod tests {
         let mut future = request;
         future.schema_version = u16::MAX;
         assert!(!admit(&future, HarnessOperation::Inspect, "plugin"));
+    }
+
+    /// A queue as the plugins keep it: the signal lives beside what it announces.
+    #[derive(Default)]
+    struct Queue {
+        changed: ToolQueueSignal,
+        revoked: bool,
+        looks: usize,
+    }
+
+    fn look(queue: &mut Queue) -> ToolQueueAttempt {
+        let changes = queue.changed.wait();
+        queue.looks += 1;
+        let response = if queue.revoked {
+            ManagedToolQueueResponse::Rejected
+        } else {
+            empty()
+        };
+        ToolQueueAttempt::new(response, 1, Some(changes))
+    }
+
+    const fn empty() -> ManagedToolQueueResponse {
+        ManagedToolQueueResponse::Requests {
+            requests: Vec::new(),
+        }
+    }
+
+    fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+
+    #[test]
+    fn a_held_drain_looks_again_only_when_the_queue_changes() {
+        let queue = std::sync::Mutex::new(Queue::default());
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
+        let mut held = std::pin::pin!(hold_tool_queue_drain(
+            || std::future::ready(Ok::<_, ()>(look(&mut queue.lock().unwrap()))),
+            std::future::pending(),
+            &cancellation,
+        ));
+        assert!(poll(held.as_mut()).is_pending());
+        assert!(poll(held.as_mut()).is_pending());
+        assert_eq!(queue.lock().unwrap().looks, 1);
+        // A change that leaves nothing to answer keeps the drain held.
+        queue.lock().unwrap().changed.notify();
+        assert!(poll(held.as_mut()).is_pending());
+        assert_eq!(queue.lock().unwrap().looks, 2);
+        {
+            let mut queue = queue.lock().unwrap();
+            queue.revoked = true;
+            queue.changed.notify();
+        }
+        assert_eq!(
+            poll(held.as_mut()),
+            Poll::Ready(Ok(ManagedToolQueueResponse::Rejected))
+        );
+    }
+
+    #[test]
+    fn a_change_between_the_look_and_the_wait_is_not_missed() {
+        let mut queue = Queue::default();
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
+        let mut held = std::pin::pin!(hold_tool_queue_drain(
+            || {
+                let attempt = look(&mut queue);
+                if !queue.revoked {
+                    queue.revoked = true;
+                    queue.changed.notify();
+                }
+                std::future::ready(Ok::<_, ()>(attempt))
+            },
+            std::future::pending(),
+            &cancellation,
+        ));
+        assert_eq!(
+            poll(held.as_mut()),
+            Poll::Ready(Ok(ManagedToolQueueResponse::Rejected))
+        );
+    }
+
+    #[test]
+    fn a_held_drain_ends_empty_at_its_deadline_and_when_cancelled() {
+        let mut queue = Queue::default();
+        let cancellation = bmux_plugin_sdk::ServiceCancellation::default();
+        let mut held = std::pin::pin!(hold_tool_queue_drain(
+            || std::future::ready(Ok::<_, ()>(look(&mut queue))),
+            std::future::ready(()),
+            &cancellation,
+        ));
+        assert_eq!(poll(held.as_mut()), Poll::Ready(Ok(empty())));
+
+        let mut queue = Queue::default();
+        let mut held = std::pin::pin!(hold_tool_queue_drain(
+            || std::future::ready(Ok::<_, ()>(look(&mut queue))),
+            std::future::pending(),
+            &cancellation,
+        ));
+        assert!(poll(held.as_mut()).is_pending());
+        cancellation.cancel();
+        assert_eq!(poll(held.as_mut()), Poll::Ready(Ok(empty())));
+    }
+
+    #[test]
+    fn a_drain_that_may_not_wait_or_whose_queue_is_gone_is_answered() {
+        let announced = |wait: &bmux_plugin_sdk::CancellationWaiter| {
+            wait.poll_cancelled(&std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        };
+        let mut signal = ToolQueueSignal::default();
+        let answered = |attempt| matches!(attempt, ToolQueueAttempt::Answer(_));
+        assert!(answered(ToolQueueAttempt::new(
+            empty(),
+            0,
+            Some(signal.wait())
+        )));
+        assert!(answered(ToolQueueAttempt::new(empty(), 1, None)));
+        let ToolQueueAttempt::Wait(ToolQueueWait(ended)) =
+            ToolQueueAttempt::new(empty(), 1, Some(signal.wait()))
+        else {
+            panic!("an empty drain may wait");
+        };
+        signal.notify();
+        assert!(announced(&ended));
+        let ToolQueueWait(ended) = signal.wait();
+        drop(signal);
+        assert!(announced(&ended));
     }
 }

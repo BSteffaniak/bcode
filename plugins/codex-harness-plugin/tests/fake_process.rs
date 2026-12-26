@@ -1722,6 +1722,7 @@ fn bridged_tool_call_end_to_end_via_the_tool_queue() {
             &harness,
             &ManagedToolQueueRequest::Drain {
                 scope: scope.clone(),
+                wait_millis: 0,
             },
         ) && !requests.is_empty()
         {
@@ -1771,6 +1772,7 @@ fn bridged_tool_call_end_to_end_via_the_tool_queue() {
         &harness,
         &ManagedToolQueueRequest::Drain {
             scope: scope.clone(),
+            wait_millis: 0,
         },
     ) else {
         panic!("expected Requests after Prepared");

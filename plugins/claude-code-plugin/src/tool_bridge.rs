@@ -6,6 +6,7 @@ use bcode_harness_models::{
     ManagedToolAdvertisement, ManagedToolNameMap, ManagedToolOperation, ManagedToolOutcome,
     ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
 };
+use bcode_plugin_sdk::harness::{ToolQueueSignal, ToolQueueWait};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -36,6 +37,9 @@ pub struct Queue {
     scope: Option<ManagedToolQueueScope>,
     pending: BTreeMap<String, Pending>,
     queued: VecDeque<ManagedToolRequest>,
+    /// Wakes a held drain; notified on every queued request and when the binding or
+    /// everything queued ends.
+    changed: ToolQueueSignal,
     known_canonical_tools: BTreeSet<String>,
     name_map: ManagedToolNameMap,
     next: u64,
@@ -73,6 +77,11 @@ impl Queue {
     pub const fn scope(&self) -> Option<&ManagedToolQueueScope> {
         self.scope.as_ref()
     }
+    /// Wait for a change after which a drain may answer differently. Take it before draining.
+    #[must_use]
+    pub fn changes(&self) -> ToolQueueWait {
+        self.changed.wait()
+    }
     pub fn drain(&mut self, scope: &ManagedToolQueueScope) -> Option<Vec<ManagedToolRequest>> {
         if self.scope.as_ref() != Some(scope) {
             return None;
@@ -88,6 +97,7 @@ impl Queue {
         }
         self.scope = None;
         self.queued.clear();
+        self.changed.notify();
         self.known_canonical_tools.clear();
         self.name_map = ManagedToolNameMap::default();
         Some(
@@ -206,8 +216,12 @@ impl Queue {
                 operation: kind,
             },
         );
-        self.queued.push_back(request);
+        self.enqueue(request);
         Some(CallbackAction::Queued)
+    }
+    fn enqueue(&mut self, request: ManagedToolRequest) {
+        self.queued.push_back(request);
+        self.changed.notify();
     }
     fn accepts_callback(&self, callback_id: &str, valid_id: bool, message: &Value) -> bool {
         self.scope.is_some()
@@ -258,7 +272,7 @@ impl Queue {
                         operation: Operation::Invoke,
                     },
                 );
-                self.queued.push_back(request);
+                self.enqueue(request);
                 Ok(None)
             }
             (Operation::Catalog, ManagedToolOutcome::Catalog { tools, next }) => {
