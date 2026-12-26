@@ -27,7 +27,7 @@ fn protocol_flow(
 #[cfg(unix)]
 #[tokio::test]
 async fn dedicated_auth_flow_preserves_caller_and_redacts_sensitive_surface() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::ipc_test_support::private_directory();
     let socket_directory = directory.path().join("ipc");
     std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
         .create(&socket_directory)
@@ -118,7 +118,7 @@ async fn dedicated_auth_flow_preserves_caller_and_redacts_sensitive_surface() {
 #[cfg(unix)]
 #[tokio::test]
 async fn readiness_preserves_only_typed_host_failure_code_without_sensitive_message_or_replay() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::ipc_test_support::private_directory();
     let socket = directory.path().join("ipc");
     std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
         .create(&socket)

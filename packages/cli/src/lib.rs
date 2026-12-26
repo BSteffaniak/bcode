@@ -2695,6 +2695,8 @@ async fn selected_cli_registrations(
 
 #[cfg(test)]
 mod plugin_host_tests;
+#[cfg(test)]
+mod test_directory;
 
 #[cfg(test)]
 mod selected_cli_dispatch_tests {
@@ -25449,7 +25451,7 @@ mod send_cli_tests {
             (SubmissionPlacement::Steer, false),
             (SubmissionPlacement::Steer, true),
         ] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = crate::test_directory::private();
             let endpoint =
                 bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("ipc").join("s.sock"));
             let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
@@ -27399,7 +27401,7 @@ mod json_stream_output_tests {
             .into_iter()
             .flat_map(|raw| (0..3).map(move |outcome| (raw, outcome)))
         {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = crate::test_directory::private();
             let endpoint =
                 bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("ipc").join("a.sock"));
             let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();

@@ -24,12 +24,7 @@ impl Server {
     }
 
     fn with_open_gate(wrong_epoch: bool, block_open: bool) -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-        let directory = tempfile::Builder::new()
-            .prefix("bcaw-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = crate::ipc_test_support::private_directory();
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("watch.sock"));
         let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
         let handle = Handle {

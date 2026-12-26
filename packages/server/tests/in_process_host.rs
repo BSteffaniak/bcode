@@ -25,7 +25,10 @@ fn entries(directory: &Path) -> Vec<String> {
 
 #[test]
 fn a_registered_host_serves_the_daemon_in_process() {
-    let root = tempfile::tempdir().expect("temporary directory");
+    let root = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .expect("temporary directory");
     let state = root.path().join("state");
     // Bcode binds its socket only in a private directory.
     let run = root.path().join("run");

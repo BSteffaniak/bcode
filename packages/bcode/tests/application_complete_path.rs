@@ -12,6 +12,9 @@
 //! Persistent semantic IPC consumer acceptance; no provider spending.
 //! Run with `app,daemon-client,static-bundled-fake-provider-plugin,static-bundled-default-agents-plugin,static-bundled-question-plugin`.
 
+#[path = "support/private_directory.rs"]
+mod private_directory;
+
 use bcode_plugin_sdk::interaction_application::{
     InteractionApplication, InteractionControllerInput,
 };
@@ -55,6 +58,7 @@ fn independent_explicit_daemon_consumer_process() {
     }
     let root = tempfile::Builder::new()
         .prefix("bci-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
     install_selected_executable(root.path());
@@ -350,7 +354,7 @@ fn run_complete_case(test_name: &str, mode: &str) {
         tokio::runtime::Runtime::new().unwrap().block_on(host());
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = private_directory::private_directory();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test_name, "--nocapture"])
         .env_clear()
@@ -490,7 +494,7 @@ async fn ipc_response(
 }
 
 /// The host's socket. Strict IPC binds only in a private (0700) parent and never
-/// repairs an existing one; the working directory is a 0755 tempdir, so the bind
+/// repairs an existing one; the working directory is a private tempdir, so the bind
 /// creates `ipc` itself.
 fn complete_socket(directory: &std::path::Path) -> std::path::PathBuf {
     directory.join("ipc").join("complete.sock")

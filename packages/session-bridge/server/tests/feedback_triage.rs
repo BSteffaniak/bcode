@@ -24,7 +24,9 @@ use bcode_session_bridge_server::serve;
 use bcode_session_models::{
     SessionEventKind, SessionHistoryDirection, SessionHistoryQuery, SessionId,
 };
-use support::{Served, options, private_directory, serve_daemon, state_location};
+use support::{
+    Served, options, private_directory, private_temporary_directory, serve_daemon, state_location,
+};
 
 /// How long the daemon's dispatcher gets to triage recovered items.
 const RECOVERY: Duration = Duration::from_secs(90);
@@ -45,7 +47,7 @@ fn root() -> Root {
             "{variable} would point these tests at another daemon; unset it"
         );
     }
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = private_temporary_directory();
     let state = bcode_config::push_process_state_location(&state_location(directory.path()));
     let endpoint = bcode_ipc::default_endpoint();
     let socket = endpoint.as_unix_socket().expect("unix socket endpoint");

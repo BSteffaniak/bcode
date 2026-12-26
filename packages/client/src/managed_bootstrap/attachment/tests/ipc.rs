@@ -9,7 +9,7 @@ use tokio::io::AsyncReadExt as _;
 
 #[tokio::test]
 async fn configured_catalog_and_open_transport_preserve_missing_model_credentials() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::ipc_test_support::private_directory();
     let socket_directory = directory.path().join("ipc");
     std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
         .create(&socket_directory)
@@ -162,7 +162,7 @@ async fn serve_configured_requests(
 
 #[tokio::test]
 async fn pending_event_receive_does_not_block_bound_input_and_interrupt() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::ipc_test_support::private_directory();
     let socket_directory = directory.path().join("ipc");
     std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
         .create(&socket_directory)

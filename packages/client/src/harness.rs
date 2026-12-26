@@ -1120,10 +1120,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn auth_flow_reuses_connection_and_preserves_unrelated_event_order() {
-        let socket_dir = tempfile::Builder::new()
-            .prefix("bca-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let socket_dir = crate::ipc_test_support::private_directory();
         // The transport creates and validates its own private immediate socket parent.
         // tempfile's outer directory is only an owned ancestor, not the IPC runtime directory.
         let endpoint =

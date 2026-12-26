@@ -9,6 +9,9 @@
 //! `app,daemon-client,static-bundled-fake-provider-plugin,static-bundled-default-agents-plugin,static-bundled-question-plugin`.
 //! The direct callback and persistent IPC controller fixtures use isolated state and no provider spending.
 
+#[path = "support/private_directory.rs"]
+mod private_directory;
+
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -442,7 +445,7 @@ fn isolated_host(test_name: &str, fake_provider: bool) {
             .block_on(host_fixture(fake_provider));
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = private_directory::private_directory();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test_name, "--nocapture"])
         .env_clear()
@@ -546,7 +549,7 @@ async fn host_fixture(fake_provider: bool) {
         })
     });
     // Strict IPC binds only in a private (0700) parent and never repairs an existing
-    // one; the working directory is a 0755 tempdir, so the bind creates `ipc` itself.
+    // one; the working directory is a private tempdir, so the bind creates `ipc` itself.
     bcode_server::run_embedded_with_application(
         bcode_ipc::IpcEndpoint::unix_socket(
             std::env::current_dir()

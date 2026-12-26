@@ -13,6 +13,17 @@ pub fn create_socket_directory(path: &std::path::Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+/// A short temporary directory, private from its first filesystem entry. The transport refuses
+/// a socket below any directory that others can write to, as a umask of 002 makes an ordinary one.
+#[cfg(unix)]
+pub fn private_directory() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("bc-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
 #[cfg(unix)]
 pub struct SocketListener {
     listener: Option<bcode_ipc::LocalIpcListener>,
@@ -68,12 +79,12 @@ impl Drop for SocketListener {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::create_socket_directory;
+    use super::{create_socket_directory, private_directory};
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
     #[tokio::test]
     async fn owned_listener_removes_only_its_closed_socket() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = private_directory();
         let directory = parent.path().join("ipc");
         create_socket_directory(&directory).unwrap();
         let socket = directory.join("owned.sock");

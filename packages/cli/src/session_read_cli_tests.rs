@@ -8,12 +8,7 @@ fn ownerless_history_reads_use_supported_read_client() {
     if std::env::var_os(CHILD_ENV).is_some() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let root = crate::test_directory::private();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     #[cfg(unix)]
     command.env("BCODE_SOCKET", root.path().join("history.sock"));
