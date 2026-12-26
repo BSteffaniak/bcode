@@ -204,7 +204,7 @@ pub struct Subagent {
 }
 
 /// Subagents whose parent chain reaches `root` (the session's own conversation id), bounded to
-/// [`MAX_SUBAGENTS`] and ordered by cascade id.
+/// [`MAX_SUBAGENTS`].
 ///
 /// # Errors
 /// * `Protocol` when the response lacks `trajectorySummaries`.
