@@ -726,11 +726,23 @@ mod unix {
 
         let shown = url.replace("user:hunter2@", "") + "/public";
         assert_eq!(snapshots.matches(&shown).count(), 3, "{snapshots}");
-        let log = std::fs::read_to_string(home.path("brouter.log")).expect("there is a log");
+        // The log is written in the background, so a line can come after the answer.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let log = loop {
+            let log = std::fs::read_to_string(home.path("brouter.log")).unwrap_or_default();
+            if log.ends_with('\n') && log.contains("provider request initiated") {
+                break log;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the request is not logged: {log}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let request = log
             .lines()
             .find(|line| line.contains("provider request initiated"))
-            .unwrap_or_else(|| panic!("the request is not logged: {log}"));
+            .expect("the request is logged");
         assert!(request.contains(&shown), "{request}");
         assert!(!snapshots.contains("hunter2") && !log.contains("hunter2"));
     }
