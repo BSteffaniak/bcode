@@ -285,8 +285,10 @@ pub trait PluginTuiHost: Send + Sync {
         false
     }
 
-    /// Create a fresh session using the current frontend draft settings, or finish configuring
-    /// a previously created session after a failed attempt. Never submits a model turn.
+    /// Create a fresh session, or apply the current frontend draft settings to `existing`.
+    ///
+    /// A created session does not have the draft's model, agent and reasoning settings yet: call
+    /// again with its ID to apply them, also to retry after a failure. Never submits a model turn.
     fn prepare_fresh_session(&self, _existing: Option<SessionId>) -> PluginCreateSessionFuture {
         Box::pin(async {
             Err(PluginTuiHostError::Unsupported(

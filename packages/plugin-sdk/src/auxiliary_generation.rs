@@ -11,6 +11,9 @@ pub struct AuxiliaryGenerationRequest {
     /// Canonical session used only for resolved configuration and ownership.
     pub session_id: SessionId,
     /// Explicit profile resolved through the central model resolver.
+    ///
+    /// When it does not resolve or its model is unusable, the session's own model is used instead;
+    /// [`AuxiliaryGenerationResult::model_id`] names the model that answered.
     pub model_profile: String,
     /// Request-only trusted system instruction.
     pub system_prompt: String,

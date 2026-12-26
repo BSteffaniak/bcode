@@ -33,7 +33,9 @@ pub struct PluginServiceSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginServiceContext {
-    /// Enabled agent hint; omitted hints use explicit default policy.
+    /// Enabled agent hint; when omitted, the default agent is used.
+    ///
+    /// With a workspace session, that session's agent is used and a different hint is rejected.
     #[serde(default)]
     pub agent_id: Option<String>,
     /// Unique identity within the connected caller; reuse is rejected.
