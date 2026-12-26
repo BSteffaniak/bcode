@@ -1,0 +1,21 @@
+name: macOS Git tests (temporary)
+on:
+  push:
+    branches: [landing/mac-git]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [master, fix/git-live-no-missed-changes]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --locked --no-fail-fast --status-level fail --final-status-level fail -p bcode_git_live
