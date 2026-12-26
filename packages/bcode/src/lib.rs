@@ -309,6 +309,20 @@ impl ConfiguredModelOptions {
         Ok(hex::encode(hasher.finalize()))
     }
 
+    /// Identify what the selected model depends on, so that work saved with it can be resumed
+    /// after unrelated configuration changes; see [`bcode_config::BcodeConfig::model_identity`].
+    /// [`Self::plugin_config`] is not part of it.
+    /// # Errors
+    /// Returns a configuration error if loading, selection or serialization fails.
+    pub fn model_identity(&self) -> Result<bcode_config::ModelIdentity> {
+        let config = self.load()?;
+        let mut selection = self.selection(&config);
+        selection.settings.extend(self.settings.clone());
+        config
+            .model_identity(&selection)
+            .map_err(|_| BcodeError::ProviderConfiguration("model identity unavailable".into()))
+    }
+
     fn validate_auth_selection(
         &self,
         config: &bcode_config::BcodeConfig,

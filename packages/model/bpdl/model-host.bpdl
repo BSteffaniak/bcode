@@ -23,8 +23,16 @@ interface model-host {
     record recovery-identity {
         /// Compatibility boundary.
         version: u32,
-        /// Opaque host-owned identity. A changed value invalidates replay.
+        /// Host-owned identity; changes invalidate replay.
         identity: string,
+    }
+
+    /// What the replay identity consists of, so that an integration can tell what changed. It
+    /// never decides whether a replay is valid.
+    @strict
+    record recovery-identity-parts {
+        /// Fingerprint of each part by its name, such as `model` or `account rules`.
+        parts: map<string, string>,
     }
 
     /// Start one turn under a plugin-validated scope. Identical request ids are idempotent
@@ -121,6 +129,9 @@ interface model-host {
 
     /// Read the admitted replay namespace without starting inference.
     command recovery-identity() -> recovery-identity;
+
+    /// Read the parts of the replay namespace. Optional: older hosts do not support it.
+    command recovery-identity-parts() -> recovery-identity-parts;
 
     /// Start a text turn.
     command start-turn(request: start-request) -> start-response;

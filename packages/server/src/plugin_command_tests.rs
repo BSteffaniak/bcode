@@ -334,3 +334,152 @@ async fn commands_that_take_the_raw_text_still_get_it() {
     assert_eq!(cloned.message.as_deref(), Some("Created typed a=b clone"));
     drop(state);
 }
+
+/// A server that admits the recap plugin to a model of the fake provider. The provider runs only
+/// if `provider` is set; without it, every model call fails.
+fn recap_server(
+    store: &Path,
+    provider: bool,
+    configure: impl FnOnce(&mut bcode_config::BcodeConfig),
+) -> Arc<ServerState> {
+    let mut plugins = vec![
+        crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/recap-plugin/bcode-plugin.toml"),
+            bcode_recap_plugin::plugin_definition,
+        ),
+        crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/default-agents-plugin/bcode-plugin.toml"),
+            bcode_default_agents_plugin::plugin_definition,
+        ),
+    ];
+    if provider {
+        plugins.push(crate::tests::shared_test_plugin(
+            include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
+            bcode_fake_provider_plugin::plugin_definition,
+        ));
+    }
+    let text = |text: &str| serde_json::json!({"type": "text", "text": text});
+    let image = serde_json::json!({"type": "image", "asset_id": "frame", "caption": "The queue"});
+    let answer = serde_json::json!({
+        "title": "Refined",
+        "sections": [{"id": "intro", "title": "Introduction", "blocks": [
+            {"id": "opening", "evidence_ids": ["speech"], "content": text("A queue.")},
+            {"id": "picture", "evidence_ids": ["sight"], "content": image},
+        ]}],
+        "image_choices": [{"asset_id": "frame", "reason": "Shows it"}],
+    });
+    let script = serde_json::json!({"steps": [
+        {"event": bcode_model::ProviderTurnEvent::TextDelta { text: answer.to_string() }},
+        {"event": bcode_model::ProviderTurnEvent::TurnFinished {
+            stop_reason: bcode_model::StopReason::EndTurn,
+        }},
+    ]});
+    let mut config = bcode_config::BcodeConfig::default();
+    config.model.profiles.insert(
+        "recap".into(),
+        bcode_config::ModelProfileConfig {
+            provider_plugin_id: "bcode.fake-provider".into(),
+            model_id: Some("fake-vision-panels".into()),
+            settings: BTreeMap::from([("fake_event_script".into(), script.to_string())]),
+            ..Default::default()
+        },
+    );
+    config.plugins.config.insert(
+        "bcode.recap".into(),
+        toml::from_str(
+            "[model_host]\nallowed_plugin_id = 'bcode.recap'\nmodel_profile = 'recap'\nsupported_account_use = true\nmax_turns = 8\n",
+        )
+        .unwrap(),
+    );
+    configure(&mut config);
+    let mut state = crate::tests::test_server_state_with_plugins(
+        bcode_session::SessionManager::persistent(store.join("sessions")).unwrap(),
+        crate::tests::load_test_plugins(&bcode_plugin::PluginSelection::all_enabled(), &plugins)
+            .unwrap(),
+    );
+    state.model_host =
+        Arc::new(crate::model_host_operations::ModelHostOperations::from_config(&config));
+    let state = Arc::new(state);
+    state.model_host.bind_server(&state);
+    state
+}
+
+/// Give the recap of [`recap_workspace`] the speech and the frame that a refinement needs.
+fn ground_recap(workspace: &Path) {
+    let path = workspace.join(".recap/lesson.json");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let range = serde_json::json!({"start_ms": 0, "end_ms": 1000});
+    document["transcript"] =
+        serde_json::json!([{"id": "words", "range": range, "text": "A queue."}]);
+    document["evidence"] = serde_json::json!([
+        {"id": "speech", "range": range, "transcript_segment_ids": ["words"]},
+        {"id": "sight", "range": range, "transcript_segment_ids": []},
+    ]);
+    document["assets"] = serde_json::json!([
+        {"id": "frame", "path": "frame.jpg", "mime_type": "image/jpeg", "range": range},
+    ]);
+    std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+    std::fs::write(
+        workspace.join(".recap/lesson.assets/frame.jpg"),
+        [0xff, 0xd8, 0xff, 1, 2, 3],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_stopped_refinement_resumes_after_a_restart_with_unrelated_changes() {
+    let temp = crate::tests::test_socket_dir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = recap_workspace(&root, "workspace");
+    ground_recap(&workspace);
+    let command = |state: Arc<ServerState>, line: &'static str| {
+        let workspace = workspace.clone();
+        async move {
+            let client = client_in(&state, &workspace).await;
+            let response = run(&state, client, None, &workspace, line).await.unwrap();
+            state.model_host.shutdown().await;
+            response
+        }
+    };
+
+    // Another writer holds the recap, so that the refinement stops after its model call.
+    let lock = workspace.join(".recap/lesson.lock");
+    std::fs::write(&lock, "").unwrap();
+    let stopped = command(
+        recap_server(&root, true, |_| {}),
+        "/recap-refine lesson queues",
+    )
+    .await;
+    let message = stopped.message.unwrap();
+    assert!(message.starts_with("recap_storage_contract"), "{message}");
+    assert!(message.contains("resume with id lesson-r2"), "{message}");
+    std::fs::remove_file(&lock).unwrap();
+
+    // Another model is refused by name.
+    let refused = command(
+        recap_server(&root, false, |config| {
+            config.model.profiles.get_mut("recap").unwrap().model_id = Some("fake-echo".into());
+        }),
+        "/recap-resume lesson-r2",
+    )
+    .await;
+    assert!(!refused.success);
+    let message = refused.message.unwrap();
+    assert!(message.contains("its model changed"), "{message}");
+
+    // Another theme is not, and without a provider only the finished call can answer.
+    let resumed = command(
+        recap_server(&root, false, |config| {
+            config.tui.theme.name = "another".into();
+        }),
+        "/recap-resume lesson-r2",
+    )
+    .await;
+    assert!(resumed.success, "{resumed:?}");
+    let document: serde_json::Value = serde_json::from_str(&resumed.message.unwrap()).unwrap();
+    assert_eq!(
+        (&document["revision"], &document["title"]),
+        (&2.into(), &"Refined".into())
+    );
+}

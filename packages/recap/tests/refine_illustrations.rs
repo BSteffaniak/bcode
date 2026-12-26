@@ -22,7 +22,7 @@ use bcode_recap::{
         GenerationIntent, RecapDocument, Section, Source, TimeRange, TranscriptSegment,
     },
     editorial::{ChapterGroup, EditionPlan},
-    engine::{Engine, EngineError, EngineOptions, Stage},
+    engine::{Engine, EngineError, EngineOptions, GenerateRequest, Stage},
     export::ExportBudget,
     generation::{Journal, refinement_attempt_id, refinement_id},
     media::{InspectionBudget, MediaBudget, MediaTools},
@@ -30,9 +30,10 @@ use bcode_recap::{
         AnalysisFuture, ImageAsset, ModelError, ModelExecutor, ModelFuture, ModelRequest,
         ModelResponse,
     },
+    model_configuration::{ModelConfiguration, ResumeModelConfiguration},
     passage_contracts::{PassageComposition, PassageReview, SourceUnit},
     process::Cancellation,
-    source::AcquisitionOptions,
+    source::{AcquisitionOptions, SourceInput},
     storage::DocumentStore,
     visual_context::IllustrationOrigin,
 };
@@ -48,6 +49,8 @@ struct FakeProvider {
     keep: Vec<&'static str>,
     fail: AtomicBool,
     calls: AtomicUsize,
+    /// Server that the saved model settings name, which the recovery identity does not cover.
+    server: Mutex<Option<&'static str>>,
     /// Image IDs of the latest composition request.
     seen: Mutex<Vec<String>>,
 }
@@ -93,6 +96,32 @@ impl FakeProvider {
 impl ModelExecutor for FakeProvider {
     fn recovery_identity(&self) -> Option<String> {
         Some("fake-provider-v1".into())
+    }
+
+    fn resume_configuration(&self) -> Option<ResumeModelConfiguration> {
+        let server = (*self.server.lock().unwrap())?;
+        Some(ResumeModelConfiguration {
+            version: 1,
+            identity: self.recovery_identity()?,
+            options: ModelConfiguration {
+                config_path: std::path::PathBuf::new(),
+                profile: None,
+                context: None,
+                model: None,
+                provider: None,
+                endpoint: Some(server.into()),
+                auth_profile: None,
+                max_output_tokens: 1000,
+                timeout: Duration::from_secs(1),
+            },
+            selection_fingerprint: "same".into(),
+            config_fingerprint: None,
+        })
+    }
+
+    fn changed_configuration(&self, saved: &ResumeModelConfiguration) -> Option<String> {
+        let server = *self.server.lock().unwrap();
+        (saved.options.endpoint.as_deref() != server).then(|| "model settings".into())
     }
 
     fn execute<'a>(&'a self, request: ModelRequest, _: &'a Cancellation) -> ModelFuture<'a> {
@@ -381,6 +410,81 @@ async fn refines_twice_and_resumes_an_interrupted_refinement_of_the_longest_id()
         assert_eq!(third.assets, second.assets);
         assert_eq!(store.load(&id).unwrap(), third);
     }
+}
+
+#[tokio::test]
+async fn work_saved_with_other_model_settings_is_not_continued() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = illustrated(root.path(), "recap");
+    let provider = FakeProvider::keeping(&["kept"]);
+    let engine = engine(&provider, store.clone(), options(root.path()));
+    let cancel = Cancellation::default();
+    let refine = |cancel: Cancellation| {
+        let engine = &engine;
+        async move {
+            let stop = cancel.clone();
+            engine
+                .refine(
+                    "recap",
+                    intent(Depth::Standard, "One"),
+                    &cancel,
+                    &mut |stage| {
+                        if stage == Stage::Storage {
+                            stop.cancel();
+                        }
+                    },
+                )
+                .await
+        }
+    };
+    let saved = |id: &str| {
+        Journal::model_configuration(store.generation_root(), id)
+            .unwrap()
+            .unwrap()
+            .options
+            .endpoint
+    };
+
+    // A refinement stops after its call to one server. Then another one is configured.
+    *provider.server.lock().unwrap() = Some("one");
+    refine(Cancellation::default()).await.unwrap_err();
+    assert_eq!(provider.calls(), 1);
+    *provider.server.lock().unwrap() = Some("two");
+    refine(Cancellation::default()).await.unwrap_err();
+    assert_eq!(provider.calls(), 2, "the answer of the first is not reused");
+    assert_eq!(saved("recap-r2").as_deref(), Some("one"));
+    assert_eq!(saved("recap-r2.2").as_deref(), Some("two"));
+    // With the first server again, its attempt continues.
+    *provider.server.lock().unwrap() = Some("one");
+    refine(Cancellation::default()).await.unwrap_err();
+    assert_eq!(provider.calls(), 2);
+
+    // A creation is refused under the same ID, also when it is repeated.
+    let request = GenerateRequest {
+        id: "new".into(),
+        source_id: "new".into(),
+        source_title: "New".into(),
+        input: SourceInput::Local(root.path().join("missing.mp4")),
+        transcript: None,
+        intent: GenerationIntent::default(),
+    };
+    let create = async || engine.generate(&request, &cancel, &mut |_| {}).await;
+    let error = create().await.unwrap_err().to_string();
+    assert!(!error.contains("resumed"), "{error}");
+    *provider.server.lock().unwrap() = Some("two");
+    for _ in 0..2 {
+        let error = create().await.unwrap_err().to_string();
+        assert!(error.contains("its model settings changed"), "{error}");
+        assert_eq!(saved("new").as_deref(), Some("one"));
+    }
+    // Resuming is where the caller may choose other settings.
+    let error = engine
+        .resume_generation("new", &cancel, &mut |_| {}, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("resumed"), "{error}");
+    assert_eq!(saved("new").as_deref(), Some("two"));
 }
 
 #[tokio::test]

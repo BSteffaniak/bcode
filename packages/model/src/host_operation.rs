@@ -28,8 +28,8 @@ pub use bmux_plugin_sdk::TypedServiceEndpoint;
 /// Interface identity, operations and endpoints of `model-host/v1`.
 pub use bpdl::model_host as contract;
 pub use bpdl::model_host::{
-    ModelHostAck, PollRequest, PollResponse, RecoveryIdentity, SequencedEvent, StartRequest,
-    StartResponse, StructuredStartRequest, TurnRequest,
+    ModelHostAck, PollRequest, PollResponse, RecoveryIdentity, RecoveryIdentityParts,
+    SequencedEvent, StartRequest, StartResponse, StructuredStartRequest, TurnRequest,
 };
 
 /// The bridge operation and payload of a call to `E`: its operation name and the JSON of its

@@ -426,14 +426,26 @@ impl Engine<'_> {
     /// Start a durable generation, or continue the exact one saved for `request.id`.
     /// Explicit approval (`retry_uncertain`) is required to repeat unresolved calls.
     /// # Errors
-    /// Rejects concurrent ownership, incompatible checkpoints, changed requests and unresolved
-    /// effects. Also returns preparation, export, storage and cancellation errors.
+    /// Rejects concurrent ownership, incompatible checkpoints, changed requests or model settings
+    /// and unresolved effects. Also returns preparation, export, storage and cancellation errors.
     pub async fn generate_recoverable(
         &self,
         request: &GenerateRequest,
         cancel: &Cancellation,
         progress: &mut (dyn FnMut(Stage) + Send),
         retry_uncertain: bool,
+    ) -> Result<RecapDocument, EngineError> {
+        self.generate_checkpointed(request, cancel, progress, retry_uncertain, false)
+            .await
+    }
+    /// `resume` accepts model settings that the caller chose instead of the saved ones.
+    async fn generate_checkpointed(
+        &self,
+        request: &GenerateRequest,
+        cancel: &Cancellation,
+        progress: &mut (dyn FnMut(Stage) + Send),
+        retry_uncertain: bool,
+        resume: bool,
     ) -> Result<RecapDocument, EngineError> {
         check_cancelled(cancel)?;
         let preparation =
@@ -459,6 +471,9 @@ impl Engine<'_> {
             return Err(EngineError::Invalid(
                 "published document differs from generation candidate",
             ));
+        }
+        if !resume {
+            journal.check_model_configuration(self.executor)?;
         }
         journal.save_model_configuration(self.executor.resume_configuration())?;
         journal.write("configuration.json", &self.options)?;
@@ -523,8 +538,9 @@ impl Engine<'_> {
     /// is rendered before commit, so export failure preserves the prior revision.
     ///
     /// Progress is checkpointed as generation `{id}-r{next revision}`. Until that revision
-    /// commits, calling again with the same `intent`, options and
-    /// [`ModelExecutor::recovery_identity`] continues that attempt. If any of them differs, a
+    /// commits, calling again with the same `intent`, options,
+    /// [`ModelExecutor::recovery_identity`] and model settings (see
+    /// [`ModelExecutor::changed_configuration`]) continues that attempt. If any of them differs, a
     /// further attempt starts, whose ID ends in `.2`, `.3` and so on; the earlier ones stay
     /// resumable until a refinement is committed. The identity must not be `None`. Repeating
     /// an unresolved model call requires [`Self::resume_generation`] with approval.
@@ -557,7 +573,7 @@ impl Engine<'_> {
             self.store.generation_root(),
             &mut request,
             previous.revision.saturating_add(1),
-            self.executor.recovery_identity().as_deref(),
+            self.executor,
             &self.preparation()?,
         )?;
         // Check the pictures before anything is saved.
@@ -648,7 +664,7 @@ impl Engine<'_> {
             self.refine_checkpointed(&status.request, previous, cancel, progress, retry_uncertain)
                 .await
         } else {
-            self.generate_recoverable(&status.request, cancel, progress, retry_uncertain)
+            self.generate_checkpointed(&status.request, cancel, progress, retry_uncertain, true)
                 .await
         }
     }

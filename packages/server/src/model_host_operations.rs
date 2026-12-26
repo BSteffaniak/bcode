@@ -122,6 +122,7 @@ fn now() -> u64 {
 enum Operation {
     Admission,
     RecoveryIdentity,
+    RecoveryIdentityParts,
     Start,
     StartStructured,
     Poll,
@@ -135,6 +136,7 @@ impl Operation {
         [
             (c::OP_ADMISSION, Self::Admission),
             (c::OP_RECOVERY_IDENTITY, Self::RecoveryIdentity),
+            (c::OP_RECOVERY_IDENTITY_PARTS, Self::RecoveryIdentityParts),
             (c::OP_START_TURN, Self::Start),
             (c::OP_START_STRUCTURED_TURN, Self::StartStructured),
             (c::OP_POLL_TURN_EVENTS, Self::Poll),
@@ -253,6 +255,7 @@ impl ModelHostOperations {
             operation,
             Operation::Admission
                 | Operation::RecoveryIdentity
+                | Operation::RecoveryIdentityParts
                 | Operation::Start
                 | Operation::StartStructured
         ) && !self.admits(caller)
@@ -261,7 +264,9 @@ impl ModelHostOperations {
         }
         match operation {
             Operation::Admission => responded(&wire::ModelHostAck {}),
-            Operation::RecoveryIdentity => self.recovery_identity(),
+            Operation::RecoveryIdentity | Operation::RecoveryIdentityParts => {
+                self.recovery_identity(operation)
+            }
             Operation::Start => {
                 let Ok(input) = wire::decode_start_turn(request.payload) else {
                     return failed("invalid_request");
@@ -329,69 +334,30 @@ impl ModelHostOperations {
         }
     }
 
-    /// Identify what the admitted profile selects: provider, model, request settings, the
-    /// provider plugin's configuration and everything declared that chooses the account. Other
-    /// configuration does not count, so that changing it keeps saved work resumable.
-    fn recovery_identity(&self) -> ToolInvocationServiceResolution {
-        use sha2::{Digest as _, Sha256};
+    /// Identify what the admitted profile selects, or name the parts of that identity; see
+    /// [`bcode_config::BcodeConfig::model_identity`].
+    fn recovery_identity(&self, operation: Operation) -> ToolInvocationServiceResolution {
         let Some(selection) = self
             .config
             .resolved_model_profile(&self.admission.model_profile)
         else {
             return failed("model_profile_missing");
         };
-        let auth = &self.config.auth;
-        let pool = selection
-            .auth_pool
-            .as_ref()
-            .and_then(|name| auth.pools.get(name));
-        let accounts = selection
-            .auth_profile
-            .iter()
-            .chain(pool.iter().flat_map(|pool| &pool.profiles))
-            .map(|name| (name, auth.profiles.get(name)))
-            .collect::<BTreeMap<_, _>>();
-        // Authentication falls back to this account only when nothing else is selected.
-        let fallback_account = auth.openai.as_ref().filter(|_| {
-            selection.auth_profile.is_none()
-                && selection.auth_pool.is_none()
-                && selection.external_auth_binding.is_none()
-        });
-        let provider_config = selection
-            .provider_plugin_id
-            .as_ref()
-            .and_then(|provider| self.config.plugins.config.get(provider));
-        let Ok(configured) = serde_json::to_vec(&serde_json::json!({
-            "provider": selection.provider_plugin_id,
-            "model": selection.model_id,
-            "settings": selection.settings,
-            "request": selection.request,
-            "reasoning": selection.reasoning,
-            "provider_config": provider_config,
-            "auth_profile": selection.auth_profile,
-            "auth_pool": selection.auth_pool,
-            "external_auth_binding": selection.external_auth_binding,
-            "pool": pool,
-            "accounts": accounts,
-            "fallback_account": fallback_account,
-        })) else {
-            return failed("model_host_identity_unavailable");
-        };
-        let mut hash = Sha256::new();
-        hash.update(b"model-host-recovery-v2");
-        hash.update(configured);
-        let identity = hash
-            .finalize()
-            .iter()
-            .fold(String::new(), |mut text, byte| {
-                use std::fmt::Write as _;
-                write!(&mut text, "{byte:02x}").expect("String write");
-                text
-            });
-        responded(&wire::RecoveryIdentity {
-            version: 1,
-            identity,
-        })
+        self.config.model_identity(&selection).map_or_else(
+            |_| failed("model_host_identity_unavailable"),
+            |identity| {
+                if operation == Operation::RecoveryIdentityParts {
+                    responded(&wire::RecoveryIdentityParts {
+                        parts: identity.parts,
+                    })
+                } else {
+                    responded(&wire::RecoveryIdentity {
+                        version: 1,
+                        identity: identity.hash,
+                    })
+                }
+            },
+        )
     }
 
     async fn start(
@@ -1885,18 +1851,68 @@ mod tests {
 
     /// Recovery identity of the fake host with its configuration changed by `change`.
     fn changed_identity(change: impl Fn(&mut bcode_config::BcodeConfig)) -> String {
-        let (host, _state) = fake_host(BTreeMap::new());
-        let mut config = host.config.clone();
-        change(&mut config);
-        let host = ModelHostOperations::new(config, host.admission.clone());
-        let resolution = host.recovery_identity();
-        drop(host);
-        let ToolInvocationServiceResolution::Responded { payload } = resolution else {
-            panic!("expected an identity");
-        };
+        let payload = identity_answer(wire::contract::OP_RECOVERY_IDENTITY.as_str(), change);
         serde_json::from_value::<wire::RecoveryIdentity>(payload)
             .unwrap()
             .identity
+    }
+
+    /// Answer of the changed fake host to the recovery `operation`.
+    fn identity_answer(
+        operation: &str,
+        change: impl Fn(&mut bcode_config::BcodeConfig),
+    ) -> serde_json::Value {
+        let (host, _state) = fake_host(BTreeMap::new());
+        let mut config = host.config.clone();
+        change(&mut config);
+        let admission = host.admission.clone();
+        drop(host);
+        let caller = admission.allowed_plugin_id.clone();
+        let request = bcode_tool::ToolInvocationServiceRequest {
+            invocation_id: "recovery-test".into(),
+            request_id: "recovery-test".into(),
+            route_id: None,
+            interface_id: wire::contract::INTERFACE_ID_STR.into(),
+            operation: operation.into(),
+            payload: serde_json::json!({}),
+        };
+        let answer =
+            Arc::new(ModelHostOperations::new(config, admission)).dispatch(&caller, request);
+        let Some(ToolInvocationServiceResolution::Responded { payload }) =
+            futures::FutureExt::now_or_never(answer)
+        else {
+            panic!("expected an identity without waiting");
+        };
+        payload
+    }
+
+    #[test]
+    fn recovery_identity_names_its_parts_only_on_request() {
+        let identity = changed_identity(|_| {});
+        assert!(
+            identity.len() == 64 && identity.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "integrations compare the whole text: {identity}"
+        );
+        let parts = |model: &'static str| {
+            let answer = identity_answer(
+                wire::contract::OP_RECOVERY_IDENTITY_PARTS.as_str(),
+                |config| {
+                    let profile = config.model.profiles.get_mut("fixed").unwrap();
+                    profile.model_id = Some(model.into());
+                },
+            );
+            serde_json::from_value::<wire::RecoveryIdentityParts>(answer)
+                .unwrap()
+                .parts
+        };
+        let (one, two) = (parts("one"), parts("two"));
+        let changed = one
+            .iter()
+            .filter(|(name, value)| two.get(*name) != Some(value))
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(changed, ["model"]);
+        assert_eq!(one.len(), 4);
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub mod harness;
 pub mod host_environment;
 mod invocation_selection;
 pub mod model_choices;
+mod model_identity;
 pub use execution::{ExecutionConfig, ExecutionPreference};
 pub use harness::{
     DEFAULT_HARNESS_CONTEXT_MAX_CHARS, EffectiveHarnessContext, EffectiveHarnessToolExposure,
@@ -43,6 +44,7 @@ pub use harness::{
     HarnessContextSections, HarnessToolExposureOverride, HarnessToolsConfig,
     ManagedToolExposureMode,
 };
+pub use model_identity::ModelIdentity;
 pub mod bypass_confirmation;
 pub mod judgement;
 pub mod milestones;

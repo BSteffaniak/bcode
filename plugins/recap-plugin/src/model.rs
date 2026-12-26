@@ -105,7 +105,19 @@ impl HostExecutor {
 impl ModelExecutor for HostExecutor {
     fn recovery_identity(&self) -> Option<String> {
         let identity = self.call::<client::RecoveryIdentityEndpoint>(&()).ok()?;
-        (identity.version == 1 && !identity.identity.is_empty()).then_some(identity.identity)
+        (identity.version == 1 && !identity.identity.is_empty()).then(|| {
+            // Older hosts do not have the parts, which only explain a refusal.
+            self.call::<client::RecoveryIdentityPartsEndpoint>(&())
+                .map_or_else(
+                    |_| identity.identity.clone(),
+                    |answer| {
+                        bcode_recap::generation::identity_with_parts(
+                            &identity.identity,
+                            &answer.parts,
+                        )
+                    },
+                )
+        })
     }
 
     fn execute<'a>(&'a self, request: ModelRequest, cancel: &'a Cancellation) -> ModelFuture<'a> {

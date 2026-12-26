@@ -26,7 +26,7 @@ HTML generation escapes source/model text and validates URLs. Asset reads are bo
 
 ## Bcode capability integration
 
-The normalized model-host service has a text-only start, a separate structured multimodal start, and read-only admission and recovery-identity operations. The text-only start keeps its restrictions; callers must select the structured operation and unsupported hosts reject rather than treating it as text. Image payloads, metadata, message counts, schemas, and serialized request size are bounded and validated. The bridge does not accept filesystem image paths or provider-private metadata. Provider selection is fixed by administrator admission, not request payloads. Invocation ownership scopes cancellation and terminal cleanup.
+The normalized model-host service has a text-only start, a separate structured multimodal start, and read-only admission and recovery-identity operations, with an optional one that names the parts of that identity. The text-only start keeps its restrictions; callers must select the structured operation and unsupported hosts reject rather than treating it as text. Image payloads, metadata, message counts, schemas, and serialized request size are bounded and validated. The bridge does not accept filesystem image paths or provider-private metadata. Provider selection is fixed by administrator admission, not request payloads. Invocation ownership scopes cancellation and terminal cleanup.
 
 Recap operations can involve multiple resources. The portable tool-policy contract represents these as a bounded non-nested compound of existing operation facts. Every child must authorize; a denial takes precedence over an ask/allow, and nested or empty compound operations fail closed. This does not enable a tool, weaken filesystem/web rules, or grant inference. Literal subprocesses use separate `Process` facts and per-spawn admission under the original authorized tool agent; parent-tool enablement does not confer `process.<executable>` authority. The plugin installs this per-spawn admission for tool calls only, not for commands that the user runs. Older consumers that do not recognize the added operations reject them through normal unsupported-variant handling.
 
@@ -68,9 +68,15 @@ Standalone create/refine operations retain a versioned, checksum-protected `mode
 under the generation lease before inference. It stores effective Recap selection
 references, token limit and deadline—not configuration file contents, credentials,
 or provider metadata. Config paths are made absolute. CLI and TUI resume restore
-these references without merging today's Recap preferences. The SDK supplies a
-fingerprint of effective configuration and normalized selection so changed or
-missing configuration fails closed rather than silently choosing another setup.
+these references without merging today's Recap preferences. The SDK supplies an
+identity of what the selection depends on: provider, model, model settings and
+account rules, each with its own fingerprint. If one of them changed or the
+configuration is missing, resume fails closed and names what changed; other
+configuration changes do not matter. A repeated create under the same ID and a
+repeated refine compare their own effective settings, including today's
+preferences, with the saved ones: create refuses, and refine starts another
+attempt. Generations of older versions hold a fingerprint of the whole effective
+configuration instead and resume only while none of it changed.
 Authentication remains provider-owned and must still be available.
 
 Resume model flags are explicit-only overrides: omitted fields inherit saved values,

@@ -25,6 +25,16 @@ pub enum Error {
     /// Unknown, damaged, conflicting or unsafe durable state.
     #[error("generation checkpoint requires attention: {0}")]
     Invalid(&'static str),
+    /// What the saved work depends on is not what it was.
+    #[error(
+        "generation cannot be resumed: its {0} changed since it was saved; restore that to resume it, or start a new generation"
+    )]
+    Changed(String),
+    /// The model identity is not the saved one, and nothing tells what differs.
+    #[error(
+        "generation cannot be resumed: its model selection or settings are not the saved ones, and which of them differ was not recorded. An older version may have saved it; then it may not be resumable even with unchanged settings, and needs a new generation"
+    )]
+    Unrecorded,
     /// Storage could not be read or committed.
     #[error("generation checkpoint I/O failed")]
     Io(#[from] std::io::Error),
@@ -94,6 +104,40 @@ pub fn identity(value: &str) -> String {
             write!(&mut text, "{byte:02x}").expect("writing to String");
             text
         })
+}
+/// Fingerprints of the parts of a model selection by name.
+type Parts = std::collections::BTreeMap<String, String>;
+/// File of a generation that holds the [`Parts`] of its model identity.
+const PARTS: &str = "identity.json";
+/// Append named fingerprints to an identity, as [`ModelExecutor::recovery_identity`] allows.
+#[must_use]
+pub fn identity_with_parts(identity: &str, parts: &Parts) -> String {
+    let mut text = identity.to_owned();
+    for (name, fingerprint) in parts {
+        text.extend([";", name, "=", fingerprint]);
+    }
+    text
+}
+fn split_identity(identity: &str) -> (&str, Parts) {
+    let (selection, parts) = identity.split_once(';').unwrap_or((identity, ""));
+    let parts = parts
+        .split(';')
+        .filter_map(|part| part.split_once('='))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    (selection, parts)
+}
+/// Name what differs between two values of [`ModelExecutor::recovery_identity`], if they are not
+/// of the same selection. The names are empty if the values do not tell.
+#[must_use]
+pub fn changed_selection(saved: &str, current: &str) -> Option<Vec<String>> {
+    let ((saved, before), (current, now)) = (split_identity(saved), split_identity(current));
+    (saved != current).then(|| {
+        now.into_iter()
+            .filter(|(name, value)| before.get(name).is_some_and(|saved| saved != value))
+            .map(|(name, _)| name)
+            .collect()
+    })
 }
 /// Name the generation that refines `document` into `revision`.
 #[must_use]
@@ -241,23 +285,46 @@ impl Journal {
             .write(true)
             .open(lease_path)?;
         lease.try_lock().map_err(|_| Error::Busy)?;
+        let (executor, parts) = executor.map_or((None, Parts::new()), |identity| {
+            let (selection, parts) = split_identity(&identity);
+            (Some(selection.to_owned()), parts)
+        });
+        // Only explains refusals, so that a damaged record does not matter.
+        let saved_parts = record::<Parts>(&root, PARTS).ok().flatten();
         let status = if let Some(status) = record::<Status>(&root, "status.json")? {
             if status.version != 1 {
-                return Err(Error::Invalid("unsupported checkpoint version"));
+                return Err(Error::Invalid(
+                    "it was saved by a newer version of recap; resume it with that version",
+                ));
             }
-            if status.executor.is_none() {
+            let Some(saved) = &status.executor else {
                 return Err(Error::Invalid("adapter has no stable recovery identity"));
-            }
+            };
+            let Some(current) = &executor else {
+                return Err(Error::Invalid(
+                    "the current model selection cannot be identified; check its configuration",
+                ));
+            };
             if status.kind != kind {
                 return Err(Error::Invalid("generation operation kind changed"));
             }
-            if digest(&status.request)? != digest(request)?
-                || status.preparation != preparation
-                || status.executor != executor
-            {
-                return Err(Error::Invalid(
-                    "request, source policy or model selection changed; start a new generation",
-                ));
+            let mut changed = Vec::new();
+            if digest(&status.request)? != digest(request)? {
+                changed.push("request".to_owned());
+            }
+            if status.preparation != preparation {
+                changed.push("source policy".to_owned());
+            }
+            let names = changed_selection(
+                &identity_with_parts(saved, &saved_parts.clone().unwrap_or_default()),
+                &identity_with_parts(current, &parts),
+            );
+            if names.as_ref().is_some_and(Vec::is_empty) {
+                return Err(Error::Unrecorded);
+            }
+            changed.extend(names.into_iter().flatten());
+            if !changed.is_empty() {
+                return Err(Error::Changed(changed.join(" and ")));
             }
             status
         } else {
@@ -272,6 +339,10 @@ impl Journal {
             atomic(&root, "status.json", &status)?;
             status
         };
+        // Beside the header, whose form other versions check strictly.
+        if !parts.is_empty() && saved_parts.as_ref() != Some(&parts) {
+            let _ = atomic(&root, PARTS, &parts);
+        }
         directory(&root.join("calls"))?;
         directory(&root.join("assets"))?;
         // Derived discovery pointer failure must not prevent explicit-ID recovery.
@@ -294,9 +365,13 @@ impl Journal {
         store: &Path,
         request: &mut GenerateRequest,
         revision: u64,
-        executor: Option<&str>,
+        executor: &dyn ModelExecutor,
         preparation: &str,
     ) -> Result<bool> {
+        let identity = executor.recovery_identity();
+        let identity = identity
+            .as_deref()
+            .map(|identity| split_identity(identity).0);
         let mut attempt = 1;
         loop {
             request.id = refinement_attempt_id(&request.source_id, revision, attempt);
@@ -314,10 +389,11 @@ impl Journal {
                 return Err(Error::Invalid("unsupported checkpoint version"));
             }
             if status.kind == Kind::Refine {
-                if executor.is_some()
-                    && status.executor.as_deref() == executor
+                if identity.is_some()
+                    && status.executor.as_deref() == identity
                     && status.preparation == preparation
                     && digest(&status.request)? == digest(request)?
+                    && Self::keeps_settings(&root, executor)?
                 {
                     return Ok(false);
                 }
@@ -328,6 +404,22 @@ impl Journal {
                 .checked_add(1)
                 .ok_or(Error::Invalid("too many refinement attempts"))?;
         }
+    }
+    /// Whether `executor` uses the model settings saved in `root`, if any are.
+    fn keeps_settings(root: &Path, executor: &dyn ModelExecutor) -> Result<bool> {
+        match record(root, "model.json") {
+            Ok(saved) => {
+                Ok(saved.is_none_or(|saved| executor.changed_configuration(&saved).is_none()))
+            }
+            Err(Error::Json(_) | Error::Invalid(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    /// Refuse to continue with other model settings than the saved ones.
+    pub(crate) fn check_model_configuration(&self, executor: &dyn ModelExecutor) -> Result<()> {
+        self.read("model.json")?
+            .and_then(|saved| executor.changed_configuration(&saved))
+            .map_or(Ok(()), |changed| Err(Error::Changed(changed)))
     }
     /// The most recently opened generation, if it is an unfinished refinement of `document`.
     #[must_use]
@@ -367,13 +459,22 @@ impl Journal {
     /// Rejects missing, unsupported or changed configuration records.
     pub fn configuration(store: &Path, id: &str) -> Result<crate::engine::EngineOptions> {
         let status = Self::inspect(store, id)?;
+        let unreadable = || {
+            Error::Invalid(
+                "another version of recap saved its source policy, which this one cannot restore; start a new generation",
+            )
+        };
         let options = record::<crate::engine::EngineOptions>(
             &store.join("generations").join(id),
             "configuration.json",
-        )?
+        )
+        .map_err(|error| match error {
+            Error::Json(_) => unreadable(),
+            error => error,
+        })?
         .ok_or(Error::Invalid("missing generation configuration"))?;
         if digest(&format!("recap-engine-v2:{options:?}"))? != status.preparation {
-            return Err(Error::Invalid("configuration checksum mismatch"));
+            return Err(unreadable());
         }
         Ok(options)
     }
@@ -499,6 +600,12 @@ impl ModelExecutor for Executor<'_> {
     }
     fn resume_configuration(&self) -> Option<crate::model_configuration::ResumeModelConfiguration> {
         self.inner.resume_configuration()
+    }
+    fn changed_configuration(
+        &self,
+        saved: &crate::model_configuration::ResumeModelConfiguration,
+    ) -> Option<String> {
+        self.inner.changed_configuration(saved)
     }
     fn execute<'a>(&'a self, request: ModelRequest, cancel: &'a Cancellation) -> ModelFuture<'a> {
         Box::pin(async move {
@@ -757,6 +864,66 @@ mod tests {
         assert!(open(Kind::Create).is_err(), "a document ID stays bounded");
         drop(open(Kind::Refine).unwrap());
         assert!(Journal::inspect(directory.path(), &request.id).is_ok());
+    }
+    #[test]
+    fn a_refusal_names_what_changed_since_the_generation_was_saved() {
+        let saved = "one;account rules=a;model=m;provider=p";
+        assert_eq!(changed_selection(saved, saved), None);
+        // Saved before identities had parts, or with others.
+        assert_eq!(changed_selection("one", saved), None);
+        assert_eq!(changed_selection("one;model=other", saved), None);
+        assert_eq!(
+            changed_selection(saved, "two;account rules=b;model=n;provider=p"),
+            Some(vec!["account rules".to_owned(), "model".to_owned()])
+        );
+        assert_eq!(changed_selection("one", "two;model=m"), Some(vec![]));
+
+        let directory = tempfile::tempdir().unwrap();
+        let open = |request: &GenerateRequest, executor: &str, preparation: &str| {
+            Journal::open(
+                directory.path(),
+                request,
+                Some(executor.into()),
+                preparation.into(),
+                false,
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+        };
+        open(&request(), saved, "policy").unwrap();
+        open(&request(), "one", "policy").unwrap();
+        let model = "two;account rules=a;model=n;provider=p";
+        let mut other = request();
+        other.source_title = "Other".into();
+        for (result, changed) in [
+            (open(&request(), model, "policy"), "its model changed"),
+            (
+                open(&request(), saved, "other"),
+                "its source policy changed",
+            ),
+            (
+                open(&other, model, "policy"),
+                "its request and model changed",
+            ),
+        ] {
+            let message = result.unwrap_err();
+            assert!(message.contains(changed), "{message}");
+        }
+
+        // The header keeps the plain identity, which older versions compare as a whole.
+        let status = Journal::inspect(directory.path(), "recovery-test").unwrap();
+        assert_eq!(status.executor.as_deref(), Some("one"));
+        // Without the parts, as older versions leave it, no cause can be named.
+        let parts = directory
+            .path()
+            .join("generations/recovery-test/identity.json");
+        fs::remove_file(&parts).unwrap();
+        let message = open(&request(), model, "policy").unwrap_err();
+        assert!(message.contains("not recorded"), "{message}");
+        assert!(message.contains("older version"), "{message}");
+        // Continuing adds them.
+        open(&request(), saved, "policy").unwrap();
+        assert!(parts.exists());
     }
     #[test]
     fn ownership_versions_damage_and_changed_selection_fail_closed() {

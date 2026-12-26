@@ -215,12 +215,27 @@ pub type AnalysisFuture<'a> =
 pub trait ModelExecutor: Send + Sync {
     /// Stable replay namespace, including normalized model selection and adapter semantics.
     /// None refuses durable reuse across executions; credentials must never be included.
+    ///
+    /// It may end in `;name=fingerprint` parts, see
+    /// [`identity_with_parts`](crate::generation::identity_with_parts). They do not count when
+    /// identities are compared; they let a refusal name what changed.
     fn recovery_identity(&self) -> Option<String> {
         None
     }
 
     /// Secret-free standalone settings for exact resume; embedded adapters may omit them.
     fn resume_configuration(&self) -> Option<crate::model_configuration::ResumeModelConfiguration> {
+        None
+    }
+
+    /// Name what differs between `saved` and the settings of this executor, if continuing the
+    /// saved work would mix answers of different models, servers or accounts. An executor with a
+    /// [`Self::resume_configuration`] whose [`Self::recovery_identity`] does not cover all of
+    /// that must compare it here; wrappers must forward it.
+    fn changed_configuration(
+        &self,
+        _saved: &crate::model_configuration::ResumeModelConfiguration,
+    ) -> Option<String> {
         None
     }
 

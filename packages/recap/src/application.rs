@@ -703,6 +703,13 @@ async fn resume_job(
     let executor = if let Some(saved) = saved {
         let mut options = saved.options.clone();
         value.model.apply(&mut options);
+        if value.model.model_config.is_none()
+            && let Ok(Some(changed)) = crate::bcode_adapter::changed_configuration(&saved)
+        {
+            return Err(Error::Action(format!(
+                "The {changed} changed since this generation was saved. Restore it, or explicitly override --model-config. No model request was made."
+            )));
+        }
         crate::bcode_adapter::BcodeExecutor::configured_resume(saved, options, value.model.model_config.is_some())
             .await.map_err(|_| Error::Action("Saved model configuration is unavailable or changed. Restore its configuration/authentication references, or explicitly override --model-config. No model request was made.".into()))?
     } else {
@@ -1453,6 +1460,12 @@ impl<F: FnMut(Stage) + Send> ModelExecutor for ProgressExecutor<'_, F> {
         &self,
     ) -> Option<bcode_recap::model_configuration::ResumeModelConfiguration> {
         self.executor.resume_configuration()
+    }
+    fn changed_configuration(
+        &self,
+        saved: &bcode_recap::model_configuration::ResumeModelConfiguration,
+    ) -> Option<String> {
+        self.executor.changed_configuration(saved)
     }
 
     fn execute<'a>(

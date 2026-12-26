@@ -22,7 +22,7 @@ static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Resolve through Bcode's configured selection and provider authentication.
 pub use bcode_recap::model_configuration::ModelConfiguration as BcodeOptions;
 
-fn configuration_fingerprint(options: &BcodeOptions) -> Result<Option<String>, ModelFailure> {
+fn selection_options(options: &BcodeOptions) -> bcode::ConfiguredModelOptions {
     crate::connections::Selection {
         config_path: (!options.config_path.as_os_str().is_empty())
             .then(|| options.config_path.clone()),
@@ -34,9 +34,59 @@ fn configuration_fingerprint(options: &BcodeOptions) -> Result<Option<String>, M
         auth_profile: options.auth_profile.clone(),
     }
     .options()
-    .configuration_fingerprint()
-    .map(Some)
-    .map_err(|_| ModelFailure::Configuration)
+}
+
+fn configuration_fingerprint(options: &BcodeOptions) -> Result<Option<String>, ModelFailure> {
+    model_identity(options).map(Some)
+}
+
+fn model_identity(options: &BcodeOptions) -> Result<String, ModelFailure> {
+    let identity = selection_options(options)
+        .model_identity()
+        .map_err(|_| ModelFailure::Configuration)?;
+    Ok(bcode_recap::generation::identity_with_parts(
+        &identity.hash,
+        &identity.parts,
+    ))
+}
+
+/// Name what changed in the configuration that `saved` refers to, if anything did that matters.
+/// # Errors
+/// Fails when the configuration can no longer be loaded.
+pub fn changed_configuration(
+    saved: &bcode_recap::model_configuration::ResumeModelConfiguration,
+) -> Result<Option<String>, ModelFailure> {
+    changed_settings(saved, &saved.options)
+}
+
+/// Name what makes the settings that `options` refers to now differ from those `saved` then.
+fn changed_settings(
+    saved: &bcode_recap::model_configuration::ResumeModelConfiguration,
+    options: &BcodeOptions,
+) -> Result<Option<String>, ModelFailure> {
+    const UNNAMED: &str = "model configuration";
+    let Some(fingerprint) = &saved.config_fingerprint else {
+        return Ok(Some(UNNAMED.into()));
+    };
+    if fingerprint.contains(';') {
+        let current = model_identity(options)?;
+        let changed = bcode_recap::generation::changed_selection(fingerprint, &current);
+        return Ok(changed.map(|names| {
+            if names.is_empty() {
+                UNNAMED.into()
+            } else {
+                names.join(" and ")
+            }
+        }));
+    }
+    // Older versions saved a hash of the whole configuration.
+    let current = selection_options(options)
+        .configuration_fingerprint()
+        .map_err(|_| ModelFailure::Configuration)?;
+    Ok((current != *fingerprint).then(|| {
+        "configuration (an older version saved this generation, which does not tell what in it)"
+            .into()
+    }))
 }
 
 fn retained_options(
@@ -235,9 +285,7 @@ impl BcodeExecutor {
         if saved.version != 1 {
             return Err(ModelFailure::Configuration);
         }
-        if !explicit_override
-            && configuration_fingerprint(&saved.options)? != saved.config_fingerprint
-        {
+        if !explicit_override && changed_configuration(&saved)?.is_some() {
             return Err(ModelFailure::Configuration);
         }
         let expected_selection = options.model == saved.options.model
@@ -409,6 +457,16 @@ impl ModelExecutor for BcodeExecutor {
         &self,
     ) -> Option<bcode_recap::model_configuration::ResumeModelConfiguration> {
         self.resume.clone()
+    }
+    fn changed_configuration(
+        &self,
+        saved: &bcode_recap::model_configuration::ResumeModelConfiguration,
+    ) -> Option<String> {
+        // The effective options, which include today's Recap preferences.
+        self.resume.as_ref().and_then(|current| {
+            changed_settings(saved, &current.options)
+                .unwrap_or_else(|_| Some("model configuration".into()))
+        })
     }
 
     fn execute<'a>(
