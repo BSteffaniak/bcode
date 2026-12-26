@@ -1348,7 +1348,7 @@ impl ProviderStateStore {
 
     fn save(&self) {
         if let Some(parent) = self.path.parent()
-            && let Err(error) = fs::create_dir_all(parent)
+            && let Err(error) = bcode_confined_fs::create_private_dir_all(parent)
         {
             tracing::warn!("failed to create provider state directory: {error}");
             return;
@@ -1616,7 +1616,7 @@ impl TraceStore {
             .join(format!("{safe_name}-{sha256}.{extension}"));
         let path = self.root.join(&relative);
         if let Some(parent) = path.parent()
-            && fs::create_dir_all(parent).is_err()
+            && bcode_confined_fs::create_private_dir_all(parent).is_err()
         {
             return None;
         }
@@ -3497,7 +3497,7 @@ fn write_invariant_guidance_path(
     let Some(parent) = path.parent() else {
         return false;
     };
-    if fs::create_dir_all(parent).is_err() {
+    if bcode_confined_fs::create_private_dir_all(parent).is_err() {
         return false;
     }
     let Ok(contents) = serde_json::to_vec(guidance) else {

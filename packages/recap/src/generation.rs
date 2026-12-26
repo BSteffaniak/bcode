@@ -114,23 +114,13 @@ pub fn is_generation_id(id: &str) -> bool {
         })
 }
 fn directory(path: &Path) -> Result<PathBuf> {
-    let created = match fs::create_dir(path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(error) => return Err(error.into()),
-    };
+    match bcode_confined_fs::create_private_dir(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error.into()),
+        _ => {}
+    }
     let metadata = path.symlink_metadata()?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(Error::Invalid("unsafe checkpoint directory"));
-    }
-    #[cfg(not(unix))]
-    let _ = created;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if created {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        }
     }
     Ok(path.canonicalize()?)
 }

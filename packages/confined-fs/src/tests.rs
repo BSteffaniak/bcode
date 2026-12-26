@@ -412,6 +412,27 @@ fn explicitly_private_files_do_not_depend_on_inheritance() {
 
 #[cfg(unix)]
 #[test]
+fn private_directories_are_private_with_their_new_ancestors_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (temp, _dir) = root();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let existing = temp.path().join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let leaf = existing.join("state/secrets");
+    crate::create_private_dir_all(&leaf).unwrap();
+    crate::create_private_dir_all(&leaf).unwrap();
+    assert_eq!(mode(&leaf), 0o700);
+    assert_eq!(mode(&existing.join("state")), 0o700);
+    assert_eq!(mode(&existing), 0o755);
+    let file = existing.join("file");
+    std::fs::write(&file, "").unwrap();
+    assert!(crate::create_private_dir_all(&file.join("below")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn group_or_world_access_is_not_private() {
     use std::os::unix::fs::PermissionsExt as _;
     let (temp, _dir) = root();

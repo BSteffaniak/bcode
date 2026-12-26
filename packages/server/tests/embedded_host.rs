@@ -12,7 +12,10 @@ use bcode_server::embedded_host::{EmbeddedDaemonHost, EmbeddedDaemonHostOptions}
 
 #[test]
 fn the_embedded_host_serves_and_stops_the_daemon_in_process() {
-    let root = tempfile::tempdir().expect("temporary directory");
+    let root = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .expect("temporary directory");
     // Bcode binds its socket only in a private directory.
     let run = root.path().join("run");
     std::fs::create_dir(&run).expect("socket directory");

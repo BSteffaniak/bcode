@@ -9,8 +9,6 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_root="${TMPDIR:-/tmp}"
-work="$(mktemp -d "${tmp_root%/}/bcode-swarm-eval.XXXXXX")"
-
 if [[ -n "${BCODE_SWARM_EVAL_BINARY:-}" ]]; then
     bcode="${BCODE_SWARM_EVAL_BINARY}"
     if [[ "${bcode}" != /* || ! -x "${bcode}" ]]; then
@@ -22,6 +20,16 @@ else
     bcode="${root}/target/debug/bcode"
 fi
 printf 'swarm eval binary: %s\n' "${bcode}"
+work="$(mktemp -d "${tmp_root%/}/bcode-swarm-eval.XXXXXX")"
+# Stop the daemons and remove the scratch directory; BCODE_KEEP_ARTIFACTS=1 keeps the reports.
+cleanup_runtime() {
+    local status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    python3 "${root}/scripts/cleanup-eval-runtime.py" "${bcode}" "${work}" || echo "runtime cleanup incomplete" >&2
+    exit "${status}"
+}
+trap cleanup_runtime EXIT
 
 mkdir -p "${work}/home" "${work}/xdg" "${work}/state"
 cat >"${work}/bcode.toml" <<'TOML'
@@ -35,15 +43,6 @@ model_id = "fake-echo"
 [model.prompt_cache]
 mode = "off"
 TOML
-
-# Preserve reports on either outcome; release heavy runtime snapshots only after fencing.
-cleanup_runtime() {
-    local status=$?
-    trap - EXIT
-    python3 "${root}/scripts/cleanup-eval-runtime.py" "${bcode}" "${work}" || echo "runtime cleanup incomplete; scratch preserved" >&2
-    exit "${status}"
-}
-trap cleanup_runtime EXIT
 
 run() {
     env -i \
@@ -99,4 +98,4 @@ assert {step['step_key'] for step in steps} >= {'compute', 'deliver'}
 print('loop completion accepted with evidence, rejected without it; step outputs captured')
 PY
 
-echo "swarm eval artifacts retained: ${work}"
+echo "swarm eval passed"

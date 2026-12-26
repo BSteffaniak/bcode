@@ -82,11 +82,15 @@ const fn owner() -> u32 {
 ///   others may use it and that cannot be changed.
 #[cfg(unix)]
 pub fn private_directory(socket: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
     let Some(directory) = socket.parent() else {
         return Ok(());
     };
-    std::fs::create_dir_all(directory)?;
+    // Private from the start: the umask may let others use a directory made without a mode.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
     let metadata = std::fs::metadata(directory)?;
     if metadata.uid() != owner() {
         return Err(std::io::Error::new(

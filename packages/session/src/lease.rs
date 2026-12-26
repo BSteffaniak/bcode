@@ -340,9 +340,11 @@ pub fn acquire_session_lease(
     lock_file_exclusive_bounded(&file, &lock_path)?;
 
     let access_dir = session_owner_dir(root, session_id);
-    fs::create_dir_all(&access_dir).map_err(|source| SessionLeaseError::Io {
-        path: access_dir.clone(),
-        source,
+    bcode_confined_fs::create_private_dir_all(&access_dir).map_err(|source| {
+        SessionLeaseError::Io {
+            path: access_dir.clone(),
+            source,
+        }
     })?;
     let took_over = prune_dead_owner_records(&access_dir)?;
 
@@ -412,9 +414,11 @@ pub fn acquire_session_maintenance_guard(
     let coordinator = open_lock_file(&lock_path)?;
     lock_file_exclusive_bounded(&coordinator, &lock_path)?;
     let access_dir = session_owner_dir(root, session_id);
-    fs::create_dir_all(&access_dir).map_err(|source| SessionLeaseError::Io {
-        path: access_dir.clone(),
-        source,
+    bcode_confined_fs::create_private_dir_all(&access_dir).map_err(|source| {
+        SessionLeaseError::Io {
+            path: access_dir.clone(),
+            source,
+        }
     })?;
     prune_dead_owner_records(&access_dir)?;
     if let Some(owner) = first_owner(&access_dir)? {
@@ -453,9 +457,11 @@ pub fn transition_session_maintenance_to_lease(
         return Err(SessionLeaseError::MissingStorageWriterEpoch { session_id });
     }
     let access_dir = session_owner_dir(root, session_id);
-    fs::create_dir_all(&access_dir).map_err(|source| SessionLeaseError::Io {
-        path: access_dir.clone(),
-        source,
+    bcode_confined_fs::create_private_dir_all(&access_dir).map_err(|source| {
+        SessionLeaseError::Io {
+            path: access_dir.clone(),
+            source,
+        }
     })?;
     let took_over = prune_dead_owner_records(&access_dir)?;
     if let Some(owner) = first_owner(&access_dir)? {
@@ -568,9 +574,11 @@ fn session_owner_dir(root: &Path, session_id: SessionId) -> PathBuf {
 
 fn open_lock_file(path: &Path) -> Result<File, SessionLeaseError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| SessionLeaseError::Io {
-            path: parent.to_path_buf(),
-            source,
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| {
+            SessionLeaseError::Io {
+                path: parent.to_path_buf(),
+                source,
+            }
         })?;
     }
     OpenOptions::new()
@@ -594,9 +602,11 @@ fn abort_before_owner_metadata_publish() {
 
 fn write_owner_metadata(path: &Path, owner: &SessionLeaseOwner) -> Result<File, SessionLeaseError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| SessionLeaseError::Io {
-            path: parent.to_path_buf(),
-            source,
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| {
+            SessionLeaseError::Io {
+                path: parent.to_path_buf(),
+                source,
+            }
         })?;
     }
     let temp_path = path.with_extension(format!("json.tmp-{}", owner.lease_token));

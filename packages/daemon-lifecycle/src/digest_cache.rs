@@ -186,7 +186,7 @@ fn record(cache: &Path, key: &FileKey, sha256: &str) {
         if !cache.parent().is_some_and(Path::is_dir) {
             return Ok(());
         }
-        match fs::create_dir(cache) {
+        match bcode_confined_fs::create_private_dir(cache) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
             _ => {}
         }

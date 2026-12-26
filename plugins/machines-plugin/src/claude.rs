@@ -79,7 +79,7 @@ pub fn forget_token() -> Result<(), String> {
 
 pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    std::fs::create_dir_all(directory)?;
+    bcode_confined_fs::create_private_dir_all(directory)?;
     // Only the owner can read a named temporary file, also once it has its final name.
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(text.as_bytes())?;

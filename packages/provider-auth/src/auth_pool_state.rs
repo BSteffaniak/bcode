@@ -444,7 +444,7 @@ fn with_state<T>(f: impl FnOnce(&AuthPoolState) -> T) -> T {
 
 /// Own the state at `path`, waiting a bounded time for another process's short change.
 fn observation_lock(path: &Path) -> Result<fs::File, AuthPoolStateError> {
-    fs::create_dir_all(
+    bcode_confined_fs::create_private_dir_all(
         path.parent()
             .ok_or_else(|| std::io::Error::other("missing parent"))?,
     )?;
@@ -570,7 +570,7 @@ impl AuthPoolStateTransaction {
         let invalid = observation_error;
         let guard = STATE_LOCK.try_lock().map_err(|_| invalid())?;
         let parent = path.parent().ok_or_else(invalid)?;
-        fs::create_dir_all(parent).map_err(|_| invalid())?;
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|_| invalid())?;
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -741,7 +741,7 @@ pub(crate) fn preserve_pool_observations(
     }
     copy_pool_observations(&mut state, source, destination).map_err(|()| invalid())?;
     let parent = path.parent().ok_or_else(invalid)?;
-    fs::create_dir_all(parent).map_err(|_| invalid())?;
+    bcode_confined_fs::create_private_dir_all(parent).map_err(|_| invalid())?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| invalid())?;
     serde_json::to_writer_pretty(&mut temporary, &state).map_err(|_| invalid())?;
     temporary.flush().map_err(|_| invalid())?;

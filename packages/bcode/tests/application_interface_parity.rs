@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/daemon_progress.rs"]
 mod daemon_progress;
+#[path = "support/private_directory.rs"]
+mod private_directory;
 
 use daemon_progress::{
     ForegroundDaemon, ProgressWatch, STALL_WINDOW, long_running_cpu_readings, process_cpu_reading,
@@ -93,7 +95,7 @@ fn direct_and_ipc_session_application_parity() {
         return;
     }
     let _phase = Phase::start("isolated-child-spawn-and-wait");
-    let root = tempfile::tempdir().unwrap();
+    let root = private_directory::private_directory();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -761,7 +763,7 @@ async fn host_fixture() {
         .try_init();
     let directory = std::env::current_dir().unwrap().canonicalize().unwrap();
     // Strict IPC binds only in a private (0700) parent and never repairs an existing
-    // one; the working directory is a 0755 tempdir, so the bind creates `ipc` itself.
+    // one; the working directory is a private tempdir, so the bind creates `ipc` itself.
     let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.join("ipc").join("parity.sock"));
     let ipc = bcode_client::BcodeClient::new(endpoint.clone());
     let shutdown = bcode_agent_runtime::CancellationToken::new();
@@ -1050,7 +1052,7 @@ impl CliFixture {
 
     fn start() -> Self {
         let _phase = Phase::start("cli-daemon-spawn-and-ready-wait");
-        let root = tempfile::tempdir().unwrap();
+        let root = private_directory::private_directory();
         std::fs::write(
             root.path().join("bcode.toml"),
             "[plugins]\ndefault = \"none\"\n",

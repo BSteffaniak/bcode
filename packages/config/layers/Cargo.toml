@@ -11,6 +11,7 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
+bcode_confined_fs       = { workspace = true }
 bmux_config_composition = { workspace = true }
 serde                   = { workspace = true, features = ["derive", "std"] }
 tempfile                = { workspace = true }

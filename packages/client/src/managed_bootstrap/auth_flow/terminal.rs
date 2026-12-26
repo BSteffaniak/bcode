@@ -455,7 +455,7 @@ mod tests {
         bcode_ipc::IpcEndpoint,
         bcode_ipc::LocalIpcListener,
     ) {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::ipc_test_support::private_directory();
         let socket_directory = directory.path().join("ipc");
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
             .create(&socket_directory)

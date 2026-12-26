@@ -19,6 +19,7 @@ bcode_claude_code          = { workspace = true }
 bcode_client               = { workspace = true }
 bcode_config               = { workspace = true }
 bcode_config_layers        = { workspace = true }
+bcode_confined_fs          = { workspace = true }
 bcode_machine_models       = { workspace = true }
 bcode_plugin_sdk           = { workspace = true }
 bcode_project_instructions = { workspace = true }

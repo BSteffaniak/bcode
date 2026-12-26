@@ -35,12 +35,7 @@ impl Drop for Server {
 
 impl Server {
     fn new(reply: Reply) -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-        let directory = tempfile::Builder::new()
-            .prefix("bcl-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = crate::ipc_test_support::private_directory();
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("lane.sock"));
         let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
         let handshakes = Arc::new(AtomicUsize::new(0));
@@ -176,10 +171,7 @@ async fn announce_idle_shutdown(stream: &mut bcode_ipc::LocalIpcStream) {
 #[tokio::test]
 async fn session_model_writes_preserve_selection_and_surface_conflicts_without_retry() {
     const INITIAL: u64 = 1 << 40;
-    let directory = tempfile::Builder::new()
-        .prefix("bcm-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = crate::ipc_test_support::private_directory();
     let socket_dir = directory.path().join("private");
     crate::ipc_test_support::create_socket_directory(&socket_dir).unwrap();
     let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.join("model.sock"));
@@ -847,12 +839,7 @@ async fn reused_connection_rechecks_state_and_artifact_identity_before_sending()
 
 #[tokio::test]
 async fn verified_status_disconnects_before_idle_only_stop() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let directory = tempfile::Builder::new()
-        .prefix("bcstop-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = crate::ipc_test_support::private_directory();
     let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("stop.sock"));
     let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
     let client = BcodeClient::new(endpoint);

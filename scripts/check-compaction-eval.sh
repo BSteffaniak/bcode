@@ -25,11 +25,39 @@ printf 'Compaction regression binary: %s\n' "${binary}"
 shasum -a 256 "${binary}"
 python3 -m unittest discover -s "${root}/fixtures/evals/compaction" -p 'test_*.py'
 # Each driver owns an isolated state root, socket and fake-provider daemon. Run a bounded
-# number together; retain every log and wait for all jobs in a batch before reporting failure.
+# number together; keep every log to the end and wait for all jobs in a batch before reporting failure.
 logs="$(mktemp -d "${TMPDIR:-/tmp}/bcode-compaction-gate.XXXXXX")"
-printf 'Compaction gate logs: %s\n' "${logs}"
+keep_artifacts="${BCODE_KEEP_ARTIFACTS:-0}"
 pids=()
 names=()
+# The path that a driver printed for the directory it was told to keep, if any.
+retained() {
+    sed -n 's/^Artifacts retained: //p' "${logs}/$1.log" 2>/dev/null | head -n 1
+}
+# Stop the drivers, which remove their own scratch directories, then remove what is left.
+cleanup() {
+    local status=$? name work
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [[ "${#pids[@]}" -gt 0 ]]; then
+        kill "${pids[@]}" 2>/dev/null || true
+        wait "${pids[@]}" 2>/dev/null || true
+    fi
+    if [[ "${keep_artifacts}" == 1 ]]; then
+        printf 'Compaction gate logs: %s\n' "${logs}"
+    else
+        for name in packing-off packing-on; do
+            work="$(retained "${name}")"
+            [[ -z "${work}" ]] || rm -rf -- "${work}"
+        done
+        rm -rf -- "${logs}"
+    fi
+    exit "${status}"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 wait_batch() {
     local failed=0 index
     for index in "${!pids[@]}"; do
@@ -71,9 +99,10 @@ done
 wait_batch
 
 # Compare identical multi-request inputs; the retired packing switch must be a no-op.
+# These two drivers leave their directories for the comparison; cleanup removes them.
+export BCODE_KEEP_ARTIFACTS=1
 run_case packing-off run_automatic.py --source-repeat 18000 --timeout-secs 300
 run_case packing-on run_automatic.py --source-repeat 18000 --adaptive-packing
 wait_batch
-off="$(python3 -c 'import sys; print(next(line.strip().removeprefix("Artifacts retained: ") for line in open(sys.argv[1]) if line.startswith("Artifacts retained: ")))' "${logs}/packing-off.log")"
-on="$(python3 -c 'import sys; print(next(line.strip().removeprefix("Artifacts retained: ") for line in open(sys.argv[1]) if line.startswith("Artifacts retained: ")))' "${logs}/packing-on.log")"
-python3 "${root}/fixtures/evals/compaction/verify_automatic.py" --compare-packing "${off}" "${on}"
+python3 "${root}/fixtures/evals/compaction/verify_automatic.py" --compare-packing \
+    "$(retained packing-off)" "$(retained packing-on)"

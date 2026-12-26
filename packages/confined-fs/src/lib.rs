@@ -601,6 +601,24 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     sys::create_private_dir(path)
 }
 
+/// Creates a directory and its missing ancestors for state, sockets or secrets.
+///
+/// On Unix every directory it creates is accessible only to the current user, whatever the
+/// umask is, as the XDG base directory specification asks. Elsewhere they inherit the access
+/// control of the directory they are in. Directories that exist stay as they are.
+///
+/// # Errors
+///
+/// * A path component exists and is not a directory.
+/// * A directory cannot be created.
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 fn validate_name(name: &OsStr) -> io::Result<()> {
     let invalid = || {
         io::Error::new(

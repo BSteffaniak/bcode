@@ -10,6 +10,13 @@ import unittest
 import benchmark as b
 
 
+def scratch(test, prefix):
+    """A directory that goes with the test, whatever its outcome."""
+    directory = tempfile.TemporaryDirectory(prefix=prefix)
+    test.addCleanup(directory.cleanup)
+    return Path(directory.name)
+
+
 class DatasetTests(unittest.TestCase):
     def test_categorization_prompt_defines_vocabulary_independent_of_truth(self):
         case = next(c for c in b.load("development")["cases"]
@@ -67,7 +74,7 @@ class DatasetTests(unittest.TestCase):
             self.assertFalse(b.operation_preflight(feature, "global-off", facts)["normal_turn_ready"])
 
     def test_repetition_schedule_does_not_depend_on_prior_shuffle(self):
-        root = Path(tempfile.mkdtemp(prefix="judgement-reproducible-"))
+        root = scratch(self, "judgement-reproducible-")
         schedules = []
         for count in (1, 2):
             dest = root / str(count)
@@ -213,8 +220,7 @@ class DatasetTests(unittest.TestCase):
                     self.assertFalse(b.semantic_score(expected, wrong))
 
     def test_artifact_oracle_preservation_wrong_missing_and_types(self):
-        # Leave inspectable artifacts in authorized TMPDIR; no deletion.
-        root = Path(tempfile.mkdtemp(prefix="judgement-oracle-calibration-"))
+        root = scratch(self, "judgement-oracle-calibration-")
         for split in ("development", "held_out"):
             for case in b.load(split)["cases"]:
                 workspace = root / case["id"]
@@ -236,7 +242,7 @@ class DatasetTests(unittest.TestCase):
         self.assertFalse(b.typed_equal({"x": 1, "extra": 2}, {"x": 1}))
 
     def test_bounded_json_duplicate_and_nonfinite_rejected(self):
-        root = Path(tempfile.mkdtemp(prefix="judgement-json-calibration-"))
+        root = scratch(self, "judgement-json-calibration-")
         path = root / "bad.json"
         for content in ('{"x":1,"x":2}', '{"x":NaN}', ' ' * (b.MAX_BYTES + 1)):
             path.write_text(content)
@@ -245,7 +251,7 @@ class DatasetTests(unittest.TestCase):
 
     def test_materialized_paired_schedule_and_toml(self):
         import tomllib
-        root = Path(tempfile.mkdtemp(prefix="judgement-materialize-calibration-"))
+        root = scratch(self, "judgement-materialize-calibration-")
         schedules = []
         for name in ("first", "second"):
             dest = root / name
@@ -272,7 +278,7 @@ class DatasetTests(unittest.TestCase):
 
     def test_direct_supported_executor_configs(self):
         import tomllib
-        root = Path(tempfile.mkdtemp(prefix="judgement-executor-calibration-"))
+        root = scratch(self, "judgement-executor-calibration-")
         args = SimpleNamespace(split="held_out", mode="direct",
                                destination=str(root / "direct"), repetitions=1, seed=9)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -285,7 +291,7 @@ class DatasetTests(unittest.TestCase):
     def test_runnable_offline_controls(self):
         import subprocess
         import tomllib
-        root = Path(tempfile.mkdtemp(prefix="judgement-runnable-controls-"))
+        root = scratch(self, "judgement-runnable-controls-")
         dest = root / "materialized"
         with contextlib.redirect_stdout(io.StringIO()):
             b.oracle_controls(SimpleNamespace(split="development", destination=str(dest)))
@@ -309,7 +315,7 @@ class DatasetTests(unittest.TestCase):
                 self.assertEqual(output["oracle_passed"], variant["id"] == "correct")
 
     def test_unknown_empty_capture_not_zero_gain(self):
-        root = Path(tempfile.mkdtemp(prefix="judgement-capture-calibration-"))
+        root = scratch(self, "judgement-capture-calibration-")
         path = root / "empty.json"
         path.write_text('{"schema_version":1,"observations":[]}')
         output = io.StringIO()

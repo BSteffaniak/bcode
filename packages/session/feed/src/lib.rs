@@ -180,7 +180,7 @@ impl FeedWriter {
     /// Returns an error when the feed directory or files cannot be created or written.
     pub fn open(sessions_root: &Path, session_id: SessionId, owner: FeedOwner) -> io::Result<Self> {
         let dir = feed_dir(sessions_root, session_id);
-        fs::create_dir_all(&dir)?;
+        bcode_confined_fs::create_private_dir_all(&dir)?;
         let events = OpenOptions::new()
             .create(true)
             .append(true)
@@ -422,7 +422,7 @@ impl FeedFollower {
         use notify::Watcher as _;
         let dir = feed_dir(sessions_root, session_id);
         // Watching needs the directory; creating it is harmless (a writer creates it anyway).
-        fs::create_dir_all(&dir)?;
+        bcode_confined_fs::create_private_dir_all(&dir)?;
         let (sender, changes) = tokio::sync::mpsc::unbounded_channel();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if event.is_ok() {

@@ -5688,7 +5688,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_failure_route_renders_semantic_unavailable_state() {
-        let socket_dir = tempfile::tempdir().expect("missing daemon socket directory");
+        let socket_dir = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .expect("missing daemon socket directory");
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.path().join("missing.sock"));
         let state = HyperChadAppState::new(BcodeClient::new(endpoint), "failure-token");
         let content = router_from_state(state)

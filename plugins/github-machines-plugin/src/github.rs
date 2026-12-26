@@ -409,7 +409,7 @@ impl Github {
             None,
         )?;
         // GitHub takes a while to end it.
-        std::fs::create_dir_all(&folder)
+        bcode_confined_fs::create_private_dir_all(&folder)
             .and_then(|()| std::fs::write(folder.join("ending"), ""))
             .map_err(|error| Failure::file(&folder, &error))
     }
@@ -616,7 +616,7 @@ impl Github {
     /// Remember which repository a run is in, which its number does not tell.
     fn note(&self, run: u64, repository: &str) -> Result<(), Failure> {
         let folder = self.folder(run)?;
-        std::fs::create_dir_all(&folder)
+        bcode_confined_fs::create_private_dir_all(&folder)
             .and_then(|()| std::fs::write(folder.join("repository"), repository))
             .map_err(|error| Failure::file(&folder, &error))
     }
@@ -665,7 +665,8 @@ impl Github {
             let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
             let new = folder.join(format!("new-{}-{attempt}", std::process::id()));
             let _ = std::fs::remove_dir_all(&new);
-            std::fs::create_dir_all(&new).map_err(|error| Failure::file(&new, &error))?;
+            bcode_confined_fs::create_private_dir_all(&new)
+                .map_err(|error| Failure::file(&new, &error))?;
             self.gh(
                 repository,
                 &[
@@ -818,7 +819,8 @@ impl Github {
         let home = self.home()?;
         let private = home.join("id_ed25519");
         if !private.exists() {
-            std::fs::create_dir_all(&home).map_err(|error| Failure::file(&home, &error))?;
+            bcode_confined_fs::create_private_dir_all(&home)
+                .map_err(|error| Failure::file(&home, &error))?;
             let made = Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-C", "", "-f"])
                 .arg(&private)
@@ -957,7 +959,7 @@ fn read(path: &Path) -> Result<String, Failure> {
 fn replace(path: &Path, text: &str) -> Result<(), Failure> {
     let write = || {
         let directory = path.parent().ok_or(ErrorKind::InvalidInput)?;
-        std::fs::create_dir_all(directory)?;
+        bcode_confined_fs::create_private_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         file.write_all(text.as_bytes())?;
         file.persist(path)?;

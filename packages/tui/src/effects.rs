@@ -5427,7 +5427,10 @@ mod projection_paging_tests {
             },
         };
         let expected = confirmation.clone();
-        let socket_dir = tempfile::tempdir().unwrap();
+        let socket_dir = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let endpoint =
             bcode_ipc::IpcEndpoint::unix_socket(socket_dir.path().join("ipc/queue.sock"));
         let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();

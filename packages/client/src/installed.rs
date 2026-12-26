@@ -239,12 +239,12 @@ async fn verified_target(
     let config_directory = bcode_config::default_config_dir();
     // The scope names the configuration directory; Bcode runs without one, so a fresh setup
     // gets an empty directory rather than an unverifiable scope.
-    std::fs::create_dir_all(&config_directory)
+    bcode_confined_fs::create_private_dir_all(&config_directory)
         .map_err(|_| unverified(DaemonTargetError::InvalidSelection))?;
     // Likewise the state root, which the daemon would create anyway: the executable's digest,
     // verified next, is recorded there, so the executable's identity probe and its own start
     // reuse it instead of hashing it again on a first run.
-    std::fs::create_dir_all(location.root())
+    bcode_confined_fs::create_private_dir_all(location.root())
         .map_err(|_| unverified(DaemonTargetError::InvalidSelection))?;
     let digest = bcode_daemon_lifecycle::executable_sha256(executable)
         .map_err(|_| unverified(DaemonTargetError::InvalidSelection))?;

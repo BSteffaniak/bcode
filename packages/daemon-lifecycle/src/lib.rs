@@ -288,7 +288,7 @@ pub fn write_record(
     record: &DaemonRecord,
 ) -> Result<PathBuf, DaemonLifecycleError> {
     let dir = registry_dir(state_dir);
-    fs::create_dir_all(&dir).map_err(|source| DaemonLifecycleError::Io {
+    bcode_confined_fs::create_private_dir_all(&dir).map_err(|source| DaemonLifecycleError::Io {
         path: dir.clone(),
         source,
     })?;
@@ -1505,9 +1505,11 @@ fn ensure_current_executable_cached_in_state(
         return Ok(target);
     }
     let temp_parent = daemon_image_dir(state_dir);
-    fs::create_dir_all(&temp_parent).map_err(|source| DaemonLifecycleError::Io {
-        path: temp_parent.clone(),
-        source,
+    bcode_confined_fs::create_private_dir_all(&temp_parent).map_err(|source| {
+        DaemonLifecycleError::Io {
+            path: temp_parent.clone(),
+            source,
+        }
     })?;
     let temp = temp_parent.join(format!(".bcode.tmp-{}", std::process::id()));
     let materialize_started_at = std::time::Instant::now();
@@ -1521,9 +1523,11 @@ fn ensure_current_executable_cached_in_state(
     let parent = target
         .parent()
         .expect("content-addressed daemon image has a parent");
-    fs::create_dir_all(parent).map_err(|source| DaemonLifecycleError::Io {
-        path: parent.to_path_buf(),
-        source,
+    bcode_confined_fs::create_private_dir_all(parent).map_err(|source| {
+        DaemonLifecycleError::Io {
+            path: parent.to_path_buf(),
+            source,
+        }
     })?;
     if target.exists() {
         if daemon_image_is_valid(&target, &digest)? {
@@ -1605,9 +1609,11 @@ fn daemon_image_cleanup_lock_path(state_dir: &Path) -> PathBuf {
 fn open_daemon_image_cleanup_lock(state_dir: &Path) -> Result<fs::File, DaemonLifecycleError> {
     let path = daemon_image_cleanup_lock_path(state_dir);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| DaemonLifecycleError::Io {
-            path: parent.to_path_buf(),
-            source,
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| {
+            DaemonLifecycleError::Io {
+                path: parent.to_path_buf(),
+                source,
+            }
         })?;
     }
     fs::OpenOptions::new()
@@ -1676,12 +1682,11 @@ fn open_image_lease(
     // exclusively: replacing the inode of a lease anyone can open would split its lock domain.
     let path = image_lease_path(state_dir, image)?;
     if create {
-        fs::create_dir_all(path.parent().expect("image lease parent")).map_err(|source| {
-            DaemonLifecycleError::Io {
+        bcode_confined_fs::create_private_dir_all(path.parent().expect("image lease parent"))
+            .map_err(|source| DaemonLifecycleError::Io {
                 path: path.clone(),
                 source,
-            }
-        })?;
+            })?;
     }
     let mut options = fs::OpenOptions::new();
     options
@@ -1771,9 +1776,11 @@ fn acquire_daemon_image_publication_lock(
     state_dir: &Path,
 ) -> Result<DaemonImageCleanupGuard, DaemonLifecycleError> {
     let parent = daemon_image_dir(state_dir);
-    fs::create_dir_all(&parent).map_err(|source| DaemonLifecycleError::Io {
-        path: parent.clone(),
-        source,
+    bcode_confined_fs::create_private_dir_all(&parent).map_err(|source| {
+        DaemonLifecycleError::Io {
+            path: parent.clone(),
+            source,
+        }
     })?;
     let path = parent.join("publication.lock");
     let file = fs::OpenOptions::new()
@@ -3608,7 +3615,7 @@ fn require_cached_executable_digest(path: &Path) -> Result<String, DaemonLifecyc
 
 fn open_startup_log(path: &Path) -> std::io::Result<fs::File> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        bcode_confined_fs::create_private_dir_all(parent)?;
     }
     // Truncate before opening append-only handles: launcher and child stderr
     // share this path, so positional writes would overwrite trace records.
@@ -4116,7 +4123,7 @@ impl StartupLock {
         Fut: std::future::Future<Output = bool>,
     {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            bcode_confined_fs::create_private_dir_all(parent)?;
         }
         let started = tokio::time::Instant::now();
         let wait_phase = bcode_metrics::startup::phase_for("launcher.lock_wait", scope);
@@ -4188,7 +4195,7 @@ impl StartupLock {
     #[cfg(test)]
     async fn acquire_at(path: PathBuf, timeout: Duration) -> Result<Self, DaemonStartError> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            bcode_confined_fs::create_private_dir_all(parent)?;
         }
         let started = std::time::Instant::now();
         loop {

@@ -354,7 +354,7 @@ The offline gate is `scripts/check-compaction-eval.sh`: verifier tests, repeated
 automatic cancellation/restart/crash cases, explicit failed-operation recovery, policy mismatch,
 stale/duplicate candidate checks, and forced consolidation drivers using an identified fake-provider
 binary and isolated state. Held synthesis/consolidation gates also require an unrelated session's
-exact admitted turn to complete before release. The drivers retain evidence and fail rather than
+exact admitted turn to complete before release. The drivers fail rather than
 skip missing preparation, consolidation or canonical settlement.
 
 The progressive growth fixture alone does **not** establish reclaim: a carry above 6,000 characters

@@ -266,7 +266,7 @@ pub fn initialize(root: &Path, started: Instant, artifact: String) -> io::Result
     {
         return Err(io::Error::other("startup storage must be a real directory"));
     }
-    fs::create_dir_all(root)?;
+    bcode_confined_fs::create_private_dir_all(root)?;
     let root = root.canonicalize()?;
     let first = std::process::id() as usize % SLOTS;
     let mut selected = None;

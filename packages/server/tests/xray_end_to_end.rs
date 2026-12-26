@@ -1312,6 +1312,7 @@ mod production {
             // Keep Unix endpoint paths short, including on macOS's long TMPDIR.
             let socket_directory = tempfile::Builder::new()
                 .prefix("xr-")
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
                 .tempdir_in("/tmp")
                 .expect("short private IPC root");
             let socket = socket_directory.path().join("s");

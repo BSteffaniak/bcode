@@ -92,7 +92,7 @@ A missing control API, missing durable checkpoint, repeated accepted coverage, m
 terminal outcome or unavailable request evidence is an informative **failure**, never a
 skip/pass. An existing artifact predating these capabilities is expected to fail; Python
 unit tests alone do not prove an integration run. Request captures contain synthetic
-private text and remain in the printed scratch directory.
+private text and go with the scratch directory unless `BCODE_KEEP_ARTIFACTS=1` keeps it.
 
 Pure verifier tests (synthetic rejection/acceptance vectors, not integration evidence):
 
@@ -108,7 +108,7 @@ Run with a coordinator-built executable containing the static fake provider:
 fixtures/evals/compaction/run.py --binary /absolute/path/to/identified/bcode
 ```
 
-The driver never builds, contacts live models, opens a session database, or uses active-session state. It creates private scratch state, records binary SHA-256 and daemon PIDs, waits for each submitted turn, invokes **two actual explicit local compactions**, restarts its own daemon, submits another turn, and checks public canonical exports. Artifacts remain in the printed scratch directory. Explicit compaction makes this a deterministic engine/persistence regression, not evidence of automatic threshold selection. The caller still needs to run it; source availability is not a passing run.
+The driver never builds, contacts live models, opens a session database, or uses active-session state. It creates private scratch state, records binary SHA-256 and daemon PIDs, waits for each submitted turn, invokes **two actual explicit local compactions**, restarts its own daemon, submits another turn, and checks public canonical exports. The drivers remove their scratch directory at the end, also after a failure or when stopped; `BCODE_KEEP_ARTIFACTS=1` keeps it and prints its path. Their state roots link to the given binary, so no run copies it. Explicit compaction makes this a deterministic engine/persistence regression, not evidence of automatic threshold selection. The caller still needs to run it; source availability is not a passing run.
 
 `scenario.json` describes the opt-in input protocol and a longer automatic-compaction workload for integration into the eval runner. The executable driver uses two explicit compactions rather than claiming the declarative scenario itself was executed. It exercises the same early fact, late correction, independent restriction, request-only canary, and tool false-authorization payload. Current eval variants support one restart follow-up; multiple independent directive activations need driver orchestration rather than a canned checkpoint.
 

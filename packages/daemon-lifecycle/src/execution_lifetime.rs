@@ -183,7 +183,7 @@ fn directory(root: &Path, create: bool) -> io::Result<PathBuf> {
     let root = root.canonicalize()?;
     let path = root.join("daemon-execution-lifetimes");
     if create {
-        match fs::create_dir(&path) {
+        match bcode_confined_fs::create_private_dir(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),

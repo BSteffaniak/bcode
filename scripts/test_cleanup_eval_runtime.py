@@ -42,6 +42,16 @@ class CleanupTests(unittest.TestCase):
             ]):
                 self.assertFalse(cleanup.cleanup("/identified/bcode", directory))
 
+    def test_scratch_goes_even_when_release_fails_unless_kept(self):
+        for keep in ("0", "1"):
+            with self.subTest(keep=keep), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory) / "work"
+                (work / "state" / "daemon-images").mkdir(parents=True)
+                with patch.dict(cleanup.os.environ, BCODE_KEEP_ARTIFACTS=keep), patch.object(
+                        cleanup.subprocess, "run", side_effect=subprocess.TimeoutExpired("stop", 40)):
+                    self.assertEqual(cleanup.finish("/identified/bcode", work), keep == "0")
+                self.assertEqual(work.exists(), keep == "1")
+
 
 if __name__ == "__main__":
     unittest.main()

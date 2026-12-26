@@ -87,7 +87,7 @@ fn plugin_ids() -> Vec<String> {
 
 /// Start a daemon with the fake provider, SDK session import, and `extra` plugins.
 pub async fn start_daemon(extra: Vec<(bcode_plugin::StaticBundledPlugin, &str)>) -> Daemon {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = private_temporary_directory();
     // The daemon only binds sockets inside a private directory.
     let ipc_directory = directory.path().join("ipc");
     private_directory(&ipc_directory);
@@ -98,6 +98,15 @@ pub async fn start_daemon(extra: Vec<(bcode_plugin::StaticBundledPlugin, &str)>)
         directory,
         served,
     }
+}
+
+/// A temporary directory that only this user can use, whatever the umask is: the daemon refuses
+/// a socket anywhere below a directory that others can write to.
+pub fn private_temporary_directory() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir().expect("directory")
 }
 
 /// Create `path` readable only by this user, as the daemon requires of its socket directory.

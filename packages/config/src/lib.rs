@@ -6258,7 +6258,7 @@ fn update_writable_config(
     };
     update(&mut config)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
@@ -6371,7 +6371,7 @@ fn lock_auth_subscriptions_with_wait(path: &Path, wait: bool) -> Result<fs::File
     let parent = path.parent().ok_or_else(|| ConfigError::Composition {
         message: "auth registry requires a parent directory".to_owned(),
     })?;
-    fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+    bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
         path: parent.to_path_buf(),
         source,
     })?;
@@ -7013,7 +7013,7 @@ fn write_runtime_auth_subscriptions(
 ) -> Result<(), ConfigError> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
@@ -7722,7 +7722,7 @@ fn prepare_state_directory(path: &Path, source_label: &str) -> Result<PathBuf, S
             path: path.to_path_buf(),
         });
     }
-    if let Err(source) = fs::create_dir_all(path) {
+    if let Err(source) = bcode_confined_fs::create_private_dir_all(path) {
         return Err(StateLocationError::Unavailable {
             source_label: source_label.to_owned(),
             path: path.to_path_buf(),
@@ -8501,7 +8501,7 @@ fn update_saved_tui_appearance(
 
 fn write_tui_state(path: &Path, state: &TuiState) -> Result<PathBuf, ConfigError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
@@ -8638,7 +8638,7 @@ fn update_model_ignores_state(
     let mut providers = load_model_ignores_state_from(&path)?;
     update(&mut providers)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
@@ -8769,7 +8769,7 @@ fn update_permissions_state(
     };
     update(&mut agents)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;

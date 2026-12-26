@@ -7,7 +7,6 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_root="${TMPDIR:-/tmp}"
-workdir="$(mktemp -d "${tmp_root%/}/bcode-prompt-cache-eval.XXXXXX")"
 model="${BCODE_PROMPT_CACHE_EVAL_MODEL:-fake-cache-explicit}"
 
 # An explicit binary lets callers validate an identified release artifact. Do not
@@ -23,6 +22,16 @@ else
     bcode="${root}/target/debug/bcode"
 fi
 printf 'prompt cache eval binary: %s\n' "${bcode}"
+workdir="$(mktemp -d "${tmp_root%/}/bcode-prompt-cache-eval.XXXXXX")"
+# Stop the daemons and remove the scratch directory; BCODE_KEEP_ARTIFACTS=1 keeps the reports.
+cleanup_runtime() {
+    local status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    python3 "$root/scripts/cleanup-eval-runtime.py" "$bcode" "$workdir" || echo "runtime cleanup incomplete" >&2
+    exit "$status"
+}
+trap cleanup_runtime EXIT
 # Preserve the tested executable's identity beside the reports, including when
 # an externally supplied release is older than the checkout driving the suite.
 {
@@ -79,14 +88,6 @@ run() {
         "${bcode}" "$@"
 }
 
-# Preserve reports on either outcome; release heavy runtime snapshots only after fencing.
-cleanup_runtime() {
-    local status=$?
-    trap - EXIT
-    python3 "$root/scripts/cleanup-eval-runtime.py" "$bcode" "$workdir" || echo "runtime cleanup incomplete; scratch preserved" >&2
-    exit "$status"
-}
-trap cleanup_runtime EXIT
 suite="${root}/fixtures/evals/prompt-cache/suite.toml"
 if [[ "${model}" == "fake-cache-prefix" ]]; then
     suite="${root}/fixtures/evals/prompt-cache/prefix.toml"
@@ -102,16 +103,11 @@ if run eval run "${suite}" \
         --output-root "${workdir}/runs" \
         --run-id ci-prompt-cache-compaction \
         --fail-under-pass-rate 1.0; then
-        echo "compaction cache eval failed (${model}); artifacts kept at ${workdir}/runs/ci-prompt-cache-compaction" >&2
+        echo "compaction cache eval failed (${model})" >&2
         exit 1
-    fi
-    if [[ "${BCODE_PROMPT_CACHE_EVAL_KEEP_ARTIFACTS:-0}" == "1" ]]; then
-        echo "prompt cache eval artifacts: ${workdir}/runs/ci-prompt-cache"
-    else
-        echo "prompt cache reports retained: ${workdir}/runs"
     fi
     echo "prompt cache eval passed (${model})"
 else
-    echo "prompt cache eval failed (${model}); artifacts kept at ${workdir}/runs/ci-prompt-cache" >&2
+    echo "prompt cache eval failed (${model})" >&2
     exit 1
 fi

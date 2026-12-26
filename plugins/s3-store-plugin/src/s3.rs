@@ -368,7 +368,7 @@ pub fn save(bucket: &Bucket) -> Result<(), String> {
     let path = file();
     let write = || {
         let directory = path.parent().ok_or(ErrorKind::InvalidInput)?;
-        std::fs::create_dir_all(directory)?;
+        bcode_confined_fs::create_private_dir_all(directory)?;
         // Only the owner can read a named temporary file, also once it has its final name.
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         file.write_all(&serde_json::to_vec(bucket)?)?;

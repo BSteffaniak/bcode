@@ -51,7 +51,7 @@ pub fn load_from(path: &Path) -> Result<BypassConfirmation, ConfigError> {
 /// Returns an error when the state cannot be created or written.
 pub fn dismiss_at(path: &Path) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+        bcode_confined_fs::create_private_dir_all(parent).map_err(|source| ConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;

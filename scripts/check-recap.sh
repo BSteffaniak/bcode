@@ -7,7 +7,12 @@ for tool in ffmpeg ffprobe; do
     command -v "$tool" >/dev/null || { echo "Required local tool unavailable: $tool" >&2; exit 2; }
 done
 if [[ -z "${RECAP_ACCEPTANCE_OUTPUT:-}" ]]; then
-    RECAP_ACCEPTANCE_OUTPUT="$(mktemp -d "${TMPDIR:-/tmp}/recap-acceptance.XXXXXX")"
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/recap-acceptance.XXXXXX")"
+    if [[ "${BCODE_KEEP_ARTIFACTS:-0}" != 1 ]]; then
+        trap 'rm -rf -- "$scratch"' EXIT
+        echo "Set RECAP_ACCEPTANCE_OUTPUT to a directory to keep the artifacts."
+    fi
+    RECAP_ACCEPTANCE_OUTPUT="$scratch"
 fi
 export RECAP_ACCEPTANCE_OUTPUT
 mkdir -p "$RECAP_ACCEPTANCE_OUTPUT"

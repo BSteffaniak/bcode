@@ -596,7 +596,11 @@ async fn real_wasm_registered_router_durable_retry_and_restart() -> TestResult<(
             }
         )
     );
-    let directory = tempfile::tempdir()?;
+    // The transport refuses a socket below a directory that others can write to.
+    let mut private = tempfile::Builder::new();
+    #[cfg(unix)]
+    private.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let directory = private.tempdir()?;
     let state_root = directory.path().join("state");
     std::fs::create_dir(&state_root)?;
     let locations = bcode_config::resolve_state_location_set_with_environment(

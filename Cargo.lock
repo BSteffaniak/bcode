@@ -2042,6 +2042,7 @@ dependencies = [
  "bcode_agent_profile",
  "bcode_command",
  "bcode_config",
+ "bcode_confined_fs",
  "bcode_daemon_lifecycle",
  "bcode_harness_models",
  "bcode_ipc",
@@ -2331,6 +2332,7 @@ dependencies = [
 name = "bcode_config_layers"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_confined_fs",
  "bmux_config_composition",
  "serde",
  "tempfile",
@@ -2352,6 +2354,7 @@ name = "bcode_daemon_lifecycle"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
+ "bcode_confined_fs",
  "bcode_ipc",
  "bcode_metrics",
  "bcode_plugin_sdk",
@@ -2831,6 +2834,7 @@ name = "bcode_github_machines_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
+ "bcode_confined_fs",
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
@@ -3119,6 +3123,7 @@ dependencies = [
  "bcode_client",
  "bcode_config",
  "bcode_config_layers",
+ "bcode_confined_fs",
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bcode_project_instructions",
@@ -3148,6 +3153,7 @@ dependencies = [
 name = "bcode_metrics"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_confined_fs",
  "libc",
  "serde",
  "serde_json",
@@ -3812,6 +3818,7 @@ name = "bcode_s3_store_plugin"
 version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
+ "bcode_confined_fs",
  "bcode_machine_models",
  "bcode_plugin_sdk",
  "bmux_plugin_sdk",
@@ -4095,6 +4102,7 @@ dependencies = [
 name = "bcode_session_feed"
 version = "0.0.1-alpha.1"
 dependencies = [
+ "bcode_confined_fs",
  "bcode_session_models",
  "hex",
  "notify",

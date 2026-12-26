@@ -8893,7 +8893,7 @@ mod client_timeout_tests {
         use bcode_command::application::{
             CommandApplication as _, CommandInvocationOutcome, CommandInvocationRequest,
         };
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::ipc_test_support::private_directory();
         let socket_directory = directory.path().join("ipc");
         crate::ipc_test_support::create_socket_directory(&socket_directory).unwrap();
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_directory.join("command.sock"));

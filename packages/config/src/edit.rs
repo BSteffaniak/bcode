@@ -30,7 +30,8 @@ impl ConfigEdit {
             .path
             .parent()
             .ok_or_else(|| invalid("Configuration parent is unavailable"))?;
-        std::fs::create_dir_all(parent).map_err(|source| io_error(&self.path, source))?;
+        bcode_confined_fs::create_private_dir_all(parent)
+            .map_err(|source| io_error(&self.path, source))?;
         let lock_path = self.path.with_extension("toml.lock");
         let lock = std::fs::OpenOptions::new()
             .read(true)

@@ -97,7 +97,7 @@ impl Claim {
 
     /// Write and lock the registration in `dir`.
     fn create(dir: &Path, registration: &Registration) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        bcode_confined_fs::create_private_dir_all(dir)?;
         let path = dir.join(Self::file_name(
             &registration.plugin_id,
             &registration.job_id,
