@@ -45,7 +45,8 @@ impl std::fmt::Display for ProviderId {
     }
 }
 
-/// Stable identifier for a configured routeable model.
+/// Stable identifier for a routeable model, whether configured, aliased,
+/// discovered, or a virtual variant.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ModelId(String);
 
@@ -87,9 +88,11 @@ impl std::fmt::Display for ModelId {
 pub enum ModelCapability {
     Chat,
     Code,
+    /// JSON output, required when a request sets a response format.
     Json,
     Tools,
     Vision,
+    /// Runs locally, as the local-only routing objective requires.
     Local,
     Reasoning,
     Embeddings,
@@ -98,6 +101,12 @@ pub enum ModelCapability {
 impl std::str::FromStr for ModelCapability {
     type Err = ParseModelCapabilityError;
 
+    /// Parses the `snake_case` name of a capability, such as `chat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseModelCapabilityError`] when `value` is not exactly one of
+    /// those names; matching is case-sensitive.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "chat" => Ok(Self::Chat),
@@ -130,14 +139,25 @@ impl std::error::Error for ParseModelCapabilityError {}
 pub struct RouteableModel {
     pub id: ModelId,
     pub provider: ProviderId,
+    /// Model name sent to the provider, which may differ from `id`.
     pub upstream_model: String,
+    /// Context window in tokens. The router excludes the model when a request
+    /// needs more than this.
     pub context_window: u32,
+    /// Price per million input tokens, used to estimate request cost.
     pub input_cost_per_million: f64,
+    /// Price per million output tokens, used to estimate request cost.
     pub output_cost_per_million: f64,
+    /// Relative quality score used in ranking; higher is better.
     pub quality: u8,
     pub capabilities: Vec<ModelCapability>,
+    /// Key-value pairs that routing selectors and preferences match on, and
+    /// that provider attribute mappings can turn into request fields.
     pub attributes: BTreeMap<String, String>,
+    /// Labels for showing alongside the model in routing output.
     pub display_badges: Vec<String>,
+    /// Provenance of the context window, cost, and capabilities, plus the
+    /// maximum output tokens and its provenance.
     pub metadata: ResolvedModelMetadata,
 }
 
