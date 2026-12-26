@@ -160,7 +160,8 @@ pub trait ReviewSourceProvider: Send + Sync {
     }
 
     /// Several pull requests' push histories (force pushes, pushed commits, base changes),
-    /// optionally making the commits they name local.
+    /// optionally making the commits they name local where possible: one that stays missing is not
+    /// an error.
     ///
     /// # Errors
     /// The provider's failure; [`ERROR_UNSUPPORTED_OPERATION`] when the provider does not
