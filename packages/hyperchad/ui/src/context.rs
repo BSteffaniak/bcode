@@ -32,8 +32,9 @@ pub enum PresentationAction {
 
 /// Supplies opaque application destinations for portable presentation components.
 ///
-/// Components select destinations by semantic operation and never receive browser credentials,
-/// backend origins, bind configuration, or transport request state.
+/// Components select destinations by semantic operation and treat them as opaque strings. A
+/// destination may embed a host's access credential, but components never receive credentials,
+/// backend origins, bind configuration, or transport request state as separate inputs.
 pub trait PresentationContext {
     /// Resolve a semantic action to a canonical `HyperChad` route target.
     fn action_target(&self, action: PresentationAction) -> String;
