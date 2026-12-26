@@ -194,6 +194,7 @@ impl Fixture {
                     paths: vec!["notes.txt".to_owned()],
                     category: "write".to_owned(),
                 },
+                summary: None,
             })),
         };
         self.state

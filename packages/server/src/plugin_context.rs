@@ -1039,6 +1039,7 @@ async fn authorize_resource_path(
             capabilities: Vec::new(),
             permission_category: Some("read".into()),
             operation: evaluation.operation,
+            summary: None,
         };
         if !matches!(
             super::evaluate_active_skill_tool_policy_with_metadata(
@@ -1166,6 +1167,7 @@ async fn authorize_workspace(
             capabilities: Vec::new(),
             permission_category: Some("read".into()),
             operation: evaluation.operation,
+            summary: None,
         };
         if !matches!(
             super::evaluate_active_skill_tool_policy_with_metadata(

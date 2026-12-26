@@ -356,6 +356,7 @@ fn pinned(grant: &Grant) -> Arc<RetainedPreparation> {
         capabilities: vec![],
         permission_category: None,
         operation: bcode_agent_profile::ToolPolicyOperation::Mutating,
+        summary: None,
     };
     let preparation = ToolPreparationResponse {
         authorization: vec![bcode_tool::ToolAuthorizationFact {

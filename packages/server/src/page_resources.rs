@@ -195,6 +195,7 @@ async fn route_approval(
         capabilities: Vec::new(),
         permission_category: Some("page".to_owned()),
         operation,
+        summary: None,
     };
     let decision = crate::evaluate_agent_tool_policy_with_metadata(
         state, session_id, &agent_id, &call, &metadata, None,

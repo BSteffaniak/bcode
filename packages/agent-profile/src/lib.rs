@@ -129,6 +129,9 @@ pub struct ToolPolicyPreparation {
     pub operation: ToolPolicyOperation,
     /// Opaque tool-owner invocation descriptor.
     pub descriptor: serde_json::Value,
+    /// What the invocation does, in one sentence for the person who is asked to permit it. No
+    /// policy decision reads it.
+    pub summary: Option<String>,
 }
 
 impl ToolPolicyPreparation {
@@ -140,6 +143,7 @@ impl ToolPolicyPreparation {
             identity: ToolPolicyIdentity::default(),
             operation,
             descriptor: serde_json::Value::Null,
+            summary: None,
         }
     }
 
@@ -154,6 +158,13 @@ impl ToolPolicyPreparation {
     #[must_use]
     pub fn with_descriptor(mut self, descriptor: serde_json::Value) -> Self {
         self.descriptor = descriptor;
+        self
+    }
+
+    /// Say what the invocation does, for the person who is asked to permit it.
+    #[must_use]
+    pub fn with_summary(mut self, summary: impl Into<String>) -> Self {
+        self.summary = Some(summary.into());
         self
     }
 
@@ -179,6 +190,9 @@ pub struct ToolPolicyAuthorizationMetadata {
     pub permission_category: Option<String>,
     /// Owner-extracted policy operation and resources.
     pub operation: ToolPolicyOperation,
+    /// What the invocation does, in one sentence for the person who is asked to permit it. No
+    /// policy decision reads it.
+    pub summary: Option<String>,
 }
 
 impl ToolPolicyAuthorizationMetadata {
@@ -230,12 +244,7 @@ pub fn prepare_tool_policy_with_operation(
     prepare_tool_policy(
         request,
         definition,
-        ToolPolicyPreparation {
-            requires_permission,
-            identity,
-            operation,
-            descriptor: serde_json::Value::Null,
-        },
+        ToolPolicyPreparation::new(requires_permission, operation).with_identity(identity),
     )
 }
 
@@ -264,6 +273,7 @@ pub fn prepare_tool_policy(
         capabilities: preparation.identity.capabilities,
         permission_category: preparation.identity.permission_category,
         operation: preparation.operation,
+        summary: preparation.summary,
     };
     Ok(ToolPreparationResponse {
         authorization: vec![ToolAuthorizationFact {

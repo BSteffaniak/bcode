@@ -280,6 +280,8 @@ impl ModalFooterLayout {
     }
 }
 
+/// Most rows the reason of a request takes in a docked dialog.
+const DOCKED_REASON_ROWS: usize = 3;
 /// Most subject rows a docked dialog shows.
 const DOCKED_SUBJECT_ROWS: usize = 8;
 
@@ -299,7 +301,7 @@ pub struct DockedDialog {
 
 impl DockedDialog {
     /// Lay out `state` at `width`: an accent rule, the title (and batch position when batched),
-    /// the request's subject between light rules, the question or decline confirmation, the
+    /// the request's reason and subject between light rules, the question or decline confirmation, the
     /// scope-grouped actions (numbered rows or button rows), and a bounded hint row.
     #[must_use]
     pub fn new(
@@ -349,6 +351,20 @@ impl DockedDialog {
         }
 
         rows.push(rule("╌", theme.border));
+        // What the call does and why it asks: the arguments alone may not say it (a page can
+        // open in the browser because it was stored that way).
+        if let Some(reason) = permission
+            .detail
+            .as_deref()
+            .filter(|reason| !reason.trim().is_empty())
+        {
+            for line in wrap_indented_text(reason, width, theme.muted)
+                .into_iter()
+                .take(DOCKED_REASON_ROWS)
+            {
+                rows.push(DockedRow::Text(line));
+            }
+        }
         for subject_line in docked_subject(permission, &presentation, width) {
             for line in wrap_indented_text(&subject_line, width, theme.text) {
                 rows.push(DockedRow::Text(line));
@@ -1356,6 +1372,18 @@ mod tests {
         assert!(modal(&tool).contains("Review this tool request before it runs."));
         assert!(!modal(&tool).contains(headline));
         assert!(docked(&tool).contains("Permission requested: page"));
+        // What the call does, which its arguments do not tell, shows in both.
+        let mut view = shell_state().permission().clone();
+        view.tool_name = "page_open".to_owned();
+        view.arguments_json = r#"{"page_id":"report"}"#.to_owned();
+        view.detail = Some("Opens page `report` in your browser (the policy asks)".to_owned());
+        let open = PermissionDialogState::new(view);
+        for rendered in [modal(&open), docked(&open)] {
+            assert!(
+                rendered.contains("Opens page `report` in your browser"),
+                "{rendered}"
+            );
+        }
     }
 
     fn shell_state() -> PermissionDialogState {

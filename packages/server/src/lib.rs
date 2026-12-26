@@ -32848,6 +32848,7 @@ async fn admit_plugin_process(
                 capabilities: Vec::new(),
                 permission_category: None,
                 operation,
+                summary: None,
             };
             let decision = evaluate_agent_tool_policy_with_metadata(
                 state, session_id, &agent, call, &metadata, None,
@@ -34560,6 +34561,19 @@ struct PermissionPolicyContext {
     facts: Option<ToolPolicyAuthorizationMetadata>,
 }
 
+/// What a permission request tells the person it asks: what the tool's owner says the call does,
+/// then why the policy asks.
+fn permission_reason(context: &PermissionPolicyContext) -> Option<String> {
+    let summary = context
+        .facts
+        .as_ref()
+        .and_then(|facts| facts.summary.as_deref());
+    match (summary, context.reason.as_deref()) {
+        (Some(summary), Some(reason)) => Some(format!("{summary} ({reason})")),
+        (summary, reason) => summary.or(reason).map(str::to_owned),
+    }
+}
+
 async fn request_tool_permission(
     state: &ServerState,
     session_id: SessionId,
@@ -34602,6 +34616,7 @@ async fn request_tool_permission_from(
         return Err(PermissionDenial::Cancelled);
     }
     let permission_id = interaction_operations::next_permission_id(state).await;
+    let policy_reason = permission_reason(&policy_context);
     let arguments_json = serde_json::to_string(&call.arguments).unwrap_or_default();
     let agent_id = state
         .session_current_turn(session_id)
@@ -34619,7 +34634,7 @@ async fn request_tool_permission_from(
             batch: policy_context.batch.clone(),
             agent_id,
             policy_source: policy_context.source.clone(),
-            policy_reason: policy_context.reason.clone(),
+            policy_reason: policy_reason.clone(),
             can_remember_policy: policy_context.skill_decision_key.is_some(),
             resources: policy_context.resources,
             remember_options: policy_context.remember_options,
@@ -34638,7 +34653,7 @@ async fn request_tool_permission_from(
         arguments_json,
         batch: policy_context.batch.clone(),
         policy_source: policy_context.source,
-        policy_reason: policy_context.reason,
+        policy_reason,
         owner: None,
     };
     if let Err(decision) =
@@ -75911,6 +75926,32 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[test]
+    fn a_permission_request_says_what_the_call_does_and_why_the_policy_asks() {
+        let context = |summary: Option<&str>, reason: Option<&str>| PermissionPolicyContext {
+            reason: reason.map(str::to_owned),
+            facts: Some(ToolPolicyAuthorizationMetadata {
+                summary: summary.map(str::to_owned),
+                ..policy_metadata(bcode_agent_profile::ToolPolicyOperation::Mutating)
+            }),
+            ..PermissionPolicyContext::default()
+        };
+        let opens = "Opens page `report` in your browser";
+        assert_eq!(
+            permission_reason(&context(Some(opens), Some("the policy asks"))).as_deref(),
+            Some("Opens page `report` in your browser (the policy asks)")
+        );
+        assert_eq!(
+            permission_reason(&context(Some(opens), None)).as_deref(),
+            Some(opens)
+        );
+        assert_eq!(
+            permission_reason(&context(None, Some("the policy asks"))).as_deref(),
+            Some("the policy asks")
+        );
+        assert_eq!(permission_reason(&context(None, None)), None);
+    }
+
+    #[test]
     fn skill_policy_target_uses_only_owner_prepared_identity() {
         let target = skill_tool_policy_target(
             "shell.run",
@@ -75927,6 +75968,7 @@ library = "libbcode_shell_plugin.dylib"
                     analysis: None,
                     analysis_error: None,
                 },
+                summary: None,
             },
         );
         assert_eq!(target.name, "shell.run");
@@ -75949,6 +75991,7 @@ library = "libbcode_shell_plugin.dylib"
             capabilities: Vec::new(),
             permission_category: None,
             operation,
+            summary: None,
         }
     }
 

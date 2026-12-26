@@ -124,6 +124,7 @@ impl From<ToolPolicyAuthorizationMetadata> for wire::ToolPolicyAuthorizationMeta
             capabilities: value.capabilities,
             permission_category: value.permission_category,
             operation: value.operation.into(),
+            summary: value.summary,
         }
     }
 }
@@ -137,6 +138,7 @@ impl From<wire::ToolPolicyAuthorizationMetadata> for ToolPolicyAuthorizationMeta
             capabilities: value.capabilities,
             permission_category: value.permission_category,
             operation: value.operation.into(),
+            summary: value.summary,
         }
     }
 }

@@ -152,6 +152,9 @@ interface agent-profile {
         permission_category: string?,
         /// Owner-extracted policy operation and resources.
         operation: tool-policy-operation,
+        /// What the invocation does, in one sentence for the person who is asked to permit
+        /// it. No policy decision reads it.
+        summary: string?,
     }
 
     /// Exact normalized, non-secret policy/profile identity suitable for durable execution

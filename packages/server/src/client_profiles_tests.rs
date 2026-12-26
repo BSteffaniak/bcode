@@ -86,6 +86,7 @@ const fn metadata(
         capabilities: Vec::new(),
         permission_category: None,
         operation,
+        summary: None,
     }
 }
 
