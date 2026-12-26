@@ -1631,6 +1631,23 @@ pub trait PermissionPolicy: Send + Sync {
         &'a self,
         request: &'a RuntimePermissionRequest,
     ) -> RuntimeFuture<'a, PermissionDecision>;
+
+    /// Select the paths that an allowed call may read of those it found below what it named,
+    /// in the order of `paths`.
+    ///
+    /// `None`, the default, means that this policy cannot say. The host then refuses the tool's
+    /// request, and a tool that has to know reads none of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the paths cannot be judged.
+    fn readable_paths<'a>(
+        &'a self,
+        _request: &'a RuntimePermissionRequest,
+        _paths: &'a [String],
+    ) -> RuntimeFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// In-memory source-aware tool catalog.
@@ -1692,6 +1709,14 @@ impl PermissionPolicy for AllowAllPolicy {
         _request: &'a RuntimePermissionRequest,
     ) -> RuntimeFuture<'a, PermissionDecision> {
         Box::pin(async { Ok(PermissionDecision::Allow) })
+    }
+
+    fn readable_paths<'a>(
+        &'a self,
+        _request: &'a RuntimePermissionRequest,
+        paths: &'a [String],
+    ) -> RuntimeFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async { Ok(Some(vec![true; paths.len()])) })
     }
 }
 

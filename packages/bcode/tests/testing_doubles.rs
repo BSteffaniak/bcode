@@ -296,6 +296,26 @@ async fn explicit_builder_context_denial_prevents_tool_execution() {
 }
 
 #[tokio::test]
+async fn an_allowed_scripted_call_may_read_what_it_finds() {
+    use bcode::PermissionPolicy as _;
+
+    let permissions = ScriptedPermissionPolicy::new([PermissionDecision::Allow]);
+    let agent = ScriptedTool::new([ScriptedToolOutcome::text("found")])
+        .register(Agent::builder(), tool_definition())
+        .custom_permission_policy(permissions.clone())
+        .build();
+    agent
+        .run(&mut tool_provider(), "use tool")
+        .await
+        .expect("tool loop");
+    let call = &permissions.requests()[0];
+    let paths = ["/found/a".to_owned(), "/found/b".to_owned()];
+    let readable = permissions.readable_paths(call, &paths).await.unwrap();
+    assert_eq!(readable, Some(vec![true, true]));
+    assert_eq!(permissions.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn scripted_tools_and_permissions_capture_canonical_requests() {
     let tool = ScriptedTool::new([ScriptedToolOutcome::text("tool output")]);
     let tool_probe = tool.probe();

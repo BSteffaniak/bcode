@@ -705,6 +705,16 @@ impl PermissionPolicy for ScriptedPermissionPolicy {
         };
         Box::pin(async move { Ok(decision) })
     }
+
+    /// A call that the script allowed may read every path it finds. This takes no decision from
+    /// the script and records no request.
+    fn readable_paths<'a>(
+        &'a self,
+        _request: &'a RuntimePermissionRequest,
+        paths: &'a [String],
+    ) -> RuntimeFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async { Ok(Some(vec![true; paths.len()])) })
+    }
 }
 
 /// One deterministic cache operation kind.
