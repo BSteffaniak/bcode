@@ -4,7 +4,7 @@
 //!
 //! A report never waits for deduplication and never asks the reporting agent to judge
 //! duplicates: it is saved, settled by the deterministic filter where it is confident, and
-//! otherwise left for the intake agent.
+//! otherwise left for the intake agent. A report that would create an item over a cap is held.
 
 use bcode_feedback::FeedbackStore;
 use bcode_feedback_models::{

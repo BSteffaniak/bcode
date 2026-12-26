@@ -11,7 +11,7 @@ use bcode_feedback_models::{
 use serde::Serialize;
 
 /// Most characters of one search result. Kept under the host's default model-context limit
-/// for one tool result (4,000 characters), so the host never clips a page.
+/// for one tool result (16,000 characters), so under that default the host never clips a page.
 pub const MAX_OUTPUT_CHARS: usize = 3_500;
 /// Most characters of a listed title or text excerpt.
 const MAX_TITLE_CHARS: usize = 160;

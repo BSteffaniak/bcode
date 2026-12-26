@@ -15,7 +15,8 @@ use bcode_model_provider_runtime::{ProviderRuntimeError, ProviderTask, RetainedR
 /// never starts a daemon.
 ///
 /// # Errors
-/// Returns why the state location does not resolve or the runtime does not start.
+/// Returns why the state location does not resolve, the runtime does not start, or a released
+/// runtime refuses the dispatcher.
 pub fn start(runtime: &RetainedRuntime) -> Result<(), String> {
     let location = bcode_config::resolve_state_location_set(
         &bcode_config::StateConfig::default(),

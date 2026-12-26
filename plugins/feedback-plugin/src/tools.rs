@@ -1,4 +1,5 @@
-//! `feedback.*` model tools. Every tool acts as [`Actor::Agent`] and returns redacted items.
+//! `feedback.*` model tools. Every tool acts as an agent ([`Actor::Agent`], or an agent
+//! reporter for `feedback.report`), and those that return whole items redact them.
 
 use std::collections::BTreeSet;
 

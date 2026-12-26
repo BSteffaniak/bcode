@@ -4,8 +4,9 @@
 
 //! Feedback plugin: owns the feedback store inside the daemon.
 //!
-//! * `bcode.feedback/v1` serves typed store operations to clients such as `bcode feedback`
-//!   and `bcode-feedback`, acting as [`bcode_feedback_models::Actor::User`].
+//! * `feedback/v1` serves typed store operations to clients such as `bcode feedback`
+//!   and `bcode-feedback`, acting as [`bcode_feedback_models::Actor::User`], except that the
+//!   agent note and resolve operations act as [`bcode_feedback_models::Actor::Agent`].
 //! * `tool/v2` gives every session `feedback.*` tools acting as [`bcode_feedback_models::Actor::Agent`]. Tool
 //!   output redacts sensitive facet values.
 //!
@@ -13,6 +14,8 @@
 //!   intake session ([`bcode_feedback_client::worker`]), so items whose submitting
 //!   application closed, or that were queued during an outage, are triaged once the daemon
 //!   (or a restarted one) can deliver them.
+//! * `host-failure-observer/v1` files host-observed failures as detector reports.
+//! * `prompt-contribution/v1` tells agents when to use `feedback.report`.
 //!
 //! The store opens lazily on first use, so a damaged or newer feedback database fails only
 //! feedback operations and never the daemon.
@@ -265,7 +268,8 @@ fn now_ms() -> u64 {
 /// `bcode feedback`: the shared feedback command line, run against the daemon.
 ///
 /// `fix` and `investigate` admit agent turns under the launch's execution mode and open the
-/// session they start in the TUI.
+/// session they start in the TUI, unless they run headless (`--headless`, `--json` or without
+/// a terminal).
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
     bcode_plugin_sdk::StaticCliRegistration {

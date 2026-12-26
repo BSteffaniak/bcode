@@ -22,7 +22,8 @@ use serde_json::Value;
 /// The configured policy; absent keys keep their defaults.
 ///
 /// # Errors
-/// A message naming the key when a value has the wrong type or the thresholds are inconsistent.
+/// A message naming the key when a value has the wrong type or is out of range, or one saying
+/// how the thresholds must be ordered when `review_threshold` exceeds `attach_threshold`.
 pub fn report_policy(context: &NativeServiceContext) -> Result<ReportPolicy, String> {
     let config = &context.config.config;
     let defaults = ReportPolicy::default();
@@ -68,7 +69,7 @@ pub fn check_reports_enabled(
     }
 }
 
-/// Whether `key` is set to `"off"` (or `false`).
+/// Whether `key` is set to `"off"`, `"disabled"`, `"false"` or `false`.
 #[must_use]
 pub fn switched_off(context: &NativeServiceContext, key: &str) -> bool {
     match context.config.config.get(key) {
