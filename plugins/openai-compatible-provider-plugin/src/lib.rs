@@ -2401,8 +2401,8 @@ struct ParsedHttpError {
 
 /// Adapter letting the shared Responses decoder report events into the provider turn runtime.
 ///
-/// `TurnState` owns output-position allocation and cancellation, which stay in the runtime crate;
-/// this newtype exposes only event emission to the wire-format layer.
+/// Output-position allocation and cancellation stay in the runtime crate; this newtype exposes
+/// only event emission to the wire-format layer.
 #[derive(Debug, Clone, Copy)]
 struct TurnEventSink<'a>(&'a TurnState);
 
