@@ -922,56 +922,22 @@ pub async fn backfill_provider_with_cancellation(
                 canonical_tail_sequence: progress.canonical_tail_sequence,
                 error: None,
             },
-            Err(error) if error.deadline_reached() => {
+            Err(error) => {
                 let indexed_before = provider
                     .status
                     .coverage
                     .iter()
                     .find(|coverage| coverage.generation.session_id == session_id)
                     .and_then(|coverage| coverage.indexed_through_sequence);
-                let indexed_after = provider_status(state, &request.provider_id)
-                    .await
-                    .ok()
-                    .and_then(|status| {
-                        status
-                            .coverage
-                            .into_iter()
-                            .find(|coverage| coverage.generation.session_id == session_id)
-                            .and_then(|coverage| coverage.indexed_through_sequence)
-                    });
-                SessionSearchBackfillSessionResult {
+                failed_backfill_result(
+                    state,
                     session_id,
-                    outcome: SessionSearchBackfillOutcome::Incomplete,
-                    batches_applied: usize::from(indexed_after > indexed_before),
-                    indexed_through_sequence: indexed_after.or(indexed_before),
-                    canonical_tail_sequence: canonical_session_tail(state, session_id)
-                        .await
-                        .ok()
-                        .flatten(),
-                    error: None,
-                }
+                    &request.provider_id,
+                    indexed_before,
+                    error,
+                )
+                .await
             }
-            Err(error) => SessionSearchBackfillSessionResult {
-                session_id,
-                outcome: SessionSearchBackfillOutcome::Failed,
-                batches_applied: 0,
-                indexed_through_sequence: provider
-                    .status
-                    .coverage
-                    .iter()
-                    .find(|coverage| coverage.generation.session_id == session_id)
-                    .and_then(|coverage| coverage.indexed_through_sequence),
-                canonical_tail_sequence: None,
-                error: Some(SessionSearchServiceError {
-                    code: if error.retryable_error() {
-                        SearchErrorCode::ProviderUnavailable
-                    } else {
-                        SearchErrorCode::InvalidRequest
-                    },
-                    message: bounded_message(&error.to_string()),
-                    retryable: error.retryable_error(),
-                }),
-            },
         };
         let incomplete = session_result.outcome == SessionSearchBackfillOutcome::Incomplete;
         sessions.push(session_result);
@@ -1028,6 +994,64 @@ pub async fn backfill_provider_with_cancellation(
         sessions,
         status,
     })
+}
+
+/// Describe one session whose ingestion ended with `error`, keeping the batches applied before it.
+///
+/// A provider call that ran into the deadline may still have been applied, so that case reads the
+/// provider's durable checkpoint again.
+async fn failed_backfill_result(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    provider_id: &str,
+    indexed_before: Option<u64>,
+    error: IngestionError,
+) -> SessionSearchBackfillSessionResult {
+    let (batches_applied, confirmed) = error.confirmed.map_or((0, indexed_before), |confirmed| {
+        (
+            confirmed.batches_applied,
+            confirmed.indexed_through_sequence,
+        )
+    });
+    if !error.deadline_reached() {
+        return SessionSearchBackfillSessionResult {
+            session_id,
+            outcome: SessionSearchBackfillOutcome::Failed,
+            batches_applied,
+            indexed_through_sequence: confirmed,
+            canonical_tail_sequence: None,
+            error: Some(SessionSearchServiceError {
+                code: if error.retryable_error() {
+                    SearchErrorCode::ProviderUnavailable
+                } else {
+                    SearchErrorCode::InvalidRequest
+                },
+                message: bounded_message(&error.to_string()),
+                retryable: error.retryable_error(),
+            }),
+        };
+    }
+    let durable = provider_status(state, provider_id)
+        .await
+        .ok()
+        .and_then(|status| {
+            status
+                .coverage
+                .into_iter()
+                .find(|coverage| coverage.generation.session_id == session_id)
+                .and_then(|coverage| coverage.indexed_through_sequence)
+        });
+    SessionSearchBackfillSessionResult {
+        session_id,
+        outcome: SessionSearchBackfillOutcome::Incomplete,
+        batches_applied: batches_applied.saturating_add(usize::from(durable > confirmed)),
+        indexed_through_sequence: durable.or(confirmed),
+        canonical_tail_sequence: canonical_session_tail(state, session_id)
+            .await
+            .ok()
+            .flatten(),
+        error: None,
+    }
 }
 
 async fn invoke_provider_maintenance<E>(
@@ -1413,6 +1437,15 @@ enum IngestionErrorKind {
 struct IngestionError {
     message: String,
     kind: IngestionErrorKind,
+    /// Batches that the provider had confirmed before the failure, when ingestion had begun.
+    confirmed: Option<ConfirmedIngestion>,
+}
+
+/// Progress that a provider confirmed for one session.
+#[derive(Debug, Clone, Copy)]
+struct ConfirmedIngestion {
+    batches_applied: usize,
+    indexed_through_sequence: Option<u64>,
 }
 
 impl IngestionError {
@@ -1420,6 +1453,7 @@ impl IngestionError {
         Self {
             message: error.to_string(),
             kind: IngestionErrorKind::Retryable,
+            confirmed: None,
         }
     }
 
@@ -1427,6 +1461,7 @@ impl IngestionError {
         Self {
             message: error.to_string(),
             kind: IngestionErrorKind::Permanent,
+            confirmed: None,
         }
     }
 
@@ -1434,7 +1469,13 @@ impl IngestionError {
         Self {
             message: error.to_string(),
             kind: IngestionErrorKind::Deadline,
+            confirmed: None,
         }
+    }
+
+    const fn after(mut self, confirmed: ConfirmedIngestion) -> Self {
+        self.confirmed = Some(confirmed);
+        self
     }
 
     const fn retryable_error(&self) -> bool {
@@ -1690,9 +1731,11 @@ async fn ingest_provider_pages(
             "provider checkpoint is ahead of the canonical session tail; explicit rebuild is required after canonical repair or truncation",
         ));
     }
-    let mut previous_sequence = checkpoint.and_then(|coverage| coverage.indexed_through_sequence);
     let mut previous_text_bytes = checkpoint.map_or(0, |coverage| coverage.indexed_text_bytes);
-    let mut batches_applied = 0;
+    let mut confirmed = ConfirmedIngestion {
+        batches_applied: 0,
+        indexed_through_sequence: checkpoint.and_then(|coverage| coverage.indexed_through_sequence),
+    };
     for _ in 0..max_batches {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
@@ -1703,27 +1746,32 @@ async fn ingest_provider_pages(
             summary,
             provider,
             &generation,
-            previous_sequence,
+            confirmed.indexed_through_sequence,
             previous_text_bytes,
             deadline,
             cancellation,
         )
-        .await?
+        .await
+        .map_err(|error| error.after(confirmed))?
         else {
-            let canonical_tail_sequence = canonical_session_tail(state, session_id).await?;
+            let canonical_tail_sequence = canonical_session_tail(state, session_id)
+                .await
+                .map_err(|error| error.after(confirmed))?;
             return Ok(ProviderIngestionProgress {
-                batches_applied,
-                indexed_through_sequence: previous_sequence,
+                batches_applied: confirmed.batches_applied,
+                indexed_through_sequence: confirmed.indexed_through_sequence,
                 canonical_tail_sequence,
-                complete: previous_sequence == canonical_tail_sequence,
+                complete: confirmed.indexed_through_sequence == canonical_tail_sequence,
             });
         };
-        batches_applied += 1;
-        previous_sequence = Some(indexed_through_sequence);
+        confirmed.batches_applied += 1;
+        confirmed.indexed_through_sequence = Some(indexed_through_sequence);
         previous_text_bytes = indexed_text_bytes;
     }
-    let canonical_tail_sequence = canonical_session_tail(state, session_id).await?;
-    let complete = previous_sequence == canonical_tail_sequence;
+    let canonical_tail_sequence = canonical_session_tail(state, session_id)
+        .await
+        .map_err(|error| error.after(confirmed))?;
+    let complete = confirmed.indexed_through_sequence == canonical_tail_sequence;
     if !complete && requeue_incomplete {
         state.session_search_dirty.mark_committed(session_id).await;
         state
@@ -1731,8 +1779,8 @@ async fn ingest_provider_pages(
             .increment_counter("server.session_search.ingestion_slice_requeued_total");
     }
     Ok(ProviderIngestionProgress {
-        batches_applied,
-        indexed_through_sequence: previous_sequence,
+        batches_applied: confirmed.batches_applied,
+        indexed_through_sequence: confirmed.indexed_through_sequence,
         canonical_tail_sequence,
         complete,
     })
