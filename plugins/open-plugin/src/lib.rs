@@ -5,7 +5,7 @@
 //! Terminal HTML viewer plugin for Bcode: `bcode open <file|url|->` renders HTML files and web
 //! pages in the terminal, the way `bcode read` renders Markdown.
 //!
-//! * Print mode lays the page out once at the terminal width and writes it to stdout.
+//! * Print mode lays the page out at the terminal width and writes it to stdout.
 //! * Interactive mode (`-i`) is a full-screen viewer: scripts run under the `[page]` script
 //!   policy, controls take focus and input, links navigate with back and forward history.
 //! * Subresources follow `[page.sources]` and are fetched with the page resource fetcher

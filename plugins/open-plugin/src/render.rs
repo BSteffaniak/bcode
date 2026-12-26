@@ -122,7 +122,7 @@ pub fn viewport(width: u16, rows: u16, dark: bool) -> Viewport {
         .with_cell_px(CellPixels::DEFAULT)
 }
 
-/// Paint `snapshot` from row `scroll_row` into `cx`'s whole area.
+/// Paint `snapshot` from row `state.scroll_row` into `area` of `cx`.
 pub fn paint_snapshot(
     cx: &mut bmux_tui::paint::PaintCx<'_, '_>,
     area: Rect,
@@ -184,8 +184,9 @@ fn buffer_lines(buffer: &bmux_tui::buffer::Buffer, area: Rect) -> Vec<Line> {
     lines
 }
 
-/// Lay `document` out `width` cells wide and paint all of it into styled lines. Images show
-/// their alt text, caption or a labelled box; `styled` keeps page colors.
+/// Lay `document` out `width` cells wide and paint it, up to [`MAX_PRINTED_ROWS`] rows, into
+/// styled lines. Images show their alt text, caption or a labelled box; `styled` keeps page
+/// colors.
 #[must_use]
 pub fn print_lines(document: &bmux_html::Document, width: u16, styled: bool) -> Vec<Line> {
     let width = width.max(1);

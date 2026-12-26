@@ -6,9 +6,10 @@
 //! * `tab` / `shift+tab` move the page focus through links, buttons and fields; `enter`
 //!   activates the focused element; while a field (or another focusable element that is not
 //!   a link, button or summary) has focus, typing and paste go to it.
-//! * Following a link opens its page; `alt+←` / `alt+→` (or `backspace` outside a field) go
-//!   back and forward. Same-document fragments scroll to their anchor.
-//! * `o` opens the current page in the browser; `q` (outside a field) and `esc` exit.
+//! * Following a link opens its page; `alt+←` / `alt+→` go back and forward (`backspace`
+//!   outside a field also goes back). Same-document fragments scroll to their anchor.
+//! * `o` (outside a field) opens the current page in the browser; `q` (outside a field) and
+//!   `esc` exit.
 //! * Subresources the source policy asks about are listed before the page shows; `y` fetches
 //!   them, `n` skips them.
 //! * Scripts' timers and animation frames tick while the viewer runs.
@@ -138,6 +139,8 @@ fn dom_key(stroke: KeyStroke) -> Option<InputEvent> {
 
 impl Viewer {
     /// A viewer with no page yet.
+    ///
+    /// `styled` keeps page colors; `graphics` draws images as terminal images.
     #[must_use]
     pub fn new(
         engine: bmux_html::HtmlEngine,
@@ -179,7 +182,8 @@ impl Viewer {
         self.page.as_ref().map(|page| &page.loaded.target)
     }
 
-    /// The status row text.
+    /// The message in the status row (without the title and key hints); empty when there is
+    /// none.
     #[must_use]
     pub fn status(&self) -> &str {
         &self.status
@@ -227,7 +231,10 @@ impl Viewer {
         self.relayout();
     }
 
-    /// Open `target`.
+    /// Open `target`, without adding the page it replaces to the history.
+    ///
+    /// When subresources have to be asked about, the page shows only after the answer (see
+    /// [`Self::prompting`]). A failure to load is reported in [`Self::status`].
     pub fn open(&mut self, target: &Target) {
         self.open_with(target, HistoryMove::Initial);
     }
@@ -450,7 +457,8 @@ impl Viewer {
         }
     }
 
-    /// Act on one activation the user's input caused; true when it opened another page.
+    /// Act on one activation the user's input caused; true when it went on to open another
+    /// target (which may fail or first prompt).
     fn activate(&mut self, activation: Activation) -> bool {
         match activation {
             Activation::Link { href, .. }
@@ -483,7 +491,8 @@ impl Viewer {
         }
     }
 
-    /// Follow `href` from the shown page; true when it opened another page.
+    /// Follow `href` from the shown page; true when it went on to open another target (which
+    /// may fail or first prompt).
     fn follow(&mut self, href: &str) -> bool {
         let Some(page) = self.page.as_mut() else {
             return false;
@@ -825,8 +834,14 @@ fn paint_app(app: &mut App, cx: &mut bmux_tui::paint::PaintCx<'_, '_>) {
 ///
 /// # Errors
 ///
-/// Returns an error when this build has no page engine, stdout is not a terminal, or the
-/// terminal cannot be set up.
+/// Returns an error when this build has no page engine, stdout is not a terminal, `target`
+/// cannot be loaded, the terminal or async runtime cannot be set up, or terminal input or
+/// drawing fails while the viewer runs.
+///
+/// # Panics
+///
+/// Panics when called from within an async context of a Tokio runtime, unless it fails before
+/// starting its own runtime.
 pub fn run(
     target: &Target,
     settings: EngineSettings,

@@ -2,15 +2,19 @@
 //! policy allows.
 //!
 //! * The document itself is always loaded: the user named it. A URL may be plain `http`.
-//! * Subresources on the page's own origin (a URL's origin) are fetched without asking; others
-//!   follow `[page.sources]`: allowed ones are fetched, denied ones never, and the rest are
-//!   asked about (interactive mode) or skipped (print mode). Fetched subresources are inlined
-//!   into the document, so the engine needs no network for them.
+//! * Subresources on the page's own origin (a URL's origin) are fetched without asking unless
+//!   `[page.sources]` denies them; others follow it: allowed ones are fetched, denied ones
+//!   never, and the rest are asked about (interactive mode) or skipped (print mode). Plain-HTTP
+//!   ones are skipped unless [`Transport`] admits them. What a fetched stylesheet references on
+//!   its own origin is fetched with it, without asking, unless denied. These checks apply to
+//!   the referenced URL: a redirect from it to another `https` URL is followed. Fetched
+//!   subresources are inlined into the document, so the engine needs no network for them.
 //! * Files next to an opened file (relative references) are read from its directory, never
 //!   outside it.
 //! * Runtime requests (`fetch()`, `XMLHttpRequest`) of a page opened from a URL reach its own
-//!   origin when `[page] open_origin_fetch` allows it; nothing else is requested at runtime.
-//!   No cookies are kept.
+//!   origin when `[page] open_origin_fetch` allows it; nothing else is requested at runtime,
+//!   though a redirect from that origin to another `https` URL is followed. No cookies are
+//!   kept.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
@@ -25,9 +29,10 @@ use url::Url;
 
 /// Largest document loaded, in bytes.
 pub const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
-/// Largest file a page reads next to itself, in bytes.
+/// Most bytes read of a file next to a page (a longer one is cut off), and the largest response
+/// to a runtime request.
 pub const MAX_LOCAL_ASSET_BYTES: u64 = 32 * 1024 * 1024;
-/// Time loading a document may take.
+/// Time fetching a document from a URL, or one runtime request, may take.
 pub const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Engine base of documents opened from a file: relative references resolve under it and are
 /// read from the file's directory.
@@ -117,7 +122,7 @@ impl Fetched {
     }
 
     /// The transport subresources are fetched over: `https`, plus the page's own origin when
-    /// it was opened over plain HTTP.
+    /// it was opened over plain HTTP, and what [`Transport::from_environment`] admits.
     #[must_use]
     pub fn transport(&self) -> Transport {
         let mut transport = Transport::from_environment();
@@ -268,7 +273,7 @@ pub struct Loaded {
     pub base: String,
     /// Subresources that were not fetched, and why.
     pub issues: Vec<ResourceIssue>,
-    /// How many subresources were fetched.
+    /// How many subresources were fetched, not counting what stylesheets reference.
     pub fetched: usize,
 }
 
@@ -330,6 +335,8 @@ pub fn finish(
 }
 
 /// A file under `directory` named by a page-relative path, when it stays inside it.
+///
+/// `directory` must be canonical. `None` also when nothing exists at the path.
 #[must_use]
 pub fn local_file(directory: &Path, relative: &str) -> Option<PathBuf> {
     let relative = relative.trim_start_matches('/');
@@ -400,7 +407,7 @@ pub fn network_policy(origin: &Origin, origin_fetch: bool) -> bmux_html::models:
 }
 
 /// Where activating `href` in a document of `origin` goes: another target to open, or `None`
-/// for references this viewer does not follow.
+/// for references this viewer does not follow, relative ones included.
 #[must_use]
 pub fn link_target(origin: &Origin, href: &str) -> Option<Target> {
     let url = Url::parse(href).ok()?;
