@@ -152,7 +152,7 @@ pub struct RecordingManifest {
     pub payloads: BTreeMap<String, RecordedPayload>,
     /// Includes explicit engine gaps and unannounced sequence discontinuities.
     pub missing_sequences: u64,
-    /// Domain `*_omitted` controls, retained without claiming full evidence.
+    /// Engine and domain `*_omitted` events, retained without claiming full evidence.
     pub omitted_events: u64,
     pub finalization: Option<XrayFinalization>,
     /// True only for a finalized initial segment with no gaps, omissions, drops or
