@@ -820,7 +820,9 @@ const fn tool_error(output: String) -> ToolInvocationResponse {
     }
 }
 
-/// Component capabilities retained by the same shared plugin instance.
+/// Registrations of the plugin's frontend component, which is separate from [`DocumentPlugin`].
+///
+/// With the `tui` feature this is the terminal UI registry; without it there are none.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     #[cfg(feature = "tui")]
