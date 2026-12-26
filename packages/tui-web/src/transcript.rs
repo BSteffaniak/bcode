@@ -414,9 +414,9 @@ impl BrowserTranscript {
     }
 
     /// The submission `identity` with `text` was durably accepted; its user message is the
-    /// canonical `sequence` when the receipt names one. The row stays until the message is
-    /// incorporated, then the accepted unit is revealed (T2, T27). Returns whether the
-    /// transcript changed.
+    /// canonical `sequence` when the receipt names one. The row then stays until the message is
+    /// incorporated, and the accepted unit is revealed (T2, T27); without a `sequence` the row
+    /// goes at the next sync and nothing is revealed. Returns whether the transcript changed.
     pub fn submission_settled(
         &mut self,
         identity: &str,
@@ -555,7 +555,7 @@ impl BrowserTranscript {
 
     /// Bring accepted plugin visuals and the render configuration up to date, outside drawing.
     /// `theme` and `style` are the component theme adapters render with and its identity.
-    /// Returns whether a configuration was applied.
+    /// Returns whether an accepted plugin visual changed.
     pub fn sync_render(&mut self, theme: Option<&ComponentTheme>, style: u64, at: Instant) -> bool {
         // Visual routing measures body widths with the current render theme.
         if self.render_dirty {
