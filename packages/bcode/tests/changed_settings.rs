@@ -159,7 +159,9 @@ model_id = "other-model"
         loop {
             let status = self.run(&["session", "activity", session, "--json"]);
             assert!(status.ok, "{}", status.output);
-            if !status.stdout.contains("\"running\"") {
+            let activity: Value = serde_json::from_str(&status.stdout).unwrap();
+            let doing = activity["own"]["states"].as_array().unwrap();
+            if !doing.iter().any(|state| state == "running") {
                 return;
             }
             assert!(Instant::now() < deadline, "never idle: {}", status.output);
