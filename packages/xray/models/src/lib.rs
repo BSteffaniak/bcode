@@ -107,6 +107,9 @@ pub struct XrayEnvelope {
     /// Delivery coordinate, with inclusive-range semantics for gap records.
     pub sequence: u64,
     /// Wall-clock timestamp for correlation, not elapsed-duration arithmetic.
+    ///
+    /// Taken when the engine processes the event, which can be well after its emission
+    /// if the consumer is slow to receive.
     pub timestamp_unix_ms: u64,
     /// Domain observation or engine-owned control record.
     pub event: XrayEvent,
