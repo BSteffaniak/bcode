@@ -284,6 +284,17 @@ A successful verified `Hello` is full application readiness. Lifecycle readiness
 
 Lifecycle must preserve a responsive foreign endpoint and report incompatibility rather than deleting it. Endpoint and record cleanup is permitted only with positive stale evidence.
 
+The startup lock coordinates automatic starts; `bcode server run` does not take it. What keeps two
+daemons from serving one scope is the lock of the socket. On Unix, a daemon holds an advisory lock
+on `<socket>.lock`, beside its socket, from before it binds until it stops listening, and the
+kernel releases it with the process. Whoever replaces or deletes a daemon's socket takes that lock
+first and then also finds that nobody answers. A refused connection alone proves nothing: macOS
+refuses one when the queue of a living daemon is full. So of several daemons starting at once after
+a crash one gets the endpoint and the others exit, and the socket of a suspended daemon stays. A
+start waits for the lock for two seconds at most, no look at a socket blocks, and the sockets of
+other builds are not affected. Daemons built before this lock are recognized only by their answer, and
+so is one whose lock file was deleted, for example by a cleaner of temporary files.
+
 ### Daemon connection resilience
 
 A daemon keeps its startup lock for its whole life, so a daemon that lives on without

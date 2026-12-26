@@ -30,8 +30,6 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
-#[cfg(unix)]
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
@@ -39,17 +37,29 @@ use thiserror::Error;
 // injected runtime's inside a dynamic plugin.
 use switchy_async::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+#[cfg(unix)]
+mod unix_socket;
+
 pub use bmux_ipc::IpcEndpoint;
 pub use bmux_ipc::transport::{IpcTransportError, LocalIpcStream};
+#[cfg(unix)]
+pub use unix_socket::{remove_dead_unix_socket, unix_socket_has_owner};
 
 /// Local IPC listener that avoids unlinking live Unix socket endpoints.
 #[derive(Debug)]
 pub struct LocalIpcListener {
     inner: bmux_ipc::transport::LocalIpcListener,
+    /// Released after the listener is closed.
+    #[cfg(unix)]
+    _lock: Option<unix_socket::SocketLock>,
 }
 
 impl LocalIpcListener {
     /// Bind a local listener for the provided endpoint.
+    ///
+    /// Of several processes binding one Unix endpoint at the same time, one gets it: a socket
+    /// left by a stopped daemon is examined, removed and replaced under a lock, which the
+    /// listener then holds for as long as it lives.
     ///
     /// # Errors
     ///
@@ -58,26 +68,22 @@ impl LocalIpcListener {
     /// fails, or the listener cannot be created.
     pub fn bind(endpoint: &IpcEndpoint) -> Result<Self, IpcTransportError> {
         #[cfg(unix)]
-        prepare_endpoint_for_bind(endpoint)?;
-        match bmux_ipc::transport::LocalIpcListener::bind_with_policy(
+        let lock = endpoint
+            .as_unix_socket()
+            .map(|path| {
+                bmux_ipc::transport::UnixSecurityPolicy::strict().prepare_parent(path)?;
+                Ok::<_, IpcTransportError>(unix_socket::reserve(path)?)
+            })
+            .transpose()?;
+        let inner = bmux_ipc::transport::LocalIpcListener::bind_with_policy(
             endpoint,
             bmux_ipc::transport::UnixSecurityPolicy::strict(),
-        ) {
-            Ok(inner) => Ok(Self { inner }),
-            Err(IpcTransportError::Io(error))
-                if error.kind() == std::io::ErrorKind::AlreadyExists =>
-            {
-                #[cfg(unix)]
-                prepare_endpoint_for_bind(endpoint)?;
-                Ok(Self {
-                    inner: bmux_ipc::transport::LocalIpcListener::bind_with_policy(
-                        endpoint,
-                        bmux_ipc::transport::UnixSecurityPolicy::strict(),
-                    )?,
-                })
-            }
-            Err(error) => Err(error),
-        }
+        )?;
+        Ok(Self {
+            inner,
+            #[cfg(unix)]
+            _lock: lock,
+        })
     }
 
     /// Accept an incoming local connection.
@@ -3598,42 +3604,6 @@ fn normalize_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-#[cfg(unix)]
-fn prepare_endpoint_for_bind(endpoint: &IpcEndpoint) -> Result<(), IpcTransportError> {
-    if let Some(path) = endpoint.as_unix_socket() {
-        prepare_unix_socket_path_for_bind(path)?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn prepare_unix_socket_path_for_bind(path: &Path) -> Result<(), IpcTransportError> {
-    bmux_ipc::transport::UnixSecurityPolicy::strict().prepare_parent(path)?;
-    if !path.exists() {
-        return Ok(());
-    }
-    match std::os::unix::net::UnixStream::connect(path) {
-        Ok(_stream) => Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!(
-                "refusing to replace live IPC socket {}; another bcode daemon is listening",
-                display_from_current_dir(path)
-            ),
-        )
-        .into()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-            ) =>
-        {
-            fs::remove_file(path)?;
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// Environment variable carrying an encoded local IPC endpoint for child processes.
 pub const BCODE_IPC_ENDPOINT_ENV: &str = "BCODE_IPC_ENDPOINT";
 
@@ -4479,6 +4449,54 @@ mod tests {
             paths.push(path);
         }
         assert!(paths.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    /// Daemons starting at the same moment over the socket a crashed one left behind: one gets
+    /// the endpoint, and nobody deletes the socket it serves.
+    #[cfg(unix)]
+    #[test]
+    fn one_of_several_simultaneous_binds_replaces_a_dead_socket() {
+        const STARTERS: usize = 4;
+        let digest = socket_scope_digest(
+            &format!("{}-{:?}", std::process::id(), std::time::SystemTime::now()),
+            "simultaneous",
+            "isolated",
+        );
+        let path = socket_path_with_digest(Path::new("/tmp"), &digest).unwrap();
+        let endpoint = IpcEndpoint::unix_socket(&path);
+        bmux_ipc::transport::UnixSecurityPolicy::strict()
+            .prepare_parent(&path)
+            .unwrap();
+        for round in 0..200 {
+            let _ = std::fs::remove_file(&path);
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            let start = std::sync::Barrier::new(STARTERS);
+            let listeners = std::thread::scope(|scope| {
+                let starters = (0..STARTERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let runtime = tokio::runtime::Builder::new_current_thread()
+                                .enable_io()
+                                .build()
+                                .unwrap();
+                            let _entered = runtime.enter();
+                            start.wait();
+                            let bound = LocalIpcListener::bind(&endpoint);
+                            // Every listener lives until all have tried.
+                            start.wait();
+                            bound.is_ok()
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                starters
+                    .into_iter()
+                    .map(|starter| starter.join().unwrap())
+                    .filter(|bound| *bound)
+                    .count()
+            });
+            assert_eq!(listeners, 1, "round {round}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[cfg(unix)]

@@ -491,6 +491,7 @@ bmux_plugin_sdk = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_pty = { default-features = false, features = [
     "native",
 ], version = "0.0.1-alpha.5" }
+bmux_socket_path = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_syntax_render = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_terminal = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_terminal_grid = { default-features = false, version = "0.0.1-alpha.5" }
@@ -810,6 +811,7 @@ bmux_plugin_runtime                = { git = "https://github.com/BSteffaniak/bmu
 bmux_plugin_schema                 = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_plugin_sdk                    = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_pty                           = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
+bmux_socket_path                   = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_syntax_render                 = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_terminal                      = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_terminal_grid                 = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }

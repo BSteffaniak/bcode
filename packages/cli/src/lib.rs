@@ -15020,33 +15020,13 @@ fn remove_stale_socket(record: &bcode_daemon_lifecycle::DaemonRecord) {
     if bcode_daemon_lifecycle::pinned_daemon_endpoint(record).is_err() {
         return;
     }
-    if let bcode_daemon_lifecycle::DaemonEndpointRecord::UnixSocket { path } = &record.endpoint
-        && is_bcode_socket_path(path)
-        && !unix_socket_has_listener(path)
-    {
-        let _ = std::fs::remove_file(path);
+    if let bcode_daemon_lifecycle::DaemonEndpointRecord::UnixSocket { path } = &record.endpoint {
+        let _ = bcode_daemon_lifecycle::remove_stale_unix_socket_path(path);
     }
 }
 
 #[cfg(not(unix))]
 const fn remove_stale_socket(_record: &bcode_daemon_lifecycle::DaemonRecord) {}
-
-#[cfg(unix)]
-fn is_bcode_socket_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.starts_with("bcode-")
-                && Path::new(name)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("sock"))
-        })
-}
-
-#[cfg(unix)]
-fn unix_socket_has_listener(path: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_ok()
-}
 
 async fn retire_incompatible_daemons() -> Result<(), CliError> {
     let state_dir = bcode_config::default_state_dir();

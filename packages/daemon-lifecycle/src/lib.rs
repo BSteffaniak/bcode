@@ -4837,9 +4837,16 @@ async fn endpoint_has_listener(endpoint: &IpcEndpoint) -> bool {
         return false;
     };
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || unix_socket_has_listener(&path))
-        .await
-        .unwrap_or(true)
+    tokio::task::spawn_blocking(move || {
+        // A process that is deleting a dead socket holds the lock for a moment. Waiting for a
+        // daemon because of it would take the whole startup budget.
+        unix_socket_has_owner(&path) && {
+            std::thread::sleep(Duration::from_millis(50));
+            unix_socket_has_owner(&path)
+        }
+    })
+    .await
+    .unwrap_or(true)
 }
 
 fn remove_stale_plugin_state(
@@ -4926,22 +4933,28 @@ fn cleanup_stale_endpoint(endpoint: &IpcEndpoint) -> Result<(), DaemonLifecycleE
     Ok(())
 }
 
+/// Remove the socket at `path` when it is a Bcode daemon's and that daemon is gone.
+///
+/// The last look and the removal hold the lock that a daemon binds under and keeps, so the socket
+/// of a new or an unresponsive daemon is never removed.
+///
+/// # Errors
+///
+/// Returns an error when the socket or its lock cannot be examined or removed.
 #[cfg(unix)]
-fn remove_stale_unix_socket_path(path: &Path) -> Result<(), DaemonLifecycleError> {
-    if !path.exists() || !is_bcode_socket_path(path) || unix_socket_has_listener(path) {
+pub fn remove_stale_unix_socket_path(path: &Path) -> Result<(), DaemonLifecycleError> {
+    if !path.exists() || !is_bcode_socket_path(path) || unix_socket_has_owner(path) {
         return Ok(());
     }
     std::thread::sleep(Duration::from_millis(100));
-    if unix_socket_has_listener(path) {
-        return Ok(());
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(DaemonLifecycleError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+    match bcode_ipc::remove_dead_unix_socket(path) {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+            Err(DaemonLifecycleError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -4958,8 +4971,9 @@ fn is_bcode_socket_path(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn unix_socket_has_listener(path: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_ok()
+fn unix_socket_has_owner(path: &Path) -> bool {
+    // One that cannot be examined may be in use.
+    bcode_ipc::unix_socket_has_owner(path).unwrap_or(true)
 }
 
 #[cfg(all(test, unix))]
