@@ -42,6 +42,10 @@ Call an operation with the JSON object of its parameters:
 bcode plugin invoke --root target/hello-plugins example.hello example-hello/v1 echo '{"message": "hello"}'
 ```
 
+Only commands given `--root` read `target/hello-plugins`. For the daemon and the
+TUI to load the plugin, install it into one of the
+[default plugin roots](../../docs/plugins.md#bundled-and-discovered-plugins).
+
 See [Dynamic plugin packaging](../../docs/dynamic-plugin-packaging.md) for:
 
 - component features;
