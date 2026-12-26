@@ -110,16 +110,22 @@ pub enum ToolPresentationUpdateError {
     MissingSchema,
     InvocationMismatch,
     ProducerMismatch,
+    /// The host could not access its scope state.
     Unavailable,
     Closed,
     StaleGeneration,
     FutureGeneration,
     StaleRevision,
-    TooLarge { actual: usize, maximum: usize },
+    TooLarge {
+        actual: usize,
+        maximum: usize,
+    },
     Encode(String),
 }
 
-/// Authoritative acceptance state for one invocation-owned presentation identity.
+/// Authoritative acceptance state for the presentation identities of one invocation.
+///
+/// It does not compare invocation or producer IDs between updates; the owner must check them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolPresentationUpdateScope {
     state: ToolPresentationScopeState,
@@ -241,6 +247,9 @@ impl ToolPresentationUpdateScope {
     }
 
     /// Accept a bounded update and advance authoritative revision state.
+    ///
+    /// A newer generation clears all revision fences, even if the update is then rejected as too
+    /// large or unencodable. [`Self::accept_bounded`] keeps them on rejection.
     ///
     /// # Errors
     ///

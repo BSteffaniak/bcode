@@ -19,12 +19,12 @@ pub const MAX_CLIENT_TOOL_DESCRIPTION_BYTES: usize = 4 * 1024;
 pub const MAX_CLIENT_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 /// Longest deadline a client tool may declare, in milliseconds.
 pub const MAX_CLIENT_TOOL_DURATION_MS: u32 = 10 * 60 * 1000;
-/// Maximum UTF-8 bytes of a completed result's text.
+/// Maximum UTF-8 bytes of a result's text, completed or failed; the daemon truncates longer text.
 pub const MAX_CLIENT_TOOL_RESULT_BYTES: usize = 1024 * 1024;
 
 /// Tool error code when no live connection of the tool's provider has claimed the session.
 pub const CLIENT_TOOL_UNAVAILABLE: &str = "client_tool_unavailable";
-/// Tool error code when the provider's connection closed while the call was running.
+/// Tool error code when the provider's connection closed before it answered the call.
 pub const CLIENT_TOOL_DISCONNECTED: &str = "client_tool_disconnected";
 /// Tool error code when the provider did not answer before the declared deadline.
 pub const CLIENT_TOOL_TIMEOUT: &str = "client_tool_timeout";
@@ -71,12 +71,13 @@ pub enum ClientToolRegistrationError {
     InvalidProviderId,
     /// More than [`MAX_CLIENT_TOOLS_PER_PROVIDER`] tools were registered.
     TooManyTools,
-    /// A tool name is outside the provider namespace or uses characters outside
-    /// `[a-z0-9._-]`.
+    /// A tool name is outside the provider namespace, uses characters outside
+    /// `[a-z0-9._-]` or exceeds [`MAX_CLIENT_TOOL_NAME_BYTES`].
     InvalidToolName(String),
     /// Two tools in the registration have the same name.
     DuplicateToolName(String),
-    /// A description, schema or deadline exceeds its bound, or the schema is not an object.
+    /// A description, schema or deadline exceeds its bound, the deadline is zero, or the schema
+    /// is not an object.
     InvalidDescriptor(String),
 }
 
@@ -121,7 +122,8 @@ fn is_namespace_text(text: &str) -> bool {
 /// * [`ClientToolRegistrationError::InvalidProviderId`] for a malformed provider id.
 /// * [`ClientToolRegistrationError::TooManyTools`] for more than
 ///   [`MAX_CLIENT_TOOLS_PER_PROVIDER`] tools.
-/// * [`ClientToolRegistrationError::InvalidToolName`] for a name outside `<provider_id>.`.
+/// * [`ClientToolRegistrationError::InvalidToolName`] for a name outside `<provider_id>.`,
+///   malformed or longer than [`MAX_CLIENT_TOOL_NAME_BYTES`].
 /// * [`ClientToolRegistrationError::DuplicateToolName`] for a repeated name.
 /// * [`ClientToolRegistrationError::InvalidDescriptor`] for an oversized description or schema,
 ///   a schema that is not a JSON object, or a deadline of zero or above

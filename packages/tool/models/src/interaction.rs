@@ -30,7 +30,7 @@ pub enum InteractionValue {
     Null,
     /// Boolean value.
     Bool(bool),
-    /// Numeric value.
+    /// Integer value; fractional numbers do not deserialize.
     Number(i64),
     /// String value.
     String(String),
