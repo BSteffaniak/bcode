@@ -40,13 +40,28 @@ pub enum WorktreeError {
     Io(#[from] std::io::Error),
 }
 
-/// List registered worktrees for the repository discovered from `cwd`.
+/// Refuse a relative `path`.
+///
+/// Worktree operations often run in a daemon, whose current directory has nothing to do with the
+/// caller's. Resolving a relative path there could name another worktree than the caller meant.
+fn require_absolute(path: &Path) -> Result<(), WorktreeError> {
+    if path.is_absolute() {
+        return Ok(());
+    }
+    Err(WorktreeError::InvalidRequest(format!(
+        "{} is a relative path; worktree operations need absolute paths",
+        path.display()
+    )))
+}
+
+/// List registered worktrees for the repository discovered from the absolute path `cwd`.
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery or worktree listing fails, or the current
-/// worktree directory cannot be determined.
+/// Returns an error when `cwd` is relative, repository discovery or worktree listing fails, or
+/// the current worktree directory cannot be determined.
 pub fn list_worktrees(cwd: &Path) -> Result<WorktreeListResponse, WorktreeError> {
+    require_absolute(cwd)?;
     let repo = discover_repo(cwd)?;
     let current_worktree = get_workdir(&repo)?;
     let worktrees = get_worktrees(&repo)?
@@ -104,16 +119,17 @@ impl RegisteredWorktree {
 ///
 /// The returned capability carries canonical paths and can be passed across host boundaries
 /// without allowing an arbitrary existing directory to masquerade as a declared worktree.
-/// A relative `path` resolves against the process's current directory, not `cwd`.
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery/listing fails, `path` or the repository root cannot
-/// be canonicalized, or `path` is not registered with the discovered repository.
+/// Returns an error when `cwd` or `path` is relative, repository discovery/listing fails, `path`
+/// or the repository root cannot be canonicalized, or `path` is not registered with the
+/// discovered repository.
 pub fn validate_registered_worktree(
     cwd: &Path,
     path: &Path,
 ) -> Result<RegisteredWorktree, WorktreeError> {
+    require_absolute(path)?;
     let listed = list_worktrees(cwd)?;
     let requested = path.canonicalize()?;
     let Some(worktree) = listed.worktrees.into_iter().find(|worktree| {
@@ -137,9 +153,12 @@ pub fn validate_registered_worktree(
 
 /// Create a worktree using Bcode defaults and configuration.
 ///
-/// The repository is discovered from `cwd`, and a relative `request.path` resolves against its
-/// main worktree. This function does not act on `request.cwd`, `request.attach_session_id` or
-/// `request.new_session`; the response's `session` is always `None`.
+/// The repository is discovered from `cwd`. This function does not act on `request.cwd`,
+/// `request.attach_session_id` or `request.new_session`; the response's `session` is always
+/// `None`.
+///
+/// Without `request.path` the worktree gets a directory of its own directly below the configured
+/// root, named after `request.name`.
 ///
 /// Unless `request.no_setup` is set, the configured setup runs after creation, including shell
 /// commands from the repository's setup config files (files that fail to load are skipped), and
@@ -150,9 +169,9 @@ pub fn validate_registered_worktree(
 ///
 /// # Errors
 ///
-/// Returns an error when the request is invalid, repository inspection fails, no unique name is
-/// free, the starting commit or source checkout cannot be resolved, or git worktree creation
-/// fails.
+/// Returns an error when `cwd` or `request.path` is relative, the request is invalid, repository
+/// inspection fails, no unique name is free, the starting commit or source checkout cannot be
+/// resolved, or git worktree creation fails.
 ///
 /// An error is also returned when reading the new checkout's `HEAD`, automatic setup, or
 /// `direnv allow` fails. These happen after creation, and the new worktree is not removed.
@@ -161,6 +180,7 @@ pub fn create_worktree(
     request: &WorktreeCreateRequest,
     cwd: &Path,
 ) -> Result<WorktreeCreateResponse, WorktreeError> {
+    require_absolute(cwd)?;
     validate_create_request(request)?;
     let repo = discover_repo(cwd)?;
     let current_repo_root = get_repo_root(&repo)?;
@@ -173,10 +193,10 @@ pub fn create_worktree(
     {
         slug = free_slug(config, &repo, &repo_root, &slug, request.detach)?;
     }
-    let path = request.path.clone().map_or_else(
-        || configured_worktree_root(config, &repo_root).join(&slug),
-        |path| resolve_path(&repo_root, &path),
-    );
+    let path = request
+        .path
+        .clone()
+        .unwrap_or_else(|| configured_worktree_root(config, &repo_root).join(&slug));
     let branch = requested_branch(config, request, &slug);
     let created_branch = !request.detach && request.branch.is_none();
     let base_ref = request
@@ -265,21 +285,34 @@ fn main_repo_root(
 /// Without `force`, refuses dirty (including ignored), unverifiable, or unreferenced
 /// work, and unfinished Git operations such as a merge, rebase, or bisect. A detached HEAD must be retained by a branch, tag, or remote-tracking ref.
 /// Retention protects the contribution; it does not assert integration or verification.
-/// A relative `path` resolves against the process's current directory, not `cwd`.
+///
+/// When the directory of a registered worktree is already gone, this removes the registration.
+/// Only the check of its HEAD applies then.
 ///
 /// # Errors
 ///
-/// Returns an error when repository discovery, listing, or removal fails, the target is not
-/// a registered worktree or is the main worktree, or safe removal cannot be established
-/// without explicit force.
+/// Returns an error when `cwd` or `path` is relative, repository discovery, listing, or removal
+/// fails, the target is not a registered worktree or is the main worktree, or safe removal cannot
+/// be established without explicit force.
 pub fn remove_worktree(
     cwd: &Path,
     path: &Path,
     force: bool,
 ) -> Result<WorktreeRemoveResponse, WorktreeError> {
+    require_absolute(cwd)?;
+    require_absolute(path)?;
     let repo = discover_repo(cwd)?;
     let list = list_worktrees(cwd)?;
-    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let target = resolved(path);
+    if let Some(gone) = gone_worktree(&repo, &target)? {
+        if !force && !head_is_retained(cwd, &format!("worktrees/{}/HEAD", gone.name)) {
+            return Err(WorktreeError::RemoveRefused(HEAD_NOT_RETAINED.to_owned()));
+        }
+        setup_remove_worktree(&repo, &gone.path, force)?;
+        return Ok(WorktreeRemoveResponse {
+            path: path.to_path_buf(),
+        });
+    }
     let Some(worktree) = list.worktrees.iter().find(|worktree| {
         worktree
             .path
@@ -297,13 +330,15 @@ pub fn remove_worktree(
             "refusing to remove the main worktree".to_string(),
         ));
     }
+    // Act on the matched registration, not on the text that matched it.
+    let registered = worktree.path.as_path();
     if !force {
-        if worktree_has_pending_operation(path) {
+        if worktree_has_pending_operation(registered) {
             return Err(WorktreeError::RemoveRefused(
                 "unfinished or unverifiable Git operation; resolve, continue or abort it in the worktree before removal".to_string(),
             ));
         }
-        if worktree_is_dirty(path) {
+        if worktree_is_dirty(registered) {
             return Err(WorktreeError::RemoveRefused(format!(
                 "{} has uncommitted, ignored or unverifiable work; use force to remove it",
                 display_from_current_dir(path)
@@ -312,16 +347,54 @@ pub fn remove_worktree(
         // Detached worker commits have no branch retained by removal. Require a
         // durable ref containing HEAD before discarding the checkout; do not count
         // another worktree's HEAD or reflog as retained contribution ownership.
-        if !worktree_head_is_retained(path) {
-            return Err(WorktreeError::RemoveRefused(
-                "HEAD is not verifiably retained by a branch or tag; retain the contribution before removal, or explicitly use force".to_string(),
-            ));
+        if !head_is_retained(registered, "HEAD") {
+            return Err(WorktreeError::RemoveRefused(HEAD_NOT_RETAINED.to_owned()));
         }
     }
-    setup_remove_worktree(&repo, path, force)?;
+    setup_remove_worktree(&repo, registered, force)?;
     Ok(WorktreeRemoveResponse {
         path: path.to_path_buf(),
     })
+}
+
+const HEAD_NOT_RETAINED: &str = "HEAD is not verifiably retained by a branch or tag; retain the \
+    contribution before removal, or explicitly use force";
+
+/// `path` with symbolic links resolved. The last component need not exist.
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        path.parent()
+            .zip(path.file_name())
+            .and_then(|(parent, name)| Some(parent.canonicalize().ok()?.join(name)))
+            .unwrap_or_else(|| path.to_path_buf())
+    })
+}
+
+/// A registered worktree whose directory does not exist, which [`list_worktrees`] leaves out.
+struct GoneWorktree {
+    /// Git's name for the registration.
+    name: String,
+    path: PathBuf,
+}
+
+/// The registration at `target` when nothing exists there any more.
+fn gone_worktree(
+    repo: &worktree_setup_git::Repository,
+    target: &Path,
+) -> Result<Option<GoneWorktree>, WorktreeError> {
+    if target.symlink_metadata().is_ok() || target.try_exists()? {
+        return Ok(None);
+    }
+    let names = repo
+        .worktrees()
+        .map_err(worktree_setup_git::GitError::WorktreeListError)?;
+    Ok(names.iter().flatten().find_map(|name| {
+        let path = repo.find_worktree(name).ok()?.path().to_path_buf();
+        (resolved(&path) == target).then(|| GoneWorktree {
+            name: name.to_owned(),
+            path,
+        })
+    }))
 }
 
 /// Highest suffix tried for a unique name.
@@ -364,6 +437,9 @@ fn free_slug(
 }
 
 fn validate_create_request(request: &WorktreeCreateRequest) -> Result<(), WorktreeError> {
+    if let Some(path) = &request.path {
+        require_absolute(path)?;
+    }
     if request.name.trim().is_empty() {
         return Err(WorktreeError::InvalidRequest(
             "worktree name must not be empty".to_string(),
@@ -524,12 +600,13 @@ fn worktree_is_dirty(cwd: &Path) -> bool {
     .is_none_or(|status| !status.trim().is_empty())
 }
 
-fn worktree_head_is_retained(cwd: &Path) -> bool {
+/// Whether a branch or tag contains `head`, a revision that Git reads in `cwd`.
+fn head_is_retained(cwd: &Path, head: &str) -> bool {
     run_git(
         cwd,
         &[
             "for-each-ref",
-            "--contains=HEAD",
+            &format!("--contains={head}"),
             "--format=%(refname)",
             "--count=1",
             "refs/heads/",
@@ -1379,6 +1456,70 @@ mod tests {
         }
         std::fs::write(&own, "use flake\n").expect("own envrc");
         assert_eq!(direnv_file_in(&worktree, &main), DirenvFile::Trusted(own));
+    }
+
+    #[test]
+    fn a_worktree_whose_directory_is_gone_can_be_removed() {
+        let repo = TempRepo::init();
+        let config = bcode_config::BcodeConfig::default();
+        let registrations = || {
+            let output = super::run_git(&repo.root, &["worktree", "list", "--porcelain"]).unwrap();
+            output.matches("worktree ").count()
+        };
+        let mut request = create_request("gone");
+        let on_branch = create_worktree(&config, &request, &repo.root).expect("on a branch");
+        request.name = "detached".to_owned();
+        request.detach = true;
+        let detached = create_worktree(&config, &request, &repo.root).expect("detached");
+        run(
+            &detached.path,
+            &["commit", "--allow-empty", "-m", "only here"],
+        );
+        std::fs::remove_dir_all(&on_branch.path).expect("delete directory");
+        std::fs::remove_dir_all(&detached.path).expect("delete directory");
+
+        // Not resolved by the caller, as the `worktree.remove` tool passes it.
+        let unresolved = repo.root.join("../").join(repo.root.file_name().unwrap());
+        let unresolved = unresolved.join(".bcode/worktrees/gone");
+        remove_worktree(&repo.root, &unresolved, false).expect("remove registration");
+        assert_eq!(registrations(), 2);
+
+        let error = remove_worktree(&repo.root, &detached.path, false).expect_err("commit at risk");
+        assert!(error.to_string().contains("not verifiably retained"));
+        assert_eq!(registrations(), 2);
+        remove_worktree(&repo.root, &detached.path, true).expect("forced");
+        assert_eq!(registrations(), 1);
+
+        let error = remove_worktree(&repo.root, &detached.path, true).expect_err("none left");
+        assert!(error.to_string().contains("not a registered worktree"));
+    }
+
+    #[test]
+    fn relative_paths_are_refused() {
+        let repo = TempRepo::init();
+        let relative = Path::new("relative");
+        let mut request = create_request("relative");
+        let config = bcode_config::BcodeConfig::default();
+        let refusals = [
+            list_worktrees(relative).map(drop),
+            remove_worktree(&repo.root, relative, true).map(drop),
+            remove_worktree(relative, &repo.root, true).map(drop),
+            validate_registered_worktree(&repo.root, relative).map(drop),
+            create_worktree(&config, &request, relative).map(drop),
+            {
+                request.path = Some(relative.to_path_buf());
+                create_worktree(&config, &request, &repo.root).map(drop)
+            },
+        ];
+        for refusal in refusals {
+            let error = refusal.expect_err("relative path refused").to_string();
+            assert!(error.contains("relative path"), "{error}");
+        }
+        assert_eq!(
+            list_worktrees(&repo.root).expect("list").worktrees.len(),
+            1,
+            "nothing was created"
+        );
     }
 
     #[test]

@@ -44,7 +44,8 @@ pub struct WorktreeInfo {
 /// Worktree list request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeListRequest {
-    /// Directory to discover the repository from. Defaults to the caller cwd.
+    /// Absolute directory to discover the repository from. The daemon client defaults it to the
+    /// caller cwd and resolves a relative one against that.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
 }
@@ -70,12 +71,12 @@ pub struct WorktreeCreateRequest {
     /// the name when other letters were replaced or nothing usable is left, so such names stay
     /// distinct.
     pub name: String,
-    /// Directory to discover the source repository from. The daemon client defaults it to the
-    /// caller cwd; direct Git creation takes the directory as an argument and ignores this.
+    /// Absolute directory to discover the source repository from. The daemon client defaults it to
+    /// the caller cwd and resolves a relative one against that; direct Git creation takes the directory as an argument and ignores this.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Explicit target path. Defaults to configured worktree root plus slug. A relative path is
-    /// resolved against the main worktree.
+    /// Explicit absolute target path. Defaults to configured worktree root plus slug. The daemon
+    /// client resolves a relative path against the caller cwd; other hosts refuse it.
     #[serde(default)]
     pub path: Option<PathBuf>,
     /// Existing branch to check out. Cannot be combined with `new_branch`.
@@ -217,11 +218,12 @@ pub struct WorktreeCreationProvenance {
 /// Worktree removal request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRemoveRequest {
-    /// Directory to discover the source repository from. Defaults to caller cwd.
+    /// Absolute directory to discover the source repository from. The daemon client defaults it to
+    /// the caller cwd and resolves a relative one against that.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Worktree path to remove. Pass an absolute path: removal does not resolve a relative one
-    /// against `cwd`.
+    /// Absolute worktree path to remove. The daemon client resolves a relative path against the
+    /// caller cwd; other hosts refuse it.
     pub path: PathBuf,
     /// Force removal, skipping the checks for unfinished Git operations, uncommitted or ignored
     /// files, and an unretained `HEAD`. The main worktree is still refused, and the daemon still

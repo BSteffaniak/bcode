@@ -3,6 +3,24 @@
 use super::ServerState;
 use std::path::Path;
 
+/// Refuse relative paths, which the daemon could only resolve against its own directory.
+///
+/// # Errors
+/// Fails when one of `paths` is relative. The message names no path.
+pub fn require_absolute<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<(), bcode_worktree_models::application::WorktreeApplicationFailure> {
+    if paths.into_iter().all(Path::is_absolute) {
+        return Ok(());
+    }
+    Err(
+        bcode_worktree_models::application::WorktreeApplicationFailure {
+            code: "worktree_path_must_be_absolute".into(),
+            message: "worktree paths must be absolute; resolve them in the calling process".into(),
+        },
+    )
+}
+
 /// Return worktrees for one repository context.
 pub fn list(
     cwd: &Path,
