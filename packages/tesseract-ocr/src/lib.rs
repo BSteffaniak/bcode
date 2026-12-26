@@ -251,7 +251,7 @@ impl ConfiguredTesseractEngine {
     /// # Errors
     ///
     /// Returns an error if a variable contains a NUL byte or is rejected, or if
-    /// Tesseract fails recognition or returns no text.
+    /// Tesseract fails recognition. Finding no text in the image is not an error.
     pub fn recognize(&self, image: ImageView<'_>) -> Result<String> {
         self.engine.recognize(image, &self.recognition_options)
     }
@@ -932,7 +932,7 @@ impl TesseractEngine {
     /// # Errors
     ///
     /// Returns an error if a variable contains a NUL byte or is rejected, or if
-    /// Tesseract fails recognition or returns no text.
+    /// Tesseract fails recognition. Finding no text in the image is not an error.
     pub fn recognize(&self, image: ImageView<'_>, options: &RecognitionOptions) -> Result<String> {
         unsafe {
             match &self.backend {
