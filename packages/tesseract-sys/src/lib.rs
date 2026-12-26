@@ -108,6 +108,8 @@ unsafe extern "C" {
 
     /// Sets the page segmentation mode.
     ///
+    /// Call it after initializing `handle`, which discards an earlier mode.
+    ///
     /// # Safety
     ///
     /// `handle` must be a live handle from [`TessBaseAPICreate`], and `mode` a
@@ -116,6 +118,9 @@ unsafe extern "C" {
 
     /// Sets a Tesseract configuration variable. Returns 0 if it was not set, for
     /// example because the name is unknown.
+    ///
+    /// Call it after initializing `handle`, which can discard earlier values even
+    /// though this reported success.
     ///
     /// # Safety
     ///
