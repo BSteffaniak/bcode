@@ -33,6 +33,17 @@ impl TaskKind for WaitKind {
         let input: WaitInput = parse(runtime.input(), "wait input")?;
         let key = SignalKey::new(input.signal.clone(), input.key.clone());
         if phase(runtime.checkpoint()) == "start" {
+            if !key.is_deliverable() {
+                return Err(TaskError::terminal(
+                    "invalid_signal",
+                    format!(
+                        "no signal could end this wait: the signal {:?} must be a name without /, \
+                         and its key {:?} must not be empty",
+                        key.signal, key.key
+                    ),
+                )
+                .into());
+            }
             let until = input
                 .timeout_ms
                 .map(|timeout| runtime.now().plus_millis(timeout));

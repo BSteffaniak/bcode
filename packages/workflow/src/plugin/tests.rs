@@ -723,7 +723,7 @@ async fn templates_are_parsed_from_their_source_and_bad_ones_are_skipped() {
                 templates: vec![
                     TemplateDescriptor {
                         format: Format::Yaml,
-                        source: "name: greet\nparams: {type: object}\nsteps:\n  - key: wait\n    kind: sleep\n    duration: 1s\n".into(),
+                        source: "name: greet\nparams: {type: object}\nsteps:\n  - key: wait\n    kind: sleep\n    duration: 1s\n    retires: 3\n".into(),
                     },
                     TemplateDescriptor {
                         format: Format::Toml,
@@ -745,5 +745,12 @@ async fn templates_are_parsed_from_their_source_and_bad_ones_are_skipped() {
     assert_eq!(contributions.templates.len(), 1);
     assert_eq!(contributions.templates[0].workflow.name, "greet");
     assert_eq!(contributions.templates[0].source.plugin, "test.templates");
-    assert_eq!(codes(&contributions.diagnostics), ["template_skipped"]);
+    assert_eq!(
+        codes(&contributions.diagnostics),
+        ["unknown_field", "template_skipped"]
+    );
+    let unknown = &contributions.diagnostics[0].message;
+    for named in ["greet", "test.templates", "retires"] {
+        assert!(unknown.contains(named), "{unknown}");
+    }
 }

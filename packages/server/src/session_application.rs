@@ -1789,6 +1789,7 @@ fn session_failure_for_daemon_opt(
             "session_active_elsewhere",
             "session is owned by another daemon; inspect and release its verified owner before retrying",
         ),
+        SessionError::Lease(error) if error.is_lock_error() => DATABASE_LOCKED,
         SessionError::ProjectionStale { .. } => (
             "projection_stale",
             "session projection is stale; explicit maintenance is required",
@@ -1865,6 +1866,12 @@ fn session_failure_for_daemon_opt(
     failure(code, message)
 }
 
+/// Code and message of an operation that another holder of a session or database lock refused.
+const DATABASE_LOCKED: (&str, &str) = (
+    "session_database_locked",
+    "session database is locked; inspect the verified owner before retrying",
+);
+
 fn database_failure_details(
     error: &bcode_session::db::SessionDbError,
 ) -> (&'static str, &'static str) {
@@ -1896,10 +1903,7 @@ fn database_failure_details(
             "session uses storage features this Bcode build does not support; open it with a \
              newer Bcode",
         ),
-        _ if error.is_lock_error() => (
-            "session_database_locked",
-            "session database is locked; inspect the verified owner before retrying",
-        ),
+        _ if error.is_lock_error() => DATABASE_LOCKED,
         SessionDbError::ProjectionIncompatible { .. }
         | SessionDbError::ProjectionStale { .. }
         | SessionDbError::ModelContextProjectionVersion { .. }
@@ -2819,6 +2823,27 @@ mod tests {
             session_failure(&bcode_session::SessionError::NotFound(SessionId::new())).code,
             "session_not_found"
         );
+    }
+
+    #[test]
+    fn a_session_lock_that_stayed_held_is_reported_as_a_locked_database() {
+        let timed_out = || bcode_session::lease::SessionLeaseError::LockWaitTimeout {
+            path: "/private/session.lock".into(),
+            waited_ms: 10_000,
+        };
+        for error in [
+            bcode_session::SessionError::Lease(timed_out()),
+            bcode_session::SessionError::Db(bcode_session::db::SessionDbError::Lease(timed_out())),
+        ] {
+            let failure = session_failure(&error);
+            assert_eq!(failure.code, "session_database_locked", "{error:?}");
+            assert!(!failure.message.contains("/private"), "{failure:?}");
+            assert_eq!(
+                crate::session_error_response_for_daemon("daemon-self", &error).code,
+                "session_database_locked",
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

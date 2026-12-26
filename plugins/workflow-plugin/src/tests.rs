@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,9 @@ use bcode_workflow_plugin_models::{
     ValidateRequest, WatchRunRequest,
 };
 use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
-use bcode_workflow_ui_models::{AbortTarget, PersonWait, RunSnapshot, SignalTarget, TaskTarget};
+use bcode_workflow_ui_models::{
+    AbortTarget, PersonWait, RunSnapshot, SignalTarget, TaskDetail, TaskTarget,
+};
 use serde_json::{Value, json};
 
 use crate::agent::sessions::{
@@ -202,6 +204,14 @@ struct FakeSessions {
     elsewhere: AtomicBool,
     /// How the first turn ends instead of completing: `(reason, message)`.
     first_turn_fails: Mutex<Option<(String, String)>>,
+    /// How many more operations fail before they reach a session, and with which code.
+    passing_failures: Mutex<(u32, String)>,
+    /// How many more admitted spawns and submissions lose their answer on the way back.
+    lost_answers: AtomicU32,
+    /// Submissions never reach their session, while everything else works.
+    refuse_submissions: AtomicBool,
+    /// How many more lookups come too early to find an admitted turn.
+    late_admissions: AtomicU32,
     /// The sessions wait on a person for this.
     waiting_on: Mutex<Option<PersonWait>>,
     state: Mutex<FakeState>,
@@ -236,6 +246,46 @@ impl FakeSessions {
     /// A copy of everything recorded so far.
     fn recorded(&self) -> FakeState {
         self.state().clone()
+    }
+
+    /// Fail the next `count` spawns, submissions and result reads with the transient `code`.
+    fn fail_next(&self, count: u32, code: &str) {
+        *self
+            .passing_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (count, code.to_owned());
+    }
+
+    fn reachable(&self) -> Result<(), SessionError> {
+        let mut failures = self
+            .passing_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if failures.0 == 0 {
+            return Ok(());
+        }
+        failures.0 -= 1;
+        Err(SessionError::transient(
+            failures.1.clone(),
+            "try again later",
+        ))
+    }
+
+    /// The answer to an admission of `turn`, unless it is to be lost.
+    fn answer(&self, turn: String) -> Result<String, SessionError> {
+        if self
+            .lost_answers
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(SessionError::transient(
+                "session_transport_unavailable",
+                "the answer was lost",
+            ));
+        }
+        Ok(turn)
     }
 
     fn admit(&self, session: &str, request: &AgentTurnRequest) -> String {
@@ -279,7 +329,8 @@ impl AgentSessions for FakeSessions {
         self.state()
             .spawns
             .push((parent.to_owned(), child.to_owned()));
-        Ok(self.admit(child, request))
+        self.reachable()?;
+        self.answer(self.admit(child, request))
     }
 
     async fn create_session(
@@ -299,7 +350,35 @@ impl AgentSessions for FakeSessions {
         session: &str,
         request: &AgentTurnRequest,
     ) -> Result<String, SessionError> {
-        Ok(self.admit(session, request))
+        self.reachable()?;
+        if self.refuse_submissions.load(Ordering::SeqCst) {
+            return Err(SessionError::transient("daemon_unavailable", "not reached"));
+        }
+        self.answer(self.admit(session, request))
+    }
+
+    async fn find_turn(
+        &self,
+        session: &str,
+        idempotency_key: &str,
+        _since: u64,
+    ) -> Result<Option<String>, SessionError> {
+        self.reachable()?;
+        if self
+            .late_admissions
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .state()
+            .turns
+            .get(idempotency_key)
+            .filter(|(admitted_in, _, _)| admitted_in == session)
+            .map(|(_, turn, _)| turn.clone()))
     }
 
     async fn turn_result(
@@ -307,6 +386,7 @@ impl AgentSessions for FakeSessions {
         session: &str,
         turn: &str,
     ) -> Result<Option<TurnResult>, SessionError> {
+        self.reachable()?;
         let state = self.recorded();
         if state.cancelled.iter().any(|(cancelled, cancelled_turn)| {
             cancelled == session && cancelled_turn.as_deref().is_none_or(|t| t == turn)
@@ -314,6 +394,7 @@ impl AgentSessions for FakeSessions {
             return Ok(Some(TurnResult {
                 outcome: TurnEnd::Cancelled,
                 text: None,
+                answer: None,
             }));
         }
         if self.elsewhere.load(Ordering::SeqCst) {
@@ -335,6 +416,7 @@ impl AgentSessions for FakeSessions {
                     message: Some(message),
                 },
                 text: None,
+                answer: None,
             }));
         }
         if !self.finish.load(Ordering::SeqCst)
@@ -347,9 +429,11 @@ impl AgentSessions for FakeSessions {
             .values()
             .find(|(_, admitted, _)| admitted == turn)
             .map_or_default(|(_, _, prompt)| prompt.clone());
+        let text = format!("reviewed: {}", prompt.lines().next().unwrap_or(""));
         Ok(Some(TurnResult {
             outcome: TurnEnd::Completed,
-            text: Some(format!("reviewed: {}", prompt.lines().next().unwrap_or(""))),
+            text: Some(text.clone()),
+            answer: Some(text),
         }))
     }
 
@@ -496,7 +580,17 @@ async fn watch_until(
     run: &RunId,
     done: impl Fn(&RunSnapshot) -> bool,
 ) -> RunSnapshot {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    watch_within(client, run, Duration::from_secs(30), done).await
+}
+
+/// Like [`watch_until`], for at most `limit`.
+async fn watch_within(
+    client: &WorkflowClient,
+    run: &RunId,
+    limit: Duration,
+    done: impl Fn(&RunSnapshot) -> bool,
+) -> RunSnapshot {
+    let deadline = Instant::now() + limit;
     let mut after = None;
     loop {
         assert!(
@@ -1028,9 +1122,95 @@ async fn interrupted_turns_resume_and_failed_turns_fail_by_class() {
     }
 }
 
-/// How the task executing `step` failed.
-fn step_error(snapshot: &RunSnapshot, step: &str) -> bcode_workflow::models::TaskError {
-    let task = snapshot
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passing_problem_is_tried_again_without_a_second_child() {
+    let parent = bcode_session_models::SessionId::new().to_string();
+    // A busy account, then a lost answer to the spawn that did happen.
+    let fixture = Fixture::new();
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    fixture.sessions.fail_next(2, "session_spawn_account_busy");
+    fixture.sessions.lost_answers.store(1, Ordering::SeqCst);
+    let (_host, _run, done) = review_until(&fixture, Some(parent.clone()), REVIEW, |s| {
+        s.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    let state = fixture.sessions.recorded();
+    assert_eq!(state.spawns.len(), 4);
+    assert!(
+        state.spawns.iter().all(|spawn| *spawn == state.spawns[0]),
+        "every try names the same child: {:?}",
+        state.spawns
+    );
+    assert_eq!(state.turns.len(), 1);
+
+    // Neither a submission nor the poll of a running turn ends the step.
+    let fixture = Fixture::new();
+    fixture
+        .sessions
+        .fail_next(1, "session_transport_unavailable");
+    let (host, run, _) = review_until(&fixture, None, REVIEW, |snapshot| {
+        agent_session(snapshot, "review").is_some()
+    })
+    .await;
+    fixture
+        .sessions
+        .fail_next(2, "session_transport_unavailable");
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let done = watch_until(&client(&host), &run, |s| s.summary.status.is_terminal()).await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    let state = fixture.sessions.recorded();
+    assert_eq!((state.created.len(), state.turns.len()), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_after_the_last_retry_keeps_the_child_and_its_turn() {
+    let parent = bcode_session_models::SessionId::new().to_string();
+    let fixture = Fixture::new();
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    // The first attempt tries 13 times; the second loses one more answer.
+    fixture.sessions.lost_answers.store(14, Ordering::SeqCst);
+    let definition = format!("{REVIEW}retry = {{ max_attempts = 2 }}\n");
+    let (host, run, _) = review_until(&fixture, Some(parent), &definition, |snapshot| {
+        agent_session(snapshot, "review").is_some()
+    })
+    .await;
+    // The retries of one attempt wait some 45 seconds in all.
+    let done = watch_within(&client(&host), &run, Duration::from_secs(120), |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    let task = step_task(&done, "review");
+    assert_eq!(task.record.attempt, 1, "the first attempt ran out of tries");
+    let state = fixture.sessions.recorded();
+    assert_eq!(state.spawns.len(), 15);
+    assert!(
+        state.spawns.iter().all(|spawn| *spawn == state.spawns[0]),
+        "every try names the same child: {:?}",
+        state.spawns
+    );
+    assert_eq!(state.turns.len(), 1, "one turn: {:?}", state.turns);
+}
+
+/// The task executing `step`.
+fn step_task<'a>(snapshot: &'a RunSnapshot, step: &str) -> &'a TaskDetail {
+    snapshot
         .tasks
         .iter()
         .find(|task| {
@@ -1039,7 +1219,12 @@ fn step_error(snapshot: &RunSnapshot, step: &str) -> bcode_workflow::models::Tas
                 .as_ref()
                 .is_some_and(|key| key.as_str() == step)
         })
-        .expect("the step's task");
+        .expect("the step's task")
+}
+
+/// How the task executing `step` failed.
+fn step_error(snapshot: &RunSnapshot, step: &str) -> bcode_workflow::models::TaskError {
+    let task = step_task(snapshot, step);
     match task.record.terminal_outcome() {
         Some(
             bcode_workflow::models::TaskOutcome::Failed { error }
@@ -1126,6 +1311,81 @@ async fn fork_and_shared_agents_run_in_a_fork_or_the_calling_session() {
         step_error(&done, "review").code,
         "agent_context_requires_session"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_a_shared_step_early_cancels_exactly_the_turn_it_may_have_started() {
+    let parent = bcode_session_models::SessionId::new().to_string();
+    let timed = format!("{SHARED_REVIEW}timeout = \"1s\"\n");
+    // Whether the submission arrived before its answer was lost, whether the step's time-out ends
+    // it instead of an abort, and how many lookups come before the admission shows.
+    for (admitted, times_out, misses) in [
+        (true, false, 0),
+        (true, true, 0),
+        (true, false, 1),
+        (false, false, 0),
+    ] {
+        let case = format!("admitted: {admitted}, times out: {times_out}, misses: {misses}");
+        let fixture = Fixture::new();
+        fixture.sessions.lost_answers.store(1_000, Ordering::SeqCst);
+        fixture
+            .sessions
+            .refuse_submissions
+            .store(!admitted, Ordering::SeqCst);
+        fixture
+            .sessions
+            .late_admissions
+            .store(misses, Ordering::SeqCst);
+        let definition = if times_out { &timed } else { SHARED_REVIEW };
+        let (host, run, waiting) =
+            review_until(&fixture, Some(parent.clone()), definition, |snapshot| {
+                agent_session(snapshot, "review").is_some()
+            })
+            .await;
+        assert_eq!(agent_session(&waiting, "review"), Some(parent.clone()));
+        // The memo is committed before the submission, so wait for a try to have failed.
+        watch_until(&client(&host), &run, |snapshot| {
+            step_task(snapshot, "review")
+                .record
+                .state
+                .checkpoint()
+                .is_some_and(|checkpoint| checkpoint.get("retry").is_some())
+        })
+        .await;
+        if !times_out {
+            client(&host)
+                .abort(&AbortRequest {
+                    target: AbortTarget::Run { run: run.clone() },
+                    reason: None,
+                })
+                .await
+                .expect("abort");
+        }
+        let done = watch_until(&client(&host), &run, |s| s.summary.status.is_terminal()).await;
+        let expected = if times_out {
+            RunStatus::Failed
+        } else {
+            RunStatus::Aborted
+        };
+        assert_eq!(done.summary.status, expected, "{case}");
+        let state = fixture.sessions.recorded();
+        if admitted {
+            assert_eq!(state.turns.len(), 1, "{case}");
+            assert_eq!(
+                state.cancelled,
+                [(parent.clone(), Some("turn-0".to_owned()))],
+                "{case}"
+            );
+            assert_eq!(state.kept_queues, std::slice::from_ref(&parent), "{case}");
+        } else {
+            assert_eq!(state.turns.len(), 0, "{case}");
+            assert_eq!(
+                state.cancelled,
+                [],
+                "{case}: the running work is not its own"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1873,7 +2133,15 @@ prompt = "Review."
     assert_eq!(preview.tools(), vec!["filesystem.write", "shell.run"]);
     assert!(!preview.dynamic_agents);
     assert!(preview.notes.is_empty(), "{:?}", preview.notes);
-    // Previewing admits nothing.
+    // Previewing admits and stores nothing.
+    let stored = host
+        .engine()
+        .expect("engine")
+        .reader()
+        .latest_definition("pipeline")
+        .await
+        .expect("read");
+    assert_eq!(stored, None);
     let listed = client(&host)
         .list_runs(&bcode_workflow_plugin_models::ListRunsRequest::default())
         .await

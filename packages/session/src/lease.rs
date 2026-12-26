@@ -158,6 +158,14 @@ pub enum SessionLeaseError {
     Unsupported,
 }
 
+impl SessionLeaseError {
+    /// Return whether a lock another holder kept made this fail, so a later try may succeed.
+    #[must_use]
+    pub const fn is_lock_error(&self) -> bool {
+        matches!(self, Self::LockWaitTimeout { .. })
+    }
+}
+
 /// Held compatible access registration for one session.
 #[derive(Debug)]
 pub struct SessionLeaseGuard {
@@ -943,6 +951,7 @@ mod tests {
             matches!(error, SessionLeaseError::LockWaitTimeout { .. }),
             "expected a bounded wait timeout, got {error:?}"
         );
+        assert!(error.is_lock_error());
         assert!(started_at.elapsed() >= LOCK_WAIT_BUDGET);
         let _ = unlock_file(&holder);
     }

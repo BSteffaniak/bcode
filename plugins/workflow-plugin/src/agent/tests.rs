@@ -45,8 +45,9 @@ fn text_output_names_the_session_and_turn() {
         &step(AgentResponse::Text),
         &Value::Null,
         &session(),
-        "t-1",
+        None,
         Some("done".into()),
+        Some("done"),
     )
     .unwrap();
     assert_eq!(
@@ -66,22 +67,34 @@ fn schema_output_is_the_parsed_answer_or_a_terminal_failure() {
         structured_output(&step, None),
         Some((json!({ "type": "object" }), 2))
     );
-    let value = output(
-        &step,
-        &Value::Null,
-        &session(),
-        "t-1",
-        Some(r#"{"ok":true}"#.into()),
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"],
+    });
+    let read = |answer: &str| {
+        output(
+            &step,
+            &Value::Null,
+            &session(),
+            Some(&schema),
+            Some(format!("Let me look at the files first.\n\n{answer}")),
+            Some(answer),
+        )
+    };
+    for answer in [
+        r#"{"ok":true}"#,
+        "```json\n{\"ok\":true}\n```",
+        "Here is the result:\n{\"ok\":true}",
+    ] {
+        assert_eq!(read(answer).unwrap(), json!({ "ok": true }), "{answer}");
+    }
+    assert_eq!(
+        read(r#"{"ok":"yes"}"#).unwrap_err().code,
+        "agent_output_invalid",
+        "a value that does not match the schema is no answer"
     );
-    assert_eq!(value.unwrap(), json!({ "ok": true }));
-    let error = output(
-        &step,
-        &Value::Null,
-        &session(),
-        "t-1",
-        Some("not json".into()),
-    )
-    .unwrap_err();
+    let error = read("not json").unwrap_err();
     assert_eq!(error.code, "agent_output_invalid");
     assert_eq!(error.class, bcode_workflow::models::FailureClass::Terminal);
     assert_eq!(
@@ -109,8 +122,9 @@ fn contribute_fills_one_field_and_keeps_the_rest() {
         &step,
         &json!({ "file": "a.rs", "summary": null }),
         &session(),
-        "t-1",
+        Some(&requested),
         Some(r#"{"summary":"short"}"#.into()),
+        Some(r#"{"summary":"short"}"#),
     )
     .unwrap();
     assert_eq!(value, json!({ "file": "a.rs", "summary": "short" }));
@@ -157,6 +171,14 @@ fn memos_are_read_per_attempt() {
     );
     record.attempt = 1;
     assert_eq!(memoed_session(&record), None);
+    // An attempt that never learned what became of its session hands it on.
+    record.memos.insert("unanswered@0".into(), json!(true));
+    assert_eq!(
+        memoed_session(&record).map(|session| session.session),
+        Some("s-0".into())
+    );
+    record.attempt = 2;
+    assert_eq!(memoed_session(&record), None, "attempt 1 ended on its own");
 }
 
 #[test]
@@ -214,4 +236,107 @@ fn the_blocked_annotation_is_read_only_from_live_agent_checkpoints() {
         ]),
         super::sessions::Activity::WaitingOnPerson(PersonWait::Input)
     );
+}
+
+#[test]
+fn a_refused_spawn_is_passing_or_final_by_its_code() {
+    use bcode_session_models::{SessionSpawnFailure, SessionSpawnResult, SessionSpawnStage};
+
+    let refused = |code: &str| {
+        sessions::spawned_turn(SessionSpawnResult {
+            session: None,
+            admission: None,
+            failure: Some(SessionSpawnFailure {
+                stage: SessionSpawnStage::Admission,
+                code: code.into(),
+                message: "refused".into(),
+            }),
+        })
+        .unwrap_err()
+    };
+    for (code, passing) in [
+        ("session_spawn_account_busy", true),
+        ("session_transport_unavailable", true),
+        ("session_application_stopped", true),
+        ("session_database_locked", true),
+        (bcode_client::DAEMON_STOPPED_CODE, true),
+        ("session_spawn_selection_unavailable", false),
+        ("working_directory_unavailable", false),
+    ] {
+        let error = refused(code);
+        assert_eq!((error.code.as_str(), error.transient), (code, passing));
+    }
+}
+
+#[test]
+fn an_admitted_turn_is_found_by_its_producer_and_key() {
+    use bcode_session_models::{
+        CURRENT_SESSION_EVENT_SCHEMA_VERSION, ClientId, PromptSubmission, SessionEvent,
+        SessionEventKind, SessionId, SubmissionId, SubmissionPlacement, SubmissionTarget,
+        TurnAdmissionMetadata, TurnId, TurnOrigin,
+    };
+
+    let session = SessionId::new();
+    let admission = |producer: &str, key: &str| TurnAdmissionMetadata {
+        origin: Some(TurnOrigin {
+            producer: producer.into(),
+            correlation_id: None,
+            display_label: None,
+        }),
+        idempotency_key: Some(key.into()),
+        ..TurnAdmissionMetadata::default()
+    };
+    let event = |sequence: u64, kind: SessionEventKind| SessionEvent {
+        schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+        sequence,
+        timestamp_ms: sequence,
+        session_id: session,
+        provenance: None,
+        kind,
+    };
+    let queued = |sequence: u64, admission: TurnAdmissionMetadata, steering: bool| {
+        let turn_id = TurnId::from_accepted_event(session, sequence);
+        event(
+            sequence,
+            SessionEventKind::SubmissionAccepted {
+                submission: PromptSubmission {
+                    id: SubmissionId(format!("s-{sequence}")),
+                    client_id: ClientId::new(),
+                    text: "review".into(),
+                    admission,
+                    requested_placement: SubmissionPlacement::FollowUp,
+                    target: if steering {
+                        SubmissionTarget::Steering { turn_id }
+                    } else {
+                        SubmissionTarget::OwnTurn { turn_id }
+                    },
+                    execution_descriptor: None,
+                    redirected_from: None,
+                    steering_refusal: None,
+                },
+            },
+        )
+    };
+    let events = [
+        queued(1, admission("someone.else", "queued"), false),
+        queued(2, admission(sessions::AGENT_PRODUCER, "queued"), true),
+        queued(3, admission(sessions::AGENT_PRODUCER, "queued"), false),
+        event(
+            4,
+            SessionEventKind::UserMessage {
+                client_id: ClientId::new(),
+                text: "review".into(),
+                admission: admission(sessions::AGENT_PRODUCER, "direct"),
+            },
+        ),
+    ];
+    assert_eq!(
+        sessions::admitted_with(&events, "queued"),
+        Some(format!("{session}-3"))
+    );
+    assert_eq!(
+        sessions::admitted_with(&events, "direct"),
+        Some(format!("{session}-4"))
+    );
+    assert_eq!(sessions::admitted_with(&events, "queue"), None);
 }

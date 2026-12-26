@@ -110,6 +110,13 @@ impl fmt::Display for DefinitionRef {
 }
 
 impl SignalKey {
+    /// Whether a signal under this address can be delivered: neither part is empty, and the
+    /// name has no `/`, which separates it from the key.
+    #[must_use]
+    pub fn is_deliverable(&self) -> bool {
+        !self.signal.is_empty() && !self.key.is_empty() && !self.signal.contains('/')
+    }
+
     /// Build a signal key from its parts.
     #[must_use]
     pub fn new(signal: impl Into<String>, key: impl Into<String>) -> Self {

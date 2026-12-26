@@ -120,6 +120,70 @@ async fn exact_cancel_advances_blocked_fifo_without_activating_other_input() {
     state.request_shutdown();
 }
 
+#[tokio::test]
+async fn cancelling_an_exact_turn_takes_it_out_of_the_queue_and_leaves_the_rest() {
+    let sessions = SessionManager::default();
+    let session = sessions
+        .create_session(None, std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+    // Another turn is running, so both inputs wait.
+    let running = pending(&state, session.id, "running", false).await;
+    state
+        .sessions
+        .activate_submission(session.id, running.receipt.submission_id.clone())
+        .await
+        .unwrap();
+    let runtime = live_submission_runtime(&state, session.id).await;
+    *runtime.phase.lock().await = crate::SessionRuntimePhase::PreparingModelRequest;
+    let step = pending(&state, session.id, "step", true).await;
+    let other = pending(&state, session.id, "other", false).await;
+    let cancel = |turn: &str| {
+        crate::session_operations::cancel_turn(
+            &state,
+            session.id,
+            false,
+            ClientId::new(),
+            Some(turn.to_owned()),
+        )
+    };
+    assert!(cancel(&step.submission.target.turn_id().0).await.unwrap());
+    let status_of = |record: &SubmissionRecord| {
+        let id = record.receipt.submission_id.clone();
+        let state = Arc::clone(&state);
+        async move {
+            state
+                .sessions
+                .submission(session.id, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+        }
+    };
+    assert!(matches!(
+        status_of(&step).await,
+        SubmissionStatus::Cancelled { .. }
+    ));
+    assert_eq!(status_of(&other).await, SubmissionStatus::Pending);
+    assert!(matches!(
+        status_of(&running).await,
+        SubmissionStatus::Activated { .. }
+    ));
+    assert!(
+        !crate::submission_recovery::cancel_queued_turn(
+            &state,
+            session.id,
+            &step.submission.target.turn_id().0
+        )
+        .await
+        .unwrap(),
+        "nothing of the turn waits any more"
+    );
+    state.request_shutdown();
+}
+
 #[test]
 fn verified_recipe_reconstructs_original_config_not_daemon_defaults() {
     let directory = tempfile::tempdir().unwrap();

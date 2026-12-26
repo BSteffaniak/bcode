@@ -21,7 +21,7 @@
 //! | 4 | infrastructure error (the host failed, or its feed closed) |
 //!
 //! Other commands exit 0 on success and 3 or 4 on failure by the same rules. A named-event
-//! `signal` exits 0 even when a binding rejects the event.
+//! `signal` exits 3 when bindings listen to the event and every one of them rejects it.
 //!
 //! A request refused through a feed rather than by a call exits 4, not 3: with the
 //! daemon-client host, `inspect` or `watch` of an unknown run does. `bcode workflows` has its

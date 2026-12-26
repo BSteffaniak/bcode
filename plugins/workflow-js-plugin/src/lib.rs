@@ -22,9 +22,10 @@
 //!
 //! Scripts are sandboxed: there is no module loader (so no `import`, and no `std` or `os`
 //! modules), no filesystem, network or process access, no `performance`, `Date.now()`,
-//! argument-less `new Date()` or `Math.random()`. `wf.now()` is the engine clock. The removal of
-//! ambient time is incomplete: the original `Date` constructor, including its `now`, is still
-//! reachable as `Object.getPrototypeOf(Date)`.
+//! argument-less `new Date()` or `Math.random()`. `wf.now()` is the engine clock.
+//!
+//! A value passed to a `wf` call must not hold a promise or a handle that was not awaited: the
+//! call throws `invalid_call`. `wf.map` with an async mapper returns a promise, not a handle.
 
 mod plugin;
 mod quickjs;

@@ -30,8 +30,11 @@ use crate::engine::core::Core;
 use crate::error::{EngineError, Refusal};
 use crate::storage::LeaseOutcome;
 
-/// How long to wait for a stopping trigger; past it, its task is left running.
+/// How long to wait for a stopping trigger; past it, its task is ended.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// How long an ended task may take to be gone.
+const ABORT_GRACE: Duration = Duration::from_secs(1);
 
 /// Restart backoff for failed triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,15 +213,17 @@ impl TriggerState {
     }
 }
 
-async fn stop_handle(handle: TriggerHandle) {
-    let _ = tokio::time::timeout(STOP_GRACE, handle.stop()).await;
+async fn stop_handle(id: &BindingId, handle: TriggerHandle) {
+    if !handle.stop_within(STOP_GRACE, ABORT_GRACE).await {
+        tracing::warn!(binding = %id, "a trigger that does not yield keeps running");
+    }
 }
 
 /// Stop a slot's handle and release its lease.
 async fn retire(core: &Core, id: &BindingId, slot: &mut Slot) -> Result<bool, EngineError> {
     let had_handle = match slot.handle.take() {
         Some(handle) => {
-            stop_handle(handle).await;
+            stop_handle(id, handle).await;
             true
         }
         None => false,
@@ -313,7 +318,7 @@ async fn supervise(
             LeaseOutcome::Refused(_) => {
                 slot.lease = None;
                 if let Some(handle) = slot.handle.take() {
-                    stop_handle(handle).await;
+                    stop_handle(id, handle).await;
                     report.stopped += 1;
                 }
                 slot.health = TriggerHealth::Standby { holder: None };
@@ -437,18 +442,21 @@ async fn start(
     Ok(())
 }
 
-/// Stop every handle and release every lease this engine holds.
+/// Stop every handle, all at once, and release every lease this engine holds.
 pub async fn stop_all(core: &Core) -> Result<(), EngineError> {
     let mut slots = core.triggers.slots.lock().await;
     let taken = std::mem::take(&mut *slots);
-    let mut first_error = None;
-    for (id, mut slot) in taken {
-        if let Err(error) = retire(core, &id, &mut slot).await {
-            first_error.get_or_insert(error);
-        }
-    }
+    let retired = futures::future::join_all(
+        taken
+            .into_iter()
+            .map(|(id, mut slot)| async move { retire(core, &id, &mut slot).await }),
+    )
+    .await;
     drop(slots);
-    first_error.map_or(Ok(()), Err)
+    retired
+        .into_iter()
+        .find_map(Result::err)
+        .map_or(Ok(()), Err)
 }
 
 /// Every registered binding's status.
