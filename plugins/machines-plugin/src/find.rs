@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 /// What the providers answered.
 pub struct Answers<'b, 'a> {
     pub machines: Vec<(&'b Provider<'a>, Machine)>,
-    /// Every provider, also those that failed.
+    /// The providers that were to be asked, also those that failed.
     pub providers: Vec<&'b Provider<'a>>,
     /// Why machines of a provider may be missing here. A provider may be named more than once.
     pub failed: Vec<(&'b Provider<'a>, String)>,
