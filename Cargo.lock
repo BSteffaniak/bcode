@@ -1894,6 +1894,7 @@ dependencies = [
  "bcode_jev_provider_plugin",
  "bcode_loop_plugin",
  "bcode_machines_plugin",
+ "bcode_mcp_plugin",
  "bcode_metrics_plugin",
  "bcode_model",
  "bcode_model_plugin",
@@ -3184,6 +3185,25 @@ dependencies = [
  "bcode_syntax_render",
  "bmux_markdown",
  "bmux_tui",
+]
+
+[[package]]
+name = "bcode_mcp_plugin"
+version = "0.0.1-alpha.1"
+dependencies = [
+ "bcode_config",
+ "bcode_model_provider_runtime",
+ "bcode_plugin_sdk",
+ "bcode_tool",
+ "bmux_plugin_sdk",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
+ "tracing",
 ]
 
 [[package]]

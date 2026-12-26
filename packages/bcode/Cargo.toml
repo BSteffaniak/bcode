@@ -272,6 +272,10 @@ static-bundled-git-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-git-plugin",
 ]
+static-bundled-mcp-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-mcp-plugin",
+]
 static-bundled-github-agents-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-github-agents-plugin",

@@ -1,0 +1,17 @@
+id      = "bcode.mcp"
+name    = "Bcode MCP Plugin"
+version = "0.0.1"
+
+[[services]]
+class        = "tool_execution"
+description  = "Tools of the MCP servers that the user configured"
+interface_id = "tool/v2"
+name         = "MCP Tools"
+
+[concurrency]
+type = "concurrent"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_mcp_plugin.dylib"
+type        = "native"

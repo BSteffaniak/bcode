@@ -21,6 +21,7 @@ members = [
     "plugins/filesystem-plugin/models",
     "plugins/file-references-plugin",
     "plugins/git-plugin",
+    "plugins/mcp-plugin",
     "plugins/code-review-plugin",
     "plugins/eval-plugin",
     "plugins/feedback-plugin",
@@ -353,6 +354,7 @@ bcode_machine_models                    = { version = "0.0.1-alpha.1", default-f
 bcode_machines_plugin                   = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/machines-plugin" }
 bcode_markdown_render                   = { version = "0.0.1-alpha.1", default-features = false, path = "packages/markdown-render" }
 bcode_metrics                           = { version = "0.0.1-alpha.1", default-features = false, path = "packages/metrics" }
+bcode_mcp_plugin                        = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/mcp-plugin" }
 bcode_metrics_plugin                    = { version = "0.0.1-alpha.1", default-features = false, path = "plugins/metrics-plugin" }
 bcode_model                             = { version = "0.0.1-alpha.1", default-features = false, path = "packages/model" }
 bcode_model_catalog                     = { version = "0.0.1-alpha.1", default-features = false, path = "packages/model-catalog" }

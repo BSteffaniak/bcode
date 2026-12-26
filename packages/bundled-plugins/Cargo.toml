@@ -32,6 +32,7 @@ bcode_feedback_plugin                   = { workspace = true, optional = true }
 bcode_file_references_plugin            = { workspace = true, optional = true }
 bcode_filesystem_plugin                 = { workspace = true, optional = true }
 bcode_git_plugin                        = { workspace = true, optional = true }
+bcode_mcp_plugin                        = { workspace = true, optional = true }
 bcode_github_agents_plugin              = { workspace = true, optional = true }
 bcode_github_machines_plugin            = { workspace = true, optional = true }
 bcode_github_review_publisher_plugin    = { workspace = true, optional = true }
@@ -161,6 +162,7 @@ static-bundled-filesystem-plugin = [
     "bcode_filesystem_plugin/tui",
 ]
 static-bundled-git-plugin = ["dep:bcode_git_plugin", "bcode_git_plugin/tui"]
+static-bundled-mcp-plugin = ["dep:bcode_mcp_plugin"]
 static-bundled-github-agents-plugin = ["dep:bcode_github_agents_plugin"]
 static-bundled-github-machines-plugin = ["dep:bcode_github_machines_plugin"]
 static-bundled-github-review-publisher-plugin = [
