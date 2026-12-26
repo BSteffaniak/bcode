@@ -152,9 +152,9 @@ pub struct MigrationReceipt {
     /// Stable ordered target payload digest.
     #[serde(rename = "target_event_digest_sha256")]
     pub target_payload_digest_sha256: String,
-    /// Converted historical event counts by schema/kind.
+    /// Converted historical event counts keyed by `schema:kind`.
     pub converted_events: BTreeMap<String, u64>,
-    /// Retired-known event counts by schema/kind.
+    /// Retired-known event counts keyed by `schema:kind`.
     pub retired_known_events: BTreeMap<String, u64>,
     /// Completion timestamp in Unix milliseconds.
     pub completed_at_ms: u64,
@@ -235,8 +235,9 @@ pub trait MigrationTarget: Send {
 
     /// Return strict current validation facts after finalization.
     ///
-    /// `Ok` does not mean the projections are valid: the caller must check the returned schema
-    /// versions and checkpoints.
+    /// `Ok` does not mean the projections are valid: unless [`StrictValidation::canonical_tail`] is
+    /// `None`, the caller must check the returned schema versions and checkpoints. Empty history
+    /// has none.
     ///
     /// # Errors
     ///
