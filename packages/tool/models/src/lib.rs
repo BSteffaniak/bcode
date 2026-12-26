@@ -49,7 +49,10 @@ pub enum ToolContributionOperation {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolPresentationRetention {
-    /// Keep one bounded current value and checkpoint the latest accepted value at closure.
+    /// Keep one bounded current value after closure.
+    ///
+    /// The daemon stores only the latest [`ToolPresentationIdentity::Primary`] value with the
+    /// result; supplemental values are not replayed.
     #[default]
     RetainLatest,
     /// Keep the value only while the invocation update scope remains open.
@@ -440,7 +443,9 @@ impl ToolContributionEnvelope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolContributionPersistence {
-    /// Publish only to currently attached observers.
+    /// Publish live without storing it for replay.
+    ///
+    /// Observers that attach during the invocation receive the current value.
     Transient,
     /// Preserve the opaque envelope for replay.
     Durable,
@@ -457,6 +462,8 @@ pub struct ToolContributionArtifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     /// Opaque host-readable storage reference.
+    ///
+    /// The daemon rejects live artifacts outside the session artifact root.
     pub storage_uri: String,
     /// Byte prefix committed and safe for bounded range reads.
     pub committed_bytes: u64,
@@ -516,6 +523,9 @@ pub struct ToolExchangeRequest {
     /// Invocation that owns the exchange.
     pub invocation_id: String,
     /// Producer-assigned exchange identifier unique within the invocation.
+    ///
+    /// The daemon also rejects an ID that is pending in another invocation, so derive it from
+    /// `invocation_id`.
     pub exchange_id: String,
     /// Plugin, direct tool, or adapter that owns the payload schema.
     pub producer_id: String,
@@ -553,7 +563,7 @@ impl ToolExchangeRequest {
 pub enum ToolExchangeResolution {
     /// A compatible consumer supplied an opaque response payload.
     Responded { payload: serde_json::Value },
-    /// The owning invocation or turn was cancelled.
+    /// The consumer dismissed the exchange, or the owning invocation or turn was cancelled.
     Cancelled,
     /// The exchange deadline elapsed.
     TimedOut,
