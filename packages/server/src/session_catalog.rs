@@ -1364,6 +1364,11 @@ async fn discover_import_source(
     )
     .await
     .map_err(|error| error.to_string())?;
+    for row in &response.sessions {
+        if row.status == ImportableSessionStatus::Unavailable {
+            tracing::warn!(source_id, "a part of an import source could not be read");
+        }
+    }
     let sessions = response
         .sessions
         .into_iter()
