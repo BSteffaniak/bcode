@@ -35,9 +35,10 @@ pub enum Stage {
 /// Inputs for noninteractive default generation or optional technical focus.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GenerateRequest {
-    /// Stable caller-selected document identity.
+    /// Stable caller-selected document identity: 1–128 ASCII letters, digits, hyphens
+    /// or underscores.
     pub id: String,
-    /// Source identity (independent of document revision).
+    /// Source identity (independent of document revision), under the same rules as `id`.
     pub source_id: String,
     /// Source title, kept as provenance unless acquisition reports one, which takes
     /// precedence; model creates the editorial title.
@@ -104,7 +105,8 @@ pub enum EngineError {
     /// Filesystem operation failed.
     #[error("recap engine I/O failed: {0}")]
     Io(#[from] std::io::Error),
-    /// Cancellation before the commit point.
+    /// Cancellation before the commit point. Cancelling a subprocess or model call is
+    /// reported by that stage's variant instead.
     #[error("recap operation cancelled")]
     Cancelled,
     /// Source/budget configuration or unsafe staging was rejected.
@@ -113,6 +115,9 @@ pub enum EngineError {
 }
 
 /// Application service over injected model execution and recap-owned adapters.
+///
+/// Creating a recap from a source with a description may also fetch supporting images
+/// from Wikimedia Commons; see [`crate::illustrations::enrich`].
 pub struct Engine<'a> {
     /// Actual provider-neutral model implementation, never a fallback summarizer.
     pub executor: &'a dyn ModelExecutor,
@@ -389,14 +394,17 @@ impl Engine<'_> {
 
     /// Generate and persist a new document; no existing document/assets are replaced.
     ///
+    /// This is [`Self::generate_recoverable`] without approval to repeat unresolved calls,
+    /// so it also writes private checkpoints under the store.
+    ///
     /// The atomic document save is the commit point. Once committed, cancellation
     /// does not retroactively report the operation as cancelled. HTML rendering is
     /// validated before commit; `export()` is a separate read-only operation whose
     /// later failure cannot roll back an already committed generation.
     ///
     /// # Errors
-    /// Returns preparation, storage and cancellation errors. On a storage failure,
-    /// an owned asset directory may remain for explicit recovery; it is not a recap.
+    /// Returns checkpoint, preparation, export, storage and cancellation errors. On a storage
+    /// failure, an owned asset directory may remain for explicit recovery; it is not a recap.
     pub async fn generate(
         &self,
         request: &GenerateRequest,
@@ -505,8 +513,16 @@ impl Engine<'_> {
     /// commits under the store's optimistic revision precondition. Candidate HTML
     /// is rendered before commit, so export failure preserves the prior revision.
     ///
+    /// Progress is checkpointed as generation `{id}-r{next revision}`. Until that revision
+    /// commits, calling again requires the same `intent`, options and
+    /// [`ModelExecutor::recovery_identity`], which must not be `None`. Repeating an
+    /// unresolved model call requires [`Self::resume_generation`] with approval.
+    ///
+    /// Refinement currently fails for a recap that holds supporting illustrations.
+    ///
     /// # Errors
-    /// Returns read, cancellation, model, validation, or optimistic save failures.
+    /// Returns read, checkpoint, cancellation, model, validation, export or optimistic save
+    /// failures.
     pub async fn refine(
         &self,
         id: &str,
@@ -528,6 +544,8 @@ impl Engine<'_> {
             .await
     }
     /// Resume a creation or refinement from its saved immutable request.
+    /// `self.options` must equal the saved ones; see
+    /// [`crate::generation::Journal::configuration`].
     /// # Errors
     /// Rejects changed identities, corrupt state, revision conflicts and uncertain calls.
     pub async fn resume_generation(

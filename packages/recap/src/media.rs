@@ -46,11 +46,11 @@ pub struct MediaBudget {
     pub max_clips: usize,
     /// Maximum total selected clip duration.
     pub max_clip_duration_ms: u64,
-    /// Maximum output width (height preserves aspect ratio).
+    /// Maximum output width, from 2 to 3840 (height preserves aspect ratio).
     pub max_width: u32,
-    /// Maximum bytes for all assets.
+    /// Maximum bytes for all assets; must be nonzero.
     pub max_asset_bytes: u64,
-    /// Deadline for each ffmpeg invocation.
+    /// Deadline for each ffmpeg invocation; zero disables it.
     pub operation_timeout: Duration,
 }
 impl Default for MediaBudget {
@@ -236,7 +236,7 @@ fn extraction_args(
 /// Source-aligned visual selections.
 #[derive(Clone, Copy, Debug)]
 pub struct VisualSelection<'a> {
-    /// Source still positions in milliseconds.
+    /// Source still positions in milliseconds; at least one is required.
     pub frame_times_ms: &'a [u64],
     /// Source intervals selected as silent clips.
     pub clips: &'a [TimeRange],
@@ -384,17 +384,17 @@ pub struct VisualCandidate {
 /// Explicit Detailed inspection budgets; Standard media defaults are unchanged.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InspectionBudget {
-    /// Maximum merged candidates, no more than 128.
+    /// Maximum merged candidates, from 2 to 128.
     pub max_candidates: usize,
-    /// Maximum scene observations, no more than 128.
+    /// Maximum scene observations, from 1 to 128.
     pub max_scene_candidates: usize,
-    /// Number of evenly distributed transcript cue positions.
+    /// Number of evenly distributed transcript cue positions, no more than 128.
     pub max_transcript_candidates: usize,
-    /// Number of temporal anchors (at least two for nonempty video).
+    /// Number of temporal anchors, from 2 to 128.
     pub temporal_anchors: usize,
     /// Minimum distance between merged candidates. Targeted positions take priority.
     pub min_spacing_ms: u64,
-    /// Deadline for the scene detector, independent of extraction deadlines.
+    /// Nonzero deadline for the scene detector, independent of extraction deadlines.
     pub scene_timeout: Duration,
 }
 impl Default for InspectionBudget {

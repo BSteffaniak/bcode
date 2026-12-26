@@ -59,7 +59,8 @@ pub struct Status {
     pub executor: Option<String>,
     /// Immutable source/media policy fingerprint.
     pub preparation: String,
-    /// Exact published document revision, once committed.
+    /// Exact published document revision, once committed. `None` does not prove that nothing
+    /// was committed, because saving this marker can fail.
     pub published: Option<u64>,
 }
 

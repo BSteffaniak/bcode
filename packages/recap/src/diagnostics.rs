@@ -286,6 +286,7 @@ pub trait Observer: Send + Sync + std::fmt::Debug {
     fn measure(&self, _measurement: Measurement) {}
 }
 /// Shared bounded in-memory operation collector; no persistence occurs implicitly.
+/// After [`Event::Terminal`], further events and measurements are ignored.
 #[derive(Clone, Debug)]
 pub struct Operation {
     started: Instant,
@@ -483,6 +484,8 @@ fn push_event(report: &mut Report, event: TimedEvent) {
 }
 
 /// Keep configuration-controlled identifiers bounded and terminal-safe. Never use for credentials.
+///
+/// Returns `unavailable` unless `value` is 1–128 ASCII letters, digits, `.`, `_`, `-` or `:`.
 #[must_use]
 pub fn identity(value: &str) -> String {
     if valid_identity(value) {

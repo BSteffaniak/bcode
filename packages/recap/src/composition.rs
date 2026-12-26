@@ -109,6 +109,7 @@ impl Composer<'_> {
     /// `grounded` supplies host-owned metadata, transcript, evidence and assets. For
     /// refinement, it must match the previous revision's complete grounding registry.
     /// Images are actual bytes supplied by acquisition/media, not model-generated art.
+    /// Every image asset in `grounded` must be supplied, and at least one.
     ///
     /// # Errors
     /// Rejects invalid evidence, budgets, fabricated references, missing visual/text

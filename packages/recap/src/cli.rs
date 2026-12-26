@@ -208,7 +208,7 @@ pub struct CreateBudget {
     /// Maximum combined duration of extracted silent clips, in milliseconds.
     #[arg(long, default_value = "24000", value_parser = positive_u64)]
     pub max_clip_duration_ms: u64,
-    /// Maximum width of extracted source media, preserving aspect ratio.
+    /// Maximum width of extracted source media (2 to 3840), preserving aspect ratio.
     #[arg(long, default_value = "960", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_width: u32,
     /// Maximum total extracted media bytes.
@@ -268,7 +268,7 @@ struct Inspect {
 
 #[derive(Debug, Clone, Args)]
 struct Doctor {
-    /// Configured authentication account reference.
+    /// Configured authentication account reference; ignored without --model-config.
     #[arg(long)]
     auth_profile: Option<String>,
     #[command(flatten)]

@@ -39,6 +39,7 @@ impl SourceContext {
     }
 
     /// Extract bounded metadata. No provider-owned or executable metadata is retained.
+    /// Text over its byte limit is dropped, not truncated, as are chapters after the 512th.
     #[must_use]
     pub fn from_metadata(value: &serde_json::Value) -> Self {
         let bounded = |key: &str, max: usize| {

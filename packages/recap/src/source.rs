@@ -203,7 +203,8 @@ async fn download_process(
     .await
 }
 
-/// Check a duration against an explicit operation allowance, without performing I/O.
+/// Check a duration against an explicit operation allowance, both in seconds, without
+/// performing I/O. A zero `limit` means unlimited.
 /// # Errors
 /// Rejects unknown/invalid durations or returns a typed, user-overridable duration limit.
 pub fn check_duration(actual: f64, limit: f64) -> Result<(), SourceError> {

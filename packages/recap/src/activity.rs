@@ -24,6 +24,9 @@ pub trait ActivitySink: Send + Sync + std::fmt::Debug {
     fn emit(&self, activity: Activity);
 }
 /// A bounded view of recent activity; the full durable transcript is not implied.
+///
+/// Each [`Activity::Text`] is cut to its first 2048 bytes. Consecutive text of one call
+/// is merged into one entry that keeps the last 4096 bytes.
 #[derive(Clone, Debug)]
 pub struct Timeline {
     started: Instant,
