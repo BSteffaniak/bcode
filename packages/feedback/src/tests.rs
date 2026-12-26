@@ -3,10 +3,10 @@ use std::collections::BTreeSet;
 use bcode_feedback_models::{
     Actor, ClaimIntakeSessionRequest, Facet, FeedbackId, FeedbackQuery, FeedbackStatus,
     IntakeTurnEnding, LeaseDueTriageRequest, LeaseTriageRequest, LinkFeedbackRequest, LinkKind,
-    MAX_FAILED_TRIAGE_TURNS, MAX_TRIAGE_GENERATIONS, RecordFeedbackRequest, RecordForTriageRequest,
-    SetFeedbackStatusRequest, StartedTriageQuery, Triage, TriageDispatch, TriageDispatchState,
-    TriageFailedRequest, TriageFeedbackRequest, TriageIntent, TriageStartedRequest, TriageState,
-    TriageTurnEndedRequest,
+    ListOrder, MAX_FAILED_TRIAGE_TURNS, MAX_TRIAGE_GENERATIONS, RecordFeedbackRequest,
+    RecordForTriageRequest, SetFeedbackStatusRequest, StartedTriageQuery, Triage, TriageDispatch,
+    TriageDispatchState, TriageFailedRequest, TriageFeedbackRequest, TriageIntent,
+    TriageStartedRequest, TriageState, TriageTurnEndedRequest,
 };
 
 use crate::dispatch::retry_delay_ms;
@@ -196,6 +196,39 @@ fn pages_continue_without_repeating_or_skipping() {
     let mut expected = ids;
     expected.reverse();
     assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_list_says_that_it_goes_on_only_when_it_does() {
+    let (_dir, store) = store();
+    let ids: Vec<FeedbackId> = (0..4)
+        .map(|n| record(&store, "bmux", &format!("item {n}"), Vec::new()))
+        .collect();
+    for order in [
+        ListOrder::Newest,
+        ListOrder::Occurrences,
+        ListOrder::LastSeen,
+    ] {
+        let list = |limit, offset| {
+            let page = store
+                .list(&FeedbackQuery {
+                    limit,
+                    order,
+                    offset,
+                    ..FeedbackQuery::default()
+                })
+                .unwrap();
+            (page.items.len(), page.next_before, page.next_offset)
+        };
+        assert_eq!(list(4, None), (4, None, None), "{order:?}");
+        let more = if order == ListOrder::Newest {
+            (3, Some(ids[1]), None)
+        } else {
+            assert_eq!(list(2, Some(2)), (2, None, None), "{order:?}");
+            (3, None, Some(3))
+        };
+        assert_eq!(list(3, None), more, "{order:?}");
+    }
 }
 
 #[test]

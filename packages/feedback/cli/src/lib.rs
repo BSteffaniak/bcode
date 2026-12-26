@@ -43,9 +43,9 @@ use bcode_feedback_client as feedback;
 use bcode_feedback_models::{
     Actor, ClearRegressionRequest, DetachOccurrenceRequest, Facet, FeedbackId, FeedbackItem,
     FeedbackQuery, FeedbackStatus, GetFeedbackRequest, LinkFeedbackRequest, LinkKind, ListOrder,
-    MergeFeedbackRequest, RecordFeedbackRequest, RecordForTriageRequest, ReportQuery, ReportState,
-    ReporterKind, SetFeedbackStatusRequest, TriageDispatchState, TriageIntent, TriageState,
-    UnmergeFeedbackRequest,
+    MergeFeedbackRequest, RecordFeedbackRequest, RecordForTriageRequest, ReportId, ReportQuery,
+    ReportState, ReporterKind, SetFeedbackStatusRequest, TriageDispatchState, TriageIntent,
+    TriageState, UnmergeFeedbackRequest,
 };
 use bcode_session_models::{SessionId, TurnPermissionMode, TurnToolPolicy};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -89,7 +89,8 @@ pub enum FeedbackCommand {
     /// retrying, or that have no triage request.
     ///
     /// Looks only at the newest 100 agent-resolved, 100 open triaged and 100 open untriaged
-    /// items.
+    /// items, and says when there are more. Also shows what is wrong with the configured limits
+    /// on reports.
     Inbox {
         /// Print JSON.
         #[arg(long)]
@@ -212,8 +213,12 @@ pub enum FeedbackCommand {
         /// Item id, such as fb-12.
         id: FeedbackId,
     },
-    /// Reports from agents and detectors as received, newest first, with how each was settled.
+    /// Reports from agents and detectors as received, newest first, with how each was settled
+    /// and why the intake agent could not decide one yet.
     Reports {
+        /// Show this report in full, such as r-17, instead of a list.
+        #[arg(conflicts_with_all = ["states", "session", "limit"])]
+        id: Option<ReportId>,
         /// Only reports in this state (repeatable).
         #[arg(long = "state", value_enum)]
         states: Vec<ReportStateArg>,
@@ -535,11 +540,11 @@ pub async fn run_with_execution(
         }
         FeedbackCommand::Submit(args) => submit(client, args).await,
         FeedbackCommand::List(args) => {
-            let json = args.json;
+            let (json, order) = (args.json, args.sort.into());
             let page = feedback::list(client, &list_query(args))
                 .await
                 .map_err(text)?;
-            render::page(&page, json)
+            render::page(&page, order, json)
         }
         FeedbackCommand::Show { id, json } => {
             let item = feedback::get(client, &GetFeedbackRequest { id })
@@ -641,6 +646,7 @@ async fn run_report_command(client: &BcodeClient, command: FeedbackCommand) -> R
             render::item(&item, false)
         }
         FeedbackCommand::Reports {
+            id,
             states,
             session,
             limit,
@@ -649,7 +655,7 @@ async fn run_report_command(client: &BcodeClient, command: FeedbackCommand) -> R
             let reports = feedback::reports(
                 client,
                 &ReportQuery {
-                    id: None,
+                    id,
                     states: states.into_iter().map(Into::into).collect(),
                     session_id: session,
                     limit,
@@ -657,7 +663,13 @@ async fn run_report_command(client: &BcodeClient, command: FeedbackCommand) -> R
             )
             .await
             .map_err(text)?;
-            render::reports(&reports, json)
+            match id {
+                Some(id) => {
+                    let report = reports.first().ok_or_else(|| format!("no report {id}"))?;
+                    render::report(report, json)
+                }
+                None => render::reports(&reports, json),
+            }
         }
         FeedbackCommand::Stats { json } => {
             let stats = feedback::stats(client).await.map_err(text)?;
@@ -865,6 +877,32 @@ async fn inbox(client: &BcodeClient, json: bool) -> Result<(), String> {
     )
     .await
     .map_err(text)?;
+    // The items are what the person asked for; problems with the policy are extra.
+    let policy_problems = feedback::stats(client)
+        .await
+        .map_or_else(|_| Vec::new(), |stats| stats.policy_problems);
+    let cut = [
+        (
+            "agent-resolved",
+            "--status agent-resolved",
+            resolved.next_before,
+        ),
+        ("open triaged", "--status open", open.next_before),
+        (
+            "open untriaged",
+            "--status open --pending",
+            untriaged.next_before,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(items, filter, before)| {
+        before.map(|before| render::Cut {
+            items,
+            filter,
+            before,
+        })
+    })
+    .collect::<Vec<_>>();
     let stalled: Vec<FeedbackItem> = untriaged
         .items
         .into_iter()
@@ -876,6 +914,8 @@ async fn inbox(client: &BcodeClient, json: bool) -> Result<(), String> {
             questions: &questions,
             stalled: &stalled,
             ready: &ready,
+            cut: &cut,
+            policy_problems: &policy_problems,
         },
         json,
     )

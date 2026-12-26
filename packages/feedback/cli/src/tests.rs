@@ -1,5 +1,12 @@
-use bcode_feedback_models::FeedbackId;
+use bcode_feedback_models::{
+    FeedbackId, FeedbackItem, FeedbackPage, ListOrder, ReportId, StoredReport, TriageDispatch,
+    TriageDispatchState,
+};
 use clap::Parser as _;
+
+use crate::render::{
+    Cut, Inbox, inbox_json, inbox_text, page_text, report_line, report_text, triage_status,
+};
 
 use crate::{FeedbackCli, FeedbackCommand};
 
@@ -387,11 +394,9 @@ fn only_commands_that_may_start_model_work_need_provider_authentication() {
     }
 }
 
-#[test]
-fn items_filed_from_reports_say_triage_was_not_requested() {
-    use bcode_feedback_models::{Reporter, ReporterKind};
-    let mut item = bcode_feedback_models::FeedbackItem {
-        id: FeedbackId(7),
+fn item(id: u64) -> FeedbackItem {
+    bcode_feedback_models::FeedbackItem {
+        id: FeedbackId(id),
         app: "bcode".into(),
         text: "page_create was not offered".into(),
         facets: Vec::new(),
@@ -407,16 +412,157 @@ fn items_filed_from_reports_say_triage_was_not_requested() {
         overrides: bcode_feedback_models::TriageOverrides::default(),
         answers: Vec::new(),
         history: Vec::new(),
-        reporter: Some(Reporter::new(ReporterKind::Agent)),
+        reporter: None,
         fingerprint: None,
         occurrence_summary: None,
         merged_into: None,
         suspected_regression: false,
         occurrences: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn items_filed_from_reports_say_triage_was_not_requested() {
+    use bcode_feedback_models::{Reporter, ReporterKind};
+    let mut item = item(7);
+    item.reporter = Some(Reporter::new(ReporterKind::Agent));
     let status = crate::render::triage_status(&item);
     assert!(status.starts_with("not requested"), "{status}");
     assert!(status.contains("agent report"), "{status}");
     item.reporter = None;
     assert_eq!(crate::render::triage_status(&item), "not requested");
+}
+
+fn dispatch(state: TriageDispatchState) -> TriageDispatch {
+    TriageDispatch {
+        state,
+        generation: 1,
+        attempts: 1,
+        requested_at_ms: 0,
+        updated_at_ms: 0,
+        next_attempt_at_ms: None,
+        last_error: Some("the intake session is gone".into()),
+        blocked_reason: (state == TriageDispatchState::Blocked)
+            .then(|| "the model refused".to_owned()),
+        session_id: None,
+        turn_id: None,
+    }
+}
+
+#[test]
+fn a_list_in_any_order_says_how_it_continues() {
+    let page = |next_before, next_offset| FeedbackPage {
+        items: vec![item(7)],
+        next_before,
+        next_offset,
+    };
+    let text = page_text(&page(None, Some(25)), ListOrder::Occurrences);
+    assert!(
+        text.ends_with("More: --sort occurrences --offset 25\n"),
+        "{text}"
+    );
+    let text = page_text(&page(None, Some(50)), ListOrder::LastSeen);
+    assert!(
+        text.ends_with("More: --sort last-seen --offset 50\n"),
+        "{text}"
+    );
+    let text = page_text(&page(Some(FeedbackId(7)), None), ListOrder::Newest);
+    assert!(text.ends_with("More: --before fb-7\n"), "{text}");
+    assert!(!page_text(&page(None, None), ListOrder::LastSeen).contains("More"));
+    // The hint is accepted as it is printed.
+    let cli =
+        FeedbackCli::try_parse_from(["feedback", "list", "--sort", "last-seen", "--offset", "50"])
+            .unwrap();
+    assert!(matches!(cli.command, FeedbackCommand::List(args) if args.offset == Some(50)));
+}
+
+#[test]
+fn the_inbox_says_what_it_did_not_look_at() {
+    let cut = [Cut {
+        items: "open untriaged",
+        filter: "--status open --pending",
+        before: FeedbackId(12),
+    }];
+    let problems = ["max_new_per_day has the invalid value 1.5".to_owned()];
+    let inbox = Inbox {
+        resolved: &[],
+        questions: &[],
+        stalled: &[],
+        ready: &[],
+        cut: &cut,
+        policy_problems: &problems,
+    };
+    let text = inbox_text(&inbox);
+    assert!(
+        text.contains("`feedback list --status open --pending --before fb-12`"),
+        "{text}"
+    );
+    assert!(text.contains(&problems[0]), "{text}");
+    assert!(!text.contains("Nothing waiting"), "{text}");
+    let json = inbox_json(&inbox);
+    assert_eq!(json["not_shown"][0]["items"], "open untriaged");
+    assert_eq!(json["policy_problems"][0], problems[0].as_str());
+
+    let empty = Inbox {
+        cut: &[],
+        policy_problems: &[],
+        ..inbox
+    };
+    assert_eq!(inbox_text(&empty), "Nothing waiting on you.\n");
+}
+
+#[test]
+fn failures_show_their_reason_in_lists_and_details() {
+    let mut item = item(7);
+    item.triage_dispatch = Some(dispatch(TriageDispatchState::Blocked));
+    let page = |item: &FeedbackItem| {
+        let page = FeedbackPage {
+            items: vec![item.clone()],
+            next_before: None,
+            next_offset: None,
+        };
+        page_text(&page, ListOrder::Newest)
+    };
+    assert!(page(&item).contains("the model refused"));
+    assert!(triage_status(&item).contains("the model refused"));
+    item.triage_dispatch = Some(dispatch(TriageDispatchState::Queued));
+    assert!(page(&item).contains("the intake session is gone"));
+    assert!(triage_status(&item).contains("the intake session is gone"));
+    item.merged_into = Some(FeedbackId(3));
+    assert!(triage_status(&item).starts_with("paused: merged into fb-3"));
+
+    let mut report: StoredReport = serde_json::from_value(serde_json::json!({
+        "id": 17,
+        "report": {"app": "bcode", "title": "page_list is odd", "what_happened": "It is."},
+        "reporter": {"kind": "agent"},
+        "at_ms": 1,
+        "state": "pending",
+    }))
+    .unwrap();
+    assert!(!report_line(&report).contains("not decided"));
+    report.last_error = Some(format!("the provider\nrefused {}", "x".repeat(500)));
+    let line = report_line(&report);
+    assert!(
+        line.contains("not decided: the provider refused xxx"),
+        "{line}"
+    );
+    assert!(line.lines().count() == 2 && line.len() < 400, "{line}");
+    let detail = report_text(&report);
+    assert!(detail.contains(&"x".repeat(500)), "{detail}");
+    assert!(detail.contains("It is."), "{detail}");
+}
+
+#[test]
+fn one_report_is_shown_by_its_id() {
+    let cli = FeedbackCli::try_parse_from(["feedback", "reports", "r-17"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        FeedbackCommand::Reports {
+            id: Some(ReportId(17)),
+            ..
+        }
+    ));
+    assert!(
+        FeedbackCli::try_parse_from(["feedback", "reports", "r-17", "--state", "held"]).is_err()
+    );
 }

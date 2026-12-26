@@ -24,7 +24,8 @@ impl FeedbackStore {
     /// Replace an item's text, as the person, keeping the previous wording in its history.
     ///
     /// Triage runs again when `retriage` says so, or by default when the item was triaged or
-    /// triage was asked for. An unchanged text changes nothing.
+    /// triage was asked for. An unchanged text changes nothing, unless `retriage` asks for
+    /// triage, which then runs again.
     ///
     /// # Errors
     /// * [`FeedbackStoreError::Invalid`] for empty or oversized text, or a full history.
@@ -37,7 +38,12 @@ impl FeedbackStore {
         request.validate()?;
         let item = self.get(request.id)?;
         if item.text == request.text {
-            return Ok(item);
+            if request.retriage != Some(true) {
+                return Ok(item);
+            }
+            return self.change(&item, now_ms, async |tx| {
+                requeue(tx, item.id, true, "asked to triage again", now_ms).await
+            });
         }
         let retriage = request.retriage.unwrap_or_else(|| triage_was_wanted(&item));
         self.change(&item, now_ms, async |tx| {

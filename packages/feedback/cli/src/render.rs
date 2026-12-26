@@ -3,9 +3,9 @@
 use std::fmt::Write as _;
 
 use bcode_feedback_models::{
-    Actor, FeedbackChange, FeedbackItem, FeedbackPage, FeedbackStats, FeedbackStatus, Occurrence,
-    Reporter, ReporterKind, StoredReport, TriageDispatch, TriageDispatchState, TriageField,
-    TriageState,
+    Actor, FeedbackChange, FeedbackId, FeedbackItem, FeedbackPage, FeedbackStats, FeedbackStatus,
+    ListOrder, Occurrence, Reporter, ReporterKind, StoredReport, TriageDispatch,
+    TriageDispatchState, TriageField, TriageState,
 };
 use serde_json::json;
 
@@ -46,6 +46,11 @@ pub fn triaged(items: &[FeedbackItem], json: bool) -> Result<(), String> {
 pub fn triage_status(item: &FeedbackItem) -> String {
     if item.triage_state == TriageState::Triaged {
         return "triaged".to_owned();
+    }
+    if let (Some(survivor), Some(dispatch)) = (item.merged_into, &item.triage_dispatch)
+        && dispatch.state == TriageDispatchState::Queued
+    {
+        return format!("paused: merged into {survivor}, and queued again if that is undone");
     }
     item.triage_dispatch
         .as_ref()
@@ -114,20 +119,35 @@ fn until(at_ms: u64) -> String {
     }
 }
 
-pub fn page(page: &FeedbackPage, json: bool) -> Result<(), String> {
+pub fn page(page: &FeedbackPage, order: ListOrder, json: bool) -> Result<(), String> {
     if json {
         return print_json(page);
     }
+    print!("{}", page_text(page, order));
+    Ok(())
+}
+
+/// A listed page and, when the list goes on, the options that continue it.
+pub fn page_text(page: &FeedbackPage, order: ListOrder) -> String {
+    let mut out = String::new();
     if page.items.is_empty() {
-        println!("No feedback matches.");
+        out.push_str("No feedback matches.\n");
     }
     for item in &page.items {
-        println!("{}", line(item));
+        let _ = writeln!(out, "{}", line(item));
     }
     if let Some(before) = page.next_before {
-        println!("\nMore: --before {before}");
+        let _ = writeln!(out, "\nMore: --before {before}");
     }
-    Ok(())
+    if let Some(offset) = page.next_offset {
+        let sort = match order {
+            ListOrder::Newest => "newest",
+            ListOrder::Occurrences => "occurrences",
+            ListOrder::LastSeen => "last-seen",
+        };
+        let _ = writeln!(out, "\nMore: --sort {sort} --offset {offset}");
+    }
+    out
 }
 
 /// What waits on the person, by what they can do about it.
@@ -140,77 +160,116 @@ pub struct Inbox<'a> {
     pub stalled: &'a [FeedbackItem],
     /// Open, triaged, and nothing left to ask: ready for an agent.
     pub ready: &'a [FeedbackItem],
+    /// The kinds of items of which only the newest were looked at.
+    pub cut: &'a [Cut],
+    /// What is wrong with the configured report policy.
+    pub policy_problems: &'a [String],
+}
+
+/// Items the inbox did not look at.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Cut {
+    /// Which kind of items.
+    pub items: &'static str,
+    /// The `feedback list` options that select them.
+    pub filter: &'static str,
+    /// The last item looked at.
+    pub before: FeedbackId,
 }
 
 pub fn inbox(inbox: &Inbox<'_>, json: bool) -> Result<(), String> {
-    let Inbox {
-        resolved,
-        questions,
-        stalled,
-        ready,
-    } = *inbox;
     if json {
-        return print_json(&json!({
-            "to_verify": resolved,
-            "open_questions": questions,
-            "triage_attention": stalled,
-            "ready_for_agent": ready,
-        }));
+        return print_json(&inbox_json(inbox));
     }
-    if resolved.is_empty() && questions.is_empty() && stalled.is_empty() && ready.is_empty() {
-        println!("Nothing waiting on you.");
-        return Ok(());
+    print!("{}", inbox_text(inbox));
+    Ok(())
+}
+
+pub fn inbox_json(inbox: &Inbox<'_>) -> serde_json::Value {
+    json!({
+        "to_verify": inbox.resolved,
+        "open_questions": inbox.questions,
+        "triage_attention": inbox.stalled,
+        "ready_for_agent": inbox.ready,
+        "not_shown": inbox.cut,
+        "policy_problems": inbox.policy_problems,
+    })
+}
+
+/// The inbox: a paragraph per part that has something, and what it leaves out.
+pub fn inbox_text(inbox: &Inbox<'_>) -> String {
+    let mut parts = Vec::new();
+    if !inbox.policy_problems.is_empty() {
+        let mut part = String::new();
+        policy_problems(&mut part, inbox.policy_problems);
+        parts.push(part);
     }
-    if !stalled.is_empty() {
-        println!("Not triaged yet; `feedback triage <id>` sends one again:");
-        for item in stalled {
-            println!("  {}", line(item));
-            println!("      triage: {}", triage_status(item));
+    if !inbox.stalled.is_empty() {
+        let mut part = "Not triaged yet; `feedback triage <id>` sends one again:\n".to_owned();
+        for item in inbox.stalled {
+            let _ = writeln!(part, "  {}", heading(item));
+            let _ = writeln!(part, "      triage: {}", triage_status(item));
         }
-        if !resolved.is_empty() || !questions.is_empty() {
-            println!();
-        }
+        parts.push(part);
     }
-    if !resolved.is_empty() {
-        println!("Resolved by an agent; verify with `feedback verify <id>` or reopen:");
-        for item in resolved {
-            println!("  {}", line(item));
+    if !inbox.resolved.is_empty() {
+        let mut part =
+            "Resolved by an agent; verify with `feedback verify <id>` or reopen:\n".to_owned();
+        for item in inbox.resolved {
+            let _ = writeln!(part, "  {}", line(item));
             if let Some(note) = item
                 .status_change
                 .as_ref()
                 .and_then(|change| change.note.as_deref())
             {
-                println!("      {note}");
+                let _ = writeln!(part, "      {note}");
             }
         }
+        parts.push(part);
     }
-    if !questions.is_empty() {
-        if !resolved.is_empty() {
-            println!();
-        }
-        println!(
-            "Questions from triage; `feedback answer <id>` asks each one (or pass `-q N <answer>`):"
-        );
-        for item in questions {
-            println!("  {}", line(item));
+    if !inbox.questions.is_empty() {
+        let mut part = "Questions from triage; `feedback answer <id>` asks each one (or pass \
+                        `-q N <answer>`):\n"
+            .to_owned();
+        for item in inbox.questions {
+            let _ = writeln!(part, "  {}", line(item));
             for (number, question) in item.unanswered_questions().iter().enumerate() {
-                println!("      {}. {question}", number + 1);
+                let _ = writeln!(part, "      {}. {question}", number + 1);
             }
         }
+        parts.push(part);
     }
-    if !ready.is_empty() {
-        if !resolved.is_empty() || !questions.is_empty() || !stalled.is_empty() {
-            println!();
+    if !inbox.ready.is_empty() {
+        let mut part = "Ready for an agent; `feedback fix <id>` starts one (`feedback investigate \
+                        <id>` only looks):\n"
+            .to_owned();
+        for item in inbox.ready {
+            let _ = writeln!(part, "  {}", line(item));
         }
-        println!(
-            "Ready for an agent; `feedback fix <id>` starts one (`feedback investigate <id>` only \
-             looks):"
-        );
-        for item in ready {
-            println!("  {}", line(item));
-        }
+        parts.push(part);
     }
-    Ok(())
+    if parts.is_empty() && inbox.cut.is_empty() {
+        return "Nothing waiting on you.\n".to_owned();
+    }
+    if !inbox.cut.is_empty() {
+        let mut part = "Not everything was looked at; the rest is in:\n".to_owned();
+        for cut in inbox.cut {
+            let _ = writeln!(
+                part,
+                "  older {} items: `feedback list {} --before {}`",
+                cut.items, cut.filter, cut.before
+            );
+        }
+        parts.push(part);
+    }
+    parts.join("\n")
+}
+
+fn policy_problems(out: &mut String, problems: &[String]) {
+    out.push_str("The configured limits on reports have mistakes:\n");
+    for problem in problems {
+        let _ = writeln!(out, "  {problem}");
+    }
 }
 
 pub fn item(item: &FeedbackItem, json: bool) -> Result<(), String> {
@@ -456,29 +515,102 @@ pub fn reports(reports: &[StoredReport], json: bool) -> Result<(), String> {
         return Ok(());
     }
     for report in reports {
-        let outcome = match (report.item, report.decided_by) {
-            (Some(item), Some(by)) => {
-                format!("{} {item} by {}", report.state.as_str(), by.as_str())
-            }
-            (Some(item), None) => format!("{} {item}", report.state.as_str()),
-            _ => report.state.as_str().to_owned(),
-        };
-        let mut line = format!(
-            "{:<6} {}  {:<30} {}",
-            report.id.to_string(),
-            timestamp(report.at_ms),
-            outcome,
-            report.report.title
-        );
-        if let Some(fingerprint) = &report.fingerprint {
-            let _ = write!(line, "  [{fingerprint}]");
-        }
-        if let Some(reason) = &report.held_reason {
-            let _ = write!(line, "  ({reason})");
-        }
-        println!("{line}");
+        println!("{}", report_line(report));
     }
     Ok(())
+}
+
+/// How a report was settled, or where it waits.
+fn report_outcome(report: &StoredReport) -> String {
+    match (report.item, report.decided_by) {
+        (Some(item), Some(by)) => format!("{} {item} by {}", report.state.as_str(), by.as_str()),
+        (Some(item), None) => format!("{} {item}", report.state.as_str()),
+        _ => report.state.as_str().to_owned(),
+    }
+}
+
+pub fn report_line(report: &StoredReport) -> String {
+    let mut line = format!(
+        "{:<6} {}  {:<30} {}",
+        report.id.to_string(),
+        timestamp(report.at_ms),
+        report_outcome(report),
+        report.report.title
+    );
+    if let Some(fingerprint) = &report.fingerprint {
+        let _ = write!(line, "  [{fingerprint}]");
+    }
+    if let Some(reason) = &report.held_reason {
+        let _ = write!(line, "  ({reason})");
+    }
+    if let Some(error) = &report.last_error {
+        let _ = write!(line, "\n       not decided: {}", short(error));
+    }
+    line
+}
+
+/// One report in full.
+pub fn report(report: &StoredReport, json: bool) -> Result<(), String> {
+    if json {
+        return print_json(report);
+    }
+    print!("{}", report_text(report));
+    Ok(())
+}
+
+pub fn report_text(report: &StoredReport) -> String {
+    let mut out = format!(
+        "{}  {}  {}\n{}\n",
+        report.id,
+        report.report.app,
+        report_outcome(report),
+        report.report.title
+    );
+    let _ = writeln!(
+        out,
+        "Reported {} by {}",
+        timestamp(report.at_ms),
+        reporter_label(&report.reporter)
+    );
+    if let Some(fingerprint) = &report.fingerprint {
+        let _ = writeln!(out, "Fingerprint: {fingerprint}");
+    }
+    if let Some(reason) = &report.held_reason {
+        let _ = writeln!(out, "Held: {reason}");
+    }
+    if let Some(error) = &report.last_error {
+        let _ = writeln!(out, "Last failure of the intake agent: {error}");
+    }
+    if !report.signals.is_empty() {
+        let _ = writeln!(out, "Signals: {}", report.signals.join(", "));
+    }
+    for (label, value) in [
+        ("What happened", Some(&report.report.what_happened)),
+        ("Expected", report.report.expected.as_ref()),
+        ("Impact", report.report.impact.as_ref()),
+        ("Evidence", report.report.evidence.as_ref()),
+        ("Area", report.report.area.as_ref()),
+    ] {
+        if let Some(value) = value {
+            let _ = writeln!(out, "\n{label}:\n{value}");
+        }
+    }
+    out
+}
+
+/// Most characters of a reason in a list.
+const SHORT_REASON_CHARS: usize = 160;
+
+/// `reason` on one line, cut for a list.
+fn short(reason: &str) -> String {
+    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= SHORT_REASON_CHARS {
+        return line;
+    }
+    line.chars()
+        .take(SHORT_REASON_CHARS - 1)
+        .chain(['…'])
+        .collect()
 }
 
 /// `part` of `whole` in thousandths, rounded down.
@@ -490,6 +622,11 @@ const fn per_thousand(part: u64, whole: u64) -> u64 {
 pub fn stats(stats: &FeedbackStats, json: bool) -> Result<(), String> {
     if json {
         return print_json(stats);
+    }
+    if !stats.policy_problems.is_empty() {
+        let mut problems = String::new();
+        policy_problems(&mut problems, &stats.policy_problems);
+        println!("{problems}");
     }
     let decided = stats.filter_attached + stats.filter_filed + stats.llm_decided + stats.manual;
     let share = |count: u64| {
@@ -821,9 +958,23 @@ pub fn timestamp(at_ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}Z")
 }
 
+/// An item in a list, with why its triage is stuck.
 fn line(item: &FeedbackItem) -> String {
+    let mut line = heading(item);
+    if let Some(reason) = triage_failure(item) {
+        let _ = write!(line, "\n        {}", short(reason));
+    }
+    line
+}
+
+fn heading(item: &FeedbackItem) -> String {
     let pending = match (item.triage_state, item.triage_dispatch.as_ref()) {
         (TriageState::Triaged, _) => "",
+        (TriageState::Pending, Some(dispatch))
+            if item.merged_into.is_some() && dispatch.state == TriageDispatchState::Queued =>
+        {
+            " (triage paused)"
+        }
         (TriageState::Pending, Some(dispatch))
             if item
                 .history
@@ -871,6 +1022,19 @@ fn line(item: &FeedbackItem) -> String {
         item.app,
         item.headline()
     )
+}
+
+/// Why an untriaged item's triage is blocked or being retried, for lists.
+fn triage_failure(item: &FeedbackItem) -> Option<&str> {
+    let dispatch = item
+        .triage_dispatch
+        .as_ref()
+        .filter(|_| item.triage_state == TriageState::Pending)?;
+    match dispatch.state {
+        TriageDispatchState::Blocked => dispatch.blocked_reason.as_deref(),
+        TriageDispatchState::Queued => dispatch.last_error.as_deref(),
+        _ => None,
+    }
 }
 
 const fn status(status: FeedbackStatus) -> &'static str {

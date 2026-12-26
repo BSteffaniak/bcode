@@ -33,7 +33,7 @@ fn triage(store: &FeedbackStore, id: FeedbackId, title: &str, questions: &[&str]
 }
 
 /// An item that was submitted for triage and triaged.
-fn triaged(store: &FeedbackStore, questions: &[&str]) -> FeedbackId {
+pub(super) fn triaged(store: &FeedbackStore, questions: &[&str]) -> FeedbackId {
     let id = submit(store, "the sidebar flickers", requested(), 1_000);
     store.lease_due_triage(&due("a", false), 1_000).unwrap();
     store
@@ -43,7 +43,7 @@ fn triaged(store: &FeedbackStore, questions: &[&str]) -> FeedbackId {
     id
 }
 
-fn edit(id: FeedbackId, text: &str, retriage: Option<bool>) -> EditFeedbackRequest {
+pub(super) fn edit(id: FeedbackId, text: &str, retriage: Option<bool>) -> EditFeedbackRequest {
     EditFeedbackRequest {
         id,
         text: text.into(),

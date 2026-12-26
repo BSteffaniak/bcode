@@ -8,6 +8,7 @@ use bcode_feedback_models::{
     ReportState, TriageDispatchState,
 };
 
+use super::editing::{edit, triaged};
 use super::reports::{POLICY, confusing, filed, lease, report, request};
 use super::{dispatch, due, ended, failed, record, requested, started, store, submit};
 use crate::FeedbackStore;
@@ -251,6 +252,23 @@ fn text_that_starts_with_blank_lines_still_has_a_headline() {
         Vec::new(),
     );
     assert_eq!(store.get(id).unwrap().headline(), "the sidebar flickers");
+}
+
+#[test]
+fn asking_for_triage_again_works_without_changing_the_text() {
+    let (_dir, store) = store();
+    let id = triaged(&store, &[]);
+    let same = store.get(id).unwrap().text;
+    store.edit(&edit(id, &same, None), 3_000).unwrap();
+    assert_eq!(
+        store.lease_due_triage(&due("a", false), 3_000).unwrap(),
+        Vec::new()
+    );
+    let item = store.edit(&edit(id, &same, Some(true)), 4_000).unwrap();
+    assert_eq!(item.text, same);
+    let leased = store.lease_due_triage(&due("a", false), 4_000).unwrap();
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0].item.id, id);
 }
 
 #[test]

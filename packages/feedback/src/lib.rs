@@ -224,7 +224,7 @@ impl FeedbackStore {
     ///
     /// A call scans a bounded number of rows. Newest first, when the scan budget runs out before
     /// `limit` matches are found, the page holds fewer items and `next_before` continues the
-    /// scan. In other orders only the first 5000 rows are considered, and `next_offset` pages
+    /// scan. A page that ends the list has no cursor. In other orders only the first 5000 rows are considered, and `next_offset` pages
     /// through the matches among them.
     ///
     /// # Errors
@@ -262,11 +262,12 @@ impl FeedbackStore {
                 cursor = items.last().map(|item| item.id);
                 for item in items {
                     if matches(&item, query, needle.as_deref()) {
-                        page.items.push(item);
+                        // Only another match says that the list goes on.
                         if page.items.len() == query.limit {
                             page.next_before = page.items.last().map(|item| item.id);
                             return Ok(page);
                         }
+                        page.items.push(item);
                     }
                 }
                 if exhausted {
@@ -312,14 +313,13 @@ impl FeedbackStore {
                     if !matches(&item, query, needle.as_deref()) {
                         continue;
                     }
-                    matched += 1;
-                    if matched <= skip {
-                        continue;
-                    }
-                    page.items.push(item);
                     if page.items.len() == query.limit {
                         page.next_offset = Some(matched);
                         return Ok(page);
+                    }
+                    matched += 1;
+                    if matched > skip {
+                        page.items.push(item);
                     }
                 }
             }

@@ -25,7 +25,7 @@ pub struct EditArgs {
     /// Triage again after the edit (the default when the item was triaged or triage was asked
     /// for).
     ///
-    /// An unchanged text changes nothing, even with this.
+    /// With this, triage runs again even when the text is unchanged.
     #[arg(long, conflicts_with = "no_retriage")]
     pub retriage: bool,
     /// Keep the current triage.
@@ -215,7 +215,7 @@ pub async fn edit(client: &BcodeClient, args: EditArgs) -> Result<(), String> {
                 .await
                 .map_err(text)?;
             let edited = in_editor(&current.text)?;
-            if edited.trim() == current.text.trim() {
+            if edited.trim() == current.text.trim() && !args.retriage {
                 println!("{}: no change", args.id);
                 return Ok(());
             }
