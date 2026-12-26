@@ -19,6 +19,9 @@ pub struct OpenAiUsage {
     prompt_tokens_details: Option<OpenAiInputTokenDetails>,
     #[serde(default)]
     completion_tokens_details: Option<OpenAiCompletionTokenDetails>,
+    /// Reasoning count beside the totals, where some compatible servers report it.
+    #[serde(default)]
+    reasoning_tokens: Option<u32>,
     /// Responses inclusive input count.
     #[serde(default)]
     pub input_tokens: Option<u32>,
@@ -109,7 +112,8 @@ pub fn normalize_usage(usage: OpenAiUsage, context: OpenAiUsageContext) -> Token
                 .output_tokens_details
                 .as_ref()
                 .and_then(|details| details.reasoning_tokens)
-        });
+        })
+        .or(usage.reasoning_tokens);
     let input_audio_tokens = usage
         .prompt_tokens_details
         .as_ref()
@@ -305,4 +309,33 @@ fn openai_modality_usage_details(
         }
     }
     details
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_tokens_count_wherever_compatible_servers_report_them() {
+        let reasoning = |usage: serde_json::Value| {
+            let usage = serde_json::from_value::<OpenAiUsage>(usage).expect("usage decodes");
+            normalize_usage(usage, OpenAiUsageContext::default()).reasoning_tokens
+        };
+        // DeepSeek, OpenRouter
+        assert_eq!(
+            reasoning(serde_json::json!({
+                "prompt_tokens": 1, "completion_tokens": 9,
+                "completion_tokens_details": {"reasoning_tokens": 7},
+            })),
+            Some(7)
+        );
+        // SGLang
+        assert_eq!(
+            reasoning(serde_json::json!({
+                "prompt_tokens": 1, "completion_tokens": 9, "reasoning_tokens": 5,
+                "prompt_tokens_details": null,
+            })),
+            Some(5)
+        );
+    }
 }
