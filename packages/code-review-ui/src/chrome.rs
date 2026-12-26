@@ -92,7 +92,9 @@ pub enum HeaderPart {
 }
 
 /// Header parts in the order they are dropped when the row is too narrow (first dropped
-/// first). With more than two sources a `+N` chip takes the second chip's place, and is dropped
+/// first).
+///
+/// With more than two sources a `+N` chip takes the second chip's place, and is dropped
 /// where that chip would be; the title is never dropped.
 pub const HEADER_ELISION_ORDER: [HeaderPart; 11] = [
     HeaderPart::Publish,
