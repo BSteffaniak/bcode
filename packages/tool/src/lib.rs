@@ -355,9 +355,9 @@ impl UnresolvedToolReference {
 pub enum ResolvedToolSelector {
     /// Exact model-callable tool name.
     ToolName { name: String },
-    /// Policy alias declared by exactly one tool provider.
+    /// Policy alias declared by exactly one tool.
     Alias { alias: String },
-    /// Compatibility alias declared by exactly one tool provider.
+    /// Compatibility alias declared by exactly one tool.
     CompatibilityAlias { ecosystem: String, name: String },
     /// Permission category.
     PermissionCategory { category: String },

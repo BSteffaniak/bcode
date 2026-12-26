@@ -41,7 +41,9 @@ pub const TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA: &str = "bcode.tool.service-rout
 pub const TOOL_WORKSPACE_CONTEXT_SCHEMA: &str = "bcode.workspace-context";
 /// Current workspace host-context schema version.
 pub const TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION: u32 = 1;
-/// Host-context schema containing an optional host-managed invocation artifact root.
+/// Host-context schema containing an optional host-managed artifact root.
+///
+/// Invocations share the root, so files in it need names unique to the invocation.
 pub const TOOL_ARTIFACT_CONTEXT_SCHEMA: &str = "bcode.artifact-context";
 /// Current artifact host-context schema version.
 pub const TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION: u32 = 1;
