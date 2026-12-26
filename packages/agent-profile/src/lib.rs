@@ -119,6 +119,9 @@ pub struct ToolPolicyIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicyPreparation {
     /// Whether this invocation requires explicit permission absent a stronger policy decision.
+    ///
+    /// The default agents plugin allows `Read` and `ReadOnly` operations that no rule restricts
+    /// even when this is set.
     pub requires_permission: bool,
     /// Owner-declared policy identity.
     pub identity: ToolPolicyIdentity,
@@ -336,7 +339,10 @@ pub struct EvaluateToolCallRequest {
     /// Whether the tool owner requires explicit permission absent a stronger decision.
     pub requires_permission: bool,
     /// Whether a connected client application offers this tool in the session through a claim.
-    /// The claim exposes the tool; it grants no permission.
+    ///
+    /// The claim exposes the tool and adds no permission rule. The default agents plugin does not
+    /// ask about a claimed mutating call without `requires_permission`, though: it expects the
+    /// application to confirm the call.
     pub claimed: bool,
     /// Exact pinned policy/profile identity for unattended execution. Providers must evaluate the
     /// supplied normalized operation against this identity rather than ambient later policy.
