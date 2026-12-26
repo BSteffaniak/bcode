@@ -78,7 +78,8 @@ pub struct GroupingInput<'a> {
 /// How a position relates to the group containing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GroupRole {
-    /// The first member; renderers attach the group header to it.
+    /// The first member; the group header goes before [`UnitGroup::start`],
+    /// which may be earlier.
     Leader,
     /// A later member.
     Member,

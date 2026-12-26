@@ -389,8 +389,9 @@ impl CompiledPolicy {
 
     /// Whether any rule conditions on turn recency.
     ///
-    /// Renderers use this to re-resolve units when a new turn begins only when
-    /// the policy can observe it.
+    /// Renderers use this to re-resolve units whose `turn` fact changed only
+    /// when the policy can observe it. Conditions on `last_in_turn`, which a
+    /// new turn can also change, are not reported.
     #[must_use]
     pub fn uses_turn_facts(&self) -> bool {
         self.rules
