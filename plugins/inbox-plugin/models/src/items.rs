@@ -13,7 +13,8 @@ use crate::{
     AttentionSource, WorkflowContext, permission_item_id, question_item_id,
 };
 
-/// Longest one-line summary, in characters. A content preview limit; renderers clip to cells.
+/// Most characters [`clip_summary`] keeps, not counting the ellipsis it adds when it cuts. A
+/// content preview limit; renderers clip to cells.
 pub const MAX_SUMMARY_CHARS: usize = 160;
 
 /// Argument fields that best describe a tool call, in preference order.
@@ -238,7 +239,8 @@ fn workflow_lines(workflow: Option<&WorkflowContext>) -> Vec<String> {
     lines
 }
 
-/// A short description of tool arguments: the most telling string field, else compact JSON.
+/// A short description of tool arguments: the most telling string field, else compact JSON
+/// (nothing for an empty object).
 fn argument_brief(arguments: &Value) -> String {
     if let Value::Object(fields) = arguments {
         for name in SALIENT_ARGUMENTS {
@@ -279,13 +281,14 @@ fn question_text(payload: &Value) -> Option<String> {
     })
 }
 
-/// `text` on one line: whitespace runs (including newlines) become single spaces.
+/// `text` on one line: whitespace runs (including newlines) become single spaces, and leading
+/// and trailing whitespace is dropped.
 #[must_use]
 pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `text` limited to [`MAX_SUMMARY_CHARS`] characters, marked with an ellipsis when cut.
+/// `text` cut after [`MAX_SUMMARY_CHARS`] characters, with an ellipsis appended when cut.
 #[must_use]
 pub fn clip_summary(text: &str) -> String {
     let mut chars = text.char_indices();

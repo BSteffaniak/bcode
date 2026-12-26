@@ -207,7 +207,8 @@ pub struct AttentionItem {
     /// Why it is related to the viewing session, for [`AttentionGroup::Mine`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation: Option<AttentionRelation>,
-    /// The session the request comes from, when one does.
+    /// The session the request comes from, when one does. For a workflow gate, the session that
+    /// started the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
     /// That session's display title, when known.
@@ -296,7 +297,8 @@ pub struct InboxSnapshot {
     /// The items, in inbox order.
     pub items: Vec<AttentionItem>,
     /// Sources that could not be read completely, such as workflows when the workflow plugin is
-    /// disabled. The items listed are still everything the other sources reported.
+    /// disabled, and read limits that left out workflow runs or session names and relations. The
+    /// items listed are still everything the other sources reported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
 }
