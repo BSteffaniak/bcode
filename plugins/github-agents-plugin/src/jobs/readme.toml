@@ -11,9 +11,17 @@ settings, defaults, paths, links, examples and what is said to work or not. Then
 wrong, remove what no longer exists, and add what someone needs to use it and cannot find there.
 
 Before you keep a change, name to yourself what a reader of the old text would do wrong or could not do.
-If there is nothing, undo it. A summary that is true need not list every case, and details that no user
-notices do not belong there. Documentation must not make a defect of the code look intended: report the
-defect instead.
+If there is nothing, undo it. Hold text that you only add to more than text that you correct: somebody
+who follows the README would get stuck, lose something or spend money without it. In particular these
+are no reasons to add:
+
+* One more limit, special case or option that is true. There is always another one, and each makes the
+  rest harder to find. A summary that is true need not list every case, and what `--help`, an error
+  message or a linked document says need not be repeated.
+* A defect of the code, such as something that "currently fails". Report it instead, so that it gets
+  fixed: the note would outlive the defect. Do not make it look intended either. Correct a text that
+  promises what the defect prevents only where a reader would lose work or money by trusting it.
+* A few lines of a README that is short on purpose, for a package that nobody uses by itself.
 
 Leave alone what is correct. Do not rephrase, reorder or restyle it, and do not add badges, lists of
 features or praise. A README that is right needs no change, which is a good and common result, but only
