@@ -384,8 +384,8 @@ fn not_registered(failure: RegisterError) -> ServiceFailure {
     }
 }
 
-/// What the agents of the catalog entry a start would run will likely ask about. Pins the
-/// entry's definition in the store, as a start does.
+/// What the agents of the catalog entry a start would run will likely ask about. Stores
+/// nothing.
 async fn preview_approvals(
     hosted: &Hosted,
     request: PreviewApprovalsRequest,
