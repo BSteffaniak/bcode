@@ -5690,7 +5690,7 @@ pub enum BcodeMode {
 pub struct DiscoveredPluginTool {
     /// Plugin that owns and executes the tool.
     pub plugin_id: String,
-    /// Complete plugin-provided tool definition and metadata.
+    /// Complete plugin-provided tool definition.
     pub definition: ToolDefinition,
 }
 
@@ -6387,8 +6387,7 @@ impl Bcode {
 
     /// Discover tools from every manifest-declared embedded tool service.
     ///
-    /// Tool definitions, policy metadata, side-effect classification, permission requirements,
-    /// and UI metadata come directly from the owning plugin. Plugins without a declared
+    /// Tool definitions come directly from the owning plugin. Plugins without a declared
     /// `tool/v2` service are not queried.
     ///
     /// # Errors
@@ -8977,8 +8976,8 @@ impl Agent {
     ///
     /// # Cancellation safety
     ///
-    /// Dropping this future while the provider is active does not currently run the provider's
-    /// cancel/finish lifecycle, even when response caching is disabled. For cancellation, use
+    /// Dropping this future while the provider is active requests cancellation of its turn, but does
+    /// not wait for provider cleanup. To wait for it, use
     /// [`Self::generate_text_with_provider_and_cancellation`], cancel its token, and continue
     /// awaiting its terminal result instead of dropping the future.
     ///
@@ -9023,9 +9022,9 @@ impl Agent {
     ///
     /// # Cancellation safety
     ///
-    /// Cancel the supplied token and continue awaiting the terminal result to run provider
-    /// cleanup. Dropping this future while the provider is active does not currently invoke
-    /// its cancel/finish lifecycle. Cache reservation cleanup is separate and does not establish
+    /// Cancel the supplied token and continue awaiting the terminal result to give the provider a
+    /// bounded time for cleanup. Dropping this future while the provider is active requests
+    /// cancellation without waiting. Cache reservation cleanup is separate and does not establish
     /// provider cleanup. Independently spawned provider work remains the provider's responsibility.
     ///
     /// # Errors
@@ -11367,7 +11366,7 @@ pub enum GenerationStep {
     },
     /// Final completed response summary.
     FinalResponse {
-        /// Final accumulated assistant text.
+        /// Assistant text of the last provider round.
         text: String,
         /// Provider-reported stop reason.
         stop_reason: Option<StopReason>,
@@ -11381,7 +11380,9 @@ pub enum GenerationStep {
 /// Response from text generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerateTextResponse {
-    /// Generated assistant text.
+    /// Assistant text of the last provider round.
+    ///
+    /// Text of earlier rounds is in `steps`.
     pub text: String,
     /// Ordered normalized model/tool/final steps.
     pub steps: Vec<GenerationStep>,
