@@ -101,10 +101,10 @@ enum Operation {
         /// Credential Git uses for GitHub.
         #[arg(long)]
         github: Option<String>,
-        /// Claude Code's settings directory [default: ~/.claude].
+        /// Claude Code's settings directory [default: $CLAUDE_CONFIG_DIR, else ~/.claude].
         #[arg(long, env = "CLAUDE_CONFIG_DIR", hide_env = true)]
         claude_home: Option<PathBuf>,
-        /// Codex's settings directory [default: ~/.codex].
+        /// Codex's settings directory [default: $CODEX_HOME, else ~/.codex].
         #[arg(long, env = "CODEX_HOME", hide_env = true)]
         codex_home: Option<PathBuf>,
     },

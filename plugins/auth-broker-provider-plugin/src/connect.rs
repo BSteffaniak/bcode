@@ -1,7 +1,8 @@
 //! Points the coding tools installed on this device at the broker, through their own settings.
 //!
 //! The tools then work the same whether Bcode or the user starts them. The settings name the
-//! broker and a command that prints a short-lived token; they hold no credential.
+//! broker and a command that prints a short-lived token; they hold no credential. The command's
+//! `program` and `device_file` are written as given, so pass absolute paths.
 use crate::{Failure, device::Device};
 use serde_json::{Value, json};
 use std::{

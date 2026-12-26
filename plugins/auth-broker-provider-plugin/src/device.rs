@@ -53,7 +53,9 @@ struct Token {
 #[derive(Serialize, Deserialize)]
 pub struct Used {
     pub requests: u64,
+    /// Without `cached_input`.
     pub input: u64,
+    /// Input tokens read from a cache.
     pub cached_input: u64,
     pub output: u64,
 }
@@ -69,9 +71,10 @@ pub struct Registration {
     pub public_key: String,
     /// Credentials it may use.
     pub credentials: BTreeSet<String>,
-    /// Absolute UNIX-seconds end of its access.
+    /// Absolute UNIX-seconds end of its access; `None` for no end.
     pub expires_at: Option<u64>,
-    /// Input and output tokens it may use in one UTC day, without cached input.
+    /// Input and output tokens it may use in one UTC day, without cached input; `None` for no
+    /// limit.
     pub daily_tokens: Option<u64>,
 }
 
@@ -113,7 +116,7 @@ impl Device {
     /// Create the identity in a new private file. An existing file is never replaced.
     ///
     /// # Errors
-    /// * The broker URL or name is invalid
+    /// * The broker URL is not an HTTPS origin (or HTTP on `127.0.0.1`), or the name is invalid
     /// * The file exists or cannot be written
     /// * The system's random source fails
     pub fn create(file: &Path, broker_url: &str, name: &str) -> Result<Self, Failure> {
@@ -142,7 +145,7 @@ impl Device {
     /// Read the identity from its private file.
     ///
     /// # Errors
-    /// * The file is missing, damaged, or readable by other users
+    /// * The file is missing, a symbolic link, damaged, or readable by other users
     pub fn open(file: &Path) -> Result<Self, Failure> {
         let options = bcode_confined_fs::OpenOptions::new().read(true);
         let input = bcode_confined_fs::open_file_path(file, options)
@@ -272,7 +275,8 @@ impl Device {
         self.administer(Method::PUT, &path, None).await.map(drop)
     }
 
-    /// What every machine used, by day, machine, credential and model.
+    /// What every machine used, by day, machine, credential and model. The broker keeps the latest
+    /// 62 days that had any use.
     ///
     /// # Errors
     /// * The broker is unreachable, or this device is not an owner
@@ -317,7 +321,7 @@ impl Device {
             .map_err(|_| "broker_response_invalid")
     }
 
-    /// Register a machine, or replace its registration.
+    /// Register a machine, or replace its registration, which ends its current tokens.
     ///
     /// # Errors
     /// * The name or registration is invalid, or names a credential the broker does not offer
