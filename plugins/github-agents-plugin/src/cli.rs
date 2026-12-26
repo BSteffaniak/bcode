@@ -107,7 +107,21 @@ enum Operation {
         /// What `verify` found: `passed` or `failed`.
         #[arg(long)]
         verified: Option<String>,
+        /// What `plan` gave the runners, to notice the parts of those that ended early.
+        #[arg(long)]
+        planned: Option<String>,
+        /// Whether a user picked the parts, so that the next run does not take the others as done.
+        #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
+        picked: bool,
     },
+}
+
+/// What `finish` is told of the run.
+struct Run<'run> {
+    reports: &'run Path,
+    verified: Option<&'run str>,
+    planned: Option<&'run str>,
+    picked: bool,
 }
 
 /// The command contribution for statically linked hosts.
@@ -180,7 +194,7 @@ fn execute(command: Operation) -> Result<(), String> {
         Operation::Verify { job: name, reports } => {
             let job = Job::load(&root, &name)?;
             let mut reports = finish::reports(&reports)?;
-            let commits = finish::commit(&root, &name, &job, &mut reports)?;
+            let commits = finish::commit(&root, &name, &job, &mut reports, false)?;
             let Some(command) = job.verify.as_ref().filter(|_| commits > 0) else {
                 return Ok(());
             };
@@ -198,13 +212,19 @@ fn execute(command: Operation) -> Result<(), String> {
             repository,
             branch,
             verified,
+            planned,
+            picked,
         } => finish_run(
             &root,
             &name,
-            &reports,
             &repository,
             &branch,
-            verified.as_deref(),
+            &Run {
+                reports: &reports,
+                verified: verified.as_deref(),
+                planned: planned.as_deref(),
+                picked,
+            },
         ),
     }
 }
@@ -253,15 +273,19 @@ fn plan_run(
 fn finish_run(
     root: &Path,
     name: &str,
-    reports: &Path,
     repository: &str,
     branch: &str,
-    verified: Option<&str>,
+    run: &Run<'_>,
 ) -> Result<(), String> {
     let job = Job::load(root, name)?;
-    let mut reports = finish::reports(reports)?;
-    let commits = finish::commit(root, name, &job, &mut reports)?;
-    let verified = match verified {
+    let mut reports = finish::reports(run.reports)?;
+    if let Some(planned) = run.planned {
+        let planned: Vec<Vec<Part>> =
+            serde_json::from_str(planned).map_err(|error| format!("--planned: {error}"))?;
+        finish::add_missing(&mut reports, &planned);
+    }
+    let commits = finish::commit(root, name, &job, &mut reports, run.picked)?;
+    let verified = match run.verified {
         Some("passed") => Some(true),
         Some("failed") => Some(false),
         _ => None,

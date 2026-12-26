@@ -89,7 +89,10 @@ fn last_run(root: &Path, name: &str) -> Result<Option<LastRun>, String> {
             "log",
             "-1",
             "--format=%B",
+            "--all-match",
             &format!("--grep=^{JOB} {name}$"),
+            // Runs on parts that a user picked say nothing about the others.
+            &format!("--grep=^{BASE} "),
         ],
     )?;
     let values = |key: &str| {
@@ -273,6 +276,8 @@ mod tests {
         );
         std::fs::write(root.join("one/models/src/lib.rs"), "pub fn b() {}\n").expect("file");
         commit(root, "code");
+        std::fs::write(root.join("one/src/lib.rs"), "/// B.\npub fn a() {}\n").expect("file");
+        commit(root, &format!("docs of a picked part\n\n{JOB} rustdoc"));
         assert_eq!(names(root, &Selection::Changed), ["one_models", "two"]);
         assert_eq!(names(root, &Selection::Named(vec!["one".into()])), ["one"]);
         let job = Job::load(root, "rustdoc").expect("job");

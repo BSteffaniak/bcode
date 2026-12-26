@@ -68,23 +68,31 @@ jobs:
         if: inputs.bcode == 'source'
         with:
           persist-credentials: false
-      - uses: actions/cache@v5
+      # What the build depends on, so that another commit alone does not cause one.
+      - name: List the source
         if: inputs.bcode == 'source'
-        id: built
-        with:
-          path: bin
-          key: agents-bcode-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'packages/**', 'plugins/**') }}
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          git ls-files --stage -- Cargo.lock Cargo.toml rust-toolchain.toml .cargo packages plugins >"$RUNNER_TEMP/source/files"
       - name: Build
-        if: inputs.bcode == 'source' && steps.built.outputs.cache-hit != 'true'
+        if: inputs.bcode == 'source'
+        uses: BSteffaniak/cache-artifact@master
         env:
           CARGO_INCREMENTAL: 0
           CARGO_PROFILE_DEV_DEBUG: 0
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q build-essential libssl-dev pkg-config
-          cargo build --locked -p bcode --features app,static-bundled-plugins
-          mkdir -p bin
-          strip -o bin/bcode target/debug/bcode
+        with:
+          directory: ${{ runner.temp }}/source
+          command: |
+            sudo apt-get update -q
+            sudo apt-get install -y -q build-essential libssl-dev pkg-config
+            cargo build --locked -p bcode --features app,static-bundled-plugins
+            mkdir -p bin
+            strip -o bin/bcode target/debug/bcode
+          output-path: bin/bcode
+          artifact-name: bcode-${{ runner.arch }}
+          scope: none
+          make-executable: true
+          verify-command: --version
       - name: Download
         if: inputs.bcode != 'source'
         env:
@@ -265,6 +273,8 @@ jobs:
           JOB: ${{ inputs.job }}
           BRANCH: agents/${{ inputs.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           VERIFIED: ${{ needs.verify.outputs.verified }}
+          PLANNED: ${{ needs.plan.outputs.groups }}
+          PICKED: ${{ inputs.packages != '' && !inputs.all }}
         run: |
           bcode github-agents finish "$JOB" --reports "$RUNNER_TEMP/reports" --branch "$BRANCH" \
-            --verified "$VERIFIED"
+            --verified "$VERIFIED" --planned "$PLANNED" --picked "$PICKED"

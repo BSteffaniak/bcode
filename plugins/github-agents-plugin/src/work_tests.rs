@@ -108,7 +108,7 @@ fn only_what_the_job_allows_gets_into_the_commits() {
     let root = fake.root.path();
     let own = git(root, &["status", "--porcelain"]).expect("status");
     assert_eq!(own, "", "the agents work elsewhere");
-    let commits = finish::commit(root, "docs", &job(), &mut reports).expect("commits");
+    let commits = finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
     assert_eq!(commits, 1);
     let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
     assert!(message.starts_with("docs(good): x\n"), "{message}");
@@ -143,7 +143,32 @@ fn what_an_agent_did_before_its_time_was_over_is_kept() {
     let mut reports = work(&fake, &["slow"], 1);
     assert_eq!(reports[0].state, State::Changed, "{reports:?}");
     let root = fake.root.path();
-    finish::commit(root, "docs", &job(), &mut reports).expect("commits");
+    finish::commit(root, "docs", &job(), &mut reports, false).expect("commits");
     let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
     assert!(message.contains("\nAgent-Left: slow\n"), "{message}");
+}
+
+#[test]
+fn a_picked_part_does_not_count_for_the_others() {
+    let fake = fake();
+    let mut reports = work(&fake, &["good"], 1);
+    let root = fake.root.path();
+    finish::commit(root, "docs", &job(), &mut reports, true).expect("commits");
+    let message = git(root, &["log", "-1", "--format=%B"]).expect("message");
+    assert!(message.contains("\nAgent-Job: docs\n"), "{message}");
+    assert!(!message.contains("Agent-Base"), "{message}");
+}
+
+#[test]
+fn the_parts_of_a_runner_that_ended_early_are_left() {
+    let part = |name: &str| Part {
+        name: name.to_owned(),
+        path: name.to_owned(),
+    };
+    let fake = fake();
+    let mut reports = work(&fake, &["good"], 1);
+    finish::add_missing(&mut reports, &[vec![part("good")], vec![part("same")]]);
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[1].part, part("same"));
+    assert_eq!(reports[1].state, State::Left);
 }

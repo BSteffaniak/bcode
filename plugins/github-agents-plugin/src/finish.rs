@@ -1,7 +1,7 @@
 //! Turning reports into commits and a pull request.
 use crate::{
     git::{git, output, run},
-    job::Job,
+    job::{Job, Part},
     plan::{BASE, JOB, LEFT},
     work::{Report, State},
 };
@@ -33,8 +33,31 @@ pub fn reports(directory: &Path) -> Result<Vec<Report>, String> {
     Ok(found)
 }
 
-/// Commits each part's changes. A part whose changes do not apply becomes a failed one.
-pub fn commit(root: &Path, name: &str, job: &Job, reports: &mut [Report]) -> Result<usize, String> {
+/// Adds the parts that no report tells of, because their runner ended early.
+pub fn add_missing(reports: &mut Vec<Report>, planned: &[Vec<Part>]) {
+    for part in planned.iter().flatten() {
+        if !reports.iter().any(|report| report.part == *part) {
+            reports.push(Report {
+                part: part.clone(),
+                state: State::Left,
+                note: "Its runner ended early.".to_owned(),
+                cost: 0.0,
+                patch: String::new(),
+                unfinished: false,
+            });
+        }
+    }
+}
+
+/// Commits each part's changes. A part whose changes do not apply becomes a failed one. The
+/// commits tell the next run what this one covered, unless a user `picked` its parts.
+pub fn commit(
+    root: &Path,
+    name: &str,
+    job: &Job,
+    reports: &mut [Report],
+    picked: bool,
+) -> Result<usize, String> {
     let base = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
     let changed: Vec<_> = (0..reports.len())
         .filter(|index| reports[*index].state == State::Changed)
@@ -46,6 +69,11 @@ pub fn commit(root: &Path, name: &str, job: &Job, reports: &mut [Report]) -> Res
             let _ = writeln!(text, "{LEFT} {}", report.part.name);
             text
         });
+    let covered = if picked {
+        String::new()
+    } else {
+        format!("{BASE} {base}\n{left}")
+    };
     let mut commits = 0;
     for index in changed {
         let report = &mut reports[index];
@@ -56,7 +84,7 @@ pub fn commit(root: &Path, name: &str, job: &Job, reports: &mut [Report]) -> Res
             continue;
         }
         let message = format!(
-            "{}\n\n{}\n\n{JOB} {name}\n{BASE} {base}\n{left}",
+            "{}\n\n{}\n\n{JOB} {name}\n{covered}",
             report.part.fill(&job.commit),
             plain(&report.note),
         );

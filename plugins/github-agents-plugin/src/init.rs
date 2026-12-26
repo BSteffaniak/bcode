@@ -271,10 +271,10 @@ fn allow_pull_requests(root: &Path, repository: &str) -> Result<(), String> {
         return Ok(());
     }
     let answer = ask(&format!(
-        "Workflows may not open pull requests in {repository}. Allow it? GitHub's setting also \
-         lets them approve ones. [y/N] "
+        "GitHub does not let workflows open pull requests in {repository} yet. Allow it, so that \
+         the agents can? The same setting lets workflows approve pull requests. [Y/n] "
     ))?;
-    if !matches!(answer.as_str(), "y" | "Y" | "yes") {
+    if !matches!(answer.to_lowercase().as_str(), "" | "y" | "yes") {
         println!("Runs push a branch then, and link to it.");
         return Ok(());
     }
@@ -289,8 +289,9 @@ fn allow_pull_requests(root: &Path, repository: &str) -> Result<(), String> {
             "--field",
             "can_approve_pull_request_reviews=true",
         ],
-    )
-    .map(drop)
+    )?;
+    println!("Workflows may now open pull requests in {repository}.");
+    Ok(())
 }
 
 fn hidden(prompt: &str) -> Result<String, String> {
