@@ -138,6 +138,7 @@ impl FakeProvider {
         ));
         ReviewSourcePullsListResponse {
             repository: FAKE_REPOSITORY.into(),
+            asked_as: None,
             default_branch: Some(HEAD_BRANCH.into()),
             pulls: fixture_stack(103)
                 .layers

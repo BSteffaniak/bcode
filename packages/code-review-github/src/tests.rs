@@ -450,6 +450,11 @@ fn run(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// The repository the fetch tests fetch pull requests of.
+fn hello() -> RepositoryRef {
+    parse_repository("Octo/hello").expect("identifier")
+}
+
 /// An "upstream" repository with `main`, a pull request head at `refs/pull/7/head`, and a clone
 /// of it whose `origin` is the upstream path.
 fn upstream_and_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -482,10 +487,16 @@ fn fetching_a_pull_request_writes_review_owned_refs_only() {
         &clone,
         &["for-each-ref", "--format=%(refname) %(objectname)"],
     );
-    let result = fetch_pull(&clone, "origin", 7, "main").expect("fetch");
+    let result = fetch_pull(&clone, "origin", &hello(), 7, "main").expect("fetch");
     assert_eq!(result.number, 7);
-    assert_eq!(result.head_ref, "refs/bcode-review/pull/7/head");
-    assert_eq!(result.base_ref, "refs/bcode-review/pull/7/base");
+    assert_eq!(
+        result.head_ref,
+        "refs/bcode-review/pull/github%2Ecom/octo/hello/7/head"
+    );
+    assert_eq!(
+        result.base_ref,
+        "refs/bcode-review/pull/github%2Ecom/octo/hello/7/base"
+    );
     assert_eq!(
         result.head_oid,
         run(&upstream, &["rev-parse", "refs/pull/7/head"])
@@ -513,7 +524,10 @@ fn fetching_a_pull_request_writes_review_owned_refs_only() {
         "{new_refs:?}"
     );
     // Fetching again is idempotent.
-    assert_eq!(fetch_pull(&clone, "origin", 7, "main").unwrap(), result);
+    assert_eq!(
+        fetch_pull(&clone, "origin", &hello(), 7, "main").unwrap(),
+        result
+    );
 }
 
 #[test]
@@ -531,6 +545,7 @@ fn batched_fetches_use_local_commits_and_fetch_the_rest_at_once() {
     let local = fetch_pulls(
         &clone,
         "no-such-remote",
+        &hello(),
         &[target(
             5,
             Some(local_main.clone()),
@@ -541,7 +556,13 @@ fn batched_fetches_use_local_commits_and_fetch_the_rest_at_once() {
     assert_eq!(local[0].head_oid, local_main);
     assert_eq!(local[0].base_oid, local_main);
     assert_eq!(
-        run(&clone, &["rev-parse", "refs/bcode-review/pull/5/head"]),
+        run(
+            &clone,
+            &[
+                "rev-parse",
+                "refs/bcode-review/pull/github%2Ecom/octo/hello/5/head"
+            ]
+        ),
         local_main
     );
     // A commit that is not local (and an unreported one) arrive in one fetch, beside a local one.
@@ -549,6 +570,7 @@ fn batched_fetches_use_local_commits_and_fetch_the_rest_at_once() {
     let fetched = fetch_pulls(
         &clone,
         "origin",
+        &hello(),
         &[
             target(7, Some(pull_head.clone()), None),
             target(5, Some(local_main.clone()), Some(local_main.clone())),
@@ -567,7 +589,12 @@ fn batched_fetches_use_local_commits_and_fetch_the_rest_at_once() {
     assert_eq!(fetched[1].head_oid, local_main);
     // Unsafe names are refused before anything runs.
     assert!(matches!(
-        fetch_pulls(&clone, "--upload-pack=x", &[target(5, None, None)]),
+        fetch_pulls(
+            &clone,
+            "--upload-pack=x",
+            &hello(),
+            &[target(5, None, None)]
+        ),
         Err(ReviewSourceError::InvalidRequest(_))
     ));
 }
@@ -578,17 +605,17 @@ fn fetch_rejects_unsafe_names_and_reports_missing_pulls() {
     for base in ["", "-x", "a..b", "bad\nname"] {
         assert!(
             matches!(
-                fetch_pull(&clone, "origin", 7, base),
+                fetch_pull(&clone, "origin", &hello(), 7, base),
                 Err(ReviewSourceError::InvalidRequest(_))
             ),
             "{base:?}"
         );
     }
     assert!(matches!(
-        fetch_pull(&clone, "--upload-pack=x", 7, "main"),
+        fetch_pull(&clone, "--upload-pack=x", &hello(), 7, "main"),
         Err(ReviewSourceError::InvalidRequest(_))
     ));
-    let missing = fetch_pull(&clone, "origin", 99, "main").unwrap_err();
+    let missing = fetch_pull(&clone, "origin", &hello(), 99, "main").unwrap_err();
     assert_eq!(missing.code(), REVIEW_SOURCE_ERROR_FETCH_FAILED);
 }
 
@@ -747,4 +774,192 @@ fn push_history_reads_in_order_and_old_versions_are_fetched_where_still_served()
         ),
         only_upstream
     );
+}
+
+/// The same number in two repositories is two pull requests, also once both are fetched.
+#[test]
+fn fetched_pull_requests_of_two_repositories_keep_their_own_references() {
+    let (_dir, _upstream, clone) = upstream_and_clone();
+    let main = run(&clone, &["rev-parse", "main"]);
+    let other = parse_repository("ghe.example.com/octo/.github").expect("identifier");
+    let mine = fetch_pull(&clone, "origin", &hello(), 7, "main").expect("fetch");
+    let theirs = fetch_pulls(
+        &clone,
+        "no-such-remote",
+        &other,
+        &[ReviewPullFetchTarget {
+            number: 7,
+            base_branch: "main".into(),
+            head_oid: Some(main.clone()),
+            base_oid: Some(main.clone()),
+        }],
+    )
+    .expect("local fetch");
+    assert_ne!(mine.head_ref, theirs[0].head_ref);
+    assert_eq!(run(&clone, &["rev-parse", &mine.head_ref]), mine.head_oid);
+    assert_eq!(run(&clone, &["rev-parse", &theirs[0].head_ref]), main);
+}
+
+/// Run the calling test, `name` (its path in the crate), again in a process that finds the stand-in for `gh` and no
+/// token: every request goes to the stand-in, none to GitHub. Returns whether this is that
+/// process.
+pub fn with_stand_in_gh(name: &str) -> bool {
+    const MARK: &str = "BCODE_TEST_STAND_IN_GH";
+    if std::env::var_os(MARK).is_some() {
+        return true;
+    }
+    let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../forge/tests/fixtures/bin");
+    let path = std::env::var("PATH").unwrap_or_default();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(MARK, "1")
+        .env("PATH", format!("{bin}:{path}"))
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// What the stand-in for `gh` answers next in `repo`, whatever it answered there before.
+fn answer_names(repo: &Path, names: &[Option<&str>]) {
+    for dir in ["answers", "calls"] {
+        let _ = std::fs::remove_dir_all(repo.join(dir));
+    }
+    std::fs::create_dir(repo.join("answers")).unwrap();
+    let repositories: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let repository = name.map(|name| serde_json::json!({ "nameWithOwner": name }));
+            (format!("r{index}"), repository.into())
+        })
+        .collect();
+    let answer = serde_json::json!({ "data": repositories });
+    std::fs::write(repo.join("answers/1.out"), answer.to_string()).unwrap();
+}
+
+/// The repository a lookup of `query` asks, and the name its address has for it.
+fn looked_up(
+    repo: &Path,
+    identifier: Option<&str>,
+    query: &str,
+) -> Result<(String, Option<String>), ReviewSourceError> {
+    Repository::of_lookup(repo, identifier, query)
+        .map(|(repository, asked_as)| (repository.display(), asked_as))
+}
+
+/// An address asks its own repository when none is asked for, and is refused with both names
+/// when another is, or when this checkout knows nothing of its host.
+#[test]
+fn an_address_is_looked_up_in_its_own_repository() {
+    if !with_stand_in_gh("tests::an_address_is_looked_up_in_its_own_repository") {
+        return;
+    }
+    let (_dir, _upstream, clone) = upstream_and_clone();
+    let origin = |url: &str| run(&clone, &["remote", "set-url", "origin", url]);
+    let asked = |identifier: Option<&str>, query: &str| {
+        answer_names(&clone, &[Some("other/project"), Some("octo/hello")]);
+        looked_up(&clone, identifier, query)
+    };
+    origin("git@github.com:octo/hello.git");
+    for (query, repository) in [
+        ("https://github.com/other/project/pull/12", "other/project"),
+        (
+            "https://www.github.com/other/project/pull/12/files",
+            "other/project",
+        ),
+        ("other/project/pull/12", "other/project"),
+        ("https://github.com/Octo/Hello/pull/12", "octo/hello"),
+        ("12", "octo/hello"),
+        ("feature", "octo/hello"),
+    ] {
+        let found = asked(None, query).expect(query);
+        assert_eq!(found, (repository.to_owned(), None), "{query}");
+        // GitHub is asked about names only when they differ.
+        assert_eq!(
+            clone.join("calls").exists(),
+            repository == "other/project",
+            "{query}"
+        );
+    }
+    let refused = |outcome: Result<(String, Option<String>), ReviewSourceError>,
+                   names: [&str; 2]| {
+        let error = outcome.expect_err("another repository");
+        assert_eq!(error.code(), REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY);
+        for name in names {
+            assert!(error.to_string().contains(name), "{error}");
+        }
+    };
+    let other = "https://github.com/other/project/pull/12";
+    refused(
+        asked(Some("octo/hello"), other),
+        ["other/project", "octo/hello"],
+    );
+    let enterprise = "https://ghe.example.com/octo/hello/pull/12";
+    refused(
+        asked(None, enterprise),
+        ["ghe.example.com/octo/hello", "not of octo/hello"],
+    );
+    // A host this checkout has nothing to do with is not asked anything.
+    assert!(!clone.join("calls").exists());
+    origin("https://ghe.example.com/team/tool.git");
+    assert_eq!(
+        asked(None, enterprise).expect("a known host"),
+        ("ghe.example.com/octo/hello".to_owned(), None)
+    );
+}
+
+/// A renamed repository is one repository under each of its names: the checkout's own answers, so
+/// that it is fetched through its remote.
+#[test]
+fn an_address_with_another_name_of_the_checkouts_repository_is_its_own() {
+    if !with_stand_in_gh(
+        "tests::an_address_with_another_name_of_the_checkouts_repository_is_its_own",
+    ) {
+        return;
+    }
+    let (_dir, _upstream, clone) = upstream_and_clone();
+    let origin = |url: &str| run(&clone, &["remote", "set-url", "origin", url]);
+    // The remote has the old name and the browser the new one, or the other way around.
+    for (remote, address) in [("octo/hello", "new/hello"), ("new/hello", "octo/hello")] {
+        origin(&format!("git@github.com:{remote}.git"));
+        let url = format!("https://github.com/{address}/pull/12");
+        // As `bcode review pr <url>` asks, and as the wizard does for its repository.
+        for identifier in [None, Some(remote)] {
+            answer_names(&clone, &[Some("new/hello"), Some("New/Hello")]);
+            let (repository, asked_as) =
+                Repository::of_lookup(&clone, identifier, &url).expect("one repository");
+            assert_eq!(repository.display(), remote);
+            assert_eq!(asked_as.as_deref(), Some(address));
+            assert_eq!(repository.fetch_remote(&clone), "origin");
+        }
+    }
+    // Any remote can be the renamed one.
+    origin("git@github.com:me/fork.git");
+    run(
+        &clone,
+        &["remote", "add", "upstream", "git@github.com:octo/hello.git"],
+    );
+    let url = "https://github.com/new/hello/pull/12";
+    answer_names(
+        &clone,
+        &[Some("new/hello"), Some("me/fork"), Some("new/hello")],
+    );
+    let (repository, _) = Repository::of_lookup(&clone, None, url).expect("upstream");
+    assert_eq!(repository.fetch_remote(&clone), "upstream");
+    // Names GitHub does not know are not one repository.
+    answer_names(&clone, &[None, None, None]);
+    let found = looked_up(&clone, None, url).expect("its own");
+    assert_eq!(found, ("new/hello".to_owned(), None));
+    // Whether it is another repository is not known when GitHub cannot be asked.
+    std::fs::remove_dir_all(clone.join("answers")).unwrap();
+    let error = looked_up(&clone, Some("octo/hello"), url).expect_err("no answer");
+    assert_ne!(error.code(), REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY);
 }

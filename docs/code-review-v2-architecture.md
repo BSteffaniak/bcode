@@ -535,8 +535,8 @@ in `packages/code-review/models` (`review_source.rs`) and carry no provider-spec
   it resolves every layer and warns when there are more than `max_layers`. A failed lookup fails the resolution rather than return a partial stack. No
   Graphite-specific metadata is used.
 * **Fetching** runs `git fetch --no-tags --no-write-fetch-head --refmap= <remote>` with explicit
-  refspecs `+refs/pull/N/head:refs/bcode-review/pull/N/head` and
-  `+refs/heads/<base>:refs/bcode-review/pull/N/base`, so only review-owned refs change (no
+  refspecs `+refs/pull/N/head:refs/bcode-review/pull/<host>/<owner>/<name>/N/head` and
+  `+refs/heads/<base>:refs/bcode-review/pull/<host>/<owner>/<name>/N/base`, so only review-owned refs change (no
   branches, no remote-tracking refs). The remote is the local remote that names the repository
   (`origin` preferred), else its HTTPS URL. Each stack layer is fetched with its own base
   branch. Layers are fetched one at a time when a source resolves (every layer of the resolved

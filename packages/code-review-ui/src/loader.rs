@@ -191,7 +191,7 @@ pub enum Message {
     Import(super::import::ImportResult),
     /// The reviewer's looks at the review's layers were listed.
     Looks(
-        Vec<u64>,
+        Vec<super::conversation::PullKey>,
         Result<Vec<bcode_code_review_models::LayerLook>, String>,
     ),
     /// Layers were compared with their baselines.
@@ -347,8 +347,8 @@ const MAX_OPEN_FINGERPRINTS: usize = 2_000;
 /// A layer's version steps, computed for the head the layer showed when they were asked for.
 #[derive(Debug)]
 pub struct StepsArrived {
-    /// Pull request number.
-    pub number: u64,
+    /// The pull request.
+    pub pull: super::conversation::PullKey,
     /// The head the layer showed.
     pub head: String,
     /// The number (1-based) of the version the layer showed.

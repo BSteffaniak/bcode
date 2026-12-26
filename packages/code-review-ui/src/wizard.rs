@@ -32,6 +32,7 @@ use super::theme::ReviewTheme;
 use crate::context::UiContext;
 use crate::services::ReviewServices;
 use bcode_code_review::discovery::ProvisionalLayer;
+use bcode_code_review::pull_address::PullAddress;
 use bcode_code_review_models::{
     PathSelector, PullRequestSummary, ReviewCommitEntry, ReviewCommitsPageRequest,
     ReviewCommitsPageResponse, ReviewRefEntry, ReviewRefKind, ReviewRefsSearchRequest,
@@ -144,12 +145,20 @@ const PULL_LOOKUP_ID: &str = "pull-lookup";
 struct PullLookup {
     /// What was typed.
     query: String,
-    /// How many open pull requests it found; `None` while asking.
-    found: Option<Result<usize, String>>,
+    /// The open pull requests it found, by number; `None` while asking.
+    found: Option<Result<Vec<u64>, String>>,
 }
 
-/// Whether `pull` is exactly what `query` names: its number (`123`, `#123`) or head branch.
+/// Whether `pull` is exactly what `query` names: its number (`123`, `#123`), head branch, or
+/// address (its repository included).
 fn names_pull(query: &str, pull: &PullRequestSummary) -> bool {
+    if let Some(address) = PullAddress::parse(query) {
+        return pull
+            .url
+            .as_deref()
+            .and_then(PullAddress::parse)
+            .is_some_and(|url| url.same(&address));
+    }
     let number = query.strip_prefix('#').unwrap_or(query);
     number.parse::<u64>().ok() == Some(pull.number) || pull.head_branch == query
 }
@@ -681,7 +690,7 @@ impl Wizard {
             return;
         }
         let found = result.map(|pulls| {
-            let count = pulls.len();
+            let numbers = pulls.iter().map(|pull| pull.number).collect();
             if let Some(Ok(Some(answer))) = self.pulls.as_mut() {
                 for pull in pulls {
                     if !answer.pulls.iter().any(|known| known.number == pull.number) {
@@ -689,7 +698,7 @@ impl Wizard {
                     }
                 }
             }
-            count
+            numbers
         });
         self.pull_lookup = Some(PullLookup {
             query,
@@ -1778,6 +1787,7 @@ impl Wizard {
             )
             .to_lowercase();
             words.iter().all(|word| haystack.contains(word.as_str()))
+                || self.is_named(self.picker.query().trim(), pull)
         };
         let item = |pull: &PullRequestSummary| pull_item(theme, pull);
         let branch = self.state.as_ref().and_then(|state| state.branch.clone());
@@ -1816,7 +1826,24 @@ impl Wizard {
         let query = self.picker.query();
         let query = query.trim();
         let lookable = !query.is_empty() && !query.contains(char::is_whitespace);
-        if lookable && !answer.pulls.iter().any(|pull| names_pull(query, pull)) {
+        if lookable && !answer.pulls.iter().any(|pull| self.is_named(query, pull)) {
+            // Alone, a failure gets the whole list, where all of it can be read.
+            if items.is_empty()
+                && let Some(Err(error)) = self
+                    .pull_lookup
+                    .as_ref()
+                    .filter(|lookup| lookup.query == query)
+                    .and_then(|lookup| lookup.found.as_ref())
+            {
+                return (
+                    Vec::new(),
+                    Some(PickerMessage {
+                        title: "Could not look up the pull request".to_owned(),
+                        body: error.clone(),
+                        error: true,
+                    }),
+                );
+            }
             items.push(self.lookup_item(theme, query, &answer.route.manifest.label));
         }
         let message = items.is_empty().then(|| PickerMessage {
@@ -1828,6 +1855,16 @@ impl Wizard {
             error: false,
         });
         (items, message)
+    }
+
+    /// Whether `pull` is what `query` names, or what the provider found for it: the address of a
+    /// renamed repository's pull request has another name than the pull request's own.
+    fn is_named(&self, query: &str, pull: &PullRequestSummary) -> bool {
+        names_pull(query, pull)
+            || self.pull_lookup.as_ref().is_some_and(|lookup| {
+                lookup.query == query
+                    && matches!(&lookup.found, Some(Ok(found)) if found.contains(&pull.number))
+            })
     }
 
     /// The row offering to look `query` up with the provider, or saying how that went.
@@ -1845,7 +1882,9 @@ impl Wizard {
         };
         match found {
             Some(None) => note(format!("Looking up {query} on {label}…")),
-            Some(Some(Ok(0))) => note(format!("{label} has no open pull request {query}")),
+            Some(Some(Ok(found))) if found.is_empty() => {
+                note(format!("{label} has no open pull request {query}"))
+            }
             Some(Some(Err(error))) => note(format!("Could not look up {query}: {error}")),
             Some(Some(Ok(_))) | None => PickerItem::new(
                 PULL_LOOKUP_ID,

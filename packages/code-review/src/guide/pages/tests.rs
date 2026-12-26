@@ -35,6 +35,7 @@ const LAYERS: &str = r#"<h1 id="top">Layers</h1>
 fn context() -> LinkContext {
     LinkContext {
         repositories: ["acme/widgets".to_owned()].into(),
+        source_repositories: BTreeMap::new(),
         pages: BTreeSet::new(),
     }
 }

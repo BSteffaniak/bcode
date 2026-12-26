@@ -16,6 +16,7 @@ use super::ReviewSurface;
 use crate::compare_bar::{BannerPlan, BarPlan};
 use crate::config::compare::{BaselineLook, MarkOptions, RebasedLayers, SeenHunks, StartView};
 use crate::context::UiContext;
+use crate::conversation::PullKey;
 use bcode_code_review::document::{CompareView, FileKey, GroupComparison, VersionStep};
 use bcode_code_review::history::looks::{self, BaselineRule, LastLooked};
 use bcode_code_review::history::version_at;
@@ -69,15 +70,15 @@ pub struct Comparing {
     /// The reviewer's looks at the review's layers, once listed.
     looks: Option<Vec<LayerLook>>,
     /// Layers whose looks were asked for.
-    asked: BTreeSet<u64>,
+    asked: BTreeSet<PullKey>,
     /// Layers whose looks were listed.
-    listed: BTreeSet<u64>,
+    listed: BTreeSet<PullKey>,
     /// Layers whose looks could not be read: not compared with what was looked at, and asked
     /// again when the review is refreshed.
-    failed: BTreeSet<u64>,
+    failed: BTreeSet<PullKey>,
     /// Each layer's last-looked baseline, pinned when first resolved, with the head the layer
     /// had when it was pinned.
-    baselines: BTreeMap<u64, (String, LastLooked)>,
+    baselines: BTreeMap<PullKey, (String, LastLooked)>,
     /// The saved baseline, restored: kept only while no layer moved since the reviewer last
     /// looked (checked once every layer's looks are in).
     restored: Option<Baseline>,
@@ -89,27 +90,27 @@ pub struct Comparing {
     view: CompareView,
     /// What layers are compared with.
     baseline: Baseline,
-    /// Pairs picked for single pull requests, over the baseline, by number.
-    picks: BTreeMap<u64, LayerPair>,
+    /// Pairs picked for single pull requests, over the baseline.
+    picks: BTreeMap<PullKey, LayerPair>,
     /// Only pull requests with real changes are shown.
     only_changed: bool,
     /// The banner of a changed review.
     banner: BannerState,
     /// Looks recorded in this session, by layer, head, and kind.
-    recorded: BTreeSet<(u64, String, LookKind)>,
+    recorded: BTreeSet<(PullKey, String, LookKind)>,
     /// Looks waiting to be written.
     pending: Vec<LayerLook>,
     /// The review's layers may have moved: compare them again.
     moved: bool,
-    /// The layer current since when, for `opened` looks: number, head, since.
-    dwell: Option<(u64, String, Instant)>,
+    /// The layer current since when, for `opened` looks: pull request, head, since.
+    dwell: Option<(PullKey, String, Instant)>,
     /// Layers whose version steps were asked for, with the head they were asked at.
-    steps_asked: BTreeSet<(u64, String)>,
+    steps_asked: BTreeSet<(PullKey, String)>,
     /// Heads the history was read again for, because it did not know them.
     history_asked: BTreeSet<String>,
-    /// Each layer's version steps, by number, once computed (they belong to the layer, not to
+    /// Each layer's version steps, once computed (they belong to the layer, not to
     /// what it is compared with), with the head they were computed for.
-    steps: BTreeMap<u64, LayerSteps>,
+    steps: BTreeMap<PullKey, LayerSteps>,
     /// The point in time of the menu the baseline was chosen as, while it is in effect.
     ago: Option<u64>,
     /// The time the whole stack is shown as it was at, while it is.
@@ -138,7 +139,7 @@ pub struct Comparing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CompareSnapshot {
     baseline: Baseline,
-    picks: BTreeMap<u64, LayerPair>,
+    picks: BTreeMap<PullKey, LayerPair>,
     only_changed: bool,
     view: CompareView,
     banner: BannerState,
@@ -193,9 +194,9 @@ impl Comparing {
         self.banner == BannerState::Shown
     }
 
-    /// Pairs picked for single pull requests, by number.
+    /// Pairs picked for single pull requests.
     #[must_use]
-    pub const fn picks(&self) -> &BTreeMap<u64, LayerPair> {
+    pub const fn picks(&self) -> &BTreeMap<PullKey, LayerPair> {
         &self.picks
     }
 
@@ -297,13 +298,13 @@ impl Comparing {
         std::mem::replace(&mut self.moved, false)
     }
 
-    /// The looks of layer `number`: those listed and those recorded in this session.
-    pub(super) fn looks_of(&self, number: u64) -> Vec<LayerLook> {
+    /// The looks at `pull`: those listed and those recorded in this session.
+    pub(super) fn looks_of(&self, pull: &PullKey) -> Vec<LayerLook> {
         self.looks
             .iter()
             .flatten()
             .chain(&self.session_looks)
-            .filter(|look| look.number == number)
+            .filter(|look| looks_at(look, pull))
             .cloned()
             .collect()
     }
@@ -350,6 +351,22 @@ struct PlainSource {
     base: String,
 }
 
+/// Whether `look` is at `pull` (and not at one of another repository with its number).
+fn looks_at(look: &LayerLook, pull: &PullKey) -> bool {
+    look.number == pull.number
+        && look.repository == pull.repository
+        && look.provider == pull.provider
+}
+
+/// The looks of `looks` at `pull`.
+fn looks_at_pull(looks: &[LayerLook], pull: &PullKey) -> Vec<LayerLook> {
+    looks
+        .iter()
+        .filter(|look| looks_at(look, pull))
+        .cloned()
+        .collect()
+}
+
 /// The pair comparing a source that is not a pull request from `reviewed` (the last completed
 /// pass) to its current `head` and `base`; `None` without a pass that recorded both commits.
 fn plain_pair(source: &PlainSource, reviewed: Option<&ReviewedRevision>) -> Option<LayerPair> {
@@ -374,14 +391,14 @@ fn plain_pair(source: &PlainSource, reviewed: Option<&ReviewedRevision>) -> Opti
 fn moved_baseline(
     pinned: &LastLooked,
     session_looks: &[LayerLook],
-    number: u64,
+    pull: &PullKey,
     head: &str,
     rule: BaselineRule,
 ) -> LastLooked {
     let order = |look: &LayerLook| (look.looked_at_ms, look.kind);
     let engaged = session_looks
         .iter()
-        .filter(|look| look.number == number)
+        .filter(|look| looks_at(look, pull))
         .filter(|look| rule == BaselineRule::Opened || look.kind.engaged())
         .max_by_key(|look| order(look));
     let newest = match (engaged, pinned.look()) {
@@ -403,6 +420,15 @@ fn moved_baseline(
 }
 
 impl LayerSource {
+    /// The pull request.
+    pub(super) fn pull(&self) -> PullKey {
+        PullKey {
+            provider: self.provider.clone(),
+            repository: self.repository.clone(),
+            number: self.number,
+        }
+    }
+
     fn current(&self) -> VersionPoint {
         VersionPoint {
             head_oid: self.head.clone(),
@@ -489,9 +515,9 @@ pub(super) fn column_time(timeline: &StackTimeline, column: usize) -> Option<u64
 /// One of the reviewer's reviews on the forge: number, commit, and time.
 type ForgeReview = (u64, String, u64);
 
-/// What the rule in effect makes of each source: source, head shown, layer number (0 for a
-/// source that is not a pull request), and rule.
-type Wanted = Vec<(String, String, u64, Rule)>;
+/// What the rule in effect makes of each source: source, head shown, pull request
+/// (`None` for a source that is not one), and rule.
+type Wanted = Vec<(String, String, Option<PullKey>, Rule)>;
 
 /// Record `looks` and keep their heads' commits with refs, releasing the heads pruned.
 async fn record_and_keep(
@@ -705,8 +731,8 @@ impl ReviewSurface {
             .layer_sources()
             .into_iter()
             .filter(|layer| {
-                !self.comparing.asked.contains(&layer.number)
-                    && !self.comparing.failed.contains(&layer.number)
+                let pull = layer.pull();
+                !self.comparing.asked.contains(&pull) && !self.comparing.failed.contains(&pull)
             })
             .collect();
         if layers.is_empty() {
@@ -734,7 +760,8 @@ impl ReviewSurface {
                 });
             let seeded = looks::pass_looks(&provider, &repository, &reviewed, review_id.as_deref());
             let numbers: Vec<u64> = layers.iter().map(|layer| layer.number).collect();
-            self.comparing.asked.extend(numbers.iter().copied());
+            let pulls: Vec<PullKey> = layers.iter().map(LayerSource::pull).collect();
+            self.comparing.asked.extend(pulls.iter().cloned());
             let (services, inbox, repo) = (
                 self.services.clone(),
                 self.inbox.clone(),
@@ -749,11 +776,11 @@ impl ReviewSurface {
                         repo_path: repo,
                         provider,
                         repository,
-                        numbers: numbers.clone(),
+                        numbers,
                     })
                     .await;
                 inbox.push(Message::Looks(
-                    numbers,
+                    pulls,
                     listed
                         .map(|listed| listed.looks)
                         .map_err(|error| error.message),
@@ -762,27 +789,27 @@ impl ReviewSurface {
         }
     }
 
-    /// The looks at layers `numbers` arrived: compare those layers with their baselines. When
+    /// The looks at the layers `pulls` arrived: compare those layers with their baselines. When
     /// they could not be read, those layers are not compared with what was looked at (until
     /// the review is refreshed), so the rest of the review is not held up.
     pub(super) fn apply_looks(
         &mut self,
-        numbers: &[u64],
+        pulls: &[PullKey],
         result: Result<Vec<LayerLook>, String>,
         host: &UiContext,
     ) {
         match result {
             Ok(looks) => {
-                self.comparing.listed.extend(numbers.iter().copied());
+                self.comparing.listed.extend(pulls.iter().cloned());
                 self.comparing
                     .looks
                     .get_or_insert_with(Vec::new)
                     .extend(looks);
             }
             Err(error) => {
-                for number in numbers {
-                    self.comparing.asked.remove(number);
-                    self.comparing.failed.insert(*number);
+                for pull in pulls {
+                    self.comparing.asked.remove(pull);
+                    self.comparing.failed.insert(pull.clone());
                 }
                 self.set_status(
                     format!("could not read what you looked at before: {error} (r tries again)"),
@@ -806,6 +833,7 @@ impl ReviewSurface {
         let rule = self.baseline_rule();
         let looks = self.comparing.looks.clone().unwrap_or_default();
         let moved = self.layer_sources().iter().any(|layer| {
+            let looks = looks_at_pull(&looks, &layer.pull());
             matches!(
                 looks::last_looked(&looks, layer.number, &layer.head, rule),
                 LastLooked::Since(_)
@@ -832,8 +860,8 @@ impl ReviewSurface {
     /// Whether every pull request's looks were listed (or could not be read).
     fn looks_settled(&self) -> bool {
         self.layer_sources().iter().all(|layer| {
-            self.comparing.listed.contains(&layer.number)
-                || self.comparing.failed.contains(&layer.number)
+            let pull = layer.pull();
+            self.comparing.listed.contains(&pull) || self.comparing.failed.contains(&pull)
         })
     }
 
@@ -855,34 +883,30 @@ impl ReviewSurface {
     /// pinned baseline.
     fn last_looked_pair(&mut self, layer: &LayerSource) -> Option<LayerPair> {
         let rule = self.baseline_rule();
-        let looks = self.comparing.looks.as_ref()?;
+        let pull = layer.pull();
+        let looks = looks_at_pull(self.comparing.looks.as_ref()?, &pull);
         let (pinned_head, baseline) =
             self.comparing
                 .baselines
-                .entry(layer.number)
+                .entry(pull.clone())
                 .or_insert_with(|| {
                     (
                         layer.head.clone(),
-                        looks::last_looked(looks, layer.number, &layer.head, rule),
+                        looks::last_looked(&looks, layer.number, &layer.head, rule),
                     )
                 });
         if *pinned_head != layer.head {
             *baseline = moved_baseline(
                 baseline,
                 &self.comparing.session_looks,
-                layer.number,
+                &pull,
                 &layer.head,
                 rule,
             );
             pinned_head.clone_from(&layer.head);
         }
         let baseline = baseline.clone();
-        let timeline = self.stack_history.as_ref().and_then(|history| {
-            history
-                .layers
-                .iter()
-                .find(|timeline| timeline.number == layer.number)
-        });
+        let timeline = self.versions_of(&pull);
         Some(looks::baseline_pair(
             timeline,
             layer.number,
@@ -893,22 +917,26 @@ impl ReviewSurface {
 
     /// What the rule in effect makes of `layer`.
     fn rule_for(&mut self, layer: &LayerSource) -> Rule {
-        if let Some(pick) = self.comparing.picks.get(&layer.number) {
+        let pull = layer.pull();
+        if let Some(pick) = self.comparing.picks.get(&pull) {
             return Rule::Pair(pick.clone());
         }
         match self.comparing.baseline {
             Baseline::Off => Rule::None,
             Baseline::LastLooked => {
-                if self.comparing.listed.contains(&layer.number) {
+                if self.comparing.listed.contains(&pull) {
                     self.last_looked_pair(layer).map_or(Rule::None, Rule::Pair)
-                } else if self.comparing.failed.contains(&layer.number) {
+                } else if self.comparing.failed.contains(&pull) {
                     Rule::None
                 } else {
                     Rule::Wait
                 }
             }
-            // Without a stack there is no history: nothing to compare by time.
-            Baseline::PreviousPush | Baseline::Between { .. } if self.stack_news.is_none() => {
+            // Without a stack there is no history, and a stack's is not that of another
+            // repository's pull request: nothing to compare by time.
+            Baseline::PreviousPush | Baseline::Between { .. }
+                if self.stack_news.is_none() || !self.in_history(&pull) =>
+            {
                 Rule::None
             }
             Baseline::PreviousPush => self.stack_history.as_ref().map_or(Rule::Wait, |history| {
@@ -931,11 +959,37 @@ impl ReviewSurface {
         plain_pair(source, self.reviewed_revision(&source.source_id)).map_or(Rule::None, Rule::Pair)
     }
 
-    /// The version steps of layer `number` for the head it shows, when computed.
-    fn steps_for(&self, number: u64, head: &str) -> LayerSteps {
+    /// Whether the stack history is of `pull`'s repository.
+    pub(super) fn in_history(&self, pull: &PullKey) -> bool {
+        self.stack_news
+            .as_ref()
+            .is_none_or(|news| news.provider == pull.provider && news.repository == pull.repository)
+    }
+
+    /// The versions of `pull` in the stack history.
+    pub(super) fn versions_of(&self, pull: &PullKey) -> Option<&LayerTimeline> {
+        let history = self
+            .stack_history
+            .as_ref()
+            .filter(|_| self.in_history(pull))?;
+        history
+            .layers
+            .iter()
+            .find(|layer| layer.number == pull.number)
+    }
+
+    /// The layer the stack history lists as `number`, when the review has it.
+    pub(super) fn layer_in_history(&self, number: u64) -> Option<LayerSource> {
+        self.layer_sources()
+            .into_iter()
+            .find(|layer| layer.number == number && self.in_history(&layer.pull()))
+    }
+
+    /// The version steps of `pull` for the head it shows, when computed.
+    fn steps_for(&self, pull: &PullKey, head: &str) -> LayerSteps {
         self.comparing
             .steps
-            .get(&number)
+            .get(pull)
             .filter(|steps| steps.head == head)
             .cloned()
             .unwrap_or_default()
@@ -947,7 +1001,8 @@ impl ReviewSurface {
         let mut wanted: Wanted = Vec::new();
         for layer in self.layer_sources() {
             let rule = self.rule_for(&layer);
-            wanted.push((layer.source_id, layer.head, layer.number, rule));
+            let pull = layer.pull();
+            wanted.push((layer.source_id, layer.head, Some(pull), rule));
         }
         if self.comparing.baseline == Baseline::LastLooked
             && !self
@@ -958,15 +1013,18 @@ impl ReviewSurface {
         {
             // Never looked at any layer: a first visit shows the review as it is (but for the
             // pull requests whose versions were picked).
-            for (_, _, number, rule) in &mut wanted {
-                if matches!(rule, Rule::Pair(_)) && !self.comparing.picks.contains_key(number) {
+            for (_, _, pull, rule) in &mut wanted {
+                let picked = pull
+                    .as_ref()
+                    .is_some_and(|pull| self.comparing.picks.contains_key(pull));
+                if matches!(rule, Rule::Pair(_)) && !picked {
                     *rule = Rule::None;
                 }
             }
         }
         for source in self.plain_sources() {
             let rule = self.plain_rule(&source);
-            wanted.push((source.source_id, source.head, 0, rule));
+            wanted.push((source.source_id, source.head, None, rule));
         }
         wanted
     }
@@ -987,7 +1045,7 @@ impl ReviewSurface {
         let view = self.comparing.view;
         let mut asked = Vec::new();
         let mut ready = Vec::new();
-        for (source_id, head, number, rule) in wanted {
+        for (source_id, head, pull, rule) in wanted {
             let pair = match rule {
                 Rule::Wait => continue,
                 Rule::None => {
@@ -1007,11 +1065,7 @@ impl ReviewSurface {
             if self.comparing.pairs.get(&source_id) == Some(&compared) {
                 continue;
             }
-            let steps = if number == 0 {
-                LayerSteps::default()
-            } else {
-                self.steps_for(number, &head)
-            };
+            let steps = pull.map_or_default(|pull| self.steps_for(&pull, &head));
             if let Some(review) = self.review.as_mut() {
                 review.doc.set_comparison(
                     &source_id,
@@ -1073,13 +1127,17 @@ impl ReviewSurface {
 
     /// The pull request number of the layer the cursor is in.
     pub(super) fn current_layer_number(&self) -> Option<u64> {
+        self.current_layer_source().map(|layer| layer.number)
+    }
+
+    /// The layer the cursor is in.
+    pub(super) fn current_layer_source(&self) -> Option<LayerSource> {
         // The cursor's source, else the layer last entered (as the rail reads it, without
         // building the rail's labels).
         let source = self.cursor_source()?;
         self.layer_sources()
             .into_iter()
             .find(|layer| layer.source_id == source)
-            .map(|layer| layer.number)
     }
 
     /// Layer deltas arrived: lay each over the sources still showing its pair.
@@ -1364,21 +1422,14 @@ impl ReviewSurface {
         self.set_status(format!("changes since: {label}"), StatusSeverity::Info);
     }
 
-    /// Compare pull request `number` alone between two of its versions (`from` and `to` are
-    /// indices into its timeline's versions).
+    /// Compare pull request `number` of the stack history alone between two of its versions
+    /// (`from` and `to` are indices into its timeline's versions).
     pub(super) fn pick_versions(&mut self, number: u64, from: usize, to: usize, host: &UiContext) {
-        let Some(layer) = self
-            .layer_sources()
-            .into_iter()
-            .find(|layer| layer.number == number)
-        else {
+        let Some(layer) = self.layer_in_history(number) else {
             return;
         };
-        let Some(versions) = self
-            .stack_history
-            .as_ref()
-            .and_then(|history| history.layers.iter().find(|layer| layer.number == number))
-        else {
+        let pull = layer.pull();
+        let Some(versions) = self.versions_of(&pull) else {
             return;
         };
         if from >= versions.versions.len() || to >= versions.versions.len() {
@@ -1390,7 +1441,7 @@ impl ReviewSurface {
             to: point_of(versions, to, &layer),
         };
         let historical = pair.to.head_oid != layer.head;
-        self.comparing.picks.insert(number, pair);
+        self.comparing.picks.insert(pull, pair);
         self.comparing.banner = BannerState::Hidden;
         self.comparing.stack_at = None;
         self.refresh_comparison(host);
@@ -1411,16 +1462,13 @@ impl ReviewSurface {
     /// Show every layer as it was at `at_ms`: its whole change then, from its fork point then
     /// (an older version, read-only).
     pub(super) fn compare_stack_at(&mut self, at_ms: u64, host: &UiContext) {
-        let Some(history) = self.stack_history.as_ref() else {
+        if self.stack_history.is_none() {
             return;
-        };
+        }
         let mut picks = BTreeMap::new();
         for layer in self.layer_sources() {
-            let Some(versions) = history
-                .layers
-                .iter()
-                .find(|item| item.number == layer.number)
-            else {
+            let pull = layer.pull();
+            let Some(versions) = self.versions_of(&pull) else {
                 continue;
             };
             let Some(index) = version_at(versions, at_ms) else {
@@ -1436,7 +1484,7 @@ impl ReviewSurface {
                 fork_oid: Some(fork),
             };
             picks.insert(
-                layer.number,
+                pull,
                 LayerPair {
                     number: layer.number,
                     from: Some(from),
@@ -1464,18 +1512,11 @@ impl ReviewSurface {
     /// versions): its whole change then, from its fork point then (read-only where it differs
     /// from now).
     pub(super) fn show_layer_version(&mut self, number: u64, index: usize, host: &UiContext) {
-        let Some(layer) = self
-            .layer_sources()
-            .into_iter()
-            .find(|layer| layer.number == number)
-        else {
+        let Some(layer) = self.layer_in_history(number) else {
             return;
         };
-        let Some(versions) = self
-            .stack_history
-            .as_ref()
-            .and_then(|history| history.layers.iter().find(|item| item.number == number))
-        else {
+        let pull = layer.pull();
+        let Some(versions) = self.versions_of(&pull) else {
             return;
         };
         if index >= versions.versions.len() {
@@ -1489,7 +1530,7 @@ impl ReviewSurface {
         let historical = to.head_oid != layer.head;
         self.comparing
             .picks
-            .insert(number, LayerPair { number, from, to });
+            .insert(pull, LayerPair { number, from, to });
         self.comparing.banner = BannerState::Hidden;
         self.comparing.stack_at = None;
         self.refresh_comparison(host);
@@ -1712,7 +1753,7 @@ impl ReviewSurface {
                 && self
                     .layer_sources()
                     .iter()
-                    .any(|layer| !self.comparing.picks.contains_key(&layer.number))
+                    .any(|layer| !self.comparing.picks.contains_key(&layer.pull()))
             {
                 return Since::Then;
             }
@@ -1745,14 +1786,9 @@ impl ReviewSurface {
     /// The version (1-based) the one pull request whose versions were picked is compared from.
     fn picked_from_version(&self) -> Option<u32> {
         let picks = &self.comparing.picks;
-        let (number, pair) = picks.iter().next().filter(|_| picks.len() == 1)?;
+        let (pull, pair) = picks.iter().next().filter(|_| picks.len() == 1)?;
         let from = pair.from.as_ref()?;
-        let layer = self
-            .stack_history
-            .as_ref()?
-            .layers
-            .iter()
-            .find(|layer| layer.number == *number)?;
+        let layer = self.versions_of(pull)?;
         let index = layer
             .versions
             .iter()
@@ -1839,7 +1875,7 @@ impl ReviewSurface {
             if !self
                 .comparing
                 .recorded
-                .insert((layer.number, layer.head.clone(), kind))
+                .insert((layer.pull(), layer.head.clone(), kind))
             {
                 continue;
             }
@@ -1865,44 +1901,36 @@ impl ReviewSurface {
             self.comparing.dwell = None;
             return;
         }
-        let Some(number) = self.current_layer_number() else {
+        let Some(layer) = self.current_layer_source() else {
             return;
         };
-        let Some(layer) = self
-            .layer_sources()
-            .into_iter()
-            .find(|layer| layer.number == number)
-        else {
-            return;
-        };
+        let pull = layer.pull();
         let dwell = std::time::Duration::from_secs(self.services.compare_config().dwell_seconds);
         match &self.comparing.dwell {
-            Some((current, head, since)) if *current == number && *head == layer.head => {
+            Some((current, head, since)) if *current == pull && *head == layer.head => {
                 if since.elapsed() >= dwell {
                     self.record_layer_looks(Some(&layer.source_id), LookKind::Opened);
                 }
             }
-            _ => self.comparing.dwell = Some((number, layer.head, Instant::now())),
+            _ => self.comparing.dwell = Some((pull, layer.head, Instant::now())),
         }
     }
 
     /// Record the reviewer's own reviews on the forge as `reviewed` looks (read with each pull
     /// request's conversation).
     pub(super) fn record_forge_looks(&mut self) {
-        let scopes: BTreeMap<u64, (String, String)> = self
-            .layer_sources()
-            .into_iter()
-            .map(|layer| (layer.number, (layer.provider, layer.repository)))
-            .collect();
-        if scopes.is_empty() {
+        let layers: BTreeSet<PullKey> =
+            self.layer_sources().iter().map(LayerSource::pull).collect();
+        if layers.is_empty() {
             return;
         }
         // By provider and repository: each review's number, commit, and time.
         let mut reviews: BTreeMap<(String, String), Vec<ForgeReview>> = BTreeMap::new();
         for link in &self.talk.data.links {
-            let Some(scope) = scopes.get(&link.pull.number) else {
+            if !layers.contains(&link.pull) {
                 continue;
-            };
+            }
+            let scope = (link.pull.provider.clone(), link.pull.repository.clone());
             let Some(activity) = self.talk.data.activity(&link.pull) else {
                 continue;
             };
@@ -1920,10 +1948,15 @@ impl ReviewSurface {
         }
         for ((provider, repository), reviews) in reviews {
             for look in looks::forge_review_looks(&provider, &repository, &reviews) {
+                let pull = PullKey {
+                    provider: provider.clone(),
+                    repository: repository.clone(),
+                    number: look.number,
+                };
                 if self
                     .comparing
                     .recorded
-                    .insert((look.number, look.head_oid.clone(), look.kind))
+                    .insert((pull, look.head_oid.clone(), look.kind))
                 {
                     self.comparing.session_looks.push(look.clone());
                     self.comparing.pending.push(look);
@@ -1947,29 +1980,19 @@ impl ReviewSurface {
     /// Ask for the current layer's version steps (each pair of consecutive versions compared),
     /// once per head, when it is compared and its history has several versions.
     pub(super) fn request_steps(&mut self, host: &UiContext) {
-        let Some(number) = self.current_layer_number() else {
+        let Some(layer) = self.current_layer_source() else {
             return;
         };
-        let Some(layer) = self
-            .layer_sources()
-            .into_iter()
-            .find(|layer| layer.number == number)
-        else {
-            return;
-        };
+        let (number, pull) = (layer.number, layer.pull());
         if !self.comparing.pairs.contains_key(&layer.source_id)
             || self
                 .comparing
                 .steps_asked
-                .contains(&(number, layer.head.clone()))
+                .contains(&(pull.clone(), layer.head.clone()))
         {
             return;
         }
-        let Some(versions) = self
-            .stack_history
-            .as_ref()
-            .and_then(|history| history.layers.iter().find(|layer| layer.number == number))
-        else {
+        let Some(versions) = self.versions_of(&pull) else {
             return;
         };
         // A history that does not know the head shown yet (a push seen before the history
@@ -2004,7 +2027,7 @@ impl ReviewSurface {
             .collect();
         self.comparing
             .steps_asked
-            .insert((number, layer.head.clone()));
+            .insert((pull.clone(), layer.head.clone()));
         if asked.is_empty() {
             return;
         }
@@ -2023,7 +2046,7 @@ impl ReviewSurface {
                 })
                 .await;
             inbox.push(Message::CompareSteps(Box::new(StepsArrived {
-                number,
+                pull,
                 head,
                 current_version: current + 1,
                 versions: asked,
@@ -2056,14 +2079,14 @@ impl ReviewSurface {
         let Some(layer) = self
             .layer_sources()
             .into_iter()
-            .find(|layer| layer.number == arrived.number)
+            .find(|layer| layer.pull() == arrived.pull)
         else {
             return;
         };
         let current = layer.head == layer_steps.head;
         self.comparing
             .steps
-            .insert(arrived.number, layer_steps.clone());
+            .insert(arrived.pull, layer_steps.clone());
         if !current {
             return;
         }

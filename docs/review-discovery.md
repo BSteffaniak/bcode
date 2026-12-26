@@ -107,7 +107,8 @@ confirmations as well as file contents so newly discovered layers can be reconci
 ## Fetching
 
 Every layer needs its head and base commits under review-owned refs
-(`refs/bcode-review/pull/<N>/{head,base}`).
+(`refs/bcode-review/pull/<host>/<owner>/<name>/<N>/{head,base}`, so that equal numbers of two
+repositories never share one).
 
 * One open resolves each stack once and fetches each pull request once, however many sources
   (for example "step through every layer") name it.

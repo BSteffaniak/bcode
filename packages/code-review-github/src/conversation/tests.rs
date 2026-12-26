@@ -574,35 +574,9 @@ fn diff_hunks_keep_their_end_within_bounds() {
     assert!(kept.ends_with(&format!("+9 {}", "x".repeat(1_000))));
 }
 
-/// Run the calling test, `name`, again in a process that finds the stand-in for `gh` and no
-/// token: every request goes to the stand-in, none to GitHub. Returns whether this is that
-/// process.
+/// [`crate::tests::with_stand_in_gh`] for the test `name` of this module.
 fn with_stand_in_gh(name: &str) -> bool {
-    const MARK: &str = "BCODE_TEST_STAND_IN_GH";
-    if std::env::var_os(MARK).is_some() {
-        return true;
-    }
-    let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/../forge/tests/fixtures/bin");
-    let path = std::env::var("PATH").unwrap_or_default();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            &format!("conversation::tests::{name}"),
-            "--exact",
-            "--nocapture",
-        ])
-        .env(MARK, "1")
-        .env("PATH", format!("{bin}:{path}"))
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GH_TOKEN")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    false
+    crate::tests::with_stand_in_gh(&format!("conversation::tests::{name}"))
 }
 
 /// Run `change` on a pull request where the stand-in for `gh` prints or fails with `answers`; the

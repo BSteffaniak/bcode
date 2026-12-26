@@ -19,14 +19,15 @@ pub use bcode_code_review_provider::{
     request_frame, response_of, with_cancel,
 };
 
+use crate::pull_address::PullAddress;
 use bcode_code_review_models::{
     PullRequestSummary, REVIEW_SOURCE_ERROR_FAILED, REVIEW_SOURCE_ERROR_PULL_NOT_FOUND,
-    ResolveReviewSourcesRequest, ReviewDiscoveryManifest, ReviewPullFetchResult,
-    ReviewPullFetchTarget, ReviewSource, ReviewSourceKind, ReviewSourceProviderManifest,
-    ReviewSourceProviderOutcome, ReviewSourceProviderResolution, ReviewSourcePullFetchRequest,
-    ReviewSourcePullsFetchRequest, ReviewSourcePullsGetRequest, ReviewSourcePullsListRequest,
-    ReviewSourcePullsListResponse, ReviewSourceStackResolveRequest,
-    ReviewSourceStackResolveResponse, ReviewStack,
+    REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY, ResolveReviewSourcesRequest,
+    ReviewDiscoveryManifest, ReviewPullFetchResult, ReviewPullFetchTarget, ReviewSource,
+    ReviewSourceKind, ReviewSourceProviderManifest, ReviewSourceProviderOutcome,
+    ReviewSourceProviderResolution, ReviewSourcePullFetchRequest, ReviewSourcePullsFetchRequest,
+    ReviewSourcePullsGetRequest, ReviewSourcePullsListRequest, ReviewSourcePullsListResponse,
+    ReviewSourceStackResolveRequest, ReviewSourceStackResolveResponse, ReviewStack,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -679,9 +680,13 @@ pub fn list_pulls(
 /// or an exact head branch name (see [`ReviewSourcePullsListRequest::query`]). `registry` notes
 /// them.
 ///
+/// A URL names its own repository, which is asked when `repository` is absent.
+///
 /// # Errors
 ///
 /// * The provider's error (for example `unauthenticated` or `unsupported_repository`).
+/// * `unsupported_repository` when `query` is the URL of a pull request of another repository
+///   than the provider answered for; the message names both.
 pub fn lookup_pulls(
     registry: &ProviderRegistry,
     route: &ProviderRoute,
@@ -694,6 +699,17 @@ pub fn lookup_pulls(
         repository,
         query: Some(query.to_owned()),
     })?;
+    if let Some(address) = PullAddress::parse(query)
+        && !address.answered_by(&listed)
+    {
+        return Err(ProviderCallError::new(
+            REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY,
+            format!(
+                "{address} is not a pull request of {}, which was asked",
+                listed.repository
+            ),
+        ));
+    }
     registry.note_pulls(&route.manifest.id, &listed.repository, &listed.pulls);
     Ok(listed)
 }

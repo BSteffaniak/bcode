@@ -413,7 +413,7 @@ fn a_version_of_one_pull_request_is_compared_in_place_and_an_older_one_is_read_o
     scenario.key("enter");
     settled(&mut scenario);
     let review = scenario.surface().review().expect("review");
-    assert!(review.comparing().picks().contains_key(&101));
+    assert!(picked(review, 101));
     let doc = document(&scenario);
     assert_eq!(kind_of(doc, 101), Some(DeltaKind::Changed));
     let top = source_of(doc, 101);
@@ -505,7 +505,11 @@ fn the_history_matrix_compares_in_place_without_opening_another_review() {
         Some(id)
     );
     assert!(
-        review.comparing().picks().contains_key(&101),
+        review
+            .comparing()
+            .picks()
+            .keys()
+            .any(|pull| pull.number == 101),
         "{:?}",
         review.comparing().picks()
     );
@@ -2042,7 +2046,7 @@ fn a_version_picked_while_a_baseline_is_in_effect_is_not_named_for_every_row() {
     scenario.key("enter");
     let screen = settled(&mut scenario);
     let review = scenario.surface().review().expect("review");
-    assert!(review.comparing().picks().contains_key(&101));
+    assert!(picked(review, 101));
     assert!(
         screen.contains("Changes since: [mixed"),
         "{}",
@@ -2113,4 +2117,13 @@ fn guiding_the_changes_starts_a_since_guide_and_asks_the_assistant_to_write_it()
             .any(|text| text.starts_with("Walk me through what changed since I last looked")),
         "the assistant is asked: {asked:?}"
     );
+}
+
+/// Whether a version of pull request `number` was picked to compare with.
+fn picked(review: &crate::surface::ReviewSurface, number: u64) -> bool {
+    review
+        .comparing()
+        .picks()
+        .keys()
+        .any(|pull| pull.number == number)
 }

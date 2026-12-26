@@ -25,6 +25,11 @@ pub const FAKE_PLUGIN: &str = "test.fake_review_source";
 pub const FAKE_PROVIDER: &str = "fake";
 /// Repository identifier it answers for.
 pub const FAKE_REPOSITORY: &str = "octo/fixture";
+/// Another repository it answers for when a pull request's address names it; its pull requests
+/// have the numbers of [`FAKE_REPOSITORY`]'s.
+pub const FAKE_OTHER_REPOSITORY: &str = "other/project";
+/// The name [`FAKE_REPOSITORY`] had before it was renamed, which its addresses may still have.
+pub const FAKE_OLD_REPOSITORY: &str = "octo/former";
 /// Pull request numbers, bottom of the stack first.
 pub const FAKE_PULLS: [u64; 4] = [100, 101, 102, 103];
 /// The pull request requesting my review.
@@ -553,6 +558,46 @@ impl FakeProvider {
         let request: ReviewSourcePullsListRequest =
             serde_json::from_slice(payload).expect("pulls request");
         let mut pulls = self.summaries();
+        let address = request
+            .query
+            .as_deref()
+            .and_then(crate::pull_address::PullAddress::parse);
+        if let Some(address) = address {
+            record(format!("{operation} {address}"));
+            let renamed = address.repository == FAKE_OLD_REPOSITORY;
+            let repository = if !self.ignores_addresses
+                && !renamed
+                && address.repository != FAKE_REPOSITORY
+            {
+                let served = request.repository.is_none()
+                    && address.host == "example.com"
+                    && address.repository == FAKE_OTHER_REPOSITORY;
+                if !served {
+                    return Err(ProviderCallError {
+                        code: bcode_code_review_models::REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY
+                            .to_owned(),
+                        message: format!("{address} is not a pull request of {FAKE_REPOSITORY}"),
+                    });
+                }
+                FAKE_OTHER_REPOSITORY
+            } else {
+                FAKE_REPOSITORY
+            };
+            pulls.retain(|pull| pull.number == address.number);
+            for pull in &mut pulls {
+                pull.url = Some(format!(
+                    "https://example.com/{repository}/pull/{}",
+                    pull.number
+                ));
+            }
+            return Ok(serde_json::to_vec(&ReviewSourcePullsListResponse {
+                repository: repository.to_owned(),
+                asked_as: renamed.then(|| FAKE_OLD_REPOSITORY.to_owned()),
+                default_branch: Some(BASE_BRANCH.to_owned()),
+                pulls,
+            })
+            .expect("encodes"));
+        }
         match request.query.as_deref() {
             Some(query) => {
                 record(format!("{operation} {query}"));
@@ -564,6 +609,7 @@ impl FakeProvider {
         pulls.sort_by_key(|pull| !pull.review_requested_from_me);
         Ok(serde_json::to_vec(&ReviewSourcePullsListResponse {
             repository: FAKE_REPOSITORY.to_owned(),
+            asked_as: None,
             default_branch: Some(BASE_BRANCH.to_owned()),
             pulls,
         })
@@ -653,7 +699,9 @@ impl FakeProvider {
             .collect();
         encode(
             serde_json::to_value(ReviewSourceStackResolveResponse {
-                repository: FAKE_REPOSITORY.to_owned(),
+                repository: request
+                    .repository
+                    .unwrap_or_else(|| FAKE_REPOSITORY.to_owned()),
                 stack: ReviewStack {
                     trunk: BASE_BRANCH.to_owned(),
                     rooted_at_default_branch: true,

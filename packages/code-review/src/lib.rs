@@ -41,6 +41,7 @@ mod placement;
 pub mod places;
 pub mod provider;
 pub mod publish_plan;
+pub mod pull_address;
 pub mod scope;
 pub mod selectors;
 pub mod session;

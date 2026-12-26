@@ -854,7 +854,9 @@ updated open pull requests, and typing filters that list. When what is typed (a 
 pull request URL, or exact head branch name) is not in it, the last row offers to look it up with
 the provider; `enter` asks, and what it finds joins the list. `bcode review stack` without a
 number looks up the current branch's pull request the same way, and so does the home screen's
-stack suggestion when the recent list does not show the branch's pull request.
+stack suggestion when the recent list does not show the branch's pull request. A URL is of the
+repository it names: the wizard refuses one of another repository than the review's. A renamed or
+transferred repository is the same one under each of its names, whichever the remote has.
 
 Resolving a stack asks the review discovery contributors (git history, Graphite) which branches
 belong to it, so the provider looks them up in a few batched requests, and adds their warnings

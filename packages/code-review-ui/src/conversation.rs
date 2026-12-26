@@ -327,7 +327,10 @@ impl Conversations {
             .map(|(key, _, read_at)| (key.clone(), *read_at))
             .collect();
         let keys: Vec<PullKey> = found.iter().map(|(key, _, _)| key.clone()).collect();
-        let activities = found.into_iter().map(|(_, activity, _)| activity).collect();
+        let activities = found
+            .into_iter()
+            .map(|(key, activity, _)| (key, activity))
+            .collect();
         self.read(&keys, Ok(activities), true);
         for (key, read_at) in first {
             if let Some(entry) = self.pulls.get_mut(&key) {
@@ -410,7 +413,7 @@ impl Conversations {
     pub fn read(
         &mut self,
         keys: &[PullKey],
-        result: Result<Vec<PullActivity>, String>,
+        result: Result<Vec<(PullKey, PullActivity)>, String>,
         cached: bool,
     ) -> Vec<(PullKey, Arrival)> {
         if !cached {
@@ -419,10 +422,10 @@ impl Conversations {
         let mut arrivals = Vec::new();
         match result {
             Ok(activities) => {
-                for activity in activities {
-                    let Some(key) = keys.iter().find(|key| key.number == activity.number) else {
+                for (key, activity) in activities {
+                    if !keys.contains(&key) {
                         continue;
-                    };
+                    }
                     let entry = self.pulls.entry(key.clone()).or_default();
                     if cached && entry.activity.is_some() {
                         continue;
@@ -855,8 +858,8 @@ pub async fn cached(services: ReviewServices, keys: Vec<PullKey>) -> Vec<CachedA
         .unwrap_or_default()
 }
 
-/// The pull requests' conversations as their providers report them now: one call per provider
-/// repository.
+/// The pull requests' conversations as their providers report them now, each with the pull request
+/// it was asked for: one call per provider repository.
 ///
 /// # Errors
 /// The first provider's failure.
@@ -864,7 +867,7 @@ pub async fn read(
     services: ReviewServices,
     repo: PathBuf,
     keys: Vec<PullKey>,
-) -> Result<Vec<PullActivity>, String> {
+) -> Result<Vec<(PullKey, PullActivity)>, String> {
     let registry = services.providers();
     services
         .blocking(move || {
@@ -877,13 +880,16 @@ pub async fn read(
             }
             let mut activities = Vec::new();
             for ((provider, repository), numbers) in groups {
-                activities.extend(core::fetch_activity(
-                    &registry,
-                    &repo,
-                    &provider,
-                    &repository,
-                    &numbers,
-                )?);
+                let fetched =
+                    core::fetch_activity(&registry, &repo, &provider, &repository, &numbers)?;
+                activities.extend(fetched.into_iter().map(|activity| {
+                    let key = PullKey {
+                        provider: provider.clone(),
+                        repository: repository.clone(),
+                        number: activity.number,
+                    };
+                    (key, activity)
+                }));
             }
             Ok(activities)
         })

@@ -1463,7 +1463,13 @@ fn the_stack_history_shows_a_push_and_compares_what_it_changed_in_place() {
         review.workspace().map(|workspace| workspace.id.clone()),
         Some(workspace.id)
     );
-    assert!(review.comparing().picks().contains_key(&103));
+    assert!(
+        review
+            .comparing()
+            .picks()
+            .keys()
+            .any(|pull| pull.number == 103)
+    );
     // The push added one file to #103: its tab says so.
     let (rail, _) = scenario.surface().review().unwrap().rail();
     assert!(

@@ -167,13 +167,16 @@ impl ReviewTools<'_> {
 
     /// What links of the review's pages may name besides its sources.
     fn link_context(review: &OpenReview) -> LinkContext {
-        let mut repositories: BTreeSet<String> = forge_repositories(&review.workspace.sources)
-            .into_values()
-            .filter_map(|url| github_repository_of_url(&url))
-            .collect();
+        let source_repositories: BTreeMap<String, String> =
+            forge_repositories(&review.workspace.sources)
+                .into_iter()
+                .filter_map(|(source, url)| Some((source, github_repository_of_url(&url)?)))
+                .collect();
+        let mut repositories: BTreeSet<String> = source_repositories.values().cloned().collect();
         repositories.extend(origin_repository(&review.repo_root));
         LinkContext {
             repositories,
+            source_repositories,
             pages: BTreeSet::new(),
         }
     }

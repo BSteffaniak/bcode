@@ -12,10 +12,12 @@
 
 use crate::services::ReviewServices;
 use bcode_code_review::provider::{ProviderCallError, ProviderRoute, lookup_pulls};
+use bcode_code_review::pull_address::PullAddress;
 use bcode_code_review_models::{
     GetReviewWorkspaceRequest, GetReviewWorkspaceResponse, ListReviewWorkspacesRequest,
-    ListReviewWorkspacesResponse, REVIEW_SOURCE_ERROR_UNAUTHENTICATED, ReviewRepoStateRequest,
-    ReviewRepoStateResponse, ReviewSourceKind, ReviewTarget, ReviewWorkspace,
+    ListReviewWorkspacesResponse, PullRequestSummary, REVIEW_SOURCE_ERROR_UNAUTHENTICATED,
+    ReviewRepoStateRequest, ReviewRepoStateResponse, ReviewSourceKind, ReviewTarget,
+    ReviewWorkspace,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -135,10 +137,9 @@ pub struct PullReference {
     pub url: Option<String>,
 }
 
-/// Parse `12`, `#12`, or a URL whose last numeric path segment is the number.
+/// Parse `12`, `#12`, or a pull request's URL (see [`PullAddress::parse`]).
 ///
-/// A URL such as `https://host/owner/name/pull/12/files` is also kept and matched against the
-/// providers' pull request URLs; nothing provider-specific is parsed here.
+/// The URL is kept: it names the pull request's repository too, which the provider is asked for.
 #[must_use]
 pub fn parse_pull_reference(text: &str) -> Option<PullReference> {
     let text = text.trim();
@@ -146,16 +147,8 @@ pub fn parse_pull_reference(text: &str) -> Option<PullReference> {
     if let Ok(number) = digits.parse::<u64>() {
         return (number > 0).then_some(PullReference { number, url: None });
     }
-    let (_, rest) = text.split_once("://")?;
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
-    let number = path
-        .split('/')
-        .skip(1)
-        .filter_map(|segment| segment.parse::<u64>().ok())
-        .last()
-        .filter(|number| *number > 0)?;
     Some(PullReference {
-        number,
+        number: PullAddress::parse(text)?.number,
         url: Some(text.to_owned()),
     })
 }
@@ -215,28 +208,36 @@ pub async fn resolve(
     }
 }
 
+/// The pull request `reference` names, as `route` knows it: the provider repository, the number,
+/// and (when it is listed) its summary. A URL is looked up in its own repository.
+async fn find_pull(
+    services: &ReviewServices,
+    route: &ProviderRoute,
+    repo: &Path,
+    reference: &str,
+) -> Result<(String, u64, Option<PullRequestSummary>), String> {
+    let wanted = parse_pull_reference(reference)
+        .ok_or_else(|| format!("{reference} is not a pull request number or URL"))?;
+    let (registry, asked, path) = (services.providers(), route.clone(), repo.to_path_buf());
+    let query = wanted.url.unwrap_or_else(|| wanted.number.to_string());
+    let listed = services
+        .blocking(move || lookup_pulls(&registry, &asked, &path, None, &query))
+        .await
+        .map_err(|error| provider_message(&route.manifest.label, &error))?;
+    let pull = listed
+        .pulls
+        .into_iter()
+        .find(|pull| pull.number == wanted.number);
+    Ok((listed.repository, wanted.number, pull))
+}
+
 async fn pull_request(
     services: &ReviewServices,
     repo: PathBuf,
     reference: &str,
 ) -> Result<ReviewWorkspace, String> {
-    let wanted = parse_pull_reference(reference)
-        .ok_or_else(|| format!("{reference} is not a pull request number or URL"))?;
     let route = provider(services, |route| route.manifest.capabilities.pull_fetch)?;
-    let (registry, asked, path) = (services.providers(), route.clone(), repo.clone());
-    let query = wanted.number.to_string();
-    let listed = services
-        .blocking(move || lookup_pulls(&registry, &asked, &path, None, &query))
-        .await
-        .map_err(|error| provider_message(&route.manifest.label, &error))?;
-    let pull = listed.pulls.iter().find(|pull| {
-        pull.number == wanted.number
-            || wanted
-                .url
-                .as_ref()
-                .is_some_and(|url| pull.url.as_deref() == Some(url.as_str()))
-    });
-    let number = pull.map_or(wanted.number, |pull| pull.number);
+    let (repository, number, pull) = find_pull(services, &route, &repo, reference).await?;
     let title = pull.map_or_else(
         || format!("Pull request #{number}"),
         |pull| format!("#{number} {}", pull.title),
@@ -246,7 +247,7 @@ async fn pull_request(
         Some(title),
         vec![ReviewSourceKind::PullRequest {
             provider: route.manifest.id.clone(),
-            repository: listed.repository,
+            repository,
             number,
         }],
     ))
@@ -264,7 +265,12 @@ async fn stack(
     let (number, repository, head_branch) = if let Some(reference) = reference {
         let wanted = parse_pull_reference(reference)
             .ok_or_else(|| format!("{reference} is not a pull request number or URL"))?;
-        (wanted.number, None, None)
+        if wanted.url.is_some() {
+            let (repository, number, pull) = find_pull(services, &route, &repo, reference).await?;
+            (number, Some(repository), pull.map(|pull| pull.head_branch))
+        } else {
+            (wanted.number, None, None)
+        }
     } else {
         let state: ReviewRepoStateResponse = services
             .call(ReviewRepoStateRequest {

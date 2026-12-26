@@ -6,7 +6,9 @@ use super::app::{fixture, listed, open, settled};
 use crate::app::{ReviewApp, RouteName};
 use crate::entry::{Entry, NO_PROVIDER};
 use crate::testing::backend::TestBackend;
-use crate::testing::fake_provider::{FAKE_PROVIDER, FAKE_REPOSITORY, FakeProvider};
+use crate::testing::fake_provider::{
+    FAKE_OLD_REPOSITORY, FAKE_OTHER_REPOSITORY, FAKE_PROVIDER, FAKE_REPOSITORY, FakeProvider,
+};
 use crate::testing::fixture::{BASE_BRANCH, GitFixture, HEAD_BRANCH, UNICODE_FILE};
 use crate::testing::harness::{Scenario, Screen};
 use bcode_code_review_models::{
@@ -1418,4 +1420,53 @@ fn home_offers_files_reviews_and_the_file_panel_reviews_folders_as_they_are_now(
         }
     }
     panic!("no folder row in the file panel");
+}
+
+#[test]
+fn an_address_of_another_repository_is_looked_up_and_not_answered_by_the_same_number_here() {
+    let fixture = fixture();
+    let backend = Arc::new(TestBackend::default().with_provider(FakeProvider::new(fixture.root())));
+    let mut scenario = wizard(&fixture, &backend);
+    let screen = pick_type(&mut scenario, 5);
+    assert!(screen.contains("#101 Layer 101"), "{}", screen.text());
+    let here = format!("https://example.com/{FAKE_REPOSITORY}/pull/101");
+    let there = format!("https://example.com/{FAKE_OTHER_REPOSITORY}/pull/101");
+    scenario.paste(&here);
+    settled(&mut scenario);
+    assert_eq!(
+        scenario.surface().wizard().unwrap().picker().focused(),
+        Some("101")
+    );
+    scenario.key("esc");
+    let mut scenario = wizard(&fixture, &backend);
+    pick_type(&mut scenario, 5);
+    scenario.paste(&there);
+    settled(&mut scenario);
+    assert_eq!(
+        scenario.surface().wizard().unwrap().picker().focused(),
+        Some("pull-lookup")
+    );
+    // The review being made is of this repository: the other one is refused, naming both.
+    scenario.key("enter");
+    let screen = settled(&mut scenario);
+    let error = screen.text();
+    assert!(
+        error.contains(FAKE_REPOSITORY) && error.contains("example.com/other/project#101"),
+        "{error}"
+    );
+    // The name this repository had before is this repository.
+    let mut scenario = wizard(&fixture, &backend);
+    pick_type(&mut scenario, 5);
+    scenario.paste(&format!(
+        "https://example.com/{FAKE_OLD_REPOSITORY}/pull/101"
+    ));
+    settled(&mut scenario);
+    scenario.key("enter");
+    let screen = settled(&mut scenario);
+    assert_eq!(
+        scenario.surface().wizard().unwrap().picker().focused(),
+        Some("101"),
+        "{}",
+        screen.text()
+    );
 }

@@ -116,13 +116,20 @@ impl ReviewSurface {
         }));
     }
 
-    /// Each layer's approvals and requests for changes, from its conversation.
+    /// Each layer's approvals and requests for changes, from its conversation: of the pull
+    /// requests of the history's repository.
     fn review_marks(&self) -> std::collections::BTreeMap<u64, Vec<history::ReviewMark>> {
         use bcode_code_review_models::ReviewState;
+        let Some(news) = &self.stack_news else {
+            return BTreeMap::new();
+        };
         self.talk
             .data
             .links
             .iter()
+            .filter(|link| {
+                link.pull.provider == news.provider && link.pull.repository == news.repository
+            })
             .filter_map(|link| {
                 let activity = self.talk.data.activity(&link.pull)?;
                 let marks = activity

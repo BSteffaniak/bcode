@@ -3757,6 +3757,9 @@ interface review-model {
     record review-source-pulls-list-response {
         /// Provider repository identifier the list belongs to.
         repository: string,
+        /// What the query's URL calls the repository, when that is another name of `repository` (a
+        /// renamed or transferred repository answers to its old names too).
+        asked_as: string?,
         /// The repository's default branch, when known.
         default_branch: string?,
         /// Open pull requests: review requested from me first, then most recently updated.
@@ -3773,7 +3776,7 @@ interface review-model {
         /// number (`123`, `#123`) or URL, or an exact head branch name. A repository's recent list
         /// is bounded, so this finds pull requests that are not in it. A URL names its repository
         /// too: without `repository` the answer is about the URL's, and with another `repository`
-        /// than the URL's the lookup fails with
+        /// than the URL's (not just another name of it) the lookup fails with
         /// [`crate::REVIEW_SOURCE_ERROR_UNSUPPORTED_REPOSITORY`].
         query: string?,
     }

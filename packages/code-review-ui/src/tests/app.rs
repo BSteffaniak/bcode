@@ -10,7 +10,10 @@ use crate::entry::{Entry, TRANSIENT_WORKSPACE_ID};
 use crate::home::model::{RowKey, SuggestionAction};
 use crate::notes::NoteScope;
 use crate::testing::backend::TestBackend;
-use crate::testing::fake_provider::{FAKE_PROVIDER, FAKE_REPOSITORY, FAKE_REQUESTED, FakeProvider};
+use crate::testing::fake_provider::{
+    FAKE_OLD_REPOSITORY, FAKE_OTHER_REPOSITORY, FAKE_PROVIDER, FAKE_REPOSITORY, FAKE_REQUESTED,
+    FakeProvider,
+};
 use crate::testing::fixture::{BASE_BRANCH, FixtureSpec, GitFixture, HEAD_BRANCH};
 use crate::testing::harness::{Scenario, Screen};
 use bcode_code_review_models::{
@@ -1273,4 +1276,75 @@ fn a_dismissed_stack_warning_stays_dismissed_unless_configured_to_remind() {
     settled(&mut scenario);
     let (scenario, _) = open(&fixture, &every, stack(), 140, 40);
     assert!(shows(&scenario));
+}
+
+#[test]
+fn a_pull_requests_address_opens_it_in_the_repository_it_names() {
+    let fixture = fixture();
+    let backend = Arc::new(TestBackend::default().with_provider(FakeProvider::new(fixture.root())));
+    let other = format!("https://example.com/{FAKE_OTHER_REPOSITORY}/pull/101");
+    let repositories = |scenario: &Scenario<ReviewApp>| -> Vec<String> {
+        scenario
+            .surface()
+            .review()
+            .expect("review")
+            .workspace()
+            .expect("workspace")
+            .sources
+            .iter()
+            .map(|source| match &source.kind {
+                ReviewSourceKind::PullRequest { repository, .. }
+                | ReviewSourceKind::StackLayer { repository, .. }
+                | ReviewSourceKind::Stack { repository, .. } => repository.clone(),
+                kind => panic!("{kind:?}"),
+            })
+            .collect()
+    };
+    let entry = Entry::PullRequest {
+        reference: other.clone(),
+    };
+    let (scenario, _) = open(&fixture, &backend, entry, 140, 40);
+    assert_eq!(repositories(&scenario), [FAKE_OTHER_REPOSITORY]);
+    // By the name the repository had before, it is the same pull request as by its number.
+    let entry = Entry::PullRequest {
+        reference: format!("https://example.com/{FAKE_OLD_REPOSITORY}/pull/101"),
+    };
+    let (scenario, _) = open(&fixture, &backend, entry, 140, 40);
+    assert_eq!(repositories(&scenario), [FAKE_REPOSITORY]);
+
+    let entry = Entry::Stack {
+        reference: Some(other),
+    };
+    let (scenario, _) = open(&fixture, &backend, entry, 140, 40);
+    let named = repositories(&scenario);
+    assert_ne!(named, [""; 0]);
+    assert!(
+        named.iter().all(|name| name == FAKE_OTHER_REPOSITORY),
+        "{named:?}"
+    );
+}
+
+#[test]
+fn an_address_the_provider_answers_for_another_repository_is_refused_naming_both() {
+    let fixture = fixture();
+    let provider = FakeProvider::new(fixture.root()).ignoring_addresses();
+    let backend = Arc::new(TestBackend::default().with_provider(provider));
+    let reference = format!("https://example.com/{FAKE_OTHER_REPOSITORY}/pull/101");
+    for entry in [
+        Entry::PullRequest {
+            reference: reference.clone(),
+        },
+        Entry::Stack {
+            reference: Some(reference),
+        },
+    ] {
+        let (scenario, screen) = open(&fixture, &backend, entry, 140, 40);
+        assert_eq!(scenario.surface().route_name(), RouteName::Opening);
+        let error = scenario.surface().opening_error().unwrap_or_default();
+        assert!(
+            error.contains(FAKE_OTHER_REPOSITORY) && error.contains(FAKE_REPOSITORY),
+            "{error}\n{}",
+            screen.text()
+        );
+    }
 }

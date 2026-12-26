@@ -68,10 +68,15 @@ pub fn forge_repositories(sources: &[ReviewSource]) -> BTreeMap<String, String> 
                 provider,
                 repository,
                 ..
-            } if provider == "github" => Some((
-                source.id.clone(),
-                format!("https://{GITHUB_HOST}/{repository}"),
-            )),
+            } if provider == "github" => {
+                // `owner/name` on github.com, `host/owner/name` elsewhere.
+                let address = if repository.split('/').count() > 2 {
+                    format!("https://{repository}")
+                } else {
+                    format!("https://{GITHUB_HOST}/{repository}")
+                };
+                Some((source.id.clone(), address))
+            }
             _ => None,
         })
         .collect()

@@ -506,7 +506,8 @@ fn baseline_name(comparing: &super::compare::Comparing) -> String {
         },
         |at| format!("stack_at={at}"),
     );
-    for (number, pair) in comparing.picks() {
+    for (pull, pair) in comparing.picks() {
+        let number = pull.number;
         let _ = write!(
             name,
             " versions=#{number}:{}..{}",

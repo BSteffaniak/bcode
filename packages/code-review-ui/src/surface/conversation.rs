@@ -45,8 +45,8 @@ pub enum ConversationMessage {
     Read {
         /// What was read.
         keys: Vec<PullKey>,
-        /// The conversations, or why not.
-        result: Result<Vec<PullActivity>, String>,
+        /// The conversations with their pull requests, or why not.
+        result: Result<Vec<(PullKey, PullActivity)>, String>,
     },
     /// Threads were placed on the review (for conversations at `revision`).
     Placed {
@@ -891,6 +891,10 @@ impl ReviewSurface {
             conversations: &self.talk.data,
             seen: &self.talk.seen,
             history: self.stack_history.as_ref(),
+            history_of: self
+                .stack_news
+                .as_ref()
+                .map(|news| (news.provider.as_str(), news.repository.as_str())),
             show_all: &self.talk.show_all,
             viewed_layers,
             overview: self.services.conversation_config().overview,

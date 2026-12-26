@@ -13,6 +13,7 @@ fn file(path: &str) -> FileLink {
 fn context() -> LinkContext {
     LinkContext {
         repositories: ["Acme/Widgets".to_owned()].into(),
+        source_repositories: BTreeMap::new(),
         pages: ["overview".to_owned(), "layers".to_owned()].into(),
     }
 }
@@ -333,5 +334,24 @@ fn layers_and_pages_resolve_against_the_review_and_guide() {
     assert_eq!(
         resolved("#retry-policy"),
         Resolution::Anchor("retry-policy".to_owned())
+    );
+}
+
+#[test]
+fn a_pull_request_link_names_the_layer_of_its_own_repository() {
+    let context = LinkContext {
+        repositories: ["acme/widgets".to_owned(), "acme/gadgets".to_owned()].into(),
+        source_repositories: [("l101".to_owned(), "acme/widgets".to_owned())].into(),
+        pages: BTreeSet::new(),
+    };
+    let link = |href: &str| resolve(&stack(), &context, &parse_href(href));
+
+    assert!(matches!(
+        link("https://github.com/acme/widgets/pull/101"),
+        Resolution::Layer { number: 101, .. }
+    ));
+    assert_eq!(
+        link("https://github.com/acme/gadgets/pull/101"),
+        Resolution::Keep
     );
 }

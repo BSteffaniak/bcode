@@ -76,6 +76,8 @@ pub struct CardContext<'a> {
     pub seen: &'a BTreeMap<String, u64>,
     /// The stack's history, for whether reviews still apply.
     pub history: Option<&'a StackTimeline>,
+    /// The provider and repository `history` is of, where they are known.
+    pub history_of: Option<(&'a str, &'a str)>,
     /// Sources whose cards show everything.
     pub show_all: &'a BTreeSet<String>,
     /// Layers fully viewed that the viewer may approve.
@@ -521,7 +523,12 @@ fn reviews(
     if !latest.is_empty() || !activity.requested.is_empty() {
         rows.row(vec![(Span::styled(" Reviews", theme.title), None)]);
     }
-    let layer = cx.history.and_then(|timeline| {
+    let own_history = cx.history.filter(|_| {
+        cx.history_of.is_none_or(|(provider, repository)| {
+            provider == link.pull.provider && repository == link.pull.repository
+        })
+    });
+    let layer = own_history.and_then(|timeline| {
         timeline
             .layers
             .iter()

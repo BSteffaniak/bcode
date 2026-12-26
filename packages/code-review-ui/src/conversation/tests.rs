@@ -90,7 +90,7 @@ fn signals_within_the_gap_become_one_later_read() {
     assert_eq!(talk.signal([key(1)], gap), Next::Read(vec![key(1)]));
     // A read is in flight: later signals wait for it.
     assert_eq!(talk.signal([key(2)], gap), Next::Wait);
-    talk.read(&[key(1)], Ok(vec![activity(1)]), false);
+    talk.read(&[key(1)], Ok(vec![(key(1), activity(1))]), false);
     // Within the gap of the last read: one delayed read, however many signals.
     assert!(matches!(talk.signal([key(1)], gap), Next::After(_)));
     assert_eq!(talk.signal([key(2)], gap), Next::Wait);
@@ -120,7 +120,7 @@ fn a_second_read_reports_what_arrived_from_others() {
     let mut first = activity(1);
     first.comments = vec![comment("c1", "ana", 10)];
     assert_eq!(
-        talk.read(&[key(1)], Ok(vec![first.clone()]), false),
+        talk.read(&[key(1)], Ok(vec![(key(1), first.clone())]), false),
         Vec::new()
     );
     let mut second = first;
@@ -145,7 +145,7 @@ fn a_second_read_reports_what_arrived_from_others() {
         url: None,
     });
     let arrivals: Vec<String> = talk
-        .read(&[key(1)], Ok(vec![second]), false)
+        .read(&[key(1)], Ok(vec![(key(1), second)]), false)
         .iter()
         .map(|(key, arrival)| arrival_text(key, arrival))
         .collect();
@@ -169,7 +169,7 @@ fn what_is_new_is_what_others_did_after_the_viewer_looked() {
     assert!(is_new(&pull, Some(5)));
     assert_eq!(newest_from_others(&pull), 10);
     let mut talk = conversations(&[1], false);
-    talk.read(&[key(1)], Ok(vec![pull]), false);
+    talk.read(&[key(1)], Ok(vec![(key(1), pull)]), false);
     assert!(talk.overview_open(&key(1), OverviewMode::Auto, Some(5)));
     assert!(!talk.overview_open(&key(1), OverviewMode::Auto, Some(10)));
     assert!(!talk.overview_open(&key(1), OverviewMode::Collapsed, Some(5)));
@@ -333,11 +333,32 @@ fn conversations_are_as_fresh_as_their_oldest_read_and_the_cache_keeps_its_time(
     ]);
     assert_eq!(conversations.read_at_ms(), Some(1_000_000));
     // Read from the provider: newer, but the snapshot is as old as its oldest pull request.
-    conversations.read(&[key(1)], Ok(vec![activity(1)]), false);
+    conversations.read(&[key(1)], Ok(vec![(key(1), activity(1))]), false);
     assert_eq!(conversations.read_at_ms(), Some(1_000_000));
-    conversations.read(&[key(2)], Ok(vec![activity(2)]), false);
+    conversations.read(&[key(2)], Ok(vec![(key(2), activity(2))]), false);
     assert!(conversations.read_at_ms() > Some(1_000_000));
     // The cache answering late does not make a read conversation older.
     conversations.read_cached(vec![(key(1), activity(1), then)]);
     assert!(conversations.read_at_ms() > Some(1_000_000));
+}
+
+/// Pull requests of two repositories can have the same number: each keeps its own conversation.
+#[test]
+fn equal_numbers_of_two_repositories_keep_their_own_conversations() {
+    let other = PullKey {
+        repository: "other/project".to_owned(),
+        ..key(1)
+    };
+    let (mut here, mut there) = (activity(1), activity(1));
+    here.comments = vec![comment("here", "ana", 10)];
+    there.comments = vec![comment("there", "bob", 20)];
+    let mut talk = Conversations::default();
+    talk.read(
+        &[key(1), other.clone()],
+        Ok(vec![(other.clone(), there), (key(1), here)]),
+        false,
+    );
+    let shown = |key: &PullKey| talk.activity(key).expect("read").comments[0].id.clone();
+    assert_eq!(shown(&key(1)), "here");
+    assert_eq!(shown(&other), "there");
 }

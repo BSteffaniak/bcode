@@ -2403,7 +2403,7 @@ impl ReviewSurface {
             Message::SavedAs(result) => self.finish_save_review(*result),
             Message::Publish(result) => self.apply_publish(result),
             Message::Import(result) => self.apply_import(result),
-            Message::Looks(numbers, result) => self.apply_looks(&numbers, result, host),
+            Message::Looks(pulls, result) => self.apply_looks(&pulls, result, host),
             Message::Compared(result) => self.apply_compared(result),
             Message::CompareSteps(arrived) => self.apply_steps(*arrived),
             Message::PathCompletions { generation, result } => {
@@ -5245,6 +5245,10 @@ impl ReviewSurface {
                 conversations: &self.talk.data,
                 seen: &self.talk.seen,
                 history: self.stack_history.as_ref(),
+                history_of: self
+                    .stack_news
+                    .as_ref()
+                    .map(|news| (news.provider.as_str(), news.repository.as_str())),
                 show_all: &self.talk.show_all,
                 viewed_layers: viewed,
                 overview: self.services.conversation_config().overview,

@@ -630,15 +630,13 @@ impl ReviewSurface {
         {
             return Err(format!("#{number} is not a pull request of this review"));
         }
-        self.stack_history
-            .as_ref()
-            .ok_or_else(|| {
-                format!("the versions of #{number} are loading; call again in a moment")
-            })?
-            .layers
-            .iter()
-            .find(|layer| layer.number == number)
-            .map(|layer| layer.versions.len())
+        if self.stack_history.is_none() {
+            return Err(format!(
+                "the versions of #{number} are loading; call again in a moment"
+            ));
+        }
+        self.layer_in_history(number)
+            .and_then(|layer| Some(self.versions_of(&layer.pull())?.versions.len()))
             .ok_or_else(|| format!("#{number} has no recorded versions yet"))
     }
 

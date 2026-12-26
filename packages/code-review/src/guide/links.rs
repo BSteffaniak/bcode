@@ -371,6 +371,8 @@ pub enum Resolution {
 pub struct LinkContext {
     /// Repositories GitHub links may name (`owner/name`), compared case-insensitively.
     pub repositories: BTreeSet<String>,
+    /// The repository (`owner/name`) of a source, by source id, where it is known.
+    pub source_repositories: BTreeMap<String, String>,
     /// Ids of the pages of the guide.
     pub pages: BTreeSet<String>,
 }
@@ -380,6 +382,13 @@ impl LinkContext {
         self.repositories
             .iter()
             .any(|known| known.eq_ignore_ascii_case(repository))
+    }
+
+    /// Whether `source_id` may be of `repository`: it is, or its repository is not known.
+    fn may_be_of(&self, source_id: &str, repository: &str) -> bool {
+        self.source_repositories
+            .get(source_id)
+            .is_none_or(|of| of.eq_ignore_ascii_case(repository))
     }
 }
 
@@ -489,7 +498,12 @@ pub fn resolve(
             }
             sources
                 .iter()
-                .find(|source| source.number == Some(*number))
+                .find(|source| {
+                    source.number == Some(*number)
+                        && github.as_deref().is_none_or(|repository| {
+                            context.may_be_of(&source.source_id, repository)
+                        })
+                })
                 .map_or(Resolution::Keep, |source| Resolution::Layer {
                     number: *number,
                     source_id: source.source_id.clone(),

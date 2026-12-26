@@ -384,14 +384,10 @@ impl ReviewSurface {
                     .stack_history
                     .as_ref()
                     .is_some_and(|history| !history.pushes.is_empty()),
-                versions: number.is_some_and(|number| {
-                    self.stack_history.as_ref().is_some_and(|history| {
-                        history
-                            .layers
-                            .iter()
-                            .any(|layer| layer.number == number && layer.versions.len() >= 2)
-                    })
-                }),
+                versions: self
+                    .current_layer_source()
+                    .and_then(|layer| Some(self.versions_of(&layer.pull())?.versions.len()))
+                    .is_some_and(|versions| versions >= 2),
             },
             view_key: self.action_keys.get("compare_view").cloned(),
             progress: (counts.pending > 0).then(|| summary(counts, true)[0].clone()),
@@ -409,11 +405,10 @@ impl ReviewSurface {
     /// The versions picked, in words (`#101 v2 → now`).
     fn picks_label(&self) -> String {
         let picks = self.comparing.picks();
-        let name = |number: u64, pair: &bcode_code_review_models::LayerPair| {
-            let versions = self
-                .stack_history
-                .as_ref()
-                .and_then(|history| history.layers.iter().find(|layer| layer.number == number));
+        let name = |pull: &crate::conversation::PullKey,
+                    pair: &bcode_code_review_models::LayerPair| {
+            let number = pull.number;
+            let versions = self.versions_of(pull);
             let index = |head: &str| {
                 versions.and_then(|layer| {
                     layer
@@ -436,7 +431,7 @@ impl ReviewSurface {
             format!("#{number} {from} → {to}")
         };
         match picks.iter().next() {
-            Some((number, pair)) if picks.len() == 1 => name(*number, pair),
+            Some((pull, pair)) if picks.len() == 1 => name(pull, pair),
             _ => format!("{} pull requests picked", picks.len()),
         }
     }
@@ -646,19 +641,22 @@ impl ReviewSurface {
 
     /// Open the version picker of the current pull request.
     pub(super) fn open_version_picker(&mut self, host: &UiContext) {
-        let Some(number) = self.current_layer_number() else {
+        let Some(pull) = self.current_layer_source().map(|layer| layer.pull()) else {
             self.set_status(
                 "put the cursor in a pull request first",
                 StatusSeverity::Info,
             );
             return;
         };
-        let Some(layer) = self
-            .stack_history
-            .as_ref()
-            .and_then(|history| history.layers.iter().find(|layer| layer.number == number))
-            .cloned()
-        else {
+        let number = pull.number;
+        if !self.in_history(&pull) {
+            self.set_status(
+                format!("#{number} is not of the stack's repository: its versions are not read"),
+                StatusSeverity::Info,
+            );
+            return;
+        }
+        let Some(layer) = self.versions_of(&pull).cloned() else {
             self.load_history_quietly(host);
             self.set_status(
                 "reading the pull request's versions; try again in a moment",
@@ -674,7 +672,7 @@ impl ReviewSurface {
             return;
         }
         // Preselect what the layer is compared with now.
-        let picked = self.comparing.picks().get(&number).cloned();
+        let picked = self.comparing.picks().get(&pull).cloned();
         let index_of = |head: &str| {
             layer
                 .versions
@@ -686,7 +684,7 @@ impl ReviewSurface {
             .and_then(|pair| pair.from.as_ref())
             .and_then(|from| index_of(&from.head_oid));
         let to = picked.as_ref().and_then(|pair| index_of(&pair.to.head_oid));
-        let looks = self.comparing.looks_of(number);
+        let looks = self.comparing.looks_of(&pull);
         self.modal = Some(Modal::Versions(VersionPicker::new(
             layer,
             looks,

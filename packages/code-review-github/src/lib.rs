@@ -11,7 +11,7 @@
 //! their base/head branch relationships on GitHub (Graphite-style and GitHub native stacked pull
 //! requests; no tool-specific metadata, though Graphite's synthetic `graphite-base/<N>` branches
 //! are matched to parents by commit), and fetches a pull request's head and base commits into a
-//! review-owned reference namespace (`refs/bcode-review/pull/<N>/{head,base}`) so they never
+//! review-owned reference namespace (`refs/bcode-review/pull/<host>/<owner>/<name>/<N>/{head,base}`) so they never
 //! touch the user's branches or remote-tracking references.
 //!
 //! It also reads pull requests' push history and conversations, watches them for changes, and
@@ -194,9 +194,10 @@ impl ReviewSourceProvider for GitHubReviewSource {
         &self,
         request: &ReviewSourcePullsListRequest,
     ) -> ProviderResult<ReviewSourcePullsListResponse> {
-        let repository = Repository::resolve(
+        let (repository, asked_as) = Repository::of_lookup(
             std::path::Path::new(&request.repo_path),
             request.repository.as_deref(),
+            request.query.as_deref().unwrap_or_default(),
         )?;
         let github = repository.github(std::path::Path::new(&request.repo_path));
         let list = match request.query.as_deref().map(str::trim) {
@@ -205,7 +206,10 @@ impl ReviewSourceProvider for GitHubReviewSource {
                 .open_pull_requests(&repository.0)
                 .map_err(ReviewSourceError::from)?,
         };
-        Ok(pulls_list_response(&repository, list))
+        Ok(ReviewSourcePullsListResponse {
+            asked_as,
+            ..pulls_list_response(&repository, list)
+        })
     }
 
     fn get_pulls(
@@ -394,6 +398,7 @@ impl ReviewSourceProvider for GitHubReviewSource {
         Ok(fetch_pull(
             std::path::Path::new(&request.repo_path),
             &remote,
+            &repository.0,
             request.number,
             &base_branch,
         )?)
@@ -412,11 +417,15 @@ impl ReviewSourceProvider for GitHubReviewSource {
             fetched: fetch_pulls(
                 std::path::Path::new(&request.repo_path),
                 &remote,
+                &repository.0,
                 &request.pulls,
             )?,
         })
     }
 }
+
+/// Remotes' repositories asked about when an address could name one of them by another name.
+const MAX_RENAME_CANDIDATES: usize = 10;
 
 /// A GitHub repository named by a review-source request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -443,6 +452,124 @@ impl Repository {
                         .to_string(),
                 )
             })
+    }
+
+    /// The repository a lookup of `query` asks: `identifier`, else the one `query` names when it
+    /// is a pull request's address, else the checkout's. An address of another repository than
+    /// `identifier`, or on a host the checkout has nothing to do with (which would be sent this
+    /// machine's credentials for it), is refused.
+    ///
+    /// A renamed or transferred repository has several names, and its remote can still have an old
+    /// one: GitHub is asked whether an address of another name is of `identifier`, or of a remote's
+    /// repository. That one then answers, so it is fetched through its remote, and the name the
+    /// address has for it is returned too.
+    fn of_lookup(
+        repo_path: &Path,
+        identifier: Option<&str>,
+        query: &str,
+    ) -> Result<(Self, Option<String>), ReviewSourceError> {
+        let Some((named, number)) = addressed_pull(query) else {
+            return Ok((Self::resolve(repo_path, identifier)?, None));
+        };
+        let own = Self::resolve(repo_path, identifier);
+        if let Ok(own) = &own
+            && same_repository(&own.display(), &named.display())
+        {
+            return Ok((own.clone(), None));
+        }
+        let candidates = if identifier.is_some() {
+            own.iter().cloned().collect()
+        } else {
+            Self::of_remotes(repo_path)
+        };
+        match named.renamed_among(repo_path, candidates) {
+            Ok(Some(own)) => return Ok((own, Some(named.display()))),
+            // The lookup itself says why GitHub cannot be asked, unless it is refused below.
+            Err(error) if identifier.is_some() => return Err(error),
+            Ok(None) | Err(_) => {}
+        }
+        let known_host = || {
+            named.0.host == bcode_forge::GITHUB_HOST
+                || remotes(repo_path).iter().any(|(_, url)| {
+                    RepositoryRef::from_remote_url(url)
+                        .is_some_and(|remote| remote.host == named.0.host)
+                })
+        };
+        let refused = if identifier.is_some() {
+            Some("another repository is asked for here")
+        } else if known_host() {
+            None
+        } else {
+            Some("no git remote of this checkout is on that host")
+        };
+        match refused {
+            None => Ok((named, None)),
+            Some(reason) => Err(ReviewSourceError::UnsupportedRepository(format!(
+                "#{number} is a pull request of {}, not of {}: {reason}",
+                named.display(),
+                own.map_or_else(|_| "this checkout".to_owned(), |own| own.display()),
+            ))),
+        }
+    }
+
+    /// The repositories the local remotes name, `origin`'s first.
+    fn of_remotes(repo_path: &Path) -> Vec<Self> {
+        let mut repositories: Vec<Self> = Vec::new();
+        for (_, url) in remotes(repo_path) {
+            if let Some(repository) = RepositoryRef::from_remote_url(&url).map(Self)
+                && !repositories.contains(&repository)
+            {
+                repositories.push(repository);
+            }
+        }
+        repositories
+    }
+
+    /// The one of `candidates` that is this repository, as GitHub resolves their names now. Only
+    /// those on its host are asked about, in one request; without any, GitHub is not asked.
+    fn renamed_among(
+        &self,
+        repo_path: &Path,
+        mut candidates: Vec<Self>,
+    ) -> Result<Option<Self>, ReviewSourceError> {
+        candidates.retain(|candidate| candidate.0.host == self.0.host);
+        candidates.truncate(MAX_RENAME_CANDIDATES);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut parameters = Vec::new();
+        let mut fields = String::new();
+        let mut variables = serde_json::Map::new();
+        for (index, repository) in std::iter::once(self).chain(&candidates).enumerate() {
+            parameters.push(format!("$owner{index}: String!, $name{index}: String!"));
+            let _ = write!(
+                fields,
+                " r{index}: repository(owner: $owner{index}, name: $name{index}) {{ nameWithOwner }}"
+            );
+            variables.insert(format!("owner{index}"), repository.0.owner.clone().into());
+            variables.insert(format!("name{index}"), repository.0.name.clone().into());
+        }
+        let query = format!("query({}) {{{fields} }}", parameters.join(", "));
+        // A repository GitHub does not know has no name, and an error beside the others' names.
+        let answer = self.github(repo_path).graphql(
+            &self.0.host,
+            &query,
+            serde_json::Value::Object(variables),
+        )?;
+        let name_now = |index: usize| {
+            answer["data"][format!("r{index}")]["nameWithOwner"]
+                .as_str()
+                .map(str::to_ascii_lowercase)
+        };
+        let Some(name) = name_now(0) else {
+            return Ok(None);
+        };
+        Ok(candidates
+            .into_iter()
+            .enumerate()
+            .find_map(|(index, candidate)| {
+                (name_now(index + 1).as_ref() == Some(&name)).then_some(candidate)
+            }))
     }
 
     /// `owner/name` on github.com, `host/owner/name` elsewhere.
@@ -639,6 +766,7 @@ fn pulls_list_response(
     });
     ReviewSourcePullsListResponse {
         repository: repository.display(),
+        asked_as: None,
         default_branch: list.default_branch,
         pulls,
     }
@@ -669,6 +797,27 @@ fn parse_pull_query(query: &str) -> PullQuery<'_> {
         return PullQuery::Number(number);
     }
     PullQuery::Branch(query)
+}
+
+/// The repository and number `query` names, when it is a pull request's address: a URL, or one
+/// without its scheme (`owner/name/pull/12`).
+fn addressed_pull(query: &str) -> Option<(Repository, u64)> {
+    let query = query.trim();
+    let PullQuery::Number(number) = parse_pull_query(query) else {
+        return None;
+    };
+    let (repository, _) = query.split_once("/pull/")?;
+    let repository = if repository.contains("://") {
+        RepositoryRef::from_remote_url(repository)?
+    } else {
+        parse_repository(repository)?
+    };
+    let host = repository
+        .host
+        .strip_prefix("www.")
+        .unwrap_or(&repository.host)
+        .to_owned();
+    Some((Repository(RepositoryRef { host, ..repository }), number))
 }
 
 /// The `pulls-get` answer for `numbers` from what GitHub `found`: open pull
@@ -1284,8 +1433,30 @@ impl<B: StackBranches> StackWalk<'_, B> {
     }
 }
 
-/// Fetch pull request `number`'s head and `base_branch` from `remote` into
-/// `refs/bcode-review/pull/<number>/{head,base}` and return the fetched commits.
+/// The review-owned references (head, base) of `repository`'s pull request `number`. They name the
+/// repository, since pull requests of several repositories can be fetched into one checkout.
+fn pull_refs(repository: &RepositoryRef, number: u64) -> (String, String) {
+    let mut path = String::new();
+    for part in [&repository.host, &repository.owner, &repository.name] {
+        for part in part.split('/') {
+            path.push('/');
+            for byte in part.to_ascii_lowercase().bytes() {
+                // Dots are escaped too: git refuses some names with them (`.github`, `x.lock`).
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                    path.push(char::from(byte));
+                } else {
+                    let _ = write!(path, "%{byte:02X}");
+                }
+            }
+        }
+    }
+    let pull = format!("{FETCH_REF_NAMESPACE}{path}/{number}");
+    (format!("{pull}/head"), format!("{pull}/base"))
+}
+
+/// Fetch `repository`'s pull request `number`'s head and `base_branch` from `remote` into
+/// `refs/bcode-review/pull/<host>/<owner>/<name>/<number>/{head,base}` and return the fetched
+/// commits.
 ///
 /// # Errors
 ///
@@ -1294,13 +1465,13 @@ impl<B: StackBranches> StackWalk<'_, B> {
 pub fn fetch_pull(
     repo_path: &Path,
     remote: &str,
+    repository: &RepositoryRef,
     number: u64,
     base_branch: &str,
 ) -> Result<ReviewPullFetchResult, ReviewSourceError> {
     validate_remote(remote)?;
     let base_source = validate_base_branch(repo_path, base_branch)?;
-    let head_ref = format!("{FETCH_REF_NAMESPACE}/{number}/head");
-    let base_ref = format!("{FETCH_REF_NAMESPACE}/{number}/base");
+    let (head_ref, base_ref) = pull_refs(repository, number);
     let head_spec = format!("+refs/pull/{number}/head:{head_ref}");
     let base_spec = format!("+{base_source}:{base_ref}");
     git(
@@ -1329,8 +1500,9 @@ pub fn fetch_pull(
     })
 }
 
-/// Make the head and base commits of every pull request of `targets` local under
-/// `refs/bcode-review/pull/<number>/{head,base}`, returning them in `targets` order.
+/// Make the head and base commits of every pull request of `targets` (all of `repository`) local
+/// under `refs/bcode-review/pull/<host>/<owner>/<name>/<number>/{head,base}`, returning them in
+/// `targets` order.
 ///
 /// A commit the provider reported (`head_oid`, `base_oid`) that already exists locally is pointed
 /// at directly, without the network. The rest are fetched as `remote` has them now, which can
@@ -1346,6 +1518,7 @@ pub fn fetch_pull(
 pub fn fetch_pulls(
     repo_path: &Path,
     remote: &str,
+    repository: &RepositoryRef,
     targets: &[ReviewPullFetchTarget],
 ) -> Result<Vec<ReviewPullFetchResult>, ReviewSourceError> {
     validate_remote(remote)?;
@@ -1361,8 +1534,7 @@ pub fn fetch_pulls(
     let mut known: BTreeMap<String, String> = BTreeMap::new();
     for target in targets {
         let number = target.number;
-        let head_ref = format!("{FETCH_REF_NAMESPACE}/{number}/head");
-        let base_ref = format!("{FETCH_REF_NAMESPACE}/{number}/base");
+        let (head_ref, base_ref) = pull_refs(repository, number);
         for (oid, local_ref, is_head) in [
             (target.head_oid.as_deref(), head_ref, true),
             (target.base_oid.as_deref(), base_ref, false),
@@ -1410,8 +1582,7 @@ pub fn fetch_pulls(
     targets
         .iter()
         .map(|target| {
-            let head_ref = format!("{FETCH_REF_NAMESPACE}/{}/head", target.number);
-            let base_ref = format!("{FETCH_REF_NAMESPACE}/{}/base", target.number);
+            let (head_ref, base_ref) = pull_refs(repository, target.number);
             let commit = |reference: &str| {
                 known
                     .get(reference)
