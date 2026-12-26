@@ -1677,12 +1677,14 @@ fn modal<'a>(
 
 /// Widest menu popup, in cells.
 const MENU_WIDTH: u16 = 80;
+/// Widest confirmation popup, in cells.
+const CONFIRM_WIDTH: u16 = 70;
 
-/// Rows `notes` take, word-wrapped across the content width of a menu popup titled `title`
-/// on the current screen: the same layout the popup paints them with.
-fn note_rows(app: &App, title: &str, notes: &TextBlock) -> u16 {
+/// Rows `notes` take, word-wrapped across the content width of a popup titled `title` and at
+/// most `popup_width` wide on the current screen: the same layout the popup paints them with.
+fn note_rows(app: &App, title: &str, popup_width: u16, notes: &TextBlock) -> u16 {
     let (width, height) = app.size.get();
-    let content = modal_frame(app, title, MENU_WIDTH, u16::MAX)
+    let content = modal_frame(app, title, popup_width, u16::MAX)
         .content_area(Rect::new(0, 0, width, height))
         .width;
     let layout = notes.layout(
@@ -1703,7 +1705,7 @@ fn popup<'a>(app: &'a App, frame: &'a Frame) -> Option<Element<'a>> {
                 .then(|| TextBlock::new(Text::from_lines(menu.notes.clone())).wrap(TextWrap::Word));
             let notes = note_block
                 .as_ref()
-                .map_or(0, |block| note_rows(app, &menu.title, block));
+                .map_or(0, |block| note_rows(app, &menu.title, MENU_WIDTH, block));
             // The appearance picker's contrast rows sit below its list.
             let contrast = if menu.appearance.is_some() {
                 crate::appearance::CONTRAST_ROWS
@@ -1786,25 +1788,37 @@ fn popup<'a>(app: &'a App, frame: &'a Frame) -> Option<Element<'a>> {
                 themed_terminal(terminal_popup_view(&run.terminal), &app.theme),
             ))
         }
-        Popup::Confirm(confirm) => Some(modal(
-            app,
-            &confirm.title,
-            70,
-            8,
-            Column::new()
-                .child(TextBlock::new(Text::from_lines(vec![Line::from_spans(
-                    vec![Span::styled(confirm.message.clone(), theme.text)],
-                )])))
-                .child(TextBlock::new(Text::from_lines(vec![
-                    Line::new(),
-                    Line::from_spans(vec![
-                        Span::styled(key(app, Action::ConfirmYes), theme.key),
-                        Span::styled(" confirm   ", theme.muted),
-                        Span::styled(key(app, Action::ConfirmNo), theme.key),
-                        Span::styled(" cancel", theme.muted),
-                    ]),
-                ]))),
-        )),
+        Popup::Confirm(confirm) => {
+            let message = TextBlock::new(Text::from_lines(
+                confirm
+                    .message
+                    .lines()
+                    .map(|line| Line::from_spans(vec![Span::styled(line.to_owned(), theme.text)]))
+                    .collect::<Vec<_>>(),
+            ))
+            .wrap(TextWrap::Word);
+            // The frame, and the keys with the blank line above them, take 6 rows.
+            let height = note_rows(app, &confirm.title, CONFIRM_WIDTH, &message)
+                .saturating_add(6)
+                .max(8);
+            Some(modal(
+                app,
+                &confirm.title,
+                CONFIRM_WIDTH,
+                height,
+                Column::new()
+                    .child(message)
+                    .child(TextBlock::new(Text::from_lines(vec![
+                        Line::new(),
+                        Line::from_spans(vec![
+                            Span::styled(key(app, Action::ConfirmYes), theme.key),
+                            Span::styled(" confirm   ", theme.muted),
+                            Span::styled(key(app, Action::ConfirmNo), theme.key),
+                            Span::styled(" cancel", theme.muted),
+                        ]),
+                    ]))),
+            ))
+        }
         Popup::Prompt(prompt) => {
             let rows = if prompt.multiline { 8 } else { 1 };
             let field = |id: &'static str,

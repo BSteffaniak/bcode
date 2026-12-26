@@ -3799,6 +3799,35 @@ fn amending_keeps_the_typed_message_when_head_moved() {
 }
 
 #[test]
+fn removing_a_worktree_names_its_ignored_files_first() {
+    let parent = tempfile::tempdir().unwrap();
+    let linked = parent.path().join("linked");
+    let mut harness = Harness::new(|path| {
+        commit(path, ".gitignore", ".env*\n", "init");
+        git(
+            path,
+            &["worktree", "add", "--quiet", linked.to_str().unwrap()],
+        );
+        for number in 10..22 {
+            std::fs::write(linked.join(format!(".env{number}")), "secret").unwrap();
+        }
+    });
+    harness.keys(&["2", "]", "j", "d"]);
+    let screen = harness.screen(140, 40);
+    for text in ["deleted for good", ".env10", ".env19", "and 2 more"] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    // One that appeared since was not agreed to.
+    std::fs::write(linked.join(".env-new"), "secret").unwrap();
+    harness.keys(&["enter"]);
+    assert!(linked.join(".env10").exists());
+    let screen = harness.screen(140, 40);
+    assert!(screen.contains(".env-new"), "{screen}");
+    harness.keys(&["d", "enter"]);
+    assert!(!linked.exists());
+}
+
+#[test]
 fn rebasing_asks_what_to_do_with_merges() {
     for (key, merges) in [("r", 1), ("f", 0)] {
         let mut harness = Harness::new(|path| {

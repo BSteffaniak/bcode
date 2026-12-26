@@ -181,6 +181,8 @@ pub enum Op {
     RemoveWorktree {
         path: PathBuf,
         force: bool,
+        /// Ignored files the user agreed to lose; any other stops the removal.
+        ignored: Vec<String>,
     },
     UpdateSubmodules,
     /// Append a pattern to `.gitignore`.
@@ -393,12 +395,14 @@ impl HeadPosition {
         Some(Self { branch, oid })
     }
 
-    /// Return the repository to this position. Uses `reset --keep` on the same branch so local
+    /// Return the repository from `from`, where it was last seen, to this position. Uses `reset --keep` on the same branch so local
     /// changes that would be overwritten abort the undo instead of being lost.
     ///
     /// # Errors
+    /// * [`GitError::Unsupported`] when `HEAD` is no longer at `from`.
     /// * [`GitError`] when git refuses the move.
-    pub fn restore(&self, repo: &Repository) -> Result<(), GitError> {
+    pub fn restore(&self, repo: &Repository, from: &Self) -> Result<(), GitError> {
+        repo.expect_head(&from.oid)?;
         let current = Self::capture(repo);
         let same_branch = current
             .as_ref()
@@ -473,10 +477,6 @@ fn run_worktree_op(repo: &Repository, op: &Op) -> Option<Result<(), GitError>> {
 /// * For [`Op::Copy`], a description when no clipboard command can be started or it fails.
 pub fn run(repo: &Repository, op: &Op) -> Result<Option<String>, String> {
     let message = |error: GitError| error.message();
-    if let Op::AtHead { head, op } = op {
-        repo.expect_head(head).map_err(message)?;
-        return run(repo, op);
-    }
     if let Some(result) = run_worktree_op(repo, op) {
         return result.map(|()| None).map_err(message);
     }
@@ -545,7 +545,11 @@ pub fn run(repo: &Repository, op: &Op) -> Result<Option<String>, String> {
             branch,
             create,
         } => repo.add_worktree(path, branch, *create, None),
-        Op::RemoveWorktree { path, force } => repo.remove_worktree(path, *force),
+        Op::RemoveWorktree {
+            path,
+            force,
+            ignored,
+        } => repo.remove_worktree(path, *force, ignored),
         Op::UpdateSubmodules => repo.update_submodules(),
         Op::Ignore(pattern) => repo.ignore(pattern),
         Op::Exclude(pattern) => repo.exclude(pattern),
@@ -561,13 +565,14 @@ pub fn run(repo: &Repository, op: &Op) -> Result<Option<String>, String> {
         | Op::UnstageLines { .. }
         | Op::DiscardLines { .. }
         | Op::ApplyPatch { .. }
-        | Op::Commit(..)
-        | Op::AtHead { .. } => unreachable!("handled above"),
+        | Op::Commit(..) => unreachable!("handled by run_worktree_op"),
+        Op::AtHead { head, op } => {
+            repo.expect_head(head).map_err(message)?;
+            return run(repo, op);
+        }
         Op::Copy(text) => return copy_to_clipboard(text).map(|()| None),
         Op::BisectBegin => repo.runner().write(["bisect", "start"]).map(drop),
-        Op::Restore { from, position, .. } => repo
-            .expect_head(&from.oid)
-            .and_then(|()| position.restore(repo)),
+        Op::Restore { from, position, .. } => position.restore(repo, from),
     }
     .map(|()| None)
     .map_err(message)

@@ -1,6 +1,7 @@
 //! Action dispatch, menus and prompts.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use bcode_git::models::{
     Commit, CommitMessageSource, DiffLineKind, HeadState, RebaseAction, RebaseTodoItem,
@@ -109,6 +110,9 @@ fn open_command(app: &App, path: &str) -> External {
         pause: false,
     }
 }
+
+/// Ignored files named before removing a worktree; the rest are counted.
+const IGNORED_NAMED: usize = 10;
 
 /// A `.gitignore` pattern matching `path` alone where its characters would mean something else.
 fn ignore_pattern(path: &str) -> String {
@@ -528,12 +532,7 @@ impl App {
             Action::WorktreeRemove => match self.selected(View::Worktrees) {
                 Some(Row::Worktree(index)) if !self.snapshot.worktrees[index].is_main => {
                     let path = self.snapshot.worktrees[index].path.clone();
-                    self.confirm_if(
-                        true,
-                        "Remove worktree",
-                        format!("Remove worktree {}?", path.display()),
-                        Then::op(Op::RemoveWorktree { path, force: false }),
-                    )
+                    self.confirm_remove_worktree(path)
                 }
                 _ => Update::none(),
             },
@@ -2096,6 +2095,37 @@ impl App {
             ),
         ];
         self.open(Popup::Menu(Menu::new(title, items)))
+    }
+
+    /// Ask before removing a worktree, naming the ignored files git would delete with it.
+    fn confirm_remove_worktree(&mut self, path: std::path::PathBuf) -> Update<Msg> {
+        let ignored = match self.repo.ignored_files(&path) {
+            Ok(ignored) => ignored,
+            Err(error) => {
+                self.toast(error.message(), true);
+                return Update::redraw();
+            }
+        };
+        let mut message = format!("Remove worktree {}?", path.display());
+        if !ignored.is_empty() {
+            message.push_str("\nIgnored files are deleted for good:");
+            for name in ignored.iter().take(IGNORED_NAMED) {
+                let _ = write!(message, "\n  {name}");
+            }
+            if let Some(more @ 1..) = ignored.len().checked_sub(IGNORED_NAMED) {
+                let _ = write!(message, "\n  and {more} more");
+            }
+        }
+        self.confirm_if(
+            true,
+            "Remove worktree",
+            message,
+            Then::op(Op::RemoveWorktree {
+                path,
+                force: false,
+                ignored,
+            }),
+        )
     }
 
     /// Rewrite history at the selected commit with a single-instruction change.

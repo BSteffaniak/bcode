@@ -2287,11 +2287,54 @@ impl Repository {
         self.runner.write(args).map(drop)
     }
 
-    /// Remove a worktree.
+    /// Ignored files in the worktree at `path`, relative to it, files before directories. A
+    /// directory with nothing but ignored files is one entry ending in `/`. Empty when the
+    /// worktree's directory is gone.
     ///
     /// # Errors
+    /// * [`GitError`] when git fails.
+    pub fn ignored_files(&self, path: &Path) -> Result<Vec<String>, GitError> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let output = self.runner.read([
+            OsStr::new("-C"),
+            path.as_os_str(),
+            OsStr::new("status"),
+            OsStr::new("--porcelain=v2"),
+            OsStr::new("-z"),
+            OsStr::new("--ignored"),
+            OsStr::new("--untracked-files=normal"),
+        ])?;
+        let mut ignored: Vec<String> = output
+            .split('\0')
+            .filter_map(|record| record.strip_prefix("! "))
+            .map(str::to_owned)
+            .collect();
+        ignored.sort_by_key(|name| name.ends_with('/'));
+        Ok(ignored)
+    }
+
+    /// Remove a worktree. Git deletes its ignored files without a word, so the removal stops
+    /// unless `ignored` names them all (see [`Self::ignored_files`]).
+    ///
+    /// # Errors
+    /// * [`GitError::Unsupported`] when an ignored file not in `ignored` would be deleted.
     /// * [`GitError`] when the worktree is dirty and `force` is false, or git fails.
-    pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<(), GitError> {
+    pub fn remove_worktree(
+        &self,
+        path: &Path,
+        force: bool,
+        ignored: &[String],
+    ) -> Result<(), GitError> {
+        let mut unnamed = self.ignored_files(path)?;
+        unnamed.retain(|name| !ignored.contains(name));
+        if !unnamed.is_empty() {
+            return Err(GitError::Unsupported(format!(
+                "Not removed: ignored files would be deleted: {}",
+                unnamed.join(", ")
+            )));
+        }
         let path = path.to_string_lossy();
         let mut args = vec!["worktree", "remove"];
         if force {

@@ -620,6 +620,31 @@ fn rebasing_keeps_merges_when_asked() {
 }
 
 #[test]
+fn removing_a_worktree_names_the_ignored_files_it_would_lose() {
+    let repo = TempRepo::init();
+    repo.write(".gitignore", ".env\nbuild/\n");
+    repo.commit_all("ignore");
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("[wt]");
+    repo.repo.add_worktree(&path, "wt", true, None).unwrap();
+    std::fs::create_dir_all(path.join("build")).unwrap();
+    std::fs::write(path.join("build/out"), "").unwrap();
+    std::fs::write(path.join(".env"), "secret").unwrap();
+
+    let ignored = repo.repo.ignored_files(&path).unwrap();
+    assert_eq!(ignored, [".env", "build/"]);
+    for named in [&[][..], &ignored[1..]] {
+        for force in [false, true] {
+            assert_refused(repo.repo.remove_worktree(&path, force, named), ".env");
+        }
+    }
+    assert!(path.join(".env").exists());
+    repo.repo.remove_worktree(&path, false, &ignored).unwrap();
+    assert!(!path.exists());
+    assert!(repo.repo.ignored_files(&path).unwrap().is_empty());
+}
+
+#[test]
 fn a_merge_conflict_shows_its_hunks() {
     let repo = TempRepo::init();
     repo.commit("my notes.sql", "-- base\nsame\n");

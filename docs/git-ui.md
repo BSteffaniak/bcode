@@ -258,6 +258,8 @@ configurable; see [Layout settings](#layout-settings).
 * **Merge commits**: rebasing a branch that contains merges asks whether to keep or flatten them,
   and a rebasing pull asks before it flattens ones not pushed yet. Autosquash and amending into an
   older commit keep them. Other rewrites (reword, squash, drop, move) refuse to cross a merge.
+* **Removing a worktree** names the ignored files (such as `.env`) that would be deleted with it,
+  and stops if others appeared since.
 * **Operations in progress**: merges, rebases, cherry-picks and reverts show a banner; `m` offers
   continue, abort and skip.
 * **Undo/redo** (`z`, `ctrl+z`): a journal of `HEAD` positions for every operation that moves it.
