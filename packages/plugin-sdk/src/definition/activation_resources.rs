@@ -17,8 +17,8 @@ use bmux_plugin_runtime::{ActivationScope, PluginResourceId, ScopeError};
 /// A host-owned resource charged to the selected activation.
 pub trait ActivationResource: Send + Sync + 'static {
     /// Revoke the resource before the owner releases it at teardown. Must be
-    /// idempotent, as retrying a failed release calls it again. Never called for
-    /// a resource its holder already released.
+    /// idempotent, as retrying a failed release calls it again. Not called for a
+    /// resource its holder released before teardown began.
     fn retire(&self);
 }
 

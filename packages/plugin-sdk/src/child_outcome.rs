@@ -3,9 +3,9 @@
 //! When a delegated child's turn settles, fails, is interrupted, or starts waiting on the user,
 //! the host verifies the child's canonical delegation link and asks the plugin that delegated
 //! the child (the producer retained in its delegation intent) to compose a notification for the
-//! parent. The plugin decides whether to notify and words the message; the host bounds it,
-//! attributes it to that plugin, and delivers it to the verified parent only, at most once per
-//! child turn and outcome.
+//! parent. The plugin decides whether to notify and words the message; the host drops it
+//! unless it is [bounded](ComposeResponse::is_bounded), attributes it to that plugin, and
+//! delivers it to the verified parent only, at most once per child turn and outcome.
 //!
 //! The contract (`child-outcome-notifier/v1`, [`contract`]) is declared beside the dispatch
 //! notifier in `bpdl/delegation-notifiers.bpdl`; the child summary and lane facts it carries

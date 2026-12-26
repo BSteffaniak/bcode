@@ -650,6 +650,9 @@ fn tool_event_frame(event: &bcode_tool::TypedToolEvent) -> Result<Vec<u8>, serde
 ///
 /// Every successful call emits one monotonic replacement. Invocation lifecycle closure is owned
 /// by the host; plugin code does not remove or promote this presentation at completion.
+///
+/// Keep one publisher per invocation: another starts again at the first revision, and the host
+/// silently discards its updates until they pass the last revision it accepted.
 #[derive(Debug, Clone)]
 pub struct PrimaryPresentationPublisher {
     events: ServiceEventEmitter,
@@ -988,6 +991,10 @@ impl From<serde_json::Error> for TransientProgressError {
 /// crosses the plugin ABI; the cadence limit applies only through the `*_if_ready` methods and
 /// [`Self::is_ready`]. Call [`Self::finish`] at every terminal boundary; the host also clears
 /// remaining transient state when the invocation terminates unexpectedly.
+///
+/// Give each publisher of an invocation its own contribution ID, also after [`Self::finish`]:
+/// one that reuses an ID starts again at the first sequence, and the host silently discards its
+/// updates until they pass the last sequence it accepted.
 #[derive(Debug, Clone)]
 pub struct TransientProgressPublisher {
     events: ServiceEventEmitter,
@@ -1685,7 +1692,10 @@ pub struct PluginConfigContext {
     /// Resolved plugin config; null when the host provided none.
     #[serde(default)]
     pub config: serde_json::Value,
-    /// Counterpart of `config` with sensitive values redacted.
+    /// Counterpart of `config` with credential-looking values redacted.
+    ///
+    /// Only values whose key contains `key`, `secret` or `token` are; a secret under another
+    /// name, such as `password`, is still in it.
     #[serde(default)]
     pub redacted_config: serde_json::Value,
     /// Host-authorized root for disposable plugin-owned state.

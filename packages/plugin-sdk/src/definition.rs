@@ -88,7 +88,9 @@ pub const PRODUCT_EVENT_KIND: &str = "bcode.product-event/v1";
 /// Host-authorized product capabilities for one shared invocation. This value
 /// is Rust-native and cannot be reconstructed from a caller's service payload.
 pub struct ProductInvocationContext {
-    /// Invocation-local configuration and credentials resolved by the host.
+    /// Invocation-local configuration resolved by the host.
+    ///
+    /// Secret references in it are not resolved; read credentials through `host`.
     pub config: PluginConfigContext,
     /// Progress bounds resolved by the host.
     pub transient_progress_limits: TransientProgressLimits,
@@ -173,7 +175,7 @@ impl SharedProductHostBridge {
 /// secret-bearing internal invocation data, not discovery or public diagnostics.
 #[derive(Serialize, Deserialize)]
 pub struct ProductInvocationSettings {
-    /// Host-resolved configuration and credentials for the actual plugin.
+    /// Host-resolved configuration for the actual plugin.
     pub config: PluginConfigContext,
     /// Host-enforced progress limits.
     pub transient_progress_limits: TransientProgressLimits,
