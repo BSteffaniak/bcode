@@ -37,9 +37,10 @@ pub trait LocalControl {
     /// Accept an action without automatically retrying delivery.
     ///
     /// # Errors
-    /// Returns the runtime's busy, cancellation, invalid-configuration, or
-    /// unavailable-capability failure. IPC implementations may also fail local
-    /// connection, ownership, framing, or compatibility checks. Failure does not
+    /// Returns the runtime's busy, cancellation, invalid-configuration,
+    /// unavailable-capability, or backend/IO failure (such as an unavailable
+    /// worker). IPC implementations may also fail local connection, ownership,
+    /// framing, or compatibility checks. Failure does not
     /// prove that a transported action was unexecuted; never retry automatically.
     fn action(&mut self, action: bcode_vox::contracts::Action) -> bcode_vox::Result<()>;
     /// Read the current runtime snapshot without recording or transcribing.
@@ -199,7 +200,8 @@ pub fn read_status(
 ///
 /// # Errors
 /// Returns the normalized `(code, message)` failure: arguments, an unknown
-/// command, no bound frontend, or the runtime's refusal or failure.
+/// command, no bound frontend for an action (`vox.status` still succeeds), or
+/// the runtime's refusal or failure.
 pub fn command(
     request: &InvokeCommandRequest,
     control: Option<&mut dyn LocalControl>,
@@ -241,7 +243,8 @@ pub fn command(
 /// Refuse a command request larger than a frame may be.
 ///
 /// # Errors
-/// Returns the `request_too_large` failure.
+/// Returns the `request_too_large` failure when the encoded frame exceeds
+/// [`MAX_REQUEST_BYTES`] or the request cannot be encoded.
 pub fn check_command_size(request: &InvokeCommandRequest) -> Result<(), Failure> {
     match bcode_plugin_sdk::command_service::invoke_payload(request.clone()) {
         Ok(frame) if frame.len() <= MAX_REQUEST_BYTES => Ok(()),

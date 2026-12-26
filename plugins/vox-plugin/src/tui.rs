@@ -191,10 +191,13 @@ fn registry_with_factory(factory: Box<Factory>) -> PluginTuiRegistry {
 /// Register five commands sharing one lazy, frontend-owned Host-delivery runtime.
 ///
 /// Registration does not read configuration, create adapters, or start capture.
-/// Only Start/Toggle initializes from the required `VOX_CONFIG` file. No standalone
-/// socket is claimed: separate frontend registries/processes can own independent
-/// runtimes. Hosts must poll `drain_text` and insert its literal result once into
-/// the currently focused editor; never submit it automatically or log it.
+/// Only Start/Toggle initializes from the required `VOX_CONFIG` file. Initialization
+/// continues on the runtime worker, so the invocation that triggers it can report
+/// busy without recording. No standalone socket is claimed, but each runtime takes
+/// the per-user capture lock: while another registry or process holds it,
+/// initialization fails as busy. Hosts must poll `drain_text` and insert its literal
+/// result once into the currently focused editor; never submit it automatically or
+/// log it.
 #[must_use]
 pub fn tui_registry() -> PluginTuiRegistry {
     registry_with_factory(Box::new(create_runtime))
