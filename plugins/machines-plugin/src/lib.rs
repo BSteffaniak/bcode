@@ -20,6 +20,7 @@ mod record;
 mod setup;
 mod share;
 mod stores;
+mod task;
 mod unsaved;
 mod work;
 

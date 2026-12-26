@@ -235,6 +235,9 @@ fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
         claude: record.claude,
         instructions: Vec::new(),
         told: record.instructions.clone(),
+        agent: record.agent.clone(),
+        task: None,
+        task_file: None,
         no_setup: false,
         origin: record.origin.clone(),
     }
@@ -436,6 +439,7 @@ pub async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AgentConfig;
 
     #[test]
     fn a_machine_that_takes_over_is_like_the_one_before_it() {
@@ -443,6 +447,10 @@ mod tests {
             profile: Some("docs".to_owned()),
             with: vec!["tools".to_owned()],
             instructions: vec!["Told on the command line.".to_owned()],
+            agent: AgentConfig {
+                harness: Some("tool".to_owned()),
+                ..AgentConfig::default()
+            },
             ..Record::default()
         };
         let work = Work {
@@ -453,6 +461,8 @@ mod tests {
         assert_eq!(next.profile, record.profile);
         assert_eq!(next.with, record.with);
         assert_eq!(next.told, record.instructions);
+        assert_eq!(next.agent, record.agent);
+        assert!(next.task.is_none(), "its sessions go on instead");
         assert_eq!(next.provider.as_deref(), Some("one"));
     }
 }

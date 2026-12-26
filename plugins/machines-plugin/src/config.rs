@@ -4,7 +4,8 @@
 //! Each level is merged over the one before it.
 use crate::claude::ClaudeSignIn;
 use bcode_config::{BcodeConfig, ConfigLoadOverrides};
-use serde::Deserialize;
+use clap::Args;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 use toml::{Table, Value};
 
@@ -50,6 +51,8 @@ pub struct MachinesConfig {
     pub config: Vec<PathBuf>,
     /// Files whose text every agent on the machine is given, in order.
     pub instructions: Vec<PathBuf>,
+    /// Which agent works on tasks.
+    pub agent: AgentConfig,
     /// Files and directories to copy, relative to the home directory.
     pub files: Vec<String>,
     /// Who commits made there are from, where that differs from here.
@@ -77,6 +80,44 @@ impl MachinesConfig {
     /// Whether the machine gets what this computer has.
     pub fn inherits(&self) -> bool {
         self.inherit != Some(false)
+    }
+}
+
+/// The agent that works on the tasks a machine is given, and where it begins.
+#[derive(Args, Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    /// The harness whose agent works on tasks, such as an installed tool's name. `none` is Bcode's
+    /// own agent.
+    #[arg(long, value_name = "NAME")]
+    pub harness: Option<String>,
+    /// The model of that agent.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// The plugin that provides the model to Bcode's own agent.
+    #[arg(skip)]
+    pub provider: Option<String>,
+    /// The directory on the machine that it works in [default: the home directory].
+    #[arg(long, value_name = "DIR")]
+    pub directory: Option<String>,
+}
+
+impl AgentConfig {
+    /// The harness, unless it is Bcode's own agent.
+    pub fn harness(&self) -> Option<&str> {
+        self.harness.as_deref().filter(|harness| *harness != "none")
+    }
+
+    /// This choice with a later one over it. Another harness has other models.
+    #[must_use]
+    pub fn with(self, later: Self) -> Self {
+        let same = later.harness.is_none();
+        Self {
+            harness: later.harness.or(self.harness),
+            model: later.model.or_else(|| self.model.filter(|_| same)),
+            provider: later.provider.or_else(|| self.provider.filter(|_| same)),
+            directory: later.directory.or(self.directory),
+        }
     }
 }
 
@@ -335,6 +376,14 @@ impl Settings {
                     after.splice(0..0, before.iter().cloned());
                 }
             }
+            // As `AgentConfig::with` does.
+            if let (Some(Value::Table(before)), Some(Value::Table(after))) =
+                (settings.get_mut("agent"), level.get("agent"))
+                && after.contains_key("harness")
+            {
+                before.remove("model");
+                before.remove("provider");
+            }
             // A source or target takes the place of the earlier one, instead of joining it.
             if let (Some(Value::Table(before)), Some(Value::Table(after))) =
                 (settings.get_mut("credentials"), level.get("credentials"))
@@ -434,6 +483,7 @@ mod tests {
             config = ["all.toml"]
             instructions = ["all.md"]
             claude = "subscription"
+            agent = { harness = "tool", model = "large", directory = "work" }
             [git]
             email = "all@example.com"
             [credentials.npm]
@@ -450,8 +500,10 @@ mod tests {
             hours = 5.0
             config = ["web.toml"]
             instructions = ["web.md", "more.md"]
+            agent = { model = "small" }
             [profiles.other]
             provider = "two"
+            agent = { harness = "none" }
             [profiles.untrusted]
             inherit = false
             git = { name = "Nobody" }
@@ -494,6 +546,29 @@ mod tests {
             .expect("bare");
         assert_eq!(bare.hours, Some(2.0));
         assert!(levels.profile(Some("missing")).is_err());
+    }
+
+    #[test]
+    fn a_model_stays_with_its_agent() {
+        let levels = levels();
+        let agent = |profile| levels.unplaced(Some(profile)).expect("settings").agent;
+        let web = agent("web");
+        assert_eq!(web.harness(), Some("tool"));
+        assert_eq!(web.model.as_deref(), Some("small"));
+        assert_eq!(web.directory.as_deref(), Some("work"));
+        let own = agent("other");
+        assert_eq!((own.harness(), own.model.as_deref()), (None, None));
+        assert_eq!(own.directory.as_deref(), Some("work"));
+        // What is chosen for one machine or task goes over the settings in the same way.
+        let model = AgentConfig {
+            model: Some("medium".to_owned()),
+            ..AgentConfig::default()
+        };
+        let chosen = web.clone().with(model);
+        assert_eq!(chosen.harness(), Some("tool"));
+        assert_eq!(chosen.model.as_deref(), Some("medium"));
+        assert_eq!(web.clone().with(own).model, None);
+        assert_eq!(web.clone().with(AgentConfig::default()), web);
     }
 
     #[test]

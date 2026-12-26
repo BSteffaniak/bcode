@@ -75,7 +75,8 @@ for kind in checkout worktree; do
     done
 done
 
-sessions=${BCODE_SESSION_STORE_DIR:-${XDG_STATE_HOME:-$home/.local/state}/bcode/sessions}
+state=${XDG_STATE_HOME:-$home/.local/state}/bcode
+sessions=${BCODE_SESSION_STORE_DIR:-$state/sessions}
 add() {
     [ -d "$1" ] && mkdir -p "$2" || return 0
     (cd "$1" && find . -mindepth 1 -maxdepth 1 -print) | while IFS= read -r entry; do
@@ -86,6 +87,7 @@ if [ -d "$d/work/sessions" ]; then
     # It lists the sessions that were there when it started.
     bcode server stop </dev/null >/dev/null 2>&1
     add "$d/work/sessions" "$sessions"
+    add "$d/work/daemons" "$state/daemon-execution-lifetimes"
 fi
 for other in .claude/projects .codex/sessions; do
     add "$d/work/$other" "$home/$other"

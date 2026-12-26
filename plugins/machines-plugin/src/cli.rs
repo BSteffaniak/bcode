@@ -2,7 +2,7 @@
 use crate::{
     carry::{self, ended, forget_work, keep_work},
     claude::{self, ClaudeSignIn, SignIn},
-    config::{self, MachinesConfig, Settings},
+    config::{self, AgentConfig, MachinesConfig, Settings},
     github, install,
     layers::{self, Layer},
     packs::Packs,
@@ -10,7 +10,8 @@ use crate::{
     record::{self, Record},
     setup,
     share::{self, Share},
-    stores, unsaved,
+    stores, task, unsaved,
+    work::{self, Doing},
 };
 use bcode_client::BcodeClient;
 use bcode_machine_models::{Machine, MachineCreateRequest, MachineState};
@@ -44,7 +45,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Operation {
     /// Create a machine, wait for it and set it up.
-    Create(Create),
+    Create(Box<Create>),
     /// Use a computer you already have, reached over SSH, as a machine.
     ///
     /// Installs Bcode there when it is missing and leaves everything else as it is.
@@ -54,6 +55,10 @@ enum Operation {
         #[arg(long)]
         json: bool,
     },
+    /// Give a running machine's agent a task, in a new session.
+    ///
+    /// Returns once the agent has it. The agent works on without this computer.
+    Task(Task),
     /// Open Bcode on a machine, in this terminal.
     Open {
         name: String,
@@ -233,12 +238,34 @@ pub(crate) struct Create {
     /// Such texts that were read before.
     #[arg(skip)]
     pub told: Vec<String>,
+    /// Give this task to an agent there when the machine is ready.
+    #[arg(long, value_name = "TEXT", conflicts_with_all = ["task_file", "no_setup"])]
+    pub task: Option<String>,
+    /// As `--task`, with the text of a file. `-` is standard input.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_setup")]
+    pub task_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub agent: AgentConfig,
     /// Leave the machine as the provider made it.
     #[arg(long)]
     pub no_setup: bool,
     /// Address of the Git remote it is for [default: that of the current checkout].
     #[arg(skip)]
     pub origin: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct Task {
+    /// The machine to work on.
+    name: String,
+    /// What to do.
+    #[arg(required_unless_present = "file")]
+    text: Option<String>,
+    /// Read what to do from this file. `-` is standard input.
+    #[arg(long, value_name = "FILE", conflicts_with = "text")]
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    agent: AgentConfig,
 }
 
 #[derive(Clone, Debug, Default, Args)]
@@ -296,7 +323,7 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
-        run(cli.command).await?;
+        Box::pin(run(cli.command)).await?;
         Ok(StaticCliOutcome::default())
     })
 }
@@ -319,7 +346,8 @@ async fn run(command: Operation) -> Result<(), String> {
     let client = client.with_request_timeout(patience);
     let providers = providers::all(&client).await?;
     match command {
-        Operation::Create(arguments) => create(&client, &providers, &settings, arguments).await,
+        Operation::Create(arguments) => create(&client, &providers, &settings, *arguments).await,
+        Operation::Task(arguments) => give_task(&client, &providers, &settings, arguments).await,
         Operation::Apply(arguments) => apply(&providers, &settings, arguments).await,
         Operation::Prepare(arguments) => prepare(&client, &providers, &settings, arguments).await,
         Operation::Add(arguments) => add(&providers, &settings, arguments).await,
@@ -868,8 +896,20 @@ pub(crate) async fn create(
     if arguments.origin.is_none() {
         arguments.origin = origin().await;
     }
-    let (_, machine) = make(client, providers, settings, arguments).await?;
+    let task = the_task(arguments.task.take(), arguments.task_file.as_deref())?;
+    let (provider, machine) = make(client, providers, settings, arguments).await?;
     println!("{}", machine.name);
+    if let Some(task) = task {
+        start_task(settings, provider, &machine, AgentConfig::default(), &task)
+            .await
+            .map_err(|error| {
+                format!(
+                    "{0} is ready, but no agent got the task: {error}\n\
+                     Try again with `bcode machine task {0}`.",
+                    machine.name
+                )
+            })?;
+    }
     Ok(())
 }
 
@@ -892,6 +932,7 @@ async fn make<'a, 'b>(
         hours,
         claude,
         told,
+        agent,
         no_setup,
         origin,
         ..
@@ -917,6 +958,7 @@ async fn make<'a, 'b>(
         claude,
         with: with.clone(),
         instructions: told,
+        agent,
         plain,
         origin: origin.clone(),
         ..Record::default()
@@ -977,6 +1019,61 @@ async fn make<'a, 'b>(
         keep_work(client, settings, provider, &machine).await;
     }
     Ok((provider, machine))
+}
+
+/// The task that was given as text or in a file, if any.
+fn the_task(text: Option<String>, file: Option<&Path>) -> Result<Option<String>, String> {
+    let task = match file {
+        Some(file) => Some(given_text(file)?),
+        None => text,
+    };
+    if task.as_ref().is_some_and(|task| task.trim().is_empty()) {
+        return Err("the task is empty".to_owned());
+    }
+    Ok(task)
+}
+
+async fn give_task(
+    client: &BcodeClient,
+    providers: &[Provider<'_>],
+    settings: &Settings,
+    arguments: Task,
+) -> Result<(), String> {
+    let Task {
+        name,
+        text,
+        file,
+        agent,
+    } = arguments;
+    let task = the_task(text, file.as_deref())?.ok_or("there is no task")?;
+    let (provider, machine) = find(providers, &name).await?;
+    if machine.state != MachineState::Running {
+        return Err(format!("{name} is {}", status(&machine)));
+    }
+    refresh(client, providers, settings, &name).await?;
+    start_task(settings, provider, &machine, agent, &task).await
+}
+
+/// Have an agent begin with a task, and say how to look at it.
+async fn start_task(
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    chosen: AgentConfig,
+    task: &str,
+) -> Result<(), String> {
+    let (record, config) = settings_of(settings, provider, machine)?;
+    let agent = config
+        .agent
+        .with(record.unwrap_or_default().agent)
+        .with(chosen);
+    let session = task::give(provider, machine, &agent, task).await?;
+    eprintln!(
+        "An agent on {} has the task. Look at it with:",
+        machine.name
+    );
+    println!("bcode machine open {} --session {session}", machine.name);
+    Ok(())
 }
 
 /// The text of a file, or of standard input for `-`.
@@ -1397,8 +1494,6 @@ fn open_command(directory: Option<&str>, session: Option<SessionId>) -> String {
     format!("{directory}exec bcode{session}")
 }
 
-const LIST_SESSIONS: &str = "bcode session list --all-directories --json";
-
 /// Where a session on the machine works.
 async fn session_directory(
     providers: &[Provider<'_>],
@@ -1409,7 +1504,7 @@ async fn session_directory(
     if machine.state != MachineState::Running {
         return Err(format!("{name} is {}", status(&machine)));
     }
-    let command = setup::login(LIST_SESSIONS);
+    let command = setup::login(work::LIST_SESSIONS);
     let answer = setup::remote(provider, &machine, &command, &[]);
     let output = tokio::time::timeout(SESSIONS_LIMIT, answer)
         .await
@@ -1435,7 +1530,7 @@ async fn sessions(
     {
         return Err(format!("{name} is {}", status(machine)));
     }
-    let command = setup::login(LIST_SESSIONS);
+    let command = setup::login(&work::list_sessions());
     let asked = machines
         .iter()
         .filter(|(_, machine)| machine.state == MachineState::Running)
@@ -1449,28 +1544,37 @@ async fn sessions(
     let mut found = Vec::new();
     for (machine, answer) in futures_util::future::join_all(asked).await {
         match answer {
-            Ok(output) => found.extend(summaries(&output).map(|session| (machine, session))),
+            Ok(output) => {
+                let doing = work::doing(&output);
+                found.extend(summaries(&output).map(|session| {
+                    let doing = doing.get(&session.id).copied();
+                    (machine, session, doing)
+                }));
+            }
             Err(error) if name.is_some() => return Err(error),
             Err(error) => eprintln!("{machine}: {error}"),
         }
     }
-    found.sort_by_key(|(_, session)| std::cmp::Reverse(session.updated_at_ms));
+    found.sort_by_key(|(_, session, _)| std::cmp::Reverse(session.updated_at_ms));
     if json {
         let found: Vec<_> = found
             .iter()
-            .map(|(machine, session)| serde_json::json!({"machine": machine, "session": session}))
+            .map(|(machine, session, doing)| {
+                serde_json::json!({"machine": machine, "session": session, "doing": doing})
+            })
             .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&found).map_err(|error| error.to_string())?
         );
     } else {
-        for (machine, session) in found {
+        for (machine, session, doing) in found {
             println!(
-                "{machine}\t{}\t{}\t{}",
+                "{machine}\t{}\t{}\t{}{}",
                 session.id,
                 printable(&session.working_directory.to_string_lossy()),
-                printable(session.display_title())
+                printable(session.display_title()),
+                doing.map_or_else(String::new, |doing: Doing| format!("\t{}", doing.label()))
             );
         }
     }
@@ -1586,15 +1690,38 @@ mod tests {
         assert!(parse(&["create", "box", "--plain", "--copy-of", "base"]).is_err());
         assert!(matches!(
             parse(&["create", "box", "--claude", "subscription"]),
-            Ok(Operation::Create(Create {
-                claude: Some(ClaudeSignIn::Subscription),
-                ..
-            }))
+            Ok(Operation::Create(create))
+                if matches!(create.claude, Some(ClaudeSignIn::Subscription))
         ));
         assert!(parse(&["create", "box", "--claude", "broker", "--no-setup"]).is_err());
         assert!(parse(&["create", "box", "--with", "web", "--no-setup"]).is_err());
-        assert!(parse(&["create", "box", "--instructions", "a"]).is_ok());
-        assert!(parse(&["create", "box", "--instructions", "a", "--no-setup"]).is_err());
+        for told in ["--instructions", "--task", "--task-file"] {
+            assert!(parse(&["create", "box", told, "a"]).is_ok(), "{told}");
+            assert!(parse(&["create", "box", told, "a", "--no-setup"]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_task_is_text_or_a_file() {
+        let Ok(Operation::Task(task)) = parse(&["task", "box", "Do it.", "--model", "large"])
+        else {
+            panic!("task");
+        };
+        assert_eq!(task.agent.model.as_deref(), Some("large"));
+        assert_eq!(
+            the_task(task.text, None),
+            Ok(Some("Do it.".to_owned())),
+            "as it was written"
+        );
+        assert!(parse(&["task", "box"]).is_err());
+        assert!(parse(&["task", "box", "Do it.", "--file", "a"]).is_err());
+        assert!(parse(&["create", "box", "--task", "a", "--task-file", "b"]).is_err());
+        assert_eq!(the_task(None, None), Ok(None));
+        assert!(the_task(Some(" \n".to_owned()), None).is_err());
+        let file = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(file.path(), "From a file.").expect("written");
+        let read = the_task(None, Some(file.path()));
+        assert_eq!(read, Ok(Some("From a file.".to_owned())));
     }
 
     #[test]

@@ -1,18 +1,29 @@
+# Prints the sessions that no other session began, newest first, at most $1.
+newest() {
+    bcode session list --all-directories --json 2>/dev/null </dev/null | grep '"parent_id":null' |
+        sed -n 's/.*"id":"\([0-9a-f-]*\)".*"updated_at_ms":\([0-9]*\).*/\2 \1/p' | sort -rn | head -n "$1" |
+        cut -d ' ' -f 2
+}
+
+# Prints "ID<tab>STATES" for the session $1.
+activity() {
+    bcode session activity "$1" 2>/dev/null </dev/null | head -n 1
+}
+
 # Prints the sessions that are in use, as "STATE SHOWN ID": an agent is "working", or they are
 # just "shown", in as many terminals as the number says. A session's children go on with it.
 in_use() {
     # Bcode does not tell who looks at a session, but its programs in terminals do. One that was
     # started without a session most likely shows the newest.
     terminals=$(ps -u "$(id -u)" -o tty= -o args= | grep -v '^ *?' | sed -n 's/^ *[^ ]* *\([^ ]*\/\)*bcode\( tui \(.*\)\)*$/:\3/p')
-    bcode session list --all-directories --json 2>/dev/null </dev/null | grep '"parent_id":null' |
-        sed -n 's/.*"id":"\([0-9a-f-]*\)".*"updated_at_ms":\([0-9]*\).*/\2 \1/p' | sort -rn | head -n 50 |
-        while read -r _ id; do
+    newest 50 |
+        while read -r id; do
             shown=$(printf '%s\n' "$terminals" | grep -c "^:$id")
             if [ "$terminals" = : ]; then
                 shown=1
                 terminals=
             fi
-            case $(bcode session activity "$id" 2>/dev/null </dev/null | head -n 1) in
+            case $(activity "$id") in
             *'"running"'* | *'"queued"'* | *'_wait"'*) echo "working $shown $id" ;;
             *) [ "$shown" = 0 ] || echo "shown $shown $id" ;;
             esac

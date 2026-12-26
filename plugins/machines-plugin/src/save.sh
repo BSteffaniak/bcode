@@ -4,7 +4,8 @@
 set -u
 d=$(cd "$(dirname "$0")" && pwd -P) || exit 1
 cd && home=$(pwd -P) || exit 1
-sessions=${BCODE_SESSION_STORE_DIR:-${XDG_STATE_HOME:-$home/.local/state}/bcode/sessions}
+state=${XDG_STATE_HOME:-$home/.local/state}/bcode
+sessions=${BCODE_SESSION_STORE_DIR:-$state/sessions}
 # The same work always gives the same commits.
 export GIT_AUTHOR_NAME=work GIT_AUTHOR_EMAIL=work@localhost GIT_AUTHOR_DATE='2000-01-01T00:00:00Z'
 export GIT_COMMITTER_NAME=work GIT_COMMITTER_EMAIL=work@localhost GIT_COMMITTER_DATE='2000-01-01T00:00:00Z'
@@ -80,6 +81,10 @@ sessions() {
     [ -z "$paused" ] || kill -STOP $paused 2>/dev/null
     cp -Rp "$sessions" "$1/sessions"
     copied=$?
+    # The daemons that ran them. A harness session is only resumed where its daemon is known to have
+    # ended.
+    mkdir "$1/daemons"
+    cp -p "$state/daemon-execution-lifetimes/"*.json "$1/daemons" 2>/dev/null
     go_on
     return $copied
 }

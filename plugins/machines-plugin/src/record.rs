@@ -2,6 +2,7 @@
 //! ask for more than it was given.
 use crate::{
     claude::ClaudeSignIn,
+    config::AgentConfig,
     work::{InUse, Work},
 };
 use bcode_machine_models::Machine;
@@ -22,6 +23,8 @@ pub struct Record {
     pub with: Vec<String>,
     /// What agents there are told that agents on other machines are not.
     pub instructions: Vec<String>,
+    /// Which agent works on its tasks, where that was chosen for this machine alone.
+    pub agent: AgentConfig,
     pub plain: bool,
     pub hours: Option<f64>,
     pub project: Option<String>,

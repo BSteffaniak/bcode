@@ -6,9 +6,12 @@ use crate::{
     stores::Store,
 };
 use bcode_machine_models::Machine;
-use bcode_session_models::SessionId;
+use bcode_session_models::{SessionActivityState, SessionId};
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const START: &str = include_str!("start.sh");
 const SAVE: &str = concat!(
@@ -85,6 +88,60 @@ impl InUse {
         }
         found
     }
+}
+
+/// What the agent of a session does now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Doing {
+    Working,
+    /// It asked something, or needs a permission.
+    Waiting,
+}
+
+impl Doing {
+    /// How it is shown.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Waiting => "waits for you",
+        }
+    }
+}
+
+/// The command that lists a machine's sessions, and after them what the newest ones do.
+pub fn list_sessions() -> String {
+    format!(
+        "{IN_USE}\n{LIST_SESSIONS} </dev/null || exit\n\
+         newest 20 | while read -r id; do activity \"$id\"; done"
+    )
+}
+
+/// One session in JSON on each line.
+pub const LIST_SESSIONS: &str = "bcode session list --all-directories --json";
+
+/// What the sessions do whose agents do something.
+pub fn doing(output: &str) -> BTreeMap<SessionId, Doing> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (id, states) = line.split_once('\t')?;
+            let states: Vec<SessionActivityState> = serde_json::from_str(states).ok()?;
+            let has =
+                |wanted: &[SessionActivityState]| states.iter().any(|state| wanted.contains(state));
+            let doing = if has(&[
+                SessionActivityState::PermissionWait,
+                SessionActivityState::InputWait,
+            ]) {
+                Doing::Waiting
+            } else if has(&[SessionActivityState::Running, SessionActivityState::Queued]) {
+                Doing::Working
+            } else {
+                return None;
+            };
+            Some((id.parse().ok()?, doing))
+        })
+        .collect()
 }
 
 /// The sessions in use on a running machine.
@@ -263,6 +320,8 @@ mod tests {
             cd ..; git init -q -b main "own work"; cd "own work"; echo alone >new
             mkdir -p "$HOME/.local/state/bcode/sessions/s1" "$HOME/.claude/projects/p"
             echo db >"$HOME/.local/state/bcode/sessions/s1/session.db"
+            mkdir "$HOME/.local/state/bcode/daemon-execution-lifetimes"
+            echo ran >"$HOME/.local/state/bcode/daemon-execution-lifetimes/a.json"
             echo log >"$HOME/.claude/projects/p/log.jsonl""#;
         sh(&old, set_up, "");
         let before = sh(&old, SHOW, "");
@@ -298,8 +357,9 @@ mod tests {
         assert_eq!(result.missing_home, None);
         assert_eq!(sh(&new, SHOW, ""), before);
         assert_eq!(sh(&new, "git -C web for-each-ref refs/bcode", ""), "");
-        let kept = "cat .local/state/bcode/sessions/*/session.db .claude/projects/p/log.jsonl; ls -A .cache";
-        assert_eq!(sh(&new, kept, ""), "db\nlog\n");
+        let kept = "cat .local/state/bcode/sessions/*/session.db .local/state/bcode/daemon-*/a.json \
+            .claude/projects/p/log.jsonl; ls -A .cache";
+        assert_eq!(sh(&new, kept, ""), "db\nran\nlog\n");
 
         let in_use = std::fs::read_to_string(directory.join("in-use")).expect("sent");
         assert_eq!(InUse::read(&in_use).working.len(), 1);
@@ -362,6 +422,12 @@ printf '?? bcode server run\npts/0 -bash\npts/1 bcode tui 6e1d0c1a-0a55-4a52-8a3
         sh(home, "echo 'ttys001 /opt/bin/bcode' >programs", "");
         let newest = "6e1d0c1a-0a55-4a52-8a3c-0d9f6f3b7a12".parse::<SessionId>();
         assert_eq!(ask("in_use").shown, newest.ok(), "nothing tells which");
+        let script = format!("PATH=\"$HOME/bin:$PATH\"\n{}", list_sessions());
+        let output = sh(home, &script, "");
+        assert_eq!(output.matches("\"parent_id\"").count(), 4);
+        assert_eq!(doing(&output), BTreeMap::from([(working, Doing::Working)]));
+        let asks = format!("{working}\t[\"running\",\"input_wait\"]\n{shown}\t[\"idle\"]");
+        assert_eq!(doing(&asks), BTreeMap::from([(working, Doing::Waiting)]));
         let after = ask("pause_work; in_use");
         assert_eq!(after.working, Vec::<SessionId>::new());
         assert!(!after.is_empty() && InUse::default().is_empty());

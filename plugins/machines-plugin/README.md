@@ -22,6 +22,8 @@ bcode machine continue work          # go on with the work of one that ended
 
 bcode machine create work --profile web   # a kind of machine you described; see below
 bcode machine create work --instructions notes.md  # tell every agent there; see below
+bcode machine create work --task "Fix the tabs"    # and have an agent begin; see below
+bcode machine task work "Now the docs"             # another task, in a session of its own
 bcode machine apply work --with api  # add a layer to it
 bcode machine prepare base --profile web  # for others to start from
 bcode machine sync work              # send your current settings and credentials again
@@ -152,6 +154,59 @@ A credential that cannot be read stops `create` before there is a machine. On th
 user can read them, in `~/.config/bcode/machine` and the files you name. They are not shown and never
 part of a command line. Every agent and program on the machine can use them, and deleting the machine
 does not end them. The [broker](../auth-broker-plugin/README.md) avoids both where it is set up.
+
+## Tasks
+
+An agent can begin without you opening a terminal:
+
+```text
+bcode machine create fix-tabs --profile web --task "The tabs jump when a file is closed. Fix it."
+bcode machine create fix-tabs --task-file task.md     # or - for standard input
+bcode machine task fix-tabs "Now the same for panes"  # on a machine that runs, in a new session
+```
+
+Both return once the agent has the task and print the command that shows it, such as
+`bcode machine open fix-tabs --session ID`. The agent works on when this computer is off.
+
+Say which agent that is for all machines, a provider or a profile, or with `--harness`, `--model` and
+`--directory` for one machine or one task:
+
+```toml
+[plugins.config."bcode.machines".agent]
+harness = "claude-code"   # an installed tool, or an instance set up in Bcode. "none" is Bcode's agent
+model = "opus"            # as that agent names it; its usual one otherwise
+directory = "web"         # in the home directory, which is used otherwise
+
+[plugins.config."bcode.machines".profiles.docs]
+agent = { model = "sonnet" }
+```
+
+* Without a `harness`, Bcode's own agent works, with the model of the machine's Bcode configuration
+  unless you name one. `provider` says which plugin has that model, where several do. A level that
+  names a `harness` does not keep an earlier `model`.
+* The tool must be installed and signed in there. When a task cannot begin, the machine stays, and
+  you can give the task again.
+* `bcode machine sessions` shows which sessions are `working` and which `waits for you`. Open one to
+  answer it.
+* What the agent should do besides the task, such as how to hand in its work, belongs in your
+  [instructions](#instructions).
+
+**Permissions.** An agent that may not do something without asking waits until you open the session.
+Nothing is approved because nobody is there. The machine has the permissions of your `bcode.toml`, so
+allow what is fine on such a machine in a file that only machines get:
+
+```toml
+# ~/machines/unattended.toml, named by `config` in a profile
+[agent.build.permission]
+external_directory = "allow"
+command = { "*" = "allow", "git push --force *" = "deny" }
+write = { "**" = "allow" }
+edit = { "**" = "allow" }
+```
+
+This holds for Bcode's own agent and for the tools of a harness that Bcode knows; see
+[permissions](../../docs/permissions.md). A shell command that Bcode cannot analyze still asks. A
+harness also follows its own settings on the machine, and asks nothing that they allow.
 
 ## Computers you already have
 
@@ -319,6 +374,7 @@ bcode = "/home/me/bcode-linux"   # for machines without Bcode, instead of the re
 inherit = true        # start with your setup; computers you `add` do not
 config = ["~/machines/bcode.toml"]    # merged over your Bcode configuration
 instructions = ["~/machines/instructions.md"]   # what every agent there is told; see above
+agent = { harness = "claude-code", model = "opus", directory = "web" }   # works on tasks; see above
 files = [".claude/CLAUDE.md"]    # more files, copied from your home directory
 git = { name = "Me", email = "me@example.com" }   # instead of your own
 git_author = true     # or `false` for none; `true` also requires both to be known
