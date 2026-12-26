@@ -18,6 +18,12 @@ mod bundled_profiles;
 const MAX_PROFILE_TEXT_CHARS: usize = 16_384;
 
 /// Bundled prompt-profile plugin.
+///
+/// Each profile text is trimmed and silently cut to 16,384 characters. A blank system prompt, and an
+/// `effective_config_toml` that does not decode, are ignored without a diagnostic.
+///
+/// A `replace` system prompt discards the additions of lower layers. A configured tool description
+/// displaces the bundled one for the same layer and tool, even in `append` mode.
 #[derive(Default)]
 pub struct PromptProfilePlugin;
 
