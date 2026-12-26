@@ -150,7 +150,11 @@ impl DelegationQueue {
     /// # Errors
     ///
     /// * Unknown versions, a zero target, too many tasks, or duplicate task identities or keys.
-    /// * Invalid task identities, keys, dependencies, references or reasons.
+    /// * Invalid task identities, keys, priorities, titles, dependencies, references or reasons.
+    ///
+    /// # Panics
+    ///
+    /// As [`validate_task_fields`].
     pub fn validate(&self) -> Result<(), String> {
         if self.version != DELEGATION_QUEUE_VERSION {
             return Err("unsupported delegation queue version".into());
@@ -206,6 +210,11 @@ impl DelegationQueue {
 /// # Errors
 ///
 /// * Invalid keys, out-of-range priorities, too many or invalid dependencies or references.
+///
+/// # Panics
+///
+/// A priority of `i32::MIN` panics when overflow checks are enabled; without them it is
+/// accepted despite being out of range.
 pub fn validate_task_fields(
     key: Option<&str>,
     priority: i32,
@@ -293,6 +302,10 @@ impl NativeEnqueueRequest {
     ///
     /// * Empty or oversized batches, oversized total prompt text, a zero default concurrency.
     /// * Invalid requests or task fields, `cancel_with_turn`, duplicate identities or keys.
+    ///
+    /// # Panics
+    ///
+    /// As [`validate_task_fields`].
     pub fn validate(&self) -> Result<(), String> {
         if self.tasks.is_empty() || self.tasks.len() > MAX_ENQUEUE_BATCH {
             return Err(format!("enqueue between 1 and {MAX_ENQUEUE_BATCH} tasks"));
@@ -383,6 +396,10 @@ impl NativeDequeueRequest {
     /// * Empty or oversized batches, invalid references.
     /// * A reprioritization without a priority or with an out-of-range one, or a cancellation
     ///   with one.
+    ///
+    /// # Panics
+    ///
+    /// As [`validate_task_fields`].
     pub fn validate(&self) -> Result<(), String> {
         if self.tasks.is_empty() || self.tasks.len() > MAX_ENQUEUE_BATCH {
             return Err(format!("name between 1 and {MAX_ENQUEUE_BATCH} tasks"));

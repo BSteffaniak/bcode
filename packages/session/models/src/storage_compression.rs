@@ -196,7 +196,7 @@ pub struct StorageCompressionResult {
     pub next: Option<StorageCompressionCursor>,
 }
 
-/// Parse explicit positive durations such as `12h`, `7d`, or `2w`.
+/// Parse explicit positive durations such as `12h`, `7d`, or `2w` into milliseconds.
 ///
 /// # Errors
 /// Rejects missing units, zero, negative, fractional, overflowing or unsupported durations.

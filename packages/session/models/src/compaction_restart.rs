@@ -129,7 +129,8 @@ fn valid_digest(digest: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCompactionRecoveryPrepareRequest {
-    /// Request compatibility version; only 1 is supported.
+    /// Request compatibility version: 1 requires proven settlement, 2 requests response
+    /// abandonment.
     pub version: u32,
     /// Canonical session in the selected state location.
     pub session_id: SessionId,

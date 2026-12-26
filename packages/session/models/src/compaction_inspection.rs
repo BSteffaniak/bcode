@@ -82,7 +82,8 @@ pub enum CompactionInspectionBlocker {
     MissingSource,
 }
 
-/// Version-1 persisted/public observation.
+/// Persisted/public observation, version 1 or 2. Version 2 adds the validating and publishing
+/// phases.
 ///
 /// New incompatible formats require a new version.
 /// Unknown fields/variants/versions are rejected, not interpreted as an older representation.

@@ -106,7 +106,7 @@ impl RequestContextObservation {
             && self.request.request_fingerprint == other.request.request_fingerprint
     }
 
-    /// Return whether this observation can calibrate an estimate for `invocation`.
+    /// Return whether this observation can calibrate an estimate for `request`.
     #[must_use]
     pub fn is_compatible_anchor(&self, request: &ModelRequestIdentity) -> bool {
         let current = &self.request;

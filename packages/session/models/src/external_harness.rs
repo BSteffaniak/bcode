@@ -782,7 +782,9 @@ pub const ABANDONED_TRANSPORT_EVIDENCE: &str = "daemon-lifetime-released";
 impl ExternalHarnessRecovery {
     /// Validate the exact next generation and retained native identity.
     /// # Errors
-    /// Rejects overflow, same-daemon transfer, changed instance/native identity and non-resume intent.
+    /// Rejects invalid owners, release evidence or capabilities, unsupported resume, a generation
+    /// other than the next one, same-daemon recovery of an abandoned transport, changed
+    /// instance/native identity and non-resume intent.
     pub fn validate_for(&self, owner: &ExternalHarnessOwner) -> Result<(), String> {
         owner.validate()?;
         self.release.validate_for(&self.previous_owner)?;
@@ -852,25 +854,32 @@ pub struct QueuedNativeInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExternalHarnessOperationRecord {
+    /// A native transport was physically released.
     TransportReleased {
         release: ExternalHarnessTransportRelease,
     },
+    /// Resume intent for the next ownership generation.
     RecoveryPrepared {
         recovery: Box<ExternalHarnessRecovery>,
     },
+    /// Admitted instance and inspected capabilities, with any prepared open.
     Configured {
         instance: HarnessInstance,
         /// Boxed to keep the record enum compact; serialized transparently.
         capabilities: Box<HarnessCapabilities>,
         open_request: Option<ExternalHarnessRequest>,
     },
+    /// Request retained before delivery is attempted.
     DeliveryClaimed {
+        /// Must target the session and generation of the operation's owner.
         request: ExternalHarnessRequest,
     },
+    /// Request together with its retained outcome.
     DeliveryCompleted {
         request: ExternalHarnessRequest,
         response: ExternalHarnessResponse,
     },
+    /// One committed page of native observations.
     ObservationPage {
         instance: HarnessInstance,
         after: Option<String>,
@@ -998,8 +1007,8 @@ impl ExternalHarnessOperation {
 
     /// Validate the event representation without inferring writer authority.
     /// # Errors
-    /// Rejects selected-open records before schema 57, native-parity records before 58 and
-    /// host approval decisions before 61.
+    /// Rejects invalid operations, selected-open records before schema 57, native-parity records
+    /// before 58 and host approval decisions before 61.
     pub fn validate_event_schema(&self, schema_version: u16) -> Result<(), String> {
         self.validate()?;
         if self.is_selected_open() && schema_version < SELECTED_OPEN_EVENT_SCHEMA_VERSION {
@@ -1016,8 +1025,9 @@ impl ExternalHarnessOperation {
 
     /// Validate the independently allocated event and writer fence.
     /// # Errors
-    /// Rejects selected-open records before schema57/writer25, native-parity records before
-    /// schema58/writer26, and all recovery records while recovery storage is unpublished.
+    /// Rejects invalid operations, selected-open records before schema57/writer25, native-parity
+    /// records (including recovery records) before schema58/writer26, and host approval
+    /// decisions before schema61/writer30.
     pub fn validate_storage(&self, schema_version: u16, writer_epoch: u32) -> Result<(), String> {
         self.validate()?;
         if self.is_selected_open()
@@ -1155,8 +1165,11 @@ impl ExternalHarnessOperation {
 /// Claim result is delivery authority only for `New`, under the held canonical owner guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalHarnessClaim {
+    /// Newly claimed; the caller may deliver.
     New,
+    /// Already completed; reuse this response instead of delivering again.
     Recorded(Box<ExternalHarnessResponse>),
+    /// Claimed earlier with no recorded outcome; delivery may already have happened.
     Uncertain,
 }
 

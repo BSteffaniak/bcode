@@ -228,7 +228,7 @@ pub struct SessionChildRollup {
     pub unknown: u32,
     /// More children exist beyond the examined window; counts are lower bounds.
     pub more: bool,
-    /// Whether the child's relationship index is trustworthy.
+    /// Whether the probed session's relationship index is trustworthy.
     pub complete: bool,
 }
 

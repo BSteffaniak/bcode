@@ -31,7 +31,8 @@ impl OriginalUsage {
     ///
     /// # Errors
     ///
-    /// Rejects excessive reports, bytes or depth, unsafe labels, and malformed/non-numeric usage.
+    /// Rejects usage with neither reports nor a capture issue, excessive reports, bytes or depth,
+    /// unsafe labels, and malformed/non-numeric usage.
     pub fn validate(&self) -> Result<(), String> {
         if self.reports.is_empty() && self.capture_issue.is_none() {
             return Err("original usage has no observations".into());

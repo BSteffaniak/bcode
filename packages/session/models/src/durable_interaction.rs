@@ -278,7 +278,7 @@ impl DurableInteractionKey {
     /// Validate bounded nonempty identities.
     ///
     /// # Errors
-    /// Returns the invalid identity field.
+    /// Rejects blank identities and those over [`MAX_DURABLE_INTERACTION_ID_BYTES`].
     pub fn validate(&self) -> Result<(), &'static str> {
         identity(&self.turn_id)?;
         identity(&self.invocation_id)?;
@@ -306,7 +306,7 @@ impl DurableInteractionPayload {
     /// Validate the envelope and JSON resource bounds, without interpreting producer data.
     ///
     /// # Errors
-    /// Rejects empty identities, zero versions, oversized or malformed JSON.
+    /// Rejects blank or oversized identities, zero versions, oversized or malformed JSON.
     pub fn validate(&self) -> Result<(), &'static str> {
         identity(&self.contract_id)?;
         if self.contract_version == 0 || self.json.len() > MAX_DURABLE_INTERACTION_PAYLOAD_BYTES {
@@ -323,7 +323,9 @@ impl DurableInteractionOperation {
     /// Validate caller identities, opaque envelopes, and the complete retained size.
     ///
     /// # Errors
-    /// Rejects unsupported envelopes, invalid identities, oversized payloads or mismatched results.
+    /// Rejects unsupported envelopes, invalid identities or digests, invalid or oversized
+    /// payloads, titles, reports or complete operations, mismatched exchanges or results, and
+    /// results with an active-only presentation.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version != DURABLE_INTERACTION_VERSION {
             return Err("durable_interaction_version");

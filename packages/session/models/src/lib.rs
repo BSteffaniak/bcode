@@ -1761,7 +1761,8 @@ mod checked_tool_projection_tests {
 /// reason given with an approval answer.
 pub const CURRENT_SESSION_EVENT_SCHEMA_VERSION: u16 = 61;
 
-/// Stable persisted event kinds emitted by the current session schema.
+/// Stable persisted event kinds emitted by the current session schema, except the storage-feature
+/// kinds `page_resources_resolved`, `delegation_queue_changed` and `outcome_ledger_changed`.
 ///
 /// Historical schema ranges and conversion policy remain migration-owned. This list is the
 /// policy-free current-format capability inventory used to prevent migration classification drift.
@@ -2376,9 +2377,12 @@ pub struct SessionSummary {
     #[serde(default)]
     pub parent_id: Option<SessionId>,
     pub id: SessionId,
+    /// Legacy name; prefer [`Self::title`] over reading individual title fields.
     pub name: Option<String>,
+    /// Explicit name; takes precedence over every other title.
     #[serde(default)]
     pub explicit_name: Option<String>,
+    /// Title derived from the first prompt.
     #[serde(default)]
     pub derived_title: Option<String>,
     /// Latest generated display title; never an explicit name.
@@ -2759,6 +2763,7 @@ pub enum SessionHistoryDirection {
 /// Cursor for paged session history reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHistoryCursor {
+    /// Canonical event sequence; inclusive.
     pub sequence: u64,
 }
 
@@ -3479,8 +3484,14 @@ impl TurnAdmissionMetadata {
     ///
     /// # Errors
     ///
-    /// Returns an error when producer/idempotency fields are empty where identity requires them
-    /// or exceed their durable bounds.
+    /// Returns an error when:
+    ///
+    /// * the execution-options schema version is unsupported, or too old for a field in use;
+    /// * the producer or idempotency key is empty or too long, or a key has no producer;
+    /// * execution correlation, agent, provider, model or reasoning values are empty, too long
+    ///   or otherwise invalid;
+    /// * the historical context, tool allowlist, pre-approved tools, structured output request,
+    ///   skill contexts or turn context are malformed or out of bounds.
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<(), TurnAdmissionMetadataError> {
         if !(MIN_TURN_EXECUTION_OPTIONS_SCHEMA_VERSION..=TURN_EXECUTION_OPTIONS_SCHEMA_VERSION)
@@ -3680,7 +3691,9 @@ pub enum TurnRejectionReason {
 #[serde(rename_all = "snake_case")]
 pub enum TurnAdmission {
     Accepted(TurnReceipt),
+    /// The idempotency identity matched an earlier admission; this is that admission's receipt.
     Existing(TurnReceipt),
+    /// Carries a receipt like [`Self::Existing`]; the current daemon does not produce it.
     Deferred(TurnReceipt),
     Rejected(TurnRejectionReason),
     CancelledBeforeStart(TurnReceipt),
@@ -4847,9 +4860,10 @@ impl SessionTokenUsage {
     ///
     /// # Errors
     ///
-    /// Returns an error when request observation identity is incomplete, a non-terminal
-    /// observation omits its stable identity, or estimated component costs do not exactly sum to
-    /// the persisted total using checked arithmetic.
+    /// Returns an error when only one of the request and observation identities is present or
+    /// either is empty, usage without them declares itself terminal or has a nonzero ordinal,
+    /// the attributed request identity differs from `request_id`, or estimated component costs
+    /// do not exactly sum to the persisted total using checked arithmetic.
     pub fn validate(&self) -> Result<(), String> {
         match (&self.request_id, &self.observation_id) {
             (Some(request_id), Some(observation_id))
@@ -5719,7 +5733,6 @@ pub enum SessionEventKind {
     SubmissionCancelled {
         submission_id: SubmissionId,
     },
-    /// Nonterminal recovery observation; does not activate or remove pending input.
     /// Append-only authorization, distinct from acceptance and activation.
     SubmissionRecoveryAuthorized {
         submission_id: SubmissionId,
@@ -5733,6 +5746,7 @@ pub enum SessionEventKind {
         expected_accepted_sequence: u64,
         operation_id: String,
     },
+    /// Nonterminal recovery observation; does not activate or remove pending input.
     SubmissionContextObserved {
         submission_id: SubmissionId,
         issue: SubmissionContextIssue,

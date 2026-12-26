@@ -163,11 +163,6 @@ pub enum SessionCompactionResult {
     Noop(String),
 }
 
-/// Session operations bound to a verified caller in an existing application.
-///
-/// The owning application supplies access; callers do not construct private server state or
-/// provide a transport identity on each request. Implementations retain namespace fencing,
-/// canonical event publication, bounded inspection, and derived catalog maintenance.
 /// Full aggregate compatibility snapshot of the session discovery cache.
 ///
 /// This is not a bounded catalog page. Loading and degraded source coverage remain
@@ -199,8 +194,9 @@ pub trait SessionCompactionOperation: Send {
 
 /// Session operations bound to a verified caller in an existing application.
 ///
-/// The owning application supplies access; implementations retain namespace fencing,
-/// canonical event publication and bounded inspection.
+/// The owning application supplies access; callers do not construct private server state or
+/// provide a transport identity on each request. Implementations retain namespace fencing,
+/// canonical event publication, bounded inspection, and derived catalog maintenance.
 pub trait SessionApplication: Sync {
     /// Completion observation returned only after canonical compaction admission succeeds.
     type CompactionOperation: SessionCompactionOperation;

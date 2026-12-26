@@ -151,7 +151,8 @@ pub fn identity(value: &str, field: &str) -> Result<(), String> {
 ///
 /// Control characters (including newlines) become spaces and surrounding whitespace is trimmed,
 /// so the result is a single line that cannot forge structure in model or terminal output. A
-/// truncated result ends with `…`; the marker is counted within `max_bytes`. Bounding never
+/// truncated result ends with `…`; the marker is counted within `max_bytes`, except that a
+/// limit smaller than the marker still yields the marker. Bounding never
 /// adds content: it is a presentation bound, not a redaction step, so callers pass only text
 /// that is already safe to show at the boundary.
 #[must_use]
@@ -261,7 +262,7 @@ impl NativeDelegateRequest {
     /// * Relative working directories, or a worktree request without a directory.
     /// * A worktree creation combined with a working directory or an existing worktree, or with
     ///   an invalid name.
-    /// * A zero active-children limit.
+    /// * A zero active-children or depth limit.
     pub fn validate(&self) -> Result<(), String> {
         prompt(&self.prompt)?;
         if let Some(creation) = &self.create_worktree {

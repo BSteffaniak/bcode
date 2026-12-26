@@ -287,7 +287,7 @@ pub enum StorageFeatureAccess {
     },
     /// Unknown features forbid decoding the session.
     Unavailable {
-        /// The unknown features that forbid reading.
+        /// The unknown features that forbid reading, and any that forbid writing.
         missing: Vec<RecordedStorageFeature>,
     },
 }

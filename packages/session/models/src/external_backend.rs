@@ -47,6 +47,7 @@ pub enum ExternalBackendRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalBackendEnvelope {
+    /// Envelope version; only 1 is supported.
     pub version: u16,
     pub record: ExternalBackendRecord,
 }
@@ -247,7 +248,8 @@ impl ExternalBackendEnvelope {
 
     /// Validate current compatibility and portable shape.
     /// # Errors
-    /// Rejects unknown versions and malformed records.
+    /// Rejects unknown versions, malformed records and encodings over
+    /// [`MAX_EXTERNAL_RECORD_BYTES`].
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err("unsupported external backend envelope".into());
@@ -379,7 +381,9 @@ impl ExternalBackendEnvelope {
 #[serde(deny_unknown_fields)]
 pub struct ExternalBackendQuery {
     pub after_sequence: Option<u64>,
+    /// Maximum events, from 1 through [`MAX_EXTERNAL_PAGE_EVENTS`].
     pub limit: usize,
+    /// Maximum retained bytes, from 1 through [`MAX_EXTERNAL_PAGE_BYTES`].
     pub max_bytes: usize,
     /// `None` selects all external evidence; otherwise an exact reserved correlation key.
     pub correlation_key: Option<String>,

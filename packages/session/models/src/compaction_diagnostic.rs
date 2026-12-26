@@ -15,6 +15,7 @@ pub struct CompactionResponseDiagnostic {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactionDiagnostic {
+    /// Diagnostic schema version; only 1 is valid.
     pub version: u32,
     /// SHA-256 of the exact operation namespace; absent before operation resolution.
     pub operation_id: Option<String>,
@@ -25,7 +26,9 @@ pub struct CompactionDiagnostic {
     pub stage: String,
     pub outcome: String,
     pub reason: Option<String>,
+    /// One-based chunk number.
     pub chunk: Option<usize>,
+    /// One-based attempt number.
     pub attempt: Option<usize>,
     pub response: Option<CompactionResponseDiagnostic>,
     /// Present only on a transactionally published commit observation.

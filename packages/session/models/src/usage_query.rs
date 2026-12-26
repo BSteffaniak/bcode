@@ -34,7 +34,8 @@ impl SessionUsageQuery {
     /// Validate the bounded query before accessing storage.
     ///
     /// # Errors
-    /// Returns an error for invalid ranges, excessive cursors, or unsupported page sizes.
+    /// Returns an error for invalid ranges, empty or excessive cursors, a cursor without a
+    /// generation, or unsupported page sizes.
     pub fn validate(&self) -> Result<(), String> {
         self.range.validate()?;
         if self.limit == 0 || self.limit > MAX_SESSION_USAGE_PAGE_SIZE {

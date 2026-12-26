@@ -33,7 +33,7 @@ impl SessionCostRange {
     }
 }
 
-/// Result of atomically repricing a session's derived request contributions.
+/// Catalog valuation of one request contribution, produced while repricing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionUsageValuation {
     /// Corrected normalized facts, or the originally recorded facts for older records.

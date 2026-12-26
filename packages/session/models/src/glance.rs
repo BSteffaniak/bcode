@@ -173,6 +173,8 @@ pub struct SessionGlanceBatch {
 }
 
 /// Cut `text` to at most `max_bytes` UTF-8 bytes on a character boundary.
+///
+/// Surrounding whitespace is trimmed first; the returned flag says whether text was then cut.
 #[must_use]
 pub fn bounded_preview_text(text: &str, max_bytes: usize) -> (String, bool) {
     let trimmed = text.trim();

@@ -235,7 +235,8 @@ pub struct SubmissionConfigSource {
 impl SubmissionConfigSource {
     /// Validate the portable envelope without opening files or interpreting config.
     /// # Errors
-    /// Rejects unknown versions, dynamic overrides, malformed digests and excessive paths.
+    /// Rejects unknown versions, dynamic overrides, malformed digests, empty or overlong context
+    /// or profile names, too many paths, and relative, parent-traversing or overlong paths.
     pub fn validate(&self) -> Result<(), &'static str> {
         let s = &self.sources;
         if self.schema_version != 1

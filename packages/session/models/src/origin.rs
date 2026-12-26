@@ -53,7 +53,7 @@ pub enum SessionOriginError {
     /// The application id is empty, too long, or uses characters outside `[a-z0-9._-]`.
     #[error("session origin app id must be 1-64 bytes of [a-z0-9._-]")]
     InvalidAppId,
-    /// The display name is empty or longer than its bound.
+    /// The display name is empty, longer than its bound, or contains control characters.
     #[error("session origin display name must be 1-64 bytes")]
     InvalidDisplayName,
     /// The context has too many entries.
@@ -117,8 +117,8 @@ impl SessionOrigin {
     ///   [`SESSION_ORIGIN_VERSION`].
     /// * [`SessionOriginError::InvalidAppId`] when the app id is empty, longer than 64 bytes, or
     ///   contains characters outside `[a-z0-9._-]`.
-    /// * [`SessionOriginError::InvalidDisplayName`] when the display name is empty or longer than
-    ///   64 bytes.
+    /// * [`SessionOriginError::InvalidDisplayName`] when the display name is empty, longer than
+    ///   64 bytes, or contains control characters.
     /// * [`SessionOriginError::TooManyContextEntries`] when there are more than 16 entries.
     /// * [`SessionOriginError::InvalidContextKey`] or [`SessionOriginError::InvalidContextValue`]
     ///   when an entry is out of bounds or contains control characters.

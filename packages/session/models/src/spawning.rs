@@ -59,7 +59,8 @@ pub enum ManagedSessionSpawnSource {
 impl SessionSpawnRequest {
     /// Validate canonical publication under the selected-open allocation.
     /// # Errors
-    /// Rejects malformed execution intent or managed intent before schema57/writer25.
+    /// Rejects malformed execution intent, managed intent before schema57/writer25 and delegation
+    /// intent before schema60/writer29.
     pub fn validate_storage(&self, schema_version: u16, writer_epoch: u32) -> Result<(), String> {
         self.validate_execution()?;
         if self.managed.is_some()
@@ -79,7 +80,8 @@ impl SessionSpawnRequest {
 
     /// Validate the independently versioned provider/managed spawn shape.
     /// # Errors
-    /// Rejects unknown versions, backend mixing and changed inherited model/account intent.
+    /// Rejects unknown versions, invalid delegation or managed intent, backend mixing and changed
+    /// inherited model/account intent.
     pub fn validate_execution(&self) -> Result<(), String> {
         if let Some(delegation) = &self.delegation {
             delegation.validate()?;
@@ -273,7 +275,9 @@ impl SessionSpawnResult {
     /// Verify structural receipt consistency without interpreting unknown failure codes.
     ///
     /// # Errors
-    /// Rejects admission without creation, an empty outcome, or stage/receipt inconsistencies.
+    /// Rejects admission without creation, an admission receipt of another session, a success
+    /// lacking either receipt, a failure without code or message, or stage/receipt
+    /// inconsistencies.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.admission.is_some() && self.session.is_none() {
             return Err("admission requires a verified session");
