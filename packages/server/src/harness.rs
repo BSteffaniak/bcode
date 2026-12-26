@@ -13,6 +13,7 @@ mod canonical;
 pub(crate) mod configuration_views;
 mod context;
 pub(crate) mod execution_catalog;
+mod grant_watch;
 mod history;
 mod live;
 pub(crate) mod native_policy;

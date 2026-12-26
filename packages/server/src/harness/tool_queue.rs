@@ -1,8 +1,16 @@
-//! Daemon-owned ephemeral bridge lifecycle. Poll native queue briefly, release its exclusive
-//! plugin lock, then execute ordinary tools. Never await a tool while holding native I/O locks.
+//! Daemon-owned ephemeral bridge lifecycle. Take requests from the native queue, then execute
+//! ordinary tools. Never await a tool while holding native I/O locks.
+//!
+//! An idle queue does nothing: the plugin holds one `drain` until a request is queued, and the
+//! grant is checked again when something it depends on changes (see [`super::grant_watch`]),
+//! plus rarely in case a change was not announced. Each call is still checked before it runs, so
+//! the checks here only decide how soon a queue without authority stops.
 #[cfg(test)]
 mod tests;
-use super::{ManagedHarnessError, ManagedToolBridge, ManagedToolEndpoint};
+use super::{
+    ManagedHarnessError, ManagedToolBridge, ManagedToolEndpoint, grant_watch::GrantWatch,
+    observation_watch::next_delay,
+};
 use crate::{ServerState, TurnCancelState, harness_dispatch::ManagedCaller};
 use bcode_harness_models::{
     HarnessRequestKind, MANAGED_TOOL_BRIDGE_VERSION, MAX_MANAGED_TOOL_MESSAGE_BYTES,
@@ -16,7 +24,18 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
+
+/// Live queues the daemon admits. Each holds one drain, so there is a place for every one.
+const MAX_LIVE_QUEUES: usize = bcode_plugin::MAX_HELD_INVOCATIONS;
+/// How long the plugin may hold an empty drain; bounded by the contract.
+const DRAIN_WAIT_MILLIS: u32 = 20_000;
+/// Bound on one queue operation, on top of the wait a drain asks for.
+const QUEUE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a grant goes unchecked while nothing announces a change.
+const GRANT_RECHECK: Duration = Duration::from_secs(30);
+/// Shortest time between two checks, so a burst of changes costs one.
+const GRANT_RECHECK_SPACING: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub struct ToolQueueHost {
@@ -29,6 +48,9 @@ struct LiveQueue {
     admitted_permission_mode: TurnPermissionMode,
     cancellation: Arc<TurnCancelState>,
     endpoint: ManagedToolEndpoint,
+    /// Checks of the grant the pump started by itself, not for a request.
+    #[cfg(test)]
+    grant_checks: std::sync::atomic::AtomicUsize,
 }
 // A Bind future may be dropped after native state changed but before its acknowledgement.
 // Keep exact-scope cleanup armed across that await; cancellation never leaves a live SDK grant.
@@ -235,7 +257,7 @@ impl ToolQueueHost {
         live.remove(&session);
         live.retain(|_, entry| !entry.cancellation.is_cancelled());
         self.sync_cancellations(&live);
-        if live.len() >= 128 {
+        if live.len() >= MAX_LIVE_QUEUES {
             return Err(ManagedHarnessError::Unavailable);
         }
         let admitted_permission_mode = ceiling.permission_mode;
@@ -244,6 +266,8 @@ impl ToolQueueHost {
         )
         .map_err(|_| ManagedHarnessError::Invalid)?;
         let cancellation = Arc::new(TurnCancelState::default());
+        // Before the check that issuing makes, so no later change is missed.
+        let grant = GrantWatch::subscribe(state, session, caller).await;
         let (endpoint, driver) = ManagedToolBridge::issue(
             Arc::clone(state),
             caller.clone(),
@@ -266,6 +290,8 @@ impl ToolQueueHost {
             admitted_permission_mode,
             cancellation,
             endpoint: endpoint.clone(),
+            #[cfg(test)]
+            grant_checks: std::sync::atomic::AtomicUsize::new(0),
         });
         live.insert(session, Arc::clone(&entry));
         self.sync_cancellations(&live);
@@ -279,7 +305,7 @@ impl ToolQueueHost {
             // Driver is polled concurrently with the queue pump, never under a plugin call.
             tokio::join!(
                 Box::new(driver).serve(),
-                pump(state, plugin, entry, endpoint)
+                pump(state, plugin, entry, endpoint, grant)
             );
         });
         Ok(Some(installed_scope))
@@ -438,17 +464,32 @@ async fn queue_call(
     plugin: &str,
     request: &ManagedToolQueueRequest,
 ) -> Result<ManagedToolQueueResponse, ManagedHarnessError> {
+    queue_call_with(request, |interface, payload, scope| {
+        state
+            .plugins
+            .invoke_service_scoped(plugin, interface, request.operation(), payload, scope)
+    })
+    .await
+}
+
+/// Make one bounded queue call through `invoke`, given its interface, payload and scope.
+async fn queue_call_with<F>(
+    request: &ManagedToolQueueRequest,
+    invoke: impl FnOnce(&'static str, Vec<u8>, bcode_plugin::PluginInvocationScope) -> F + Send,
+) -> Result<ManagedToolQueueResponse, ManagedHarnessError>
+where
+    F: Future<Output = Result<bcode_plugin_sdk::ServiceResponse, bcode_plugin::PluginLoadError>>
+        + Send,
+{
     request
         .validate()
         .map_err(|_| ManagedHarnessError::Invalid)?;
     let payload = bcode_harness_models::encode_tool_queue_request(request)
         .map_err(|_| ManagedHarnessError::Invalid)?;
     let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        state.plugins.invoke_service_scoped(
-            plugin,
+        QUEUE_CALL_TIMEOUT + Duration::from_millis(u64::from(request.wait_millis())),
+        invoke(
             bcode_harness_models::tool_queue_contract::INTERFACE_ID_STR,
-            request.operation(),
             payload,
             bcode_plugin::PluginInvocationScope::session(request.scope().session_id.clone()),
         ),
@@ -512,38 +553,119 @@ async fn endpoint_live(endpoint: &ManagedToolEndpoint) -> bool {
     false
 }
 
+type Task<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Wait for `task`, for ever while there is none. The caller clears a finished task.
+async fn finished<T>(task: &mut Option<Task<T>>) -> T {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+struct Drained {
+    response: Result<ManagedToolQueueResponse, ManagedHarnessError>,
+    /// The plugin held the drain for most of the wait it was given.
+    waited: bool,
+}
+
+/// Take what the native side queued, letting the plugin hold the call until something is. A
+/// plugin that cannot hold one, or that finds too many held already, answers at once.
+async fn drain(
+    state: std::sync::Weak<ServerState>,
+    plugin: String,
+    scope: ManagedToolQueueScope,
+) -> Drained {
+    let Some(state) = state.upgrade() else {
+        return Drained {
+            response: Err(ManagedHarnessError::Unavailable),
+            waited: false,
+        };
+    };
+    let Some(place) = state.plugins.reserve_held_invocation(&plugin) else {
+        let request = ManagedToolQueueRequest::Drain {
+            scope,
+            wait_millis: 0,
+        };
+        return Drained {
+            response: queue_call(&state, &plugin, &request).await,
+            waited: false,
+        };
+    };
+    // A held drain must not keep the daemon's state alive.
+    drop(state);
+    let request = ManagedToolQueueRequest::Drain {
+        scope,
+        wait_millis: DRAIN_WAIT_MILLIS,
+    };
+    let started = Instant::now();
+    let response = queue_call_with(&request, |interface, payload, scope| {
+        place.invoke(interface, request.operation(), payload, scope)
+    })
+    .await;
+    Drained {
+        response,
+        waited: started.elapsed() >= Duration::from_millis(u64::from(DRAIN_WAIT_MILLIS / 2)),
+    }
+}
+
 async fn pump(
     state: std::sync::Weak<ServerState>,
     plugin: String,
     live: Arc<LiveQueue>,
     endpoint: ManagedToolEndpoint,
+    mut grant: GrantWatch,
 ) {
     use futures::StreamExt;
-    type Pending = std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<ManagedToolResponse, String>> + Send>,
-    >;
-    let mut pending = futures::stream::FuturesUnordered::<Pending>::new();
-    let mut interval = tokio::time::interval(Duration::from_millis(50));
+    let mut pending =
+        futures::stream::FuturesUnordered::<Task<Result<ManagedToolResponse, String>>>::new();
+    let mut draining: Option<Task<Drained>> = None;
+    let mut next_drain = Instant::now();
+    let mut backoff = Duration::ZERO;
+    let mut checking: Option<Task<bool>> = None;
+    // Issuing the grant checked it.
+    let mut checked = Instant::now();
+    let mut next_check = checked + GRANT_RECHECK;
     let stopped = loop {
         tokio::select! {
             biased;
             () = live.cancellation.cancelled() => break "cancelled",
+            () = grant.changed() => {
+                let Some(state) = state.upgrade() else { break "state_unavailable"; };
+                if state.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) { break "shutdown"; }
+                next_check = next_check.min(Instant::now().max(checked + GRANT_RECHECK_SPACING));
+            }
+            valid = finished(&mut checking) => {
+                checking = None;
+                if !valid { break "endpoint_not_live"; }
+            }
+            () = tokio::time::sleep_until(next_check), if checking.is_none() => {
+                checked = Instant::now();
+                next_check = checked + GRANT_RECHECK;
+                #[cfg(test)]
+                live.grant_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                grant.renew().await;
+                let endpoint = endpoint.clone();
+                checking = Some(Box::pin(async move { endpoint_live(&endpoint).await }));
+            }
             Some(result) = pending.next(), if !pending.is_empty() => {
                 let Some(state) = state.upgrade() else { break "state_unavailable"; };
                 let Ok(response) = result else { break "endpoint_request_failed"; };
                 if !matches!(queue_call(&state, &plugin, &ManagedToolQueueRequest::Complete { scope: live.scope.clone(), response }).await,
                     Ok(ManagedToolQueueResponse::Completed)) { break "completion_rejected"; }
+                // A completed preparation queues its invocation.
+                next_drain = Instant::now();
+                backoff = Duration::ZERO;
             }
-            _ = interval.tick() => {
-                let Some(state) = state.upgrade() else { break "state_unavailable"; };
-                if state.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) { break "shutdown"; }
-                // Probe the endpoint each tick: durable generation, caller bootstrap and
-                // cancellation are revalidated even when native has no pending requests.
-                if !endpoint_live(&endpoint).await { break "endpoint_not_live"; }
-                if pending.len() >= MAX_MANAGED_TOOL_QUEUE { continue; }
-                let Ok(ManagedToolQueueResponse::Requests { requests }) = queue_call(&state, &plugin,
-                    &ManagedToolQueueRequest::Drain { scope: live.scope.clone(), wait_millis: 0 }).await else { break "drain_rejected"; };
+            () = tokio::time::sleep_until(next_drain), if draining.is_none() && pending.len() < MAX_MANAGED_TOOL_QUEUE => {
+                draining = Some(Box::pin(drain(state.clone(), plugin.clone(), live.scope.clone())));
+            }
+            drained = finished(&mut draining) => {
+                draining = None;
+                let Ok(ManagedToolQueueResponse::Requests { requests }) = drained.response else { break "drain_rejected"; };
                 if requests.len() > MAX_MANAGED_TOOL_QUEUE || pending.len() + requests.len() > MAX_MANAGED_TOOL_QUEUE { break "capacity"; }
+                backoff = next_delay(requests.len(), drained.waited, backoff);
+                next_drain = Instant::now() + backoff;
                 for request in requests {
                     let endpoint = endpoint.clone();
                     pending.push(Box::pin(async move { endpoint.request(request).await }));
@@ -554,7 +676,8 @@ async fn pump(
     tracing::debug!(target: "bcode_server::harness", category = stopped, "managed tool queue pump stopped");
     live.cancellation.close();
     // Dropping receivers is not settlement or replay authority; canonical started claims remain.
-    drop(pending);
+    // Dropping a held drain cancels it.
+    drop((pending, draining, checking));
     if let Some(state) = state.upgrade() {
         let _ = queue_call(
             &state,

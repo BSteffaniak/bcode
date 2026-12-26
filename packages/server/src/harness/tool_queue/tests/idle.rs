@@ -1,0 +1,600 @@
+//! An idle queue waits in the plugin and for changes of its grant instead of asking repeatedly.
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "an installed queue lives as long as its test"
+)]
+use super::*;
+use bcode_plugin::StaticBundledPlugin;
+use bcode_plugin_sdk::harness::{ToolQueueAttempt, ToolQueueSignal, hold_tool_queue_drain};
+use bcode_session_models::external_harness::{
+    ExternalHarnessLifetime, ExternalHarnessRecovery, ExternalHarnessRequest,
+    ExternalHarnessTransportRelease,
+};
+use std::collections::VecDeque;
+
+macro_rules! manifest {
+    ($concurrency:literal) => {
+        concat!(
+            r#"
+id = "test.bypass-queue"
+name = "Held queue fixture"
+version = "0.0.1"
+[[services]]
+class = "service"
+interface_id = "harness/v1"
+name = "Native lifecycle"
+[[services]]
+class = "service"
+interface_id = "harness-tool-queue/v1"
+name = "Host queue"
+[managed_tools]
+bridge_tool_prefix = "mcp__bcode-tools__"
+[concurrency]
+type = ""#,
+            $concurrency,
+            r#""
+[runtime]
+type = "native"
+abi_version = 5
+library = "unused-held-queue-fixture"
+"#
+        )
+    };
+}
+const CONCURRENT: &str = manifest!("concurrent");
+const EXCLUSIVE: &str = manifest!("exclusive");
+
+/// The native side of every session's queue, by session. Tests run in one process.
+static NATIVE: std::sync::Mutex<BTreeMap<String, NativeQueue>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct NativeQueue {
+    scope: Option<ManagedToolQueueScope>,
+    changed: ToolQueueSignal,
+    queued: VecDeque<ManagedToolRequest>,
+    /// `wait_millis` of every drain the host sent.
+    drains: Vec<u32>,
+    completed: Vec<ManagedToolResponse>,
+}
+
+fn native<T>(session: &str, look: impl FnOnce(&mut NativeQueue) -> T) -> T {
+    look(NATIVE.lock().unwrap().entry(session.into()).or_default())
+}
+
+#[derive(Default)]
+struct HeldQueuePlugin(BypassQueuePlugin);
+
+impl Plugin for HeldQueuePlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.provide::<dyn contract::v1::Harness>()
+            .provide::<dyn tool_queue_contract::v1::HarnessToolQueue>();
+    }
+}
+harness_provider!(HeldQueuePlugin, serve);
+tool_queue_provider!(HeldQueuePlugin, serve_queue);
+
+impl HeldQueuePlugin {
+    fn serve(
+        &self,
+        cx: &Call,
+        operation: HarnessOperation,
+        request: HarnessRequest,
+    ) -> impl Future<Output = author::Result<HarnessServiceResponse>> + Send + use<> {
+        self.0.serve(cx, operation, request)
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "the provider macro calls it as a method"
+    )]
+    fn serve_queue(
+        &self,
+        cx: &Call,
+        _operation: &str,
+        request: ManagedToolQueueRequest,
+    ) -> impl Future<Output = author::Result<ManagedToolQueueResponse>> + Send + use<> {
+        let cancellation = cx.cancellation().cloned().unwrap_or_default();
+        if let ManagedToolQueueRequest::Drain { scope, wait_millis } = &request {
+            native(&scope.session_id, |queue| queue.drains.push(*wait_millis));
+        }
+        async move {
+            // Held until the queue changes; the host cancels it when it stops the queue.
+            hold_tool_queue_drain(
+                || std::future::ready(Ok(answer(&request))),
+                std::future::pending(),
+                &cancellation,
+            )
+            .await
+        }
+    }
+}
+
+fn answer(request: &ManagedToolQueueRequest) -> ToolQueueAttempt {
+    native(&request.scope().session_id, |queue| {
+        let changes = queue.changed.wait();
+        let bound = queue.scope.as_ref() == Some(request.scope());
+        let response = match request {
+            ManagedToolQueueRequest::Bind { scope } => {
+                queue.scope = Some(scope.clone());
+                ManagedToolQueueResponse::Bound
+            }
+            ManagedToolQueueRequest::Revoke { .. } => {
+                if bound {
+                    queue.scope = None;
+                    queue.changed.notify();
+                }
+                ManagedToolQueueResponse::Revoked
+            }
+            ManagedToolQueueRequest::Drain { .. } if bound => ManagedToolQueueResponse::Requests {
+                requests: queue.queued.drain(..).collect(),
+            },
+            ManagedToolQueueRequest::Complete { response, .. } if bound => {
+                queue.completed.push(response.clone());
+                ManagedToolQueueResponse::Completed
+            }
+            _ => ManagedToolQueueResponse::Rejected,
+        };
+        ToolQueueAttempt::new(response, request.wait_millis(), Some(changes))
+    })
+}
+
+macro_rules! held_queue_plugin {
+    ($manifest:expr) => {
+        StaticBundledPlugin::from_definition($manifest, || {
+            fixture_definition!(
+                HeldQueuePlugin,
+                $manifest,
+                [
+                    (
+                        bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                        bcode_harness_models::bpdl::SERVICE_PACKAGES
+                    ),
+                    (
+                        bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
+                        bcode_harness_models::bpdl::SERVICE_PACKAGES
+                    )
+                ]
+            )
+        })
+    };
+}
+
+fn submit_call(
+    session: SessionId,
+    instance: &HarnessInstance,
+    target: HarnessSessionTarget,
+) -> ManagedSessionCall {
+    ManagedSessionCall {
+        session_id: Some(session.into()),
+        parent_session_id: None,
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "submit".into(),
+            instance: instance.clone(),
+            kind: HarnessRequestKind::Submit {
+                target,
+                submission: HarnessSubmission {
+                    submission_id: "submit".into(),
+                    attempt_id: "submit-attempt".into(),
+                    session_id: session.to_string(),
+                    generation: 1,
+                    text: "hello".into(),
+                    placement: HarnessPlacement::NextTurn,
+                },
+            },
+        },
+    }
+}
+
+/// A session with an installed queue.
+struct Installed {
+    root: tempfile::TempDir,
+    state: Arc<ServerState>,
+    host: ToolQueueHost,
+    /// Whose authority the queue runs under.
+    caller: ManagedCaller,
+    session: SessionId,
+    instance: HarnessInstance,
+}
+
+impl Installed {
+    async fn new(plugin: StaticBundledPlugin) -> Self {
+        let (root, state, client, session, instance, target) =
+            Box::pin(queue_fixture(plugin)).await;
+        let submit = submit_call(session, &instance, target);
+        let host = ToolQueueHost::default();
+        let caller = ManagedCaller::Client(client);
+        host.install(&state, &caller, &submit)
+            .await
+            .unwrap()
+            .expect("queue installed");
+        Self {
+            root,
+            state,
+            host,
+            caller,
+            session,
+            instance,
+        }
+    }
+
+    /// A child's queue, under the authority of the parent session that delegated to it.
+    async fn delegated() -> (Self, SessionId) {
+        let (root, state, parent, session, instance, target) =
+            Box::pin(delegated_queue_fixture(held_queue_plugin!(CONCURRENT))).await;
+        let caller = ManagedCaller::Invocation {
+            session_id: parent,
+            plugin_id: "bcode.harness".into(),
+            invocation_id: "delegate-call".into(),
+        };
+        let host = ToolQueueHost::default();
+        host.install(&state, &caller, &submit_call(session, &instance, target))
+            .await
+            .unwrap()
+            .expect("delegated queue installed");
+        let installed = Self {
+            root,
+            state,
+            host,
+            caller,
+            session,
+            instance,
+        };
+        (installed, parent)
+    }
+
+    fn native<T>(&self, look: impl FnOnce(&mut NativeQueue) -> T) -> T {
+        native(&self.session.to_string(), look)
+    }
+
+    /// Wait until the native queue satisfies `reached`. The limit only ends a failed test; it is
+    /// below the interval at which an idle grant is checked without an announced change.
+    async fn until(&self, what: &str, reached: impl Fn(&NativeQueue) -> bool + Send + Sync) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !self.native(|queue| reached(queue)) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("queue never reached: {what}"));
+    }
+
+    async fn until_drained(&self) {
+        self.until("a drain", |queue| !queue.drains.is_empty())
+            .await;
+    }
+
+    /// The queue stopped: its cancellation is closed and the native side was told.
+    async fn until_stopped(self, why: &str) {
+        self.until(why, |queue| queue.scope.is_none()).await;
+        assert!(!self.host.has_live_queue(self.session), "{why}");
+    }
+
+    /// Queue one native request and wait for its answer.
+    async fn ask(&self, id: &str) -> ManagedToolOutcome {
+        self.native(|queue| {
+            queue.queued.push_back(ManagedToolRequest {
+                version: MANAGED_TOOL_BRIDGE_VERSION,
+                request_id: id.into(),
+                operation: ManagedToolOperation::Inspect {
+                    invocation_id: id.into(),
+                },
+            });
+            queue.changed.notify();
+        });
+        let answered = |queue: &NativeQueue| {
+            queue
+                .completed
+                .iter()
+                .find(|response| response.request_id == id)
+                .map(|response| response.outcome.clone())
+        };
+        self.until(id, |queue| answered(queue).is_some()).await;
+        self.native(|queue| answered(queue)).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_held_drain_delivers_each_request() {
+    let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
+    for number in 1..=5 {
+        queue.until_drained().await;
+        let outcome = queue.ask(&format!("request-{number}")).await;
+        assert!(matches!(outcome, ManagedToolOutcome::Missing));
+        // One drain per request delivered, and the one now held: never one that found nothing.
+        assert!(queue.native(|native| native.drains.len()) <= number + 1);
+    }
+    assert!(queue.native(|native| native.drains.iter().all(|wait| *wait > 0)));
+
+    // Left alone, the queue neither checks its grant nor asks for requests again. What it used to
+    // do every 50 ms would show many times over; only the rare unprompted check may fall in here.
+    let entry = Arc::clone(&queue.host.live.lock().await[&queue.session]);
+    let checks = || entry.grant_checks.load(Ordering::SeqCst);
+    queue
+        .until("the next held drain", |native| native.drains.len() == 6)
+        .await;
+    let before = checks();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(checks() - before <= 1, "an idle queue checks its grant");
+    assert!(queue.native(|native| native.drains.len()) <= 7);
+    queue.host.revoke(&queue.state, queue.session).await;
+    queue.until_stopped("revoked").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_serving_one_call_at_a_time_is_never_asked_to_hold_a_drain() {
+    let queue = Installed::new(held_queue_plugin!(EXCLUSIVE)).await;
+    queue
+        .until("repeated drains", |queue| queue.drains.len() >= 3)
+        .await;
+    assert!(matches!(
+        queue.ask("request").await,
+        ManagedToolOutcome::Missing
+    ));
+    assert!(queue.native(|native| native.drains.iter().all(|wait| *wait == 0)));
+    queue.host.revoke(&queue.state, queue.session).await;
+    queue.until_stopped("revoked").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_queue_stops_when_its_clients_authority_changes() {
+    for context in [
+        None,
+        Some(bcode_ipc::ClientRuntimeContext {
+            working_directory: Some("/".into()),
+            ..Default::default()
+        }),
+    ] {
+        let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
+        queue.until_drained().await;
+        let ManagedCaller::Client(client) = queue.caller else {
+            panic!("a client's queue")
+        };
+        queue
+            .state
+            .set_client_runtime_context(client, context)
+            .await;
+        queue.until_stopped("client context changed").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_queue_outlives_changes_of_other_clients_and_sessions() {
+    let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
+    queue.until_drained().await;
+    let other = bcode_session_models::ClientId::new();
+    for context in [Some(bcode_ipc::ClientRuntimeContext::default()), None] {
+        queue.state.set_client_runtime_context(other, context).await;
+    }
+    let sessions = &queue.state.sessions;
+    let neighbor = sessions
+        .create_session(None, queue.root.path().into())
+        .await;
+    crate::session_operations::set_agent(&queue.state, neighbor.unwrap().id, "plan".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        queue.ask("still-served").await,
+        ManagedToolOutcome::Missing
+    ));
+    queue.host.revoke(&queue.state, queue.session).await;
+    queue.until_stopped("revoked").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_queue_stops_when_its_sessions_agent_is_switched() {
+    async fn switched(queue: Installed) {
+        queue.until_drained().await;
+        crate::session_operations::set_agent(&queue.state, queue.session, "plan".into())
+            .await
+            .unwrap();
+        queue.until_stopped("agent switched").await;
+    }
+    switched(Installed::new(held_queue_plugin!(CONCURRENT)).await).await;
+    switched(Installed::delegated().await.0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_queue_stops_with_the_sessions_workspace() {
+    let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
+    queue.until_drained().await;
+    let moved = queue.root.path().join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    queue
+        .state
+        .sessions
+        .change_session_working_directory(queue.session, moved)
+        .await
+        .unwrap()
+        .expect("workspace changed");
+    queue.until_stopped("workspace changed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_idle_queue_stops_when_its_delegating_parent_moves_or_is_deleted() {
+    let (queue, parent) = Installed::delegated().await;
+    queue.until_drained().await;
+    let moved = queue.root.path().join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    queue
+        .state
+        .sessions
+        .change_session_working_directory(parent, moved)
+        .await
+        .unwrap()
+        .expect("parent's workspace changed");
+    queue.until_stopped("parent moved").await;
+
+    let (queue, parent) = Installed::delegated().await;
+    queue.until_drained().await;
+    queue.state.sessions.delete_session(parent).await.unwrap();
+    queue.until_stopped("parent deleted").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_queue_stops_with_the_daemon() {
+    let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
+    queue.until_drained().await;
+    queue.state.request_shutdown();
+    queue.until_stopped("shutdown").await;
+}
+
+/// Confirm the opened native session, as its first observation does.
+async fn confirm_native_session(
+    queue: &Installed,
+) -> (
+    bcode_session_models::ExternalHarnessOwner,
+    HarnessSessionBinding,
+) {
+    let sessions = &queue.state.sessions;
+    let selected = sessions
+        .session_external_harness_state(queue.session)
+        .await
+        .unwrap()
+        .unwrap();
+    let Some(HarnessSessionTarget::Prepared { session: prepared }) = selected.target else {
+        panic!("fresh Open must still be prepared");
+    };
+    let page = confirmation_page(queue.session, prepared);
+    sessions
+        .commit_external_harness_page(
+            &selected.owner,
+            selected.observation_after.as_deref(),
+            &page,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let Some(HarnessObservationKind::BindingConfirmed { binding, .. }) = page
+        .observations
+        .into_iter()
+        .next()
+        .map(|observation| observation.kind)
+    else {
+        panic!("confirmation page")
+    };
+    (selected.owner, binding)
+}
+
+fn request(queue: &Installed, id: &str, kind: HarnessRequestKind) -> HarnessRequest {
+    HarnessRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: id.into(),
+        instance: queue.instance.clone(),
+        kind,
+    }
+}
+
+/// Close the native session and retain its transport's release.
+async fn release_transport(
+    queue: &Installed,
+    owner: &bcode_session_models::ExternalHarnessOwner,
+    binding: &HarnessSessionBinding,
+) -> ExternalHarnessTransportRelease {
+    let sessions = &queue.state.sessions;
+    let control = HarnessControlRequest {
+        target: HarnessSessionTarget::Confirmed {
+            session: binding.clone(),
+        },
+        mutation_id: "close".into(),
+        expected_submission_id: None,
+    };
+    let close = request(
+        queue,
+        "close",
+        HarnessRequestKind::Close { request: control },
+    );
+    sessions
+        .claim_external_harness_request(owner, &close)
+        .await
+        .unwrap();
+    let closed = HarnessServiceResponse {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: "close".into(),
+        operation: HarnessOperation::Close,
+        kind: HarnessServiceResponseKind::Acknowledged {
+            mutation_id: "close".into(),
+        },
+    };
+    sessions
+        .complete_external_harness_request(owner, &close, &closed)
+        .await
+        .unwrap();
+    let release = ExternalHarnessTransportRelease {
+        close_request_id: "close".into(),
+        instance: queue.instance.clone(),
+        binding: binding.clone(),
+        lifetime: ExternalHarnessLifetime {
+            daemon_instance_id: owner.daemon_id.clone(),
+            artifact_id: owner.artifact_id.clone(),
+            state_location_id: "location".into(),
+        },
+        reap_id: "reaped".into(),
+    };
+    sessions
+        .release_external_harness_transport(owner, release.clone(), |_| Ok(()))
+        .await
+        .unwrap();
+    release
+}
+
+/// The native transport is closed and released, and a recovery takes the session to its next
+/// generation, all without touching the queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_queue_stops_with_its_generation() {
+    let queue = Installed::new(held_queue_plugin!(CONCURRENT)).await;
+    queue.until_drained().await;
+    let (owner, binding) = confirm_native_session(&queue).await;
+    assert!(
+        matches!(queue.ask("confirmed").await, ManagedToolOutcome::Missing),
+        "confirming the opened native session keeps the grant"
+    );
+
+    let release = release_transport(&queue, &owner, &binding).await;
+    let sessions = &queue.state.sessions;
+    let (release_event_sequence, _) = sessions
+        .session_external_harness_transport_release(&owner)
+        .await
+        .unwrap()
+        .expect("retained release");
+    let next = bcode_session_models::ExternalHarnessOwner {
+        generation: owner.generation + 1,
+        ..owner.clone()
+    };
+    let resume = HarnessOpenRequest {
+        context: None,
+        open_id: "recover".into(),
+        session_id: queue.session.to_string(),
+        generation: next.generation,
+        working_directory: queue.root.path().to_str().unwrap().into(),
+        resume: Some(HarnessSessionBinding {
+            generation: next.generation,
+            ..binding
+        }),
+        parent_assistance: None,
+        bridged_tools: Vec::new(),
+    };
+    let resume = request(
+        &queue,
+        "recover",
+        HarnessRequestKind::Open { request: resume },
+    );
+    sessions
+        .prepare_external_harness_recovery(
+            &next,
+            ExternalHarnessRecovery {
+                previous_owner: owner,
+                release_event_sequence,
+                release,
+                abandoned: false,
+                capabilities: capabilities(),
+                resume_request: ExternalHarnessRequest::from_request(&resume).unwrap(),
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+    queue.until_stopped("generation changed").await;
+}

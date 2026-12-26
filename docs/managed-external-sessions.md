@@ -284,6 +284,17 @@ plugin direct execution authority, credentials, or synchronous daemon callbacks.
   may carry read-only `ManagedToolAdvertisement` entries so the native transport can register
   tool schemas at session open; advertisements confer zero execution authority and any tool
   call before a live queue is bound fails closed.
+* **An idle queue waits.** The host does not poll. A `Drain` carries `wait_millis`, and the plugin
+  holds it until a request is queued, the binding ends or the wait elapses. Held drains have a
+  lane of their own (`bcode_plugin::MAX_HELD_INVOCATIONS`), so they never take the capacity tool
+  calls need; there is a place for every live queue. A plugin that declares a concurrency limit is
+  asked not to wait, and drained every 50 ms, backing off to 500 ms while nothing arrives.
+* **Authority is checked when it may have changed.** A live queue checks its grant again when the
+  client's runtime context, a session namespace or the session's agent selection changes, when the
+  session (or a delegating parent) records a workspace or ownership change, and when the daemon
+  stops. A check every 30 seconds covers what has no notification, such as a workspace path that
+  resolves elsewhere. This only decides how soon an unused queue stops: every request, preparation
+  and invocation is checked against its grant on its own before it runs.
 * **Per-harness transports.**
   * *Claude Code* (`bcode.claude-code`): in-band SDK MCP server `bcode-tools` exposing bridged
     tools as `mcp__bcode-tools__<wire_name>` over the existing stdio control stream.

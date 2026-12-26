@@ -572,7 +572,7 @@ pub struct ServerState {
     clients: Mutex<BTreeSet<ClientId>>,
     /// What each connected client said about itself, and when it was last active.
     client_info: StdMutex<BTreeMap<ClientId, ClientInfo>>,
-    client_runtime_contexts: Mutex<BTreeMap<ClientId, ClientRuntimeContext>>,
+    client_runtime_contexts: ActivityMutex<BTreeMap<ClientId, ClientRuntimeContext>>,
     /// Configuration context of clients that disconnected while their connection still has
     /// requests to finish. Requests complete after a disconnect, so configuration admission
     /// uses the context the client connected with until its connection handler ends; liveness
@@ -582,8 +582,13 @@ pub struct ServerState {
     /// configuration of their own, so admission serves them the daemon's startup
     /// configuration, and they are not connected clients (not counted, no presence).
     embedded_callers: Mutex<BTreeSet<ClientId>>,
-    client_session_namespaces: Mutex<BTreeMap<ClientId, String>>,
-    active_session_namespaces: Mutex<BTreeMap<SessionId, ActiveSessionNamespace>>,
+    client_session_namespaces: ActivityMutex<BTreeMap<ClientId, String>>,
+    active_session_namespaces: ActivityMutex<BTreeMap<SessionId, ActiveSessionNamespace>>,
+    /// Announces what managed tool authority rests on and no session event reports. With a
+    /// session: its agent selection changed. Without one: `client_runtime_contexts`,
+    /// `client_session_namespaces` or `active_session_namespaces` changed, on which every
+    /// client's authority over its sessions rests.
+    tool_authority_changes: ActivityChanges,
     message_accepted_clients: Mutex<BTreeSet<ClientId>>,
     attached_client_sessions: Mutex<BTreeMap<ClientId, SessionId>>,
     client_forwarders: Mutex<BTreeMap<ClientId, Vec<JoinHandle<()>>>>,
@@ -1830,6 +1835,7 @@ impl ServerState {
     ) -> Self {
         let (shutdown, _) = broadcast::channel(1);
         let activity_changes = ActivityChanges::default();
+        let tool_authority_changes = ActivityChanges::default();
         let activity_observations =
             session_activity::ActivityObservations::new(sessions.subscribe_mutations())
                 .with_changes(activity_changes.clone());
@@ -1973,11 +1979,21 @@ impl ServerState {
             next_permission_batch_id: Mutex::new(1),
             clients: Mutex::default(),
             client_info: StdMutex::default(),
-            client_runtime_contexts: Mutex::default(),
+            client_runtime_contexts: ActivityMutex::observed(
+                BTreeMap::new(),
+                tool_authority_changes.clone(),
+            ),
             departed_client_contexts: Mutex::default(),
             embedded_callers: Mutex::default(),
-            client_session_namespaces: Mutex::default(),
-            active_session_namespaces: Mutex::default(),
+            client_session_namespaces: ActivityMutex::observed(
+                BTreeMap::new(),
+                tool_authority_changes.clone(),
+            ),
+            active_session_namespaces: ActivityMutex::observed(
+                BTreeMap::new(),
+                tool_authority_changes.clone(),
+            ),
+            tool_authority_changes,
             message_accepted_clients: Mutex::default(),
             attached_client_sessions: Mutex::default(),
             client_forwarders: Mutex::default(),

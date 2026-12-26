@@ -2189,8 +2189,13 @@ pub async fn set_agent(
     };
     state
         .sessions
-        .set_current_agent(session_id, resolved_agent_id.clone())
+        .set_current_agent(session_id, resolved_agent_id)
         .await?;
+    // The selection is not a session event, but it bounds what the session's tools may do.
+    state
+        .tool_authority_changes
+        .for_session(session_id)
+        .notify();
     Ok(())
 }
 

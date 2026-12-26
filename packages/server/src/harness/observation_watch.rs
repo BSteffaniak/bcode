@@ -261,7 +261,7 @@ const fn terminal(error: ManagedHarnessError) -> bool {
 
 /// Delay before the next page: none after progress or a full adapter wait, growing backoff
 /// after an empty page the adapter did not hold (adapters may ignore `wait_millis`).
-fn next_delay(progress: usize, waited: bool, previous: Duration) -> Duration {
+pub(super) fn next_delay(progress: usize, waited: bool, previous: Duration) -> Duration {
     if progress > 0 || waited {
         Duration::ZERO
     } else {

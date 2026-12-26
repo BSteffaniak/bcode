@@ -1,5 +1,6 @@
 //! Fresh Start crosses production admission, canonical delivery and static native transport.
 //! Queue support must not require a target before Open has created that target.
+mod idle;
 use super::*;
 use crate::harness::test_tool_queue::tool_queue_provider;
 use bcode_harness_models::*;
@@ -975,28 +976,40 @@ impl BypassQueuePlugin {
     }
 }
 
-fn bypass_queue_server(sessions: bcode_session::SessionManager) -> Arc<ServerState> {
+fn bypass_queue_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(BYPASS_QUEUE_MANIFEST, || {
+        fixture_definition!(
+            BypassQueuePlugin,
+            BYPASS_QUEUE_MANIFEST,
+            [
+                (
+                    bcode_harness_models::contract::SERVICE_DESCRIPTOR,
+                    bcode_harness_models::bpdl::SERVICE_PACKAGES
+                ),
+                (
+                    bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
+                    bcode_harness_models::bpdl::SERVICE_PACKAGES
+                )
+            ]
+        )
+    })
+}
+
+/// `harness` provides the native session and queue under the id `test.bypass-queue`.
+fn queue_server(
+    sessions: bcode_session::SessionManager,
+    harness: bcode_plugin::StaticBundledPlugin,
+) -> Arc<ServerState> {
     let mut server = crate::tests::test_server_state_with_plugins(
         sessions,
         crate::tests::load_test_plugins(
             &bcode_plugin::PluginSelection::all_enabled(),
             &[
-                bcode_plugin::StaticBundledPlugin::from_definition(BYPASS_QUEUE_MANIFEST, || {
-                    fixture_definition!(
-                        BypassQueuePlugin,
-                        BYPASS_QUEUE_MANIFEST,
-                        [
-                            (
-                                bcode_harness_models::contract::SERVICE_DESCRIPTOR,
-                                bcode_harness_models::bpdl::SERVICE_PACKAGES
-                            ),
-                            (
-                                bcode_harness_models::tool_queue_contract::SERVICE_DESCRIPTOR,
-                                bcode_harness_models::bpdl::SERVICE_PACKAGES
-                            )
-                        ]
-                    )
-                }),
+                harness,
+                bcode_plugin::StaticBundledPlugin::from_definition(
+                    include_str!("../../../../../plugins/default-agents-plugin/bcode-plugin.toml"),
+                    bcode_default_agents_plugin::plugin_definition,
+                ),
                 bcode_plugin::StaticBundledPlugin::from_definition(
                     include_str!("../../../../../plugins/filesystem-plugin/bcode-plugin.toml"),
                     bcode_filesystem_plugin::plugin_definition,
@@ -1013,7 +1026,9 @@ fn bypass_queue_server(sessions: bcode_session::SessionManager) -> Arc<ServerSta
     state
 }
 
-async fn bypass_queue_fixture() -> (
+async fn queue_fixture(
+    harness: bcode_plugin::StaticBundledPlugin,
+) -> (
     tempfile::TempDir,
     Arc<ServerState>,
     bcode_session_models::ClientId,
@@ -1032,7 +1047,7 @@ async fn bypass_queue_fixture() -> (
         },
     )
     .unwrap();
-    let state = bypass_queue_server(sessions);
+    let state = queue_server(sessions, harness);
     let client = bcode_session_models::ClientId::new();
     state
         .set_client_runtime_context(
@@ -1104,7 +1119,8 @@ async fn bypass_queue_fixture() -> (
 
 #[tokio::test]
 async fn queue_bypass_widens_only_at_next_submit_and_narrows_immediately_on_step_out() {
-    let (_root, state, client, session, instance, target) = Box::pin(bypass_queue_fixture()).await;
+    let (_root, state, client, session, instance, target) =
+        Box::pin(queue_fixture(bypass_queue_plugin())).await;
     let submit_call = |id: &str| ManagedSessionCall {
         session_id: Some(session.into()),
         parent_session_id: None,
@@ -1198,7 +1214,9 @@ async fn queue_bypass_widens_only_at_next_submit_and_narrows_immediately_on_step
 }
 
 /// A managed child of a Bcode parent session, opened by a client, ready for tool grants.
-async fn delegated_queue_fixture() -> (
+async fn delegated_queue_fixture(
+    harness: bcode_plugin::StaticBundledPlugin,
+) -> (
     tempfile::TempDir,
     Arc<ServerState>,
     SessionId,
@@ -1217,7 +1235,7 @@ async fn delegated_queue_fixture() -> (
         },
     )
     .unwrap();
-    let state = bypass_queue_server(sessions);
+    let state = queue_server(sessions, harness);
     let client = bcode_session_models::ClientId::new();
     state
         .set_client_runtime_context(
@@ -1328,7 +1346,8 @@ async fn install_parent_turn(state: &ServerState, session: SessionId, mode: Turn
 
 #[tokio::test]
 async fn parent_tool_calls_give_children_inherited_tool_grants_that_outlive_the_call() {
-    let (root, state, parent, child, instance, target) = Box::pin(delegated_queue_fixture()).await;
+    let (root, state, parent, child, instance, target) =
+        Box::pin(delegated_queue_fixture(bypass_queue_plugin())).await;
     let submit_call = |id: &str| ManagedSessionCall {
         session_id: Some(child.into()),
         parent_session_id: None,
@@ -1427,7 +1446,8 @@ async fn parent_tool_calls_give_children_inherited_tool_grants_that_outlive_the_
 
 #[tokio::test]
 async fn parent_tool_calls_opening_children_advertise_bridged_tools() {
-    let (root, state, parent, child, instance, _target) = Box::pin(delegated_queue_fixture()).await;
+    let (root, state, parent, child, instance, _target) =
+        Box::pin(delegated_queue_fixture(bypass_queue_plugin())).await;
     let invocation = |session_id| ManagedCaller::Invocation {
         session_id,
         plugin_id: "bcode.harness".into(),
@@ -1474,7 +1494,8 @@ async fn parent_tool_calls_opening_children_advertise_bridged_tools() {
 
 #[tokio::test]
 async fn a_parent_tool_call_submitting_to_its_child_installs_the_childs_tool_grant() {
-    let (_root, state, parent, child, instance, target) = Box::pin(delegated_queue_fixture()).await;
+    let (_root, state, parent, child, instance, target) =
+        Box::pin(delegated_queue_fixture(bypass_queue_plugin())).await;
     let _registration = crate::ActivePluginInvocationRegistration::register(
         Arc::clone(&state.active_plugin_invocations),
         Arc::clone(&state.active_artifacts),

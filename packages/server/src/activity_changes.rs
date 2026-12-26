@@ -82,6 +82,13 @@ impl<T> ActivityMutex<T> {
             dirty: false,
         }
     }
+    pub fn try_lock(&self) -> Result<ActivityGuard<'_, T>, tokio::sync::TryLockError> {
+        Ok(ActivityGuard {
+            guard: Some(self.value.try_lock()?),
+            changes: self.changes.clone(),
+            dirty: false,
+        })
+    }
 }
 pub struct ActivityGuard<'a, T> {
     guard: Option<MutexGuard<'a, T>>,
