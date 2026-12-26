@@ -44,7 +44,8 @@ use std::time::Duration;
 /// Manifest identity of the disableable generic harness integration.
 pub const PLUGIN_ID: &str = "bcode.harness";
 
-/// Stateless integration; canonical history and recovery stay host-owned.
+/// Integration that stores only local native registrations; canonical history and recovery stay
+/// host-owned.
 ///
 /// Calls run side by side: a call that waits (a `harness.wait` blocking until children finish,
 /// a delegation's admission round trip) never holds up another session's or the same turn's

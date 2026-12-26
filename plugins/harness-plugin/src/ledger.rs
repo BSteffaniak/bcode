@@ -184,8 +184,8 @@ pub fn context_summary(app: &dyn ManagedApplication) -> Option<Value> {
     Some(summary)
 }
 
-/// The states and texts of the ledger items `references` name, for `harness.queue`. Empty when
-/// nothing is referenced or the ledger cannot be read.
+/// The states and texts of the ledger items `references` name, for `harness.queue`. `Null` when
+/// no item is found or the ledger cannot be read.
 #[must_use]
 pub fn referenced_items(app: &dyn ManagedApplication, references: &[&str]) -> Value {
     if references.is_empty() {
