@@ -36,10 +36,24 @@ impl Plugin for PiSessionImportPlugin {
 }
 
 impl bcode_session_import::contract::v1::SessionImport for PiSessionImportPlugin {
+    /// The sources this provider exposes.
+    ///
+    /// # Errors
+    ///
+    /// Never fails.
     async fn list_sources(&self, _cx: &Call) -> author::Result<ListImportSourcesResponse> {
         Ok(SessionImportService::list_sources(&PiSource).await)
     }
 
+    /// Discover importable sessions.
+    ///
+    /// Nothing is discovered when Pi import is disabled in the configuration.
+    ///
+    /// # Errors
+    ///
+    /// The inner result is a `discover_failed` failure when a configured sessions path that exists
+    /// cannot be scanned and the request does not include diagnostics. With diagnostics, the scan
+    /// failure is listed as a diagnostic entry instead. The outer result is always `Ok`.
     async fn discover_sessions(
         &self,
         _cx: &Call,
@@ -48,6 +62,14 @@ impl bcode_session_import::contract::v1::SessionImport for PiSessionImportPlugin
         Ok(SessionImportService::discover_sessions(&PiSource, request).await)
     }
 
+    /// Load one session for a one-time import.
+    ///
+    /// # Errors
+    ///
+    /// The inner result is an `unsupported_source` failure when the request names a source other
+    /// than `pi`, and a `load_failed` failure when the file at the locator cannot be opened or
+    /// read as UTF-8 text. Lines that are not valid JSON do not fail the load. The outer result is
+    /// always `Ok`.
     async fn load_session(
         &self,
         _cx: &Call,
