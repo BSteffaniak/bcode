@@ -18,9 +18,9 @@ use bcode_tool::{
     ToolInvocationResult, ToolList,
 };
 use bcode_vim_edit::{
-    VimEditFrame, VimEditMode, VimEditMultiFileEntry, VimEditMultiFileRequest,
-    VimEditObservationGranularity, VimEditRequest, VimEditResult, VimEditSandbox, VimEditStep,
-    run_vim_edit_observed, run_vim_multi_file_edit_observed,
+    VimEditFrame, VimEditMode, VimEditMultiFileEntry, VimEditMultiFileRequest, VimEditRequest,
+    VimEditResult, VimEditSandbox, VimEditStep, run_vim_edit_observed,
+    run_vim_multi_file_edit_observed,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::Deserialize;
@@ -605,7 +605,6 @@ fn run_single_vim_edit_tool(
         mode: run.mode,
         sandbox: run.sandbox.into(),
         timeout: Duration::from_millis(run.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),
-        observation_granularity: VimEditObservationGranularity::Key,
     };
 
     let mut progress = presentation;
@@ -679,7 +678,6 @@ fn run_multi_file_vim_edit_tool(
         mode: run.mode,
         sandbox: run.sandbox.into(),
         timeout: Duration::from_millis(run.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),
-        observation_granularity: VimEditObservationGranularity::Key,
     };
     let run_result = {
         let mut observer = |frame: VimEditFrame| {
@@ -738,9 +736,6 @@ fn emit_vim_live_frame(
         "step_index": frame.step_index,
         "step_total": frame.step_total,
         "step": frame.step.clone(),
-        "substep_index": frame.substep_index,
-        "substep_total": frame.substep_total,
-        "input_token": frame.input_token.clone(),
         "before_cursor": frame.before_cursor,
         "after_cursor": frame.after_cursor,
         "cursor": frame.after_cursor,
@@ -979,7 +974,7 @@ fn vim_edit_error_response(path: Option<&str>, error: String) -> ToolInvocationR
 fn preview_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "vim_edit.preview".to_string(),
-        description: "Preview ordered Vim/Neovim edits using isolated headless Neovim over RPC. Accepts either single-file path+steps or an ordered files array where each entry switches to that file and runs its steps. Does not modify requested files. Optional sandbox=\"dangerously_disabled\" is unsafe and explicitly bypasses default command filtering.".to_string(),
+        description: "Preview ordered Vim/Neovim edits using isolated headless Neovim over RPC. Accepts either single-file path+steps or an ordered files array where each entry switches to that file and runs its steps. Each keys step runs whole, as with :normal, and fails if any command in it fails, including a motion that cannot move or finds nothing. Record a macro as a step of its own, q{register}...q, and run it with @{register} in a later step. Does not modify requested files. Optional sandbox=\"dangerously_disabled\" is unsafe and explicitly bypasses default command filtering.".to_string(),
         input_schema: vim_edit_input_schema(),
     }
 }
@@ -987,7 +982,7 @@ fn preview_tool_definition() -> ToolDefinition {
 fn apply_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "vim_edit.apply".to_string(),
-        description: "Apply ordered Vim/Neovim edits using isolated headless Neovim over RPC. Accepts either single-file path+steps or an ordered files array where each entry switches to that file and runs its steps. Requires write permission and writes only after the full workflow succeeds. Optional sandbox=\"dangerously_disabled\" is unsafe and explicitly bypasses default command filtering.".to_string(),
+        description: "Apply ordered Vim/Neovim edits using isolated headless Neovim over RPC. Accepts either single-file path+steps or an ordered files array where each entry switches to that file and runs its steps. Each keys step runs whole, as with :normal, and fails if any command in it fails, including a motion that cannot move or finds nothing; nothing is written then. Record a macro as a step of its own, q{register}...q, and run it with @{register} in a later step. Requires write permission and writes only after the full workflow succeeds. Optional sandbox=\"dangerously_disabled\" is unsafe and explicitly bypasses default command filtering.".to_string(),
         input_schema: vim_edit_input_schema(),
     }
 }

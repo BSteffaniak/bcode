@@ -11,9 +11,10 @@
 //! this crate does not need a dedicated diff dependency. Neovim is controlled
 //! through the embedded msgpack-RPC transport provided by `nvim --embed`.
 //!
-//! Edited text is read back with `\n` line endings and no byte order mark, so a
-//! CRLF file counts as changed, and applying rewrites it with `\n`, even if no
-//! step edits it. An empty file likewise counts as changed and gains a newline.
+//! Each step reaches Neovim as one unit, and observers only see the state after
+//! it, so observing an edit never changes its result. Buffers are read back with
+//! their own byte order mark, line endings, and final line break, so text that no
+//! step touched stays byte for byte the same.
 
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_tui_components::diff_viewer::{DiffLineKind, diff_from_text};
@@ -38,28 +39,9 @@ use tokio::time;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_CONTEXT_RADIUS: usize = 3;
 const NVIM_EXECUTABLE: &str = "nvim";
-const NVIM_MODE_KEY: &str = "mode";
 const NVIM_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 const CHILD_EXIT_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// Granularity for live Vim edit observations.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum VimEditObservationGranularity {
-    /// Observe after each requested step.
-    #[default]
-    Step,
-    /// Observe after each key token inside key steps.
-    ///
-    /// Without an observer, and in interactive sessions, this has no effect.
-    /// Key steps containing `c`, `d`, `y`, `p`, `P`, `r`, `R`, `g`, `z`, `v`,
-    /// `V`, or `<C-v>` still run whole and produce one frame. Other key steps
-    /// are sent to Neovim one token at a time, which can change the edit:
-    /// pending commands and Insert mode do not carry over to the next token, as
-    /// `/foo<CR>` or `ifoo<Esc>` would need, and a `<` without `>` fails the
-    /// step.
-    Key,
-}
 
 /// Request to run Vim edit steps against a single file.
 #[derive(Debug, Clone)]
@@ -84,8 +66,6 @@ pub struct VimEditRequest {
     /// limit. An interactive session applies this limit separately to its
     /// initial setup and to each later call.
     pub timeout: Duration,
-    /// Live observation granularity.
-    pub observation_granularity: VimEditObservationGranularity,
 }
 
 /// Whether to preview edits or write the final buffer back to disk.
@@ -117,13 +97,27 @@ pub enum VimEditSandbox {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VimEditStep {
-    /// Send real Vim key notation such as `/foo<CR>` or `ciw`.
+    /// Type Vim key notation such as `/foo<CR>` or `ciw`.
     ///
-    /// As with `:normal`, Insert mode and unfinished command lines end with the
-    /// step; a later step does not continue them.
+    /// The whole input runs as one unit. A `<` that does not start a known key
+    /// name stands for itself.
+    ///
+    /// As with `:normal`, Insert mode, pending operators, and unfinished command
+    /// lines end with the step; a later step does not continue them.
+    ///
+    /// The step fails as soon as a command in it fails, even one that only beeps
+    /// in Vim: a motion that cannot move, an `f` that finds nothing, an undo with
+    /// nothing left to undo, or a macro that a count runs past the last line. It
+    /// also fails if the input ends while a command such as `r` still waits for a
+    /// character.
+    ///
+    /// Recording a macro must be a step of its own, `q{register}...q`, that is
+    /// back in Normal or Visual mode before the last `q`. Later steps can run it
+    /// with `@{register}`. Any other step that starts a recording fails.
     Keys { input: String },
     /// Insert literal text at the current Neovim cursor/mode. In Normal mode,
     /// such as after a `ciw` key step, it goes after the cursor character.
+    /// In a buffer with CRLF line endings, a CRLF in the text is one line break.
     Insert { text: String },
     /// Execute an Ex command through Neovim RPC.
     Ex { command: String },
@@ -167,7 +161,7 @@ pub struct TextContext {
 /// Result for one edited file in a multi-file Vim edit request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VimEditMultiFileResult {
-    /// Edited file path.
+    /// Edited file path, as spelled by the first entry for this file.
     pub path: PathBuf,
     /// Whether this file changed.
     pub changed: bool,
@@ -178,9 +172,7 @@ pub struct VimEditMultiFileResult {
     pub cursor: CursorPosition,
     /// Neovim mode read at that same point, after all entries have run.
     pub nvim_mode: String,
-    /// Bounded context read at that same point. If this file was still the
-    /// current one, switching back reloads its original contents, so this shows
-    /// those instead of the edited text.
+    /// Bounded context of the edited text, read at that same point.
     pub final_context: TextContext,
     /// Events recorded while this file's entries were active.
     pub events: Vec<VimEditEvent>,
@@ -199,10 +191,10 @@ pub struct VimEditMultiFileEntry {
 #[derive(Debug, Clone)]
 pub struct VimEditMultiFileRequest {
     /// Ordered file operations. Entries execute strictly in array order; repeated
-    /// paths are allowed and reuse the same Neovim buffer/temp file so registers
-    /// and other Neovim state persist across file switches. However, an entry
-    /// with the same path as the entry just before it reloads the original
-    /// contents, so earlier edits to that file are lost.
+    /// paths are allowed and continue in the same Neovim buffer, with its earlier
+    /// edits and cursor. Registers and other Neovim state persist across file
+    /// switches. Paths that resolve to the same file, for example through `..` or
+    /// a symbolic link, count as repeated.
     pub files: Vec<VimEditMultiFileEntry>,
     /// Optional Neovim executable override.
     pub nvim_executable: Option<PathBuf>,
@@ -213,14 +205,12 @@ pub struct VimEditMultiFileRequest {
     /// Time limit for the Neovim work of the whole ordered workflow, not
     /// counting Neovim startup, which has its own limit.
     pub timeout: Duration,
-    /// Live observation granularity.
-    pub observation_granularity: VimEditObservationGranularity,
 }
 
 /// Result of a multi-file Vim edit request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VimEditMultiFileEditResult {
-    /// Per-file results, one for each distinct path, sorted by path.
+    /// Per-file results, one for each distinct file, sorted by path.
     pub files: Vec<VimEditMultiFileResult>,
     /// Combined diff containing every changed file.
     pub diff: String,
@@ -228,9 +218,73 @@ pub struct VimEditMultiFileEditResult {
     pub changed: bool,
 }
 
-struct VimEditExecution {
-    result: VimEditResult,
-    final_text: String,
+/// One distinct requested file and its editing state in the shared Neovim process.
+struct EditedFile {
+    /// Path as spelled by the first entry for this file.
+    path: PathBuf,
+    original: String,
+    temp_file: NamedTempFile,
+    /// Buffer of this file, once an entry has opened it.
+    buffer: Option<BufferId>,
+    events: Vec<VimEditEvent>,
+}
+
+impl EditedFile {
+    fn read(path: &Path) -> Result<Self, VimEditError> {
+        let original = read_text_file(path)?;
+        let temp_file = temp_file_with_contents(&original)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            original,
+            temp_file,
+            buffer: None,
+            events: Vec::new(),
+        })
+    }
+}
+
+/// Requested files, with every entry mapped to the distinct file it edits.
+struct RequestedFiles {
+    files: Vec<EditedFile>,
+    /// Index into `files` for each request entry.
+    entry_files: Vec<usize>,
+}
+
+impl RequestedFiles {
+    fn read(entries: &[VimEditMultiFileEntry]) -> Result<Self, VimEditError> {
+        let mut files = Vec::new();
+        let mut entry_files = Vec::with_capacity(entries.len());
+        let mut index_by_identity = BTreeMap::<PathBuf, usize>::new();
+        for entry in entries {
+            let identity =
+                fs::canonicalize(&entry.path).map_err(|source| VimEditError::Metadata {
+                    path: entry.path.clone(),
+                    source,
+                })?;
+            let index = if let Some(index) = index_by_identity.get(&identity) {
+                *index
+            } else {
+                files.push(EditedFile::read(&entry.path)?);
+                index_by_identity.insert(identity, files.len() - 1);
+                files.len() - 1
+            };
+            entry_files.push(index);
+        }
+        Ok(Self { files, entry_files })
+    }
+}
+
+/// Neovim buffer handle.
+type BufferId = i64;
+
+/// State of an edited buffer, read in one RPC call.
+#[derive(Debug, Clone)]
+struct BufferState {
+    /// Exact file content that the buffer stands for.
+    text: String,
+    cursor: CursorPosition,
+    nvim_mode: String,
+    context: TextContext,
 }
 
 struct MultiFileExecution {
@@ -240,29 +294,32 @@ struct MultiFileExecution {
 struct MultiFileExecutionFile {
     path: PathBuf,
     original: String,
-    final_text: String,
-    cursor: CursorPosition,
-    nvim_mode: String,
-    final_context: TextContext,
+    state: BufferState,
     events: Vec<VimEditEvent>,
 }
 
 impl MultiFileExecution {
+    fn write_changed_files(&self) -> Result<(), VimEditError> {
+        for file in &self.files {
+            if file.original != file.state.text {
+                write_text_file(&file.path, &file.state.text)?;
+            }
+        }
+        Ok(())
+    }
+
     fn into_result(self) -> VimEditMultiFileEditResult {
         let files = self
             .files
             .into_iter()
-            .map(|file| {
-                let changed = file.original != file.final_text;
-                VimEditMultiFileResult {
-                    diff: render_diff(&file.path, &file.original, &file.final_text),
-                    path: file.path,
-                    changed,
-                    cursor: file.cursor,
-                    nvim_mode: file.nvim_mode,
-                    final_context: file.final_context,
-                    events: file.events,
-                }
+            .map(|file| VimEditMultiFileResult {
+                changed: file.original != file.state.text,
+                diff: render_diff(&file.path, &file.original, &file.state.text),
+                path: file.path,
+                cursor: file.state.cursor,
+                nvim_mode: file.state.nvim_mode,
+                final_context: file.state.context,
+                events: file.events,
             })
             .collect::<Vec<_>>();
         let mut diff = String::new();
@@ -334,7 +391,7 @@ pub struct VimEditSession {
     _temp_file: NamedTempFile,
     path: PathBuf,
     original: String,
-    previous_buffer: String,
+    buffer: BufferId,
     sandbox: VimEditSandbox,
     timeout: Duration,
     events: Vec<VimEditEvent>,
@@ -358,10 +415,7 @@ pub struct VimEditEvent {
     pub nvim_mode: String,
     /// Context after this step.
     pub context: TextContext,
-    /// Whether the buffer changed compared with the previous observation.
-    ///
-    /// Per-key frames count as observations, so this is `false` for a key step
-    /// that was observed key by key.
+    /// Whether this step changed the buffer.
     pub changed: bool,
     /// Optional step message.
     pub message: Option<String>,
@@ -382,21 +436,15 @@ pub struct VimEditFrame {
     pub step_total: usize,
     /// Step that produced this frame.
     pub step: VimEditStep,
-    /// Zero-indexed key-token substep within a key step.
-    pub substep_index: Option<usize>,
-    /// Total key-token substeps within a key step.
-    pub substep_total: Option<usize>,
-    /// Key token that produced this frame.
-    pub input_token: Option<String>,
-    /// Cursor before this step, or before this key token in a per-key frame.
+    /// Cursor before this step.
     pub before_cursor: CursorPosition,
-    /// Cursor after this step, or after this key token in a per-key frame.
+    /// Cursor after this step.
     pub after_cursor: CursorPosition,
-    /// Neovim mode after this step or key token.
+    /// Neovim mode after this step.
     pub nvim_mode: String,
-    /// Bounded context after this step or key token.
+    /// Bounded context after this step.
     pub context: TextContext,
-    /// Whether this step or key token changed the buffer.
+    /// Whether this step changed the buffer.
     pub changed: bool,
     /// Optional status message.
     pub message: Option<String>,
@@ -421,19 +469,6 @@ pub struct VimEditFailureState {
 /// Error returned while running a Vim edit operation.
 #[derive(Debug, Error)]
 pub enum VimEditError {
-    /// Vim key notation was malformed.
-    ///
-    /// Public functions report this as the message of
-    /// [`VimEditError::StepFailed`], not as this variant.
-    #[error("invalid Vim key notation at byte {index} in {input:?}: {message}")]
-    InvalidKeyNotation {
-        /// Full input.
-        input: String,
-        /// Byte index of the malformed token.
-        index: usize,
-        /// Human-readable error.
-        message: String,
-    },
     /// The requested file could not be inspected.
     #[error("failed to inspect {path:?}: {source}")]
     Metadata { path: PathBuf, source: io::Error },
@@ -453,6 +488,9 @@ pub enum VimEditError {
     /// The requested file is not UTF-8 text.
     #[error("file {path:?} is not valid UTF-8 text")]
     NonUtf8 { path: PathBuf },
+    /// Neovim could not load the requested file without altering its content.
+    #[error("Neovim cannot load {path:?} without changing its content")]
+    NotRepresentable { path: PathBuf },
     /// A temporary edit file could not be created or written.
     #[error("failed to create temporary edit file: {0}")]
     TempFile(io::Error),
@@ -528,8 +566,7 @@ pub fn run_vim_multi_file_edit(
 
 /// Run multi-file Vim edit steps and emit compact live frames after each completed step.
 ///
-/// With [`VimEditObservationGranularity::Key`], some key steps emit a frame after
-/// each key token instead.
+/// The observer does not affect the result.
 ///
 /// # Errors
 ///
@@ -558,16 +595,7 @@ async fn run_vim_multi_file_edit_inner(
 ) -> Result<VimEditMultiFileEditResult, VimEditError> {
     let execution = run_vim_multi_file_edit_prepare(request, observer).await?;
     if request.mode == VimEditMode::Apply {
-        for file in &execution.files {
-            if file.original != file.final_text {
-                fs::write(&file.path, file.final_text.as_bytes()).map_err(|source| {
-                    VimEditError::WriteFile {
-                        path: file.path.clone(),
-                        source,
-                    }
-                })?;
-            }
-        }
+        execution.write_changed_files()?;
     }
     Ok(execution.into_result())
 }
@@ -613,12 +641,12 @@ impl VimEditSession {
             .as_deref()
             .unwrap_or_else(|| Path::new(NVIM_EXECUTABLE));
         let session = runtime.block_on(start_neovim(executable))?;
-        runtime.block_on(timeout_result(request.timeout, async {
+        let (buffer, _) = runtime.block_on(timeout_result(request.timeout, async {
             session.configure_isolation().await?;
-            session.edit_path(temp_file.path()).await?;
-            session.buffer_text().await
+            session
+                .open_file(temp_file.path(), &request.path, &original)
+                .await
         }))?;
-        let previous_buffer = original.clone();
         let now = Instant::now();
         Ok(Self {
             runtime,
@@ -626,7 +654,7 @@ impl VimEditSession {
             _temp_file: temp_file,
             path: request.path,
             original,
-            previous_buffer,
+            buffer,
             sandbox: request.sandbox,
             timeout: request.timeout,
             events: Vec::with_capacity(request.steps.len()),
@@ -654,23 +682,15 @@ impl VimEditSession {
         let step_index = self.next_step_index;
         let timeout = self.timeout;
         let sandbox = self.sandbox;
-        let previous_buffer = self.previous_buffer.clone();
         let result = {
             let session = self.session_ref()?;
             self.runtime.block_on(timeout_result(timeout, async {
-                apply_session_step(
-                    session,
-                    step,
-                    step_index,
-                    sandbox,
-                    previous_buffer,
-                    &self.original,
-                    &self.path,
-                )
-                .await
+                // A failed step can leave edits behind, so read the state again.
+                let before = session.buffer_state(self.buffer).await?;
+                run_step(session, self.buffer, step, step_index, sandbox, &before).await
             }))
         };
-        let (event, next_buffer, snapshot) = match result {
+        let (event, state) = match result {
             Ok(result) => result,
             Err(error) => {
                 if matches!(
@@ -682,7 +702,7 @@ impl VimEditSession {
                 return Err(error);
             }
         };
-        self.previous_buffer = next_buffer;
+        let snapshot = session_snapshot(&state, &self.original, &self.path);
         self.next_step_index = self.next_step_index.saturating_add(1);
         self.events.push(event.clone());
         Ok(VimEditSessionInputResult { event, snapshot })
@@ -700,16 +720,13 @@ impl VimEditSession {
     pub fn snapshot(&mut self) -> Result<VimEditSessionSnapshot, VimEditError> {
         self.touch();
         let timeout = self.timeout;
-        let original = self.original.clone();
-        let path = self.path.clone();
         let result = {
             let session = self.session_ref()?;
-            self.runtime.block_on(timeout_result(timeout, async {
-                session_snapshot(session, &original, &path).await
-            }))
+            self.runtime
+                .block_on(timeout_result(timeout, session.buffer_state(self.buffer)))
         };
         match result {
-            Ok(snapshot) => Ok(snapshot),
+            Ok(state) => Ok(session_snapshot(&state, &self.original, &self.path)),
             Err(error) => {
                 if matches!(
                     error,
@@ -738,40 +755,31 @@ impl VimEditSession {
     pub fn finish(mut self, apply: bool) -> Result<VimEditSessionFinishResult, VimEditError> {
         self.touch();
         let timeout = self.timeout;
-        let original = self.original.clone();
-        let path = self.path.clone();
         let result = {
             let session = self.session_ref()?;
             self.runtime.block_on(timeout_result(timeout, async {
-                let final_text = session.buffer_text().await?;
-                let cursor = session.cursor().await?;
-                let nvim_mode = session.mode().await?;
-                let final_context = session.context(DEFAULT_CONTEXT_RADIUS).await?;
-                let diff = render_diff(&path, &original, &final_text);
-                Ok::<_, VimEditError>((final_text, cursor, nvim_mode, final_context, diff))
+                session.select_buffer(self.buffer).await?;
+                session.buffer_state(self.buffer).await
             }))
         };
-        let (final_text, cursor, nvim_mode, final_context, diff) = match result {
-            Ok(result) => result,
+        let state = match result {
+            Ok(state) => state,
             Err(error) => {
                 let _ = self.shutdown_session();
                 return Err(error);
             }
         };
         self.shutdown_session()?;
-        let changed = original != final_text;
+        let changed = self.original != state.text;
         if apply && changed {
-            fs::write(&path, final_text.as_bytes()).map_err(|source| VimEditError::WriteFile {
-                path: path.clone(),
-                source,
-            })?;
+            write_text_file(&self.path, &state.text)?;
         }
         Ok(VimEditSessionFinishResult {
             changed,
-            diff,
-            cursor,
-            nvim_mode,
-            final_context,
+            diff: render_diff(&self.path, &self.original, &state.text),
+            cursor: state.cursor,
+            nvim_mode: state.nvim_mode,
+            final_context: state.context,
             events: std::mem::take(&mut self.events),
             applied: apply && changed,
         })
@@ -843,66 +851,49 @@ async fn timeout_result<T>(
         }))
 }
 
-async fn apply_session_step(
+/// Run one step and observe the buffer it edits.
+async fn run_step(
     session: &NeovimSession,
+    buffer: BufferId,
     step: VimEditStep,
     step_index: usize,
     sandbox: VimEditSandbox,
-    previous_buffer: String,
-    original: &str,
-    path: &Path,
-) -> Result<(VimEditEvent, String, VimEditSessionSnapshot), VimEditError> {
-    let before_cursor = session.cursor().await?;
-    if let Err(error) = reject_unsafe_step(&step, step_index, sandbox) {
-        let state = session.failure_state(step_index).await;
-        return Err(VimEditError::StepFailed {
-            state,
-            message: error.to_string(),
-        });
-    }
-    if let Err(error) = session.apply_step(&step).await {
-        let state = session.failure_state(step_index).await;
-        let message = classify_step_error(&step, &error.to_string());
+    before: &BufferState,
+) -> Result<(VimEditEvent, BufferState), VimEditError> {
+    let failure = match reject_unsafe_step(&step, step_index, sandbox) {
+        Err(error) => Some(error.to_string()),
+        Ok(()) => session
+            .apply_step(&step)
+            .await
+            .err()
+            .map(|error| classify_step_error(&step, &error.to_string())),
+    };
+    if let Some(message) = failure {
+        let state = session.failure_state(buffer, step_index).await;
         return Err(VimEditError::StepFailed { state, message });
     }
-    let after_cursor = session.cursor().await?;
-    let nvim_mode = session.mode().await?;
-    let context = session.context(DEFAULT_CONTEXT_RADIUS).await?;
-    let next_buffer = session.buffer_text().await?;
-    let changed = next_buffer != previous_buffer;
+    let after = session.buffer_state(buffer).await?;
     let event = VimEditEvent {
         step_index,
         step,
-        before_cursor,
-        after_cursor,
-        nvim_mode: nvim_mode.clone(),
-        context: context.clone(),
-        changed,
+        before_cursor: before.cursor,
+        after_cursor: after.cursor,
+        nvim_mode: after.nvim_mode.clone(),
+        context: after.context.clone(),
+        changed: after.text != before.text,
         message: Some("step completed successfully".to_string()),
     };
-    let snapshot = VimEditSessionSnapshot {
-        cursor: after_cursor,
-        nvim_mode,
-        context,
-        diff: render_diff(path, original, &next_buffer),
-        changed: original != next_buffer,
-    };
-    Ok((event, next_buffer, snapshot))
+    Ok((event, after))
 }
 
-async fn session_snapshot(
-    session: &NeovimSession,
-    original: &str,
-    path: &Path,
-) -> Result<VimEditSessionSnapshot, VimEditError> {
-    let current_text = session.buffer_text().await?;
-    Ok(VimEditSessionSnapshot {
-        cursor: session.cursor().await?,
-        nvim_mode: session.mode().await?,
-        context: session.context(DEFAULT_CONTEXT_RADIUS).await?,
-        diff: render_diff(path, original, &current_text),
-        changed: original != current_text,
-    })
+fn session_snapshot(state: &BufferState, original: &str, path: &Path) -> VimEditSessionSnapshot {
+    VimEditSessionSnapshot {
+        cursor: state.cursor,
+        nvim_mode: state.nvim_mode.clone(),
+        context: state.context.clone(),
+        diff: render_diff(path, original, &state.text),
+        changed: original != state.text,
+    }
 }
 
 /// Run Vim edit steps against a single file.
@@ -928,8 +919,7 @@ pub fn run_vim_edit(request: VimEditRequest) -> Result<VimEditResult, VimEditErr
 
 /// Run Vim edit steps and emit compact live frames after each completed step.
 ///
-/// With [`VimEditObservationGranularity::Key`], some key steps emit a frame after
-/// each key token instead.
+/// The observer does not affect the result.
 ///
 /// # Errors
 ///
@@ -956,30 +946,37 @@ async fn run_vim_edit_inner(
     request: VimEditRequest,
     observer: Option<VimEditFrameSink<'_>>,
 ) -> Result<VimEditResult, VimEditError> {
-    let execution = run_vim_edit_prepare(&request, observer).await?;
-    if request.mode == VimEditMode::Apply && execution.result.changed {
-        fs::write(&request.path, execution.final_text.as_bytes()).map_err(|source| {
-            VimEditError::WriteFile {
-                path: request.path.clone(),
-                source,
-            }
-        })?;
-    }
-    Ok(execution.result)
+    let request = VimEditMultiFileRequest {
+        files: vec![VimEditMultiFileEntry {
+            path: request.path,
+            steps: request.steps,
+        }],
+        nvim_executable: request.nvim_executable,
+        mode: request.mode,
+        sandbox: request.sandbox,
+        timeout: request.timeout,
+    };
+    let result = run_vim_multi_file_edit_inner(&request, observer).await?;
+    result
+        .files
+        .into_iter()
+        .next()
+        .map(|file| VimEditResult {
+            changed: file.changed,
+            diff: file.diff,
+            cursor: file.cursor,
+            nvim_mode: file.nvim_mode,
+            final_context: file.final_context,
+            events: file.events,
+        })
+        .ok_or_else(|| VimEditError::Rpc("single-file edit returned no result".to_string()))
 }
 
 async fn run_vim_multi_file_edit_prepare(
     request: &VimEditMultiFileRequest,
     observer: Option<VimEditFrameSink<'_>>,
 ) -> Result<MultiFileExecution, VimEditError> {
-    let mut files = BTreeMap::<PathBuf, (String, NamedTempFile)>::new();
-    for entry in &request.files {
-        if !files.contains_key(&entry.path) {
-            let original = read_text_file(&entry.path)?;
-            let temp_file = temp_file_with_contents(&original)?;
-            files.insert(entry.path.clone(), (original, temp_file));
-        }
-    }
+    let files = RequestedFiles::read(&request.files)?;
 
     let session = start_neovim(
         request
@@ -988,7 +985,7 @@ async fn run_vim_multi_file_edit_prepare(
             .unwrap_or_else(|| Path::new(NVIM_EXECUTABLE)),
     )
     .await?;
-    let operation = run_vim_multi_file_session(&session, request, &files, observer);
+    let operation = run_vim_multi_file_session(&session, request, files, observer);
     let session_result = time::timeout(request.timeout, operation)
         .await
         .unwrap_or(Err(VimEditError::Timeout {
@@ -1002,16 +999,17 @@ async fn run_vim_multi_file_edit_prepare(
     session_result
 }
 
-#[allow(clippy::too_many_lines)]
 async fn run_vim_multi_file_session(
     session: &NeovimSession,
     request: &VimEditMultiFileRequest,
-    files: &BTreeMap<PathBuf, (String, NamedTempFile)>,
+    requested: RequestedFiles,
     mut observer: Option<VimEditFrameSink<'_>>,
 ) -> Result<MultiFileExecution, VimEditError> {
+    let RequestedFiles {
+        mut files,
+        entry_files,
+    } = requested;
     session.configure_isolation().await?;
-    let mut previous_buffers = BTreeMap::<PathBuf, String>::new();
-    let mut events_by_path = BTreeMap::<PathBuf, Vec<VimEditEvent>>::new();
     let mut step_index = 0usize;
     let step_total = request
         .files
@@ -1019,69 +1017,29 @@ async fn run_vim_multi_file_session(
         .map(|entry| entry.steps.len())
         .sum::<usize>();
 
-    for (file_index, entry) in request.files.iter().enumerate() {
-        let Some((_, temp_file)) = files.get(&entry.path) else {
-            return Err(VimEditError::ReadFile {
-                path: entry.path.clone(),
-                source: io::Error::new(io::ErrorKind::NotFound, "undeclared multi-file entry"),
-            });
+    for (file_index, (entry, edited_index)) in request.files.iter().zip(entry_files).enumerate() {
+        let file = &mut files[edited_index];
+        let (buffer, mut state) = if let Some(buffer) = file.buffer {
+            session.select_buffer(buffer).await?;
+            (buffer, session.buffer_state(buffer).await?)
+        } else {
+            session
+                .open_file(file.temp_file.path(), &file.path, &file.original)
+                .await?
         };
-        session.edit_path(temp_file.path()).await?;
-        let mut previous_buffer = previous_buffers
-            .remove(&entry.path)
-            .unwrap_or(session.buffer_text().await?);
+        file.buffer = Some(buffer);
         for step in &entry.steps {
-            let before_cursor = session.cursor().await?;
-            if let Err(error) = reject_unsafe_step(step, step_index, request.sandbox) {
-                let state = session.failure_state(step_index).await;
-                return Err(VimEditError::StepFailed {
-                    state,
-                    message: error.to_string(),
-                });
-            }
-            let emitted_key_frames = request.observation_granularity
-                == VimEditObservationGranularity::Key
-                && observer.is_some()
-                && key_step_is_safe_to_split(step);
-            let step_result = if emitted_key_frames {
-                observe_key_step(KeyStepObservation {
-                    session,
-                    step,
-                    step_index,
-                    step_total,
-                    file_index,
-                    file_total: request.files.len(),
-                    path: &entry.path,
-                    previous_buffer: &mut previous_buffer,
-                    observer: &mut observer,
-                })
-                .await
-            } else {
-                session.apply_step(step).await
-            };
-            if let Err(error) = step_result {
-                let state = session.failure_state(step_index).await;
-                let message = classify_step_error(step, &error.to_string());
-                return Err(VimEditError::StepFailed { state, message });
-            }
-            let after_cursor = session.cursor().await?;
-            let nvim_mode = session.mode().await?;
-            let context = session.context(DEFAULT_CONTEXT_RADIUS).await?;
-            let next_buffer = session.buffer_text().await?;
-            let changed = next_buffer != previous_buffer;
-            previous_buffer = next_buffer;
-            let message = Some("step completed successfully".to_string());
-            let event = VimEditEvent {
+            let (event, after) = run_step(
+                session,
+                buffer,
+                step.clone(),
                 step_index,
-                step: step.clone(),
-                before_cursor,
-                after_cursor,
-                nvim_mode,
-                context,
-                changed,
-                message,
-            };
-            if !emitted_key_frames && let Some(observer) = observer.as_deref_mut() {
+                request.sandbox,
+                &state,
+            )
+            .await?;
+            state = after;
+            if let Some(observer) = observer.as_deref_mut() {
                 observer(VimEditFrame {
                     file_index,
                     file_total: request.files.len(),
@@ -1089,9 +1047,6 @@ async fn run_vim_multi_file_session(
                     step_index,
                     step_total,
                     step: event.step.clone(),
-                    substep_index: None,
-                    substep_total: None,
-                    input_token: None,
                     before_cursor: event.before_cursor,
                     after_cursor: event.after_cursor,
                     nvim_mode: event.nvim_mode.clone(),
@@ -1100,274 +1055,29 @@ async fn run_vim_multi_file_session(
                     message: event.message.clone(),
                 });
             }
-            events_by_path
-                .entry(entry.path.clone())
-                .or_default()
-                .push(event);
+            file.events.push(event);
             step_index = step_index.saturating_add(1);
         }
-        previous_buffers.insert(entry.path.clone(), previous_buffer);
     }
 
+    // Read every buffer again: keys such as `<C-^>` can edit another file's buffer.
+    files.sort_by(|left, right| left.path.cmp(&right.path));
     let mut output_files = Vec::with_capacity(files.len());
-    for (path, (original, temp_file)) in files {
-        session.edit_path(temp_file.path()).await?;
-        let final_text = previous_buffers
-            .get(path)
-            .cloned()
-            .unwrap_or_else(|| original.clone());
-        let cursor = session.cursor().await?;
-        let nvim_mode = session.mode().await?;
-        let final_context = session.context(DEFAULT_CONTEXT_RADIUS).await?;
+    for file in files {
+        let Some(buffer) = file.buffer else {
+            continue;
+        };
+        session.select_buffer(buffer).await?;
         output_files.push(MultiFileExecutionFile {
-            path: path.clone(),
-            original: original.clone(),
-            final_text,
-            cursor,
-            nvim_mode,
-            final_context,
-            events: events_by_path.remove(path).unwrap_or_default(),
+            path: file.path,
+            original: file.original,
+            state: session.buffer_state(buffer).await?,
+            events: file.events,
         });
     }
     Ok(MultiFileExecution {
         files: output_files,
     })
-}
-
-async fn run_vim_edit_prepare(
-    request: &VimEditRequest,
-    observer: Option<VimEditFrameSink<'_>>,
-) -> Result<VimEditExecution, VimEditError> {
-    let original = read_text_file(&request.path)?;
-    let temp_file = temp_file_with_contents(&original)?;
-    let session = start_neovim(
-        request
-            .nvim_executable
-            .as_deref()
-            .unwrap_or_else(|| Path::new(NVIM_EXECUTABLE)),
-    )
-    .await?;
-    let operation = run_vim_edit_session(&session, request, temp_file.path(), observer);
-    let session_result = time::timeout(request.timeout, operation)
-        .await
-        .unwrap_or(Err(VimEditError::Timeout {
-            timeout_ms: request.timeout.as_millis(),
-        }));
-    let shutdown_result = session
-        .shutdown()
-        .await
-        .map_err(|source| VimEditError::Shutdown { source });
-    shutdown_result?;
-    let (final_text, cursor, nvim_mode, final_context, events) = session_result?;
-
-    let changed = original != final_text;
-    Ok(VimEditExecution {
-        result: VimEditResult {
-            changed,
-            diff: render_diff(&request.path, &original, &final_text),
-            cursor,
-            nvim_mode,
-            final_context,
-            events,
-        },
-        final_text,
-    })
-}
-
-type SessionEditOutput = (
-    String,
-    CursorPosition,
-    String,
-    TextContext,
-    Vec<VimEditEvent>,
-);
-
-async fn run_vim_edit_session(
-    session: &NeovimSession,
-    request: &VimEditRequest,
-    temp_path: &Path,
-    mut observer: Option<VimEditFrameSink<'_>>,
-) -> Result<SessionEditOutput, VimEditError> {
-    session.configure_isolation().await?;
-    session.edit_path(temp_path).await?;
-
-    let mut previous_buffer = session.buffer_text().await?;
-    let mut events = Vec::with_capacity(request.steps.len());
-    for (step_index, step) in request.steps.iter().enumerate() {
-        let before_cursor = session.cursor().await?;
-        if let Err(error) = reject_unsafe_step(step, step_index, request.sandbox) {
-            let state = session.failure_state(step_index).await;
-            return Err(VimEditError::StepFailed {
-                state,
-                message: error.to_string(),
-            });
-        }
-        let emitted_key_frames = request.observation_granularity
-            == VimEditObservationGranularity::Key
-            && observer.is_some()
-            && key_step_is_safe_to_split(step);
-        let step_result = if emitted_key_frames {
-            observe_key_step(KeyStepObservation {
-                session,
-                step,
-                step_index,
-                step_total: request.steps.len(),
-                file_index: 0,
-                file_total: 1,
-                path: &request.path,
-                previous_buffer: &mut previous_buffer,
-                observer: &mut observer,
-            })
-            .await
-        } else {
-            session.apply_step(step).await
-        };
-        if let Err(error) = step_result {
-            let state = session.failure_state(step_index).await;
-            let message = classify_step_error(step, &error.to_string());
-            return Err(VimEditError::StepFailed { state, message });
-        }
-        let after_cursor = session.cursor().await?;
-        let nvim_mode = session.mode().await?;
-        let context = session.context(DEFAULT_CONTEXT_RADIUS).await?;
-        let next_buffer = session.buffer_text().await?;
-        let changed = next_buffer != previous_buffer;
-        previous_buffer = next_buffer;
-        let message = Some("step completed successfully".to_string());
-        let event = VimEditEvent {
-            step_index,
-            step: step.clone(),
-            before_cursor,
-            after_cursor,
-            nvim_mode,
-            context,
-            changed,
-            message,
-        };
-        if !emitted_key_frames && let Some(observer) = observer.as_deref_mut() {
-            observer(VimEditFrame {
-                file_index: 0,
-                file_total: 1,
-                path: request.path.clone(),
-                step_index,
-                step_total: request.steps.len(),
-                step: event.step.clone(),
-                substep_index: None,
-                substep_total: None,
-                input_token: None,
-                before_cursor: event.before_cursor,
-                after_cursor: event.after_cursor,
-                nvim_mode: event.nvim_mode.clone(),
-                context: event.context.clone(),
-                changed: event.changed,
-                message: event.message.clone(),
-            });
-        }
-        events.push(event);
-    }
-
-    let final_text = previous_buffer;
-    let cursor = session.cursor().await?;
-    let nvim_mode = session.mode().await?;
-    let final_context = session.context(DEFAULT_CONTEXT_RADIUS).await?;
-    Ok((final_text, cursor, nvim_mode, final_context, events))
-}
-
-fn key_step_is_safe_to_split(step: &VimEditStep) -> bool {
-    let VimEditStep::Keys { input } = step else {
-        return false;
-    };
-    let Ok(tokens) = tokenize_vim_keys(input) else {
-        return true;
-    };
-    !tokens.iter().any(|token| {
-        matches!(
-            token.as_str(),
-            "c" | "d" | "y" | "p" | "P" | "r" | "R" | "g" | "z" | "<C-v>" | "v" | "V"
-        )
-    })
-}
-
-struct KeyStepObservation<'a, 'b> {
-    session: &'a NeovimSession,
-    step: &'a VimEditStep,
-    step_index: usize,
-    step_total: usize,
-    file_index: usize,
-    file_total: usize,
-    path: &'a Path,
-    previous_buffer: &'a mut String,
-    observer: &'a mut Option<VimEditFrameSink<'b>>,
-}
-
-async fn observe_key_step(context: KeyStepObservation<'_, '_>) -> Result<(), VimEditError> {
-    let KeyStepObservation {
-        session,
-        step,
-        step_index,
-        step_total,
-        file_index,
-        file_total,
-        path,
-        previous_buffer,
-        observer,
-    } = context;
-    let VimEditStep::Keys { input } = step else {
-        return session.apply_step(step).await;
-    };
-    let tokens = tokenize_vim_keys(input)?;
-    session.clear_vim_error().await?;
-    let substep_total = tokens.len();
-    for (substep_index, token) in tokens.iter().enumerate() {
-        let before_cursor = session.cursor().await?;
-        session.input_key_token(token).await?;
-        let after_cursor = session.cursor().await?;
-        let nvim_mode = session.mode().await?;
-        let context = session.context(DEFAULT_CONTEXT_RADIUS).await?;
-        let next_buffer = session.buffer_text().await?;
-        let changed = next_buffer != *previous_buffer;
-        *previous_buffer = next_buffer;
-        if let Some(observer) = observer.as_deref_mut() {
-            observer(VimEditFrame {
-                file_index,
-                file_total,
-                path: path.to_path_buf(),
-                step_index,
-                step_total,
-                step: step.clone(),
-                substep_index: Some(substep_index),
-                substep_total: Some(substep_total),
-                input_token: Some(token.clone()),
-                before_cursor,
-                after_cursor,
-                nvim_mode,
-                context,
-                changed,
-                message: Some("key token completed successfully".to_string()),
-            });
-        }
-    }
-    session.fail_on_vim_error().await
-}
-
-fn tokenize_vim_keys(input: &str) -> Result<Vec<String>, VimEditError> {
-    let mut tokens = Vec::new();
-    let mut chars = input.char_indices();
-    while let Some((index, ch)) = chars.next() {
-        if ch != '<' {
-            tokens.push(ch.to_string());
-            continue;
-        }
-        let Some((end, _)) = chars.by_ref().find(|(_, candidate)| *candidate == '>') else {
-            return Err(VimEditError::InvalidKeyNotation {
-                input: input.to_string(),
-                index,
-                message: "unclosed angle key token".to_string(),
-            });
-        };
-        tokens.push(input[index..=end].to_string());
-    }
-    Ok(tokens)
 }
 
 fn read_text_file(path: &Path) -> Result<String, VimEditError> {
@@ -1388,6 +1098,13 @@ fn read_text_file(path: &Path) -> Result<String, VimEditError> {
     })?;
     String::from_utf8(bytes).map_err(|_| VimEditError::NonUtf8 {
         path: path.to_path_buf(),
+    })
+}
+
+fn write_text_file(path: &Path, text: &str) -> Result<(), VimEditError> {
+    fs::write(path, text.as_bytes()).map_err(|source| VimEditError::WriteFile {
+        path: path.to_path_buf(),
+        source,
     })
 }
 
@@ -1503,18 +1220,57 @@ impl NeovimSession {
         Ok(())
     }
 
-    async fn edit_path(&self, path: &Path) -> Result<(), VimEditError> {
-        let _ = self.nvim_command("setlocal nomodified").await;
-        let path_string = path.display().to_string();
-        let escaped = self
-            .nvim
-            .call_function("fnameescape", vec![Value::from(path_string)])
+    /// Load the temporary copy of a file into a new buffer and make it current.
+    ///
+    /// Detecting CRLF can drop content, such as a final Ctrl-Z. Such a file is
+    /// loaded with LF line breaks instead, which keeps every other byte as text.
+    async fn open_file(
+        &self,
+        temp_path: &Path,
+        path: &Path,
+        original: &str,
+    ) -> Result<(BufferId, BufferState), VimEditError> {
+        // Loading again into the same buffer would keep the first content in the
+        // undo history, so it is wiped first.
+        for command in ["edit", "bwipeout! | edit ++ff=unix"] {
+            let buffer = self
+                .nvim
+                .exec_lua(
+                    "local command, path = ...
+                    vim.cmd(command .. ' ' .. vim.fn.fnameescape(path))
+                    return vim.api.nvim_get_current_buf()",
+                    vec![
+                        Value::from(command),
+                        Value::from(temp_path.display().to_string()),
+                    ],
+                )
+                .await
+                .map_err(rpc_call_error)?
+                .as_i64()
+                .ok_or_else(|| VimEditError::Rpc("Neovim returned no buffer".to_string()))?;
+            let state = self.buffer_state(buffer).await?;
+            if state.text == original {
+                return Ok((buffer, state));
+            }
+        }
+        Err(VimEditError::NotRepresentable {
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Make an open buffer current without reloading it.
+    async fn select_buffer(&self, buffer: BufferId) -> Result<(), VimEditError> {
+        self.nvim
+            .exec_lua(
+                "local buffer = ...
+                if vim.api.nvim_get_current_buf() ~= buffer then
+                    vim.api.nvim_set_current_buf(buffer)
+                end",
+                vec![Value::from(buffer)],
+            )
             .await
-            .map_err(rpc_call_error)?
-            .as_str()
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| VimEditError::Rpc("fnameescape did not return a string".to_string()))?;
-        self.nvim_command(&format!("edit {escaped}")).await
+            .map(|_| ())
+            .map_err(rpc_call_error)
     }
 
     async fn apply_step(&self, step: &VimEditStep) -> Result<(), VimEditError> {
@@ -1523,7 +1279,14 @@ impl NeovimSession {
             VimEditStep::Keys { input } => self.apply_key_input(input).await?,
             VimEditStep::Insert { text } => {
                 self.nvim
-                    .paste(text, false, -1)
+                    .exec_lua(
+                        r"local text = ...
+                        if vim.bo.fileformat == 'dos' then
+                            text = text:gsub('\r\n', '\n')
+                        end
+                        vim.api.nvim_paste(text, false, -1)",
+                        vec![Value::from(text.as_str())],
+                    )
                     .await
                     .map(|_| ())
                     .map_err(rpc_call_error)?;
@@ -1533,20 +1296,14 @@ impl NeovimSession {
         self.fail_on_vim_error().await
     }
 
+    /// Run one whole key input, or fail if Neovim dropped the rest of it.
     async fn apply_key_input(&self, input: &str) -> Result<(), VimEditError> {
-        let keys = self
+        let failure = self
             .nvim
-            .replace_termcodes(input, true, true, true)
+            .exec_lua(RUN_KEYS_LUA, vec![Value::from(input)])
             .await
             .map_err(rpc_call_error)?;
-        self.nvim
-            .feedkeys(&keys, "x", false)
-            .await
-            .map_err(rpc_call_error)
-    }
-
-    async fn input_key_token(&self, input: &str) -> Result<(), VimEditError> {
-        self.apply_key_input(input).await
+        value_to_string(&failure).map_or(Ok(()), |message| Err(VimEditError::Rpc(message)))
     }
 
     async fn clear_vim_error(&self) -> Result<(), VimEditError> {
@@ -1572,73 +1329,32 @@ impl NeovimSession {
         self.nvim.command(command).await.map_err(rpc_call_error)
     }
 
-    async fn buffer_text(&self) -> Result<String, VimEditError> {
-        let buffer = self.nvim.get_current_buf().await.map_err(rpc_call_error)?;
-        let lines = buffer
-            .get_lines(0, -1, false)
-            .await
-            .map_err(rpc_call_error)?;
-        let mut text = lines.join("\n");
-        let endofline = self
+    /// Read a buffer as file content, with cursor, mode, and context of the
+    /// current window.
+    async fn buffer_state(&self, buffer: BufferId) -> Result<BufferState, VimEditError> {
+        let value = self
             .nvim
-            .get_option_value("endofline", Vec::new())
-            .await
-            .map_err(rpc_call_error)
-            .ok()
-            .and_then(|value| value.as_bool())
-            .unwrap_or(true);
-        if endofline {
-            text.push('\n');
-        }
-        Ok(text)
-    }
-
-    async fn cursor(&self) -> Result<CursorPosition, VimEditError> {
-        let window = self.nvim.get_current_win().await.map_err(rpc_call_error)?;
-        let (line, column) = window.get_cursor().await.map_err(rpc_call_error)?;
-        Ok(CursorPosition {
-            line: nonnegative_i64_to_usize(line).saturating_add(0),
-            column: nonnegative_i64_to_usize(column).saturating_add(1),
-        })
-    }
-
-    async fn mode(&self) -> Result<String, VimEditError> {
-        let values = self.nvim.get_mode().await.map_err(rpc_call_error)?;
-        values
-            .into_iter()
-            .find_map(|(key, value)| {
-                (value_to_string(&key).as_deref() == Some(NVIM_MODE_KEY))
-                    .then(|| value_to_string(&value))
-                    .flatten()
-            })
-            .ok_or_else(|| VimEditError::Rpc("Neovim did not return current mode".to_string()))
-    }
-
-    async fn context(&self, radius: usize) -> Result<TextContext, VimEditError> {
-        let cursor = self.cursor().await?;
-        let buffer = self.nvim.get_current_buf().await.map_err(rpc_call_error)?;
-        let start_line = cursor.line.saturating_sub(radius).max(1);
-        let end_line = cursor.line.saturating_add(radius);
-        let lines = buffer
-            .get_lines(
-                usize_to_i64(start_line.saturating_sub(1)),
-                usize_to_i64(end_line),
-                false,
+            .exec_lua(
+                BUFFER_STATE_LUA,
+                vec![
+                    Value::from(buffer),
+                    Value::from(usize_to_i64(DEFAULT_CONTEXT_RADIUS)),
+                ],
             )
             .await
             .map_err(rpc_call_error)?;
-        Ok(TextContext { start_line, lines })
+        parse_buffer_state(&value).ok_or_else(|| {
+            VimEditError::Rpc("Neovim returned buffer state that is not UTF-8 text".to_string())
+        })
     }
 
-    async fn failure_state(&self, step_index: usize) -> VimEditFailureState {
-        let cursor = self.cursor().await.ok();
-        let nvim_mode = self.mode().await.ok();
-        let context = self.context(DEFAULT_CONTEXT_RADIUS).await.ok();
+    async fn failure_state(&self, buffer: BufferId, step_index: usize) -> VimEditFailureState {
+        let state = self.buffer_state(buffer).await.ok();
         VimEditFailureState {
             step_index,
-            cursor,
-            nvim_mode,
-            context,
+            cursor: state.as_ref().map(|state| state.cursor),
+            nvim_mode: state.as_ref().map(|state| state.nvim_mode.clone()),
+            context: state.map(|state| state.context),
         }
     }
 
@@ -1656,6 +1372,117 @@ impl NeovimSession {
         }
         termination
     }
+}
+
+/// Run key input as `:normal` would, and return why it failed, if it did.
+///
+/// A failed command drops all input after it, often without an error message. So
+/// an otherwise unused key follows the input, and its mapping reports whether it
+/// was reached. It is mapped for each mode, because running anything in
+/// operator-pending mode would act as the motion.
+///
+/// Keys that do not count as typed are not recorded, and typed ones survive a
+/// failed command. So a recording step runs like any other, and then its register
+/// is set to the key codes that Vim would have recorded. Checking the state before
+/// the last `q` ensures that this `q` ends the recording and is not text.
+///
+/// The key codes stay inside Neovim because they are not valid UTF-8 for keys
+/// like `<Up>`.
+const RUN_KEYS_LUA: &str = r#"
+local input = ...
+local end_key = '<F63>'
+local reached, operator_pending, recordings
+
+local function key_codes(keys)
+    return vim.api.nvim_replace_termcodes(keys, true, true, true)
+end
+
+local function run(keys)
+    reached, operator_pending = nil, false
+    vim.api.nvim_feedkeys(key_codes(keys) .. key_codes(end_key), 'x', false)
+end
+
+vim.keymap.set({ 'n', 'x', 's', 'i', 'c' }, end_key, function()
+    reached = vim.api.nvim_get_mode().mode
+end)
+vim.keymap.set('o', end_key, function()
+    operator_pending = true
+    return '<Esc>' .. end_key
+end, { expr = true, remap = true })
+recordings = 0
+vim.api.nvim_create_autocmd('RecordingEnter', {
+    group = vim.api.nvim_create_augroup('bcode_vim_edit_keys', { clear = true }),
+    callback = function() recordings = recordings + 1 end,
+})
+
+local register, body = input:match('^q([%w"])(.*)q$')
+run(register and 'q' .. register .. body or input)
+
+local own_recording = register and recordings == 1 and vim.fn.reg_recording() == register
+local refused = recordings > 0 and not own_recording
+    or own_recording and reached and (operator_pending or not reached:find('^[nvV\22]$'))
+if own_recording and reached and not refused then
+    run('q')
+    vim.fn.setreg(register, (key_codes(body):gsub('\128\254X', '\128')), 'c')
+elseif vim.fn.reg_recording() ~= '' then
+    vim.api.nvim_feedkeys(key_codes('<Esc>q'), 'nx', false)
+end
+if refused then
+    return 'recording a macro must be a step of its own, `q{register}...q`, that is back in '
+        .. 'Normal or Visual mode before the last `q`; run it with `@{register}` in a later step'
+end
+if vim.v.errmsg ~= '' then
+    return vim.v.errmsg
+end
+if not reached then
+    return 'a motion or command failed or was left incomplete, so the rest of the step did not run'
+end
+"#;
+
+/// Render a buffer to the content that Vim would write for it.
+///
+/// An empty buffer and one with a single empty line have the same lines; only the
+/// byte count tells them apart.
+const BUFFER_STATE_LUA: &str = r"
+local buffer, radius = ...
+local options = vim.bo[buffer]
+local lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, false)
+local separator = ({ dos = '\r\n', mac = '\r' })[options.fileformat] or '\n'
+local empty = #lines == 1 and lines[1] == ''
+    and vim.api.nvim_buf_call(buffer, vim.fn.wordcount).bytes == 0
+local text = table.concat(lines, separator)
+if options.endofline and not empty then
+    text = text .. separator
+end
+if options.bomb then
+    text = '\239\187\191' .. text
+end
+local cursor = vim.api.nvim_win_get_cursor(0)
+local start = math.max(cursor[1] - radius, 1)
+local context = vim.api.nvim_buf_get_lines(0, start - 1, cursor[1] + radius, false)
+return { text, cursor[1], cursor[2], vim.api.nvim_get_mode().mode, start, context }
+";
+
+fn parse_buffer_state(value: &Value) -> Option<BufferState> {
+    let [text, line, column, nvim_mode, start_line, lines] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    Some(BufferState {
+        text: value_to_string(text)?,
+        cursor: CursorPosition {
+            line: nonnegative_i64_to_usize(line.as_i64()?),
+            column: nonnegative_i64_to_usize(column.as_i64()?).saturating_add(1),
+        },
+        nvim_mode: value_to_string(nvim_mode)?,
+        context: TextContext {
+            start_line: nonnegative_i64_to_usize(start_line.as_i64()?),
+            lines: lines
+                .as_array()?
+                .iter()
+                .map(value_to_string)
+                .collect::<Option<_>>()?,
+        },
+    })
 }
 
 fn rpc_call_error(error: impl std::fmt::Display) -> VimEditError {
@@ -1859,30 +1686,11 @@ fn usize_to_i64(value: usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tokenize_vim_keys_splits_plain_chars() {
-        assert_eq!(tokenize_vim_keys("ciw").expect("tokens"), ["c", "i", "w"]);
-    }
-
-    #[test]
-    fn tokenize_vim_keys_preserves_angle_tokens() {
-        assert_eq!(
-            tokenize_vim_keys("/target<CR>").expect("tokens"),
-            ["/", "t", "a", "r", "g", "e", "t", "<CR>"]
-        );
-    }
-
-    #[test]
-    fn tokenize_vim_keys_rejects_unclosed_angle_token() {
-        let error = tokenize_vim_keys("foo<Esc").expect_err("invalid token");
-        assert!(error.to_string().contains("unclosed angle key token"));
-    }
+    use std::io::Write as _;
 
     #[test]
     fn interactive_session_snapshot_input_finish_apply_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -1894,7 +1702,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("start session");
         let initial = session.snapshot().expect("initial snapshot");
@@ -1939,7 +1746,6 @@ mod tests {
     #[test]
     fn interactive_session_finish_without_apply_leaves_file_unchanged_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -1951,7 +1757,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("start session");
         session
@@ -1971,7 +1776,6 @@ mod tests {
     #[test]
     fn interactive_session_input_returns_clear_step_error_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -1983,7 +1787,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("start session");
         let error = session
@@ -2002,7 +1805,6 @@ mod tests {
     #[test]
     fn interactive_session_cancel_leaves_file_unchanged_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2014,7 +1816,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("start session");
         session
@@ -2032,7 +1833,6 @@ mod tests {
     #[test]
     fn interactive_session_sandbox_is_fixed_for_life_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2044,7 +1844,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("start session");
         let error = session
@@ -2067,7 +1866,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(1),
-            observation_granularity: VimEditObservationGranularity::Step,
         }) else {
             panic!("missing nvim should fail");
         };
@@ -2190,7 +1988,6 @@ mod tests {
     #[test]
     fn failed_step_returns_recovery_state_and_stops_later_steps() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2209,7 +2006,6 @@ mod tests {
             mode: VimEditMode::Apply,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect_err("missing search pattern should fail");
         let VimEditError::StepFailed { state, message } = error else {
@@ -2229,7 +2025,6 @@ mod tests {
     #[test]
     fn successful_events_include_recovery_observations_and_messages() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2243,7 +2038,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("run vim edit");
         let event = result.events.first().expect("event captured");
@@ -2263,7 +2057,6 @@ mod tests {
     #[test]
     fn invalid_ex_command_reports_unsupported_command_clearly() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2277,7 +2070,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::DangerouslyDisabled,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect_err("invalid Ex command should fail");
         let VimEditError::StepFailed { message, .. } = error else {
@@ -2376,7 +2168,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(1),
-            observation_granularity: VimEditObservationGranularity::Step,
         };
         assert_eq!(request.sandbox, VimEditSandbox::Default);
     }
@@ -2394,7 +2185,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(1),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect_err("large file should fail before nvim spawn");
         assert!(matches!(error, VimEditError::FileTooLarge { .. }));
@@ -2411,7 +2201,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(1),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect_err("non-utf8 file should fail before nvim spawn");
         assert!(matches!(error, VimEditError::NonUtf8 { .. }));
@@ -2420,7 +2209,6 @@ mod tests {
     #[test]
     fn dangerous_bypass_preview_still_does_not_write_real_file_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2434,7 +2222,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::DangerouslyDisabled,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("run vim edit");
         assert!(result.changed);
@@ -2449,7 +2236,6 @@ mod tests {
     #[test]
     fn modeline_does_not_execute_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2463,7 +2249,6 @@ mod tests {
             mode: VimEditMode::Apply,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("modeline should not make buffer unmodifiable");
         assert!(result.changed);
@@ -2492,7 +2277,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(1),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect_err("missing nvim should error");
         assert!(matches!(error, VimEditError::StartNeovim { .. }));
@@ -2502,7 +2286,6 @@ mod tests {
     #[test]
     fn search_edit_works_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2527,7 +2310,6 @@ mod tests {
             mode: VimEditMode::Apply,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("run vim edit");
 
@@ -2541,7 +2323,6 @@ mod tests {
     #[test]
     fn substitution_ex_command_works_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2555,7 +2336,6 @@ mod tests {
             mode: VimEditMode::Apply,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("run vim edit");
 
@@ -2579,7 +2359,6 @@ mod tests {
             mode: VimEditMode::Apply,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect_err("unsafe apply should fail");
         assert!(matches!(
@@ -2598,7 +2377,6 @@ mod tests {
     #[test]
     fn timeout_returns_error_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2610,7 +2388,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_nanos(1),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect_err("timeout should error");
         assert!(matches!(error, VimEditError::Timeout { .. }));
@@ -2662,7 +2439,6 @@ mod tests {
     #[test]
     fn operation_timeout_reaps_rpc_ready_neovim() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let runtime = Builder::new_current_thread()
@@ -2691,7 +2467,6 @@ mod tests {
     #[test]
     fn preview_does_not_modify_original_file_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2716,7 +2491,6 @@ mod tests {
             mode: VimEditMode::Preview,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("run vim edit");
 
@@ -2730,7 +2504,6 @@ mod tests {
     #[test]
     fn apply_modifies_original_file_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2755,7 +2528,6 @@ mod tests {
             mode: VimEditMode::Apply,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("run vim edit");
 
@@ -2769,7 +2541,6 @@ mod tests {
     #[test]
     fn apply_preserves_final_newline_when_nvim_is_available() {
         if !nvim_available() {
-            eprintln!("skipping Neovim integration test because `nvim` is not available");
             return;
         }
         let file = NamedTempFile::new().expect("temp file");
@@ -2794,7 +2565,6 @@ mod tests {
             mode: VimEditMode::Apply,
             sandbox: VimEditSandbox::Default,
             timeout: Duration::from_secs(5),
-            observation_granularity: VimEditObservationGranularity::Step,
         })
         .expect("run vim edit");
 
@@ -2805,12 +2575,20 @@ mod tests {
         );
     }
 
+    /// Whether `nvim` runs. If not, the report bypasses the capture of test output,
+    /// so that a skipped test does not look like a passed one.
     fn nvim_available() -> bool {
-        std::process::Command::new(NVIM_EXECUTABLE)
+        let available = std::process::Command::new(NVIM_EXECUTABLE)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|status| status.success())
+            .is_ok_and(|status| status.success());
+        if !available {
+            let thread = std::thread::current();
+            let test = thread.name().unwrap_or("test");
+            let _ = writeln!(io::stderr(), "SKIPPED {test}: `nvim` is not available");
+        }
+        available
     }
 }
