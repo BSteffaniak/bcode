@@ -454,7 +454,8 @@ fn feature_report(
 /// Families cluster repeated tasks/permutations without significance claims.
 ///
 /// # Errors
-/// Rejects unknown versions, invalid gates/identities/oracles, and unscheduled observations.
+/// Rejects unknown versions, invalid gates/identities/oracles, unscheduled observations and reused
+/// capture identities.
 /// Evidence gaps (including changed oracle identity) remain inconclusive, not scored zero.
 pub fn compare_effectiveness(
     plan: &EffectivenessPlan,

@@ -6,8 +6,9 @@ use bcode_model::judgement::Feature;
 /// Independent editing truth may use other labels; it must not silently become service truth.
 ///
 /// # Errors
-/// Returns bounded task identities for unmapped labels. Callers must surface these as oracle
-/// mapping gaps, not model failures, and must not run qualifying service comparisons with them.
+/// Returns the identity of the first task with unmapped labels. Callers must surface this as an
+/// oracle mapping gap, not a model failure, and must not run qualifying service comparisons with
+/// it.
 pub fn validate_service_oracle_vocabulary(plan: &BenchmarkPlan) -> Result<(), String> {
     for task in &plan.tasks {
         if task.feature != Feature::ToolResultTriage {

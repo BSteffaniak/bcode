@@ -220,7 +220,8 @@ fn accuracy(expected: &Expected, output: &QualityOutput) -> f64 {
 /// Missing observations yield explicit gaps, not fabricated baseline or auto scores.
 ///
 /// # Errors
-/// Rejects unknown versions, duplicate/unknown identities, invalid ground truth, or empty locators.
+/// Rejects unknown versions, an empty suite, duplicate/unknown identities, invalid ground truth,
+/// or empty or oversized operation locators.
 pub fn compare_quality(
     suite: &QualitySuite,
     observations: &[QualityObservation],

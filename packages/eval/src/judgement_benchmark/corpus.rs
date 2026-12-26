@@ -73,8 +73,9 @@ fn label(feature: Feature, values: &BTreeMap<String, String>) -> Option<String> 
 ///
 /// # Errors
 /// Rejects oversized (>1 MiB), unknown/version-incompatible corpus data, malformed labels,
-/// duplicate IDs, unknown supplements, or missing/incompatible oracle supplements. Error
-/// strings identify the mapping gap without reproducing task content or secrets.
+/// duplicate IDs, unknown supplements, missing/incompatible oracle supplements, or a resulting
+/// plan with invalid gates, provenance, repetitions or oracles. Error strings identify the mapping
+/// gap without reproducing task content or secrets.
 pub fn parse_corpus_plan(
     json: &str,
     oracle_id: String,

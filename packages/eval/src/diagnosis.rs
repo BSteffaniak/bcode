@@ -55,7 +55,8 @@ impl EvalAttemptJudgementObservation {
     /// Validate the implemented bounded eval producer scope without guessing future formats.
     ///
     /// # Errors
-    /// Rejects unknown versions, invalid identity, foreign producers and inconsistent closure.
+    /// Rejects unknown versions, invalid identity, foreign producers, inconsistent closure and
+    /// observations over 128 KiB when serialized.
     pub fn validate(&self) -> Result<(), &'static str> {
         use bcode_model::judgement::{ApplicationDisposition, TriggerDisposition};
         let op = &self.operation;
@@ -191,6 +192,10 @@ pub fn invoke_attempt(
 /// `query: None` means the measured failure prerequisite was checked and absent.
 /// Missing response telemetry is incomplete evidence, never a zero-call baseline.
 /// The caller retains authoritative oracle/status/measurements separately.
+///
+/// # Panics
+/// Panics when valid advice has to be attached to a `diagnosis` that is neither an object nor
+/// null.
 #[must_use]
 pub fn settle_attempt(
     diagnosis: &mut Value,
@@ -234,6 +239,10 @@ pub fn settle_attempt(
 }
 
 /// Keep model labels distinct from deterministic observations and oracle verdicts.
+///
+/// # Panics
+/// Panics when valid advice has to be attached to a `diagnosis` that is neither an object nor
+/// null.
 pub fn attach_advisory(diagnosis: &mut Value, query: &Request, result: OptionalResponse) {
     let Some(response) = result.response else {
         return;
@@ -256,6 +265,11 @@ pub fn attach_advisory(diagnosis: &mut Value, query: &Request, result: OptionalR
         json!({"failure_category":selected,"root_cause_verified":false});
 }
 
+/// Derive the deterministic failure labels from a workflow run's oracle facts, step outputs,
+/// inspection and metrics.
+///
+/// Returns the diagnosis document: the labels, never verified as root cause, with the attempts
+/// and judgement states they can be checked against.
 #[must_use]
 pub fn classify(
     oracle: &Value,

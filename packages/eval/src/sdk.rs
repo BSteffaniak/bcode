@@ -190,7 +190,7 @@ impl SdkEvaluator {
     ///
     /// # Errors
     ///
-    /// Returns the first typed criterion failure or invalid score.
+    /// Returns the first typed criterion failure. Returned scores are not re-validated here.
     pub fn evaluate(&self, subject: &SdkEvalSubject) -> Result<SdkEvalReport, SdkEvalError> {
         let mut scores = Vec::with_capacity(self.criteria.len());
         for criterion in &self.criteria {
@@ -664,14 +664,14 @@ impl SdkEvalObserver for NoopSdkEvalObserver {
 impl SdkEvaluator {
     /// Evaluate ordered reproducible cases and emit ordered lifecycle events.
     ///
-    /// The fingerprint excludes `run_id` and criterion results. It hashes schema version plus the
-    /// complete ordered provenance and subjects, so rerunning identical inputs under another run
-    /// ID produces the same fingerprint.
+    /// The fingerprint excludes `run_id` and criterion results. It hashes schema version,
+    /// evaluator configuration and the complete ordered provenance and subjects, so rerunning
+    /// identical inputs under another run ID produces the same fingerprint.
     ///
     /// # Errors
     ///
-    /// Returns an error for empty/duplicate IDs, incomplete provenance, serialization failures, or
-    /// criterion failures.
+    /// Returns an error for empty/duplicate IDs, an empty evaluator ID or version, incomplete
+    /// provenance, serialization failures, or criterion failures.
     pub fn run(
         &self,
         run_id: impl Into<String>,
@@ -767,7 +767,8 @@ fn sdk_eval_fingerprint(
 ///
 /// # Errors
 ///
-/// Returns an error when the run is invalid or cannot be encoded, written, or atomically renamed.
+/// Returns an error when the run has an unsupported schema version, the directory cannot be
+/// created, or the artifact cannot be encoded, written, or atomically renamed.
 pub fn write_sdk_eval_run(
     directory: impl AsRef<std::path::Path>,
     run: &SdkEvalRun,

@@ -111,7 +111,7 @@ pub enum EvalError {
     /// JSON serialization/deserialization failed.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
-    /// TOML serialization/deserialization failed.
+    /// TOML deserialization failed.
     #[error("TOML error: {0}")]
     TomlDeserialize(#[from] toml::de::Error),
     /// TOML serialization failed.
@@ -121,6 +121,7 @@ pub enum EvalError {
     #[error("suite validation failed: {0}")]
     Validation(String),
     /// Requested executor is not supported by the selected configuration.
+    /// This crate does not currently produce it.
     #[error("unsupported executor for variant {variant_id}: {reason}")]
     UnsupportedExecutor {
         /// Variant selecting the unsupported executor.
@@ -129,12 +130,13 @@ pub enum EvalError {
         reason: String,
     },
     /// A command failed before producing an exit status.
+    /// This crate does not currently produce it.
     #[error("command failed: {0}")]
     Command(String),
     /// Client operation failed.
     #[error("client error: {0}")]
     Client(String),
-    /// Config override failed.
+    /// Config override failed. This crate does not currently produce it.
     #[error("config error: {0}")]
     Config(String),
     /// Regex compilation failed.
@@ -386,7 +388,13 @@ pub fn validate_suite(suite: &EvalSuite) -> Result<(), EvalError> {
 ///
 /// # Errors
 ///
-/// Returns an error when suite loading, execution, judging, or report writing fails.
+/// Returns an error when suite loading, workspace preparation, judging, or report writing fails.
+/// A variant's execution failure is recorded as a failed repetition, not returned.
+///
+/// # Panics
+///
+/// Panics when called from within a Tokio runtime for a suite with agent, direct-tool or workflow
+/// variants.
 pub fn run_suite(options: &EvalRunOptions) -> Result<EvalRunResult, EvalError> {
     run_loaded_suite(options, load_suite(&options.suite_path)?)
 }
@@ -518,7 +526,12 @@ fn suite_parent(path: &Path) -> &Path {
 /// Relative resources resolve against the explicit suite locator; configured suite limits remain.
 ///
 /// # Errors
-/// Returns validation, execution, judging, or report-writing errors.
+/// Returns validation, workspace preparation, judging, or report-writing errors. A variant's
+/// execution failure is recorded as a failed repetition, not returned.
+///
+/// # Panics
+/// Panics when called from within a Tokio runtime for a suite with agent, direct-tool or workflow
+/// variants.
 pub fn run_loaded_suite(
     options: &EvalRunOptions,
     mut suite: EvalSuite,
@@ -2647,7 +2660,8 @@ pub struct EvalImprovementRecordOptions {
 ///
 /// # Errors
 ///
-/// Returns an error when the suite cannot be loaded, artifacts cannot be written, or the campaign already exists.
+/// Returns an error when the suite cannot be loaded, the campaign id is invalid, artifacts cannot
+/// be written, or the campaign already exists.
 pub fn start_improvement_campaign(
     suite_path: impl AsRef<Path>,
     options: EvalImprovementStartOptions,
@@ -2825,6 +2839,7 @@ pub struct EvalImprovementDecisionOptions {
 /// * The requested status is not `Promoted` or `Rejected`.
 /// * The rationale is empty.
 /// * A baseline generation is selected.
+/// * The updated artifacts cannot be written.
 pub fn decide_improvement_generation(
     options: &EvalImprovementDecisionOptions,
 ) -> Result<EvalImprovementGeneration, EvalError> {
@@ -3157,7 +3172,8 @@ fn write_json_pretty(path: impl AsRef<Path>, value: &impl Serialize) -> Result<(
 ///
 /// # Errors
 ///
-/// Returns an error when the destination already contains conflicting files or writing fails.
+/// Returns an error when the id is invalid, `suite.toml` already exists, or writing fails. Other
+/// existing files, such as the example fixture's `README.md`, are overwritten.
 pub fn init_suite(directory: impl AsRef<Path>, id: &str, name: &str) -> Result<(), EvalError> {
     validate_id("suite", id)?;
     let directory = directory.as_ref();
@@ -3270,6 +3286,10 @@ fn normalize_patch_for_bless(value: &str) -> String {
 /// # Errors
 ///
 /// Returns an error when the daemon or a tool provider rejects the request.
+///
+/// # Panics
+///
+/// Panics when called from within a Tokio runtime.
 pub fn list_loaded_tools() -> Result<Vec<bcode_tool::ToolDefinition>, EvalError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3313,7 +3333,12 @@ pub fn list_loaded_tools() -> Result<Vec<bcode_tool::ToolDefinition>, EvalError>
 ///
 /// # Errors
 ///
-/// Returns an error when the daemon/session cannot be read or writing fails.
+/// Returns an error when the session id is invalid, the daemon/session cannot be read, or writing
+/// fails.
+///
+/// # Panics
+///
+/// Panics when called from within a Tokio runtime.
 pub fn export_session_replay(
     session_id: &str,
     output_path: impl AsRef<Path>,
@@ -3394,7 +3419,8 @@ fn collect_suites(path: &Path, suites: &mut Vec<PathBuf>) -> Result<(), EvalErro
 ///
 /// # Errors
 ///
-/// Returns an error when the case already exists or writing fails.
+/// Returns an error when the case id is invalid, the case already exists, `from_dir` or
+/// `suite.toml` cannot be read, or writing fails.
 pub fn add_case(
     suite_dir: impl AsRef<Path>,
     case_id: &str,
@@ -3463,6 +3489,8 @@ pub fn load_run_result(path: impl AsRef<Path>) -> Result<EvalRunResult, EvalErro
 }
 
 /// Compare one or more run results.
+///
+/// A variant id found in several runs keeps only the figures of the last of those runs.
 #[must_use]
 pub fn compare_runs(runs: &[EvalRunResult]) -> EvalComparisonReport {
     let mut by_variant: BTreeMap<String, EvalComparisonVariant> = BTreeMap::new();
@@ -3698,7 +3726,7 @@ pub fn set_baseline(
 ///
 /// # Errors
 ///
-/// Returns an error when inputs cannot be read.
+/// Returns an error when inputs cannot be read or parsed.
 pub fn regression_report(
     baseline_path: impl AsRef<Path>,
     candidate_path: impl AsRef<Path>,

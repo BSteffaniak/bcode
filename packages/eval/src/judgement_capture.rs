@@ -184,7 +184,6 @@ impl CaptureTelemetry {
         }
     }
 
-    /// Retain additive producer telemetry; silence is unknown, never a disabled zero-call baseline.
     /// Retain an advisory service's central operation facts and whether it applied advice.
     pub(super) fn retain_service_outcome(
         &mut self,
@@ -448,7 +447,9 @@ pub struct ConsumerCapture {
 /// Dropping a timed-out future does not imply daemon-side cancellation or absence of effects.
 ///
 /// # Errors
-/// Returns a normalized static error for invalid/oversized input or unauthorized live capture.
+/// Returns a normalized static error for invalid/oversized input, unauthorized live capture or an
+/// oversized resulting capture. Failure or timeout of the public operation is not an error; it is
+/// reported in the capture's status.
 pub async fn capture_bounded(
     client: &BcodeClient,
     request: CaptureRequest,

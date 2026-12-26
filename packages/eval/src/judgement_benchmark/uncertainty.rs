@@ -1,7 +1,7 @@
 //! Deterministic descriptive task-cluster bootstrap without external RNG dependencies.
 use super::BootstrapSettings;
 
-/// Fixed algorithm/seed boundary for reproducible version-two report uncertainty.
+/// Fixed algorithm/seed boundary for reproducible report uncertainty.
 pub const BOOTSTRAP_SEED: u64 = 0x4a55_4447_4556_414c;
 
 /// Resample already paired task means, never individual repetitions. The percentile interval

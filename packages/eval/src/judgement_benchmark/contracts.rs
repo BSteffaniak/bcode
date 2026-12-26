@@ -258,15 +258,20 @@ pub struct Gates {
     pub minimum_tasks: usize,
     /// Required complete paired quality fraction of scheduled trials, in (0, 1].
     pub minimum_completeness: f64,
-    /// Required task-balanced mean quality gain, positive.
+    /// Positive quality gain. Validated and retained for audit only: verdicts apply
+    /// [`FeatureLimits::quality_gain`].
     pub quality_gain: f64,
-    /// Allowed mean quality loss, nonnegative.
+    /// Nonnegative quality loss. Validated and retained for audit only: verdicts apply
+    /// [`FeatureLimits::quality_loss`].
     pub quality_loss: f64,
-    /// Maximum acceptable positive latency delta in milliseconds.
+    /// Latency delta in milliseconds. Validated and retained for audit only: verdicts apply
+    /// [`FeatureLimits::latency_increase_ms`].
     pub latency_increase_ms: f64,
-    /// Maximum acceptable positive USD cost delta.
+    /// USD cost delta. Validated and retained for audit only: verdicts apply
+    /// [`FeatureLimits::cost_increase_usd`].
     pub cost_increase_usd: f64,
-    /// Maximum acceptable task-balanced reliability decrease in [0, 1].
+    /// Reliability decrease in [0, 1]. Validated and retained for audit only: verdicts apply
+    /// [`FeatureLimits::reliability_loss`].
     pub reliability_loss: f64,
 }
 
@@ -292,7 +297,8 @@ pub struct PairedMetric {
     pub tasks: usize,
     /// Average within task first, then equal-weight average across tasks (on minus off).
     pub mean_delta: Option<f64>,
-    /// Two-sided task-cluster percentile bootstrap interval; None below minimum tasks.
+    /// Two-sided task-cluster percentile bootstrap interval; None below minimum tasks or above
+    /// the resampling work bound (tasks times replicates over ten million).
     /// Describes this task corpus only, not six-feature or population significance.
     pub confidence_interval: Option<[f64; 2]>,
     /// Range of task mean deltas, not a confidence interval.
@@ -304,6 +310,8 @@ pub struct PairedMetric {
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Improved,
+    /// Gains with costs: in benchmark reports, quality passed but cost or latency exceeded its
+    /// limit; in effectiveness reports, some pairs won and others lost.
     Tradeoff,
     Regressed,
     Inconclusive,

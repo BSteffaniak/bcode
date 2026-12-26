@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 pub struct CaptureLimits {
     /// Maximum distinct canonical run/session links retained.
     pub sessions: usize,
-    /// Maximum distinct observation receipts retained.
+    /// Maximum distinct observation receipts retained; also caps distinct watch identities.
     pub segments: usize,
 }
 
@@ -84,13 +84,15 @@ pub struct EvalXrayAggregate {
     pub watch_ready: bool,
     /// Explicit server cutoff/drain barrier received, never EOF or root terminal.
     pub watch_drained: bool,
-    /// Discovery had no omitted links, contention loss, restart or protocol failure.
+    /// No issue was recorded; every category in `issues`, including revocation and export
+    /// problems, clears this.
     pub discovery_complete: bool,
     /// Observation authorization was revoked.
     pub revoked: bool,
     /// Number of distinct expected sessions (not run/session links).
     pub expected_sessions: usize,
-    /// Number of distinct sessions with a delivered observation receipt.
+    /// Number of distinct sessions with a receipt holding at least one envelope, whether or not
+    /// delivery completed.
     pub observed_sessions: usize,
     /// Expected canonical run/session links, including shared-session reuse.
     pub expected_links: usize,

@@ -18,6 +18,8 @@ pub enum ServiceConsumer {
     /// Ordered service observations replayed as bounded prefixes, not a static full-window answer.
     ProgressTrajectory {
         input: Value,
+        /// Corpus timeline time of each observation in `input`: strictly increasing, one per
+        /// observation, at most eight.
         observation_times_ms: Vec<u64>,
     },
     /// Bounded original-evidence selection through producer prepare/central/apply.
