@@ -9,6 +9,8 @@ Bcode is not yet published on crates.io. Depend on the Git repository and pin a 
 bcode = { git = "https://github.com/BSteffaniak/bcode", rev = "<commit>", default-features = false }
 ```
 
+Cargo does not apply this workspace's `[patch.crates-io]` entries to your build. Copy the ones it needs from the root `Cargo.toml` of the same commit into your own.
+
 ## Generate text
 
 The lean SDK accepts any caller-provided `ModelProviderInvoker`:

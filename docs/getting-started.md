@@ -8,8 +8,10 @@ Install:
 
 * [Git](https://git-scm.com/)
 * the [stable Rust toolchain](https://www.rust-lang.org/tools/install)
+* [Node.js](https://nodejs.org/) 20.19+ or 22.12+ with npm, which the build helper uses to build the embedded X-ray web assets
+* a C/C++ compiler and libclang for the native code Bcode compiles: `build-essential` and `libclang-dev` on Debian and Ubuntu, or Visual Studio Build Tools with C++ support and CMake on Windows
 
-Bcode's full distribution build also compiles bundled OCR support and may require a native C/C++ toolchain and CMake. The terminal-agent build below avoids that additional packaging.
+Bcode's full distribution build also compiles bundled OCR support, which needs CMake on every platform. The terminal-agent build below avoids that additional packaging.
 
 ## Build the terminal agent
 

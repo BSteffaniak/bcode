@@ -47,9 +47,10 @@ Bcode also discovers manifest-driven native plugins from:
 ```text
 <current-directory>/.bcode/plugins
 $XDG_CONFIG_HOME/bcode/plugins
-~/.config/bcode/plugins
 <directory-containing-bcode>/plugins
 ```
+
+Without `XDG_CONFIG_HOME`, the second is `~/.config/bcode/plugins`.
 
 A discovery root holds plugins as BMUX's packager installs them (`package-plugin.py --install-root`, `scripts/install-bundled-plugins.py` or `scripts/stage-plugin.py`): `<plugin id>/backend/<library digest>-<declaration digest>/` with the library, the `plugin.toml` declaration it embeds, and the `artifact.json` receipt naming the library. Bcode reads it with BMUX's `bmux_plugin::discover_installed_components`, which also checks the receipt's recorded descriptor against the declaration and refuses a missing or linked library. One plugin id resolves to exactly one implementation: a statically bundled registration takes precedence over an installed artifact of the same id; one artifact reached through several roots (a linked plugin directory) is registered once; two roots installing different artifacts of one plugin are refused, naming both, rather than guessed between. A plugin crate's `bcode-plugin.toml` is its source declaration, not an installed plugin.
 
@@ -120,6 +121,12 @@ Cross-boundary requests and responses use Bcode-owned serializable contracts. Pr
 
 The [`hello-plugin`](../examples/hello-plugin) example is a native dynamic library with a manifest, service, event subscriptions, authentication contribution, and serialized TUI visual adapter. It is primarily a smoke-test fixture, but it demonstrates the complete loading boundary.
 
+```sh
+python3 scripts/stage-plugin.py examples/hello-plugin <discovery-root>
+```
+
+This packages the crate's backend through BMUX's packager; see [Dynamic plugin packaging](dynamic-plugin-packaging.md). It then installs it as BMUX publishes plugins: `<discovery-root>/<plugin id>/backend/<library digest>-<declaration digest>/` holds the library, the declaration it embeds (`plugin.toml`) and the receipt (`artifact.json`) naming the library. Bcode discovers only this layout, and refuses a root holding two backends of one plugin. Run `bcode plugin check` before enabling it. The repository's [`smoke-native-plugin.sh`](../scripts/smoke-native-plugin.sh) demonstrates discovery, loading, service invocation, daemon routing, and event delivery.
+
 ## Serialized visual presentation roles
 
 Serialized TUI visual responses are versioned independently from tool/artifact schemas. Contract version 1 remains readable and supports concrete terminal foreground colors. Contract version 2 adds renderer-neutral `role` values for text, muted, accent, info, success, warning, error, and diff states. Contract version 6 adds an optional `page` (a page reference with self-contained HTML) that the host renders after the rows with its native page renderer; the rows stay the renderer-neutral fallback, and older versions may not carry a page.
@@ -127,13 +134,6 @@ Serialized TUI visual responses are versioned independently from tool/artifact s
 When both `role` and `foreground` are present, the active renderer theme resolves the semantic role and takes precedence. The concrete color remains a compatibility fallback when no renderer theme is available. Unknown future response versions fail closed and fall through to the normal native or generic presentation path rather than being guessed. A response declaring semantic roles with version 1 is rejected.
 
 The host includes the resolved theme fingerprint in serialized visual context and dynamic cache identity. This metadata may invalidate derived presentation only; plugins must not use it for routing, authorization, dispatch, or persisted outcomes.
-
-
-```sh
-python3 scripts/stage-plugin.py examples/hello-plugin <discovery-root>
-```
-
-This packages the crate's backend through BMUX's packager; see [Dynamic plugin packaging](dynamic-plugin-packaging.md). It then installs it as BMUX publishes plugins: `<discovery-root>/<plugin id>/backend/<library digest>-<declaration digest>/` holds the library, the declaration it embeds (`plugin.toml`) and the receipt (`artifact.json`) naming the library. Bcode discovers only this layout, and refuses a root holding two backends of one plugin. Run `bcode plugin check` before enabling it. The repository's [`smoke-native-plugin.sh`](../scripts/smoke-native-plugin.sh) demonstrates discovery, loading, service invocation, daemon routing, and event delivery.
 
 ## Plugin-owned authentication
 

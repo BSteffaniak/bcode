@@ -203,11 +203,16 @@ trust the local development certificate.
 The `Release` workflow uses repository secrets to import a temporary macOS
 signing keychain and sign release binaries.
 
-Required for macOS jobs:
+All of them are optional for macOS jobs, which sign ad hoc when no certificate is configured.
+
+To sign with a Developer ID, set all three; the job fails when only some are set:
 
 * `APPLE_CODESIGN_CERTIFICATE_P12_BASE64`
 * `APPLE_CODESIGN_CERTIFICATE_PASSWORD`
 * `APPLE_CODESIGN_IDENTITY`
+
+To also notarize:
+
 * `APPLE_TEAM_ID`
 * `APPLE_ID`
 * `APPLE_APP_SPECIFIC_PASSWORD`

@@ -4,7 +4,7 @@ version = "0.0.1"
 
 [[services]]
 class        = "service"
-description  = "Serves a single-owner GitHub OIDC normalized model gateway"
+description  = "Serves a single owner's credential relay for their machines and a normalized model gateway for admitted GitHub workflows"
 interface_id = "auth-broker/v1"
 name         = "Auth Broker"
 

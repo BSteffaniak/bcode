@@ -28,15 +28,15 @@ source changes, manual dispatch, and a daily schedule.
 
 ## Required bindings
 
-```toml
-[[r2_buckets]]
-binding = "LIVE_SNAPSHOTS"
-bucket_name = "models-catalog-live"
+[`wrangler.toml`](wrangler.toml) declares both:
 
-[assets]
-directory = "../../target/models-site"
-binding = "ASSETS"
-```
+* `LIVE_SNAPSHOTS`: the R2 bucket that keeps the live snapshots.
+* `ASSETS`: the generated models site. Before running or deploying the Worker by hand, generate it
+  from the repository root into the directory `wrangler.toml` names, as the deployment does:
+
+  ```sh
+  cargo run --release -p bcode_models_site -- gen --output dist
+  ```
 
 ## Required secrets for Bedrock discovery
 
