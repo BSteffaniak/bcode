@@ -166,6 +166,11 @@ impl Runtime {
 ///
 /// Every selected plugin in `plugin_ids` is bound. Supplied activation contexts are
 /// preserved; unselected plugins receive no configuration entry from this call.
+/// [`load_plugin_host`] rejects activations from different scopes, so preserved
+/// contexts cannot be loaded together with ones newly bound here.
+///
+/// # Panics
+/// Panics if a plugin is selected and the scope's Tokio runtime cannot be created.
 #[must_use]
 pub fn bind_shared_plugin_activations(
     selection: &bcode_plugin::PluginSelection,
@@ -196,13 +201,18 @@ pub fn bind_shared_plugin_activations(
 
 /// Load a plugin host whose selected plugins share one owned activation scope.
 ///
-/// Exactly the supplied discovered plugins and static registrations are loaded, each
-/// selected one with activation authority from one owned shared runtime scope (see
-/// [`bind_shared_plugin_activations`]). Default plugin roots are not consulted; pass
+/// Of the supplied discovered plugins and static registrations, the selected ones are
+/// loaded, with activation authority from one owned shared runtime scope (see
+/// [`bind_shared_plugin_activations`]). A static registration takes precedence over a
+/// discovered plugin with the same ID. Default plugin roots are not consulted; pass
 /// [`bcode_plugin::discover_plugins`] to include them.
 ///
 /// # Errors
-/// Returns manifest, selection, activation or load failures.
+/// Returns manifest, selection, activation or load failures, including activations
+/// (supplied in `configs` or bound by this call) from different runtime scopes.
+///
+/// # Panics
+/// Panics if a plugin is selected and the scope's Tokio runtime cannot be created.
 pub fn load_plugin_host(
     selection: &bcode_plugin::PluginSelection,
     discovered: Vec<bcode_plugin::RegisteredPlugin>,
@@ -225,6 +235,10 @@ pub fn load_plugin_host(
 ///
 /// # Errors
 /// Returns manifest, selection, activation or load failures.
+///
+/// # Panics
+/// Panics as [`load_plugin_host`] does, and if a loaded plugin declares exclusive
+/// concurrency and this is called outside a Tokio runtime.
 pub fn load_plugin_runtime_host(
     selection: &bcode_plugin::PluginSelection,
     discovered: Vec<bcode_plugin::RegisteredPlugin>,

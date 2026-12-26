@@ -9,8 +9,9 @@
 //! directory, and a resolver that supplies the credentials the plugin owns
 //! (from `[auth]` profiles, runtime auth bindings such as `bcode auth login exa`,
 //! or explicit `env`/`sshenv` references) when a service is invoked. The
-//! daemon and embedded SDK hosts both use [`resolve_plugin_configs`], so a
-//! plugin behaves the same wherever it runs.
+//! daemon and embedded SDK hosts both use [`resolve_plugin_configs`] or its
+//! overlay variant, [`resolve_plugin_configs_with_overlays`], so a plugin
+//! behaves the same wherever it runs.
 //!
 //! Every host that loads plugins also grants them explicit activation authority
 //! from one owned shared runtime scope through [`load_plugin_host`],
@@ -30,6 +31,10 @@ use std::path::{Path, PathBuf};
 /// `state_base`, and a resolver that supplies the credentials the plugin owns
 /// at invocation time. This is what the daemon gives plugins; embedded hosts
 /// use it so plugins behave the same in both.
+///
+/// Static manifests that do not parse are skipped, and if discovery fails only
+/// the static plugins are configured. A static manifest takes precedence over a
+/// discovered one with the same ID.
 #[must_use]
 pub fn resolve_plugin_configs(
     config: &bcode_config::BcodeConfig,
@@ -108,7 +113,9 @@ pub fn resolve_plugin_configs_for_manifests<'a>(
 }
 
 /// The state directory for `plugin_id` under `base`, with the id
-/// percent-encoded so every plugin gets one safe path component.
+/// percent-encoded so it cannot contain a path separator. The ids `.` and `..`
+/// are left as they are and an empty id stays empty, so the caller must rule
+/// those out to get a directory of the plugin's own under `base`.
 #[must_use]
 pub fn plugin_state_root(base: &Path, plugin_id: &str) -> PathBuf {
     let encoded_id = plugin_id
@@ -159,6 +166,9 @@ fn resolved_plugin_config_value(
 
 /// Plugin configuration as delivered to the plugin: secret references stay
 /// references (resolved only at invocation time).
+///
+/// Nothing is removed or masked: the copy equals `value`, including any literal
+/// secrets in it.
 #[must_use]
 pub fn sanitize_plugin_config_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
@@ -183,16 +193,24 @@ fn canonical_plugin_secret_id(plugin_id: &str, provider_id: &str, credential_id:
 
 /// Credentials `plugin_id` owns, keyed `plugin/provider/credential`.
 ///
-/// They come from explicit secret references in its configuration, `[auth]`
-/// profiles it owns, and runtime auth bindings (such as `bcode auth login
-/// exa`). They are read live, so rotated credentials apply to the next
-/// invocation.
+/// They come from explicit secret references in its configuration, profiles it
+/// owns that an `[auth]` binding selects, and runtime auth bindings (such as
+/// `bcode auth login exa`). They are read live, so rotated credentials apply to
+/// the next invocation.
+///
+/// For an explicit reference, the last two segments of its path in `value` name
+/// the provider and credential (`config` and `secret` where there is none).
+/// Explicit references take precedence over profiles, and `[auth]`
+/// configuration over runtime bindings.
 ///
 /// # Errors
 ///
-/// * A secret reference is malformed or its backend is unsupported.
-/// * A referenced `sshenv` profile or credential cannot be read.
-/// * An auth profile or runtime binding's ownership does not match the plugin.
+/// * An `env` or `sshenv` secret reference is missing a required field.
+/// * A secret reference's `sshenv` profile or credential cannot be read.
+/// * A selected `[auth]` profile the plugin owns does not name the bound
+///   provider as its own.
+/// * A runtime binding the plugin owns references a missing profile, or one
+///   whose plugin or provider does not match the binding.
 pub fn resolve_invocation_secrets(
     plugin_id: &str,
     config: &bcode_config::BcodeConfig,
@@ -417,6 +435,10 @@ fn merge_json_values(base: &mut serde_json::Value, overlay: serde_json::Value) {
 
 /// A copy of plugin configuration with credential-looking values redacted
 /// (secret references are kept: they are not secrets).
+///
+/// Only the object key decides what looks like a credential: it contains `key`,
+/// `secret` or `token`, ignoring case. Secrets under other names, such as
+/// `password`, are not redacted.
 #[must_use]
 pub fn redact_plugin_config_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
