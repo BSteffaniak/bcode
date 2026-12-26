@@ -155,7 +155,13 @@ model_id = "other-model"
             assert!(Instant::now() < deadline, "no answer: {history:#}");
             std::thread::sleep(Duration::from_millis(100));
         }
-        // The daemon still tidies up after the turn that it just recorded.
+        self.await_rest(session);
+    }
+
+    /// Wait until nothing runs in the session. The daemon still tidies up after a turn whose end
+    /// it recorded.
+    fn await_rest(&self, session: &str) {
+        let deadline = Instant::now() + PATIENCE;
         loop {
             let status = self.run(&["session", "activity", session, "--json"]);
             assert!(status.ok, "{}", status.output);
@@ -211,7 +217,8 @@ fn a_session_starts_after_the_settings_changed_under_an_idle_daemon() {
 
 #[test]
 fn a_working_session_is_not_cut_off_by_changed_settings_and_is_named() {
-    let fixture = Fixture::new(8000);
+    // The turn goes on until this test cancels it, however slow this computer is.
+    let mut fixture = Fixture::new(600_000);
     let working = fixture.start_session("first");
     let daemon = fixture.daemon();
 
@@ -245,9 +252,18 @@ fn a_working_session_is_not_cut_off_by_changed_settings_and_is_named() {
     );
     assert_eq!(fixture.daemon(), daemon, "the working daemon stays");
 
-    // It works to its end, and then the next session starts without help.
-    fixture.await_answer(&working);
-    fixture.start_session("third");
+    // Nothing has ended it. When its work is done, the next session starts without help.
+    let history: Value = serde_json::from_str(&fixture.history(&working)).unwrap();
+    assert_eq!(first_outcome(&history), None, "{history:#}");
+    fixture.turn_delay_ms = 0;
+    fixture.write_settings("");
+    let cancelled = fixture.run(&["cancel", &working]);
+    assert!(cancelled.ok, "{}", cancelled.output);
+    fixture.await_rest(&working);
+    assert_eq!(fixture.daemon(), daemon);
+    fixture.write_settings(r#", "bcode.shell""#);
+    let third = fixture.start_session("third");
+    fixture.await_answer(&third);
     assert_ne!(fixture.daemon(), daemon);
 }
 
