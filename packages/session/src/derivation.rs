@@ -23,6 +23,8 @@ use std::sync::{
 };
 #[cfg(test)]
 use std::sync::{Mutex as StdMutex, OnceLock};
+use tokio::sync::watch;
+
 
 const DERIVATION_EVENT_PAGE_SIZE: usize = 256;
 const STAGING_DIRECTORY: &str = ".derivation-staging";
@@ -83,6 +85,20 @@ fn trigger_test_cancellation(
     }
 }
 
+/// How a request relates to earlier deliveries of the same operation.
+enum OperationClaim {
+    /// This call runs the operation. Dropping `running` without an outcome abandons it.
+    Started {
+        destination_id: SessionId,
+        cancellation: Arc<AtomicBool>,
+        running: watch::Sender<()>,
+    },
+    /// Another call is running it.
+    Running(watch::Receiver<()>),
+    /// It already ended.
+    Ended(SessionDerivationTerminalOutcome),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DurableDerivationOperation {
     schema_version: u32,
@@ -100,8 +116,8 @@ impl SessionManager {
     /// database closes, and the complete session directory is atomically renamed into its one
     /// canonical path.
     ///
-    /// Repeating a finished operation returns its recorded outcome, even a failure, and ignores
-    /// `provenance`.
+    /// Repeating an operation joins it while it runs. A finished operation returns its recorded
+    /// outcome, even a failure, and ignores `provenance`.
     ///
     /// # Errors
     ///
@@ -119,7 +135,8 @@ impl SessionManager {
 
     /// Derive a new session from one exact bounded source prefix.
     ///
-    /// Repeating a finished operation returns its recorded outcome, even a failure.
+    /// Repeating an operation joins it while it runs and then, as for a finished operation,
+    /// returns its recorded outcome, even a failure.
     ///
     /// # Errors
     ///
@@ -160,56 +177,24 @@ impl SessionManager {
     ) -> Result<SessionDerivationTerminalOutcome, SessionError> {
         let fingerprint =
             self.validate_derivation_request(&request, execution.as_ref(), child.as_ref())?;
-        let root = self
-            .session_store_root()
-            .ok_or(SessionError::DerivationRequiresPersistentStore)?;
-        let receipt_path = derivation_receipt_path(&root, request.operation_id);
-        if receipt_path.exists() {
-            let durable = read_derivation_receipt(&receipt_path)?;
-            if durable.request_fingerprint != fingerprint {
-                return Err(SessionError::DerivationOperationConflict(
-                    request.operation_id,
-                ));
-            }
-            if let Some(outcome) = durable.snapshot.outcome {
-                self.metrics
-                    .increment_counter("session.derivation.retry_total");
-                return Ok(outcome);
-            }
-            cleanup_interrupted_derivation(&root, &durable)?;
-        }
-        let destination_id = child
-            .as_ref()
-            .map_or_else(SessionId::new, |request| request.child_id);
-        let cancellation = {
-            let mut operations = self.derivation_operations.lock().await;
-            if let Some(existing) = operations.get(&request.operation_id) {
-                if existing.request_fingerprint != fingerprint {
-                    return Err(SessionError::DerivationOperationConflict(
-                        request.operation_id,
-                    ));
-                }
-                if let Some(outcome) = &existing.snapshot.outcome {
+        let (destination_id, cancellation, _running) = loop {
+            match self
+                .claim_derivation_operation(&request, &fingerprint, child.as_ref())
+                .await?
+            {
+                OperationClaim::Started {
+                    destination_id,
+                    cancellation,
+                    running,
+                } => break (destination_id, cancellation, running),
+                // The sender never sends: the channel closes when the running call ends.
+                OperationClaim::Running(mut running) => while running.changed().await.is_ok() {},
+                OperationClaim::Ended(outcome) => {
                     self.metrics
                         .increment_counter("session.derivation.retry_total");
-                    return Ok(outcome.clone());
+                    return Ok(outcome);
                 }
-                return Err(SessionError::DerivationOperationConflict(
-                    request.operation_id,
-                ));
             }
-            let cancellation = Arc::new(AtomicBool::new(false));
-            operations.insert(
-                request.operation_id,
-                crate::DerivationOperationState {
-                    request_fingerprint: fingerprint,
-                    request: request.clone(),
-                    destination_id,
-                    snapshot: initial_operation_snapshot(&request),
-                    cancellation: Arc::clone(&cancellation),
-                },
-            );
-            cancellation
         };
         self.persist_derivation_operation(request.operation_id)
             .await?;
@@ -255,6 +240,67 @@ impl SessionManager {
             crate::elapsed_ms(derivation_started_at),
         );
         Ok(outcome)
+    }
+
+    /// Decide what one delivery of an operation does, before touching anything it stores.
+    ///
+    /// The operation map stays locked throughout, so only one delivery can start an operation,
+    /// and leftovers are cleaned up only when no call in this process is running it.
+    async fn claim_derivation_operation(
+        &self,
+        request: &SessionDerivationRequest,
+        fingerprint: &str,
+        child: Option<&bcode_session_models::SessionChildCreateRequest>,
+    ) -> Result<OperationClaim, SessionError> {
+        let operation_id = request.operation_id;
+        let conflict = || SessionError::DerivationOperationConflict(operation_id);
+        let root = self
+            .session_store_root()
+            .ok_or(SessionError::DerivationRequiresPersistentStore)?;
+        let mut operations = self.derivation_operations.lock().await;
+        if let Some(existing) = operations.get(&operation_id) {
+            if existing.request_fingerprint != fingerprint {
+                return Err(conflict());
+            }
+            if let Some(outcome) = &existing.snapshot.outcome {
+                return Ok(OperationClaim::Ended(outcome.clone()));
+            }
+            if existing.running.has_changed().is_ok() {
+                return Ok(OperationClaim::Running(existing.running.clone()));
+            }
+            // The call running it was dropped, for example with its connection.
+        }
+        let receipt_path = derivation_receipt_path(&root, operation_id);
+        if receipt_path.exists() {
+            let durable = read_derivation_receipt(&receipt_path)?;
+            if durable.request_fingerprint != fingerprint {
+                return Err(conflict());
+            }
+            if let Some(outcome) = durable.snapshot.outcome {
+                return Ok(OperationClaim::Ended(outcome));
+            }
+            cleanup_interrupted_derivation(&root, &durable)?;
+        }
+        let destination_id = child.map_or_else(SessionId::new, |request| request.child_id);
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let (running, observed) = watch::channel(());
+        operations.insert(
+            operation_id,
+            crate::DerivationOperationState {
+                request_fingerprint: fingerprint.to_owned(),
+                request: request.clone(),
+                destination_id,
+                snapshot: initial_operation_snapshot(request),
+                cancellation: Arc::clone(&cancellation),
+                running: observed,
+            },
+        );
+        drop(operations);
+        Ok(OperationClaim::Started {
+            destination_id,
+            cancellation,
+            running,
+        })
     }
 
     async fn derive_session_inner(

@@ -774,6 +774,8 @@ pub(crate) struct DerivationOperationState {
     pub(crate) destination_id: SessionId,
     pub(crate) snapshot: bcode_session_models::SessionDerivationOperationSnapshot,
     pub(crate) cancellation: Arc<AtomicBool>,
+    /// Closed once no call runs the operation any more.
+    pub(crate) running: watch::Receiver<()>,
 }
 
 #[derive(Debug, Default)]
