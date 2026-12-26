@@ -293,8 +293,7 @@ impl SettingsStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when recommendation/control-state updates cannot be
-    /// persisted.
+    /// Returns an error when control-state updates cannot be persisted.
     pub fn apply_setup_plan(
         &self,
         plan: &SetupPlanReview,
