@@ -1,3 +1,7 @@
+# The oldest toolchain that builds the workspace: `deploy/auth-broker/Dockerfile` and
+# `.github/workflows/bcode-prompt.yml` pin it, while `rust-toolchain.toml` follows stable. Clippy then
+# suggests nothing newer, such as a `const fn` that calls what only a later release made const.
+msrv = "1.99.1"
 # `bcode_model::ProviderError` is generated from the model-provider BPDL contract. Its optional
 # failure context and retry hint are `@boxed`, but its strings, diagnostic map and source list
 # cannot be (BPDL refuses boxing what already lives on the heap), so the error every provider

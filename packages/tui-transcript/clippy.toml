@@ -6,6 +6,9 @@
 # statics need a `Sync` cell, so the synchronized cells and lazy globals below are disallowed;
 # a future, justified use must allow the lint locally with its reason.
 
+# This file replaces the workspace's `clippy.toml` for the crate, so it repeats its `msrv`.
+msrv = "1.99.1"
+
 disallowed-macros = [
     { path = "std::thread_local", reason = "X10/L2: no thread-local state in the V2 engine; pass inputs through ItemRenderContext or PaintInputs" },
 ]
