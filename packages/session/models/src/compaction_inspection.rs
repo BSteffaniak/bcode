@@ -265,6 +265,7 @@ pub struct SessionCompactionInspectionPage {
     /// Public contract version; consumers must reject versions other than 1.
     pub version: u32,
     pub session_id: SessionId,
+    /// Evidence of this page, oldest first, although pages run from latest to oldest.
     pub entries: Vec<SessionCompactionInspectionEntry>,
     pub scanned_events: usize,
     /// Set when canonical evidence cannot be completely validated within the inspection bounds.

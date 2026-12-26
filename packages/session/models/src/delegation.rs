@@ -481,7 +481,7 @@ impl NativeWaitRequest {
     }
 }
 
-/// Interrupt a delegated child's active turn.
+/// Interrupt a delegated child's active turn and cancel its queued input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeInterruptRequest {
@@ -697,7 +697,8 @@ pub struct NativeSummariesResponse {
     /// work queue or an outcome ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lanes: Option<NativeLaneFacts>,
-    /// Whether a wait returned early because a message from the user waits for the turn.
+    /// Whether a wait returned early because a message from the user or the coordinating agent
+    /// waits for the turn.
     #[serde(default)]
     pub user_waiting: bool,
 }

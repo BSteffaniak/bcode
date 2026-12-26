@@ -849,7 +849,8 @@ pub trait SessionApplication: Sync {
     /// tool call.
     ///
     /// # Errors
-    /// Rejects unknown sessions, or reports the operation unsupported.
+    /// Rejects [`crate::TurnPermissionMode::AlwaysAsk`] and unknown sessions, or reports the
+    /// operation unsupported.
     fn set_session_permission_mode(
         &self,
         session_id: SessionId,
@@ -878,8 +879,9 @@ pub trait SessionApplication: Sync {
     /// Request cancellation through canonical runtime scheduling.
     ///
     /// `expected_turn_id` targets an exact active turn when supplied. The returned boolean is
-    /// an acknowledgement, not a terminal outcome. Clearing queued work is explicit. Dropping
-    /// observation or this future does not itself cancel execution.
+    /// an acknowledgement, not a terminal outcome. `clear_queue` also cancels queued work, but is
+    /// ignored when `expected_turn_id` is supplied. Dropping observation or this future does not
+    /// itself cancel execution.
     ///
     /// # Errors
     /// Returns a normalized failure if cancellation cannot be admitted or dispatched.

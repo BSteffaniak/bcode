@@ -51,8 +51,8 @@ pub const SELECTED_OPEN_EVENT_SCHEMA_VERSION: u16 = 57;
 pub const SELECTED_OPEN_STORAGE_WRITER_EPOCH: u32 = 25;
 /// First event schema that may carry native-parity records.
 ///
-/// These are reasoning, native tool-result and usage observations, text/tool/interaction display
-/// metadata, configuration requests, and (once published) recovery records.
+/// These are reasoning, native tool-result, usage and interaction-withdrawal observations,
+/// text/tool/interaction display metadata, configuration requests, and recovery records.
 pub const NATIVE_PARITY_EVENT_SCHEMA_VERSION: u16 = 58;
 /// First writer epoch that may write native-parity records (old-writer fence).
 pub const NATIVE_PARITY_STORAGE_WRITER_EPOCH: u32 = 26;
@@ -962,7 +962,7 @@ impl ExternalHarnessOperation {
 
     /// Whether this operation carries a representation introduced by the native-parity schema.
     ///
-    /// Recovery records are included so that, once published, they inherit this fence.
+    /// Recovery records are included.
     #[must_use]
     pub fn requires_native_parity(&self) -> bool {
         match &self.record {
