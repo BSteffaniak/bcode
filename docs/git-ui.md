@@ -250,6 +250,8 @@ configurable; see [Layout settings](#layout-settings).
   older history, the main view, pull requests in the branches title). Local work shows only once
   it has run for a moment, so quick work never flickers; network work shows at once. Automatic
   background fetches show only in the status bar, muted. See `[activity]` below.
+* **Only what you chose**: selected paths are always literal, so discarding `[id].ts` never
+  touches `i.ts`.
 * **Operations in progress**: merges, rebases, cherry-picks and reverts show a banner; `m` offers
   continue, abort and skip.
 * **Undo/redo** (`z`, `ctrl+z`): a journal of `HEAD` positions for every operation that moves it.

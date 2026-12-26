@@ -110,6 +110,21 @@ fn open_command(app: &App, path: &str) -> External {
     }
 }
 
+/// A `.gitignore` pattern matching `path` alone where its characters would mean something else.
+fn ignore_pattern(path: &str) -> String {
+    let mut pattern = String::with_capacity(path.len());
+    for (index, ch) in path.char_indices() {
+        let special = matches!(ch, '\\' | '*' | '?' | '[')
+            || (index == 0 && matches!(ch, '#' | '!'))
+            || (ch == ' ' && index + 1 == path.len());
+        if special {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern
+}
+
 impl App {
     /// Run an action.
     #[allow(clippy::too_many_lines)]
@@ -418,26 +433,26 @@ impl App {
                     .map(|entry| open_command(self, &entry.path));
                 external.map_or_else(Update::none, |external| self.launch(external))
             }
-            Action::FileIgnore => {
-                self.selected_files_pattern()
-                    .map_or_else(Update::none, |pattern| {
-                        self.open(Popup::Menu(Menu::new(
-                            "Ignore",
-                            vec![
-                                MenuItem::new(
-                                    'i',
-                                    format!("Add {pattern} to .gitignore"),
-                                    Then::op(Op::Ignore(pattern.clone())),
-                                ),
-                                MenuItem::new(
-                                    'e',
-                                    format!("Add {pattern} to .git/info/exclude"),
-                                    Then::op(Op::Exclude(pattern)),
-                                ),
-                            ],
-                        )))
-                    })
-            }
+            Action::FileIgnore => self
+                .selected_files_pattern()
+                .map_or_else(Update::none, |path| {
+                    let pattern = ignore_pattern(&path);
+                    self.open(Popup::Menu(Menu::new(
+                        "Ignore",
+                        vec![
+                            MenuItem::new(
+                                'i',
+                                format!("Add {pattern} to .gitignore"),
+                                Then::op(Op::Ignore(pattern.clone())),
+                            ),
+                            MenuItem::new(
+                                'e',
+                                format!("Add {pattern} to .git/info/exclude"),
+                                Then::op(Op::Exclude(pattern)),
+                            ),
+                        ],
+                    )))
+                }),
             Action::FileStash => self.prompt(
                 "Stash message",
                 "",
@@ -1451,10 +1466,23 @@ impl App {
         if entries.is_empty() {
             return Update::none();
         }
+        // Discarding a rename brings the old file back, unless a new one that was not selected
+        // took its place.
+        let taken = |path: &String| {
+            self.snapshot
+                .status
+                .entries
+                .iter()
+                .any(|entry| entry.path == *path)
+                && !entries.iter().any(|entry| entry.path == *path)
+        };
         let tracked: Vec<String> = entries
             .iter()
             .filter(|entry| !entry.is_untracked())
-            .flat_map(|entry| std::iter::once(entry.path.clone()).chain(entry.orig_path.clone()))
+            .flat_map(|entry| {
+                let old = entry.orig_path.clone().filter(|path| !taken(path));
+                std::iter::once(entry.path.clone()).chain(old)
+            })
             .collect();
         let untracked: Vec<String> = entries
             .iter()
@@ -1472,16 +1500,19 @@ impl App {
         let mut items = vec![MenuItem::new(
             'x',
             "Discard all changes",
-            Then::op(Op::Discard {
-                tracked: tracked.clone(),
-                untracked,
-            }),
+            Then::op(Op::Discard { tracked, untracked }),
         )];
         if has_both {
+            // The index has a renamed file under its new name only.
+            let paths = entries
+                .iter()
+                .filter(|entry| !entry.is_untracked())
+                .map(|entry| entry.path.clone())
+                .collect();
             items.push(MenuItem::new(
                 'u',
                 "Discard unstaged changes",
-                Then::op(Op::DiscardUnstaged(tracked)),
+                Then::op(Op::DiscardUnstaged(paths)),
             ));
         }
         if !self.config.confirm.discard && items.len() == 1 {

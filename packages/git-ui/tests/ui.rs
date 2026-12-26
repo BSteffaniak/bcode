@@ -3541,3 +3541,81 @@ fn branches_flash_and_count_the_changes_in_their_worktrees() {
     harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Watch));
     assert_eq!(flash_kind(row_background(&mut harness, "fresh")), "green");
 }
+
+/// Commit "old" content of `paths`, then change each to "new".
+fn change_all(path: &Path, paths: &[&str]) {
+    for file in paths {
+        std::fs::create_dir_all(path.join(file).parent().unwrap()).unwrap();
+        commit(path, file, "old\n", file);
+    }
+    for file in paths {
+        std::fs::write(path.join(file), "new\n").unwrap();
+    }
+}
+
+fn read(harness: &Harness, file: &str) -> String {
+    std::fs::read_to_string(harness.path().join(file)).unwrap()
+}
+
+#[test]
+fn discarding_a_file_with_brackets_leaves_its_neighbor() {
+    let mut harness = Harness::new(|path| change_all(path, &["[id].tsx", "i.tsx"]));
+    harness.keys(&["2", "/"]);
+    harness.paste("[id]");
+    harness.keys(&["enter", "d", "x"]);
+    assert_eq!(read(&harness, "[id].tsx"), "old\n");
+    assert_eq!(read(&harness, "i.tsx"), "new\n");
+}
+
+#[test]
+fn ignoring_a_file_with_brackets_ignores_that_file() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "", "init");
+        std::fs::write(path.join("[id]"), "").unwrap();
+        std::fs::write(path.join("i"), "").unwrap();
+    });
+    harness.keys(&["2", "/"]);
+    harness.paste("[id]");
+    harness.keys(&["enter", "i", "i"]);
+    let status = git(harness.path(), &["status", "--short"]);
+    assert!(!status.contains("[id]"), "{status}");
+    assert!(status.contains("?? i\n"), "{status}");
+}
+
+#[test]
+fn discarding_a_folder_with_a_rename_and_a_new_file_at_the_old_name_restores_it() {
+    let mut harness = Harness::new(|path| {
+        std::fs::create_dir(path.join("s")).unwrap();
+        commit(path, "s/a", "a long enough\ncontent\n", "init");
+        git(path, &["mv", "s/a", "s/b"]);
+        std::fs::write(path.join("s/a"), "new work\n").unwrap();
+    });
+    harness.keys(&["2", "g", "g", "d", "x"]);
+    assert_eq!(read(&harness, "s/a"), "a long enough\ncontent\n");
+    assert_eq!(git(harness.path(), &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn unstaged_changes_of_a_renamed_file_are_discarded() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "old", "a long enough\ncontent\n", "init");
+        git(path, &["mv", "old", "renamed"]);
+        std::fs::write(path.join("renamed"), "a long enough\ncontent\nmore\n").unwrap();
+    });
+    harness.keys(&["2", "d", "u"]);
+    assert_eq!(read(&harness, "renamed"), "a long enough\ncontent\n");
+}
+
+#[test]
+fn discarding_a_rename_leaves_a_new_file_at_the_old_name() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "old", "a long enough\ncontent\n", "init");
+        git(path, &["mv", "old", "renamed"]);
+        std::fs::write(path.join("old"), "new work\n").unwrap();
+    });
+    harness.keys(&["2", "/"]);
+    harness.paste("renamed");
+    harness.keys(&["enter", "d", "x"]);
+    assert_eq!(read(&harness, "old"), "new work\n");
+    assert!(!harness.path().join("renamed").exists());
+}

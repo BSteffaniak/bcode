@@ -780,7 +780,7 @@ fn file_sections(
                 },
                 DiffTarget::Unstaged,
                 SideSpec {
-                    old: Some(format!(":{path}")),
+                    old: Some(format!(":0:{path}")),
                     new: None,
                     worktree_new: true,
                 },
@@ -794,7 +794,7 @@ fn file_sections(
                 DiffTarget::Staged,
                 SideSpec {
                     old: Some(format!("HEAD:{old_path}")),
-                    new: Some(format!(":{path}")),
+                    new: Some(format!(":0:{path}")),
                     worktree_new: false,
                 },
             );

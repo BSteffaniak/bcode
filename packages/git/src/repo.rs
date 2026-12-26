@@ -18,6 +18,10 @@ use crate::{CommandLog, GitError, GitInvocation, GitRunner};
 /// Pathspec matching no path, since git never tracks `.git`.
 const HEADER_ONLY: &[&str] = &[".git"];
 
+/// Makes git take paths as they are: `[id]` and `*` are names, not patterns. It is given per
+/// command rather than to all of them, since hooks inherit it and may use patterns themselves.
+const LITERAL_PATHS: &str = "--literal-pathspecs";
+
 /// What [`Repository::status_scoped`] covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusScope<'a> {
@@ -177,9 +181,8 @@ impl Default for LogQuery {
 
 /// A discovered repository worktree.
 ///
-/// Paths given to git commands are relative to the worktree root. Unless documented as matched
-/// literally, they are git pathspecs: `*`, `?`, `[` and a leading `:` are special, so a file
-/// name containing them can match other files too.
+/// Paths given to git commands are relative to the worktree root and matched literally: `*`, `?`,
+/// `[` and a leading `:` are part of a name.
 #[derive(Debug, Clone)]
 pub struct Repository {
     runner: GitRunner,
@@ -364,7 +367,7 @@ impl Repository {
             StatusScope::Paths(_) | StatusScope::Header => Some(HEADER_ONLY.to_vec()),
         };
         if paths.is_some() {
-            args.push("--literal-pathspecs");
+            args.push(LITERAL_PATHS);
         }
         args.extend([
             "status",
@@ -398,13 +401,7 @@ impl Repository {
         paths: Option<&[String]>,
     ) -> Result<BTreeMap<String, LineStats>, GitError> {
         let run = |base: Option<&str>| {
-            let mut args = vec![
-                "--literal-pathspecs",
-                "diff",
-                "--no-ext-diff",
-                "--numstat",
-                "-z",
-            ];
+            let mut args = vec![LITERAL_PATHS, "diff", "--no-ext-diff", "--numstat", "-z"];
             match target {
                 CountTarget::Unstaged => {}
                 CountTarget::Staged => args.extend(["--cached", "--find-renames"]),
@@ -447,7 +444,7 @@ impl Repository {
         paths: Option<&[String]>,
     ) -> Result<BTreeMap<String, u64>, GitError> {
         use std::hash::{Hash, Hasher};
-        let mut args = vec!["--literal-pathspecs", "ls-files", "--stage", "-z"];
+        let mut args = vec![LITERAL_PATHS, "ls-files", "--stage", "-z"];
         if let Some(paths) = paths {
             args.push("--");
             args.extend(paths.iter().map(String::as_str));
@@ -488,7 +485,7 @@ impl Repository {
             .collect())
     }
 
-    /// Diff for a target, optionally limited to paths.
+    /// Diff for a target, optionally limited to paths (matched literally).
     ///
     /// Output is decoded as lossy UTF-8, so a patch built from lines that are not UTF-8 fails to
     /// apply or writes replacement characters. A patch built with `context` 0 can add its lines at
@@ -504,7 +501,7 @@ impl Repository {
         paths: &[&str],
         context: u32,
     ) -> Result<Vec<DiffFile>, GitError> {
-        let mut args: Vec<OsString> = Vec::new();
+        let mut args: Vec<OsString> = vec![LITERAL_PATHS.into()];
         let context_arg = format!("-U{context}");
         match target {
             DiffTarget::Unstaged => {
@@ -849,6 +846,9 @@ impl Repository {
         } else {
             args.push(query.revision.clone().unwrap_or_else(|| "HEAD".into()));
         }
+        if query.path.is_some() {
+            args.insert(0, LITERAL_PATHS.into());
+        }
         args.push("--".into());
         if let Some(path) = &query.path {
             args.push(path.clone());
@@ -1095,10 +1095,10 @@ impl Repository {
         self.with_paths(&["add", "--intent-to-add"], paths)
     }
 
-    /// Discard all changes to paths: restore tracked paths from `HEAD` (deleting those it lacks)
-    /// and delete untracked ones. Conflicted or staged-only paths are restored in both index and
-    /// worktree. Before the first commit, tracked paths are only removed from the index; their
-    /// files stay.
+    /// Discard all changes to paths, matched literally: restore tracked paths from `HEAD`
+    /// (deleting those it lacks) and delete untracked ones. Conflicted or staged-only paths are
+    /// restored in both index and worktree. Before the first commit, tracked paths are only
+    /// removed from the index; their files stay.
     ///
     /// # Errors
     /// * [`GitError`] when git fails or an untracked file cannot be removed.
@@ -1217,7 +1217,7 @@ impl Repository {
             .map_or(Ok(()), |patch| self.apply_patch(&patch, target, reverse))
     }
 
-    /// Resolve a conflicted path by taking one side, then stage it.
+    /// Resolve a conflicted path (matched literally) by taking one side, then stage it.
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
@@ -1948,6 +1948,8 @@ impl Repository {
             args.push(format!("--message={message}"));
         }
         if !options.paths.is_empty() {
+            // Only with paths: without any, git itself uses a pattern to find untracked files.
+            args.insert(0, LITERAL_PATHS.into());
             args.push("--".into());
             args.extend(options.paths.iter().cloned());
         }
@@ -2106,7 +2108,8 @@ impl Repository {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args: Vec<&str> = command.to_vec();
+        let mut args: Vec<&str> = vec![LITERAL_PATHS];
+        args.extend(command);
         args.push("--");
         args.extend(paths);
         self.runner.write(args).map(drop)
