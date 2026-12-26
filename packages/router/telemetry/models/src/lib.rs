@@ -92,8 +92,7 @@ pub struct RoutingEvent {
     pub event_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Identifier shared by the events of one request. The server's events for
-    /// usage observed in a stream all use `stream-context-usage` instead.
+    /// Identifier shared by the events of one request.
     pub request_id: String,
     pub kind: RoutingEventKind,
     /// The `brouter_client` value from the request metadata.
@@ -149,7 +148,6 @@ pub struct SessionSummary {
     pub last_timestamp_ms: u64,
     /// Number of routing events; usage events are not counted.
     pub event_count: u64,
-    /// Number of distinct [`RoutingEvent::request_id`] values. The shared
-    /// `stream-context-usage` value counts as one of them.
+    /// Number of distinct [`RoutingEvent::request_id`] values.
     pub request_count: u64,
 }
