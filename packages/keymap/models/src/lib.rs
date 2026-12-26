@@ -21,7 +21,8 @@ pub struct KeymapAction {
     pub description: String,
     /// Default strokes in the terminal consumer's syntax, not terminal input types.
     ///
-    /// Whitespace-separated strokes (for example `g g`) declare a key sequence.
+    /// Whitespace-separated strokes (for example `g g`) declare a key sequence. The Bcode TUI and
+    /// its plugin host dispatch only single strokes, so a sequence never triggers there.
     #[serde(default)]
     pub defaults: Vec<String>,
 }
