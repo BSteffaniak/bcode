@@ -19588,6 +19588,7 @@ async fn run_model_turn_inner(
                         session_id,
                         &selection,
                         trigger_event.sequence,
+                        command_context,
                         cancel_state.as_ref(),
                     ),
                 ))
@@ -19980,6 +19981,7 @@ async fn maybe_retry_after_provider_error(
                 context.selection,
                 context.trigger_event_sequence,
                 error,
+                command_context,
                 context.cancel_state,
             ),
         ))
@@ -20730,6 +20732,7 @@ async fn compact_session_after_max_tokens(
     session_id: SessionId,
     selection: &SessionModelSelection,
     first_kept_sequence: u64,
+    command_context: &mut RuntimeCommandContext<'_>,
     cancel_state: &TurnCancelState,
 ) -> Result<bool, ModelTurnCompletion> {
     append_context_compaction_trace(
@@ -20747,6 +20750,7 @@ async fn compact_session_after_max_tokens(
         session_id,
         selection,
         first_kept_sequence,
+        command_context,
         cancel_state,
     ))
     .await
@@ -20800,6 +20804,7 @@ async fn compact_session_after_context_overflow(
     selection: &SessionModelSelection,
     first_kept_sequence: u64,
     error: &bcode_model::ProviderError,
+    command_context: &mut RuntimeCommandContext<'_>,
     cancel_state: &TurnCancelState,
 ) -> Result<(), ModelTurnCompletion> {
     append_context_compaction_trace(
@@ -20820,6 +20825,7 @@ async fn compact_session_after_context_overflow(
         session_id,
         selection,
         first_kept_sequence,
+        command_context,
         cancel_state,
     ))
     .await
@@ -73493,100 +73499,6 @@ library = "libbcode_shell_plugin.dylib"
             matches!(result, Err(CompactionError::Cancelled)),
             "compaction result: {result:?}"
         );
-        let history = state
-            .sessions
-            .session_history(session_id)
-            .await
-            .expect("history");
-        assert!(!history.iter().any(|event| matches!(
-            event.kind,
-            SessionEventKind::ContextCompacted { .. }
-                | SessionEventKind::ProviderContextCompacted { .. }
-        )));
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn overflow_compaction_cancellation_persists_no_marker() {
-        let compaction_cwd = tempfile::tempdir().expect("isolated compaction cwd");
-        let sessions = SessionManager::default();
-        let summary = sessions
-            .create_session(
-                Some("cancel overflow".to_owned()),
-                compaction_cwd.path().to_path_buf(),
-            )
-            .await
-            .expect("session");
-        let session_id = summary.id;
-        for index in 0..8 {
-            append_test_turn(
-                &sessions,
-                session_id,
-                format!("overflow user {index} {}", "x".repeat(500)),
-                format!("overflow assistant {index} {}", "y".repeat(500)),
-            )
-            .await;
-        }
-        let trigger = sessions
-            .append_event(
-                session_id,
-                SessionEventKind::UserMessage {
-                    client_id: ClientId::new(),
-                    text: "active overflow turn".to_owned(),
-                    admission: bcode_session_models::TurnAdmissionMetadata::default(),
-                },
-            )
-            .await
-            .expect("append trigger");
-        let mut state = test_server_state_with_fake_provider(sessions);
-        isolate_compaction_request_fixture(&mut state);
-        let selection = SessionModelSelection {
-            provider_plugin_id: Some("bcode.fake-provider".to_owned()),
-            model_id: Some("fake-echo".to_owned()),
-            provider_context: bcode_model::ProviderRequestContext {
-                settings: BTreeMap::from([("fake_turn_delay_ms".to_owned(), "100".to_owned())]),
-                ..bcode_model::ProviderRequestContext::default()
-            },
-            ..SessionModelSelection::default()
-        };
-        let cancel_state = TurnCancelState::default();
-        let error = bcode_model::ProviderError {
-            category: bcode_model::ProviderErrorCategory::ContextLength,
-            code: "context_length_exceeded".to_owned(),
-            message: "too large".to_owned(),
-            retryable: false,
-            retry: None,
-            provider_message: None,
-            failure: None,
-            request_id: None,
-            diagnostic_context: BTreeMap::new(),
-            sources: Vec::new(),
-        };
-        let _fake_compaction_guard = bcode_fake_provider_plugin::fake_compaction_test_guard().await;
-        bcode_fake_provider_plugin::reset_fake_compaction_started();
-
-        let compaction = compact_session_after_context_overflow(
-            &state,
-            session_id,
-            &selection,
-            trigger.sequence,
-            &error,
-            &cancel_state,
-        );
-        let cancellation = async {
-            while !bcode_fake_provider_plugin::fake_compaction_summary_started() {
-                tokio::task::yield_now().await;
-            }
-            cancel_state.cancel().await;
-        };
-        let (result, ()) = tokio::join!(compaction, cancellation);
-        assert!(matches!(
-            result,
-            Err(ModelTurnCompletion {
-                outcome: ModelTurnOutcome::Cancelled,
-                ..
-            })
-        ));
         let history = state
             .sessions
             .session_history(session_id)

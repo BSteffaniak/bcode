@@ -307,6 +307,7 @@ fn compaction_failure(error: session_operations::CompactError) -> SessionApplica
     compaction_failure_for_daemon(None, error)
 }
 
+#[allow(clippy::too_many_lines)] // One public answer for each failure.
 fn compaction_failure_for_daemon(
     daemon_instance_id: Option<&str>,
     error: session_operations::CompactError,
@@ -386,6 +387,9 @@ fn compaction_failure_for_daemon(
                     }
                     CompactionRecoveryReason::StaleSelection => {
                         "retained compaction operation covers too little history for the current context; prepare explicit bounded recovery to supersede it with a fresh selection"
+                    }
+                    CompactionRecoveryReason::CancelledOnRequest => {
+                        "retained cancelled compaction operation could not be replaced; accepted work is retained and the context boundary is unchanged"
                     }
                 };
                 failure("compaction_recovery_required", detail)

@@ -198,6 +198,10 @@ pub(super) struct LocalCheckpoint {
     resolved_policy: Option<serde_json::Value>,
     #[serde(default)]
     restart_allowance: Option<RestartAllowance>,
+    /// Somebody cancelled the turn while this operation had no request outstanding. It may go on
+    /// within its deadline; after that it counts as cancelled. The next dispatch clears this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    released: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contract_continuation: Option<ContractContinuation>,
     // Optional compatibility boundary: old readers reject this field instead of ignoring retries.
@@ -217,6 +221,9 @@ pub(super) struct LocalCheckpoint {
     user_sequences: BTreeSet<u64>,
     #[serde(skip)]
     pub(super) checkpoint_sequence: u64,
+    /// The checkpoint as it was before a reservation whose request has not been sent.
+    #[serde(skip)]
+    undispatched: Option<String>,
 }
 
 impl LocalCheckpoint {
@@ -229,6 +236,8 @@ impl LocalCheckpoint {
         let evidence = initial_evidence(transcript);
         let checkpoint = Self {
             checkpoint_sequence: 0,
+            undispatched: None,
+            released: false,
             format: CHECKPOINT_FORMAT.into(),
             protected_contract: None,
             packing_policy: legacy_packing_policy(),
@@ -262,6 +271,8 @@ impl LocalCheckpoint {
     ) -> Result<Self, CompactionError> {
         let checkpoint = Self {
             checkpoint_sequence: 0,
+            undispatched: None,
+            released: false,
             format: CHECKPOINT_FORMAT.into(),
             protected_contract: Some(PROTECTED_REFERENCES_CONTRACT),
             packing_policy: legacy_packing_policy(),
@@ -305,6 +316,9 @@ impl LocalCheckpoint {
             || old.resolved_policy != self.resolved_policy
             || old.synthesis_policy != self.synthesis_policy
             || old.protected_contract != self.protected_contract
+            // An interrupted last consolidation would leave the carry without another attempt.
+            || (old.synthesis_phase == SynthesisPhase::ConsolidatingV1
+                && old.consolidation_requests.get(old.next_chunk - 1) == Some(&2))
         {
             return;
         }
@@ -844,6 +858,75 @@ impl LocalCheckpoint {
         Ok(())
     }
 
+    /// Remember the state before a reservation, so that a cancellation before dispatch can
+    /// release it.
+    pub(super) fn begin_reservation(&mut self) -> Result<(), CompactionError> {
+        self.undispatched = Some(self.encode()?);
+        Ok(())
+    }
+
+    /// The reserved request is about to be sent: from now on its reservation is spent.
+    pub(super) fn dispatching(&mut self) {
+        self.undispatched = None;
+        self.released = false;
+    }
+
+    /// Record that the turn was cancelled on request, and release a reservation whose request
+    /// was never sent. A request that was sent has recorded its own cancelled outcome.
+    pub(super) async fn record_cancellation(
+        &mut self,
+        state: &ServerState,
+        session_id: SessionId,
+        key: &str,
+    ) -> Result<(), CompactionError> {
+        let before = self.undispatched.take();
+        let mut changed = before.is_some();
+        if let Some(before) = before {
+            *self = Self::decode(&before)?;
+            if let Some(lifecycle) = &mut self.request_state {
+                lifecycle.cancel_retry();
+            }
+        }
+        let idle = self
+            .request_state
+            .as_ref()
+            .is_some_and(|lifecycle| !lifecycle.blocked());
+        if idle && self.dispatch_deadline_ms().is_some() && !self.released {
+            self.released = true;
+            changed = true;
+        }
+        if changed {
+            self.save(state, session_id, key).await?;
+        }
+        Ok(())
+    }
+
+    /// When this operation may no longer send requests; an original operation has no such end.
+    fn dispatch_deadline_ms(&self) -> Option<u64> {
+        self.contract_continuation
+            .as_ref()
+            .map(|grant| grant.deadline_ms)
+            .or_else(|| {
+                self.restart_allowance
+                    .as_ref()
+                    .map(|allowance| allowance.deadline_ms)
+            })
+    }
+
+    /// The operation stopped because somebody cancelled its turn, and it cannot go on: its
+    /// request was cancelled, or its deadline passed after a cancellation that left none open.
+    pub(super) fn cancelled_on_request(&self) -> bool {
+        self.request_state.as_ref().is_some_and(|lifecycle| {
+            lifecycle.cancelled()
+                || (self.released
+                    && !lifecycle.blocked()
+                    && self.next_chunk < self.manifest.len()
+                    && self
+                        .dispatch_deadline_ms()
+                        .is_some_and(|deadline| current_unix_millis() >= deadline))
+        })
+    }
+
     /// Admit a single contract-correction grant only from exact, settled canonical rejection.
     /// This does not supersede source state, reset counters, or replay an uncertain request.
     pub(super) async fn admit_contract_continuation(
@@ -1021,7 +1104,8 @@ impl LocalCheckpoint {
     }
 
     /// Every dispatched attempt, including an ambiguous interrupted request, consumes a slot.
-    /// The reservation is saved before provider dispatch; cancellation never refunds it.
+    /// The reservation is saved before provider dispatch; only a cancellation before that
+    /// dispatch releases it.
     pub(super) async fn reserve(
         &mut self,
         state: &ServerState,
@@ -1029,6 +1113,7 @@ impl LocalCheckpoint {
         key: &str,
         index: usize,
     ) -> Result<u8, CompactionError> {
+        self.begin_reservation()?;
         let attempt = self.reserve_slot(index)?;
         if let Some(lifecycle) = &mut self.request_state {
             lifecycle.reserve_pending();
@@ -1218,6 +1303,7 @@ impl LocalCheckpoint {
         session_id: SessionId,
         key: &str,
     ) -> Result<u8, CompactionError> {
+        self.begin_reservation()?;
         let attempt = self.reserve_consolidation_slot()?;
         if let Some(lifecycle) = &mut self.request_state {
             lifecycle.reserve_pending();
@@ -1820,7 +1906,10 @@ fn validate_reattempt(
     );
     if window.len() < 2
         || opened.turn_id != closed.turn_id
-        || (message != blocked && message != operation_message && message != stale)
+        || (message != blocked
+            && message != RETIRED_BLOCKED_MESSAGE
+            && message != operation_message
+            && message != stale)
     {
         return Err(invalid_checkpoint());
     }
@@ -2337,8 +2426,7 @@ fn validate_restart_rejection(
         || message.contains("compaction synthesis policy changed or is incompatible; explicit supersession required; boundary unchanged")
         || message.contains("compaction protected context cannot fit bounded summary storage; user records were not clipped; boundary unchanged")
         || message.contains("retained compaction operation covers too little history for the current context; a fresh selection is required; boundary unchanged");
-    let consolidation = message
-        .contains("compaction consolidation outcome is unresolved; boundary unchanged")
+    let consolidation = message.contains("compaction consolidation outcome is unresolved; ")
         || message.contains("derived consolidation rejected:");
     let migration = checkpoint.needs_upgrade()
         && (message
@@ -2350,15 +2438,26 @@ fn validate_restart_rejection(
     // evidence for every reserved request; version 2 explicitly abandons observed unresolved calls.
     let provider_failure = message
         .starts_with("context compaction failed: compaction provider failure:")
+        || message == RETIRED_BLOCKED_MESSAGE
         || message
-            == "context compaction failed: compaction operation blocked; explicit recovery required; boundary unchanged"
+            == format!(
+                "context compaction failed: {}",
+                CompactionError::OperationBlocked
+            )
         || message
             == "context compaction failed: provider error: compaction request/repair budget exhausted; boundary unchanged"
         || message.starts_with("context compaction failed: provider error: model error ");
     let cancelled_consolidation = checkpoint.synthesis_phase == SynthesisPhase::ConsolidatingV1
         && message == "context compaction failed: compaction cancelled";
-    let cancelled_operation =
-        request.version == 2 && message == "context compaction failed: compaction cancelled";
+    // A turn that replaces a cancelled operation closes its own admission with that reason
+    // before it asks for the replacement.
+    let cancelled_operation = request.version == 2
+        && (message == "context compaction failed: compaction cancelled"
+            || message
+                == format!(
+                    "context compaction failed: {}",
+                    CompactionRecoveryReason::CancelledOnRequest
+                ));
     if !cancelled_consolidation
         && !cancelled_operation
         && !provider_failure
@@ -2371,6 +2470,10 @@ fn validate_restart_rejection(
     Ok(())
 }
 
+/// What earlier builds recorded for [`CompactionError::OperationBlocked`].
+const RETIRED_BLOCKED_MESSAGE: &str = "context compaction failed: compaction operation blocked; explicit recovery required; boundary unchanged";
+/// Supersessions one operation chain may hold; [`load_resolved`] refuses a longer one.
+pub(super) const MAX_SUPERSESSIONS: usize = 8;
 const RESTART_POINTER_FORMAT: &str = "bcode.compaction.supersession.v1";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2695,7 +2798,7 @@ pub(super) async fn load_resolved_with_depth(
 ) -> Result<(String, Option<LocalCheckpoint>, usize), CompactionError> {
     let mut key = key.to_owned();
     let mut visited = BTreeSet::new();
-    for _ in 0..=8 {
+    for _ in 0..=MAX_SUPERSESSIONS {
         if !visited.insert(key.clone()) {
             return Err(invalid_checkpoint());
         }
@@ -2809,6 +2912,20 @@ pub(super) async fn load_archived_checkpoint(
     )?;
     checkpoint.checkpoint_sequence = sequence;
     Ok(checkpoint)
+}
+
+/// Record on the retained operation at `key` that its turn was cancelled on request.
+pub(super) async fn record_retained_cancellation(
+    state: &ServerState,
+    session_id: SessionId,
+    key: &str,
+) -> Result<(), CompactionError> {
+    if let Some(mut checkpoint) = load(state, session_id, key).await? {
+        checkpoint
+            .record_cancellation(state, session_id, key)
+            .await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn load(
@@ -5278,6 +5395,226 @@ mod tests {
         .unwrap();
         assert!(preparation.restart.is_none());
         assert!(preparation.blocker.is_some());
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_requested_compaction_moves_past_a_blocked_overflow_operation() {
+        let _guard = bcode_fake_provider_plugin::fake_compaction_test_guard().await;
+        let ProviderBlockedFixture {
+            _root,
+            state,
+            id,
+            selection,
+            key,
+            mut old,
+            ..
+        } = Box::pin(provider_blocked_fixture(false)).await;
+        let state = Arc::new(state);
+        // The same unresolved request, retained by an overflow compaction only.
+        let overflow = CompactionPlanningPolicy::OverflowRecovery;
+        let (overflow_key, none, _) = resolved_operation(&state, id, &selection, overflow)
+            .await
+            .unwrap();
+        assert!(none.is_none());
+        old.save(&state, id, &overflow_key).await.unwrap();
+        state
+            .sessions
+            .append_compaction_checkpoint(id, &key, None)
+            .await
+            .unwrap();
+        let cancel = TurnCancelState::default();
+        let error = Box::pin(compact_session_context_with_policy(
+            &state, id, &selection, None, None, &cancel, None, overflow,
+        ))
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(error, CompactionError::OperationBlocked));
+        assert!(error.to_string().contains("/compact"));
+
+        let completion = crate::session_operations::compact(&state, ClientId::new(), id)
+            .await
+            .unwrap();
+        crate::session_operations::complete_compaction(completion)
+            .await
+            .unwrap();
+        let (_, retained, _) = resolved_operation(&state, id, &selection, overflow)
+            .await
+            .unwrap();
+        assert!(retained.is_none());
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_operation_without_a_recent_proof_is_retired_and_started_afresh() {
+        let _guard = bcode_fake_provider_plugin::fake_compaction_test_guard().await;
+        let mut fixture = Box::pin(provider_blocked_fixture(false)).await;
+        let (state, id) = (&fixture.state, fixture.id);
+        fixture
+            .old
+            .request_state
+            .as_mut()
+            .unwrap()
+            .record_cancelled_request("auth-request");
+        fixture.old.save(state, id, &fixture.key).await.unwrap();
+        let cancelled = fixture.old.encode().unwrap();
+        Box::pin(compact_session_context_with_limit(
+            state,
+            id,
+            &fixture.selection,
+            None,
+            None,
+            &TurnCancelState::default(),
+            None,
+        ))
+        .await
+        .unwrap();
+        // Retired, not superseded; the cancelled operation and its charge stay in history.
+        assert!(
+            state
+                .sessions
+                .session_compaction_checkpoint(id, &restart_pointer_key(&fixture.key))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            archived_payload(state, id, fixture.old.checkpoint_sequence).await,
+            Some(cancelled)
+        );
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_before_dispatch_releases_only_the_unsent_reservation() {
+        let fixture = Box::pin(provider_blocked_fixture(true)).await;
+        let (state, id, key) = (&fixture.state, fixture.id, "released");
+        let mut checkpoint = LocalCheckpoint::decode(&fixture.old_payload).unwrap();
+        checkpoint.request_state = Some(super::super::retry::RequestState::new());
+        checkpoint.requests[0] = 0;
+
+        checkpoint.reserve(state, id, key, 0).await.unwrap();
+        assert!(checkpoint.admission_blocked());
+        checkpoint
+            .record_cancellation(state, id, key)
+            .await
+            .unwrap();
+        let restored = load(state, id, key).await.unwrap().unwrap();
+        assert!(!restored.admission_blocked());
+        assert_eq!(restored.consumed_requests(), 0);
+
+        // Once the request is sent, a cancellation releases nothing.
+        checkpoint.reserve(state, id, key, 0).await.unwrap();
+        checkpoint.dispatching();
+        checkpoint
+            .record_cancellation(state, id, key)
+            .await
+            .unwrap();
+        assert!(checkpoint.admission_blocked());
+        assert_eq!(checkpoint.consumed_requests(), 1);
+
+        // Cancelled while waiting to retry: the failed request stays charged, the retry does not.
+        checkpoint
+            .request_state
+            .as_mut()
+            .unwrap()
+            .record_settled_provider_failure("failed");
+        checkpoint.begin_reservation().unwrap();
+        checkpoint
+            .reserve_provider_retry(state, id, key)
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.consumed_requests(), 2);
+        checkpoint
+            .record_cancellation(state, id, key)
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.consumed_requests(), 1);
+        assert!(checkpoint.cancelled_on_request());
+        drop(fixture);
+    }
+
+    /// A replacement that never sent a request, with and without a cancellation on request, comes
+    /// back after its deadline.
+    #[tokio::test]
+    async fn only_a_released_replacement_is_replaced_after_its_deadline() {
+        let _guard = bcode_fake_provider_plugin::fake_compaction_test_guard().await;
+        for cancelled in [true, false] {
+            let fixture = Box::pin(provider_blocked_fixture(true)).await;
+            let (state, id, key) = (&fixture.state, fixture.id, fixture.key.as_str());
+            let mut checkpoint = LocalCheckpoint::decode(&fixture.old_payload).unwrap();
+            checkpoint.request_state = Some(super::super::retry::RequestState::new());
+            checkpoint.requests[0] = 0;
+            checkpoint.restart_allowance = Some(RestartAllowance {
+                max_requests: 64,
+                deadline_ms: current_unix_millis() + 600_000,
+            });
+            checkpoint.save(state, id, key).await.unwrap();
+            if cancelled {
+                // Cancelled during the credential lookup, after the reservation.
+                checkpoint.reserve(state, id, key, 0).await.unwrap();
+                checkpoint
+                    .record_cancellation(state, id, key)
+                    .await
+                    .unwrap();
+            }
+            // Within the deadline the operation goes on with its released reservation.
+            let mut retained = load(state, id, key).await.unwrap().unwrap();
+            assert!(!retained.admission_blocked());
+            assert!(!retained.cancelled_on_request());
+            assert_eq!(retained.consumed_requests(), 0);
+
+            retained.restart_allowance.as_mut().unwrap().deadline_ms = 1;
+            retained.save(state, id, key).await.unwrap();
+            let retained = load(state, id, key).await.unwrap().unwrap();
+            assert!(retained.admission_blocked());
+            assert_eq!(retained.cancelled_on_request(), cancelled);
+            let result = Box::pin(compact_session_context_with_limit(
+                state,
+                id,
+                &fixture.selection,
+                None,
+                None,
+                &TurnCancelState::default(),
+                None,
+            ))
+            .await;
+            if cancelled {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(CompactionError::OperationBlocked)));
+            }
+            drop(fixture);
+        }
+    }
+
+    /// A cancellation between two requests releases nothing, but is recorded; a dispatch after it
+    /// makes the operation an ordinary one again.
+    #[tokio::test]
+    async fn a_dispatch_clears_an_earlier_release() {
+        let fixture = Box::pin(provider_blocked_fixture(true)).await;
+        let (state, id, key) = (&fixture.state, fixture.id, "between");
+        let mut checkpoint = LocalCheckpoint::decode(&fixture.old_payload).unwrap();
+        checkpoint.request_state = Some(super::super::retry::RequestState::new());
+        checkpoint.requests[0] = 0;
+        checkpoint.restart_allowance = Some(RestartAllowance {
+            max_requests: 64,
+            deadline_ms: 1,
+        });
+        checkpoint
+            .record_cancellation(state, id, key)
+            .await
+            .unwrap();
+        assert!(
+            load(state, id, key)
+                .await
+                .unwrap()
+                .unwrap()
+                .cancelled_on_request()
+        );
+        checkpoint.dispatching();
+        assert!(!checkpoint.cancelled_on_request());
         drop(fixture);
     }
 

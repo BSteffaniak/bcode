@@ -266,10 +266,10 @@ async fn restart_session_context_with_policy(
             .sessions
             .restart_compaction_checkpoint(session_id, restart)
             .await?;
-        if let Some(planning) = planning {
+        let result = if let Some(planning) = planning {
             RESTART_KEY
                 .scope(
-                    replacement_key,
+                    replacement_key.clone(),
                     Box::pin(compact_session_context_with_policy(
                         state,
                         session_id,
@@ -289,10 +289,18 @@ async fn restart_session_context_with_policy(
                 selection,
                 command_context,
                 cancel,
-                replacement_key,
+                replacement_key.clone(),
             )
             .await
+        };
+        // The replacement may have been cancelled while it was planned, before its first request.
+        if matches!(result, Err(CompactionError::Cancelled))
+            && let Err(error) =
+                checkpoint::record_retained_cancellation(state, session_id, &replacement_key).await
+        {
+            tracing::warn!(%session_id, %error, "cancelled compaction could not be recorded");
         }
+        result
     }))
     .await
 }
@@ -330,7 +338,9 @@ pub enum CompactionRecoveryReason {
     )]
     PolicyChanged,
     /// A consolidation dispatch has no accepted outcome.
-    #[error("compaction consolidation outcome is unresolved; boundary unchanged")]
+    #[error(
+        "compaction consolidation outcome is unresolved; run /compact to compact the session anew; boundary unchanged"
+    )]
     ConsolidationUnresolved,
     /// The retained operation's frozen prefix cannot reclaim what the current context needs,
     /// while a fresh selection covers more history.
@@ -338,6 +348,37 @@ pub enum CompactionRecoveryReason {
         "retained compaction operation covers too little history for the current context; a fresh selection is required; boundary unchanged"
     )]
     StaleSelection,
+    /// The turn that owned the retained operation was cancelled on request.
+    #[error(
+        "the retained compaction operation was cancelled; a fresh one replaces it; boundary unchanged"
+    )]
+    CancelledOnRequest,
+}
+
+/// The retained operation that `planning` selects: its key, checkpoint and supersessions.
+async fn resolved_operation(
+    state: &ServerState,
+    session_id: SessionId,
+    selection: &SessionModelSelection,
+    planning: CompactionPlanningPolicy,
+) -> Result<(String, Option<checkpoint::LocalCheckpoint>, usize), CompactionError> {
+    let history = state
+        .sessions
+        .activated_conversation_snapshot(session_id)
+        .await?
+        .events;
+    let config = state.session_config(session_id).await;
+    let key = format!(
+        "{}:{:?}",
+        checkpoint::operation_key(
+            &history,
+            selection,
+            config.model.tool_output.context_chars,
+            planning,
+        )?,
+        effective_compaction_config(&config, selection).backend
+    );
+    checkpoint::load_resolved_with_depth(state, session_id, &key).await
 }
 
 /// Discover the retained operation and its terminal evidence without restoring execution.
@@ -377,24 +418,9 @@ async fn prepare_compaction_recovery_with_policy(
         blocker: Some(blocker),
         restart: None,
     };
-    let history = state
-        .sessions
-        .activated_conversation_snapshot(request.session_id)
-        .await?
-        .events;
-    let config = state.session_config(request.session_id).await;
-    let key = format!(
-        "{}:{:?}",
-        checkpoint::operation_key(
-            &history,
-            selection,
-            config.model.tool_output.context_chars,
-            planning,
-        )?,
-        effective_compaction_config(&config, selection).backend
-    );
-    let (key, checkpoint) = match checkpoint::load_resolved(state, request.session_id, &key).await {
-        Ok(value) => value,
+    let resolved = resolved_operation(state, request.session_id, selection, planning).await;
+    let (key, checkpoint) = match resolved {
+        Ok((key, checkpoint, _)) => (key, checkpoint),
         Err(CompactionError::RecoveryRequired(_)) => {
             return Ok(blocked(Blocker::UnsupportedCheckpoint));
         }
@@ -501,7 +527,9 @@ pub enum CompactionError {
     #[error("compaction provider failure: {code}: {message}", code = .0.code, message = .0.message)]
     ProviderFailure(Box<bcode_model::ProviderError>),
     /// Retained reservations require explicit bounded recovery, not another automatic dispatch.
-    #[error("compaction operation blocked; explicit recovery required; boundary unchanged")]
+    #[error(
+        "compaction operation blocked; run /compact to compact the session anew; boundary unchanged"
+    )]
     OperationBlocked,
     /// A settled provider failure (for example unavailable credentials) blocks the retained
     /// operation; it is replaced automatically after a later provider request succeeds.
@@ -713,11 +741,20 @@ pub fn compaction_plan_meets_progress_requirement(
             .is_none_or(|boundary| transcript.compacted_through_sequence > boundary)
 }
 
+/// Compact the history before `first_kept_sequence` inside the owning model turn.
+///
+/// The turn's `command_context` is read throughout, so cancellation and steering are served
+/// while the provider writes the summary.
+///
+/// # Errors
+/// Returns cancellation, an unavailable plan, provider failure or a storage error; the
+/// compaction boundary is then unchanged.
 pub async fn compact_session_context_before_sequence(
     state: &ServerState,
     session_id: SessionId,
     selection: &SessionModelSelection,
     first_kept_sequence: u64,
+    command_context: &mut RuntimeCommandContext<'_>,
     cancel_state: &TurnCancelState,
 ) -> Result<CompactionCompletion, CompactionError> {
     Box::pin(compact_session_context_with_policy(
@@ -725,7 +762,7 @@ pub async fn compact_session_context_before_sequence(
         session_id,
         selection,
         Some(first_kept_sequence),
-        None,
+        Some(command_context),
         cancel_state,
         None,
         CompactionPlanningPolicy::OverflowRecovery,
@@ -832,18 +869,15 @@ async fn compact_session_context_with_policy(
                 )
                 .await;
                 let recovery = match &result {
-                    Err(CompactionError::RecoveryRequired(
-                        CompactionRecoveryReason::PolicyChanged,
-                    )) => Some(auto_recovery::Supersession::PolicyChanged),
-                    Err(CompactionError::RecoveryRequired(
-                        CompactionRecoveryReason::StaleSelection,
-                    )) => Some(auto_recovery::Supersession::StaleSelection),
+                    Err(CompactionError::RecoveryRequired(reason)) => {
+                        auto_recovery::Supersession::of(*reason)
+                    }
                     _ => None,
                 };
                 if let Some(recovery) = recovery
                     && RESTART_KEY.try_with(|_| ()).is_err()
                 {
-                    let recovered = Box::pin(auto_recovery::recover_policy_change(
+                    let recovered = Box::pin(auto_recovery::supersede(
                         state,
                         session_id,
                         selection,
@@ -855,7 +889,10 @@ async fn compact_session_context_with_policy(
                         recovery,
                     ))
                     .await;
-                    if let Err(error) = &recovered {
+                    // A cancelled replacement already closed its own activation as cancelled.
+                    if let Err(error) = &recovered
+                        && !matches!(error, CompactionError::Cancelled)
+                    {
                         append_context_compaction_trace(
                             state, session_id, CompactionTraceKind::Finished,
                             "compaction_recovery_failed", 0, false,
@@ -986,6 +1023,14 @@ async fn compact_session_context_with_policy_execution(
     {
         return Err(CompactionError::RecoveryRequired(
             CompactionRecoveryReason::PolicyChanged,
+        ));
+    }
+    if local_checkpoint
+        .as_ref()
+        .is_some_and(checkpoint::LocalCheckpoint::cancelled_on_request)
+    {
+        return Err(CompactionError::RecoveryRequired(
+            CompactionRecoveryReason::CancelledOnRequest,
         ));
     }
     let plan = match local_checkpoint.as_ref() {
@@ -1157,7 +1202,8 @@ async fn compact_session_context_with_policy_execution(
         return Err(CompactionError::ProviderUnavailable);
     }
 
-    Box::pin(execute_compaction_plan(
+    let mut native_reservation = None;
+    let result = Box::pin(execute_compaction_plan(
         state,
         session_id,
         selection,
@@ -1172,8 +1218,44 @@ async fn compact_session_context_with_policy_execution(
         packing_policy,
         checkpoint_key,
         local_checkpoint,
+        &mut native_reservation,
     ))
-    .await
+    .await;
+    if matches!(result, Err(CompactionError::Cancelled))
+        && let Some(key) = native_reservation
+        && let Err(error) = state
+            .sessions
+            .append_compaction_checkpoint(session_id, &key, Some(NATIVE_CANCELLED.into()))
+            .await
+    {
+        tracing::warn!(%session_id, %error, "cancelled native compaction could not be recorded");
+    }
+    result
+}
+
+/// Payloads of a provider-native reservation. A crash leaves the first one; only a cancellation
+/// on request replaces it, and only then may a later compaction start a new native operation.
+const NATIVE_RESERVED: &str = "bcode.native-compaction.reserved.v1";
+const NATIVE_CANCELLED: &str = "bcode.native-compaction.cancelled.v1";
+
+/// Whether an earlier native operation may still have an outcome nobody knows.
+async fn native_operation_unresolved(
+    state: &ServerState,
+    session_id: SessionId,
+    key: &str,
+) -> Result<bool, CompactionError> {
+    let Some(event) = state
+        .sessions
+        .session_compaction_checkpoint(session_id, key)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let payload = bcode_session_models::CompactionSynthesisCheckpoint::from_event(&event)
+        .ok()
+        .flatten()
+        .and_then(|envelope| envelope.host_payload);
+    Ok(payload.as_deref() != Some(NATIVE_CANCELLED))
 }
 
 /// Execution and atomic publication follow planning on the same task and command ownership.
@@ -1182,7 +1264,7 @@ async fn execute_compaction_plan(
     state: &ServerState,
     session_id: SessionId,
     selection: &SessionModelSelection,
-    command_context: Option<&mut RuntimeCommandContext<'_>>,
+    mut command_context: Option<&mut RuntimeCommandContext<'_>>,
     cancel_state: &TurnCancelState,
     history: Vec<bcode_session_models::SessionEvent>,
     transcript_history: Vec<bcode_session_models::SessionEvent>,
@@ -1193,6 +1275,7 @@ async fn execute_compaction_plan(
     packing_policy: String,
     checkpoint_key: String,
     mut local_checkpoint: Option<checkpoint::LocalCheckpoint>,
+    native_reservation: &mut Option<String>,
 ) -> Result<CompactionCompletion, CompactionError> {
     let xray = super::xray_context::current(session_id);
     if let Some(context) = &xray {
@@ -1218,7 +1301,9 @@ async fn execute_compaction_plan(
             session_id,
             selection,
             &native_compaction_history(&transcript_history, &plan.compactable_prefix),
+            command_context.as_deref_mut(),
             cancel_state,
+            native_reservation,
         )
         .await?
     };
@@ -1265,8 +1350,16 @@ async fn execute_compaction_plan(
                 .as_mut()
                 .map(|checkpoint| (checkpoint, checkpoint_key.as_str())),
         ))
-        .await?;
-        let summary = summary.trim().to_string();
+        .await;
+        if matches!(summary, Err(CompactionError::Cancelled))
+            && let Some(checkpoint) = &mut local_checkpoint
+            && let Err(error) = checkpoint
+                .record_cancellation(state, session_id, &checkpoint_key)
+                .await
+        {
+            tracing::warn!(%session_id, %error, "cancelled compaction could not be recorded");
+        }
+        let summary = summary?.trim().to_string();
         if summary.is_empty() {
             return Err(CompactionError::Provider(
                 "provider returned an empty compaction summary".to_string(),
@@ -1651,7 +1744,9 @@ pub async fn compact_context_with_selected_backend(
     session_id: SessionId,
     selection: &SessionModelSelection,
     history: &[bcode_session_models::SessionEvent],
+    mut command_context: Option<&mut RuntimeCommandContext<'_>>,
     cancel_state: &TurnCancelState,
+    reservation: &mut Option<String>,
 ) -> Result<Option<bcode_session_models::ProviderContextSnapshot>, CompactionError> {
     if cancel_state.is_cancelled() {
         return Err(CompactionError::Cancelled);
@@ -1706,17 +1801,24 @@ pub async fn compact_context_with_selected_backend(
         tools: Vec::new(),
     };
     // Before the reservation below: an account that cannot be materialized sends nothing.
-    crate::provider_accounts::materialize_for_session(
+    while_serving_commands(
         state,
         session_id,
-        Some(provider_plugin_id),
-        &request.model_id,
-        &mut request.provider_context,
+        command_context.as_deref_mut(),
+        cancel_state,
+        Box::pin(crate::provider_accounts::materialize_for_session(
+            state,
+            session_id,
+            Some(provider_plugin_id),
+            &request.model_id,
+            &mut request.provider_context,
+        )),
     )
-    .await
+    .await?
     .map_err(CompactionError::Provider)?;
     // Native provider operations have no replay contract. A durable reservation fences
-    // ambiguous cancellation/crash outcomes rather than silently dispatching them again.
+    // ambiguous crash outcomes rather than silently dispatching them again. A cancellation on
+    // request is recorded by the caller through `reservation` and does not fence later work.
     let native_key = format!(
         "{}:native",
         checkpoint::operation_key(
@@ -1726,12 +1828,7 @@ pub async fn compact_context_with_selected_backend(
             CompactionPlanningPolicy::OverflowRecovery
         )?
     );
-    if state
-        .sessions
-        .session_compaction_checkpoint(session_id, &native_key)
-        .await?
-        .is_some()
-    {
+    if native_operation_unresolved(state, session_id, &native_key).await? {
         // Auto can safely continue portable local synthesis without replaying an opaque
         // native operation. Explicit native mode fails closed and reports the remedy.
         if matches!(compaction.backend, bcode_config::CompactionBackend::Auto) {
@@ -1741,18 +1838,15 @@ pub async fn compact_context_with_selected_backend(
             return Ok(None);
         }
         return Err(CompactionError::Provider(
-            "prior native compaction outcome is unresolved; select local compaction to proceed without replaying it".into(),
+            "prior native compaction outcome is unresolved; set the compaction backend to local and run /compact to proceed without replaying it".into(),
         ));
     }
     compaction_recovery::transition(state, session_id, compaction_recovery::Phase::Native).await?;
     state
         .sessions
-        .append_compaction_checkpoint(
-            session_id,
-            &native_key,
-            Some("bcode.native-compaction.reserved.v1".into()),
-        )
+        .append_compaction_checkpoint(session_id, &native_key, Some(NATIVE_RESERVED.into()))
         .await?;
+    *reservation = Some(native_key);
     if cancel_state.is_cancelled() {
         return Err(CompactionError::Cancelled);
     }
@@ -1768,10 +1862,22 @@ pub async fn compact_context_with_selected_backend(
             false,
         );
     }
-    let response = tokio::select! {
-        () = cancel_state.cancelled() => return Err(CompactionError::Cancelled),
-        response = crate::invoke_model_provider::<bcode_model::contract::client::CompactContextEndpoint>(state, Some(provider_plugin_id.to_owned()), bcode_model::contract::client::CompactContextRequest { request: request.clone() }) => response,
-    };
+    let response = while_serving_commands(
+        state,
+        session_id,
+        command_context,
+        cancel_state,
+        Box::pin(crate::invoke_model_provider::<
+            bcode_model::contract::client::CompactContextEndpoint,
+        >(
+            state,
+            Some(provider_plugin_id.to_owned()),
+            bcode_model::contract::client::CompactContextRequest {
+                request: request.clone(),
+            },
+        )),
+    )
+    .await?;
     if let Some(context) = &xray {
         context.emit(
             "context",
@@ -1786,6 +1892,10 @@ pub async fn compact_context_with_selected_backend(
     }
     if cancel_state.is_cancelled() {
         return Err(CompactionError::Cancelled);
+    }
+    if response.is_err() {
+        // The provider answered: this is a failure, and a later cancellation does not undo it.
+        *reservation = None;
     }
     match response {
         Ok(response)
@@ -2080,7 +2190,8 @@ pub async fn maybe_auto_compact_session_context(
     let mut provider_recovery = None;
     if let Some(blocked) = retained
         .as_ref()
-        .filter(|checkpoint| checkpoint.admission_blocked())
+        // A turn after a cancelled one replaces the operation when it needs the compaction.
+        .filter(|checkpoint| checkpoint.admission_blocked() && !checkpoint.cancelled_on_request())
     {
         // The owning failure remains canonical. Do not emit another Started/Finished pair or
         // spend another request for an unchanged blocked operation on each tool round. Only a
@@ -3887,10 +3998,6 @@ async fn prepare_synthesis_request(
     }
 
     let attempt = compaction_request_attempt(selection, transcript, &request, &turn_id, target);
-    record_pending_request_usage(state, session_id, &attempt)
-        .await
-        .map_err(CompactionError::Provider)?;
-
     Ok((request, attempt))
 }
 
@@ -3968,6 +4075,28 @@ async fn dispatch_synthesis_request_inner(
         cancel_state,
     ))
     .await
+}
+
+/// Await `work` of a compaction while serving the owning session's cancel and steering commands.
+/// Cancellation drops `work`.
+async fn while_serving_commands<T: Send>(
+    state: &ServerState,
+    session_id: SessionId,
+    command_context: Option<&mut RuntimeCommandContext<'_>>,
+    cancel_state: &TurnCancelState,
+    work: ProviderCallFuture<'_, T>,
+) -> Result<T, CompactionError> {
+    if let Some(context) = command_context {
+        match wait_for_provider_call(state, session_id, context, cancel_state, work).await {
+            ProviderCallWait::Completed(result) => Ok(result),
+            ProviderCallWait::Cancelled => Err(CompactionError::Cancelled),
+        }
+    } else {
+        tokio::select! {
+            () = cancel_state.cancelled() => Err(CompactionError::Cancelled),
+            result = work => Ok(result),
+        }
+    }
 }
 
 pub fn build_compaction_request(

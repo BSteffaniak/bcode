@@ -397,7 +397,8 @@ struct FakeProviderState {
     tool_rounds_by_turn: BTreeMap<String, u64>,
     /// Turns whose `run_turn` call is still streaming, so instance shutdown can cancel them.
     turns: BTreeMap<u64, FakeTurn>,
-    overflow_emitted: bool,
+    /// Values of `fake_context_overflow_once` that already overflowed.
+    overflow_emitted: BTreeSet<String>,
     max_tokens_by_turn: BTreeSet<String>,
 }
 
@@ -852,15 +853,13 @@ impl FakeProviderPlugin {
         };
         turn.push(ProviderTurnEvent::TurnStarted);
         emit_fake_managed_compaction(request, &turn);
+        // Once for each distinct value, so a test can make a later turn overflow again.
         let emit_overflow = request
             .provider_context
             .settings
             .get("fake_context_overflow_once")
-            .is_some_and(|value| value == "true")
-            && !state.overflow_emitted;
-        if emit_overflow {
-            state.overflow_emitted = true;
-        }
+            .filter(|value| *value != "false")
+            .is_some_and(|value| state.overflow_emitted.insert(value.clone()));
         let max_tokens_key = request.session_id.to_string();
         let emit_max_tokens = (request
             .provider_context

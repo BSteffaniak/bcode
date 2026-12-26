@@ -1,11 +1,13 @@
-//! Bounded replacement of a settled incompatible or provider-failed operation, under the
-//! current compaction owner.
+//! Bounded replacement of a settled incompatible, provider-failed or cancelled operation, under
+//! the current compaction owner.
 use super::{
     COMPACTION_TRACE_OWNER, CompactionCompletion, CompactionError, CompactionPlanningPolicy,
     CompactionProgressRequirement, CompactionRecoveryReason, CompactionTraceKind,
     RuntimeCommandContext, ServerState, SessionEventKind, SessionId, SessionModelSelection,
-    TurnCancelState, append_context_compaction_trace, checkpoint, compaction_trace_owner,
-    prepare_compaction_recovery_with_policy, restart_session_context_with_policy,
+    TurnCancelState, append_context_compaction_trace, checkpoint,
+    compact_session_context_with_policy, compaction_trace_owner,
+    prepare_compaction_recovery_with_policy, resolved_operation,
+    restart_session_context_with_policy,
 };
 use std::{collections::BTreeSet, sync::Mutex};
 
@@ -222,10 +224,36 @@ pub(super) enum Supersession {
     /// Its frozen prefix cannot reclaim what the current context needs; a fresh selection
     /// covers more history.
     StaleSelection,
+    /// Its turn was cancelled on request, and a later turn needs the compaction.
+    CancelledOnRequest,
+}
+
+impl Supersession {
+    pub(super) const fn of(reason: CompactionRecoveryReason) -> Option<Self> {
+        match reason {
+            CompactionRecoveryReason::PolicyChanged => Some(Self::PolicyChanged),
+            CompactionRecoveryReason::StaleSelection => Some(Self::StaleSelection),
+            CompactionRecoveryReason::CancelledOnRequest => Some(Self::CancelledOnRequest),
+            CompactionRecoveryReason::InvalidCheckpoint
+            | CompactionRecoveryReason::ConsolidationUnresolved => None,
+        }
+    }
+
+    const fn unavailable(self) -> CompactionError {
+        match self {
+            Self::PolicyChanged => {
+                CompactionError::RecoveryRequired(CompactionRecoveryReason::PolicyChanged)
+            }
+            Self::StaleSelection => {
+                CompactionError::RecoveryRequired(CompactionRecoveryReason::StaleSelection)
+            }
+            Self::CancelledOnRequest => CompactionError::OperationBlocked,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn recover_policy_change(
+pub(super) async fn supersede(
     state: &ServerState,
     session_id: SessionId,
     selection: &SessionModelSelection,
@@ -236,14 +264,6 @@ pub(super) async fn recover_policy_change(
     planning: CompactionPlanningPolicy,
     reason: Supersession,
 ) -> Result<CompactionCompletion, CompactionError> {
-    let fresh_selection = reason == Supersession::StaleSelection;
-    let unavailable = || {
-        CompactionError::RecoveryRequired(if fresh_selection {
-            CompactionRecoveryReason::StaleSelection
-        } else {
-            CompactionRecoveryReason::PolicyChanged
-        })
-    };
     if cancel.is_cancelled() {
         return Err(CompactionError::Cancelled);
     }
@@ -256,11 +276,30 @@ pub(super) async fn recover_policy_change(
             turn.kind == super::RuntimeOperationKind::ManualCompaction
                 && !turn.cancel_state.is_cancelled()
         });
+    // A cancellation on request is a known end, so the turn that follows it may do the same.
+    let cancelled = reason == Supersession::CancelledOnRequest;
+    let abandon = cancelled || manual;
+    let (key, _, supersessions) =
+        resolved_operation(state, session_id, selection, planning).await?;
+    if cancelled && supersessions >= checkpoint::MAX_SUPERSESSIONS {
+        return Box::pin(retire_cancelled(
+            state,
+            session_id,
+            selection,
+            commands,
+            cancel,
+            first_kept_sequence,
+            progress,
+            planning,
+            &key,
+        ))
+        .await;
+    }
     let preparation = prepare_compaction_recovery_with_policy(
         state,
         selection,
         &bcode_session_models::SessionCompactionRecoveryDiscoveryRequest {
-            version: if manual { 2 } else { 1 },
+            version: if abandon { 2 } else { 1 },
             session_id,
             operation_id: uuid::Uuid::new_v4(),
             budget: RECOVERY_BUDGET,
@@ -268,14 +307,45 @@ pub(super) async fn recover_policy_change(
         planning,
     )
     .await?;
-    let request = preparation.restart.ok_or_else(|| {
-        preparation
-            .blocker
-            .map_or_else(unavailable, CompactionError::RecoveryBlocked)
-    })?;
+    let request = match preparation.restart {
+        Some(request) => request,
+        // The recent history cannot prove the whole operation, for example because another
+        // operation ran in between. The checkpoint itself records the cancellation.
+        None if cancelled => {
+            return Box::pin(retire_cancelled(
+                state,
+                session_id,
+                selection,
+                commands,
+                cancel,
+                first_kept_sequence,
+                progress,
+                planning,
+                &key,
+            ))
+            .await;
+        }
+        None => {
+            return Err(preparation
+                .blocker
+                .map_or_else(|| reason.unavailable(), CompactionError::RecoveryBlocked));
+        }
+    };
     let checkpoint = checkpoint::load_archived_checkpoint(state, &request).await?;
-    if !fresh_selection && !checkpoint.is_original_operation() && !checkpoint.needs_upgrade() {
-        return Err(unavailable());
+    if cancelled && !checkpoint.cancelled_on_request() {
+        return Err(reason.unavailable());
+    }
+    // Keep accepted work of a replaced operation, unless a larger selection serves better.
+    let fresh_selection = match reason {
+        Supersession::StaleSelection => true,
+        Supersession::PolicyChanged => false,
+        Supersession::CancelledOnRequest => checkpoint.next_chunk == 0 || progress.is_some(),
+    };
+    if reason == Supersession::PolicyChanged
+        && !checkpoint.is_original_operation()
+        && !checkpoint.needs_upgrade()
+    {
+        return Err(reason.unavailable());
     }
     // The existing compare-and-supersede transaction preserves original bytes and counters,
     // verifies terminal request evidence, and binds the distinct replacement allowance.
@@ -289,6 +359,39 @@ pub(super) async fn recover_policy_change(
         first_kept_sequence,
         progress,
         fresh_selection,
+    ))
+    .await
+}
+
+/// Retire a cancelled operation and start a fresh one under the same key.
+///
+/// The old checkpoints and the usage of its requests stay in canonical history. Accepted partial
+/// work is not carried over, because no complete proof binds it to the fresh operation.
+#[allow(clippy::too_many_arguments)]
+async fn retire_cancelled(
+    state: &ServerState,
+    session_id: SessionId,
+    selection: &SessionModelSelection,
+    commands: Option<&mut RuntimeCommandContext<'_>>,
+    cancel: &TurnCancelState,
+    first_kept_sequence: Option<u64>,
+    progress: Option<CompactionProgressRequirement>,
+    planning: CompactionPlanningPolicy,
+    key: &str,
+) -> Result<CompactionCompletion, CompactionError> {
+    state
+        .sessions
+        .append_compaction_checkpoint(session_id, key, None)
+        .await?;
+    Box::pin(compact_session_context_with_policy(
+        state,
+        session_id,
+        selection,
+        first_kept_sequence,
+        commands,
+        cancel,
+        progress,
+        planning,
     ))
     .await
 }

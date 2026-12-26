@@ -254,8 +254,10 @@ separate requirement for synthesis resume. A cursor or reserved request alone is
 chunk was accepted, and decode integrity does not establish semantic retention or execution authority.
 
 Each provider attempt reserves and saves a slot before dispatch, including repairs and ambiguous
-interrupted attempts. Accepted chunks are skipped on resume; reservations are not refunded.
-The two-attempt-per-chunk limit survives cancellation/restart. The source bounds remain: 32 base chunks, 2,000-byte fragments and legacy 16,000 input bound.
+interrupted attempts. Accepted chunks are skipped on resume; reservations are not refunded, except
+for a request that was never sent because its turn was cancelled first, for example during the
+credential lookup or the wait before a retry.
+The two-attempt-per-chunk limit of an operation survives restart. The source bounds remain: 32 base chunks, 2,000-byte fragments and legacy 16,000 input bound.
 Current carry uses the frozen capacity policy and independent byte guards described above; the
 6,000-character limit applies only to the legacy compatibility validator. These are not interchangeable token units. The implementation does **not** provide the
 previously proposed six independent reservation/creation/acceptance APIs, nor a general durable
@@ -276,6 +278,33 @@ Without authoritative final evidence the reservation remains consumed and recove
 unsettled-request blocker. Setup, synthesis, and publication execute as separate awaited stages
 on the owning task; task-local recovery authority and publication fencing are not transferred to
 detached work.
+
+### Cancelled and blocked operations
+
+A cancellation that somebody requested is a known end, not an uncertain failure. The checkpoint
+records it apart from a crash or a lost connection. The next admitted turn that needs the
+compaction replaces the cancelled operation the way manual compaction does: version-2 abandonment
+keeps the old checkpoint, its spent requests and accepted chunks, and gives the replacement its own
+bounded allowance. When recent history cannot prove the whole operation (another operation ran in
+between, or it is too long ago), or the chain already holds eight supersessions, the cancelled
+operation is retired and a fresh one starts under the same key, without its accepted chunks. A
+replacement has a deadline. When it is cancelled while no request is outstanding, it can go on until
+then, and after the deadline it counts as cancelled and is replaced in the same way. The
+old checkpoints stay in canonical history either way. An older build rejects a checkpoint that
+records a cancellation as incompatible rather than resuming it.
+
+Every other block stays: a request without a known outcome after a crash or a lost connection, a
+spent allowance, an unresolved consolidation. When it stops a compaction after a context overflow or
+an output limit, the error names `/compact` as the way out. That is an operation of its own, and the
+marker it publishes moves the session past the blocked one. A blocked proactive operation shares its
+key with `/compact`, which therefore does not replace it: its notice names the explicit recovery
+commands, which can abandon an unresolved request.
+
+A provider-native operation has one reservation, written before the call. A requested cancellation
+marks it as cancelled, also when the turn is cancelled after the native answer but before the
+marker is published, and a later compaction starts a new native operation. A reservation that a
+crash or a failure left stays unresolved: `auto` continues with local synthesis, and
+`provider-native` fails until the backend is set to `local` and `/compact` is run.
 
 ## Protected automatic compaction recovery
 

@@ -1,7 +1,8 @@
 //! Bounded provider retries for one frozen local compaction operation.
 //!
 //! Reservations are never refunded. Only an observed normalized pre-output provider error can
-//! authorize a retry; transport loss, cancellation and process loss leave a blocked reservation.
+//! authorize a retry; transport loss and process loss leave a blocked reservation. A requested
+//! cancellation is recorded as such: it stays charged, and a later turn replaces the operation.
 use super::*;
 
 const MAX_EXTRA_REQUESTS: u32 = 8;
@@ -30,6 +31,8 @@ enum Outcome {
     Returned,
     ProviderFailed,
     Blocked,
+    /// Somebody cancelled the owning turn while its request ran or before a retry was sent.
+    Cancelled,
 }
 
 impl RequestState {
@@ -71,8 +74,21 @@ impl RequestState {
     pub(super) const fn blocked(&self) -> bool {
         matches!(
             self.outcome,
-            Outcome::Pending | Outcome::ProviderFailed | Outcome::Blocked
+            Outcome::Pending | Outcome::ProviderFailed | Outcome::Blocked | Outcome::Cancelled
         )
+    }
+
+    /// The operation stopped because its turn was cancelled on request, not because a request
+    /// has an uncertain outcome that nobody asked for.
+    pub(super) const fn cancelled(&self) -> bool {
+        matches!(self.outcome, Outcome::Cancelled)
+    }
+
+    /// A cancelled wait for a retry leaves only the settled failure before it.
+    pub(super) fn cancel_retry(&mut self) {
+        if self.outcome == Outcome::ProviderFailed {
+            self.outcome = Outcome::Cancelled;
+        }
     }
 
     pub(super) const fn failures(&self) -> &BTreeSet<String> {
@@ -97,6 +113,13 @@ impl RequestState {
         self.request_id = Some(request_id.to_owned());
         self.settled_failures.insert(request_id.to_owned());
         self.outcome = Outcome::ProviderFailed;
+    }
+
+    /// Test fixture: `request_id` was sent and its turn then cancelled on request.
+    #[cfg(test)]
+    pub(super) fn record_cancelled_request(&mut self, request_id: &str) {
+        self.request_id = Some(request_id.to_owned());
+        self.outcome = Outcome::Cancelled;
     }
 
     /// Test fixture: leave `request_id` dispatched without an observed outcome.
@@ -166,21 +189,36 @@ async fn collect_inner(
         .await?;
         // Resolve account credentials before the request is reserved: a failure here sends
         // nothing, so it must not leave the operation blocked as if a request were spent.
-        crate::provider_accounts::materialize_for_session(
+        let materialized = while_serving_commands(
             state,
             session_id,
-            selection.provider_plugin_id.as_deref(),
-            &request.model_id,
-            &mut request.provider_context,
+            commands.as_deref_mut(),
+            cancel,
+            Box::pin(crate::provider_accounts::materialize_for_session(
+                state,
+                session_id,
+                selection.provider_plugin_id.as_deref(),
+                &request.model_id,
+                &mut request.provider_context,
+            )),
         )
-        .await
-        .map_err(CompactionError::Provider)?;
-        if let Some((checkpoint, key)) = checkpoint.as_mut()
-            && let Some(lifecycle) = checkpoint.request_state.as_mut()
-        {
-            lifecycle.request_id = Some(attempt.identity.request_id.clone());
-            lifecycle.outcome = Outcome::Pending;
-            checkpoint.save(state, session_id, key).await?;
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(CompactionError::Cancelled);
+        }
+        // From here the reservation is spent. A cancellation above releases it, so it must not
+        // leave usage evidence of a request that was never sent.
+        record_pending_request_usage(state, session_id, &attempt)
+            .await
+            .map_err(CompactionError::Provider)?;
+        materialized.map_err(CompactionError::Provider)?;
+        if let Some((checkpoint, key)) = checkpoint.as_mut() {
+            checkpoint.dispatching();
+            if let Some(lifecycle) = checkpoint.request_state.as_mut() {
+                lifecycle.request_id = Some(attempt.identity.request_id.clone());
+                lifecycle.outcome = Outcome::Pending;
+                checkpoint.save(state, session_id, key).await?;
+            }
         }
         diagnostics::contract(contract);
         diagnostics::request(&attempt.identity.request_id);
@@ -218,6 +256,7 @@ async fn collect_inner(
             lifecycle.outcome = match &result {
                 Ok(_) => Outcome::Returned,
                 Err(CompactionError::ProviderFailure(_)) => Outcome::ProviderFailed,
+                Err(CompactionError::Cancelled) => Outcome::Cancelled,
                 _ => Outcome::Blocked,
             };
             checkpoint.save(state, session_id, key).await?;
@@ -319,6 +358,7 @@ async fn collect_inner(
         {
             return result;
         }
+        checkpoint.begin_reservation()?;
         let lifecycle = checkpoint
             .request_state
             .as_mut()
@@ -346,26 +386,14 @@ async fn collect_inner(
             )),
         )
         .await;
-        if let Some(context) = commands.as_deref_mut() {
-            let wait = wait_for_provider_call(
-                state,
-                session_id,
-                context,
-                cancel,
-                Box::pin(async {
-                    tokio::time::sleep(delay).await;
-                }),
-            )
-            .await;
-            if matches!(wait, ProviderCallWait::Cancelled) {
-                return Err(CompactionError::Cancelled);
-            }
-        } else {
-            tokio::select! {
-                () = cancel.cancelled() => return Err(CompactionError::Cancelled),
-                () = tokio::time::sleep(delay) => {}
-            }
-        }
+        while_serving_commands(
+            state,
+            session_id,
+            commands.as_deref_mut(),
+            cancel,
+            Box::pin(tokio::time::sleep(delay)),
+        )
+        .await?;
     }
 }
 
