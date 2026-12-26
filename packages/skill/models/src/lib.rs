@@ -403,7 +403,7 @@ pub enum SkillToolDecision {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillToolDecisionScope {
-    /// Applies across Bcode state.
+    /// Applies only to lookups with this scope, not to those for a workspace.
     Global,
     /// Applies only for the identified workspace.
     Workspace { workspace_id: String },
