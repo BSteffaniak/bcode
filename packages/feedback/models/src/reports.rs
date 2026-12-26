@@ -3,8 +3,8 @@
 //!
 //! A report is saved as received before anything decides what it is, so nothing is lost. It
 //! then becomes an occurrence of an existing item, a new item, or waits for the intake agent to
-//! decide. Items keep one occurrence per session; repeats in that session raise its repeat
-//! count.
+//! decide; a cap on new items can hold it for later. Items keep one occurrence per session;
+//! repeats in that session raise its repeat count. A merge can bring a second one.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -17,8 +17,8 @@ use crate::{
     validate_app_id, validate_batch, validate_note, validate_reference,
 };
 
-/// Version of the fingerprint vocabulary ([`FingerprintKind`]). Stored fingerprints of another
-/// version are compared only by text, never reinterpreted.
+/// Version of the fingerprint vocabulary ([`FingerprintKind`]). Stored fingerprints do not
+/// record it; the store ignores one that this build cannot parse.
 pub const FINGERPRINT_VOCABULARY_VERSION: u32 = 1;
 /// Maximum UTF-8 bytes of a fingerprint, such as `tool_unavailable:page_create`.
 pub const MAX_FINGERPRINT_BYTES: usize = 200;
@@ -46,12 +46,12 @@ pub const MAX_NEW_PER_SESSION_CONFIG_KEY: &str = "max_new_per_session";
 /// Plugin configuration key: new items agent and detector reports may create per day.
 pub const MAX_NEW_PER_DAY_CONFIG_KEY: &str = "max_new_per_day";
 /// Plugin configuration key: score, in thousandths, at or above which a report attaches without
-/// the intake agent.
+/// the intake agent, given supporting evidence and none against.
 pub const ATTACH_THRESHOLD_CONFIG_KEY: &str = "attach_threshold";
 /// Plugin configuration key: score, in thousandths, below which a report is new without the
 /// intake agent.
 pub const REVIEW_THRESHOLD_CONFIG_KEY: &str = "review_threshold";
-/// Plugin configuration key: thousandths of automatic decisions the intake agent spot-checks.
+/// Plugin configuration key: thousandths of automatic attaches the intake agent spot-checks.
 pub const AUDIT_SAMPLE_CONFIG_KEY: &str = "audit_sample";
 
 /// Who filed an item or a report.
@@ -128,7 +128,8 @@ impl Reporter {
     ///
     /// # Errors
     /// [`FeedbackValidationError::InvalidReference`] for a malformed session id, or
-    /// [`FeedbackValidationError::InvalidReporter`] for an oversized model, profile or version.
+    /// [`FeedbackValidationError::InvalidReporter`] for a model, profile or version that is
+    /// blank, oversized or has control characters.
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         if let Some(session) = &self.session_id {
             validate_reference(session)?;
@@ -355,8 +356,10 @@ impl AgentReport {
     /// # Errors
     /// * [`FeedbackValidationError::InvalidAppId`] for a malformed app id.
     /// * [`FeedbackValidationError::InvalidTitle`] for an empty, oversized or multi-line title.
-    /// * [`FeedbackValidationError::InvalidNote`] for an empty or oversized field.
-    /// * [`FeedbackValidationError::InvalidFingerprint`] for an oversized or multi-line hint.
+    /// * [`FeedbackValidationError::InvalidNote`] for an empty or oversized field, or a
+    ///   multi-line area.
+    /// * [`FeedbackValidationError::InvalidFingerprint`] for a hint that is blank, oversized or
+    ///   has control characters.
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         validate_app_id(&self.app)?;
         validate_title(&self.title)?;
@@ -434,7 +437,7 @@ impl ReportFeedbackRequest {
 pub enum Matcher {
     /// The report that created the item.
     Origin,
-    /// Equal canonical fingerprints.
+    /// Equal canonical fingerprints, or an earlier report of the same shape from this session.
     Fingerprint,
     /// A fingerprint and entities learned from an earlier decision.
     Alias,
@@ -586,7 +589,8 @@ impl ReportState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecidedBy {
-    /// The deterministic filter, without a model.
+    /// The deterministic filter, without a model. Also recorded when a report the intake agent
+    /// never decided is filed as new.
     Filter,
     /// The intake agent.
     Llm,
@@ -670,7 +674,7 @@ pub struct ReportQuery {
     /// Reports from this session only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Maximum reports returned.
+    /// Maximum reports returned, from 1 to [`crate::MAX_DISPATCH_BATCH`].
     pub limit: usize,
 }
 
@@ -806,8 +810,8 @@ pub struct AdjudicationCase {
     pub report: StoredReport,
     /// The shortlisted items, best first.
     pub candidates: Vec<AdjudicationCandidate>,
-    /// A spot-check of a decision the filter already made; the decision stands unless the
-    /// intake agent's verdict differs.
+    /// A spot-check of a decision the filter already made; the decision stands whatever the
+    /// intake agent's verdict, which is only recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audit: bool,
 }
@@ -896,11 +900,12 @@ pub struct AdjudicationFailedRequest {
     pub holder: String,
     /// What went wrong.
     pub reason: String,
-    /// Retry after a delay; otherwise its reports are filed as new items.
+    /// Retry after a delay; otherwise its undecided reports are filed as new items, subject to
+    /// the caps, and its audits are dropped.
     pub retry: bool,
 }
 
-/// An admitted intake turn with reports it has not decided yet.
+/// An admitted intake turn whose end has not been recorded yet; its reports may all be decided.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartedAdjudication {
     /// The batch.
@@ -918,7 +923,8 @@ pub struct AdjudicationTurnEndedRequest {
     pub key: String,
     /// The turn that ended.
     pub turn_id: String,
-    /// How it ended.
+    /// How it ended. For a batch, undecided reports are delivered again after a failed or
+    /// finished turn, up to [`crate::MAX_TRIAGE_GENERATIONS`] generations.
     pub ending: IntakeTurnEnding,
     /// Tokens the turn used, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -965,7 +971,7 @@ pub struct FeedbackStats {
     pub llm_attached: u64,
     /// Settled directly by a person or an agent.
     pub manual: u64,
-    /// Waiting for the intake agent.
+    /// Waiting for the intake agent, or saved and not yet settled.
     pub pending: u64,
     /// Held by a cap on new items.
     pub held: u64,
@@ -994,11 +1000,12 @@ pub struct ReportPolicy {
     pub max_new_per_session: u32,
     /// New items agent and detector reports may create per day, across sessions.
     pub max_new_per_day: u32,
-    /// Score, in thousandths, at or above which a report attaches without the intake agent.
+    /// Score, in thousandths, at or above which a report attaches without the intake agent,
+    /// given supporting evidence and none against.
     pub attach_threshold: u16,
     /// Score, in thousandths, below which a report is new without the intake agent.
     pub review_threshold: u16,
-    /// Thousandths of filter decisions the intake agent spot-checks; 0 turns audits off.
+    /// Thousandths of filter attaches the intake agent spot-checks; 0 turns audits off.
     pub audit_sample: u16,
 }
 
@@ -1015,7 +1022,7 @@ impl Default for ReportPolicy {
 }
 
 impl ReportPolicy {
-    /// Check that thresholds are ordered and in range.
+    /// Check that thresholds are ordered and in range, and the audit sample is in range.
     ///
     /// # Errors
     /// [`FeedbackValidationError::InvalidPolicy`] when they are not.

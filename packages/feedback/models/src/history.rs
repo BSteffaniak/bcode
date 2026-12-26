@@ -16,7 +16,8 @@ use crate::{
     validate_facets, validate_label, validate_note,
 };
 
-/// Most events one item keeps; changes beyond it are refused.
+/// History size at which edits, notes, answers, field or facet updates and attachment removals
+/// are refused. Other changes are still recorded, so a history can grow past it.
 pub const MAX_EVENTS: usize = 1_000;
 
 /// One change to an item, with who made it and when.
@@ -155,7 +156,7 @@ pub enum FeedbackChange {
     Decided {
         /// The report.
         report: ReportId,
-        /// `attach`, `new` or `related`.
+        /// `attach`, `new` or `related`; for a spot-check, `audit_agree` or `audit_disagree`.
         decision: String,
         /// The agent's reasoning.
         reasoning: String,
@@ -316,7 +317,7 @@ impl TriageOverrides {
     }
 
     /// The triage a person sees: `triage` with every set field replaced. Without triage, the
-    /// fields alone when a title is set.
+    /// set fields alone, with an empty title if none is set; `None` when no field is set either.
     #[must_use]
     pub fn apply(&self, triage: Option<&Triage>) -> Option<Triage> {
         let mut effective = match (triage, &self.title) {
@@ -382,7 +383,8 @@ pub struct EditFeedbackRequest {
     pub id: FeedbackId,
     /// The new text.
     pub text: String,
-    /// Triage again: `None` re-triages an item that was triaged or is being triaged.
+    /// Triage again: `None` re-triages an item that was triaged, or whose triage was asked for
+    /// and not skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retriage: Option<bool>,
 }
@@ -490,7 +492,7 @@ impl UpdateFeedbackRequest {
         }
     }
 
-    /// Whether the request changes nothing.
+    /// Whether the request changes no field, tag or facet; [`Self::retriage`] is not considered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.set.is_empty()

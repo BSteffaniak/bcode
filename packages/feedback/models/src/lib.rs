@@ -5,7 +5,8 @@
 //! Portable feedback records and the `feedback/v1` service contract.
 //!
 //! A feedback item is something a person said about an application, recorded with the
-//! application's own key/value facets. Items are triaged by an agent (title, category,
+//! application's own key/value facets, or a problem filed from an agent's or detector's report
+//! ([`AgentReport`]). Items are triaged by an agent (title, category,
 //! severity, tags, open questions), linked to related items, and resolved. An agent may
 //! resolve an item, but only a person verifies it: [`FeedbackStatus::AgentResolved`] and
 //! [`FeedbackStatus::Verified`] are distinct states.
@@ -90,7 +91,7 @@ pub const MAX_COMMITS: usize = 16;
 pub const MAX_REFERENCE_BYTES: usize = 128;
 /// Maximum items in one listed page.
 pub const MAX_PAGE_LIMIT: usize = 100;
-/// Value shown to models in place of a sensitive facet value.
+/// Value shown to models in place of a sensitive facet value or attachment path.
 pub const REDACTED_VALUE: &str = "[sensitive]";
 /// Maximum attachments on one item.
 pub const MAX_ATTACHMENTS: usize = 16;
@@ -104,7 +105,7 @@ pub const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
 pub const MAX_HOLDER_BYTES: usize = 128;
 /// Longest dispatch lease, in milliseconds.
 pub const MAX_LEASE_MS: u64 = 10 * 60 * 1000;
-/// Maximum leases or started items returned by one call.
+/// Maximum leases, started items, stored reports or notices returned by one call.
 pub const MAX_DISPATCH_BATCH: usize = 64;
 /// Maximum UTF-8 bytes of an application's own triage instructions.
 pub const MAX_APP_INSTRUCTIONS_BYTES: usize = 4 * 1024;
@@ -135,7 +136,8 @@ pub enum FeedbackValidationError {
     /// A triage title is empty, too long, or spans lines.
     #[error("title must be 1-{MAX_TITLE_BYTES} bytes on one line")]
     InvalidTitle,
-    /// A summary or note is empty or longer than [`MAX_NOTE_BYTES`].
+    /// A summary, note, reason or other report text is blank or longer than [`MAX_NOTE_BYTES`],
+    /// or a report's area or a signal list is out of bounds.
     #[error("summaries and notes must be 1-{MAX_NOTE_BYTES} bytes")]
     InvalidNote,
     /// A category or tag is empty, too long, or outside `[a-z0-9._-]`.
@@ -153,7 +155,8 @@ pub enum FeedbackValidationError {
     /// An item cannot link to itself.
     #[error("an item cannot link to itself")]
     SelfLink,
-    /// A page limit is zero or larger than [`MAX_PAGE_LIMIT`].
+    /// A page limit is zero or larger than [`MAX_PAGE_LIMIT`], or a batch limit is zero or larger
+    /// than [`MAX_DISPATCH_BATCH`] ([`MAX_ADJUDICATION_BATCH`] for report leases).
     #[error("page limit must be 1-{MAX_PAGE_LIMIT}")]
     InvalidLimit,
     /// An attachment name is empty, too long, or not a plain file name.
@@ -198,7 +201,7 @@ pub enum FeedbackValidationError {
     /// A related-items list is empty or longer than [`MAX_RELATED`].
     #[error("related decisions name 1-{MAX_RELATED} items")]
     InvalidRelated,
-    /// Report thresholds are out of order or range.
+    /// Report thresholds are out of order or range, or the audit sample is out of range.
     #[error("thresholds are thousandths with review_threshold <= attach_threshold <= 1000")]
     InvalidPolicy,
     /// The item's status is not known to this build, so it cannot be changed here.
@@ -289,7 +292,8 @@ pub enum Severity {
 /// Lifecycle of an item.
 ///
 /// Compatibility: statuses added by newer builds read as [`Self::Unrecognized`]. Such items
-/// stay listed and readable, keep their stored status, and cannot be changed by this build.
+/// stay listed and readable and keep their stored status: this build cannot change their status
+/// or merge them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedbackStatus {
@@ -341,7 +345,7 @@ impl FeedbackStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriageState {
-    /// Recorded but not yet triaged.
+    /// Not yet triaged, or queued to be triaged again.
     Pending,
     /// Title, category and the rest have been set.
     Triaged,
@@ -353,7 +357,7 @@ pub enum TriageState {
 pub enum Actor {
     /// The person giving feedback, through a CLI or application.
     User,
-    /// A model, through feedback tools.
+    /// A model, through feedback tools, or the store's automatic handling of reports.
     Agent,
 }
 
@@ -436,7 +440,9 @@ pub struct FeedbackItem {
     pub updated_at_ms: u64,
     /// Whether it has been triaged.
     pub triage_state: TriageState,
-    /// Agent interpretation; empty until triaged.
+    /// Agent interpretation, with the person's fields applied. Before the first triage it is
+    /// present only when the person set fields, or when a report filed the item (provisionally,
+    /// from the report's title and description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<Triage>,
     /// Lifecycle state.
@@ -671,7 +677,7 @@ pub struct FeedbackQuery {
     /// Exact application id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
-    /// Any of these statuses; all statuses when empty.
+    /// Any of these statuses; when empty, all but [`FeedbackStatus::Merged`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub statuses: BTreeSet<FeedbackStatus>,
     /// Triage state.
@@ -689,7 +695,8 @@ pub struct FeedbackQuery {
     /// Case-insensitive substring of the text, title or summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Continue after this id (exclusive), from a previous page's `next_before`.
+    /// Continue after this id (exclusive), from a previous page's `next_before`. Used only in
+    /// [`ListOrder::Newest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<FeedbackId>,
     /// Maximum items returned.
@@ -760,12 +767,13 @@ impl FeedbackQuery {
     }
 }
 
-/// One page of matching items, newest first.
+/// One page of matching items, in the query's [`ListOrder`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedbackPage {
     /// Matching items.
     pub items: Vec<FeedbackItem>,
-    /// Pass as [`FeedbackQuery::before`] to continue; absent when nothing older exists.
+    /// For newest order: pass as [`FeedbackQuery::before`] to continue; absent once the end was
+    /// reached. It may be present when no older item matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_before: Option<FeedbackId>,
     /// For orders other than newest: pass as [`FeedbackQuery::offset`] to continue.
@@ -989,7 +997,8 @@ impl ClaimIntakeSessionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriageIntent {
-    /// Queue the item for the intake agent; it is delivered until a turn triages it.
+    /// Queue the item for the intake agent; it is delivered until a turn triages it or delivery
+    /// is blocked.
     Requested {
         /// What the reporting application offers the intake agent, such as its own tools for
         /// capturing context around the feedback.
@@ -1057,7 +1066,8 @@ pub struct TriageDispatch {
     pub state: TriageDispatchState,
     /// Intake turn generation, from 1.
     pub generation: u32,
-    /// Failed delivery attempts since the request or the last admitted turn.
+    /// Failed delivery attempts since the request or the last admitted turn. When a turn ends
+    /// without triaging the item, it becomes the number of turns in the current triage round.
     pub attempts: u32,
     /// When triage was requested, in Unix milliseconds.
     pub requested_at_ms: u64,
@@ -1081,15 +1091,17 @@ pub struct TriageDispatch {
 }
 
 impl TriageDispatch {
-    /// Whether delivery is waiting on a retry after a failure.
+    /// Whether delivery is waiting on a retry, after a failed delivery or a turn that did not
+    /// triage the item.
     #[must_use]
     pub const fn is_retrying(&self) -> bool {
         matches!(self.state, TriageDispatchState::Queued) && self.attempts > 0
     }
 }
 
-/// Queue an untriaged item for triage. A blocked or skipped item is queued again; an item whose
-/// turn was admitted gets a new generation, so a new turn.
+/// Queue an item for triage, or for triage again if it was triaged. A blocked or skipped item is
+/// queued again. A request that was blocked, completed or had a turn admitted gets a new
+/// generation, so a new turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestTriageRequest {
     /// The item.
@@ -1302,7 +1314,7 @@ impl TriageTurnEndedRequest {
 /// Check an application's triage instructions: 1-[`MAX_APP_INSTRUCTIONS_BYTES`] bytes.
 ///
 /// # Errors
-/// [`FeedbackValidationError::InvalidInstructions`] when empty or oversized.
+/// [`FeedbackValidationError::InvalidInstructions`] when blank or oversized.
 pub fn validate_instructions(instructions: &str) -> Result<(), FeedbackValidationError> {
     if instructions.trim().is_empty() || instructions.len() > MAX_APP_INSTRUCTIONS_BYTES {
         Err(FeedbackValidationError::InvalidInstructions)
@@ -1324,7 +1336,8 @@ pub const fn validate_batch(limit: usize) -> Result<(), FeedbackValidationError>
 }
 
 /// `text` trimmed and cut to at most [`MAX_NOTE_BYTES`] on a character boundary, for
-/// diagnostics such as delivery errors whose length the caller does not control.
+/// diagnostics such as delivery errors whose length the caller does not control. Blank `text`
+/// becomes `unknown failure`.
 #[must_use]
 pub fn bounded_note(text: &str) -> String {
     let text = text.trim();
