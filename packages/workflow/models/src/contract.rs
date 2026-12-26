@@ -3,9 +3,9 @@
 //! Each contract is a versioned plugin service interface declared in BPDL
 //! (`bpdl/workflow-contracts.bpdl`). A plugin declares the interface in its manifest
 //! (`[[services]] interface_id = ...`), so only enabled plugins provide it, answers the generated
-//! client's checked frames and declares the contract in its product registrations. The engine
-//! host forwards every call through the plugin runtime like any other service call; no Rust type
-//! or callback crosses the boundary.
+//! client's checked frames and lists the contract's `SERVICE_DESCRIPTOR` in its plugin
+//! definition. The engine host forwards every call through the plugin runtime like any other
+//! service call; no Rust type or callback crosses the boundary.
 //!
 //! * [`step`] (`workflow-step/v1`): step kinds run as `<namespace>.<op>` tasks. `describe`
 //!   returns a [`StepKindsDescription`]; `run` runs one phase of one task and returns a
