@@ -44,6 +44,9 @@ pub fn runtime_execution_authority(
 /// Caller-bound, instance-fenced shutdown operations. Waiting does not reserve idleness.
 pub trait RuntimeQuiescenceApplication: Sync {
     /// Wait for a bounded change in facts, or return current facts at the deadline.
+    ///
+    /// Returns at once when `after` is `None` or already out of date. The server and client
+    /// implementations cap `wait_ms` (milliseconds) at 30 seconds.
     /// # Errors
     /// Rejects unsupported observations and changed/unverifiable instances.
     fn runtime_quiescence(
@@ -89,6 +92,7 @@ pub struct RuntimeStatus {
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeShutdownMode {
     /// Request shutdown despite active work using the existing cancellation lifecycle.
+    /// Active session migrations still block it.
     Force,
     /// Reject admission while work or ownership prevents idle shutdown.
     IfIdle,
@@ -142,7 +146,8 @@ pub trait RuntimeApplication: Sync {
     ) -> impl Future<Output = Result<RuntimeStatus, RuntimeApplicationFailure>> + Send;
     /// Admit explicit shutdown through the owning lifecycle coordinator.
     /// # Errors
-    /// Fails when idle policy blocks shutdown or the runtime is unavailable.
+    /// Fails when idle policy or a session migration blocks shutdown, or the runtime is
+    /// unavailable.
     fn request_runtime_shutdown(
         &self,
         mode: RuntimeShutdownMode,

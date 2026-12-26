@@ -57,8 +57,9 @@ pub struct DaemonTarget {
 }
 
 impl DaemonTarget {
-    /// Verify an absolute executable against a caller-selected SHA-256 and discover its
-    /// exact already-running daemon in a resolved state and configuration-directory scope.
+    /// Verify an absolute executable against a caller-selected SHA-256 (lowercase hex) and
+    /// discover its exact already-running daemon in a resolved state and configuration-directory
+    /// scope.
     ///
     /// `artifact-id` is the selected executable's supported identity interface. Neither the
     /// consumer executable nor a guessed digest-to-artifact conversion is used. The trusted

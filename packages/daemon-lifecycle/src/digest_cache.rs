@@ -37,7 +37,7 @@ const CACHE_DIR: &str = "executable-digests";
 /// Entries beyond this are pruned, oldest first, when a digest is recorded.
 const MAX_ENTRIES: usize = 128;
 
-/// Digests this process remembers; more are dropped, oldest key first.
+/// Digests this process remembers; more are dropped, lowest key first.
 const MEMO_LIMIT: usize = 64;
 
 /// Format of a cache entry. Entries of other formats (including the earlier one, which

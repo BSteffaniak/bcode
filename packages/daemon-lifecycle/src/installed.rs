@@ -58,7 +58,7 @@ pub fn installed_bcode_executable() -> Option<PathBuf> {
 ///
 /// A set but empty override is ignored. A set override that is not an executable file selects
 /// nothing rather than falling back to `PATH`, so a mistyped override is never silently
-/// replaced by another Bcode.
+/// replaced by another Bcode. Relative `PATH` entries are skipped.
 #[must_use]
 pub fn installed_bcode_executable_from(
     bcode_bin: Option<&OsStr>,
@@ -111,8 +111,8 @@ pub enum InstalledDaemonStartError {
 /// Start `executable`'s daemon with its lifecycle command, `server start`.
 ///
 /// This is how Bcode starts its own daemon. Waits at most `timeout` for the command to finish.
-/// The daemon inherits this process's environment, so it serves the same state and
-/// configuration scope.
+/// The daemon inherits this process's environment, except [`INHERITED_DAEMON_ENVIRONMENT`], so
+/// it serves the same state and configuration scope.
 ///
 /// # Errors
 ///

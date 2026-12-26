@@ -23,7 +23,7 @@ use crate::{DaemonLifecycleError, image_lease_path, open_image_lease};
 /// republish it.
 ///
 /// Live images are never counted or removed. The bound is a count, not bytes: an image is one
-/// executable (up to about 1 GB for a debug build), so this caps unused images at a few GB.
+/// executable (several GB for some debug builds) with its resource snapshots.
 pub const RETAINED_UNUSED_DAEMON_IMAGES: usize = 3;
 
 const PUBLICATION_LOCK_FILE: &str = "publication.lock";

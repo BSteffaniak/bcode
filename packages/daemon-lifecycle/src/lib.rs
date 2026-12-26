@@ -1350,12 +1350,15 @@ static PINNED_EXECUTABLE_INITIALIZATION: Mutex<()> = Mutex::new(());
 
 /// Access the process-pinned Bcode executable, never a PATH-resolved replacement.
 ///
+/// The first call caches the running executable under the default state directory, if needed,
+/// and collects surplus unused images there.
+///
 /// # Panics
 /// Panics only if the process-global pin disappears after initialization.
 ///
 /// # Errors
-/// Returns an error if materialization or verification fails. A missing or modified
-/// published image fails closed; this accessor never selects another executable.
+/// Returns an error if materialization or verification fails. An image that goes missing or
+/// is modified after pinning fails closed; this accessor never repairs or replaces it.
 pub fn pinned_bcode_executable() -> Result<&'static PinnedBcodeExecutable, DaemonLifecycleError> {
     let _initialization =
         PINNED_EXECUTABLE_INITIALIZATION
@@ -1843,10 +1846,13 @@ fn retained_daemon_image_paths(
 /// Remove cached daemon images no live process uses, beyond the
 /// [`RETAINED_UNUSED_DAEMON_IMAGES`] most recently used ones.
 ///
-/// Images referenced by daemon records or the current build are kept as well.
+/// Images referenced by daemon records or the current build are kept as well. Providers given to
+/// [`register_retained_artifact_provider`] are not consulted; to keep their images, pass
+/// [`registered_retained_artifact_ids`] to [`cleanup_stale_daemon_images_retaining_artifacts`].
 ///
-/// Cleanup fails closed when any registry record is malformed or has an unknown schema because
-/// that record may contain image-retention evidence this build cannot safely interpret.
+/// Cleanup removes nothing and returns `Ok(0)` when any registry record is malformed or has an
+/// unknown schema, because that record may contain image-retention evidence this build cannot
+/// safely interpret. It does the same while the image lock is held.
 ///
 /// # Errors
 ///
@@ -1864,8 +1870,9 @@ pub fn cleanup_stale_daemon_images(state_dir: &Path) -> Result<usize, DaemonLife
 /// other artifact may legitimately claim ownership, and the owning artifact can no longer be
 /// launched. Retaining the image keeps a matching daemon startable so recovery stays possible.
 ///
-/// Cleanup fails closed when any registry record is malformed or has an unknown schema because
-/// that record may contain image-retention evidence this build cannot safely interpret.
+/// Cleanup removes nothing and returns `Ok(0)` when any registry record is malformed or has an
+/// unknown schema, because that record may contain image-retention evidence this build cannot
+/// safely interpret. It does the same while the image lock is held.
 ///
 /// # Errors
 ///
@@ -3227,7 +3234,7 @@ pub struct EnsureDaemonOptions {
     pub endpoint: IpcEndpoint,
     /// Suppress user-facing status output.
     pub quiet: bool,
-    /// Path used for daemon stdout/stderr logs.
+    /// Daemon log. Launching a daemon process truncates it and sends the process's stderr there.
     pub log_path: PathBuf,
 }
 
