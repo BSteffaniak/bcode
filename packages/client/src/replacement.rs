@@ -151,8 +151,9 @@ impl BcodeClient {
             .map_or(Outcome::JustFinished, |obstacle| {
                 Outcome::Busy(format!(
                     "the settings select other plugins than the running Bcode daemon has loaded, \
-                     and it cannot be replaced yet: {obstacle}. Try again when that is done, or \
-                     end all its work with `bcode server stop`"
+                     and it cannot be replaced yet: {obstacle}. This work may also belong to a \
+                     project whose own settings select those plugins. Try again when it is done, or \
+                     end all of it with `bcode server stop`"
                 ))
             }))
     }
