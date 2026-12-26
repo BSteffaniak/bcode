@@ -1793,7 +1793,8 @@ impl Repository {
     pub fn continue_operation(&self) -> Result<(), GitError> {
         let command = match self.operation() {
             RepoOperation::Rebasing => vec!["rebase", "--continue"],
-            RepoOperation::Merging => vec!["commit", "--no-edit"],
+            // Not `commit --no-edit`, which keeps git's comments in the message.
+            RepoOperation::Merging => vec!["merge", "--continue"],
             RepoOperation::CherryPicking => vec!["cherry-pick", "--continue"],
             RepoOperation::Reverting => vec!["revert", "--continue"],
             RepoOperation::ApplyingMailbox => vec!["am", "--continue"],

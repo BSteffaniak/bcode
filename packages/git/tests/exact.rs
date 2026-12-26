@@ -240,6 +240,25 @@ fn a_stopped_rebase_goes_on_without_an_editor() {
 }
 
 #[test]
+fn a_continued_merge_leaves_out_the_comments_of_git() {
+    let repo = TempRepo::init();
+    let base = repo.commit("f", "1\n", "base");
+    repo.commit("f", "2\n", "ours");
+    repo.git(&["checkout", "--quiet", "-b", "side", &base]);
+    repo.commit("f", "3\n", "theirs");
+    repo.git(&["checkout", "--quiet", "main"]);
+    endless_editor(&repo);
+    finishes(&repo, "merge", |repo| repo.merge("side", false, false)).unwrap_err();
+    repo.repo.continue_operation().unwrap_err();
+    repo.write("f", "4\n");
+    repo.git(&["add", "f"]);
+    finishes(&repo, "continue", Repository::continue_operation).unwrap();
+    assert_eq!(repo.repo.operation(), RepoOperation::None);
+    let message = repo.git(&["log", "-1", "--format=%B"]);
+    assert_eq!(message.trim_end(), "Merge branch 'side'");
+}
+
+#[test]
 fn commits_merges_and_reverts_open_no_editor() {
     let repo = TempRepo::init();
     let base = repo.commit("f", "1\n", "base");
