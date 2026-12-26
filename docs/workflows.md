@@ -207,13 +207,22 @@ take no deny list, so a `tools.deny` list is a validation error
 
 An agent step survives restarts: its session and turn are recorded before anything depends
 on them, so a daemon that picks up the run reattaches to the same session instead of
-starting another. A turn the daemon running it lost when it stopped is continued in the
+starting another. A session operation that fails for a reason that passes (the daemon cannot
+be reached or is restarting, the account the child inherits is busy, the session's database is
+locked) is tried again for some 40 seconds under the same identities, so it never makes a
+second child; only then does the step fail, as `transient`, and an attempt its retry policy
+starts continues with the same session.
+A turn the daemon running it lost when it stopped is continued in the
 same session; the step never continues a turn another daemon may still be running. Aborting
-the run cancels the agent's turn. A turn that fails on its own fails the step: with an
+the run, or the step's time-out, cancels the agent's turn, also one that still waits in the
+session's queue or whose admission was never answered; with `context = "shared"` it cancels
+nothing else in the calling session. A turn that fails on its own fails the step: with an
 unavailable provider or a stalled provider stream as `transient` (`agent_provider_unavailable`,
 `agent_idle_timeout`), so a retry policy applies, and otherwise as `terminal`
-(`agent_failed`). An answer that is not the requested JSON fails it with
-`agent_output_invalid`.
+(`agent_failed`). A structured value is read from the turn's final answer alone, so text before
+a tool call or an answer that a correction round replaced does not matter, and the answer may
+wrap the JSON in a code fence or a sentence. An answer still wrong after its correction rounds
+fails the step with `agent_failed`; one that cannot be read with `agent_output_invalid`.
 
 #### Blocked on a person
 
@@ -282,7 +291,7 @@ A run's agents can be launched with some tools pre-approved, so they pause less 
 person launching the run chooses them, and only for that run:
 
 * **Preview.** Before starting, the launchers ask the workflow service what the run's agents will
-  likely ask about (`preview-approvals`, read-only). The service reads the definition's agent
+  likely ask about (`preview-approvals`, read-only: it stores nothing). The service reads the definition's agent
   steps (grouped by profile and `tools.allow`) and asks the agent policy owner
   (`agent-profile/v1` `preview-tool-approvals`) which of each agent's tools its rules make
   ask: an exact `ask` rule, or the shell, file write/edit/read and web rule categories whose
@@ -709,7 +718,8 @@ bcode workflows                             # the interactive UI
 * `signal` with a run, a target and a signal delivers a value to a waiting step (`approve`)
   or task (`t7`). `signal` with only a name emits a named event to every `signal` trigger
   with that name, or to one binding named `<workflow>#<binding>`; resending an event id
-  returns the runs it started.
+  returns the runs it started. It exits with `3` when every trigger that listens refused the
+  event.
 * `run` without `--wait` prints the run id and exits `0`; `--headless` only changes the
   output of `run --wait`. `run --wait` and `watch` exit with `0` (completed), `1` (failed), `2`
   (aborted), `3` (usage or validation error) or `4` (infrastructure error).
@@ -1002,9 +1012,9 @@ JavaScript and an approval loop in Lua.
 | `wf.agent(spec)` | A child bcode session; `spec` holds the [`agent`](#agent-provided-by-plugins) fields plus `input`. |
 | `wf.step(kind, input, options)` | A task of any registered kind, such as `shell.exec`; `options.config` and `options.version` as for [plugin steps](#plugin-steps-provided-by-plugins). |
 | `wf.call(workflow, input, options)` | A child run of another workflow, by name or with `options.hash`. |
-| `wf.map(items, fn)` | Calls `fn(item, index)` for each item and joins the results like `wf.all`. |
+| `wf.map(items, fn)` | Calls `fn(item, index)` for each item and joins the results like `wf.all`. With an async `fn` in JavaScript it returns a promise, not a handle. |
 | `wf.map(items, spec)` | A durable [`map`](#map) task over a definition body: `spec.body`, `join`, `concurrency`. |
-| `wf.wait(signal, options)` | Waits for a typed signal; `schema`, `timeout_ms`, `on_timeout`, `signal_key`, `prompt`. |
+| `wf.wait(signal, options)` | Waits for a typed signal, whose name must not contain `/`; `schema`, `timeout_ms`, `on_timeout`, `signal_key`, `prompt`. |
 | `wf.sleep(ms)`, `wf.sleep({ until })` | A durable timer. |
 | `wf.all(handles)` | Every output in order; the first failure aborts the others and is thrown. |
 | `wf.allSettled(handles)` (`wf.all_settled` in Lua) | Every outcome, `{ status, value }` or `{ status, error }`, once all have settled. |
@@ -1016,7 +1026,9 @@ JavaScript and an approval loop in Lua.
 Every child call also takes `key`, `timeout_ms`, `retry`, `output` (a schema the child's output
 must match) and `effect`, and returns a handle. In JavaScript a handle is awaitable; in Lua,
 `handle:await()` returns the output. A failed child raises an error with `code`, `message` and
-`status`; catch it with `try` or `pcall` to handle it. `workflow-js-plugin` ships `wf.d.ts`
+`status`; catch it with `try` or `pcall` to handle it. A call that cannot work raises
+`invalid_call` where it is made: in JavaScript also one given a promise, or a value holding a
+promise or a handle nobody awaited. `workflow-js-plugin` ships `wf.d.ts`
 with types for the whole API.
 
 ### How a script runs
@@ -1050,6 +1062,10 @@ This has consequences:
   its key instead. Calls made together before awaiting, such as
   `wf.all([wf.step(...), wf.step(...)])` or a `wf.map` function that returns its call, need no
   keys. Lua scripts have no concurrent branches.
+* **Tables in Lua.** `pairs` and `next` go through a table in key order: numbers, strings, then
+  booleans. More than one key of another type (tables, functions) has no order that lasts and
+  raises an error. The address in `tostring` of a table still differs on every run, so do not
+  use it in a call.
 * **Effects outside `wf` are yours.** Code between calls runs again on every rerun. Keep it
   free of effects, or make the effects safe to repeat. Run anything with effects as a child.
 * **Recorded choices.** `wf.now()` returns the same values on every rerun (by position, or by
@@ -1060,7 +1076,8 @@ This has consequences:
 
 Scripts are sandboxed: no filesystem, network, processes, module imports, ambient time or
 randomness, only `wf` and pure standard-library functions. Each execution has a time limit
-(`script_time_limit`) and a memory limit (`script_memory_limit`), and a script that suspends
+(`script_time_limit`), a memory limit (`script_memory_limit`) and a bound on nested calls
+(an ordinary error, like any stack overflow), and a script that suspends
 too many times fails with `script_rerun_limit`. An uncaught error fails the step with
 `script_error`.
 
