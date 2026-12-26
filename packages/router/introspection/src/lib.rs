@@ -25,6 +25,7 @@ pub enum IntrospectionError {
     },
     #[error("failed to write introspection cache {path}: {source}")]
     Write {
+        /// The cache file, or its parent directory when creating that directory failed.
         path: String,
         source: std::io::Error,
     },
@@ -62,7 +63,8 @@ impl IntrospectionCache {
         })
     }
 
-    /// Saves a cache file.
+    /// Saves a cache file, creating missing parent directories and replacing any
+    /// existing file.
     ///
     /// # Errors
     ///
@@ -81,7 +83,10 @@ impl IntrospectionCache {
         })
     }
 
-    /// Returns a fresh snapshot for a provider.
+    /// Returns the cached snapshot for a provider if it was fetched at most
+    /// `max_age_ms` milliseconds ago.
+    ///
+    /// A snapshot with a fetch time in the future counts as just fetched.
     #[must_use]
     pub fn fresh_snapshot(
         &self,
@@ -97,9 +102,16 @@ impl IntrospectionCache {
 /// Generic dynamic policy thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DynamicPolicyConfig {
+    /// A resource pool whose remaining ratio is at or below this, but above
+    /// `critical_remaining_ratio`, is low.
     pub low_remaining_ratio: f64,
+    /// A resource pool whose remaining ratio is at or below this is critical, and
+    /// what it applies to is excluded.
     pub critical_remaining_ratio: f64,
+    /// Score penalty for what a low resource pool applies to.
     pub low_remaining_penalty: f64,
+    /// Whether to exclude a provider whose account status is exhausted. Critical
+    /// resource pools cause exclusions regardless of this setting.
     pub exclude_when_exhausted: bool,
 }
 
@@ -115,6 +127,11 @@ impl Default for DynamicPolicyConfig {
 }
 
 /// Builds generic dynamic policy effects from account snapshots.
+///
+/// Snapshots without account state produce no effects, and neither do resource
+/// pools whose remaining ratio is unknown. A critical pool produces only an
+/// exclusion. A low pool produces a penalty, plus one effect disabling each
+/// attribute key and value in `disable_attributes_when_low`.
 #[must_use]
 pub fn dynamic_policy_effects(
     snapshots: impl IntoIterator<Item = IntrospectionSnapshot>,
@@ -183,6 +200,8 @@ fn append_pool_effects(
 }
 
 /// Returns the current Unix timestamp in milliseconds.
+///
+/// Returns 0 if the system clock is set before the Unix epoch.
 #[must_use]
 pub fn now_millis() -> u64 {
     SystemTime::now()
