@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use bcode_workflow_models::{
     Catalog, CatalogEntry, CatalogPackage, DefinitionRef, Diagnostic, DiscoveryRoot, Readiness,
-    RootKind, Template, Timestamp,
+    RootKind, Template, Timestamp, Workflow,
 };
 use thiserror::Error;
 
@@ -202,7 +202,7 @@ pub enum RegisterError {
 async fn pin(
     storage: &dyn Storage,
     entry_name: &str,
-    workflow: &bcode_workflow_models::Workflow,
+    workflow: &Workflow,
     at: Timestamp,
 ) -> Result<DefinitionRef, RegisterError> {
     let definition = definition_ref(workflow)
@@ -220,13 +220,38 @@ fn package_of<'a>(catalog: &'a Catalog, entry: &CatalogEntry) -> Option<&'a Cata
     })
 }
 
-/// Pin the runnable entry named `name`, and the valid members of its package, by content
-/// hash. Returns the entry's definition identity, which a submission can reference.
+/// The entry a run of `name` starts, and its definition. Stores nothing.
 ///
 /// # Errors
 ///
 /// * [`RegisterError::NotFound`] when no entry has the name.
 /// * [`RegisterError::NotRunnable`] when the selected entry is invalid, ambiguous or shadowed.
+pub fn runnable<'a>(
+    catalog: &'a Catalog,
+    name: &str,
+) -> Result<(&'a CatalogEntry, Workflow), RegisterError> {
+    let Some(entry) = catalog
+        .runnable(name)
+        .or_else(|| catalog.entries.iter().find(|entry| entry.name == name))
+    else {
+        return Err(RegisterError::NotFound(name.to_owned()));
+    };
+    match (entry.workflow(), entry.readiness) {
+        (Some(workflow), Readiness::Ready) => Ok((entry, workflow)),
+        _ => Err(RegisterError::NotRunnable {
+            name: name.to_owned(),
+            readiness: entry.readiness,
+            diagnostics: entry.diagnostics.clone(),
+        }),
+    }
+}
+
+/// Pin the runnable entry named `name`, and the valid members of its package, by content
+/// hash. Returns the entry's definition identity, which a submission can reference.
+///
+/// # Errors
+///
+/// * As [`runnable`].
 /// * [`RegisterError::Hash`] and [`RegisterError::Storage`].
 pub async fn register(
     storage: &dyn Storage,
@@ -234,19 +259,7 @@ pub async fn register(
     name: &str,
     at: Timestamp,
 ) -> Result<DefinitionRef, RegisterError> {
-    let Some(entry) = catalog
-        .runnable(name)
-        .or_else(|| catalog.named(name).next())
-    else {
-        return Err(RegisterError::NotFound(name.to_owned()));
-    };
-    let (Some(workflow), Readiness::Ready) = (entry.workflow(), entry.readiness) else {
-        return Err(RegisterError::NotRunnable {
-            name: name.to_owned(),
-            readiness: entry.readiness,
-            diagnostics: entry.diagnostics.clone(),
-        });
-    };
+    let (entry, workflow) = runnable(catalog, name)?;
     if let Some(package) = package_of(catalog, entry) {
         for member in &package.members {
             if let Some(definition) = member.workflow()
