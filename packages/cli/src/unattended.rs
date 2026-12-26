@@ -18,7 +18,9 @@ use bcode_model::execution::{ExecutionModel, ExecutionModelSelection, ExecutionR
 use bcode_plugin_sdk::managed_session::{
     self as managed, CallOperation, ManagedSessionCall, contract::client as endpoint,
 };
-use bcode_session_models::{ExternalHarnessResponseKind, SessionActivityState, SessionId};
+use bcode_session_models::{
+    ExternalHarnessResponseKind, SessionActivityState, SessionId, TurnAdmission,
+};
 use clap::{Args, Parser as _};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,6 +51,13 @@ const PAUSE: Duration = Duration::from_secs(5);
 
 /// How long one answer may take. Where a second try is not safe, waiting is all that helps.
 const ANSWER: Duration = Duration::from_mins(2);
+
+/// How long the first turn of Bcode's own agent is watched for a failure before it asks its model
+/// anything. Usually it asks within a fraction of this, which ends the wait.
+const BEGINNING: Duration = Duration::from_secs(3);
+
+/// How much of a new session's history is read to see how its first turn began.
+const BEGINNING_EVENTS: usize = 64;
 
 /// The new session of `bcode session start`, and its first message.
 #[derive(Debug, Args)]
@@ -180,7 +189,8 @@ fn harness_client() -> ManagedSessionClient {
     client.with_request_timeout(answer)
 }
 
-/// Start a session, give its agent the first message, and return once the agent has it.
+/// Start a session, give its agent the first message, and return once the agent has it. A turn
+/// that fails before the agent asks its model anything is a failure of the start.
 ///
 /// What comes before the message is tried again for a while when something does not answer in
 /// time. The message itself is given once.
@@ -315,7 +325,7 @@ async fn start_own(
     };
     // Also when a later try is refused, an earlier one without an answer may have arrived.
     let unanswered = std::sync::atomic::AtomicBool::new(false);
-    patiently(PATIENCE, || async {
+    let receipt = patiently(PATIENCE, || async {
         let admission = client
             .submit_turn(session_id, text.clone(), metadata.clone())
             .await
@@ -323,14 +333,91 @@ async fn start_own(
             .inspect_err(|error| {
                 unanswered.fetch_or(may_work_later(error), std::sync::atomic::Ordering::Relaxed);
             })?;
-        crate::turn_admission_failure(&admission).map_or(Ok(()), Err)
+        match admission {
+            TurnAdmission::Accepted(receipt)
+            | TurnAdmission::Existing(receipt)
+            | TurnAdmission::Deferred(receipt) => Ok(receipt),
+            TurnAdmission::Rejected(reason) => Err(CliError::TurnRejected(reason)),
+            TurnAdmission::CancelledBeforeStart(_) => Err(CliError::TurnCancelledBeforeStart),
+        }
     })
     .await
     .map_err(|error| {
         let perhaps = unanswered.load(std::sync::atomic::Ordering::Relaxed);
         without_the_message(session_id, &NotGiven { error, perhaps })
     })?;
-    Ok(session_id)
+    match first_turn(&client, session_id, &receipt.turn_id.0).await {
+        // Nobody works on it, so the message can be given again.
+        Beginning::Failed(reason) => Err(failed(format!(
+            "Bcode's own agent could not begin in session {session_id}: {reason}"
+        ))
+        .into()),
+        Beginning::Working => Ok(session_id),
+    }
+}
+
+/// What became of a turn at its beginning.
+#[derive(Debug, Eq, PartialEq)]
+enum Beginning {
+    /// The agent asks its model, or somebody else decided about the turn.
+    Working,
+    /// The turn ended before that, for this reason.
+    Failed(String),
+}
+
+/// See how the first turn of a session begins. The daemon has the message by now, so whatever
+/// cannot be seen in time counts as an agent that works.
+async fn first_turn(client: &BcodeClient, session_id: SessionId, turn_id: &str) -> Beginning {
+    let look = async {
+        let mut watcher = client.watch_session(session_id, BEGINNING_EVENTS).await?;
+        let before = watcher.take_initial().map(|initial| initial.history);
+        for event in before.iter().flatten() {
+            if let Some(beginning) = beginning(&event.kind, turn_id) {
+                return Ok(beginning);
+            }
+        }
+        loop {
+            match watcher.next_event().await? {
+                bcode_client::SessionWatchEvent::Durable(event) => {
+                    if event.session_id == session_id
+                        && let Some(beginning) = beginning(&event.kind, turn_id)
+                    {
+                        return Ok(beginning);
+                    }
+                }
+                bcode_client::SessionWatchEvent::Live(_) => {}
+                bcode_client::SessionWatchEvent::ResyncRequired => return Ok(Beginning::Working),
+            }
+        }
+    };
+    let look: Result<Result<_, bcode_client::ClientError>, _> =
+        tokio::time::timeout(BEGINNING, look).await;
+    look.ok().and_then(Result::ok).unwrap_or(Beginning::Working)
+}
+
+/// What an event tells about the beginning of a turn, if anything.
+fn beginning(event: &bcode_session_models::SessionEventKind, turn_id: &str) -> Option<Beginning> {
+    use bcode_session_models::{ModelTurnOutcome, SessionEventKind};
+    match event {
+        // It is recorded right before the model is asked.
+        SessionEventKind::RequestContextObserved { .. } => Some(Beginning::Working),
+        SessionEventKind::ModelTurnFinished {
+            turn_id: finished,
+            outcome,
+            message,
+        } if finished == turn_id => Some(match outcome {
+            ModelTurnOutcome::Completed | ModelTurnOutcome::Cancelled => Beginning::Working,
+            ModelTurnOutcome::Error
+            | ModelTurnOutcome::IdleTimeout
+            | ModelTurnOutcome::ToolRoundLimitReached
+            | ModelTurnOutcome::ProviderUnavailable => Beginning::Failed(
+                message
+                    .clone()
+                    .unwrap_or_else(|| "its turn failed at once".to_owned()),
+            ),
+        }),
+        _ => None,
+    }
 }
 
 /// Open a session of a harness, with one of its models if somebody named one.
@@ -845,6 +932,41 @@ async fn stay(session_id: SessionId, attached: Attached) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failure_of_the_first_turn_before_the_model_is_asked_is_told() {
+        use bcode_session_models::{ModelTurnOutcome, SessionEventKind};
+        let finished = |turn_id: &str, outcome, message: Option<&str>| {
+            beginning(
+                &SessionEventKind::ModelTurnFinished {
+                    turn_id: turn_id.to_owned(),
+                    outcome,
+                    message: message.map(ToOwned::to_owned),
+                },
+                "first",
+            )
+        };
+        assert_eq!(
+            finished(
+                "first",
+                ModelTurnOutcome::ProviderUnavailable,
+                Some("no model")
+            ),
+            Some(Beginning::Failed("no model".to_owned()))
+        );
+        assert!(matches!(
+            finished("first", ModelTurnOutcome::Error, None),
+            Some(Beginning::Failed(reason)) if !reason.is_empty()
+        ));
+        assert_eq!(finished("other", ModelTurnOutcome::Error, None), None);
+        for outcome in [ModelTurnOutcome::Completed, ModelTurnOutcome::Cancelled] {
+            assert_eq!(finished("first", outcome, None), Some(Beginning::Working));
+        }
+        let started = SessionEventKind::ModelTurnStarted {
+            turn_id: "first".to_owned(),
+        };
+        assert_eq!(beginning(&started, "first"), None);
+    }
 
     fn model(id: &str, name: &str) -> ExecutionModel {
         serde_json::from_value(serde_json::json!({

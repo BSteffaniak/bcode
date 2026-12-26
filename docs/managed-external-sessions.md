@@ -158,7 +158,9 @@ bcode tui ID                           # look at it, answer it, go on by hand
 * **Which agent.** `--harness` names an instance that is set up in Bcode, or a tool: `claude-code`
   is the only instance of `bcode.claude-code`. A tool that is installed and signed in but not set up
   in Bcode is set up by this, as first-run setup would. Without `--harness`, Bcode's own agent
-  works, with `--provider` and `--model` or its usual model.
+  works, with `--provider` and `--model` or its usual model. If its turn ends before it could ask
+  the model, for example because there is none, `start` fails with the reason. It returns as soon as
+  the model is asked, and after three seconds at the latest.
 * **Which model.** One that the harness lists, by its ID or shown name, or one that it takes
   without listing it: Claude Code lists `opus`, and takes `claude-opus-5-6`. Bcode asks the harness
   whether it does. For an ID that it does not list, Claude Code finds out with a request of one
