@@ -12,7 +12,8 @@
 ///
 /// Version 5 projections may carry the page their surface mounts; the projected scene stays
 /// its renderer-neutral fallback. Version 6 carries terminal input, the resolved host
-/// bindings and an input's event outcome as declared types instead of JSON.
+/// bindings and an input's event outcome as declared types instead of JSON. Version 7 drains
+/// messages for the user beside frontend text; a refused command is one of them, not a failure.
 plugin bcode.tui_frontend version 1;
 
 import tui_input = bmux.tui_input;
@@ -21,7 +22,7 @@ capability TUI_FRONTEND = bcode.tui.frontend;
 
 /// Terminal surface operations. Every operation is a command.
 @capability(TUI_FRONTEND)
-@interface-version(6)
+@interface-version(7)
 interface tui-frontend {
     /// The author registry's declaration. No executable pointers or native layout cross.
     record descriptor {
@@ -212,6 +213,14 @@ interface tui-frontend {
         message: json,
     }
 
+    /// What frontend commands produced since the last drain.
+    record drained {
+        /// Final literal text for the focused editor.
+        text: list<string>,
+        /// Safe messages for the user, such as why a command was refused.
+        messages: list<string>,
+    }
+
     /// Declare the registry.
     command describe() -> descriptor;
 
@@ -249,9 +258,10 @@ interface tui-frontend {
     /// Apply presentation configuration (a `PluginTuiPresentationConfiguration`).
     command configure(configuration: json) -> unit;
 
-    /// Run a frontend command.
+    /// Run a frontend command. If the command refuses, its reason is a message of a later
+    /// `drain-text`.
     command run-command(id: string) -> unit;
 
-    /// Drain frontend text.
-    command drain-text() -> list<string>;
+    /// Drain frontend text and messages.
+    command drain-text() -> drained;
 }

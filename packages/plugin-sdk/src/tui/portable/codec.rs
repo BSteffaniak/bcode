@@ -1,4 +1,4 @@
-//! Crossing [`Request`] and [`Response`] as `tui-frontend/v6` operations.
+//! Crossing [`Request`] and [`Response`] as `tui-frontend/v7` operations.
 //!
 //! A request is sent as the generated client's invocation of the operation it is (an
 //! extension call); its answer is that operation's response frame. BMUX terminal input
@@ -7,7 +7,10 @@
 //! payloads other models own as their JSON.
 
 use super::contract::{self, client};
-use super::{Binding, Bindings, Descriptor, Projection, Request, Response, Viewport};
+use super::{
+    Binding, Bindings, Descriptor, MAX_MESSAGE_BYTES, Projection, Request, Response, Viewport,
+    keep_latest,
+};
 use crate::definition::PluginResult;
 use crate::definition::extensions::{endpoint_extension_call, endpoint_extension_response};
 use bmux_plugin_sdk::PluginCommandError;
@@ -103,7 +106,7 @@ fn from_viewport(viewport: contract::Viewport) -> Option<Viewport> {
 }
 
 impl Request {
-    /// The `tui-frontend/v6` operation this request is sent as.
+    /// The `tui-frontend/v7` operation this request is sent as.
     #[must_use]
     pub const fn operation(&self) -> bmux_plugin_sdk::OperationId {
         match self {
@@ -332,6 +335,15 @@ impl Request {
     }
 }
 
+/// Messages within the bounds. Both sides apply them: neither trusts the other's.
+fn bounded(mut messages: Vec<String>) -> Vec<String> {
+    keep_latest(&mut messages);
+    for message in &mut messages {
+        message.truncate(message.floor_char_boundary(MAX_MESSAGE_BYTES));
+    }
+    messages
+}
+
 fn projection(projection: &Projection) -> PluginResult<contract::Projection> {
     Ok(contract::Projection {
         action: json(&projection.action)?,
@@ -434,8 +446,11 @@ impl Response {
             Self::Action(action) if is(contract::OP_PAGE_MESSAGE) => {
                 endpoint_extension_response::<client::PageMessageEndpoint>(&json(action)?)
             }
-            Self::Text(text) if is(contract::OP_DRAIN_TEXT) => {
-                endpoint_extension_response::<client::DrainTextEndpoint>(text)
+            Self::Text { text, messages } if is(contract::OP_DRAIN_TEXT) => {
+                endpoint_extension_response::<client::DrainTextEndpoint>(&contract::Drained {
+                    text: text.clone(),
+                    messages: bounded(messages.clone()),
+                })
             }
             Self::Applied
                 if is(contract::OP_UPDATE)
@@ -505,7 +520,11 @@ impl Response {
                 frame,
             )?)?))
         } else if is(contract::OP_DRAIN_TEXT) {
-            Ok(Self::Text(answer::<client::DrainTextEndpoint>(frame)?))
+            let drained = answer::<client::DrainTextEndpoint>(frame)?;
+            Ok(Self::Text {
+                text: drained.text,
+                messages: bounded(drained.messages),
+            })
         } else if is(contract::OP_UPDATE)
             || is(contract::OP_NAVIGATION_FINISHED)
             || is(contract::OP_CLOSE)

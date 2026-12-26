@@ -2150,7 +2150,7 @@ fn command_text_completions(
     record: Option<Arc<CompletionEffectRecord>>,
 ) -> Vec<CommandTextResult> {
     let mut values = match result {
-        Ok(wire::Response::Text(text)) => text,
+        Ok(wire::Response::Text { text, .. }) => text,
         Ok(wire::Response::Applied) => Vec::new(),
         Ok(_) => {
             return vec![Err(
@@ -2203,8 +2203,12 @@ fn command_text_completions(
         .collect()
 }
 
+/// Messages for the user kept while the host does not drain; the oldest are left out.
+const MAX_PENDING_MESSAGES: usize = 32;
+
 struct Commands {
     pending: Arc<Mutex<VecDeque<CommandTextResult>>>,
+    messages: Arc<Mutex<VecDeque<String>>>,
     jobs: mpsc::Sender<CommandWork>,
     closed: Arc<AtomicBool>,
 }
@@ -2217,6 +2221,8 @@ impl Commands {
         let (jobs, mut receive) = mpsc::channel::<CommandWork>(32);
         let pending = Arc::new(Mutex::new(VecDeque::new()));
         let completed = Arc::clone(&pending);
+        let messages = Arc::new(Mutex::new(VecDeque::new()));
+        let told = Arc::clone(&messages);
         let closed = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&closed);
         runtime.spawn(async move {
@@ -2237,11 +2243,18 @@ impl Commands {
                     },
                     _ = interval.tick() => wire::Request::DrainText,
                 };
-                let (result, record) = if let Some(session) = &correlated {
+                let (mut result, record) = if let Some(session) = &correlated {
                     session.execute(request).await
                 } else {
                     (invoke(&owner, request).await, None)
                 };
+                if let Ok(wire::Response::Text { messages, .. }) = &mut result
+                    && let Ok(mut told) = told.lock()
+                {
+                    told.extend(std::mem::take(messages));
+                    let excess = told.len().saturating_sub(MAX_PENDING_MESSAGES);
+                    told.drain(..excess);
+                }
                 let output = command_text_completions(result, record);
                 let failed = output.iter().any(Result::is_err);
                 if let Ok(mut pending) = completed.lock() {
@@ -2265,6 +2278,7 @@ impl Commands {
         });
         Self {
             pending,
+            messages,
             jobs,
             closed,
         }
@@ -2312,6 +2326,9 @@ impl PluginFrontendCommand for Command {
             .map_err(|_| "frontend text unavailable".to_owned())?
             .pop_front()
             .transpose()
+    }
+    fn drain_message(&self) -> Option<String> {
+        self.commands.messages.lock().ok()?.pop_front()
     }
     fn shutdown(&self) {
         self.commands.closed.store(true, Ordering::Release);

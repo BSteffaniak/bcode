@@ -2652,6 +2652,13 @@ impl BcodeRuntimeModel {
             }
             Event::Tick => {
                 if !self.loop_state.modal_foreground() && !self.chat.app.child_panel_focused() {
+                    let messages = self.chat.app.plugin_presentation().map_or_else(
+                        Vec::new,
+                        super::plugin_tui::PluginTuiPresentation::drain_frontend_messages,
+                    );
+                    if !messages.is_empty() {
+                        self.chat.app.set_status(messages.join("; "));
+                    }
                     let result = self.chat.app.plugin_presentation().map(
                         super::plugin_tui::PluginTuiPresentation::drain_frontend_text_completions,
                     );
@@ -13149,6 +13156,7 @@ X"
     struct DictationCommand {
         runs: std::sync::atomic::AtomicUsize,
         text: std::sync::Mutex<Option<String>>,
+        message: std::sync::Mutex<Option<String>>,
     }
 
     impl DictationCommand {
@@ -13161,7 +13169,11 @@ X"
         fn invoke(&self) -> Result<(), String> {
             let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             *self.text.lock().unwrap() = Some(format!("spoken {run}"));
+            *self.message.lock().unwrap() = Some(format!("notice {run}"));
             Ok(())
+        }
+        fn drain_message(&self) -> Option<String> {
+            self.message.lock().unwrap().take()
         }
         fn drain_text(&self) -> Result<Option<String>, String> {
             Ok(self.text.lock().unwrap().take())
@@ -13281,16 +13293,18 @@ X"
     }
 
     #[tokio::test]
-    async fn dictated_text_reaches_the_composer_and_help_shows_the_key() {
+    async fn dictated_text_reaches_the_composer_beside_a_message_and_help_shows_the_key() {
         let (mut model, command) = dictation_model(&["chat"]);
         press(&mut model, "h");
         press(&mut model, "ctrl+r");
         model.handle_basic_terminal_event(bmux_tui::event::Event::Tick);
         let text = model.chat.app.composer().text().to_owned();
+        let status = model.chat.app.status().to_owned();
         let help = model.settings.keymap().help_markdown();
         drop(model);
         assert_eq!(command.runs(), 1);
         assert_eq!(text, "hspoken 1");
+        assert_eq!(status, "notice 1");
         assert!(
             help.contains("* **chat** — Talk: toggle: ctrl+r (`talk.toggle`)"),
             "{help}"

@@ -185,7 +185,7 @@ merely supplying an empty adapter is not rich frontend support.
 
 `with_frontend(factory)` automatically installs exactly one B3 portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
-Backend components do not install or advertise it. The current contract is **`tui-frontend/v6`, version 6**,
+Backend components do not install or advertise it. The current contract is **`tui-frontend/v7`, version 7**,
 declared in `bpdl/tui-frontend.bpdl` and generated into `tui::portable::contract`. A
 component extension call carries the generated client's invocation of one operation
 (`Request::call`); the answer is that operation's response frame (`Response::frame`).
@@ -205,6 +205,12 @@ against the current revision, in order with later input. Re-delivery is bounded;
 exhaustion closes the surface with a typed `InputDeliveryFailure` outcome rather
 than dropping the input. Fenced operations that reference a displayed snapshot,
 such as focused text field edits, still reject as stale and are never re-delivered.
+
+Version 7 drains messages for the user beside frontend text. Hosts never replay a failed
+operation: they stop a frontend's commands at one. So a command that refuses
+(`PluginFrontendCommand::invoke`) or work that fails later (`drain_message`) reaches the
+host as a message, and the commands go on; an error of `drain_text` still means that
+completions are uncertain.
 
 Version 4 carries each projection as a BMUX embedded plugin surface
 (`bmux_plugin::surface::embedded::EmbeddedSurface`): a `PluginSurface` targeting the

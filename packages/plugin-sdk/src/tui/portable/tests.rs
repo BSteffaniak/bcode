@@ -33,7 +33,10 @@ fn response_frames_roundtrip_nested_outcomes_and_sequence_payloads() {
         ),
         (
             contract::OP_DRAIN_TEXT,
-            Response::Text(vec!["界".to_owned()]),
+            Response::Text {
+                text: vec!["界".to_owned()],
+                messages: vec!["é".to_owned()],
+            },
         ),
         (contract::OP_CLOSE, Response::Applied),
         (contract::OP_PREPARE, Response::Applied),
@@ -55,6 +58,26 @@ fn response_frames_roundtrip_nested_outcomes_and_sequence_payloads() {
             .frame(contract::OP_EDIT.as_str())
             .is_err()
     );
+}
+
+#[test]
+fn messages_of_a_drain_are_bounded() {
+    let messages: Vec<_> = (0..40)
+        .map(|index| format!("{index}{}", "é".repeat(1000)))
+        .collect();
+    let response = Response::Text {
+        text: Vec::new(),
+        messages,
+    };
+    let operation = contract::OP_DRAIN_TEXT;
+    let frame = response.frame(operation.as_str()).unwrap();
+    let Response::Text { messages, .. } = Response::decode(operation.as_str(), &frame).unwrap()
+    else {
+        panic!("text expected")
+    };
+    assert_eq!(messages.len(), 32);
+    assert!(messages[0].starts_with("8é") && messages[31].starts_with("39é"));
+    assert!(messages.iter().all(|message| message.len() <= 1024));
 }
 
 #[test]
@@ -380,6 +403,7 @@ async fn deferred_edit_status_delivers_one_terminal_result_without_replaying_mut
     let (updates, _) = mpsc::channel(1);
     let mut state = State {
         registry: None,
+        refusals: Vec::new(),
         surfaces: BTreeMap::from([(
             resource,
             Surface {
@@ -453,6 +477,7 @@ fn counting_state(
     let (updates, _) = mpsc::channel(1);
     let state = State {
         registry: None,
+        refusals: Vec::new(),
         surfaces: BTreeMap::from([(
             resource,
             Surface {
@@ -639,6 +664,7 @@ async fn admitted_state_has_no_mutex_guard_and_nested_calls_fail_closed() {
         state: std::sync::Mutex::new(Some(State {
             registry: None,
             surfaces: BTreeMap::new(),
+            refusals: Vec::new(),
         })),
         closed: AtomicBool::new(false),
         executor: RetainedExecutor::starting_with(AuthorExecutor::new),

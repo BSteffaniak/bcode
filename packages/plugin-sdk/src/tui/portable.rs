@@ -47,10 +47,10 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/tui_frontend.rs"));
 }
 
-/// Interface identity, operations and endpoints of `tui-frontend/v6`.
+/// Interface identity, operations and endpoints of `tui-frontend/v7`.
 pub use bpdl::tui_frontend as contract;
 
-/// Independently negotiated terminal surface operation contract, `tui-frontend/v6`
+/// Independently negotiated terminal surface operation contract, `tui-frontend/v7`
 /// ([`contract`]).
 ///
 /// A component extension call carries the generated client's invocation of one operation
@@ -80,13 +80,21 @@ pub use bpdl::tui_frontend as contract;
 /// outcome as declared types (BMUX's terminal input contract, `bmux.tui_input`, imported
 /// into the schema) instead of JSON. Every version 5 operation keeps its meaning; version 5
 /// peers are not accepted.
+///
+/// Version 7 answers [`Request::DrainText`] with messages for the user beside the text
+/// ([`Response::Text`]). A command that refuses is answered as run, and its reason is such a
+/// message: hosts must not replay a failed operation, so they stop at one. Version 6 peers
+/// are not accepted.
 pub const TUI_FRONTEND_CONTRACT: &str = contract::INTERFACE_ID_STR;
 /// Registered version of the terminal surface operation contract.
-pub const TUI_FRONTEND_VERSION: u32 = 6;
+pub const TUI_FRONTEND_VERSION: u32 = 7;
 /// Owner named by the plugin surfaces a frontend projects. Hosts scope every
 /// identity to the activation they trust, never to this producer-supplied name.
 const FRONTEND_SURFACE_OWNER: &str = "bcode.frontend";
 const MAX_SURFACES: usize = 128;
+/// Bounds of the messages of one drain; the oldest and longer rests are left out.
+const MAX_MESSAGES: usize = 32;
+const MAX_MESSAGE_BYTES: usize = 1024;
 const MAX_BYTES: usize = crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES;
 
 /// One configured keymap lookup, including an explicit unbound override.
@@ -154,7 +162,7 @@ pub struct Viewport {
     pub theme: Option<PluginTuiTheme>,
 }
 
-/// Exact surface operations, each sent as its `tui-frontend/v6` operation. Resource handles
+/// Exact surface operations, each sent as its `tui-frontend/v7` operation. Resource handles
 /// are activation-local, never credentials.
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -244,7 +252,13 @@ pub enum Response {
     Event(PluginTuiEventResult),
     Edit(PluginTuiFocusedTextFieldEditResult),
     Action(PluginTuiAction),
-    Text(Vec<String>),
+    /// What frontend commands produced.
+    Text {
+        /// Final literal text for the focused editor.
+        text: Vec<String>,
+        /// Safe messages for the user, at most 32 of 1 KiB each.
+        messages: Vec<String>,
+    },
     EditStatus(Option<PluginTuiFocusedTextFieldEditResult>),
     Applied,
     /// Plain input named a revision the surface has already superseded. Nothing was
@@ -306,9 +320,16 @@ impl Surface {
         Ok(Response::Applied)
     }
 }
+/// Leave out the oldest messages over the bound.
+fn keep_latest(messages: &mut Vec<String>) {
+    messages.drain(..messages.len().saturating_sub(MAX_MESSAGES));
+}
+
 struct State {
     registry: Option<Arc<PluginTuiRegistry>>,
     surfaces: BTreeMap<uuid::Uuid, Surface>,
+    /// Reasons of refused commands, until the next drain.
+    refusals: Vec<String>,
 }
 
 pub(super) struct AuthorTasks {
@@ -605,6 +626,7 @@ fn author(factory: PluginTuiRegistryFactory, context: PluginCreateContext) -> Ar
         state: std::sync::Mutex::new(Some(State {
             registry: None,
             surfaces: BTreeMap::new(),
+            refusals: Vec::new(),
         })),
         closed: AtomicBool::new(context.role != crate::definition::ComponentRole::Frontend),
         context,
@@ -878,18 +900,23 @@ impl AuthorFrontend {
                 Ok(Response::Applied)
             }
             Request::Command { id } => {
-                registry
+                let command = registry
                     .frontend_command(&id)
-                    .ok_or_else(|| failure("frontend command unavailable"))?
-                    .invoke()
-                    .map_err(|_| failure("frontend command failed"))?;
+                    .ok_or_else(|| failure("frontend command unavailable"))?;
+                if let Err(reason) = command.invoke() {
+                    state.refusals.push(reason);
+                    keep_latest(&mut state.refusals);
+                }
                 Ok(Response::Applied)
             }
-            Request::DrainText => Ok(Response::Text(
-                registry
+            Request::DrainText => {
+                let text = registry
                     .drain_frontend_text()
-                    .map_err(|_| failure("frontend text unavailable"))?,
-            )),
+                    .map_err(|_| failure("frontend text unavailable"))?;
+                let mut messages = std::mem::take(&mut state.refusals);
+                messages.extend(registry.drain_frontend_messages());
+                Ok(Response::Text { text, messages })
+            }
             Request::Close { resource } => {
                 if let Some(callbacks) = self
                     .callbacks

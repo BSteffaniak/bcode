@@ -1532,6 +1532,31 @@ impl PluginTuiPresentation {
         Ok(output)
     }
 
+    /// Consume the messages of enabled frontends for the user.
+    #[must_use]
+    pub fn drain_frontend_messages(&self) -> Vec<String> {
+        let mut messages = Vec::new();
+        if let Ok(registries) = self.registries.lock() {
+            for (id, registry) in registries.iter() {
+                let loaded = match &self.backend {
+                    PresentationPluginBackend::Synchronous(host) => host.has_plugin(id),
+                    PresentationPluginBackend::Runtime(runtime) => {
+                        runtime.registry().manifests().contains_key(id)
+                    }
+                };
+                if loaded {
+                    messages.extend(registry.drain_frontend_messages());
+                }
+            }
+        }
+        for selected in self.selected_frontends.values() {
+            if let Ok(registry) = selected.registry() {
+                messages.extend(registry.drain_frontend_messages());
+            }
+        }
+        messages
+    }
+
     /// Release frontend-local plugin resources before terminal shutdown.
     pub fn shutdown_frontend_commands(&self) {
         if self.frontend_closed.swap(true, Ordering::AcqRel) {
@@ -3175,6 +3200,11 @@ library = "libcomposer_fixture.dylib"
             registry.register_factory(Box::new(ProbeFactory));
             registry
         }
+        selected_instance(registry)
+    }
+
+    /// An activated selected frontend that serves `registry`.
+    fn selected_instance(registry: fn() -> PluginTuiRegistry) -> bcode_plugin::LoadedPlugin {
         let definition = dynamic_visual_definition(
             bcode_plugin_sdk::definition::ProductRegistrations::default().with_frontend(registry),
         );
@@ -3187,6 +3217,98 @@ library = "libcomposer_fixture.dylib"
         .unwrap();
         instance.activate().unwrap();
         instance
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn messages_and_refusals_of_a_dynamic_frontend_do_not_end_its_commands() {
+        use bcode_plugin_sdk::definition::PortableFrontendAdapter;
+        #[derive(Default)]
+        struct Talk {
+            recording: bool,
+            runs: u32,
+            text: Option<String>,
+            message: Option<String>,
+        }
+        /// Dictates as Vox does: starts with a notice, and refuses a start while recording.
+        struct TalkCommand(Arc<Mutex<Talk>>, bool);
+        impl bcode_plugin_sdk::tui::PluginFrontendCommand for TalkCommand {
+            fn invoke(&self) -> Result<(), String> {
+                let mut talk = self.0.lock().unwrap();
+                if self.1 {
+                    if talk.recording {
+                        return Err("busy".to_owned());
+                    }
+                    talk.recording = true;
+                    talk.runs += 1;
+                    talk.message = Some(format!("notice {}", talk.runs));
+                } else {
+                    talk.recording = false;
+                    talk.text = Some(format!("spoken {}", talk.runs));
+                }
+                drop(talk);
+                Ok(())
+            }
+            fn drain_text(&self) -> Result<Option<String>, String> {
+                Ok(self.0.lock().unwrap().text.take())
+            }
+            fn drain_message(&self) -> Option<String> {
+                self.0.lock().unwrap().message.take()
+            }
+        }
+        fn registry() -> PluginTuiRegistry {
+            let talk = Arc::<Mutex<Talk>>::default();
+            let mut registry = PluginTuiRegistry::default();
+            registry
+                .register_frontend_command("start", Arc::new(TalkCommand(Arc::clone(&talk), true)));
+            registry.register_frontend_command("stop", Arc::new(TalkCommand(talk, false)));
+            registry
+        }
+        async fn until<T>(mut ready: impl FnMut() -> Vec<T>) -> Vec<T> {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let found = ready();
+                    if !found.is_empty() {
+                        break found;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the frontend goes on")
+        }
+        let instance = tokio::task::spawn_blocking(|| selected_instance(registry))
+            .await
+            .unwrap();
+        let owner = instance.frontend_extensions().unwrap();
+        let descriptor = owner.descriptor().await.unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let frontend = tokio::task::spawn_blocking(move || {
+            super::dynamic::DynamicFrontendAdapter::new(runtime)
+                .registry(owner, &descriptor)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let run = |id: &str| frontend.frontend_command(id).unwrap().invoke().unwrap();
+        for round in 1..=2 {
+            run("start");
+            assert_eq!(
+                until(|| frontend.drain_frontend_messages()).await,
+                [format!("notice {round}")]
+            );
+            run("start");
+            assert_eq!(until(|| frontend.drain_frontend_messages()).await, ["busy"]);
+            run("stop");
+            assert_eq!(
+                until(|| frontend.drain_frontend_text().unwrap()).await,
+                [format!("spoken {round}")]
+            );
+        }
+        frontend.shutdown_frontend_commands();
+        drop(frontend);
+        tokio::task::spawn_blocking(move || instance.deactivate().unwrap())
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3437,10 +3559,10 @@ library = "libcomposer_fixture.dylib"
             Response::Applied
         ));
         assert!(
-            matches!(invoke(Request::DrainText).await, Response::Text(text) if text == vec!["1"])
+            matches!(invoke(Request::DrainText).await, Response::Text { text, .. } if text == vec!["1"])
         );
         assert!(
-            matches!(invoke(Request::DrainText).await, Response::Text(text) if text == vec!["0"])
+            matches!(invoke(Request::DrainText).await, Response::Text { text, .. } if text == vec!["0"])
         );
         tokio::task::spawn_blocking(move || instance.deactivate().unwrap())
             .await

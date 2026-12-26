@@ -3688,7 +3688,9 @@ pub trait PluginFrontendCommand: Send + Sync {
     /// Consume at most one finalized text contribution. No implicit retries.
     ///
     /// # Errors
-    /// Returns a safe diagnostic if completion cannot be observed.
+    /// Returns a safe diagnostic if completion cannot be observed. Hosts of dynamically loaded
+    /// frontends then stop all of its commands; use [`Self::drain_message`] for failures after
+    /// which the commands go on.
     fn drain_text(&self) -> Result<Option<String>, String> {
         Ok(None)
     }
@@ -3703,6 +3705,11 @@ pub trait PluginFrontendCommand: Send + Sync {
                 responsibility: None,
             })
         })
+    }
+    /// Consume at most one message for the user, such as why work in progress failed. The host
+    /// shows it; it contains no secrets or transcripts.
+    fn drain_message(&self) -> Option<String> {
+        None
     }
     /// Release this frontend's domain resources on orderly shutdown.
     fn shutdown(&self) {}
@@ -3780,6 +3787,15 @@ impl PluginTuiRegistry {
             }
         }
         Ok(completions)
+    }
+
+    /// Consume the messages of registered frontend commands for the user.
+    #[must_use]
+    pub fn drain_frontend_messages(&self) -> Vec<String> {
+        self.frontend_commands
+            .values()
+            .filter_map(|command| command.drain_message())
+            .collect()
     }
 
     /// Stop resources owned by this frontend registry.
