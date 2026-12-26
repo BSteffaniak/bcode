@@ -2647,6 +2647,8 @@ pub struct SessionCatalogWatcher {
     /// Connection lifetime that produced `last_revision`; a replacement daemon restarts
     /// revisions, so deltas from another lifetime are never trusted.
     observed_generation: u64,
+    /// [`Self::next_snapshot`] took a change and has not listed the catalog since.
+    listing_due: bool,
 }
 
 /// One catalog invalidation with the sessions it changed, when the daemon could name them.
@@ -2673,14 +2675,17 @@ impl SessionCatalogWatcher {
             .await?;
         self.last_revision = snapshot.catalog_revision;
         self.observed_generation = self.connection.generation;
+        self.listing_due = false;
         Ok(snapshot)
     }
 
     /// Wait for the next catalog change and report which sessions it changed.
     ///
     /// A delta is accepted only when it starts no later than the revision this watcher last
-    /// observed on the same daemon connection. Otherwise, including after reconnecting to a
-    /// replacement daemon, the change reports `changed: None`.
+    /// observed on the same daemon connection. Otherwise the change reports `changed: None`.
+    ///
+    /// Connecting to a replacement daemon is itself a change, with revision 0: revisions restart
+    /// there, and changes made before it was reached are not announced.
     ///
     /// # Errors
     /// Returns an error when a lost daemon connection cannot be replaced, or an event cannot
@@ -2689,9 +2694,9 @@ impl SessionCatalogWatcher {
         loop {
             let event = self.connection.recv_event().await?;
             if self.connection.generation != self.observed_generation {
-                // Revisions restart with a replacement daemon.
                 self.observed_generation = self.connection.generation;
                 self.last_revision = 0;
+                // Reconnecting puts this event first; see `reconnect_and_restore`.
                 if let Event::SessionCatalogUpdated { revision, .. } = event {
                     self.last_revision = revision;
                     return Ok(SessionCatalogChange {
@@ -2715,52 +2720,55 @@ impl SessionCatalogWatcher {
 
     /// Wait for invalidation without fetching or accumulating catalog rows.
     ///
-    /// Revisions restart with a replacement daemon, and this method then skips changes until
-    /// they exceed the last one observed. [`Self::next_change`] handles replacement.
+    /// Returns 0 after connecting to a replacement daemon, like [`Self::next_change`].
     ///
     /// # Errors
     /// Returns an error when a lost daemon connection cannot be replaced, or an event cannot
     /// be decoded.
     pub async fn next_revision(&mut self) -> Result<u64, ClientError> {
-        loop {
-            if let Event::SessionCatalogUpdated { revision, .. } =
-                self.connection.recv_event().await?
-                && revision > self.last_revision
-            {
-                self.last_revision = revision;
-                return Ok(revision);
-            }
-        }
+        Ok(self.next_change().await?.revision)
     }
 
-    /// Wait for the next catalog revision and fetch its snapshot.
+    /// Wait for the next catalog change, as [`Self::next_change`] does, and fetch the snapshot.
     ///
-    /// After a daemon replacement, this skips changes like [`Self::next_revision`].
+    /// A daemon lost while listing is replaced, and its successor is listed, after a pause that
+    /// doubles each time. After any other failure the change is not lost: the next call lists at
+    /// once instead of waiting for another change.
     ///
     /// # Errors
     ///
-    /// Returns an error when the daemon connection fails or listing fails.
+    /// Returns an error when the daemon connection cannot be replaced, when listing fails, or
+    /// when one daemon after another is lost while listing.
     pub async fn next_snapshot(&mut self) -> Result<SessionList, ClientError> {
+        let mut lost = 0_u32;
+        let mut delay = RECONNECT_DELAY;
         loop {
-            match self.connection.recv_event().await? {
-                Event::SessionCatalogUpdated { revision, .. } if revision > self.last_revision => {
-                    let snapshot = self
-                        .connection
-                        .list_sessions_with_scope(self.scope.clone())
-                        .await?;
-                    self.last_revision = snapshot.catalog_revision.max(revision);
+            if !self.listing_due {
+                self.next_change().await?;
+                self.listing_due = true;
+            }
+            match self
+                .connection
+                .list_sessions_with_scope(self.scope.clone())
+                .await
+            {
+                Ok(snapshot) => {
+                    self.listing_due = false;
+                    self.last_revision = snapshot.catalog_revision.max(self.last_revision);
                     return Ok(snapshot);
                 }
-                Event::SessionCatalogUpdated { .. }
-                | Event::Session(_)
-                | Event::SessionLive(_)
-                | Event::RuntimeWork(_)
-                | Event::SessionViewResyncRequired { .. }
-                | Event::ClientToolInvocation(_)
-                | Event::ClientToolCancelled { .. }
-                | Event::ClientToolClaimLost { .. }
-                | Event::SessionSubscription(_)
-                | Event::DaemonShutdown { .. } => {}
+                Err(error) if error.is_daemon_unavailable() || error.is_daemon_stopped() => {
+                    // The next wait finds the connection lost, replaces it, which can start a
+                    // daemon, and reports the replacement as a change.
+                    self.listing_due = false;
+                    if lost == RECONNECT_ATTEMPTS {
+                        return Err(error);
+                    }
+                    lost += 1;
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -3473,6 +3481,7 @@ impl BcodeClient {
         connection.subscribe_catalog_updates().await?;
         Ok(SessionCatalogWatcher {
             observed_generation: connection.generation,
+            listing_due: false,
             connection,
             last_revision: 0,
             scope,
@@ -7571,6 +7580,11 @@ const DAEMON_PROBE_DELAY: Duration = Duration::from_millis(250);
 /// seconds of backoff).
 const RECONNECT_ATTEMPTS: u32 = 8;
 
+/// The first pause between those attempts; it doubles up to [`MAX_RECONNECT_DELAY`].
+const RECONNECT_DELAY: Duration = Duration::from_millis(25);
+
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
 /// Long-lived client connection.
 #[derive(Debug)]
 pub struct ClientConnection {
@@ -8129,7 +8143,7 @@ impl ClientConnection {
         // starts it again.
         client.daemon_live().await;
         let restore_state = self.restore_state.clone();
-        let mut delay = Duration::from_millis(25);
+        let mut delay = RECONNECT_DELAY;
         let mut attempts = 0_u32;
         let mut replacement = loop {
             match client.connect(&self.reconnect_name).await {
@@ -8139,13 +8153,22 @@ impl ClientConnection {
                 Err(error) if error.is_daemon_unavailable() && attempts < RECONNECT_ATTEMPTS => {
                     attempts += 1;
                     tokio::time::sleep(delay).await;
-                    delay = delay.saturating_mul(2).min(Duration::from_secs(2));
+                    delay = delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
                 }
                 Err(error) => return Err(error),
             }
         };
         replacement.restore_connection_state(&restore_state).await?;
         let mut pending_events = std::mem::take(&mut self.pending_events);
+        if restore_state.catalog_updates {
+            // Revisions restart with the replacement, and what changed before it was subscribed
+            // to is not announced: drop the old announcements and report one unattributed change.
+            pending_events.retain(|event| !matches!(event, Event::SessionCatalogUpdated { .. }));
+            pending_events.push_front(Event::SessionCatalogUpdated {
+                revision: 0,
+                delta: None,
+            });
+        }
         pending_events.append(&mut replacement.pending_events);
         if let Some(attachment) = &restore_state.attached_session {
             pending_events.push_back(Event::SessionViewResyncRequired {
@@ -9765,6 +9788,198 @@ mod client_timeout_tests {
             .unwrap();
         assert!(!socket_dir.join("catalog.sock").exists());
         std::fs::remove_dir(socket_dir).unwrap();
+    }
+
+    /// Answer `count` requests on a new connection to a daemon whose catalog is at `revision`.
+    #[cfg(unix)]
+    async fn serve_catalog(
+        listener: &crate::ipc_test_support::SocketListener,
+        revision: u64,
+        count: usize,
+    ) -> bcode_ipc::LocalIpcStream {
+        use bcode_ipc::{Request, Response, ResponsePayload};
+        let mut stream = listener.accept().await.unwrap();
+        for _ in 0..count {
+            let request = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
+            let payload = match bcode_ipc::decode_request(&request.payload).unwrap() {
+                Request::Hello { .. } => ResponsePayload::Hello {
+                    protocol_version: bcode_ipc::ProtocolVersion::current(),
+                    client_id: bcode_session_models::ClientId::new(),
+                    daemon: matching_daemon_status(),
+                },
+                Request::SubscribeCatalogUpdates => ResponsePayload::CatalogUpdatesSubscribed,
+                Request::ListSessionsWithScope { .. } => ResponsePayload::SessionList {
+                    sessions: vec![],
+                    catalog_status: bcode_session_models::SessionCatalogStatus::Loaded,
+                    catalog_sources: vec![],
+                    catalog_revision: revision,
+                },
+                other => panic!("unexpected {other:?}"),
+            };
+            bcode_ipc::send_envelope(
+                &mut stream,
+                &bcode_ipc::response_envelope(request.request_id, &Response::Ok(payload)).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        stream
+    }
+
+    #[cfg(unix)]
+    async fn announce_catalog(stream: &mut bcode_ipc::LocalIpcStream, revision: u64) {
+        let event = bcode_ipc::Event::SessionCatalogUpdated {
+            revision,
+            delta: None,
+        };
+        bcode_ipc::send_envelope(stream, &bcode_ipc::event_envelope(&event).unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn catalog_waits_report_a_replacement_daemon_and_its_restarted_revisions() {
+        let socket_dir =
+            std::path::PathBuf::from(format!("/tmp/bcx-{}", SessionOpenOperationId::new()));
+        crate::ipc_test_support::create_socket_directory(&socket_dir).unwrap();
+        let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.join("catalog.sock"));
+        let listener = crate::ipc_test_support::SocketListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            // Hello, subscription and the initial list.
+            drop(serve_catalog(&listener, 40, 3).await);
+            // The replacement goes away again, before it answers the list.
+            drop(serve_catalog(&listener, 1, 2).await);
+            let mut stream = serve_catalog(&listener, 2, 3).await;
+            announce_catalog(&mut stream, 3).await;
+            drop(stream);
+            let mut stream = serve_catalog(&listener, 1, 2).await;
+            announce_catalog(&mut stream, 1).await;
+            assert!(bcode_ipc::recv_envelope(&mut stream).await.is_err());
+        });
+        let client = BcodeClient::new(endpoint).with_request_timeout(Duration::from_secs(5));
+        let mut watcher = client.watch_session_catalog().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            assert_eq!(
+                watcher.initial_snapshot().await.unwrap().catalog_revision,
+                40
+            );
+            let snapshot = watcher.next_snapshot().await.unwrap();
+            assert_eq!(snapshot.catalog_revision, 2, "the replacement is listed");
+            assert_eq!(watcher.next_revision().await.unwrap(), 3);
+            assert_eq!(watcher.next_revision().await.unwrap(), 0, "replaced");
+            assert_eq!(watcher.next_revision().await.unwrap(), 1);
+        })
+        .await
+        .unwrap();
+        drop(watcher);
+        server.await.unwrap();
+        std::fs::remove_dir(socket_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemons_that_all_die_while_listing_are_reported_and_a_late_list_is_asked_again() {
+        let socket_dir =
+            std::path::PathBuf::from(format!("/tmp/bcy-{}", SessionOpenOperationId::new()));
+        crate::ipc_test_support::create_socket_directory(&socket_dir).unwrap();
+        let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.join("catalog.sock"));
+        let listener = crate::ipc_test_support::SocketListener::bind(&endpoint).unwrap();
+        let (reported, first_part_done) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            // Every daemon accepts the watcher and dies when it is asked for the list.
+            let dying = async {
+                let mut served = 0_u32;
+                loop {
+                    let mut stream = serve_catalog(&listener, 1, 2).await;
+                    if served == 0 {
+                        announce_catalog(&mut stream, 1).await;
+                    }
+                    bcode_ipc::recv_envelope(&mut stream).await.unwrap();
+                    served += 1;
+                    if served == super::RECONNECT_ATTEMPTS + 1 {
+                        break;
+                    }
+                }
+            };
+            dying.await;
+            first_part_done.await.unwrap();
+            // The next one answers the first list too late. No other change is announced.
+            let mut stream = serve_catalog(&listener, 5, 2).await;
+            let late = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
+            let request = bcode_ipc::recv_envelope(&mut stream).await.unwrap();
+            for (request, revision) in [(late, 5), (request, 6)] {
+                let response = bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::SessionList {
+                    sessions: vec![],
+                    catalog_status: bcode_session_models::SessionCatalogStatus::Loaded,
+                    catalog_sources: vec![],
+                    catalog_revision: revision,
+                });
+                bcode_ipc::send_envelope(
+                    &mut stream,
+                    &bcode_ipc::response_envelope(request.request_id, &response).unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            assert!(bcode_ipc::recv_envelope(&mut stream).await.is_err());
+        });
+        let client = BcodeClient::new(endpoint).with_request_timeout(Duration::from_secs(1));
+        let mut watcher = client.watch_session_catalog().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let started = std::time::Instant::now();
+            let lost = watcher.next_snapshot().await.unwrap_err();
+            assert!(lost.is_daemon_unavailable(), "{lost:?}");
+            assert!(
+                started.elapsed() > super::MAX_RECONNECT_DELAY,
+                "the pauses grow"
+            );
+            reported.send(()).unwrap();
+            let late = watcher.next_snapshot().await.unwrap_err();
+            assert!(
+                matches!(late, ClientError::RequestTimeout { .. }),
+                "{late:?}"
+            );
+            let snapshot = watcher.next_snapshot().await.unwrap();
+            assert_eq!(snapshot.catalog_revision, 6);
+        })
+        .await
+        .unwrap();
+        drop(watcher);
+        server.await.unwrap();
+        std::fs::remove_dir(socket_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrong_arguments_are_named_instead_of_blaming_the_response() {
+        fn rejected<T: std::fmt::Debug>(result: &Result<T, ClientError>, part: &str) {
+            assert!(
+                matches!(result, Err(ClientError::Protocol(message)) if message.contains(part)),
+                "{result:?}"
+            );
+        }
+        // Nothing listens here: each argument is refused before a connection is made.
+        let client = BcodeClient::new(bcode_ipc::IpcEndpoint::unix_socket("/nonexistent/b.sock"));
+        let check = |id: &str, models: Vec<String>, seconds, allow| {
+            client.check_models_with_id(id.into(), None, None, models, seconds, allow)
+        };
+        let model = || vec!["model".to_owned()];
+        rejected(&check("a b", model(), 5, true).await, "ID");
+        rejected(&check("a", model(), 5, false).await, "not allowed");
+        rejected(&check("a", vec![], 5, true).await, "1 to 16");
+        rejected(&check("a", model(), 61, true).await, "60 seconds");
+        rejected(
+            &client
+                .turn_judgement_observation(SessionId::new(), "")
+                .await,
+            "turn ID",
+        );
+        rejected(
+            &client
+                .rank_optional_context(&"x".repeat(bcode_model::judgement::MAX_REQUEST_BYTES), &[])
+                .await,
+            "bytes",
+        );
     }
 
     #[cfg(unix)]
