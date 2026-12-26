@@ -23,6 +23,24 @@ pub struct ToolCallAccumulator {
     pub started: bool,
 }
 
+impl ToolCallAccumulator {
+    /// Replace the accumulated arguments with the provider's complete ones.
+    ///
+    /// Reported deltas cannot be taken back. If the complete arguments do not start with the part
+    /// already reported, nothing more of them is reported as a delta, and only the finished call
+    /// carries them.
+    fn replace_arguments(&mut self, arguments: &str) {
+        let continues = self
+            .arguments
+            .get(..self.emitted_argument_bytes)
+            .is_some_and(|reported| arguments.starts_with(reported));
+        if !continues {
+            self.emitted_argument_bytes = arguments.len();
+        }
+        arguments.clone_into(&mut self.arguments);
+    }
+}
+
 /// Partial state for one streamed reasoning item.
 #[derive(Debug, Default)]
 pub struct ReasoningItemAccumulator {
@@ -261,7 +279,10 @@ pub fn process_responses_function_arguments_done(
 ) {
     let output_index = reported_output_index(event);
     if let Some(arguments) = event.get("arguments").and_then(serde_json::Value::as_str) {
-        tool_calls.entry(output_index).or_default().arguments = arguments.to_string();
+        tool_calls
+            .entry(output_index)
+            .or_default()
+            .replace_arguments(arguments);
     }
 }
 
@@ -346,12 +367,8 @@ fn message_item_parts(event: &serde_json::Value) -> Option<&Vec<serde_json::Valu
 /// Apply a `function_call` output item, reporting a tool-call start once id and name are known.
 ///
 /// `resolve_tool_name` maps the provider-visible tool name back to its original name. Once the call
-/// has started, argument bytes beyond those already reported are sent as a delta.
-///
-/// # Panics
-///
-/// Panics if arguments that replaced the accumulated ones are longer than the part already reported
-/// and that reported length falls inside a UTF-8 character of the replacement.
+/// has started, arguments beyond those already reported are sent as a delta. Complete arguments that
+/// contradict the reported part replace the accumulated ones without another delta.
 pub fn process_responses_output_item(
     event: &serde_json::Value,
     sink: &impl ResponsesEventSink,
@@ -377,7 +394,7 @@ pub fn process_responses_output_item(
     if let Some(arguments) = item.get("arguments").and_then(serde_json::Value::as_str)
         && !arguments.is_empty()
     {
-        entry.arguments = arguments.to_string();
+        entry.replace_arguments(arguments);
     }
     if !entry.started
         && let (Some(id), Some(name)) = (&entry.id, &entry.name)
@@ -389,10 +406,11 @@ pub fn process_responses_output_item(
         entry.started = true;
     }
     if entry.started
-        && entry.emitted_argument_bytes < entry.arguments.len()
+        && let Some(delta) = entry.arguments.get(entry.emitted_argument_bytes..)
+        && !delta.is_empty()
         && let Some(call_id) = entry.id.clone()
     {
-        let delta = entry.arguments[entry.emitted_argument_bytes..].to_owned();
+        let delta = delta.to_owned();
         sink.push(bcode_model::ProviderTurnEvent::ToolCallDelta { call_id, delta });
         entry.emitted_argument_bytes = entry.arguments.len();
     }
@@ -712,6 +730,48 @@ mod tests {
     impl ResponsesEventSink for Recorder {
         fn push(&self, event: bcode_model::ProviderTurnEvent) {
             self.events.borrow_mut().push(event);
+        }
+    }
+
+    #[test]
+    fn contradicting_complete_arguments_are_kept_without_a_wrong_delta() {
+        let started = |arguments: &str| {
+            serde_json::json!({"output_index": 0, "item": {
+                "type": "function_call", "call_id": "call", "name": "tool", "arguments": arguments
+            }})
+        };
+        let delta = serde_json::json!({"output_index": 0, "delta": "{\"a\":1"});
+        // The reported length is inside a character, inside the text, and beyond its end.
+        for complete in ["{\"ab\u{1f600}\":2}", "{\"other\":true}", "{}"] {
+            for separate_done_event in [false, true] {
+                let recorder = Recorder::default();
+                let mut calls = BTreeMap::new();
+                let mut saw = false;
+                let rename = |name: &str| name.to_owned();
+                let mut item = |value: &serde_json::Value, calls: &mut _| {
+                    process_responses_output_item(value, &recorder, calls, &mut saw, &rename);
+                };
+                item(&started(""), &mut calls);
+                process_responses_function_arguments_delta(&delta, &recorder, &mut calls);
+                if separate_done_event {
+                    process_responses_function_arguments_done(
+                        &serde_json::json!({"output_index": 0, "arguments": complete}),
+                        &mut calls,
+                    );
+                }
+                item(&started(complete), &mut calls);
+
+                assert_eq!(calls[&0].arguments, complete);
+                let deltas = recorder
+                    .events
+                    .borrow()
+                    .iter()
+                    .filter(|event| {
+                        matches!(event, bcode_model::ProviderTurnEvent::ToolCallDelta { .. })
+                    })
+                    .count();
+                assert_eq!(deltas, 1, "{complete}");
+            }
         }
     }
 
