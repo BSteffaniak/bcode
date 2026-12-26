@@ -1275,6 +1275,15 @@ pub struct SkillActionRequest {
     pub event_sender: mpsc::Sender<super::history_flow::SessionStreamUpdate>,
 }
 
+/// Where a worktree creation was started. It can take minutes, and the user may move on meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeCreateOrigin {
+    /// The session in view, or none for a draft.
+    pub viewed: Option<SessionId>,
+    /// Whether the creation makes a new session, instead of moving the one in view.
+    pub new_session: bool,
+}
+
 /// Background work requested by local TUI event handling.
 pub enum TuiEffect {
     /// Start shallow observation using the existing application client in background work.
@@ -1595,6 +1604,8 @@ pub enum TuiEffect {
     },
     /// Create a worktree.
     CreateWorktree {
+        /// What the user was looking at when they asked for it.
+        origin: WorktreeCreateOrigin,
         /// Stable idempotency identity retained across bounded waits.
         operation_id: String,
         /// Request payload.
@@ -1602,6 +1613,7 @@ pub enum TuiEffect {
     },
     /// Wait for worktree creation progress.
     WaitWorktreeCreate {
+        origin: WorktreeCreateOrigin,
         operation_id: String,
         after_revision: u64,
     },
@@ -2086,6 +2098,8 @@ pub enum TuiEffectResult {
     },
     /// Worktree creation completed.
     CreateWorktree {
+        /// What the user was looking at when they asked for it.
+        origin: WorktreeCreateOrigin,
         /// Worktree operation snapshot.
         result: Result<bcode_worktree_models::WorktreeCreateOperationStatus, ClientError>,
     },
@@ -2210,7 +2224,7 @@ impl TuiEffectResult {
             Self::CompactContext { result, .. } => DaemonObservation::from_client_result(result),
             Self::CancelRuntimeWork { result, .. } => DaemonObservation::from_client_result(result),
             Self::AttachWorktree { result, .. } => DaemonObservation::from_client_result(result),
-            Self::CreateWorktree { result } => DaemonObservation::from_client_result(result),
+            Self::CreateWorktree { result, .. } => DaemonObservation::from_client_result(result),
             Self::CancelTurn { result, .. } | Self::PermissionResolved { result, .. } => {
                 DaemonObservation::from_client_result(result)
             }
@@ -2569,8 +2583,9 @@ impl TuiEffect {
                 path,
                 result: Err(client_error),
             },
-            Self::CreateWorktree { .. } | Self::WaitWorktreeCreate { .. } => {
+            Self::CreateWorktree { origin, .. } | Self::WaitWorktreeCreate { origin, .. } => {
                 TuiEffectResult::CreateWorktree {
+                    origin,
                     result: Err(client_error),
                 }
             }
@@ -4208,15 +4223,19 @@ impl TuiEffect {
                 },
             },
             Self::CreateWorktree {
+                origin,
                 operation_id,
                 request,
             } => TuiEffectResult::CreateWorktree {
+                origin,
                 result: client.start_worktree_create(operation_id, request).await,
             },
             Self::WaitWorktreeCreate {
+                origin,
                 operation_id,
                 after_revision,
             } => TuiEffectResult::CreateWorktree {
+                origin,
                 result: client
                     .wait_worktree_create(operation_id, after_revision, 30_000)
                     .await,

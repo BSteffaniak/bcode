@@ -4593,8 +4593,8 @@ pub fn apply_effect_result_with_frontend(
             loop_state.apply_working_directory_dialog_result(&result);
             apply_attach_worktree_result(chat, &path, result);
         }
-        TuiEffectResult::CreateWorktree { result } => {
-            apply_create_worktree_result(chat, result);
+        TuiEffectResult::CreateWorktree { origin, result } => {
+            apply_create_worktree_result(chat, origin, result);
         }
         TuiEffectResult::CancelRuntimeWork { work_id, result } => {
             apply_cancel_runtime_work_result(chat, &work_id, result);
@@ -6058,6 +6058,7 @@ fn apply_attach_worktree_result(
 
 fn apply_create_worktree_result(
     chat: &mut ActiveChat,
+    origin: super::effects::WorktreeCreateOrigin,
     result: Result<bcode_worktree_models::WorktreeCreateOperationStatus, ClientError>,
 ) {
     let status = match result {
@@ -6084,6 +6085,7 @@ fn apply_create_worktree_result(
         };
         chat.app.set_status(label.to_owned());
         chat.replace_effect(TuiEffect::WaitWorktreeCreate {
+            origin,
             operation_id: status.operation_id,
             after_revision: status.revision,
         });
@@ -6105,19 +6107,43 @@ fn apply_create_worktree_result(
             .set_status("worktree operation ended without a result".to_owned());
         return;
     };
-    let path = response.path.clone();
-    if let Some(session) = response.session {
-        let session_id = session.id;
-        chat.app.apply_session_summary(&session);
-        chat.mark_attached(session_id);
+    let path = display_from_current_dir(&response.path);
+    let warnings = response.warnings;
+    if chat.viewing_session_id() != origin.viewed {
+        // The user is somewhere else by now. Leave them there, and leave that transcript alone.
+        let session = match response.session {
+            Some(_) if origin.new_session => "; its new session is in the session list",
+            Some(_) => "; the session that asked for it moved there",
+            None => "",
+        };
+        let mut status = format!("created worktree {path}{session}");
+        for warning in &warnings {
+            status.push_str("; ");
+            status.push_str(warning);
+        }
+        chat.app.set_status(status);
+        return;
     }
-    chat.push_presentation_markdown(
-        "bcode.host",
-        format!(
-            "Created worktree\n* Path: {}",
-            display_from_current_dir(&path)
-        ),
-    );
+    if let Some(session) = response.session {
+        if origin.new_session {
+            // A new session has its own transcript and event stream, so open it like any other.
+            session_flow::start_switch_session(
+                chat,
+                session.id,
+                session_flow::initial_transcript_window_request(bmux_tui::geometry::Rect::new(
+                    0, 0, 80, 24,
+                )),
+            );
+        } else if chat.attached_session_id() == Some(session.id) {
+            chat.app.apply_session_summary(&session);
+        }
+    }
+    let mut note = format!("Created worktree\n* Path: {path}");
+    for warning in &warnings {
+        note.push_str("\n* Warning: ");
+        note.push_str(warning);
+    }
+    chat.push_presentation_markdown("bcode.host", note);
     chat.app.set_status("created worktree".to_owned());
 }
 
@@ -8096,6 +8122,101 @@ mod scheduler_tests {
         );
         assert_managed_capture_rejects_conflicts_and_overflow(&mut chat, &identity, &retained);
         chat.event_task.take().unwrap().abort();
+    }
+
+    /// Finish a creation started from `viewed` while the chat shows `now`, both `None` for a draft.
+    /// Returns the chat, and the session that it started to open.
+    fn finish_worktree_creation(
+        viewed: Option<bcode_session_models::SessionId>,
+        now: Option<bcode_session_models::SessionId>,
+        new_session: bool,
+        session_id: bcode_session_models::SessionId,
+    ) -> (ActiveChat, Option<bcode_session_models::SessionId>) {
+        let mut session = super::super::tests::session_summary(session_id);
+        session.working_directory = std::path::PathBuf::from("/tmp/worktree");
+        let (event_sender, event_receiver) = super::super::history_flow::session_stream_channel();
+        let mut chat = ActiveChat {
+            app: super::super::app::BmuxApp::new_with_history(now, &[], &[]),
+            agents: session_flow::AgentCatalog::default(),
+            attachment: now.map_or(session_flow::ChatSessionAttachment::Draft, |session_id| {
+                session_flow::ChatSessionAttachment::Attached { session_id }
+            }),
+            event_sender,
+            event_receiver,
+            event_task: None,
+            opening_session_progress: None,
+            pending_effects: super::super::effects::TuiEffectQueue::default(),
+        };
+        super::apply_create_worktree_result(
+            &mut chat,
+            super::super::effects::WorktreeCreateOrigin {
+                viewed,
+                new_session,
+            },
+            Ok(bcode_worktree_models::WorktreeCreateOperationStatus {
+                operation_id: "one".to_owned(),
+                revision: 1,
+                state: bcode_worktree_models::WorktreeCreateOperationState::Succeeded,
+                response: Some(bcode_worktree_models::WorktreeCreateResponse {
+                    repo_root: "/tmp/repo".into(),
+                    path: "/tmp/worktree".into(),
+                    branch: None,
+                    created_branch: false,
+                    setup_applied: false,
+                    provenance: None,
+                    session: Some(session),
+                    warnings: vec!["check this".to_owned()],
+                }),
+                error: None,
+            }),
+        );
+        let (effects, _notes) = chat.pending_effects.drain_runtime();
+        let opened = effects.iter().find_map(|entry| match entry.effect {
+            TuiEffect::OpenSession { session_id, .. } => Some(session_id),
+            _ => None,
+        });
+        (chat, opened)
+    }
+
+    #[test]
+    fn a_new_worktree_session_is_opened_and_the_current_one_only_updated() {
+        let session = bcode_session_models::SessionId::new();
+        let other = bcode_session_models::SessionId::new();
+        for viewed in [None, Some(other)] {
+            let (chat, opened) = finish_worktree_creation(viewed, viewed, true, session);
+            assert_eq!(opened, Some(session));
+            assert_eq!(chat.viewing_session_id(), Some(session));
+        }
+
+        let (chat, opened) = finish_worktree_creation(Some(session), Some(session), false, session);
+        assert_eq!(opened, None);
+        assert_eq!(chat.viewing_session_id(), Some(session));
+        assert_eq!(
+            chat.app.working_directory(),
+            Some(std::path::Path::new("/tmp/worktree"))
+        );
+    }
+
+    #[test]
+    fn a_finished_worktree_creation_leaves_a_user_who_moved_on_where_they_are() {
+        let session = bcode_session_models::SessionId::new();
+        let other = bcode_session_models::SessionId::new();
+        for (viewed, now, new_session) in [
+            (Some(session), Some(other), false),
+            (Some(session), None, false),
+            (None, Some(other), true),
+        ] {
+            let (chat, opened) = finish_worktree_creation(viewed, now, new_session, session);
+            assert_eq!(opened, None);
+            assert_eq!(chat.attached_session_id(), now);
+            assert_ne!(
+                chat.app.working_directory(),
+                Some(std::path::Path::new("/tmp/worktree"))
+            );
+            let status = chat.app.status();
+            assert!(status.contains("/tmp/worktree"), "{status}");
+            assert!(status.contains("check this"), "{status}");
+        }
     }
 
     #[test]

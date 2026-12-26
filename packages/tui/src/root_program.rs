@@ -1593,7 +1593,16 @@ impl BcodeRuntimeModel {
             self.exit_requested = true;
             return super::invalidation::UiInvalidation::Structural;
         }
-        super::palette_flow::apply_plugin_surface_outcome(&mut self.chat, plugin_id, outcome);
+        let viewed = self.chat.viewing_session_id();
+        super::palette_flow::apply_plugin_surface_outcome(
+            &mut self.chat,
+            plugin_id,
+            outcome,
+            super::history_flow::initial_transcript_window_request(self.committed_area),
+        );
+        if self.chat.viewing_session_id() != viewed {
+            self.handle_session_changed();
+        }
         super::invalidation::UiInvalidation::Structural
     }
 
@@ -1666,17 +1675,6 @@ impl BcodeRuntimeModel {
             if let Some(status) = outcome.status {
                 self.chat.app.set_status(status);
             }
-            if let Some(text) = outcome.append_text {
-                let (text, format) = text.into_parts();
-                if !self.chat.append_frontend_presentation_note(
-                    plugin_id.clone(),
-                    text,
-                    format,
-                    token,
-                ) {
-                    return;
-                }
-            }
             if let Some(bcode_command::CommandAction::Plugin {
                 plugin_id,
                 command_id,
@@ -1711,6 +1709,33 @@ impl BcodeRuntimeModel {
                 )
             {
                 return;
+            }
+            if let Some(session_id) = outcome.open_session
+                && !super::session_flow::managed_navigation_intercepted(
+                    &mut self.chat,
+                    Some(session_id),
+                )
+            {
+                let action = bcode_plugin_sdk::tui::PluginTuiAction::OpenSession { session_id };
+                if let Some(effect) = self.correlated_action_effect(&action)
+                    && !super::chat_loop::transfer_frontend_follow_up(&mut self.chat, token, effect)
+                {
+                    return;
+                }
+                super::session_flow::prepare_switch_session(&mut self.chat, session_id, None);
+                self.handle_session_changed();
+            }
+            // After opening a session, so that the text shows there.
+            if let Some(text) = outcome.append_text {
+                let (text, format) = text.into_parts();
+                if !self.chat.append_frontend_presentation_note(
+                    plugin_id.clone(),
+                    text,
+                    format,
+                    token,
+                ) {
+                    return;
+                }
             }
         }
         if self.exit_after_plugin_surface {
@@ -2560,8 +2585,15 @@ impl BcodeRuntimeModel {
                         }
                         super::wt_create_dialog::WorktreeCreateTarget::NewSession => None,
                     };
+                    let new_session =
+                        target == super::wt_create_dialog::WorktreeCreateTarget::NewSession;
+                    let origin = super::effects::WorktreeCreateOrigin {
+                        viewed: self.chat.viewing_session_id(),
+                        new_session,
+                    };
                     self.chat
                         .start_effect(super::effects::TuiEffect::CreateWorktree {
+                            origin,
                             operation_id: format!(
                                 "tui-worktree-{}-{}",
                                 std::process::id(),
@@ -2587,8 +2619,7 @@ impl BcodeRuntimeModel {
                                 detach: false,
                                 force: false,
                                 attach_session_id,
-                                new_session: target
-                                    == super::wt_create_dialog::WorktreeCreateTarget::NewSession,
+                                new_session,
                                 no_setup: false,
                                 unique_name: false,
                             },
@@ -12312,6 +12343,45 @@ X"
             )),
             "the chat reopens the session that opened the surface"
         );
+        drop(model);
+    }
+
+    #[tokio::test]
+    async fn a_surface_outcome_can_open_the_session_it_created_from_a_draft() {
+        let created = bcode_session_models::SessionId::new();
+        let mut model = {
+            let chat = root_test_chat();
+            let settings = super::super::chat_loop::TuiRuntimeSettings::bootstrap(
+                std::path::PathBuf::from("."),
+                &[],
+            );
+            let client = bcode_client::BcodeClient::default_endpoint();
+            let passive_client = client
+                .clone()
+                .with_daemon_availability(bcode_client::DaemonAvailability::RequireRunning);
+            let loop_state =
+                super::super::chat_loop::ChatLoopState::new(&client, &passive_client, false);
+            super::BcodeRuntimeModel::new(chat, settings, loop_state)
+        };
+        let _update = model.apply_plugin_surface_close("test.plugin", Some(serde_json::json!({})));
+        assert_eq!(model.chat.viewing_session_id(), None);
+
+        let _update = model.apply_plugin_surface_close(
+            "test.plugin",
+            Some(serde_json::json!({"open_session": created, "append_text": "created it"})),
+        );
+
+        assert_eq!(model.chat.viewing_session_id(), Some(created));
+        assert_eq!(
+            model.chat.app.ephemeral_notices().count(),
+            1,
+            "the text shows in the opened session"
+        );
+        let (effects, _notes) = model.chat.pending_effects.drain_runtime();
+        assert!(effects.iter().any(|entry| matches!(
+            entry.effect,
+            super::super::effects::TuiEffect::OpenSession { session_id, .. } if session_id == created
+        )));
         drop(model);
     }
 

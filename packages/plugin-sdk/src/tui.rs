@@ -391,7 +391,8 @@ pub struct PluginTuiSurfaceOutcome {
     /// Optional host status text.
     #[serde(default)]
     pub status: Option<String>,
-    /// Optional transcript text. Legacy strings remain plain text.
+    /// Optional transcript text. Legacy strings remain plain text. With `open_session` it shows in
+    /// that session.
     #[serde(default)]
     pub append_text: Option<PluginTuiText>,
     /// Optional plugin command to invoke after this surface closes.
@@ -403,6 +404,10 @@ pub struct PluginTuiSurfaceOutcome {
     /// Optional working directory to attach to the active session.
     #[serde(default)]
     pub set_session_working_directory: Option<String>,
+    /// Optional session to show in the chat after this surface closes. Unlike
+    /// [`PluginTuiAction::OpenSession`], leaving that session does not return to the surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_session: Option<SessionId>,
 }
 
 /// Renderer-neutral update delivered to a plugin-owned surface.

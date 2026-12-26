@@ -60,6 +60,7 @@ pub fn apply_plugin_surface_outcome(
     chat: &mut ActiveChat,
     plugin_id: &str,
     outcome: Option<serde_json::Value>,
+    initial_window_request: bcode_session_models::ProjectionWindowRequest,
 ) {
     let Some(outcome) = outcome else {
         return;
@@ -73,10 +74,6 @@ pub fn apply_plugin_surface_outcome(
     };
     if let Some(status) = outcome.status {
         chat.app.set_status(status);
-    }
-    if let Some(text) = outcome.append_text {
-        let (text, format) = text.into_parts();
-        chat.append_durable_presentation_note(plugin_id.to_owned(), text, format);
     }
     if let Some(bcode_command::CommandAction::Plugin {
         plugin_id,
@@ -112,6 +109,14 @@ pub fn apply_plugin_surface_outcome(
             chat.app
                 .set_status("no active session for worktree attach".to_string());
         }
+    }
+    if let Some(session_id) = outcome.open_session {
+        super::session_flow::start_switch_session(chat, session_id, initial_window_request);
+    }
+    // After opening a session, so that the text shows there.
+    if let Some(text) = outcome.append_text {
+        let (text, format) = text.into_parts();
+        chat.append_durable_presentation_note(plugin_id.to_owned(), text, format);
     }
 }
 
