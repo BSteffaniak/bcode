@@ -101,3 +101,47 @@ test('merged catalog carries live pricing', () => {
 
   assert.deepEqual(catalog.providers.bedrock.models['anthropic.claude-test'].pricing, pricing);
 });
+
+test('live data keeps every curated capability', () => {
+  const curated = {
+    text_input: true,
+    tool_use: true,
+    reasoning: true,
+    strict_tool_schemas: false,
+    parallel_tool_calls: true,
+    prompt_cache: true,
+    explicit_prompt_cache: true,
+    prompt_cache_ttl_seconds: [300, 3600],
+    prompt_cache_min_prefix_tokens: 1024,
+    a_later_capability: 'kept',
+  };
+  const ttlPricing = {
+    ...pricing,
+    rules: [{ bucket: 'cache_write_input', price_micros: 6_000_000, cache_ttl_seconds: 3600 }],
+  };
+  const merged = (live) => {
+    const catalog = { providers: { bedrock: { models: {
+      claude: { model_id: 'claude', pricing: ttlPricing, capabilities: { ...curated } },
+    } } } };
+    mergeSnapshot(catalog, {
+      provider_id: 'bedrock',
+      generated_at: '2026-01-01T00:00:00Z',
+      models: { claude: { model_id: 'claude', capabilities: live } },
+    });
+    return catalog.providers.bedrock.models.claude.capabilities;
+  };
+
+  // The shape that Bedrock discovery reports.
+  assert.deepEqual(
+    merged({ text_input: true, image_input: true, tool_use: false, reasoning: false, prompt_cache: false }),
+    { ...curated, image_input: true },
+  );
+  const extended = merged({
+    prompt_cache_ttl_seconds: [86_400, 300],
+    prompt_cache_min_prefix_tokens: 512,
+    parallel_tool_calls: false,
+  });
+  assert.deepEqual(extended.prompt_cache_ttl_seconds, [300, 3600, 86_400]);
+  assert.equal(extended.prompt_cache_min_prefix_tokens, 512);
+  assert.equal(extended.parallel_tool_calls, false);
+});

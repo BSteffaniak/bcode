@@ -261,18 +261,29 @@ function liveOnlyEntry(liveModel) {
   };
 }
 
+// Capabilities that also state "not supported", where the live value is the newer one.
+const TRI_STATE_CAPABILITIES = new Set([
+  'parallel_tool_calls',
+  'required_tool_choice',
+  'named_tool_choice',
+  'strict_tool_schemas',
+]);
+
+// Follows `merge_capabilities` of packages/model-catalog and keeps fields unknown to this Worker.
 function mergeCapabilities(left, right) {
-  const keys = [
-    'text_input',
-    'image_input',
-    'text_output',
-    'tool_use',
-    'structured_outputs',
-    'reasoning',
-    'prompt_cache',
-    'native_web_search',
-  ];
-  return Object.fromEntries(keys.map((key) => [key, Boolean(left[key] || right[key])]));
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  return Object.fromEntries([...keys].map((key) => [key, mergeCapability(key, left[key], right[key])]));
+}
+
+function mergeCapability(key, left, right) {
+  if (left === undefined || left === null) return right;
+  if (right === undefined || right === null) return left;
+  if (key === 'prompt_cache_min_prefix_tokens') return Math.min(left, right);
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return [...new Set([...left, ...right])].sort((a, b) => a - b);
+  }
+  if (typeof left === 'boolean' && !TRI_STATE_CAPABILITIES.has(key)) return left || right;
+  return right;
 }
 
 function liveSummary(snapshots, env) {
