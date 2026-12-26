@@ -27,6 +27,8 @@ pub enum ReasoningEffort {
     /// High provider-level thinking.
     High,
     /// Maximum provider-level thinking.
+    ///
+    /// OpenAI-compatible and Codex upstreams are sent `high` instead.
     #[serde(alias = "xhigh")]
     Max,
 }
