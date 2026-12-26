@@ -18,11 +18,13 @@ enum Operation {
     /// Use a repository's runners as machines.
     ///
     /// Commits the machine workflow to its default branch, unless it has one. Repositories chosen
-    /// before stay in use; this one becomes the usual one, for machines that name none.
+    /// before stay in use; this one becomes the usual one, for machines that name none and are not
+    /// created from a checkout of another one in use.
     Init {
         /// The repository, as OWNER/REPOSITORY.
         repository: String,
-        /// Account to use for it, of those that `gh` is signed in to [default: the active one].
+        /// Account to use for it, of those that `gh` is signed in to [default: the one given for it
+        /// before, else the active one].
         #[arg(long)]
         account: Option<String>,
     },

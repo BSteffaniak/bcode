@@ -56,7 +56,7 @@ impl Failure {
     }
 }
 
-/// The repository's runners, and what this computer keeps to reach them.
+/// The chosen repositories' runners, and what this computer keeps to reach them.
 pub struct Github {
     gh: PathBuf,
     /// Shared with `bmux machine`, so that both reach the same machines.
@@ -306,8 +306,8 @@ impl Github {
         })
     }
 
-    /// Use a repository for machines, and for those that name none, adding the workflow unless it
-    /// has one. Returns whether it was added.
+    /// Use a repository for machines and make it the usual one, adding the workflow unless it has
+    /// one. Returns whether it was added.
     pub fn init(&self, repository: &str, account: Option<&str>) -> Result<bool, Failure> {
         checked_repository(repository)?;
         if let Some(account) = account {
@@ -338,8 +338,8 @@ impl Github {
         Ok(added)
     }
 
-    /// Stop using a repository. Its workflow stays. Returns the one that machines now use unless
-    /// they name another.
+    /// Stop using a repository. Its workflow stays. Returns the usual one of those still in use,
+    /// if any.
     pub fn forget(&self, repository: &str) -> Result<Option<String>, Failure> {
         let mut chosen = self.repositories()?;
         let before = chosen.len();
