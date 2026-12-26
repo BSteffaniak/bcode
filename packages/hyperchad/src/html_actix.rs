@@ -203,8 +203,9 @@ pub fn build_app_with_runtime(
 
 /// Apply explicit trusted cross-origin read grants before starting the server.
 ///
-/// Same-origin hosting requires no grants; application authorization is unchanged, so
-/// cross-origin callers must also be listed in [`HyperChadAppState::with_browser_origins`].
+/// Same-origin hosting requires no grants; application authorization is unchanged, so every
+/// browser origin, even the listener's own, must also be listed in
+/// [`HyperChadAppState::with_browser_origins`].
 ///
 /// # Errors
 /// Rejects malformed origins rather than granting wildcard CORS access.
