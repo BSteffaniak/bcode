@@ -177,9 +177,9 @@ pub struct ReviewChange {
 
 /// Which files a bulk viewed change selects.
 ///
-/// Selectors narrow each other: the files of the named layers (every layer when none), then the
-/// named paths, the glob, or those unchanged since the reviewer last looked; `all` takes every
-/// file of the selected layers.
+/// Selectors narrow each other: the files of the named layers (those the review's view shows when
+/// none), then the named paths, the glob, or those unchanged since the reviewer last looked; `all`
+/// takes every file of the selected layers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct FileSelection {
     /// Exact file paths.
@@ -440,7 +440,7 @@ impl ReviewTools<'_> {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::Invalid`] when the selection selects nothing, a glob is invalid, or a
+    /// * [`AssistantError::Invalid`] when `selection` sets no selector, a glob is invalid, or a
     ///   layer is not one of the review's.
     /// * [`AssistantError::Store`] / [`AssistantError::Data`] when state or the repository
     ///   cannot be read or written.
@@ -598,7 +598,7 @@ impl ReviewTools<'_> {
         Ok((selected, not_found))
     }
 
-    /// Indices of the resolved sources `layers` names (`None`: every source).
+    /// Indices of the resolved sources `layers` names (`None` when it is empty).
     fn selected_sources(
         review: &OpenReview,
         layers: &[String],
