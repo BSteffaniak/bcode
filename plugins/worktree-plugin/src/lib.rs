@@ -2,7 +2,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Git worktree tool plugin for Bcode.
+//! Git worktree plugin for Bcode: model tools, palette commands and Atlas contributions, plus
+//! terminal UI and a CLI with the `tui` feature.
 
 mod atlas;
 mod atlas_watch;
@@ -40,7 +41,8 @@ const WORKTREE_NODE_SCHEMA: &str = "bcode.worktree.node";
 /// The `[[visual_adapters]]` entry that renders worktree nodes on the Atlas plane.
 const WORKTREE_NODE_ADAPTER: &str = "worktree-node-card";
 
-/// worktree plugin.
+/// The plugin's service provider: worktree tools, commands, Atlas contributions with their change
+/// notifications, and Atlas node cards.
 ///
 /// Runs concurrently: the Atlas notification watch stays open for as long as the host consumes
 /// it, which an exclusively executed plugin could not serve beside its other calls.

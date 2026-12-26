@@ -26,6 +26,8 @@ use bmux_tui_components::text_input_box::{
 };
 use std::str::FromStr;
 
+/// The plugin's terminal contributions: keymap actions, the attach, create and remove surfaces,
+/// and the cards for worktree tool requests and results.
 #[must_use]
 pub fn worktree_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
     use bcode_plugin_sdk::tui::keymap::controls::ControlAction;

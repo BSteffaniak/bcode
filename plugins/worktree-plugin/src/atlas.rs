@@ -1,9 +1,10 @@
 //! Worktree contributions to the Atlas plane (`atlas/v1`).
 //!
 //! * Each Git worktree of a repository the plane shows becomes a node in that repository's
-//!   zone, titled by its branch.
+//!   zone, titled by its branch (by its directory name when detached).
 //! * A "Worktrees" view preset groups sessions by project, then worktree.
-//! * Session panels running inside a Bcode-managed worktree carry a badge naming it.
+//! * Session panels running inside a worktree under `.bcode/worktrees/` (the default worktree
+//!   root) carry a badge naming it.
 //!
 //! Changes are pushed: the host's notification watch is served from the plugin's
 //! [`AtlasWatch`](crate::atlas_watch::AtlasWatch) feed, which a bounded filesystem watcher on the listed repositories' Git
@@ -312,7 +313,8 @@ fn worktree_node(root: &Path, worktree: &WorktreeInfo) -> PluginNode {
 }
 
 /// The payload of a worktree node's card (`bcode.worktree.node` v1): what the generic
-/// presentation cannot lay out, namely its role in the repository and where it lives.
+/// presentation cannot lay out, namely its role in the repository and where it lives. The card
+/// also needs its branch and commit, so those are included.
 pub fn node_visual(root: &Path, worktree: &WorktreeInfo) -> serde_json::Value {
     let managed = managed_worktree(&worktree.path).map(|(_, name)| name);
     let relative = worktree

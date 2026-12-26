@@ -11,8 +11,10 @@
 //!
 //! Every relevant change bumps the plugin's notification feed with the `nodes` scope; the feed
 //! folds bursts into one notification and the host turns it into one re-read. At most
-//! [`MAX_WATCHED_REPOSITORIES`] repositories and [`MAX_WATCHED_PATHS`] paths are watched; the
-//! least recently listed repository is dropped first. Disabling the plugin drops the watcher.
+//! [`MAX_WATCHED_REPOSITORIES`] repositories and [`MAX_WATCHED_PATHS`] paths are watched. Past
+//! the repository limit, the least recently listed repository is dropped; past the path limit,
+//! the remaining paths of the repository being registered go unwatched. Disabling the plugin
+//! drops the watcher.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -193,8 +195,8 @@ fn watch_targets(common: &Path) -> Vec<(PathBuf, RecursiveMode)> {
 }
 
 /// Whether a filesystem event can change worktree nodes: a worktree added or removed, a
-/// `HEAD` moved, or a branch tip or packed refs rewritten. Lock files, the index, logs and
-/// object writes are noise.
+/// `HEAD` moved, or a branch tip or packed refs rewritten. Lock files, the index and object
+/// writes are noise.
 fn relevant(event: &notify::Event) -> bool {
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
