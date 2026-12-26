@@ -6,7 +6,8 @@
 //!
 //! Git commands run the user's own `git`, so hooks, credential helpers, signing, attributes and
 //! configuration apply as they do in a terminal, except that a few settings are forced to keep
-//! output parseable and git's terminal prompts are disabled. Output is requested in stable
+//! output parseable, git's terminal prompts are disabled and an inherited `GIT_DIR`,
+//! `GIT_WORK_TREE` or `GIT_INDEX_FILE` is ignored. Output is requested in stable
 //! machine-readable formats and parsed into [`bcode_git_models`] types.
 //!
 //! Commands are synchronous; interactive frontends should run them off their input thread.

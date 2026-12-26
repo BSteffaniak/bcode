@@ -29,6 +29,9 @@ pub enum PatchDirection {
 ///
 /// Returns `Ok(None)` when the selection contains no changed lines.
 ///
+/// The file's header is kept as it is, so a rename or mode change is applied with any selection,
+/// and git rejects part of a deletion applied forward or of an addition applied in reverse.
+///
 /// # Errors
 /// * [`GitError::Unsupported`] for binary files.
 pub fn build_patch(

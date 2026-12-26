@@ -105,7 +105,7 @@ pub struct PushOptions {
     pub refspec: Option<String>,
     /// Use `--force-with-lease`.
     pub force_with_lease: bool,
-    /// Use `--force`.
+    /// Use `--force`, which overrides `force_with_lease`.
     pub force: bool,
     /// Configure the pushed branch as upstream.
     pub set_upstream: bool,
@@ -146,7 +146,7 @@ pub struct LogQuery {
     pub revision: Option<String>,
     /// Include all refs; `revision` is then ignored.
     pub all: bool,
-    /// Maximum commits.
+    /// Maximum commits; 300 by default.
     pub limit: usize,
     /// Commits to skip.
     pub skip: usize,
@@ -154,7 +154,8 @@ pub struct LogQuery {
     pub path: Option<String>,
     /// Commit message filter (`--grep`), a case-insensitive regular expression.
     pub grep: Option<String>,
-    /// Author filter.
+    /// Author filter (`--author`), a regular expression; case-insensitive only when `grep` is
+    /// set.
     pub author: Option<String>,
 }
 
@@ -173,6 +174,10 @@ impl Default for LogQuery {
 }
 
 /// A discovered repository worktree.
+///
+/// Paths given to git commands are relative to the worktree root. Unless documented as matched
+/// literally, they are git pathspecs: `*`, `?`, `[` and a leading `:` are special, so a file
+/// name containing them can match other files too.
 #[derive(Debug, Clone)]
 pub struct Repository {
     runner: GitRunner,
@@ -180,11 +185,12 @@ pub struct Repository {
 }
 
 impl Repository {
-    /// Discover the repository containing `path`.
+    /// Discover the repository containing the directory `path`.
     ///
     /// # Errors
-    /// * [`GitError::NotARepository`] when `path` is not inside a worktree.
-    /// * [`GitError::Io`] when git cannot be run.
+    /// * [`GitError::NotARepository`] when git finds no worktree there, or refuses to use it (as
+    ///   for unsafe ownership).
+    /// * [`GitError::Io`] when git cannot be run in `path`, as when it is not a directory.
     pub fn discover(path: impl AsRef<Path>, log: CommandLog) -> Result<Self, GitError> {
         let path = path.as_ref();
         let probe = GitRunner::new(path, log.clone());
@@ -379,8 +385,8 @@ impl Repository {
     }
 
     /// Lines added and removed per (new) path for `target`, limited to `paths` when given
-    /// (matched literally, directories covering everything beneath them). Untracked files
-    /// are not included; see [`Self::untracked_line_stats`].
+    /// (matched literally, directories covering everything beneath them; an empty list does not
+    /// limit). Untracked files are not included; see [`Self::untracked_line_stats`].
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
@@ -428,8 +434,9 @@ impl Repository {
 
     /// Index entries by path, each as a fingerprint of its mode, object and stage (all
     /// stages of a conflicted path together), limited to `paths` when given (matched
-    /// literally, directories covering everything beneath them). Stat data is left out, so
-    /// rewrites of the index that only refresh it change no fingerprint.
+    /// literally, directories covering everything beneath them; an empty list does not limit).
+    /// Stat data is left out, so rewrites of the index that only refresh it change no
+    /// fingerprint.
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
@@ -481,8 +488,12 @@ impl Repository {
 
     /// Diff for a target, optionally limited to paths.
     ///
+    /// Output is decoded as lossy UTF-8, so a patch built from lines that are not UTF-8 fails to
+    /// apply or writes replacement characters.
+    ///
     /// # Errors
-    /// * [`GitError`] when git fails or output is malformed.
+    /// * [`GitError`] when git fails or output is malformed. `git stash show` takes no paths, so
+    ///   [`DiffTarget::Stash`] fails with any.
     /// * [`GitError::Unsupported`] for [`DiffTarget::Untracked`] without exactly one path.
     pub fn diff(
         &self,
@@ -789,7 +800,7 @@ impl Repository {
             .collect())
     }
 
-    /// Check out one path as it was in a revision.
+    /// Check out one path as it was in a revision, overwriting it in the index and worktree.
     ///
     /// # Errors
     /// * [`GitError`] when the path does not exist in the revision or git fails.
@@ -1056,7 +1067,8 @@ impl Repository {
         }
     }
 
-    /// Unstage everything.
+    /// Unstage everything. During a merge, cherry-pick or revert, this also ends the operation,
+    /// keeping the worktree.
     ///
     /// # Errors
     /// * [`GitError`] when git fails.
@@ -1078,9 +1090,10 @@ impl Repository {
         self.with_paths(&["add", "--intent-to-add"], paths)
     }
 
-    /// Discard all changes to paths: restore tracked paths from `HEAD` and delete untracked
-    /// ones. Conflicted or staged-only paths are restored in both index and worktree. Before the
-    /// first commit, tracked paths are only removed from the index; their files stay.
+    /// Discard all changes to paths: restore tracked paths from `HEAD` (deleting those it lacks)
+    /// and delete untracked ones. Conflicted or staged-only paths are restored in both index and
+    /// worktree. Before the first commit, tracked paths are only removed from the index; their
+    /// files stay.
     ///
     /// # Errors
     /// * [`GitError`] when git fails or an untracked file cannot be removed.
@@ -1398,7 +1411,7 @@ impl Repository {
     }
 
     /// Reword `HEAD` or an older commit on the current branch. Rewording `HEAD` amends it, so
-    /// staged changes go into the commit too.
+    /// staged changes go into the commit too. Pre-commit and commit-msg hooks are skipped.
     ///
     /// # Errors
     /// * [`GitError`] when the rebase stops or git fails.
@@ -1477,6 +1490,10 @@ impl Repository {
 
     /// Run an interactive rebase onto `base` with a prepared todo list (oldest first). A `None`
     /// base rewrites from the root commit.
+    ///
+    /// No editor is opened, so [`RebaseAction::Reword`](bcode_git_models::RebaseAction::Reword)
+    /// keeps the message and `Squash` keeps git's combined one. `Edit` stops the rebase and
+    /// returns `Ok`.
     ///
     /// # Errors
     /// * [`GitError`] when the rebase stops on a conflict or git fails.
@@ -1695,10 +1712,11 @@ impl Repository {
             .map(drop)
     }
 
-    /// Merge `target` into the current branch.
+    /// Merge `target` into the current branch. With `squash`, the result is only staged, not
+    /// committed.
     ///
     /// # Errors
-    /// * [`GitError`] when the merge conflicts or git fails.
+    /// * [`GitError`] when the merge conflicts, both `squash` and `no_ff` are set, or git fails.
     pub fn merge(&self, target: &str, squash: bool, no_ff: bool) -> Result<(), GitError> {
         let mut args = vec!["merge", "--no-edit"];
         if squash {
@@ -1733,9 +1751,10 @@ impl Repository {
     /// that worktree, so its files move with it; any other branch only has its ref moved.
     ///
     /// # Errors
-    /// * [`GitError`] when the branch has no upstream, the fetch fails, or the branch has
-    ///   diverged from its upstream or its worktree's changes are in the way.
-    /// * [`GitError::Unsupported`] when the upstream name has no `/` separating a remote.
+    /// * [`GitError`] when the fetch fails, the branch has diverged from its upstream or its
+    ///   worktree's changes are in the way.
+    /// * [`GitError::Unsupported`] when the branch has no upstream or the upstream name has no
+    ///   `/` separating a remote.
     pub fn fast_forward(&self, branch: &Branch) -> Result<(), GitError> {
         let upstream = branch
             .upstream
@@ -1905,10 +1924,10 @@ impl Repository {
 
     // ----- stash -----
 
-    /// Stash changes.
+    /// Stash changes. Succeeds without creating an entry when there are no changes.
     ///
     /// # Errors
-    /// * [`GitError`] when there is nothing to stash or git fails.
+    /// * [`GitError`] when git fails.
     pub fn stash_push(&self, options: &StashOptions) -> Result<(), GitError> {
         let mut args = vec!["stash".to_owned(), "push".to_owned()];
         if options.include_untracked {
@@ -1930,7 +1949,8 @@ impl Repository {
         self.runner.write(args).map(drop)
     }
 
-    /// Apply a stash, optionally dropping it.
+    /// Apply a stash, optionally dropping it. If restoring the index too fails, this retries
+    /// without, so staged changes may come back unstaged.
     ///
     /// # Errors
     /// * [`GitError`] when the stash conflicts or git fails.
@@ -1953,7 +1973,8 @@ impl Repository {
         self.runner.write(["stash", "drop", selector]).map(drop)
     }
 
-    /// Rename a stash entry, which moves it to the top of the stash list.
+    /// Rename a stash entry, which moves it to the top of the stash list. The old entry is
+    /// dropped by its index, so `entry` must be current.
     ///
     /// # Errors
     /// * [`GitError`] when git fails. The entry is dropped before it is stored again, so a
