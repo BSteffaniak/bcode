@@ -115,7 +115,7 @@ pub struct SpawnRequest {
     /// What the child does.
     #[serde(flatten)]
     pub call: ScriptCall,
-    /// The child's key; the call's ordinal position in its scope when absent.
+    /// The child's key; when absent, `#<n>`, counting the unkeyed calls of its scope from 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Maximum time the child may take, in milliseconds. For `wait`, its deadline.

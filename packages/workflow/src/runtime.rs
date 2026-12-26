@@ -252,9 +252,11 @@ impl Tx<'_> {
         self.memos.push((name.into(), value));
     }
 
-    /// Mark the start of an external effect named `name`. The mark clears when the task
-    /// commits its next state. A task of the `unsafe` class cut off while the mark is set fails
-    /// as `interrupted` instead of rerunning.
+    /// Mark the start of an external effect named `name`.
+    ///
+    /// The mark clears when the task commits its next state, even in this same commit, so the
+    /// closure that sets it must return `None`. A task of the `unsafe` class cut off while the
+    /// mark is set fails as `interrupted` instead of rerunning.
     pub fn begin_effect(&mut self, name: impl Into<String>) {
         self.effect_open = Some(name.into());
     }

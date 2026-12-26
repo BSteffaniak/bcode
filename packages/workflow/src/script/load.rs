@@ -132,11 +132,13 @@ pub struct ScriptFile {
 /// Read the script file `file_name`, holding `text`, as a definition named `name` unless it
 /// exports its own.
 ///
+/// Invalid keys or `needs` in its outline are errors in the document's `diagnostics`.
+///
 /// # Errors
 ///
 /// * Diagnostics when the runtime cannot load the file within `limits`, an export is larger
-///   than [`MAX_EXPORT_BYTES`], its static definition does not read, its outline is
-///   malformed, or it exports neither a definition nor an entry point.
+///   than [`MAX_EXPORT_BYTES`], its static definition does not read, or it exports neither a
+///   definition nor an entry point.
 pub fn load_script_file(
     runtime: &dyn ScriptRuntime,
     name: &str,

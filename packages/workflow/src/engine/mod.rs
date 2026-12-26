@@ -81,7 +81,10 @@ impl EngineConfig {
     }
 }
 
-/// A run's header, tasks and projections at one commit.
+/// A run's header, tasks and projections.
+///
+/// The header, tasks and tree are read at one commit; the graph and outputs may already reflect
+/// later ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunInspection {
     /// The header.

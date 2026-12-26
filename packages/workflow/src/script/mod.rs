@@ -8,9 +8,12 @@
 //! then abandons that execution, the task commits a durable wait on the children it was
 //! awaiting, and no thread is held while it waits. When they settle, the script runs again
 //! **from the top**. Every child call has a key, either one the script passes or the call's
-//! ordinal position in its scope, and a call whose key already has a child attaches to it,
-//! taking its outcome if it has finished, instead of creating another. A rerun after a crash
-//! is the same: it reattaches by key.
+//! position among the unkeyed calls of its scope, and a call whose key already has a child
+//! attaches to it, taking its outcome if it has finished, instead of creating another. A rerun
+//! after a crash is the same: it reattaches by key.
+//!
+//! When the script ends, its unfinished children are aborted, and those its last execution
+//! started never run. A script must await every child whose work it needs.
 //!
 //! A rerun must make the same `wf.*` calls in the same order up to the point it previously
 //! reached. A call whose key names a child created for a different request fails the script
