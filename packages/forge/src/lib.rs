@@ -590,8 +590,10 @@ impl GitHub {
         self
     }
 
-    /// Read the token from this variable before the standard ones. Only HTTPS requests use it;
-    /// `gh` is not told of it.
+    /// Read the token from this variable before the standard ones.
+    ///
+    /// The token is sent to every served host, so an Enterprise host's token also goes to
+    /// github.com when that is queried. Only HTTPS requests use it; `gh` is not told of it.
     #[must_use]
     pub fn token_env(mut self, name: impl Into<String>) -> Self {
         self.token_env = Some(name.into());
@@ -1138,7 +1140,7 @@ fn transient_error(error: &Value) -> bool {
         || message.contains("rate limit")
 }
 
-/// The messages of a GraphQL response's errors, when it reports any.
+/// The errors of a GraphQL response, when it reports any.
 fn response_errors(value: &Value) -> Option<Vec<&Value>> {
     value["errors"]
         .as_array()
