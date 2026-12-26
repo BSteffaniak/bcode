@@ -1673,11 +1673,7 @@ impl Repository {
         let merges = self.merges_since((base != "--root").then_some(base))? > 0;
         let rebase = |mode| {
             self.runner
-                .run(
-                    &GitInvocation::write(["rebase", "--interactive", "--autosquash", mode, base])
-                        .env("GIT_SEQUENCE_EDITOR", "true")
-                        .env("GIT_EDITOR", "true"),
-                )
+                .write(["rebase", "--interactive", "--autosquash", mode, base])
                 .map(drop)
         };
         if !merges {
@@ -1728,9 +1724,7 @@ impl Repository {
             "--no-rebase-merges"
         };
         let args = ["rebase", "--autostash", merges, not_option(upstream)?];
-        self.runner
-            .run(&GitInvocation::write(args).env("GIT_EDITOR", "true"))
-            .map(drop)
+        self.runner.write(args).map(drop)
     }
 
     /// Continue the in-progress rebase, merge, cherry-pick, revert or mailbox application.
@@ -1749,9 +1743,7 @@ impl Repository {
                 return Err(GitError::Unsupported("nothing to continue".into()));
             }
         };
-        self.runner
-            .run(&GitInvocation::write(command).env("GIT_EDITOR", "true"))
-            .map(drop)
+        self.runner.write(command).map(drop)
     }
 
     /// Abort the in-progress operation.
@@ -1832,24 +1824,24 @@ impl Repository {
         let mut args = vec!["rebase", "--interactive", "--autostash", "--keep-empty"];
         args.extend(extra);
         args.push(base.unwrap_or("--root"));
-        let result = self.runner.run(
-            &GitInvocation::write(args)
-                .env("GIT_SEQUENCE_EDITOR", editor)
-                .env("GIT_EDITOR", "true"),
-        );
+        let result = self
+            .runner
+            .run(&GitInvocation::write(args).env("GIT_SEQUENCE_EDITOR", editor));
         let _ = std::fs::remove_file(&todo_file);
         result.map(drop)
     }
 
     // ----- branches -----
 
-    /// Check out a branch, tag or commit.
+    /// Check out a branch, tag or commit. As in git, the name of a branch that exists on one
+    /// remote only creates the local branch tracking it. `target` is never read as a path.
     ///
     /// # Errors
-    /// * [`GitError`] when local changes would be overwritten or git fails.
+    /// * [`GitError`] when `target` names none of these, local changes would be overwritten or
+    ///   git fails.
     pub fn checkout(&self, target: &str) -> Result<(), GitError> {
         self.runner
-            .write(["checkout", not_option(target)?])
+            .write(["checkout", not_option(target)?, "--"])
             .map(drop)
     }
 
@@ -2020,9 +2012,7 @@ impl Repository {
             Some(false) => args.push("--no-rebase"),
             None => {}
         }
-        self.runner
-            .run(&GitInvocation::write(args).env("GIT_EDITOR", "true"))
-            .map(drop)
+        self.runner.write(args).map(drop)
     }
 
     /// Number of merge commits not in the upstream that [`Self::pull`] with `rebase` would
@@ -2116,7 +2106,8 @@ impl Repository {
 
     // ----- tags -----
 
-    /// Create a lightweight or annotated tag; it is annotated when `message` is given.
+    /// Create a lightweight or annotated tag; it is annotated when `message` is given. The
+    /// message is kept as it is, except that its last line is ended.
     ///
     /// # Errors
     /// * [`GitError`] when the tag exists, the name is invalid, or git fails.
@@ -2130,8 +2121,17 @@ impl Repository {
         let invocation = message.map_or_else(
             || GitInvocation::write(["tag", name, target]),
             |message| {
-                GitInvocation::write(["tag", "--annotate", "--file=-", name, target])
-                    .stdin(message.as_bytes())
+                // A signature follows the message and must start on a line of its own.
+                let end = if message.ends_with('\n') { "" } else { "\n" };
+                GitInvocation::write([
+                    "tag",
+                    "--annotate",
+                    "--cleanup=verbatim",
+                    "--file=-",
+                    name,
+                    target,
+                ])
+                .stdin(format!("{message}{end}"))
             },
         );
         self.runner.run(&invocation).map(drop)

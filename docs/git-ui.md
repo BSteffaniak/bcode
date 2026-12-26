@@ -29,7 +29,9 @@ configuration behave exactly as they do in a terminal. Every invocation forces s
 (`color.ui=never`, `core.quotepath=false`, standard diff prefixes, `--no-pager`), and read-only
 commands set `GIT_OPTIONAL_LOCKS=0` so refreshing never contends with other git processes.
 `GIT_TERMINAL_PROMPT=0` makes credential prompts fail fast instead of hanging the UI; use a
-credential helper or SSH agent for remotes that require authentication.
+credential helper or SSH agent for remotes that require authentication. Git is never left waiting
+for an editor nobody sees either: `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` are `true`, which keeps
+the text git prepared. Hooks inherit them. Committing with `$EDITOR` runs in the terminal instead.
 
 All repository work runs off the input thread. Panel data loads in parallel and repeated
 navigation coalesces to the latest request, so large repositories stay responsive. Mutations run

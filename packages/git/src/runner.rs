@@ -32,6 +32,17 @@ const FORCED_CONFIG: &[&str] = &[
     "log.showsignature=false",
 ];
 
+/// Environment of every invocation, unless it sets a variable itself. Nobody sees an editor git
+/// opens, so git would wait for it forever: `true` accepts the text git prepared. These two win
+/// over `core.editor`, `sequence.editor`, `VISUAL` and `EDITOR`.
+const FORCED_ENV: &[(&str, &str)] = &[
+    ("GIT_EDITOR", "true"),
+    ("GIT_SEQUENCE_EDITOR", "true"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("LC_MESSAGES", "C"),
+    ("LANGUAGE", "C"),
+];
+
 /// Columns of the terminal commands in the command log run on; interpret their output at
 /// this size.
 pub const COMMAND_TERMINAL_COLUMNS: u16 = 160;
@@ -380,13 +391,13 @@ impl GitRunner {
             .args(["-c", "color.ui=auto"])
             .args(&invocation.args)
             .current_dir(&self.cwd)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_MESSAGES", "C")
-            .env("LANGUAGE", "C")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .capture_stdout();
+        for (key, value) in FORCED_ENV {
+            command = command.env(key, value);
+        }
         for (key, value) in &invocation.env {
             command = command.env(key, value);
         }
@@ -445,9 +456,6 @@ impl GitRunner {
             .args(["-c", "color.ui=never"])
             .args(&invocation.args)
             .current_dir(&self.cwd)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_MESSAGES", "C")
-            .env("LANGUAGE", "C")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -458,6 +466,7 @@ impl GitRunner {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command.envs(FORCED_ENV.iter().copied());
         for (key, value) in &invocation.env {
             command.env(key, value);
         }

@@ -3900,3 +3900,18 @@ fn a_lost_watch_is_made_up_for_by_asking_at_intervals() {
     assert_eq!(tick_after_interval(None), 1);
     assert_eq!(tick_after_interval(Some(true)), 0);
 }
+
+#[test]
+fn checking_out_the_name_of_a_file_keeps_its_changes() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "notes", "old\n", "init");
+        std::fs::write(path.join("notes"), "unsaved\n").unwrap();
+    });
+    harness.keys(&["3", "c"]);
+    harness.paste("notes");
+    harness.keys(&["enter"]);
+    let screen = harness.screen(160, 40);
+    assert!(screen.contains("invalid reference: notes"), "{screen}");
+    let content = std::fs::read_to_string(harness.path().join("notes")).unwrap();
+    assert_eq!(content, "unsaved\n");
+}
