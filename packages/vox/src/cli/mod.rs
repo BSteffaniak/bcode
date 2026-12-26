@@ -25,7 +25,7 @@ mod tests;
     about = "Local-first final-only voice dictation"
 )]
 struct Cli {
-    /// Explicit TOML config file; missing explicit files are errors.
+    /// TOML config for serve, transcribe and doctor (others ignore it); missing files are errors.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Machine-readable output (watch emits newline-delimited JSON).
@@ -142,6 +142,10 @@ enum ConfigCommand {
 /// failed service requests, model operations, WAV processing or output writes.
 /// Errors may carry internal context: frontends should use [`diagnostic`] rather
 /// than printing their raw display representation at a public boundary.
+///
+/// # Panics
+/// Can panic if called from within an async runtime to download a model or use
+/// cloud recognition.
 pub fn run() -> Result<()> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,

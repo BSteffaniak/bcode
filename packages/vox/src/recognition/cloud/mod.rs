@@ -43,6 +43,10 @@ const MAX_PROMPT_BYTES: usize = 16 * 1024;
 /// # Errors
 /// Returns a redacted error for non-cloud selection, invalid cloud settings,
 /// unavailable/invalid credentials, or HTTP client initialization failure.
+///
+/// # Panics
+/// This function and the recognizer's `recognize` can panic when called from
+/// within an async runtime.
 pub fn recognizer(config: &Config) -> Result<Box<dyn Recognizer>> {
     // Validate before even reading credentials. Construction never probes the URL.
     let endpoint = endpoint(config)?;

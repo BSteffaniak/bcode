@@ -7,6 +7,10 @@ use crate::{Error, Result, config::Config, contracts::Recognizer};
 /// # Errors
 /// Returns invalid backend selection, missing models or credentials, unavailable
 /// capabilities, and backend initialization errors.
+///
+/// # Panics
+/// With the cloud backend, this function and the recognizer's `recognize` can
+/// panic when called from within an async runtime.
 pub fn recognizer(config: &Config) -> Result<Box<dyn Recognizer>> {
     match config.backend.as_str() {
         "local" => local::recognizer(config),

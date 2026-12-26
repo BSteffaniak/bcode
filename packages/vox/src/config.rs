@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// Optional input device name/identifier.
     pub audio_device: Option<String>,
-    /// Maximum capture duration.
+    /// Maximum capture duration, from 1 to 600.
     pub max_recording_seconds: u32,
     /// Local or explicitly selected cloud recognition.
     pub backend: String,
@@ -29,6 +29,7 @@ pub struct Config {
     pub delivery_backend: String,
     /// Keep line breaks in stdout and clipboard delivery instead of flattening them to
     /// spaces. Typing delivery rejects text with line breaks when this is set.
+    /// Host delivery and `vox transcribe` keep them regardless.
     pub multiline: bool,
     /// Optional cloud base URL; no credentials.
     pub cloud_url: Option<String>,
@@ -40,9 +41,9 @@ pub struct Config {
     pub replacements: std::collections::BTreeMap<String, String>,
     /// Interpret spoken punctuation.
     pub spoken_punctuation: bool,
-    /// Hold-to-talk binding (platform syntax).
+    /// Hold-to-talk binding (platform syntax). Vox does not register it with the OS.
     pub hold_shortcut: Option<String>,
-    /// Toggle binding (platform syntax).
+    /// Toggle binding (platform syntax). Vox does not register it with the OS.
     pub toggle_shortcut: Option<String>,
 }
 impl Default for Config {

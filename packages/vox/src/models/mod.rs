@@ -209,6 +209,8 @@ fn list_at(root: &Path) -> Result<Vec<ModelStatus>> {
 /// range, size or timeout failures; and IO errors for storage failures.
 /// Unsupported platforms return unsupported. A directory-sync failure after
 /// publication can leave a complete installed file despite returning an error.
+/// # Panics
+/// Can panic if it has to download while called from within an async runtime.
 pub fn install(id: &str, cancel: &Cancellation) -> Result<PathBuf> {
     let model = entry(id)?;
     cancel.check()?;

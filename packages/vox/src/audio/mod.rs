@@ -22,6 +22,9 @@ const MAX_FRAMES: usize = 32 * 1024 * 1024;
 
 /// Construct a microphone factory without opening the microphone.
 ///
+/// A capture's `finish` fails, discarding the audio, once the duration passed to
+/// `start` has elapsed.
+///
 /// # Errors
 /// Returns `Invalid` for invalid audio configuration and `Unsupported` when built
 /// without `native-audio`. Device discovery errors occur on `AudioSource::start`.

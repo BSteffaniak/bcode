@@ -267,6 +267,9 @@ fn valid_token(token: &str) -> bool {
 
 /// Serve the standalone runtime in this process until an explicit shutdown.
 ///
+/// Model and adapter initialization failures do not end serving; they appear as a
+/// failed status. A killed process leaves its socket behind.
+///
 /// # Errors
 /// Fails on invalid configuration, insecure/missing runtime directories, root
 /// execution, an existing socket, unsupported platforms, runtime startup failure,
@@ -313,6 +316,8 @@ pub fn operation_id() -> Result<OperationId> {
 /// Submit or recover the latest mutation for this client and service instance.
 ///
 /// The latest result is cached; older sequences are rejected without execution.
+/// All IDs from one process share a client, so sending a newer one, including
+/// through [`action`], expires older ones.
 /// Capacity is bounded and never evicts identities. At saturation, a fresh Cancel
 /// or Shutdown remains available as an idempotent emergency escape and permanently
 /// drains the service: new Start/Stop/Toggle commands require a service restart.

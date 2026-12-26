@@ -27,6 +27,9 @@ const MAX_TEXT_BYTES: usize = 1_048_576;
 /// backend. Desktop connections are opened only by `deliver`, after cancellation
 /// and whole-input validation. No focus is captured or restored.
 ///
+/// A clipboard sink serves the pasted text only until it is dropped, delivers
+/// again, or the token passed to `deliver` is cancelled.
+///
 /// # Errors
 /// Returns `Error::Invalid` for unknown backend selections and
 /// `Error::Unsupported` for missing compiled capabilities, absent desktop

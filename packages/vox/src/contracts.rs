@@ -166,7 +166,8 @@ pub enum Action {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Status {
-    /// No operation.
+    /// No operation shown. A start can still be [`Error::Busy`] during
+    /// initialization or while cancelled work winds down.
     Idle,
     /// Capturing.
     Recording {

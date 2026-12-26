@@ -44,6 +44,9 @@ impl TextSink for HostOnlySink {
 ///
 /// # Errors
 /// Returns invalid configuration or an unavailable configured adapter.
+///
+/// # Panics
+/// With the cloud backend, can panic when called from within an async runtime.
 pub fn build(config: &Config) -> Result<Runtime> {
     config.validate()?;
     let mut runtime = Runtime::new(
@@ -66,7 +69,8 @@ pub fn build(config: &Config) -> Result<Runtime> {
 ///
 /// No microphone is opened until a start action is accepted.
 /// During initialization status remains `Idle`, start/toggle returns `Busy`,
-/// and cancel/shutdown are responsive. Initialization failure becomes `Failed`.
+/// and cancel/shutdown are responsive. Initialization failure becomes `Failed`
+/// and retires the handle.
 /// Cancelling initialization retires the handle (create another to retry) and
 /// discards late constructor output; its singleton stays held until it returns.
 ///
@@ -324,7 +328,7 @@ impl Handle {
     ///
     /// Stop/toggle request finalization asynchronously. Cancellation immediately
     /// masks all later results, including failures, from the cancelled generation.
-    /// A new start discards any unconsumed host result.
+    /// A new start or a cancel discards any unconsumed host result.
     ///
     /// # Errors
     /// Returns `Busy` for a start (including a toggle that resolves to start) during
@@ -399,6 +403,8 @@ impl Handle {
     }
 
     /// Consume the sole final host result. Other delivery modes never populate it.
+    ///
+    /// `None` means no result is retained; silent or blank recordings produce none.
     #[expect(
         clippy::must_use_candidate,
         reason = "Option is already must-use; this method consumes retained output rather than observing it"
