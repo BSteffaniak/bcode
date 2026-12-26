@@ -235,7 +235,7 @@ pub fn serve_commit(
     Ok(commit(context, request))
 }
 
-/// Add one reviewed registration if the stored state still has the reviewed revision.
+/// Add or replace one reviewed registration if the stored state still has the reviewed revision.
 fn commit(
     context: &NativeServiceContext,
     request: RegistrationCommit,
@@ -396,6 +396,18 @@ mod tests {
         let dir = Dir::open(temp.path()).unwrap();
         assert_eq!(load(Some(&dir)).unwrap().revision, stored.revision);
         assert!(temp.path().join(FILE).is_file());
+        // Setup saves an upgraded installation again under its own name.
+        let mut upgraded = entry();
+        upgraded.adapter_settings["exact_version"] = json!("2");
+        let request = RegistrationCommit {
+            expected_revision: stored.revision,
+            registration: upgraded.clone(),
+        };
+        let stored = committed(&context, &request).unwrap();
+        assert_eq!(
+            stored.registrations,
+            BTreeMap::from([("claude".into(), upgraded)])
+        );
     }
     #[test]
     fn harness_tools_see_registered_instances_but_declarations_win() {

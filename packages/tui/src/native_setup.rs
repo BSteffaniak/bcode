@@ -381,11 +381,18 @@ fn friendly_instance_id(config: &BcodeConfig, plugin_id: &str) -> String {
         .unwrap_or_else(|| format!("{base}-{}", uuid::Uuid::new_v4()))
 }
 
+/// The instance already configured for an installation.
+struct ExistingInstance {
+    instance: bcode_harness_models::HarnessInstance,
+    /// Setup saved it, and no configuration file declares it.
+    saved_by_setup: bool,
+}
+
 /// Effective native catalog as configuration, with the instance already configured for this
 /// exact installation, if any.
 async fn native_catalog_config(
     candidate: &HarnessInstallationCandidate,
-) -> Result<(BcodeConfig, Option<bcode_harness_models::HarnessInstance>), CliError> {
+) -> Result<(BcodeConfig, Option<ExistingInstance>), CliError> {
     let mut config = bcode_config::load_config()?;
     let client = bcode_client::ManagedSessionClient::default_endpoint();
     let resolution = client.native_registration_resolution().await?;
@@ -407,7 +414,7 @@ async fn native_catalog_config(
         .get("instances")
         .and_then(serde_json::Value::as_object)
     {
-        for entry in entries.values() {
+        for (id, entry) in entries {
             if entry.get("enabled") == Some(&serde_json::json!(false)) {
                 continue;
             }
@@ -418,7 +425,15 @@ async fn native_catalog_config(
                     && instance.executable == candidate.executable.invocation()
                     && instance.config_namespace == candidate.config_namespace
                 {
-                    return Ok((config, Some(instance)));
+                    let saved_by_setup =
+                        resolution.origins.get(id).map(String::as_str) == Some("local");
+                    return Ok((
+                        config,
+                        Some(ExistingInstance {
+                            instance,
+                            saved_by_setup,
+                        }),
+                    ));
                 }
             }
         }
@@ -534,8 +549,8 @@ async fn register(
     let client = bcode_client::ManagedSessionClient::default_endpoint();
     let snapshot = client.native_registration_snapshot().await?;
     let (config, existing) = native_catalog_config(&candidate).await?;
-    if let Some(instance) = existing {
-        return Ok(instance);
+    if let Some(existing) = existing {
+        return Ok(existing.instance);
     }
     let request = preparation(&config, candidate);
     let (prepared, _) = prepare(&config, &request).await?;
@@ -554,6 +569,41 @@ fn preparation(
         instance_id: friendly_instance_id(config, &candidate.plugin_id),
         candidate,
     }
+}
+
+/// Whether the installation has another version than when Setup `saved` it.
+///
+/// Without a readable account status the new settings would lack what the saved ones attest, such as
+/// that signing in works, so those stay.
+fn is_upgraded(
+    saved: &bcode_harness_models::Registration,
+    candidate: &HarnessInstallationCandidate,
+) -> bool {
+    candidate.readiness != HarnessCandidateReadiness::Unknown
+        && saved
+            .adapter_settings
+            .get("exact_version")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|version| version != candidate.native_version)
+}
+
+/// Save an upgraded installation again under its own name.
+async fn refresh(
+    client: &bcode_client::ManagedSessionClient,
+    config: &BcodeConfig,
+    candidate: HarnessInstallationCandidate,
+    saved: &bcode_harness_models::Registration,
+    revision: String,
+) -> Result<(), CliError> {
+    let request = HarnessPrepareCandidateRequest {
+        instance_id: saved.instance.instance_id.clone(),
+        ..preparation(config, candidate)
+    };
+    let (prepared, _) = prepare(config, &request).await?;
+    if saved.instance != prepared.native.instance {
+        return Err(unavailable("installation changed"));
+    }
+    commit(client, request, revision, &prepared).await
 }
 
 /// Have the daemon keep `prepared`, if nothing changed since `revision`.
@@ -586,7 +636,20 @@ async fn configure(
     let client = bcode_client::ManagedSessionClient::default_endpoint();
     let snapshot = client.native_registration_snapshot().await?;
     let (config, existing) = native_catalog_config(&candidate).await?;
-    if let Some(instance) = existing {
+    if let Some(ExistingInstance {
+        instance,
+        saved_by_setup,
+    }) = existing
+    {
+        // Declared settings are the user's to change.
+        if saved_by_setup
+            && let Some(saved) = snapshot.registrations.get(&instance.instance_id)
+            && is_upgraded(saved, &candidate)
+            && let Err(error) = refresh(&client, &config, candidate, saved, snapshot.revision).await
+        {
+            // The saved settings still work, also for signing in.
+            tracing::warn!(%error, "could not save the new version of an installation");
+        }
         if !signed_in {
             sign_in(shell, instance).await?;
         }
@@ -792,6 +855,25 @@ mod tests {
             friendly_instance_id(&config, "bcode.codex-harness"),
             "codex-harness"
         );
+    }
+
+    #[test]
+    fn only_another_version_with_a_known_account_status_is_saved_again() {
+        let (request, _, prepared) = proposal();
+        let mut candidate = request.candidate;
+        let mut saved = bcode_harness_models::Registration {
+            instance: prepared.native.instance,
+            adapter_settings: json!({"exact_version": "1.0.0", "verified_native_auth": true}),
+        };
+        assert!(!is_upgraded(&saved, &candidate));
+        candidate.native_version = "1.1.0".into();
+        assert!(is_upgraded(&saved, &candidate));
+        candidate.readiness = HarnessCandidateReadiness::Unknown;
+        assert!(!is_upgraded(&saved, &candidate));
+        candidate.readiness = HarnessCandidateReadiness::ExistingNativeLogin;
+        assert!(is_upgraded(&saved, &candidate));
+        saved.adapter_settings = json!({"native_owned": true});
+        assert!(!is_upgraded(&saved, &candidate));
     }
 
     #[test]

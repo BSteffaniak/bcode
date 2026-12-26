@@ -29,9 +29,6 @@ impl PluginState {
                 // Host independently proves canonical Close; this adapter proves its retained reap.
                 selected.inspection_options(&request.instance)?;
                 let process = self.retained_process(&request.instance, &control.target)?;
-                if process.configured_version != selected.exact_version {
-                    return Err(HarnessFailure::Conflict);
-                }
                 validate_release(process.closed, process.released_close.as_ref(), &control)?;
                 HarnessRecoveryResponseKind::TransportReleased {
                     target: control.target,

@@ -310,19 +310,24 @@ impl Cli {
             "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.claude-code\", \"bcode.harness\"]\n\n[metrics]\nstartup_reports = true\n",
         )
         .unwrap();
-        let registrations = cli.root.path().join("state/plugins/bcode.harness");
+        cli.register("2.1.308 (Claude Code)");
+        cli
+    }
+
+    /// Save the installation in Bcode's local registration state with `version`.
+    #[cfg(feature = "static-bundled-harness-plugin")]
+    fn register(&self, version: &str) {
+        let registrations = self.root.path().join("state/plugins/bcode.harness");
         std::fs::create_dir_all(&registrations).unwrap();
         let registration = json!({"version":1,"registrations":{"offline-claude":{
-            "instance":cli.instance,
-            "adapter_settings":{"executable":cli.instance["executable"],
-                "config_directory":cli.native,"exact_version":"2.1.308 (Claude Code)",
+            "instance":self.instance,
+            "adapter_settings":{"executable":self.instance["executable"],
+                "config_directory":self.native,"exact_version":version,
                 "verified_session_state":false,"verified_native_auth":true,"setting_sources":[]}}}});
-        std::fs::write(
-            registrations.join("native-registrations.json"),
-            serde_json::to_vec(&registration).unwrap(),
-        )
-        .unwrap();
-        cli
+        // Replaced as a whole, as Setup does, because a daemon may be reading it.
+        let staged = registrations.join("staged.json");
+        std::fs::write(&staged, serde_json::to_vec(&registration).unwrap()).unwrap();
+        std::fs::rename(staged, registrations.join("native-registrations.json")).unwrap();
     }
 
     /// Run `command` in this fixture's private scope, which its daemon is keyed by.
@@ -1437,46 +1442,97 @@ fn registered_installation_is_released_on_stop_and_resumed_after_restart() {
     cli.graceful_stop();
     let restarted = cli.run(&cli.config, &["server", "start"]);
     assert!(restarted.ok, "daemon restart failed: {}", restarted.output);
-    let recovered = cli.run(
-        &cli.config,
-        &[
-            "harness",
-            "recover",
-            SESSION,
-            "--instance",
-            "offline-claude",
-            "--generation",
-            "1",
-            "--recovery-id",
-            "recover-registered",
-        ],
-    );
-    assert!(
-        recovered.ok,
-        "a registered installation must be resumable; value={} output={}",
-        recovered.value, recovered.output
-    );
-    let binding = recovered.value["kind"]["response"].clone();
-    assert_eq!(binding["generation"], 2);
+    let resumed = cli.recover_registered("1");
+    assert_eq!(resumed["session"]["generation"], 2);
     assert_eq!(
-        binding["native_session_id"],
+        resumed["session"]["native_session_id"],
         confirmed["session"]["native_session_id"]
     );
-    let resumed = json!({"state":"confirmed","session":binding});
-    let reply = cli.send_turn(
-        &resumed,
-        "turn-2",
-        "submit-2",
-        "55555555-5555-4555-8555-000000000002",
+    cli.complete_turn(&resumed, 2);
+    cli.stop();
+}
+
+/// Setup saves an upgraded installation again while a resumed conversation of it runs. That
+/// conversation goes on, closes and resumes, in the same daemon and in a later one.
+#[cfg(feature = "static-bundled-harness-plugin")]
+#[test]
+fn a_resumed_session_goes_on_after_its_registered_installation_was_upgraded() {
+    let cli = Cli::registered("multi_turn");
+    let _ = cli.confirmed_first_turn();
+    cli.graceful_stop();
+    let restarted = cli.run(&cli.config, &["server", "start"]);
+    assert!(restarted.ok, "daemon restart failed: {}", restarted.output);
+    let resumed = cli.recover_registered("1");
+    cli.register("9.9.9 (Claude Code)");
+    cli.complete_turn(&resumed, 2);
+    let closed = cli.call(
+        "close",
+        json!({"operation":"close","request":{"target":resumed,"mutation_id":"close-2"}}),
+        SESSION,
+        None,
     );
-    assert_eq!(reply.value["kind"]["kind"], "receipt", "{}", reply.value);
-    let _ = cli.await_terminal(&resumed, None, "submit-2");
-    assert!(cli.native.join("turn-2.effect").exists());
+    assert_eq!(
+        closed.value["kind"]["kind"], "acknowledged",
+        "{} {}",
+        closed.value, closed.output
+    );
+    // The closed process of the version before does not stand in the way.
+    cli.register("9.9.10 (Claude Code)");
+    let again = cli.recover_registered("2");
+    assert_eq!(again["session"]["generation"], 3);
+    cli.register("9.9.11 (Claude Code)");
+    cli.graceful_stop();
+    let restarted = cli.run(&cli.config, &["server", "start"]);
+    assert!(restarted.ok, "daemon restart failed: {}", restarted.output);
+    let released = cli.recover_registered("3");
+    assert_eq!(released["session"]["generation"], 4);
     cli.stop();
 }
 
 #[cfg(feature = "static-bundled-harness-plugin")]
 impl Cli {
+    /// Resume the registered session after `generation`, and return what it is now.
+    fn recover_registered(&self, generation: &str) -> Value {
+        let id = format!("recover-registered-{generation}");
+        let recovered = self.run(
+            &self.config,
+            &[
+                "harness",
+                "recover",
+                SESSION,
+                "--instance",
+                "offline-claude",
+                "--generation",
+                generation,
+                "--recovery-id",
+                &id,
+            ],
+        );
+        assert!(
+            recovered.ok,
+            "a registered installation must be resumable; value={} output={}",
+            recovered.value, recovered.output
+        );
+        json!({"state":"confirmed","session":recovered.value["kind"]["response"]})
+    }
+
+    fn complete_turn(&self, target: &Value, turn: u8) {
+        let submission = format!("submit-{turn}");
+        let reply = self.send_turn(
+            target,
+            &format!("turn-{turn}"),
+            &submission,
+            &format!("55555555-5555-4555-8555-{turn:012}"),
+        );
+        assert_eq!(
+            reply.value["kind"]["kind"], "receipt",
+            "{} {}",
+            reply.value, reply.output
+        );
+        let _ = self.await_terminal(target, None, &submission);
+        assert!(self.native.join(format!("turn-{turn}.effect")).exists());
+    }
+
     /// Start a session of the only harness, as somebody would who knows just the tool's name.
     fn start_unattended(&self, message: &str) -> String {
         let started = self.start_with("--model=Claude Fixture", message);

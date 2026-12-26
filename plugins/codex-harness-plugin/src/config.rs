@@ -29,8 +29,7 @@ pub struct InstanceConfig {
     pub codex_home: String,
     /// Version reported by `codex --version` when the instance was prepared.
     ///
-    /// Sessions do not require the installed CLI to match it, but a prepared native login
-    /// plan names it as the version the client must find.
+    /// Neither sessions nor a native login require the installed CLI to match it.
     pub exact_version: String,
 }
 

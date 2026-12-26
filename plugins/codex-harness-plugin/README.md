@@ -51,10 +51,8 @@ A present instance entry must match the generic instance exactly (executable, na
 `bcode.codex` provider, native or vault custody); otherwise every operation fails closed.
 Absent entries keep the legacy behavior of using the generic instance alone.
 
-Update `exact_version` after upgrading Codex: sessions still open with a stale value, but the
-client refuses the `codex login` handoff. Setup saves this value too, but running it again does
-not update it; instead, declare the instance in `bcode.toml` under the same ID (`codex-harness`,
-unless that was taken), in both this table and the generic one below.
+After an upgrade of Codex, sessions still open and `codex login` still works with a stale
+`exact_version`. Selecting the installation in Setup again updates the value that Setup saved.
 
 An instance added through Setup needs neither table. For one configured by hand, also declare the
 generic instance under
@@ -187,8 +185,8 @@ The plugin declares `harness-terminal-auth/v1`: `prepare_login` returns a client
 plan running `<executable> login` with `CODEX_HOME` set to the instance namespace and only
 non-secret environment (`HOME`, `USER`, `PATH`, `TMPDIR`, `LANG`, `LC_ALL`, `TERM`). The
 matching `native-login` auth method only reinspects readiness on begin/continue (a fresh
-inspection app-server each time) and cancels the local flow only. Nothing is launched in the
-daemon. Note that native `codex login` replaces the namespace's existing `auth.json` as soon as
+inspection app-server each time) and cancels the local flow only. The daemon launches only
+`codex --version`, so that the plan names the installed version. Note that native `codex login` replaces the namespace's existing `auth.json` as soon as
 it starts, even if the browser flow is later abandoned.
 
 ## Unsupported
