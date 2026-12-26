@@ -1410,6 +1410,7 @@ async fn handle_worktree_command(command: WorktreeCommand) -> Result<(), CliErro
                 print_json(&response)?;
             } else {
                 write_worktree_path(&mut std::io::stdout().lock(), &response.path)?;
+                print_worktree_warnings(&response.warnings);
             }
         }
         WorktreeCommand::Remove {
@@ -1455,6 +1456,13 @@ fn write_worktree_list<W: std::io::Write>(
     }
     output.flush()?;
     Ok(())
+}
+
+/// Tell what a creation left undone. Standard output stays with the result.
+fn print_worktree_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
 }
 
 fn write_worktree_path<W: std::io::Write>(output: &mut W, path: &Path) -> Result<(), CliError> {
@@ -15240,7 +15248,7 @@ async fn run_new_session_tui(
     ensure_server_running().await?;
     let client = BcodeClient::default_endpoint();
     let session = if let Some(name) = worktree {
-        client
+        let created = client
             .create_worktree(WorktreeCreateRequest {
                 name,
                 cwd: None,
@@ -15256,11 +15264,12 @@ async fn run_new_session_tui(
                 no_setup: false,
                 unique_name: false,
             })
-            .await?
-            .session
-            .ok_or_else(|| {
-                CliError::LoginProfile("worktree creation did not return a session".to_string())
-            })?
+            .await?;
+        // Before the terminal UI takes the screen; they show again when it ends.
+        print_worktree_warnings(&created.warnings);
+        created.session.ok_or_else(|| {
+            CliError::LoginProfile("worktree creation did not return a session".to_string())
+        })?
     } else {
         client.create_session(None).await?
     };
@@ -15284,12 +15293,16 @@ async fn run_new_session_tui_in_shell(
         ensure_server_running().await.map_err(|error| startup_tui_error(&error))?;
         let client = BcodeClient::default_endpoint();
         if let Some(name) = worktree {
-            client.create_worktree(WorktreeCreateRequest {
+            let created = client.create_worktree(WorktreeCreateRequest {
                 name, cwd: None, path: None, branch: None, new_branch: None,
                 base_ref: None, revision: None, detach: false, force: false, attach_session_id: None,
                 new_session: true, no_setup: false, unique_name: false,
-            }).await.map_err(|_| bcode_tui::TuiError::Io(std::io::Error::other("Worktree initialization did not complete; inspect its status before retrying")))?
-                .session.ok_or_else(|| bcode_tui::TuiError::Io(std::io::Error::other("Worktree initialization returned no session")))
+            }).await.map_err(|_| bcode_tui::TuiError::Io(std::io::Error::other("Worktree initialization did not complete; inspect its status before retrying")))?;
+            // The terminal UI owns the screen already.
+            for warning in &created.warnings {
+                tracing::warn!("{warning}");
+            }
+            created.session.ok_or_else(|| bcode_tui::TuiError::Io(std::io::Error::other("Worktree initialization returned no session")))
         } else {
             client.create_session(None).await.map_err(|_| bcode_tui::TuiError::Io(std::io::Error::other("Session initialization did not complete; inspect session status before retrying")))
         }

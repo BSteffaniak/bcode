@@ -1967,6 +1967,16 @@ fn worktree_commands_act_where_the_caller_is_not_where_the_daemon_runs() {
     assert_eq!(std::fs::read_to_string(&trusted).unwrap(), allowed);
     let warning = elsewhere["warnings"][0].as_str().unwrap();
     assert!(warning.contains("direnv allow"), "{warning}");
+    // Without JSON too, beside the path on standard output.
+    let plain = run_cli_command(
+        command(&repo),
+        &["worktree", "create", "elsewhere too"],
+        Stdio::piped(),
+        Stdio::null(),
+    );
+    assert!(plain.status.success(), "{plain:?}");
+    let warning = String::from_utf8_lossy(&plain.stderr);
+    assert!(warning.contains("direnv allow"), "{warning}");
     drop(daemon);
 }
 

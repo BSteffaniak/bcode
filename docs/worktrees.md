@@ -71,6 +71,9 @@ bcode worktree remove <path>
 A relative path, also in `--path`, starts at the directory in which you run the command. The daemon
 runs elsewhere, so the client sends it absolute paths and the daemon refuses relative ones.
 
+`bcode --worktree <name>` and `worktree create` print what setup left undone, such as an `.envrc` that is
+not trusted, as warnings on standard error.
+
 `remove` also clears the registration of a worktree whose directory you deleted yourself. It refuses
 when a commit there is on no branch or tag, unless you pass `--force`.
 

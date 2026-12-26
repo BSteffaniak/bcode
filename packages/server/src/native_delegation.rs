@@ -1198,15 +1198,20 @@ async fn create_child_worktree(
     .await;
     match created {
         Ok(Err(Creation::Refused(refused))) => Err(refused),
-        Ok(Ok(response)) => Ok(NativeDelegationWorktree {
-            path: response
-                .path
-                .canonicalize()
-                .unwrap_or_else(|_| response.path.clone()),
-            branch: response.branch,
-            base_commit: response.provenance.map(|provenance| provenance.base_commit),
-            created: true,
-        }),
+        Ok(Ok(response)) => {
+            for warning in &response.warnings {
+                tracing::warn!(parent = %parent.id, worktree = %response.path.display(), "{warning}");
+            }
+            Ok(NativeDelegationWorktree {
+                path: response
+                    .path
+                    .canonicalize()
+                    .unwrap_or_else(|_| response.path.clone()),
+                branch: response.branch,
+                base_commit: response.provenance.map(|provenance| provenance.base_commit),
+                created: true,
+            })
+        }
         Ok(Err(Creation::Failed(error))) => {
             tracing::warn!(parent = %parent.id, %error, "delegated child worktree was not created");
             Err(worktree_failure(&error))
