@@ -51,6 +51,8 @@ pub enum ChildPlacementPolicy {
 }
 
 /// Which sessions the view shows.
+///
+/// Hiding a session also hides the sessions below it, even those that pass the filters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewFilters {

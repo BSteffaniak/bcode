@@ -12,7 +12,7 @@ pub enum DetailBand {
     Label,
     /// Title, status, current operation, runtime summary and child count.
     Card,
-    /// The card plus milestones and recent message previews.
+    /// The card plus milestones, and recent message previews if a projection window is resident.
     Outline,
     /// A readable condensed transcript with nested child cards.
     Condensed,

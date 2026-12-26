@@ -17,7 +17,7 @@ pub enum DataTier {
     Activity,
     /// Card data: activity evidence, current operation and runtime summary.
     Glance,
-    /// Glance plus milestones and a short message preview.
+    /// Glance plus milestones.
     Outline,
     /// A followed projection window (readable transcript).
     Window,
