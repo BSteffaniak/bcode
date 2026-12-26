@@ -321,7 +321,8 @@ impl Dir {
     ///   are ignored, except in Windows verbatim (`\\?\`) paths, where they are rejected.
     /// * On Windows, the path does not start with a drive letter or UNC share, or a
     ///   component contains `:` or ends with a dot or space.
-    /// * Any component is missing, is a link, or is not a directory.
+    /// * Any component, including the root, is missing, is a link, is not a directory, or
+    ///   does not permit listing.
     pub fn open_strict(path: &Path) -> io::Result<Self> {
         sys::open_dir_path_strict(path).map(|file| Self { file })
     }
@@ -538,6 +539,8 @@ pub fn sync_directory_path(path: &Path) -> io::Result<()> {
 /// `MoveFileExW` alone and fails while another process holds `destination` open with
 /// delete sharing. This falls back to POSIX replacement semantics there, and is an
 /// ordinary `rename` elsewhere. Returns the published file's handle.
+///
+/// Neither the contents nor the rename is synced to disk.
 ///
 /// # Errors
 ///
