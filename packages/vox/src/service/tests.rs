@@ -21,6 +21,10 @@ impl Handler for Fake {
             message: "private transcript and credential".into(),
         }
     }
+
+    fn shutdown(&mut self) {
+        self.actions.push(Action::Cancel);
+    }
 }
 
 const INSTANCE: &str = "11111111111111111111111111111111";
@@ -100,7 +104,7 @@ fn errors_are_cached_and_never_disclose_runtime_error_text() {
 }
 
 #[test]
-fn polling_is_redacted_and_does_not_consume_mutation_capacity() {
+fn polling_is_redacted_and_is_no_mutation() {
     let mut server = Dispatcher::new(Fake::default(), INSTANCE.into());
     for _ in 0..10 {
         let response = server.dispatch(&request(Command::Status));
@@ -148,294 +152,74 @@ fn unknown_version_cannot_mutate() {
     assert_eq!(server.handler.actions, [] as [crate::contracts::Action; 0]);
 }
 
-#[test]
-fn capacity_does_not_evict_a_mutation_high_water_mark() {
-    let mut server = Dispatcher::new(Fake::default(), INSTANCE.into());
-    for client in 0..MAX_CLIENTS {
-        let mutation = OperationId {
-            client: format!("{client:032x}"),
-            ..id(1)
-        };
-        assert!(
-            server
-                .dispatch(&request(Command::Action {
-                    id: mutation,
-                    action: Action::Cancel
-                }))
-                .result
-                .is_ok()
-        );
+fn other_client(client: usize) -> OperationId {
+    OperationId {
+        client: format!("{client:032x}"),
+        ..id(1)
     }
+}
+
+#[test]
+fn any_number_of_clients_can_act_while_only_the_latest_are_remembered() {
+    let mut server = Dispatcher::new(Fake::default(), INSTANCE.into());
+    let calls = 2 * MAX_CLIENTS + 10;
+    let toggle = |client| {
+        request(Command::Action {
+            id: other_client(client),
+            action: Action::Toggle,
+        })
+    };
+    for client in 0..calls {
+        assert!(server.dispatch(&toggle(client)).result.is_ok(), "{client}");
+    }
+    assert_eq!(server.clients.len(), MAX_CLIENTS);
+    assert_eq!(server.handler.actions.len(), calls);
+    // The oldest client that is still remembered, and the latest, recover their results.
+    for client in [calls - MAX_CLIENTS, calls - 1] {
+        assert!(server.dispatch(&toggle(client)).result.is_ok());
+    }
+    assert_eq!(server.handler.actions.len(), calls);
+}
+
+#[test]
+fn a_client_that_keeps_acting_is_not_forgotten() {
+    let mut server = Dispatcher::new(Fake::default(), INSTANCE.into());
+    server.dispatch(&action_request(1, Action::Start));
+    for client in 0..MAX_CLIENTS - 1 {
+        server.dispatch(&request(Command::Action {
+            id: other_client(client),
+            action: Action::Stop,
+        }));
+    }
+    server.dispatch(&action_request(2, Action::Stop));
+    server.dispatch(&request(Command::Action {
+        id: other_client(MAX_CLIENTS),
+        action: Action::Stop,
+    }));
+    assert_eq!(server.clients.len(), MAX_CLIENTS);
     assert_eq!(
         server.dispatch(&action_request(1, Action::Start)).result,
-        Err(Failure::Capacity)
-    );
-    assert_eq!(server.handler.actions.len(), MAX_CLIENTS);
-    let retained = OperationId {
-        client: format!("{:032x}", 0),
-        ..id(1)
-    };
-    assert!(
-        server
-            .dispatch(&request(Command::Action {
-                id: retained,
-                action: Action::Cancel
-            }))
-            .result
-            .is_ok()
-    );
-    assert_eq!(server.handler.actions.len(), MAX_CLIENTS);
-}
-
-fn saturated_server() -> Dispatcher<Fake> {
-    let mut server = Dispatcher::new(Fake::default(), INSTANCE.into());
-    for client in 0..MAX_CLIENTS {
-        let mutation = OperationId {
-            client: format!("{client:032x}"),
-            ..id(1)
-        };
-        assert!(
-            server
-                .dispatch(&request(Command::Action {
-                    id: mutation,
-                    action: Action::Start,
-                }))
-                .result
-                .is_ok()
-        );
-    }
-    server
-}
-
-#[test]
-fn saturated_cancel_drains_without_evicting_or_admitting_later_work() {
-    let mut server = saturated_server();
-    let cancel = action_request(1, Action::Cancel);
-    assert!(server.dispatch(&cancel).result.is_ok());
-    assert!(server.draining);
-    assert_eq!(server.clients.len(), MAX_CLIENTS);
-    assert!(!server.clients.contains_key(CLIENT_ID));
-    assert_eq!(server.handler.actions.last(), Some(&Action::Cancel));
-
-    // A retained identity cannot restart work between repeated overflow cancels.
-    let retained = OperationId {
-        client: format!("{:032x}", 0),
-        ..id(2)
-    };
-    for action in [Action::Start, Action::Stop, Action::Toggle] {
-        assert_eq!(
-            server
-                .dispatch(&request(Command::Action {
-                    id: retained.clone(),
-                    action,
-                }))
-                .result,
-            Err(Failure::Capacity)
-        );
-    }
-    assert_eq!(
-        server.dispatch(&action_request(2, Action::Start)).result,
-        Err(Failure::Capacity)
-    );
-    assert!(server.dispatch(&cancel).result.is_ok());
-    assert_eq!(server.handler.actions.len(), MAX_CLIENTS + 2);
-    // More one-shot CLI clients must not consume extra dedup storage or remove
-    // the escape path. Reusing an untracked cancel ID for unsafe work also fails.
-    for sequence in 3..35 {
-        let escape = OperationId {
-            client: format!("{sequence:016x}ffffffffffffffff"),
-            ..id(sequence)
-        };
-        assert!(
-            server
-                .dispatch(&request(Command::Action {
-                    id: escape.clone(),
-                    action: Action::Cancel,
-                }))
-                .result
-                .is_ok()
-        );
-        assert_eq!(
-            server
-                .dispatch(&request(Command::Action {
-                    id: escape,
-                    action: Action::Toggle,
-                }))
-                .result,
-            Err(Failure::Capacity)
-        );
-    }
-    assert_eq!(server.clients.len(), MAX_CLIENTS);
-    assert!(server.dispatch(&request(Command::Status)).result.is_ok());
-}
-
-#[test]
-fn saturated_retained_replay_conflict_and_expiry_still_apply() {
-    let mut server = saturated_server();
-    assert!(
-        server
-            .dispatch(&action_request(1, Action::Cancel))
-            .result
-            .is_ok()
-    );
-    let retained = OperationId {
-        client: format!("{:032x}", 0),
-        ..id(1)
-    };
-    let calls = server.handler.actions.len();
-    assert!(
-        server
-            .dispatch(&request(Command::Action {
-                id: retained.clone(),
-                action: Action::Start,
-            }))
-            .result
-            .is_ok()
-    );
-    assert_eq!(
-        server
-            .dispatch(&request(Command::Action {
-                id: retained.clone(),
-                action: Action::Cancel,
-            }))
-            .result,
-        Err(Failure::Conflict)
-    );
-    assert_eq!(server.handler.actions.len(), calls);
-
-    let newer = OperationId {
-        sequence: 2,
-        ..retained.clone()
-    };
-    assert!(
-        server
-            .dispatch(&request(Command::Action {
-                id: newer.clone(),
-                action: Action::Cancel,
-            }))
-            .result
-            .is_ok()
-    );
-    let calls = server.handler.actions.len();
-    assert!(
-        server
-            .dispatch(&request(Command::Action {
-                id: newer,
-                action: Action::Cancel,
-            }))
-            .result
-            .is_ok()
-    );
-    assert_eq!(
-        server
-            .dispatch(&request(Command::Shutdown { id: retained }))
-            .result,
         Err(Failure::Expired)
     );
-    assert_eq!(server.handler.actions.len(), calls);
 }
 
 #[test]
-fn saturated_shutdown_remains_accessible_and_settles_once() {
-    let mut server = saturated_server();
-    let shutdown = request(Command::Shutdown { id: id(1) });
-    assert!(server.dispatch(&shutdown).result.is_ok());
-    assert!(server.stopping);
-    assert!(server.draining);
-    let calls = server.handler.actions.len();
-    assert!(server.dispatch(&shutdown).result.is_ok());
-    assert_eq!(server.handler.actions.len(), calls);
-    assert_eq!(server.clients.len(), MAX_CLIENTS);
-}
-
-#[test]
-fn saturated_failed_escape_keeps_cancel_and_shutdown_accessible() {
-    let mut server = saturated_server();
-    server.handler.fail = true;
-    assert_eq!(
-        server.dispatch(&action_request(1, Action::Cancel)).result,
-        Err(Failure::Backend)
-    );
-    assert!(server.draining);
-    assert!(!server.stopping);
-    assert_eq!(
-        server
-            .dispatch(&request(Command::Shutdown { id: id(2) }))
-            .result,
-        Err(Failure::Backend)
-    );
-    assert!(!server.stopping);
-    server.handler.fail = false;
-    assert!(
-        server
-            .dispatch(&action_request(1, Action::Cancel))
-            .result
-            .is_ok()
-    );
-    assert!(
-        server
-            .dispatch(&request(Command::Shutdown { id: id(2) }))
-            .result
-            .is_ok()
-    );
-    assert!(server.stopping);
-    assert_eq!(server.clients.len(), MAX_CLIENTS);
-}
-
-#[test]
-fn saturated_escape_still_requires_current_instance_and_valid_identity() {
-    let mut server = saturated_server();
-    let foreign = OperationId {
-        instance: "33333333333333333333333333333333".into(),
-        ..id(1)
-    };
-    assert_eq!(
-        server
-            .dispatch(&request(Command::Shutdown { id: foreign }))
-            .result,
-        Err(Failure::Identity)
-    );
-    assert_eq!(
-        server.dispatch(&action_request(0, Action::Cancel)).result,
-        Err(Failure::Identity)
-    );
-    assert!(!server.draining);
-    assert_eq!(server.handler.actions.len(), MAX_CLIENTS);
-}
-
-#[test]
-fn graceful_shutdown_requires_successful_cancel() {
-    let mut server = Dispatcher::new(Fake::default(), INSTANCE.into());
-    assert!(
-        server
-            .dispatch(&request(Command::Shutdown { id: id(1) }))
-            .result
-            .is_ok()
-    );
-    assert!(server.stopping);
-    assert_eq!(server.handler.actions, [Action::Cancel]);
-    assert!(
-        server
-            .dispatch(&request(Command::Shutdown { id: id(1) }))
-            .result
-            .is_ok()
-    );
-    assert_eq!(server.handler.actions, [Action::Cancel]);
-
-    let mut failed = Dispatcher::new(
-        Fake {
-            fail: true,
-            ..Fake::default()
-        },
-        INSTANCE.into(),
-    );
-    assert_eq!(
-        failed
-            .dispatch(&request(Command::Shutdown { id: id(1) }))
-            .result,
-        Err(Failure::Backend)
-    );
-    assert!(!failed.stopping);
+fn shutdown_ends_the_service_once_even_if_the_runtime_refuses_actions() {
+    for fail in [false, true] {
+        let mut server = Dispatcher::new(
+            Fake {
+                fail,
+                ..Fake::default()
+            },
+            INSTANCE.into(),
+        );
+        for _ in 0..2 {
+            let shutdown = request(Command::Shutdown { id: id(1) });
+            assert!(server.dispatch(&shutdown).result.is_ok());
+            assert!(server.stopping);
+            assert_eq!(server.handler.actions, [Action::Cancel]);
+        }
+    }
 }
 
 #[test]

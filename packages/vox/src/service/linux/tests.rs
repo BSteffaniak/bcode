@@ -16,6 +16,8 @@ impl Handler for Fake {
     fn status(&self) -> Status {
         Status::Idle
     }
+
+    fn shutdown(&mut self) {}
 }
 
 fn root() -> tempfile::TempDir {

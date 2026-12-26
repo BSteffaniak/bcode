@@ -437,7 +437,7 @@ pub(super) fn serve(config: Config) -> Result<()> {
     let mut dispatcher = Dispatcher::new(handler, token()?);
     let served = accept(&listener, &mut dispatcher, &termination);
     // A signal ends the loop without a shutdown request; repeating one is harmless.
-    dispatcher.handler.0.shutdown();
+    dispatcher.handler.shutdown();
     served
 }
 

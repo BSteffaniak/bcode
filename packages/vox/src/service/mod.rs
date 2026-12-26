@@ -16,6 +16,7 @@ mod linux;
 const VERSION: u32 = 1;
 #[cfg(target_os = "linux")]
 const MAX_FRAME: usize = 16 * 1024;
+/// Clients whose latest mutation is remembered. Each `vox` command is a client of its own.
 #[cfg(any(target_os = "linux", test))]
 const MAX_CLIENTS: usize = 4096;
 
@@ -65,7 +66,6 @@ enum Failure {
     Identity,
     Conflict,
     Expired,
-    Capacity,
     Busy,
     Cancelled,
     Backend,
@@ -84,9 +84,6 @@ impl Failure {
             Self::Conflict => Error::Invalid("mutation ID was reused with another command".into()),
             Self::Expired => {
                 Error::Invalid("mutation ID is older than the retained result; not retried".into())
-            }
-            Self::Capacity => {
-                Error::Backend("IPC mutation-client capacity reached; no action executed".into())
             }
             Self::Backend => {
                 Error::Backend("Vox runtime operation failed; consult local configuration".into())
@@ -119,9 +116,8 @@ fn redact_status(status: Status) -> Status {
 trait Handler {
     fn action(&mut self, action: Action) -> Result<Status>;
     fn status(&self) -> Status;
-    fn shutdown(&mut self) -> Result<Status> {
-        self.action(Action::Cancel)
-    }
+    /// End all work. Cannot fail: nothing may keep the service from ending.
+    fn shutdown(&mut self);
 }
 
 #[cfg(target_os = "linux")]
@@ -137,16 +133,16 @@ impl Handler for RuntimeHandler {
         self.0.status()
     }
 
-    fn shutdown(&mut self) -> Result<Status> {
-        let status = self.0.action(Action::Cancel)?;
+    fn shutdown(&mut self) {
         self.0.shutdown();
-        Ok(status)
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
 struct Entry {
     sequence: u64,
+    /// Number of the mutation among all of this service.
+    mutation: u64,
     command: Command,
     result: std::result::Result<Status, Failure>,
 }
@@ -156,8 +152,8 @@ struct Dispatcher<H> {
     handler: H,
     instance: String,
     clients: std::collections::BTreeMap<String, Entry>,
+    mutations: u64,
     stopping: bool,
-    draining: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -167,8 +163,8 @@ impl<H: Handler> Dispatcher<H> {
             handler,
             instance,
             clients: std::collections::BTreeMap::new(),
+            mutations: 0,
             stopping: false,
-            draining: false,
         }
     }
 
@@ -198,14 +194,6 @@ impl<H: Handler> Dispatcher<H> {
         if id.instance != self.instance || !valid_token(&id.client) || id.sequence == 0 {
             return Err(Failure::Identity);
         }
-        let safe_escape = matches!(
-            command,
-            Command::Action {
-                action: Action::Cancel,
-                ..
-            } | Command::Shutdown { .. }
-        );
-        let tracked = self.clients.contains_key(&id.client);
         if let Some(entry) = self.clients.get(&id.client) {
             if id.sequence < entry.sequence {
                 return Err(Failure::Expired);
@@ -218,41 +206,32 @@ impl<H: Handler> Dispatcher<H> {
                 };
             }
         }
-        let overflow = !tracked && self.clients.len() >= MAX_CLIENTS;
-        if overflow || self.draining || self.stopping {
-            if !safe_escape {
-                return Err(Failure::Capacity);
-            }
-            // Emergency cancellation must remain accessible without evicting any
-            // high-water mark. Permanently prohibit new work before executing an
-            // untracked escape: even a replay cannot cancel a later operation.
-            self.draining = true;
-            if self.stopping {
-                return Ok(redact_status(self.handler.status()));
-            }
-        }
         let result = match command {
             Command::Action { action, .. } => safe_result(self.handler.action(*action)),
             Command::Shutdown { .. } => {
-                let result = safe_result(self.handler.shutdown());
-                if result.is_ok() {
-                    self.stopping = true;
-                }
-                result
+                self.handler.shutdown();
+                self.stopping = true;
+                Ok(redact_status(self.handler.status()))
             }
             Command::Status => unreachable!("only mutations enter deduplication"),
         };
-        // Overflow escapes are intentionally idempotent, not deduplicated. No
-        // new operation can be admitted after draining begins, even for retained
-        // clients. Their existing replay/conflict checks still run above.
-        if overflow {
-            return result;
+        if !self.clients.contains_key(&id.client)
+            && self.clients.len() >= MAX_CLIENTS
+            && let Some(oldest) = self
+                .clients
+                .iter()
+                .min_by_key(|(_, entry)| entry.mutation)
+                .map(|(client, _)| client.clone())
+        {
+            self.clients.remove(&oldest);
         }
+        self.mutations += 1;
         // The serialized server records even failed operations before replying.
         self.clients.insert(
             id.client.clone(),
             Entry {
                 sequence: id.sequence,
+                mutation: self.mutations,
                 command: command.clone(),
                 result: result.clone(),
             },
@@ -297,7 +276,7 @@ pub fn serve(config: Config) -> Result<()> {
 ///
 /// # Errors
 /// Returns transport, version, identity, local random-source, sequence-exhaustion,
-/// identity-capacity, unsupported-platform, or redacted runtime errors. For callers
+/// unsupported-platform, or redacted runtime errors. For callers
 /// requiring retry recovery, retain an [`OperationId`] and use [`action_with_id`].
 pub fn action(action: Action) -> Result<Status> {
     action_with_id(operation_id()?, action)
@@ -324,18 +303,15 @@ pub fn operation_id() -> Result<OperationId> {
 /// The latest result is cached; older sequences are rejected without execution.
 /// All IDs from one process share a client, so sending a newer one, including
 /// through [`action`], expires older ones.
-/// Capacity is bounded and never evicts identities. At saturation, a fresh Cancel
-/// or Shutdown remains available as an idempotent emergency escape and permanently
-/// drains the service: new Start/Stop/Toggle commands require a service restart.
-/// These overflow escapes are not result-cached; retries may repeat cancellation,
-/// but cannot affect later work because draining prohibits admitting any new work.
-/// Retained identities still enforce replay/conflict checks before escape handling.
+/// The service remembers a bounded number of clients and forgets the one that acted longest
+/// ago. Recover an ambiguous mutation soon: it executes again once thousands of other clients
+/// have acted since.
 /// Restarted services reject old instance IDs. This is not durable exactly-once
 /// delivery across service crashes.
 ///
 /// # Errors
 /// Returns transport, ownership, version, unsupported-platform, or redacted runtime
-/// errors, conflicting/old or foreign-instance IDs, or identity-capacity errors.
+/// errors, or conflicting/old or foreign-instance IDs.
 pub fn action_with_id(id: OperationId, action: Action) -> Result<Status> {
     exchange(Command::Action { id, action })
 }
@@ -351,16 +327,13 @@ pub fn status() -> Result<Status> {
 
 /// Cancel current work and stop accepting connections. No process is spawned.
 ///
-/// Requests `runtime::Handle::shutdown` after cancellation. Runtime shutdown does
+/// The service ends whatever state its runtime is in. Runtime shutdown does
 /// not join a non-cooperative backend; such work may outlive this call.
 /// The endpoint is removed only if it still refers to this server's socket.
 ///
-/// At identity saturation this remains available through the draining escape
-/// described in [`action_with_id`]; overflow shutdown is not result-cached.
-///
 /// # Errors
-/// Returns transport, ownership, version, unsupported-platform, mutation-identity,
-/// or cancellation errors; failed cancellation leaves the server running.
+/// Returns transport, ownership, version, unsupported-platform, or mutation-identity
+/// errors.
 /// An ambiguous reply must not be retried with a fresh ID.
 pub fn shutdown(id: OperationId) -> Result<Status> {
     exchange(Command::Shutdown { id })
