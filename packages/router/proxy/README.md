@@ -49,6 +49,7 @@ brouter-proxy serve --backend http://127.0.0.1:8582 --port 8581
 | `PROXY_PORT`    | `8581`                  | Port to listen on         |
 | `PROXY_BACKEND` | `http://127.0.0.1:8582` | Backend URL to forward to |
 | `PROXY_MAX_REQUEST_BODY_BYTES` | `67108864` | Request body limit; `0` disables it |
+| `PROXY_BACKEND_TIMEOUT_MS` | `600000` | Longest time the backend may send nothing; `0` disables it |
 
 ## Logging
 
@@ -62,6 +63,7 @@ brouter-proxy serve --backend http://127.0.0.1:8582 --port 8581
 Request logs include:
 
 - `request_id` - UUID for correlating requests (sent to the backend as `X-Request-ID`)
+- `client_request_id` - `X-Request-ID` of the client, which the UUID replaces
 - `method`, `path`, `backend_url`
 - `content_type`, `content_length`
 - `session_headers` - selected session ID headers
@@ -78,8 +80,19 @@ The proxy listens on all interfaces (`0.0.0.0`) and adds no authentication of it
 Only `/v1/*` paths are forwarded, so set the backend URL without `/v1` and the client
 base URL to `http://127.0.0.1:8581/v1`.
 
-The client's `Host` header is passed on to the backend, so a remote backend that
-routes by host name, such as a hosted provider API, may reject requests.
+The backend gets its own name as `Host`, so hosted provider APIs work too.
+
+## Errors
+
+Errors of the proxy itself have an OpenAI-style JSON body with a message:
+
+- `502` - the backend cannot be reached or breaks off before the response is complete
+- `504` - the backend does not answer in time
+- `413` - the request body is over the limit
+- `400` - the request body cannot be read
+
+A streamed response that already began cannot change its status. If the backend
+breaks off, the proxy breaks off too, so the client sees an incomplete response.
 
 ## pi/opencode Integration
 
