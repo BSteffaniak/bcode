@@ -259,7 +259,7 @@ pub enum PaintSlotKind {
     },
 }
 
-/// A reserved region painted from [`super::context::PaintInputs`] without relayout.
+/// A reserved region painted from the [`super::context::ActivityPhase`] without relayout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PaintSlot {
     /// Reserved item-local cells.

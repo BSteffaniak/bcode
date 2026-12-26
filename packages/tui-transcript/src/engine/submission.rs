@@ -1,9 +1,10 @@
 //! Submission acceptance.
 //!
 //! The host reports a semantically accepted submission once its user message is durable. In a
-//! live window the accepted unit is revealed at the viewport top (T2); in a detached window the
-//! tail window is loaded first and the reveal applies once it is incorporated (T27). Staged
-//! submissions never reach the engine (C8).
+//! live window the theme's follow policy decides how the accepted unit is revealed: held at the
+//! viewport top (T2) under `Reply`, else by following the latest content. In a detached window
+//! the tail window is loaded first and the unit is held at the top once it is incorporated
+//! (T27), whatever the policy. Staged submissions never reach the engine (C8).
 
 use web_time::Instant;
 

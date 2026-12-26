@@ -409,8 +409,9 @@ pub const fn tool_container_role(status: Option<UnitStatus>) -> &'static str {
 
 /// Resolved container style of a theme container `role`.
 ///
-/// Roles are for example `transcript.user` or `tool.failed`; the style is with the theme style `style_role`. Tool roles use the chrome's tool
-/// border glyphs. A missing recipe resolves to the plain recipe.
+/// Roles are for example `transcript.user` or `tool.failed`; the container is styled with the
+/// theme style `style_role`. Tool roles use the chrome's tool border glyphs. A missing recipe
+/// resolves to the plain recipe.
 #[must_use]
 pub fn container_style(
     theme: &ResolvedThemeDefinition,

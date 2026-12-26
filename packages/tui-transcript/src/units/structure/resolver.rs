@@ -399,7 +399,8 @@ impl StructureResolver {
         &self.config
     }
 
-    /// Replace the configuration; every item is re-resolved by the next [`Self::update`].
+    /// Replace the configuration; if its [`StructureConfig::key`] differs, every item is
+    /// re-resolved by the next [`Self::update`].
     pub fn set_config(&mut self, config: StructureConfig) {
         self.config = config;
     }

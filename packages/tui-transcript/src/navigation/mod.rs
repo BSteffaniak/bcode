@@ -429,10 +429,10 @@ pub struct PendingJump {
     pub goal: JumpGoal,
 }
 
-/// A submission awaiting semantic acceptance (C8).
+/// An accepted submission or reveal intent waiting for its unit to become visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RevealRequest {
-    /// When the submission was staged.
+    /// When the reveal was requested.
     pub requested: Instant,
 }
 
@@ -526,7 +526,7 @@ pub struct NavState {
     pub pending_movement: Option<PendingMovement>,
     /// Jump waiting for a window result.
     pub pending_jump: Option<PendingJump>,
-    /// Submissions awaiting acceptance.
+    /// Accepted submissions and reveal intents whose units are not yet visible.
     pub pending_reveals: BTreeMap<UnitKey, RevealRequest>,
     /// Units admitted for automatic navigation, by identity (N10; resident only).
     pub admitted: BTreeSet<UnitKey>,

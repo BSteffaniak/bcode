@@ -201,7 +201,7 @@ pub const fn is_historical_request(item: &TranscriptViewItem) -> bool {
 }
 
 /// First non-empty value of `fields` (in field order) that is a string in the arguments
-/// object, bounded to one line of at most 256 bytes.
+/// object, bounded to one line of at most 256 bytes. `None` for arguments over 1 MiB.
 #[must_use]
 pub fn extract_target<'f>(
     arguments: &str,

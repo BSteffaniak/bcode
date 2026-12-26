@@ -2,9 +2,10 @@
 //! collapse, reset, detail cycling of every unit), the structure inspector, per-tool defaults,
 //! inline shell expansion and the inline interaction reservation.
 //!
-//! With transcript focus the bulk actions apply to the focused target's subtree, as in V1;
-//! without it they apply to every resident unit and group. Every change goes through the
-//! structure resolver and one content update, so anchors keep the reading position (P1, U2).
+//! With transcript focus, expand, collapse and reset apply to the focused target's subtree, as
+//! in V1, and detail cycling to the focused target only; without it they apply to every
+//! resident unit and group. Every change goes through the structure resolver and one content
+//! update, so anchors keep the reading position (P1, U2).
 
 use web_time::Instant;
 

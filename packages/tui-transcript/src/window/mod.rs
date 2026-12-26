@@ -44,9 +44,9 @@ pub const PAGE_EVENTS: u64 = 512;
 pub const RESIDENT_CEILING_EVENTS: u64 = RESIDENT_MAX_EVENTS + PAGE_EVENTS;
 /// Minimum prefetch distance in rows (W5).
 pub const MIN_PREFETCH_ROWS: u64 = 48;
-/// Live events buffered while a `Newer` request is in flight (W11).
+/// Most live events buffered while a `Newer` or `LiveState` request is in flight (W11).
 pub const LIVE_BUFFER_EVENTS: usize = 512;
-/// Bytes of live events buffered while a `Newer` request is in flight (W11).
+/// Most bytes of live events buffered while a `Newer` or `LiveState` request is in flight (W11).
 pub const LIVE_BUFFER_BYTES: usize = 512 * 1024;
 
 /// Prefetch distance for a viewport height: `max(2 × viewport_height, 48)` rows (W5).
@@ -188,7 +188,7 @@ pub struct PositionEstimate {
 pub struct InFlight {
     /// An `Older` page is in flight.
     pub older: bool,
-    /// A `Newer` page is in flight.
+    /// A `Newer` page or a `LiveState` read is in flight.
     pub newer: bool,
     /// A window replacement is in flight.
     pub replace: Option<WindowRequest>,
@@ -260,7 +260,8 @@ pub struct ResidentWindow {
     pub in_flight: InFlight,
     /// Sides waiting for room under the resident ceiling (W7a).
     pub ceiling_blocked: CeilingBlocked,
-    /// Generation; bumped by every window replacement. Stale results are dropped.
+    /// Generation; bumped by every window replacement, by cancelling one and by evicting a
+    /// side with a page in flight. Stale results are dropped.
     pub generation: u64,
     /// First canonical sequence available in the session, when known.
     pub first_available_sequence: Option<u64>,
@@ -307,7 +308,8 @@ impl ResidentWindow {
     }
 
     /// Display state of a boundary unit (U3, W13). A side waiting for room under the ceiling
-    /// shows `loading` like a side with a page in flight (W7a).
+    /// shows `loading` like a side with a page in flight (W7a). Both sides show `loading` while
+    /// a window replacement is in flight.
     #[must_use]
     pub const fn boundary_status(&self, edge: BoundaryEdge) -> BoundaryStatus {
         let (in_flight, more) = match edge {

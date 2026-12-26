@@ -1,7 +1,7 @@
 //! Explicit render inputs of item layout (L2, L3, L5).
 //!
-//! Every layout-affecting input reaches producers through [`ItemRenderContext`]; every
-//! paint-only input through [`PaintInputs`]. V2 declares no thread-locals and no mutable
+//! Every layout-affecting input reaches producers through [`ItemRenderContext`]; paint-only
+//! inputs ([`PaintInputs`]) never do. V2 declares no thread-locals and no mutable
 //! statics (L2, X10). [`LayoutFingerprint`] is a deterministic hash of the layout-affecting
 //! inputs only: it never contains pointer addresses, wall-clock time, transcript length,
 //! history-loading state, focus, selection, clock phase or elapsed time (L3).
@@ -199,7 +199,8 @@ impl MarkdownOptions {
             .take_while(move |(key, _)| key.starts_with(&prefix))
     }
 
-    /// Hash of the options shared by every unit (everything except `<details>` state).
+    /// Hash of the options shared by every unit (everything except `<details>` state and
+    /// accepted visuals).
     fn hash_shared(&self, state: &mut impl Hasher) {
         // Destructured so a new field must be classified as shared or per unit.
         let Self {
@@ -423,8 +424,8 @@ impl RenderConfig {
     }
 
     /// Fingerprint of the inputs shared by every unit: theme layout roles, chrome, density,
-    /// Markdown options other than `<details>` state, and diff options. A change re-measures
-    /// every resident unit.
+    /// Markdown options other than `<details>` state and accepted visuals, and diff options. A
+    /// change re-measures every resident unit.
     #[must_use]
     pub fn shared_fingerprint(&self) -> u64 {
         let mut hasher = StableHasher::new();

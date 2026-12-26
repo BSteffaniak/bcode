@@ -121,7 +121,8 @@ pub struct UnitEntry {
     /// What the unit shows.
     pub kind: UnitKind,
     /// Canonical sequence that owns the unit (the first member's for groups and markers);
-    /// `None` for live-only items and boundary rows.
+    /// `None` for live-only items, boundary rows, local rows and undelivered input shown at the
+    /// tail.
     pub sequence: Option<u64>,
     /// Whether the unit (or any member) is streaming.
     pub streaming: bool,

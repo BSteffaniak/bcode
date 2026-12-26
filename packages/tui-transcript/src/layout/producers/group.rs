@@ -57,8 +57,8 @@ pub fn role_style(theme: &ResolvedThemeDefinition, role: &str) -> Style {
     theme.style(role).unwrap_or_default()
 }
 
-/// Title style role of a tool or group status (`tool.<status>.title`); errors use the failed
-/// title.
+/// Title style role of a tool or group status (`tool.<status>.title`); an error with no status
+/// or a succeeded one uses the failed title.
 #[must_use]
 pub fn status_title_role(status: Option<UnitStatus>, is_error: bool) -> String {
     let status = if is_error && matches!(status, None | Some(UnitStatus::Succeeded)) {

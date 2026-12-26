@@ -846,8 +846,9 @@ impl WindowManager {
 
     /// Evict whole turns after incorporation (W7, W7a, W9, SD3).
     ///
-    /// Runs only while more than 1,024 events are resident and eviction is not deferred. It
-    /// trims the side opposite to the side last extended, down toward 512 events, never
+    /// Runs only while more than 1,024 events are resident; while eviction is deferred, only
+    /// above the ceiling of 1,536 (W7a). It trims the side opposite to the side last extended,
+    /// down toward 512 events (only back to the ceiling while deferred), never
     /// touching the anchor unit, pinned units, streaming items or the protected band
     /// (`prefetch_rows` beyond each viewport edge, capped at 512 events, nearest first). Cuts
     /// are at turn starts; a single turn larger than the target is cut unaligned. Tail-side

@@ -671,7 +671,8 @@ impl TranscriptEngine {
 
     /// Replace the render configuration (theme, Markdown and diff options, plugin visuals).
     /// Units whose fingerprint changed are re-measured in this update; keyed anchors keep the
-    /// reading position (P1). A theme change re-measures every unit (L3).
+    /// reading position (P1). A theme change re-measures every unit (L3). The fence resource
+    /// states and live streaming modes of `config` are ignored: the engine keeps its own.
     pub fn set_render_config(&mut self, mut config: RenderConfig, at: Instant) -> EngineUpdate {
         self.observe_time(at);
         // Fence resource states come from this engine's own session view.
@@ -761,8 +762,9 @@ impl TranscriptEngine {
         update
     }
 
-    /// Replace the structure configuration (policy, plugin facts, declared targets). Every
-    /// resident item is re-resolved; units whose structure changed are re-derived and
+    /// Replace the structure configuration (policy, plugin facts, declared targets). If its
+    /// [`StructureConfig::key`] differs, every resident item is re-resolved; units whose
+    /// structure changed are re-derived and
     /// re-measured in this update, and anchors on units that fold into a group follow the
     /// group header (U2).
     pub fn set_structure_config(&mut self, config: StructureConfig, at: Instant) -> EngineUpdate {
@@ -865,6 +867,10 @@ impl TranscriptEngine {
     /// The list is laid out with the snapshot's clock as the BMUX presentation clock (BMUX 8),
     /// which is the instant the host prepared the frame with; when `cx` carries a presentation
     /// clock it is the same sample (F2).
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, if `cx` carries a presentation clock other than the snapshot's.
     pub fn paint_frame(&self, snapshot: &FrameSnapshot, cx: &mut PaintCx<'_, '_>) {
         debug_assert!(
             cx.clock()

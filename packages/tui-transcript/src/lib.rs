@@ -27,6 +27,7 @@
 //! * [`selection`]: transcript selection state.
 //! * [`frame`]: frame snapshot and clock.
 //! * [`sample`]: standalone layout of a fixed item list (previews, generated galleries).
+//! * `scenario` (feature `testing`): deterministic fixtures for scenario drivers.
 //! * [`engine`]: the façade the host calls.
 
 pub mod engine;

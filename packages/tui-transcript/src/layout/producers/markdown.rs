@@ -143,7 +143,8 @@ pub enum VisualSlotRequest {
 impl VisualSlotRequest {
     /// Identity of the rendered content: an accepted visual applies to a slot only when its
     /// source key equals the slot's (exact options match). Mermaid uses its renderer cache key;
-    /// images use their classified source.
+    /// images use their classified source; pages their render key and width; streaming pages
+    /// their stream, width and HTML digest.
     #[must_use]
     pub fn source_key(&self) -> String {
         match self {

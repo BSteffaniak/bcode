@@ -37,7 +37,8 @@ impl TranscriptEngine {
     }
 
     /// Enter transcript focus (FO2) on the initial target (C33). Returns the update and whether
-    /// focus entered; with no focus target resident the composer keeps focus.
+    /// focus entered: not when the transcript already has focus, and with no focus target
+    /// resident the composer keeps focus.
     pub fn enter_focus(&mut self, at: Instant) -> (EngineUpdate, bool) {
         self.observe_time(at);
         if self.focus.target().is_some() {

@@ -106,6 +106,7 @@ impl TranscriptEngine {
     /// * Footnote definition: focuses and reveals the recorded return target, else its first
     ///   reference.
     /// * Link and GitHub issue: returns the classified destination for the host.
+    /// * Images, math and targets that are not resident: [`MarkdownActivation::Unavailable`].
     pub fn activate_markdown(
         &mut self,
         id: &MarkdownTargetId,

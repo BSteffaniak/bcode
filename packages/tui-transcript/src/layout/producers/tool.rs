@@ -17,15 +17,17 @@
 //! A section renders a label row carrying its disclosure marker (`▾ output`), then its body
 //! bounded by the section preview with a `… N output rows hidden …` row. A collapsed section
 //! renders `▸ output · 14 rows`; a summarized one adds its first non-blank line. Consecutive
-//! sections with one name (one `arguments` section per argument field) share one target.
+//! sections with one name (one `arguments` section per argument field) share one target. When
+//! the presentation's section labels are `connector`, expanded sections have no label rows (nor
+//! their focus targets); a connector leads the first body row instead.
 //!
 //! Geometry comes from the retained layout only (B3, B6, B12): the header row is the unit's
 //! focus target (local `0`) and, unless the unit awaits a decision, its toggle hit region;
 //! each section's first label row is a section focus target nested under it and a toggle hit
 //! region (X1). Output text is source-mapped by byte ([`SourcePosition::ShellByte`]), diff
 //! bodies by diff line ([`SourcePosition::DiffLine`]); argument, metadata and plugin rows are
-//! rendered selection fragments. Running units reserve spinner and elapsed paint slots on the
-//! header row (L5); nothing reads a clock.
+//! rendered selection fragments. Running and waiting units reserve paint slots on the header
+//! row for the spinner and elapsed time (L5); nothing reads a clock.
 //!
 //! Status selects the theme container (`tool.<status>`), reshaped by chrome
 //! `borders.tool` (`none` drops it, `left` draws a leading bar, framed styles draw a
@@ -370,7 +372,8 @@ fn preview_ranges(total: usize, preview: Preview) -> (Vec<Range<usize>>, usize) 
 }
 
 /// Readable argument fields: at most [`MAX_ARGUMENT_FIELDS`], values bounded to
-/// [`MAX_ARGUMENT_VALUE_CHARS`]; nested values are summarized by size.
+/// [`MAX_ARGUMENT_VALUE_CHARS`]; nested values are summarized by size. There are none when
+/// `arguments` is not a JSON object or is larger than 256 KiB.
 #[must_use]
 pub fn argument_fields(arguments: &str) -> Vec<(String, String)> {
     if arguments.len() > MAX_ARGUMENT_BYTES {
@@ -1991,7 +1994,8 @@ impl UnitProducer for PermissionProducer {
     }
 }
 
-/// Interactive request units: metadata and the request state (`confirmation`).
+/// Interactive request units: metadata and the request state (`confirmation`), or the lines of
+/// a prose title.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InteractionProducer;
 

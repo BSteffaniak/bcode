@@ -28,7 +28,7 @@ pub struct InlineInteraction {
     /// Interaction id of the surface; it reserves rows in the unresolved interaction item with
     /// this id.
     pub interaction_id: String,
-    /// Logical rows the surface needs; clamped to at least one and at most
+    /// Logical rows the surface needs; [`Self::new`] clamps them to at least one and at most
     /// [`MAX_INLINE_INTERACTION_ROWS`].
     pub rows: u32,
 }

@@ -10,7 +10,8 @@
 //!
 //! Every request reads at most [`PageCaps::max_events_scanned`] canonical events
 //! ([`PageCaps::PAGE`] for pages, [`PageCaps::WINDOW`] for windows) per read. The reader bounds
-//! the payload of one read; item caps are applied by turn alignment in the engine.
+//! the payload of one read; [`PageCaps::max_items`] and [`PageCaps::max_bytes`] are not applied
+//! here.
 //!
 //! Reads map to indexed, non-replaying history reads (session persistence architecture: normal
 //! history paths read bounded pages and never replay or repair the event log):

@@ -17,8 +17,9 @@
 //!     target.
 //!   * A `visual` section holds the adapter rows (omitted when the adapter returned only
 //!     named sections), then each named section follows in adapter order under its label (or
-//!     its leaf name), then the host `error` section when the call failed. Sections are
-//!     bounded by their previews and clipped at the body width (rows are never reflowed).
+//!     its leaf name), then the adapter's page as a `page` section, then the host `error`
+//!     section when the call failed. Row sections are bounded by their previews and clipped at
+//!     the body width (rows are never reflowed).
 //!   * The producer summary is the unit's `plugin` summary source.
 //! * Without one (adapter missing, disabled, failed or not yet accepted), the unit renders the
 //!   renderer-neutral canonical tool fallback of [`super::tool::ToolProducer`] (A8, E1
@@ -42,8 +43,9 @@
 //!   visual's keys to the adapter, as V1 did.
 //! * Images (L8, [`VisualPlacements`]): adapter-local image placements are painted from the
 //!   retained block that shows their first adapter row, with their full adapter geometry as
-//!   allocation and the block's measured cells as clip. A clipped, collapsed or scrolled-out
-//!   block registers nothing; image keys are scoped by the owning unit.
+//!   destination and the part of it inside the block's measured cells as clip. A clipped,
+//!   collapsed or scrolled-out block registers nothing; image keys are scoped by the owning
+//!   unit.
 //! * Actions (E2, E3): adapter-local action regions become hit regions
 //!   ([`ItemAction::Visual`]) over their cells inside the measured block, clipped at the body
 //!   width; fully clipped regions register nothing. A hit names the adapter, the accepted
@@ -483,7 +485,7 @@ impl PluginRows {
     }
 
     /// Paint the images whose first adapter row this block shows (L8): their full adapter
-    /// geometry is the allocation, the block's measured cells the clip.
+    /// geometry is the destination, the block's measured cells bound the clip.
     fn paint_images(&self, block: &TextBlock, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
         let placements = &self.placements;
         if placements.images.is_empty() {

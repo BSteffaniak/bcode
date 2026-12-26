@@ -41,7 +41,8 @@ pub enum LocalPlacement {
     /// Directly after the canonical item `item` (before the next canonical item), the
     /// chronology boundary the row was recorded at. When `item` is not resident, the row
     /// follows the last resident item whose sequence is at most `sequence`; without either it
-    /// precedes every resident item.
+    /// precedes every resident item. In a detached window where the fallback applies and no
+    /// resident item is newer than `sequence`, the row follows the newer-history boundary.
     After {
         /// The canonical item the row follows.
         item: Option<TranscriptViewItemId>,

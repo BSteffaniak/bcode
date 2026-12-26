@@ -267,9 +267,9 @@ impl ProducerRegistry {
         }
     }
 
-    /// The standard producers: boundary, group header and hidden marker ([`group`]), messages
-    /// and notes ([`message`]), tools, permissions and interactions ([`tool`]) and plugin
-    /// visuals ([`visual`]), with [`FallbackProducer`] last.
+    /// The standard producers: boundary, group header and hidden marker ([`group`]), messages,
+    /// notes and local rows ([`message`]), tools, permissions and interactions ([`tool`]) and
+    /// plugin visuals ([`visual`]), with [`FallbackProducer`] last.
     #[must_use]
     pub fn standard() -> Self {
         Self::with_fallback(Box::new(FallbackProducer))

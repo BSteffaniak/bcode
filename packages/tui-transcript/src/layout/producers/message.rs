@@ -36,7 +36,8 @@
 //! rules the wrappers apply. The wrappers are built from those values, and the Markdown body
 //! wraps to the resolved body width. Painting, hit regions, selection and source maps then come
 //! from the single retained BMUX layout of that composition (B3, B4, L6). No text is measured
-//! here except the BMUX cell width of the badge heading, which decides whether the badge fits.
+//! here except BMUX cell widths: of the badge heading (which decides whether the badge fits),
+//! of the speaker marker glyph and of a note's leading glyph.
 
 use std::borrow::Cow;
 
@@ -120,7 +121,7 @@ const DEFAULT_SPACING: Spacing = Spacing {
 pub struct SpeakerLayout {
     /// Effective treatment after narrow-width degradation.
     pub style: SpeakerStyle,
-    /// Columns left of the body on every row (`bar` and `gutter`).
+    /// Columns left of the body on every row (`bar`, `gutter` and `marker`).
     pub prefix: u64,
 }
 
@@ -1493,8 +1494,8 @@ fn produce(unit: UnitView<'_>, cx: &ItemRenderContext<'_>) -> ProducedItem {
         )
 }
 
-/// User message units: `You` heading with speaker chrome, Markdown or text body, the
-/// `transcript.user` container.
+/// User message units: `You` heading (`Bcode` for producer-submitted messages) with speaker
+/// chrome, Markdown or text body, the `transcript.user` container.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UserMessageProducer;
 
@@ -1545,6 +1546,7 @@ impl UnitProducer for SystemMessageProducer {
 ///   `transcript.pending.label` style.
 /// * A notice is a system message titled by its display label, `System` without one (the
 ///   host's notices keep their own label, such as `Activity`).
+/// * A turn summary is one metadata row led by the theme's turn-summary glyph.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LocalRowProducer;
 
