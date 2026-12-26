@@ -1,15 +1,20 @@
 //! Parser-owned symbolic argv shapes; no expansion or environment reads occur here.
 
+use crate::literal;
 use bcode_shell_command_analysis_models::ShellArgumentShape;
 use brush_parser::word::{
-    Parameter, ParameterExpr, SpecialParameter, WordPiece, WordPieceWithSource,
+    Parameter, ParameterExpr, ParameterTransformOp, SpecialParameter, WordPiece,
+    WordPieceWithSource,
 };
 
 pub fn shape(pieces: &[WordPieceWithSource]) -> ShellArgumentShape {
     let mut prefix = String::new();
     let mut suffix = String::new();
     let mut unknown = false;
-    if one(pieces, false, &mut prefix, &mut suffix, &mut unknown) {
+    if !literal::has_brace_list(pieces)
+        && !literal::has_pattern(pieces)
+        && one(pieces, false, &mut prefix, &mut suffix, &mut unknown)
+    {
         ShellArgumentShape::One { prefix, suffix }
     } else {
         pattern_prefix(pieces).map_or(ShellArgumentShape::Many, |prefix| {
@@ -35,7 +40,9 @@ fn pattern_prefix(pieces: &[WordPieceWithSource]) -> Option<String> {
                 continue;
             }
             WordPiece::SingleQuotedText(text) => text.clone(),
-            WordPiece::EscapeSequence(text) => brush_parser::unquote_str(text),
+            WordPiece::EscapeSequence(_) | WordPiece::AnsiCQuotedText(_) => {
+                literal::value(std::slice::from_ref(piece), false)?
+            }
             WordPiece::DoubleQuotedSequence(nested) => {
                 let (mut text, mut suffix, mut unknown) = (String::new(), String::new(), false);
                 if !one(nested, true, &mut text, &mut suffix, &mut unknown) || unknown {
@@ -61,26 +68,25 @@ fn one(
 ) -> bool {
     for piece in pieces {
         let text = match &piece.piece {
-            WordPiece::Text(text) if quoted || !text.contains(['*', '?', '[']) => {
-                Some(text.clone())
-            }
-            WordPiece::SingleQuotedText(text) => Some(text.clone()),
-            WordPiece::EscapeSequence(text) => Some(brush_parser::unquote_str(text)),
-            WordPiece::DoubleQuotedSequence(nested) => {
+            WordPiece::DoubleQuotedSequence(nested)
+            | WordPiece::GettextDoubleQuotedSequence(nested) => {
                 if !one(nested, true, prefix, suffix, unknown) {
                     return false;
                 }
                 continue;
             }
-            WordPiece::ParameterExpansion(ParameterExpr::Parameter {
-                parameter,
-                indirect: false,
-            }) if quoted && scalar(parameter) => None,
+            WordPiece::Text(text) => Some(text.clone()),
+            WordPiece::SingleQuotedText(_)
+            | WordPiece::EscapeSequence(_)
+            | WordPiece::AnsiCQuotedText(_) => literal::value(std::slice::from_ref(piece), quoted),
+            WordPiece::ParameterExpansion(expr) if is_number(expr) => None,
+            WordPiece::ParameterExpansion(expr) if quoted && is_one_word(expr) => None,
             WordPiece::CommandSubstitution(_) | WordPiece::BackquotedCommandSubstitution(_)
                 if quoted =>
             {
                 None
             }
+            WordPiece::ArithmeticExpression(_) => None,
             _ => return false,
         };
         if let Some(text) = text {
@@ -97,114 +103,314 @@ fn one(
     true
 }
 
-const fn scalar(parameter: &Parameter) -> bool {
+/// Whether an expansion always gives a number, which is one word also without quotes.
+const fn is_number(expr: &ParameterExpr) -> bool {
     matches!(
-        parameter,
-        Parameter::Named(_)
-            | Parameter::Positional(_)
-            | Parameter::Special(
-                SpecialParameter::PositionalParameterCount
-                    | SpecialParameter::LastExitStatus
-                    | SpecialParameter::CurrentOptionFlags
-                    | SpecialParameter::ProcessId
-                    | SpecialParameter::LastBackgroundProcessId
-                    | SpecialParameter::ShellName
-                    | SpecialParameter::AllPositionalParameters { concatenate: true }
-            )
+        expr,
+        ParameterExpr::ParameterLength { .. }
+            | ParameterExpr::Parameter {
+                parameter: Parameter::Special(
+                    SpecialParameter::PositionalParameterCount
+                        | SpecialParameter::LastExitStatus
+                        | SpecialParameter::ProcessId
+                ),
+                indirect: false,
+            }
     )
 }
 
-/// Return the recursively expandable operand of supported POSIX scalar parameter operators.
-/// Errors mean unsupported syntax or a plain parameter such as `$name`; `Ok(None)` means
-/// no operand.
-pub fn parameter_operand(expr: &ParameterExpr) -> Result<Option<&str>, ()> {
-    let (parameter, operand) = match expr {
-        ParameterExpr::UseDefaultValues {
-            parameter,
-            indirect: false,
-            default_value,
-            ..
-        }
-        | ParameterExpr::AssignDefaultValues {
-            parameter,
-            indirect: false,
-            default_value,
-            ..
-        } => (parameter, default_value.as_deref()),
-        ParameterExpr::UseAlternativeValue {
-            parameter,
-            indirect: false,
-            alternative_value,
-            ..
-        } => (parameter, alternative_value.as_deref()),
-        ParameterExpr::IndicateErrorIfNullOrUnset {
-            parameter,
-            indirect: false,
-            error_message,
-            ..
-        } => (parameter, error_message.as_deref()),
-        ParameterExpr::RemoveSmallestSuffixPattern {
-            parameter,
-            indirect: false,
-            pattern,
-        }
-        | ParameterExpr::RemoveLargestSuffixPattern {
-            parameter,
-            indirect: false,
-            pattern,
-        }
-        | ParameterExpr::RemoveSmallestPrefixPattern {
-            parameter,
-            indirect: false,
-            pattern,
-        }
-        | ParameterExpr::RemoveLargestPrefixPattern {
-            parameter,
-            indirect: false,
-            pattern,
-        } => (parameter, pattern.as_deref()),
-        ParameterExpr::ParameterLength {
-            parameter,
-            indirect: false,
-        } => (parameter, None),
-        _ => return Err(()),
-    };
-    scalar(parameter).then_some(operand).ok_or(())
-}
-
-pub fn operands<'a>(pieces: &'a [WordPieceWithSource], out: &mut Vec<&'a str>) {
-    for piece in pieces {
-        match &piece.piece {
-            WordPiece::ParameterExpansion(expr) => {
-                if let Ok(Some(operand)) = parameter_operand(expr) {
-                    out.push(operand);
-                }
-            }
-            WordPiece::DoubleQuotedSequence(nested)
-            | WordPiece::GettextDoubleQuotedSequence(nested) => operands(nested, out),
-            _ => {}
+/// Whether an expansion in double quotes always gives exactly one word.
+fn is_one_word(expr: &ParameterExpr) -> bool {
+    match expr {
+        ParameterExpr::MemberKeys { concatenate, .. }
+        | ParameterExpr::VariableNames { concatenate, .. } => *concatenate,
+        _ => {
+            let mut parts = Vec::new();
+            parts_of(expr, true, &mut parts).is_ok()
+                && parts.iter().all(|part| match part {
+                    // An operand can hold `$@` or `${list[@]}`, which give several words.
+                    Part::Operand(operand) => !operand.text.contains('@'),
+                    Part::Arithmetic(_) => true,
+                    Part::Indirect => false,
+                })
+                && target(expr).is_some_and(|(parameter, _)| scalar(parameter))
         }
     }
 }
 
-/// Complex parameter/arithmetic expansions can contain executable source. Until recursively
-/// analyzed, report them as unsupported rather than granting broad-policy authorization.
-pub fn unsupported(pieces: &[WordPieceWithSource]) -> bool {
-    pieces.iter().any(|piece| match &piece.piece {
-        WordPiece::ParameterExpansion(ParameterExpr::Parameter {
+const fn scalar(parameter: &Parameter) -> bool {
+    !matches!(
+        parameter,
+        Parameter::Special(SpecialParameter::AllPositionalParameters { concatenate: false })
+            | Parameter::NamedWithAllIndices {
+                concatenate: false,
+                ..
+            }
+    )
+}
+
+/// The parameter that an expansion reads, and whether it reads the one that this names.
+const fn target(expr: &ParameterExpr) -> Option<(&Parameter, bool)> {
+    match expr {
+        ParameterExpr::Parameter {
             parameter,
-            indirect: false,
-        }) => {
-            !scalar(parameter)
-                && !matches!(
-                    parameter,
-                    Parameter::Special(SpecialParameter::AllPositionalParameters { .. })
-                )
+            indirect,
         }
-        WordPiece::ParameterExpansion(expr) if parameter_operand(expr).is_ok() => false,
-        WordPiece::ParameterExpansion(_) | WordPiece::ArithmeticExpression(_) => true,
+        | ParameterExpr::UseDefaultValues {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::AssignDefaultValues {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::IndicateErrorIfNullOrUnset {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::UseAlternativeValue {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::ParameterLength {
+            parameter,
+            indirect,
+        }
+        | ParameterExpr::RemoveSmallestSuffixPattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::RemoveLargestSuffixPattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::RemoveSmallestPrefixPattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::RemoveLargestPrefixPattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::Substring {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::Transform {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::UppercaseFirstChar {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::UppercasePattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::LowercaseFirstChar {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::LowercasePattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::ReplaceSubstring {
+            parameter,
+            indirect,
+            ..
+        } => Some((parameter, *indirect)),
+        ParameterExpr::VariableNames { .. } | ParameterExpr::MemberKeys { .. } => None,
+    }
+}
+
+/// The text of a parameter expansion that the shell expands in turn.
+pub struct Operand<'a> {
+    pub text: &'a str,
+    /// Whether `'` and `"` in the text are plain characters or do not end the quoting around it.
+    pub quoted: bool,
+}
+
+/// What the shell evaluates inside an expansion.
+pub enum Part<'a> {
+    Operand(Operand<'a>),
+    /// A subscript, an offset, a length or an arithmetic expansion.
+    Arithmetic(&'a str),
+    /// The value of a variable as the name of another, which can have a subscript.
+    Indirect,
+}
+
+/// Collect what the shell evaluates inside the expansions of a word, whose own text is `quoted`
+/// in double quotes or a here-document.
+///
+/// # Errors
+///
+/// Names an expansion that is not analyzed.
+pub fn parts<'a>(
+    pieces: &'a [WordPieceWithSource],
+    quoted: bool,
+    out: &mut Vec<Part<'a>>,
+) -> Result<(), &'static str> {
+    for piece in pieces {
+        match &piece.piece {
+            WordPiece::ParameterExpansion(expr) => parts_of(expr, quoted, out)?,
+            WordPiece::ArithmeticExpression(expression) => {
+                out.push(Part::Arithmetic(&expression.value));
+            }
+            WordPiece::DoubleQuotedSequence(nested)
+            | WordPiece::GettextDoubleQuotedSequence(nested) => parts(nested, true, out)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parts_of<'a>(
+    expr: &'a ParameterExpr,
+    quoted: bool,
+    out: &mut Vec<Part<'a>>,
+) -> Result<(), &'static str> {
+    if let Some((parameter, indirect)) = target(expr) {
+        if let Parameter::NamedWithIndex { index, .. } = parameter {
+            out.push(Part::Arithmetic(index));
+        }
+        if indirect {
+            out.push(Part::Indirect);
+        }
+    }
+    // Quotes in a pattern or a replacement quote, whatever is around the expansion.
+    let (operands, quoted) = match expr {
+        ParameterExpr::UseDefaultValues { default_value, .. }
+        | ParameterExpr::AssignDefaultValues { default_value, .. } => {
+            ([default_value.as_deref(), None], quoted)
+        }
+        ParameterExpr::UseAlternativeValue {
+            alternative_value, ..
+        } => ([alternative_value.as_deref(), None], quoted),
+        ParameterExpr::IndicateErrorIfNullOrUnset { error_message, .. } => {
+            ([error_message.as_deref(), None], quoted)
+        }
+        ParameterExpr::RemoveSmallestSuffixPattern { pattern, .. }
+        | ParameterExpr::RemoveLargestSuffixPattern { pattern, .. }
+        | ParameterExpr::RemoveSmallestPrefixPattern { pattern, .. }
+        | ParameterExpr::RemoveLargestPrefixPattern { pattern, .. }
+        | ParameterExpr::UppercaseFirstChar { pattern, .. }
+        | ParameterExpr::UppercasePattern { pattern, .. }
+        | ParameterExpr::LowercaseFirstChar { pattern, .. }
+        | ParameterExpr::LowercasePattern { pattern, .. } => ([pattern.as_deref(), None], false),
+        ParameterExpr::ReplaceSubstring {
+            pattern,
+            replacement,
+            ..
+        } => ([Some(pattern.as_str()), replacement.as_deref()], false),
+        ParameterExpr::Substring { offset, length, .. } => {
+            out.push(Part::Arithmetic(&offset.value));
+            out.extend(
+                length
+                    .iter()
+                    .map(|length| Part::Arithmetic(length.value.as_str())),
+            );
+            return Ok(());
+        }
+        ParameterExpr::Transform {
+            op: ParameterTransformOp::PromptExpand,
+            ..
+        } => return Err("prompt_expansion"),
+        ParameterExpr::Parameter { .. }
+        | ParameterExpr::ParameterLength { .. }
+        | ParameterExpr::Transform { .. }
+        | ParameterExpr::VariableNames { .. }
+        | ParameterExpr::MemberKeys { .. } => return Ok(()),
+    };
+    out.extend(
+        operands
+            .into_iter()
+            .flatten()
+            .map(|text| Part::Operand(Operand { text, quoted })),
+    );
+    Ok(())
+}
+
+/// Whether the parser and the shell can disagree on where a quoted operand ends. The parser
+/// takes `'` as a quote there and skips what it encloses; the shell can read a `}` or `"` in it.
+pub fn uncertain_end(pieces: &[WordPieceWithSource]) -> bool {
+    let has = |wanted: &[char]| {
+        pieces.iter().any(|piece| match &piece.piece {
+            WordPiece::Text(text) => text.contains(wanted),
+            _ => false,
+        })
+    };
+    has(&['\'']) && has(&['}', '"'])
+}
+
+/// Whether a `$` stands before text that begins an expansion which the parser did not
+/// recognize, such as `${ command; }` or a `$` and its `(` on two lines joined by a backslash.
+pub fn unrecognized_expansion(pieces: &[WordPieceWithSource]) -> bool {
+    let nested = pieces.iter().any(|piece| match &piece.piece {
         WordPiece::DoubleQuotedSequence(nested)
-        | WordPiece::GettextDoubleQuotedSequence(nested) => unsupported(nested),
+        | WordPiece::GettextDoubleQuotedSequence(nested) => unrecognized_expansion(nested),
         _ => false,
+    });
+    nested
+        || pieces.windows(2).any(|pair| {
+            matches!(&pair[0].piece, WordPiece::Text(text) if text.ends_with('$'))
+                && match &pair[1].piece {
+                    WordPiece::Text(text) => {
+                        text.starts_with(['{', '(', '[']) || text.starts_with("\\\n")
+                    }
+                    WordPiece::EscapeSequence(text) => text == "\\\n",
+                    _ => false,
+                }
+        })
+}
+
+/// Whether a word has quotes that only some shells know: `$'…'` and `$"…"`.
+pub fn has_dollar_quotes(pieces: &[WordPieceWithSource]) -> bool {
+    pieces.iter().any(|piece| {
+        matches!(
+            piece.piece,
+            WordPiece::AnsiCQuotedText(_) | WordPiece::GettextDoubleQuotedSequence(_)
+        )
     })
+}
+
+/// Whether the shell can only evaluate `pieces` as arithmetic, once their expansions are done.
+///
+/// Quotes and backslashes are not taken, because they can hide a substitution that evaluating
+/// the expression performs. With unbalanced parentheses, `$((` can begin a command substitution.
+pub fn is_arithmetic(pieces: &[WordPieceWithSource]) -> bool {
+    let mut depth = 0_usize;
+    pieces.iter().all(|piece| match &piece.piece {
+        WordPiece::Text(text) => text.chars().all(|character| match character {
+            '(' => {
+                depth += 1;
+                true
+            }
+            ')' => depth.checked_sub(1).map(|outer| depth = outer).is_some(),
+            _ => {
+                character.is_ascii_alphanumeric()
+                    || character.is_ascii_whitespace()
+                    || "_+-*/%<>=!&|^~?:,.#@[]\"".contains(character)
+            }
+        }),
+        WordPiece::ParameterExpansion(_)
+        | WordPiece::ArithmeticExpression(_)
+        | WordPiece::CommandSubstitution(_) => true,
+        _ => false,
+    }) && depth == 0
 }

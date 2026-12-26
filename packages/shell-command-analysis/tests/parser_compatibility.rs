@@ -29,8 +29,8 @@ struct Expected {
 fn parse(source: &str) -> Result<(), String> {
     let options = ParserOptions {
         enable_extended_globbing: false,
-        posix_mode: true,
-        sh_mode: true,
+        posix_mode: false,
+        sh_mode: false,
         tilde_expansion_at_word_start: true,
         tilde_expansion_after_colon: false,
         ..ParserOptions::default()
@@ -50,8 +50,7 @@ fn brush_parser_compatibility_spike_covers_corpus() {
     let mut disagreements = Vec::new();
     for case in corpus.cases {
         let result = parse(&case.source);
-        let should_parse =
-            case.expected.completeness != "error" && case.id != "process-substitution-leaf";
+        let should_parse = case.expected.completeness != "error";
         if should_parse != result.is_ok() {
             disagreements.push(format!("{}: {result:?}", case.id));
             continue;

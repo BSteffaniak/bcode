@@ -1,7 +1,7 @@
 //! Environment prefixes are operation facts, not an implicit permission action.
 
 use crate::shell_subject::{Subject, literal as static_value, validate_executable};
-use bcode_shell_command_analysis_models::{ShellCommand, ShellWord};
+use bcode_shell_command_analysis_models::{ShellArgumentShape, ShellCommand, ShellWord};
 use std::borrow::Cow;
 
 /// Normalize reviewed env prefixes without cloning or draining argument vectors.
@@ -83,7 +83,17 @@ pub fn utility(arguments: &[ShellWord]) -> Result<Utility, &'static str> {
     let mut has_assignments = false;
     let mut inert_assignments = true;
     while let Some(word) = arguments.get(index) {
-        let value = static_value(word).ok_or("env command prefix or executable is dynamic")?;
+        if is_unknown_assignment(word) {
+            has_assignments = true;
+            inert_assignments = false;
+            options = false;
+            index += 1;
+            continue;
+        }
+        let value = static_value(word).ok_or(
+            "env command prefix or executable is dynamic; put values with variables in double \
+             quotes",
+        )?;
         if options && value == "--" {
             options = false;
         } else if options && matches!(value, "-i" | "--ignore-environment" | "-" | "-0" | "--null")
@@ -112,6 +122,17 @@ pub fn utility(arguments: &[ShellWord]) -> Result<Utility, &'static str> {
         has_assignments,
         inert_assignments,
     })
+}
+
+/// Whether a word is `NAME=` and an unknown value that stays in this word.
+fn is_unknown_assignment(word: &ShellWord) -> bool {
+    matches!(
+        word,
+        ShellWord::Dynamic {
+            shape: ShellArgumentShape::One { prefix, .. },
+            ..
+        } if assignment(prefix).is_some()
+    )
 }
 
 fn assignment(value: &str) -> Option<(&str, &str)> {

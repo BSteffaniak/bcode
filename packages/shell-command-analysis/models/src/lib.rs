@@ -26,21 +26,21 @@ pub mod bpdl {
 }
 
 /// Current serialized shell analysis schema version.
-pub const SHELL_ANALYSIS_SCHEMA_VERSION: u32 = 3;
+pub const SHELL_ANALYSIS_SCHEMA_VERSION: u32 = 4;
 
 /// Shell language selected for analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ShellDialect {
-    /// POSIX shell syntax.
+    /// POSIX shell syntax with what Bash adds to it.
     Posix,
 }
 
 /// Half-open UTF-8 byte range in shell source.
 ///
-/// Ranges extracted from inside a command substitution are relative to that substitution's script,
-/// not to the original source.
+/// Ranges extracted from inside a command substitution or a nested shell are relative to that
+/// script, not to the original source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellSourceSpan {
     /// Inclusive start byte offset.
@@ -71,8 +71,8 @@ impl ShellSourceSpan {
 
 /// Bounded resource limits applied to one analysis request.
 ///
-/// The node, command and redirection counts start afresh in each command substitution's script, so
-/// they do not bound the totals for the whole request.
+/// The node, command and redirection counts start afresh in the script of each command substitution
+/// and nested shell, so they do not bound the totals for the whole request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellAnalysisLimits {
     /// Maximum source length in bytes.
@@ -145,10 +145,7 @@ pub enum ShellCommandRelation {
     CommandSubstitution,
     /// Command contained in a process substitution.
     ProcessSubstitution,
-    /// Command in a recursively analyzed literal nested shell script.
-    ///
-    /// `bcode_shell_command_analysis` never produces this: it does not analyze the script of
-    /// `sh -c` and the like.
+    /// Command in a script that another command hands to a shell, as of `sh -c` or `trap`.
     NestedShell,
 }
 
@@ -195,7 +192,8 @@ pub enum ShellArgumentShape {
         /// Literal suffix of every possible value.
         suffix: String,
     },
-    /// Zero or more values of an unquoted pattern, all starting with its literal beginning.
+    /// Zero or more values of an unquoted pattern or brace list, all starting with its literal
+    /// beginning.
     Paths {
         /// Literal, non-empty prefix of every possible value, up to letter case.
         prefix: String,
@@ -312,11 +310,11 @@ pub struct ShellCommand {
     pub source: String,
     /// Executable word.
     pub executable: ShellWord,
-    /// Argument words, excluding assignments, redirections and process substitutions.
+    /// Argument words, excluding redirections. A process substitution stands as the unknown path
+    /// that the program receives, and a word that reads like an assignment is an argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<ShellWord>,
-    /// Environment/variable assignments preceding the executable, and any words after it that the
-    /// parser classifies as assignments.
+    /// Environment/variable assignments preceding the executable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<ShellAssignment>,
     /// Execution context.
@@ -338,7 +336,8 @@ pub enum ShellRedirectionKind {
     OutputAppend,
     /// Read and write a file.
     InputOutput,
-    /// Duplicate an existing file descriptor.
+    /// Duplicate or close a file descriptor, as `2>&1` and `>&-` do. A target that is not static
+    /// can turn out to be a file: `>&word` writes one unless the word names a descriptor.
     Duplicate,
     /// Close a file descriptor.
     ///
@@ -357,8 +356,9 @@ pub struct ShellFileDescriptor(pub u16);
 /// One syntax-derived shell redirection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellRedirection {
-    /// Command that owns this redirection, when applicable. Inside a command substitution, this is
-    /// numbered within that substitution's script and may not match the owner's [`ShellCommand::id`].
+    /// Command that owns this redirection, when applicable. Inside a command substitution or a
+    /// nested shell, this is numbered within that script and may not match the owner's
+    /// [`ShellCommand::id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_id: Option<ShellCommandId>,
     /// Redirection behavior.
@@ -420,17 +420,15 @@ pub enum ShellAnalysisLimitKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ShellAnalysisCompleteness {
-    /// No gap was recorded. This does not prove that every substitution was traversed: the analyzer
-    /// does not look for them in redirection targets, here-document bodies, array assignment
-    /// subscripts and values, `for` word lists, `case` subjects and patterns, or, in assignments
-    /// without a command, arithmetic and unsupported parameter expansions.
+    /// Every word that the shell expands was visited, and every command found there was extracted.
+    /// What the programs themselves run, such as a script file or piped input, is not covered.
     Complete,
     /// Analysis produced useful facts but cannot authorize automatically.
     Incomplete { reasons: Vec<ShellIncompleteReason> },
 }
 
 impl ShellAnalysisCompleteness {
-    /// Return whether this is [`Self::Complete`]; see that variant for what it does not prove.
+    /// Return whether this is [`Self::Complete`]; see that variant for what it does not cover.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         matches!(self, Self::Complete)
@@ -458,8 +456,8 @@ pub struct ShellAnalysis {
     pub dialect: ShellDialect,
     /// Exact original source.
     pub source: String,
-    /// Extracted executable leaves in traversal order: those from a command substitution follow the
-    /// command containing it, and those from a process substitution argument precede it.
+    /// Extracted executable leaves in traversal order: those from a command substitution or a nested
+    /// shell follow the command containing it, and those from a process substitution argument precede it.
     pub commands: Vec<ShellCommand>,
     /// Extracted redirections in traversal order, which can differ from source order.
     pub redirections: Vec<ShellRedirection>,

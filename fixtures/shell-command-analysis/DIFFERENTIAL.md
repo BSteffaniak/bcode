@@ -7,7 +7,7 @@ The sanitized corpus records the known legacy failure classes and the reviewed s
 * Newline-delimited denied sibling.
 * Single-`&` background denied sibling.
 * Denied leaves in pipelines, boolean lists, subshells, and command substitutions.
-* Syntax errors, dynamic executable names, `eval`, `source`, and unsupported process substitution.
+* Syntax errors, dynamic executable names, `eval`, `source`, and function definitions.
 * Output redirections denied by write policy.
 
 These differences close authorization bypasses or fail-closed gaps.

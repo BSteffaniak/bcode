@@ -1,0 +1,302 @@
+//! The scripts that a command hands to a shell, as `sh -c '…'` and `trap '…' EXIT` do.
+
+use bcode_shell_command_analysis_models::ShellArgumentShape;
+
+/// Shells that read the POSIX language and not all of what Bash adds to it.
+const POSIX_SHELLS: &[&str] = &["sh", "dash", "ash", "ksh", "mksh"];
+
+/// Shells that read what Bash adds as Bash does.
+const BASH_SHELLS: &[&str] = &["bash", "rbash"];
+
+/// Shells with a language of their own, whose scripts are not analyzed.
+const OTHER_SHELLS: &[&str] = &["zsh", "fish", "csh", "tcsh"];
+
+/// Commands that run the command in their arguments.
+const LAUNCHERS: &[&str] = &["env", "command", "exec", "busybox", "builtin", "time"];
+
+/// Builtins that run text among their arguments.
+const BUILTINS: &[&str] = &["trap", "mapfile", "readarray", "compgen"];
+
+/// Files that are the standard input.
+const STANDARD_INPUT: &[&str] = &["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"];
+
+/// Long options, which Bash accepts with one dash or two, that take the next word as a value.
+const LONG_OPTIONS_WITH_VALUE: &[&str] = &["rcfile", "init-file"];
+
+/// Long options that stand alone.
+const LONG_OPTIONS: &[&str] = &[
+    "debug",
+    "debugger",
+    "dump-po-strings",
+    "dump-strings",
+    "help",
+    "login",
+    "noediting",
+    "noprofile",
+    "norc",
+    "posix",
+    "pretty-print",
+    "protected",
+    "restricted",
+    "verbose",
+    "version",
+    "wordexp",
+];
+
+/// One word of a command as the program receives it.
+pub enum Argument {
+    /// The exact value.
+    Literal(String),
+    /// A value that depends on an expansion.
+    Unknown(ShellArgumentShape),
+}
+
+/// The language of a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    /// What `sh` reads.
+    Posix,
+    /// What Bash reads.
+    Bash,
+    /// That of the program that the command is in.
+    Same,
+    /// One that is not analyzed.
+    Other,
+}
+
+/// What a command hands to a shell as its program text.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Script {
+    /// A fixed script.
+    Fixed(String, Language),
+    /// The argument with this index, which is not fixed.
+    Argument(usize, Language),
+    /// A place for a script that is not known.
+    Unknown,
+    /// What the shell reads from its standard input.
+    Input(Language),
+}
+
+/// Whether a command with this name can hand a script to a shell.
+pub fn is_relevant(executable: &str) -> bool {
+    let name = basename(executable);
+    LAUNCHERS.contains(&name) || BUILTINS.contains(&name) || language(name).is_some()
+}
+
+/// Find the scripts of a command, also behind a launcher such as `env`.
+pub fn scripts(executable: &str, arguments: &[Argument]) -> Vec<Script> {
+    let name = basename(executable);
+    if !LAUNCHERS.contains(&name) {
+        return script(name, arguments, 0).into_iter().collect();
+    }
+    let mut scripts = Vec::new();
+    // Launcher options can take a value that reads like a shell, so every place counts.
+    for (index, argument) in arguments.iter().enumerate() {
+        match argument {
+            Argument::Literal(value) => {
+                scripts.extend(script(basename(value), arguments, index + 1));
+            }
+            // It can be a shell when a script would follow.
+            Argument::Unknown(shape) => {
+                if can_be_command(shape)
+                    && matches!(
+                        shell_script(Language::Bash, arguments, index + 1),
+                        Some(Script::Fixed(..) | Script::Argument(..))
+                    )
+                {
+                    scripts.push(Script::Unknown);
+                }
+            }
+        }
+    }
+    scripts
+}
+
+/// Whether a command runs the command in its arguments.
+pub fn is_launcher(executable: &str) -> bool {
+    LAUNCHERS.contains(&basename(executable))
+}
+
+pub fn basename(value: &str) -> &str {
+    value.rsplit('/').next().unwrap_or(value)
+}
+
+fn language(shell: &str) -> Option<Language> {
+    if POSIX_SHELLS.contains(&shell) {
+        Some(Language::Posix)
+    } else if BASH_SHELLS.contains(&shell) {
+        Some(Language::Bash)
+    } else {
+        OTHER_SHELLS.contains(&shell).then_some(Language::Other)
+    }
+}
+
+/// Whether an unknown word can be the name of a shell, and not an assignment or an option.
+fn can_be_command(shape: &ShellArgumentShape) -> bool {
+    match shape {
+        ShellArgumentShape::One { prefix, .. } | ShellArgumentShape::Paths { prefix } => {
+            !prefix.contains('=') && !prefix.starts_with('-')
+        }
+        ShellArgumentShape::Many => true,
+    }
+}
+
+/// The script of the command `name` with the arguments from `start` on.
+fn script(name: &str, arguments: &[Argument], start: usize) -> Option<Script> {
+    match name {
+        "trap" => trap(arguments, start),
+        "mapfile" | "readarray" => callback(arguments, start),
+        "compgen" => completion(arguments, start),
+        _ => shell_script(language(name)?, arguments, start),
+    }
+}
+
+/// The script at `index`, in place of the literal text there or of what can become of it.
+fn script_at(arguments: &[Argument], index: usize, language: Language) -> Option<Script> {
+    match arguments.get(index)? {
+        Argument::Literal(script) => Some(Script::Fixed(script.clone(), language)),
+        Argument::Unknown(ShellArgumentShape::One { .. }) => {
+            Some(Script::Argument(index, language))
+        }
+        Argument::Unknown(_) => Some(Script::Unknown),
+    }
+}
+
+/// `trap script signal…` runs the script later. One word alone resets that signal.
+fn trap(arguments: &[Argument], start: usize) -> Option<Script> {
+    let mut index = start;
+    match arguments.get(index)? {
+        Argument::Literal(option) if matches!(option.as_str(), "-l" | "-p" | "-P") => return None,
+        Argument::Literal(option) if option == "--" => index += 1,
+        _ => {}
+    }
+    let alone = index + 1 >= arguments.len();
+    match arguments.get(index)? {
+        Argument::Unknown(ShellArgumentShape::One { .. }) | Argument::Literal(_) if alone => None,
+        Argument::Literal(script) if script.is_empty() || script == "-" => None,
+        _ => script_at(arguments, index, Language::Same),
+    }
+}
+
+/// `mapfile -C script` runs the script with two more words behind it for the lines it reads.
+fn callback(arguments: &[Argument], start: usize) -> Option<Script> {
+    let mut index = start;
+    while let Some(argument) = arguments.get(index) {
+        let value = match argument {
+            Argument::Literal(value) => value,
+            Argument::Unknown(shape) => {
+                return (can_be_option(shape) && index + 1 < arguments.len())
+                    .then_some(Script::Unknown);
+            }
+        };
+        let options = value.strip_prefix('-').filter(|options| *options != "-")?;
+        index += 1;
+        if let Some(position) = options.find(['d', 'n', 'O', 's', 'u', 'C', 'c']) {
+            let attached = &options[position + 1..];
+            let runs = options[position..].starts_with('C');
+            if runs && !attached.is_empty() {
+                return Some(Script::Fixed(attached.to_owned(), Language::Same));
+            }
+            if runs {
+                return script_at(arguments, index, Language::Same);
+            }
+            if attached.is_empty() {
+                if matches!(arguments.get(index), Some(Argument::Unknown(shape)) if can_be_several(shape))
+                {
+                    return Some(Script::Unknown);
+                }
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+/// `compgen` runs the command after `-C` and expands the words after `-W`.
+fn completion(arguments: &[Argument], start: usize) -> Option<Script> {
+    let has_option = |option: char| {
+        arguments[start..].iter().any(|argument| {
+            matches!(argument, Argument::Literal(value) if value.starts_with('-') && value.contains(option))
+        })
+    };
+    let expands = arguments[start..].iter().any(|argument| match argument {
+        Argument::Literal(value) => crate::literal::has_substitution(value),
+        Argument::Unknown(_) => true,
+    });
+    (has_option('C') || (has_option('W') && expands)).then_some(Script::Unknown)
+}
+
+fn shell_script(language: Language, arguments: &[Argument], start: usize) -> Option<Script> {
+    let mut index = start;
+    let mut command = false;
+    let mut input = false;
+    while let Some(argument) = arguments.get(index) {
+        let value = match argument {
+            Argument::Literal(value) => value.as_str(),
+            // The word after `-c` and its options is the script itself.
+            Argument::Unknown(_) if command => break,
+            // One word alone is a script file, or an option without a script.
+            Argument::Unknown(shape) => {
+                return (can_be_option(shape)
+                    && (can_be_several(shape) || index + 1 < arguments.len()))
+                .then_some(Script::Unknown);
+            }
+        };
+        if matches!(value, "-" | "--") {
+            index += 1;
+            break;
+        }
+        let Some(option) = value.strip_prefix(['-', '+']) else {
+            break;
+        };
+        index += 1;
+        let long = option.strip_prefix('-').unwrap_or(option);
+        let values = if LONG_OPTIONS_WITH_VALUE.contains(&long) {
+            1
+        } else if LONG_OPTIONS.contains(&long) || option.starts_with('-') {
+            0
+        } else {
+            command |= option.contains('c');
+            input |= option.contains('s');
+            option.matches(['o', 'O']).count()
+        };
+        for _ in 0..values {
+            // A value that can be no word or several moves every word after it.
+            if matches!(arguments.get(index), Some(Argument::Unknown(shape)) if can_be_several(shape))
+            {
+                return Some(Script::Unknown);
+            }
+            index += 1;
+        }
+    }
+    if command {
+        return if language == Language::Other {
+            (index < arguments.len()).then_some(Script::Argument(index, language))
+        } else {
+            script_at(arguments, index, language)
+        };
+    }
+    match arguments.get(index) {
+        Some(Argument::Literal(file)) if !input && !STANDARD_INPUT.contains(&file.as_str()) => None,
+        Some(Argument::Unknown(_)) if !input => None,
+        _ => Some(Script::Input(language)),
+    }
+}
+
+const fn can_be_several(shape: &ShellArgumentShape) -> bool {
+    !matches!(shape, ShellArgumentShape::One { .. })
+}
+
+/// Whether an unknown word can be an option such as `-c`.
+fn can_be_option(shape: &ShellArgumentShape) -> bool {
+    match shape {
+        ShellArgumentShape::One { prefix, suffix } => {
+            (prefix.is_empty() || prefix.starts_with(['-', '+']))
+                && suffix
+                    .chars()
+                    .all(|character| character.is_ascii_alphabetic() || character == '-')
+        }
+        ShellArgumentShape::Paths { prefix } => prefix.starts_with(['-', '+']),
+        ShellArgumentShape::Many => true,
+    }
+}

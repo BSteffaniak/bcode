@@ -2365,7 +2365,7 @@ mod tests {
                     "MODE=$VALUE git status",
                     "A=1 B=2 git 'status'",
                     "env MODE=test git status",
-                    "env MODE=$VALUE git status",
+                    "env MODE=\"$VALUE\" git status",
                     "env 'MODE=test value' git status",
                     "/usr/bin/env -i MODE=test git status",
                     "env -u MODE -- git status",

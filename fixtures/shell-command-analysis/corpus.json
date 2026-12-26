@@ -147,11 +147,11 @@
     },
     {
       "id": "process-substitution-leaf",
-      "classification": "dynamic_unsupported_fail_closed",
+      "classification": "parser_boundary_defect",
       "source": "cat <(printf '%s\\n' data)",
       "policy": {"rules": [{"pattern": "cat *", "action": "allow"}, {"pattern": "printf *", "action": "allow"}], "default_action": "deny"},
-      "expected": {"commands": ["cat <(printf '%s\\n' data)", "printf '%s\\n' data"], "redirections": [], "completeness": "incomplete", "policy": "deny"},
-      "notes": "Process substitution is outside POSIX sh and must fail closed unless the execution dialect and parser explicitly support it."
+      "expected": {"commands": ["cat <(printf '%s\\n' data)", "printf '%s\\n' data"], "redirections": [], "completeness": "complete", "policy": "allow"},
+      "notes": "Bash runs the program, so process substitutions are part of its language and their commands are judged."
     },
     {
       "id": "dynamic-command-name",

@@ -76,19 +76,3 @@ fn dynamic_command_names_are_incomplete() {
             if reasons.iter().any(|reason| matches!(reason, ShellIncompleteReason::DynamicExecutable { .. }))
     ));
 }
-
-#[test]
-fn execution_capable_extension_variants_fail_closed() {
-    for source in [
-        "name() { printf ok; }",
-        "for ((i=0; i<1; i++)); do printf ok; done",
-        "cat <(printf ok)",
-        "cat <<< data",
-    ] {
-        let result = analyze(&ShellAnalysisRequest::posix(source));
-        assert!(
-            result.is_err() || result.is_ok_and(|analysis| !analysis.completeness.is_complete()),
-            "extension unexpectedly completed: {source}"
-        );
-    }
-}
