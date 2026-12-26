@@ -48,6 +48,7 @@ use super::transcript_resident_window::{TranscriptResidentWindow, TranscriptWind
 const THEME_TRANSITION_INVALIDATION_KEY: &str = "theme-transition";
 const ACTIVITY_ANIMATION_INVALIDATION_KEY: &str = "activity-animation";
 const MONITOR_REFRESH_KEY: &str = "child-monitor-refresh";
+const LIMIT_COUNTDOWN_KEY: &str = "usage-limit-countdown";
 const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const THEME_TRANSITION_FRAME: Duration = Duration::from_millis(16);
 const RESIDENT_TRANSCRIPT_MAX_EVENTS: usize = 1_024;
@@ -386,6 +387,8 @@ pub struct BmuxApp {
     pub(crate) managed_composer: ManagedComposerState,
     /// Native input the daemon holds for this conversation, oldest first.
     managed_queue: Vec<bcode_session_models::external_harness::QueuedNativeInput>,
+    /// The usage limit this conversation waits for.
+    limit_wait: Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
     /// Bcode agent last announced to the native agent, with the native compaction count then.
     native_agent_announced: Option<(String, u64)>,
     /// Automatic resends per native submission whose delivery could not be confirmed.
@@ -604,6 +607,7 @@ impl BmuxApp {
             interactive_history: None,
             managed_composer: ManagedComposerState::default(),
             managed_queue: Vec::new(),
+            limit_wait: None,
             native_agent_announced: None,
             native_resends: std::collections::BTreeMap::new(),
             input_history: InputHistory::new(&[], None),
@@ -4596,6 +4600,12 @@ impl BmuxApp {
                 ),
             ));
         }
+        if self.limit_continues_at_ms().is_some() {
+            requests.push(InvalidationRequest::new(
+                InvalidationKey::new(LIMIT_COUNTDOWN_KEY),
+                next_periodic_deadline(self.activity_started_at, now, Duration::from_secs(1)),
+            ));
+        }
         requests
     }
 
@@ -4630,6 +4640,9 @@ impl BmuxApp {
                     self.presented_theme = self.target_theme.presented(self.target_theme.accent);
                 }
                 damage.insert(TemporalDamage::Full);
+                invalidation.merge(UiInvalidation::Paint)
+            } else if key.as_str() == LIMIT_COUNTDOWN_KEY {
+                damage.insert(TemporalDamage::Status);
                 invalidation.merge(UiInvalidation::Paint)
             } else if is_activity_animation_invalidation(key) {
                 self.activity_frame = self.activity_frame.wrapping_add(1);
@@ -5201,6 +5214,65 @@ impl BmuxApp {
     #[must_use]
     pub fn managed_queue(&self) -> &[bcode_session_models::external_harness::QueuedNativeInput] {
         &self.managed_queue
+    }
+
+    /// Show, or stop showing, that this conversation waits for a usage limit.
+    pub fn set_limit_wait(
+        &mut self,
+        wait: Option<bcode_plugin_sdk::managed_session::ManagedLimitWait>,
+    ) {
+        self.limit_wait = wait;
+    }
+
+    /// Whether this conversation waits for a usage limit.
+    #[must_use]
+    pub const fn waits_for_limit(&self) -> bool {
+        self.limit_wait.is_some()
+    }
+
+    /// When this conversation goes on by itself after its usage limit, while nothing runs in it.
+    #[must_use]
+    pub fn limit_continues_at_ms(&self) -> Option<u64> {
+        self.limit_wait
+            .as_ref()
+            .filter(|_| matches!(self.activity, ActivityState::Idle))?
+            .continues_at_ms
+    }
+
+    /// What the empty composer says while this conversation waits for a usage limit, with times
+    /// in the zone of `now`.
+    #[must_use]
+    pub fn limit_wait_text<Z: chrono::TimeZone>(&self, now: &chrono::DateTime<Z>) -> Option<String>
+    where
+        Z::Offset: std::fmt::Display,
+    {
+        let wait = self.limit_wait.as_ref()?;
+        let time = |at: u64| {
+            let at = chrono::DateTime::from_timestamp_millis(i64::try_from(at).ok()?)?
+                .with_timezone(&now.timezone());
+            let format = if at.date_naive() == now.date_naive() {
+                "%-I:%M %p"
+            } else {
+                "%b %-d, %-I:%M %p"
+            };
+            Some(at.format(format).to_string())
+        };
+        if wait.gave_up {
+            return Some(
+                "Usage limit reached · going on failed several times · write to go on".to_owned(),
+            );
+        }
+        Some(match (wait.continues_at_ms, wait.resets_at_ms) {
+            (Some(at), _) => format!(
+                "Usage limit reached · goes on by itself at {} · write to go on now, esc to cancel",
+                time(at).unwrap_or_else(|| "a later time".to_owned())
+            ),
+            (None, Some(at)) => format!(
+                "Usage limit reached · resets at {}",
+                time(at).unwrap_or_else(|| "a later time".to_owned())
+            ),
+            (None, None) => "Usage limit reached".to_owned(),
+        })
     }
 
     pub fn apply_submission_records(&mut self, records: &[bcode_session_models::SubmissionRecord]) {

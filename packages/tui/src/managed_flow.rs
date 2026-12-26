@@ -799,6 +799,82 @@ mod tests {
     }
 
     #[test]
+    fn the_empty_composer_tells_until_when_a_usage_limit_is_waited_for() {
+        let owner = bcode_session_models::SessionId::new();
+        let mut chat = chat(owner);
+        let now = chrono::DateTime::from_timestamp_millis(1_790_000_000_000).unwrap();
+        assert_eq!(chat.app.limit_wait_text(&now), None);
+        let mut wait = bcode_plugin_sdk::managed_session::ManagedLimitWait {
+            session_id: owner.into(),
+            resets_at_ms: Some(1_790_003_600_000),
+            continues_at_ms: Some(1_790_003_660_000),
+            window: Some("five_hour".into()),
+            gave_up: false,
+        };
+        chat.app.set_limit_wait(Some(wait.clone()));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.contains("goes on by itself at 3:14 PM"), "{text}");
+        // Another day is named.
+        wait.continues_at_ms = Some(1_790_000_000_000 + 3 * 86_400_000);
+        chat.app.set_limit_wait(Some(wait.clone()));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.contains("Sep 24, 2:13 PM"), "{text}");
+        wait.continues_at_ms = None;
+        chat.app.set_limit_wait(Some(wait.clone()));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.ends_with("resets at 3:13 PM"), "{text}");
+        assert_eq!(chat.app.limit_continues_at_ms(), None);
+        wait.gave_up = true;
+        chat.app.set_limit_wait(Some(wait));
+        let text = chat.app.limit_wait_text(&now).unwrap();
+        assert!(text.ends_with("write to go on"), "{text}");
+        drop(chat);
+    }
+
+    #[test]
+    fn a_wait_for_a_usage_limit_counts_down_until_it_is_cancelled() {
+        let owner = bcode_session_models::SessionId::new();
+        let mut chat = chat(owner);
+        let mut loop_state = ChatLoopState::new_access(None, None, None, false);
+        let now = std::time::Instant::now();
+        let ticks = |chat: &ActiveChat| {
+            (chat.app.invalidation_requests(now).iter())
+                .any(|request| request.key.as_str() == "usage-limit-countdown")
+        };
+        assert!(!ticks(&chat));
+        let at = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap() + 90_500;
+        chat.app
+            .set_limit_wait(Some(bcode_plugin_sdk::managed_session::ManagedLimitWait {
+                session_id: owner.into(),
+                resets_at_ms: Some(at),
+                continues_at_ms: Some(at),
+                window: None,
+                gave_up: false,
+            }));
+        assert!(ticks(&chat));
+        let label = crate::render::foreground_label(&chat.app);
+        assert!(label.contains("goes on in 1m "), "{label}");
+        assert!(label.contains("esc to cancel"), "{label}");
+
+        crate::chat_loop::start_cancel_turn(&mut chat, &mut loop_state);
+        assert!(matches!(
+            drained(&mut chat)[..],
+            [TuiEffect::CancelTurn { .. }]
+        ));
+        // The daemon ended the wait; nothing ran.
+        crate::chat_loop::apply_cancel_turn_result(&mut chat, &mut loop_state, owner, Ok(false));
+        assert!(!chat.app.waits_for_limit());
+        assert!(!ticks(&chat));
+        assert!(chat.app.status().contains("no longer"));
+        assert!(
+            drained(&mut chat)
+                .iter()
+                .any(|effect| matches!(effect, TuiEffect::LoadManagedQueue))
+        );
+        drop(chat);
+    }
+
+    #[test]
     fn queued_rows_follow_the_daemon_and_withdrawing_returns_text_to_edit() {
         let owner = bcode_session_models::SessionId::new();
         let mut chat = chat(owner);
