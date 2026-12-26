@@ -218,7 +218,7 @@ context_window = 128000
 input_cost_per_million = 2.00
 output_cost_per_million = 8.00
 quality = 90
-capabilities = ["chat", "code", "json", "tools", "reasoning"]
+capabilities = ["chat", "code", "json", "tools"]
 attributes = { latency_class = "priority", billing_class = "api" }
 display_badges = ["priority"]
 # Optional model-level per-request estimated cost budget.
@@ -250,7 +250,7 @@ display_badges = ["priority"]
 # model = "anthropic/claude-3.5-haiku"
 # context_window = 200000
 # quality = 85
-# capabilities = ["chat", "code", "json", "tools", "reasoning"]
+# capabilities = ["chat", "code", "json", "tools"]
 # attributes = { latency_class = "standard", billing_class = "subscription" }
 # display_badges = ["standard"]
 #

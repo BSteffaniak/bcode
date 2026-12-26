@@ -1744,7 +1744,8 @@ mod tests {
             models[0].metadata.context_window.source,
             MetadataSource::BrouterFallbackCatalog
         );
-        assert!(models[0].has_capability(ModelCapability::Reasoning));
+        assert!(models[0].has_capability(ModelCapability::Tools));
+        assert!(!models[0].has_capability(ModelCapability::Reasoning));
     }
 
     #[test]

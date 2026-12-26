@@ -1,5 +1,5 @@
 [[models]]
-capabilities            = ["chat", "code", "json", "tools", "reasoning"]
+capabilities            = ["chat", "code", "json", "tools"]
 context_window          = 1047576
 input_cost_per_million  = 2.00
 max_output_tokens       = 32768

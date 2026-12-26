@@ -332,7 +332,7 @@ source_url = "https://platform.openai.com/docs/models"
 verified_at_ms = 1762560000000
 context_window = 1047576
 max_output_tokens = 32768
-capabilities = ["chat", "code", "json", "tools", "reasoning"]
+capabilities = ["chat", "code", "json", "tools"]
 ```
 
 ## Built-in fallback catalog
