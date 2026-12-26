@@ -174,6 +174,43 @@ fn deep_loaded_chain_is_iterative_not_architecturally_capped() {
 }
 
 #[test]
+fn expanded_siblings_keep_the_supplied_order_below_their_parent() {
+    let parent = summary(None);
+    let first = summary(Some(parent.id));
+    let second = summary(Some(parent.id));
+    let nested = summary(Some(first.id));
+    let other = summary(None);
+    let expanded = [&parent, &first]
+        .into_iter()
+        .map(SessionNavigationKey::from_summary)
+        .collect();
+    let summaries = [other, second, nested, parent, first];
+    let page = project_session_tree(&summaries, &expanded, None, 10);
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|row| (row.source_index, row.depth))
+            .collect::<Vec<_>>(),
+        [(0, 0), (3, 0), (1, 1), (4, 1), (2, 2)]
+    );
+}
+
+#[test]
+fn a_duplicated_parent_identity_adopts_no_children() {
+    let parent = summary(None);
+    let child = summary(Some(parent.id));
+    let expanded = BTreeSet::from([SessionNavigationKey::from_summary(&parent)]);
+    let page = project_session_tree(&[parent.clone(), child, parent], &expanded, None, 10);
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|row| (row.source_index, row.depth, row.detached))
+            .collect::<Vec<_>>(),
+        [(0, 0, false), (1, 0, true), (2, 0, false)]
+    );
+}
+
+#[test]
 fn missing_foreign_and_cyclic_parents_are_surfaced() {
     let mut parent = summary(None);
     parent.location = Some(SessionLocationSummary {

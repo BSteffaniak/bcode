@@ -313,6 +313,86 @@ mod tests {
         ));
     }
 
+    fn typed_progress(detail: Option<String>) -> SessionTraceEvent {
+        SessionTraceEvent {
+            timestamp_ms: 1,
+            turn_id: Some("turn-1".to_owned()),
+            phase: SessionTracePhase::ModelProviderEvent,
+            payload: SessionTracePayload::ProviderEvent {
+                event_type: bcode_session_models::COMPACTION_PROGRESS_OBSERVATION_EVENT.to_owned(),
+                detail,
+            },
+        }
+    }
+
+    #[test]
+    fn typed_progress_refreshes_only_the_owning_active_compaction() {
+        use bcode_session_models::{
+            CompactionInspectionCount, CompactionInspectionPhase, CompactionInspectionResume,
+            CompactionProgressObservation,
+        };
+        let observation = CompactionProgressObservation {
+            version: 2,
+            phase: CompactionInspectionPhase::Synthesizing,
+            chunks: Some(CompactionInspectionCount { done: 2, total: 5 }),
+            resume: CompactionInspectionResume::NotReported,
+            budgets: None,
+            blocker: None,
+        };
+        let running = runtime(Some("turn-1"), false);
+        for (phase, expected) in [
+            (CompactionInspectionPhase::Synthesizing, "2/5"),
+            // Every batch is accepted by now, so the count would look finished.
+            (CompactionInspectionPhase::Validating, "validating"),
+            (CompactionInspectionPhase::Publishing, "publishing"),
+        ] {
+            let event = typed_progress(Some(
+                CompactionProgressObservation {
+                    phase,
+                    ..observation.clone()
+                }
+                .encode()
+                .unwrap(),
+            ));
+            let Some(CompactionActivityUpdate::Active { detail }) =
+                compaction_activity_update(&event, &running, true)
+            else {
+                panic!("active progress expected")
+            };
+            assert!(detail.contains(expected), "{detail}");
+
+            for (runtime, active) in [
+                (runtime(Some("turn-1"), false), false),
+                (runtime(Some("turn-1"), true), true),
+                (runtime(Some("turn-2"), false), true),
+                (runtime(None, false), true),
+            ] {
+                assert_eq!(compaction_activity_update(&event, &runtime, active), None);
+            }
+        }
+
+        // Evidence this build cannot trust is ignored, never shown as progress.
+        let inconsistent = CompactionProgressObservation {
+            chunks: Some(CompactionInspectionCount { done: 6, total: 5 }),
+            ..observation.clone()
+        };
+        let future = CompactionProgressObservation {
+            version: 3,
+            ..observation
+        };
+        for detail in [
+            None,
+            Some("done=2 total=5".to_owned()),
+            Some(serde_json::to_string(&inconsistent).unwrap()),
+            Some(serde_json::to_string(&future).unwrap()),
+        ] {
+            assert_eq!(
+                compaction_activity_update(&typed_progress(detail), &running, true),
+                None
+            );
+        }
+    }
+
     #[test]
     fn progress_is_message_only_bounded_and_single_line() {
         let runtime = runtime(Some("turn-1"), false);
