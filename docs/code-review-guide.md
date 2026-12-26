@@ -957,8 +957,8 @@ On the review screen:
 * **Export to file.** `Guide: Export to file` writes the same markdown to
   `.bcode/guides/<guide>-v<N>.md` through the built-in `markdown_file` publisher, given the
   document as its `document` option. With a document the publisher writes only inside the
-  repository: the output path must be relative, without `..`, and must not lead outside through
-  a symbolic link; the status line says where it went.
+  repository: the output path must be relative, without `..`, and must not lead through a
+  symbolic link; the status line says where it went.
 * **Open in browser.** `Guide: Open in browser` renders the whole version as one HTML page
   (`bcode_code_review::guide::export::render_html`): every section in outline order (markdown
   rendered, HTML bodies kept with their parts), findings, and the citations numbered by first use

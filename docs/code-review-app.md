@@ -361,7 +361,7 @@ review in the app once.
 | `code_review.update_review` | write | Renames, archives or restores one review (`review`) or several (`reviews`). |
 | `code_review.delete_review` | write | Deletes reviews for good (their comments stay in the store, unreachable). |
 | `code_review.suggest_change` | write | A suggested comment the reviewer accepts or rejects, optionally replacing the lines (a `suggestion` block). |
-| `code_review.publish` | publish | Previews, or with `submit` publishes, the comments with a built-in publisher (`local_markdown`, `markdown_file`, `json_file`). `output_path` is a path relative to the session's working directory that stays inside it; without it the file goes to `.bcode/reviews/` in the repository. |
+| `code_review.publish` | publish | Previews, or with `submit` publishes, the comments with a built-in publisher (`local_markdown`, `markdown_file`, `json_file`). `output_path` is a path relative to the session's working directory that stays inside it; without it the file goes to `.bcode/reviews/` in the repository. Neither may lead through a symbolic link. |
 
 Reads are bounded (2,000 files, 2,000 diff or content lines per call, 200 local threads, 4 KiB
 per comment; pull request threads 100 per page, 1 KiB per listed comment and 8 KiB per comment
@@ -435,8 +435,8 @@ calls also declare the resources they touch, so the path and web rules apply to 
 * `pull_request` declares the repository's web address (its `origin` on GitHub), so web rules
   decide it; without a web rule that allows the address it asks. An exact-name `allow` alone
   does not skip the prompt; allow the address with a web rule instead.
-* `publish` with an `output_path` declares the file it writes, so write rules apply and the
-  prompt names the file.
+* `publish` with `submit` declares the file it writes, given or default, so write rules apply and
+  the prompt names the file.
 
 Set each tool to `allow`, `ask`, or `deny` per agent with exact-name rules, or turn it off:
 

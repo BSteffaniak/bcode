@@ -32,18 +32,19 @@
 //!   declare the context files they read, `guide.write` and `guide.check` the cited files.
 //!   `guide.get`, `guide.check`, `guide.plan`, `guide.export` and `guide_status` are read-only.
 //! * `publish` exports the review and asks by default. An `output_path` must be a relative path
-//!   without `..`, taken from the session's working directory (symbolic links are followed); the
-//!   publish also declares that file as a write, so write path rules apply and the prompt names
-//!   it. Without one, a submit writes `.bcode/reviews/<review>.md` (`.json` for `json_file`)
-//!   under the repository root, a write it does not declare.
+//!   without `..`, taken from the session's working directory. Without one, a submit writes
+//!   `.bcode/reviews/<review>.md` (`.json` for `json_file`) under the repository root. Either way
+//!   the file is declared as a write, so write path rules apply and the prompt names it, and it
+//!   must stay in that directory and lead through no symbolic link.
 //!
 //! The session's id and working directory come from the host's workspace context during
 //! preparation and travel to the invocation in the preparation descriptor.
 
 use bcode_code_review::assistant::{
-    AssistantError, Location, PullThreadQuery, ReviewRef, ReviewTools, Side,
+    AssistantError, Location, PullThreadQuery, ReviewRef, ReviewTools, Side, default_publish_file,
 };
 use bcode_code_review::guide::config::GuideConfig;
+use bcode_code_review::store::ConfinedFile;
 use bcode_code_review::viewed::ViewedReset;
 use bcode_code_review::{CodeReviewConfig, ReviewData, ReviewStore};
 use bcode_code_review_models::{
@@ -560,7 +561,7 @@ const SPECS: &[Spec] = &[
                 json!({
                     "publisher": {"type": "string", "description": "Publisher id (default local_markdown)."},
                     "submit": {"type": "boolean", "description": "true publishes; false (default) previews."},
-                    "output_path": {"type": "string", "description": "Output file for the file publishers."},
+                    "output_path": {"type": "string", "description": "File to write, relative to the working directory and inside it, not through a symbolic link. Default: .bcode/reviews/<review> in the repository."},
                 }),
                 &[],
             )
@@ -612,18 +613,18 @@ pub fn list() -> ToolList {
 ///
 /// Returns the refusal to answer with for an unknown tool; a missing, unreadable or relative
 /// session workspace; a declared path (including the `publish` output path) that is absolute or
-/// contains `..`; and guide or code read tool arguments that cannot be read or name too many
+/// contains `..`; a `publish` submit of an unknown review or publisher; and guide or code read tool arguments that cannot be read or name too many
 /// paths.
 pub fn prepare_call(
     settings: &PluginConfigContext,
     request: &ToolPreparationRequest,
 ) -> Result<ToolPreparationResponse, ServiceResponse> {
-    let settings = settings
+    let tool_settings = settings
         .typed_or_default::<ToolSettings>()
         .unwrap_or_default();
-    let (guide, _) = GuideConfig::from_value(settings.guide.as_ref());
+    let (guide, _) = GuideConfig::from_value(tool_settings.guide.as_ref());
     prepare_tool(request, definitions(), |request, definition| {
-        prepare(request, definition, &guide)
+        prepare(request, definition, &guide, settings)
     })
 }
 
@@ -664,9 +665,9 @@ pub struct Descriptor {
     pub session_id: Option<String>,
     /// The session's working directory (the repository).
     pub working_directory: PathBuf,
-    /// Where `publish` writes, resolved inside the working directory during preparation.
+    /// The file a `publish` submit declared, which it alone may write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_path: Option<PathBuf>,
+    pub output: Option<ConfinedFile>,
     /// The guide context files the call declared, which it alone may read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<guide::DeclaredContextPaths>,
@@ -684,6 +685,7 @@ fn prepare(
     request: &bcode_tool::ToolPreparationRequest,
     definition: &ToolDefinition,
     guide_config: &GuideConfig,
+    settings: &PluginConfigContext,
 ) -> Result<ToolPolicyPreparation, String> {
     let access = access(&definition.name)
         .ok_or_else(|| format!("unknown review tool {}", definition.name))?;
@@ -708,11 +710,10 @@ fn prepare(
     // here is what the invocation reads.
     let cleaned = without_blanks(request.invocation.arguments.clone());
     let arguments = serde_json::from_value::<Arguments>(cleaned.clone()).unwrap_or_default();
-    let output_path = match (access, arguments.output_path.as_deref()) {
-        (Access::Publish, Some(path)) if !path.is_empty() => {
-            Some(inside(&workspace.working_directory, path, "output_path")?)
-        }
-        _ => None,
+    let output = if access == Access::Publish {
+        publish_output(&workspace, &arguments, settings)?
+    } else {
+        None
     };
     let mut context = None;
     let (requires_permission, operation, category) = match access {
@@ -744,14 +745,14 @@ fn prepare(
         Access::Write => (true, ToolPolicyOperation::Mutating, CATEGORY_WRITE),
         Access::Publish => (
             true,
-            output_path
+            output
                 .as_ref()
-                .map_or(ToolPolicyOperation::Mutating, |path| {
+                .map_or(ToolPolicyOperation::Mutating, |file| {
                     ToolPolicyOperation::Compound {
                         operations: vec![
                             ToolPolicyOperation::Mutating,
                             ToolPolicyOperation::Write {
-                                paths: vec![path.display().to_string()],
+                                paths: vec![file.full_path().display().to_string()],
                                 category: "write".to_owned(),
                             },
                         ],
@@ -763,7 +764,7 @@ fn prepare(
     let descriptor = Descriptor {
         session_id: workspace.workspace_id,
         working_directory: workspace.working_directory,
-        output_path,
+        output,
         context,
     };
     Ok(ToolPolicyPreparation::new(requires_permission, operation)
@@ -774,6 +775,45 @@ fn prepare(
             permission_category: Some(category.to_owned()),
         })
         .with_descriptor(serde_json::to_value(descriptor).map_err(|error| error.to_string())?))
+}
+
+/// The file a `publish` call writes: `output_path` in the working directory, else the review's
+/// default file. A preview writes none.
+fn publish_output(
+    workspace: &WorkspaceContext,
+    arguments: &Arguments,
+    settings: &PluginConfigContext,
+) -> Result<Option<ConfinedFile>, String> {
+    let chosen = arguments
+        .output_path
+        .as_deref()
+        .filter(|path| !path.is_empty());
+    if let Some(path) = chosen {
+        inside(&workspace.working_directory, path, "output_path")?;
+    }
+    if arguments.submit != Some(true) {
+        return Ok(None);
+    }
+    if let Some(path) = chosen {
+        return Ok(Some(ConfinedFile {
+            root: workspace.working_directory.clone(),
+            path: PathBuf::from(path),
+        }));
+    }
+    let config = settings
+        .typed_or_default::<CodeReviewConfig>()
+        .map_err(|error| format!("the code review configuration is invalid: {error}"))?;
+    review_ref(arguments, workspace.workspace_id.as_ref())
+        .and_then(|review| {
+            default_publish_file(
+                &ReviewStore::new(config),
+                &workspace.working_directory,
+                &review,
+                arguments.publisher(),
+            )
+        })
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 /// `path` resolved inside `root`: it must be relative and must not leave `root`.
@@ -1042,6 +1082,11 @@ impl Arguments {
         }
     }
 
+    /// The publisher `publish` uses.
+    fn publisher(&self) -> &str {
+        self.publisher.as_deref().unwrap_or("local_markdown")
+    }
+
     fn thread_query(&self) -> PullThreadQuery {
         PullThreadQuery {
             include_resolved: self.include_resolved.unwrap_or(false),
@@ -1142,7 +1187,7 @@ fn run(
     if let Some(result) = run_reviews(data, &tools, repo, name, arguments) {
         return result;
     }
-    let reference = review_ref(arguments, descriptor)?;
+    let reference = review_ref(arguments, descriptor.session_id.as_ref())?;
     if matches!(reference, ReviewRef::Session(_)) {
         arguments.member_as_source();
     }
@@ -1218,16 +1263,16 @@ fn run(
             )?)
         }
         "code_review.publish" => {
-            let options = descriptor
-                .output_path
-                .as_ref()
-                .map_or(Value::Null, |path| json!({"output_path": path}));
-            tools.publish(
-                &review,
-                arguments.publisher.as_deref().unwrap_or("local_markdown"),
-                arguments.submit.unwrap_or(false),
-                options,
-            )
+            let file = arguments
+                .submit
+                .unwrap_or(false)
+                .then(|| {
+                    descriptor.output.clone().ok_or_else(|| {
+                        AssistantError::Invalid("the call declared no file to write".to_owned())
+                    })
+                })
+                .transpose()?;
+            tools.publish(&review, arguments.publisher(), file)
         }
         _ => Err(AssistantError::Invalid(format!(
             "unknown review tool {name}"
@@ -1266,8 +1311,11 @@ fn file_content(
 }
 
 /// The review a tool acts on: the one named by `review`, else the session's.
-fn review_ref(arguments: &Arguments, descriptor: &Descriptor) -> Result<ReviewRef, AssistantError> {
-    Ok(match (&arguments.review, &descriptor.session_id) {
+fn review_ref(
+    arguments: &Arguments,
+    session_id: Option<&String>,
+) -> Result<ReviewRef, AssistantError> {
+    Ok(match (&arguments.review, session_id) {
         (Some(review), _) if !review.trim().is_empty() => ReviewRef::Workspace(review.clone()),
         (_, Some(session)) => ReviewRef::Session(session.clone()),
         _ => {

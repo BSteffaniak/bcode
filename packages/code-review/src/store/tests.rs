@@ -1391,13 +1391,16 @@ fn output_path_override_is_used() {
         threads: Vec::new(),
         generated_at_ms: 1,
     };
-    let path = publish_output_path(
+    let destination = publish_destination(
         &bundle,
         &serde_json::json!({ "output_path": "custom/review.json" }),
         "json",
     );
 
-    assert_eq!(path, PathBuf::from("custom/review.json"));
+    assert_eq!(
+        destination,
+        PublishDestination::Chosen(PathBuf::from("custom/review.json"))
+    );
 }
 
 /// Opening a fresh state database from many callers at once (the app and the daemon's plugin,
@@ -2580,6 +2583,130 @@ fn a_markdown_document_is_written_only_inside_the_repository() {
             .is_some_and(|path| path.contains(".bcode/reviews/")),
         "{fallback:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_confined_file_leads_through_no_link() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().expect("repository");
+    let outside = tempfile::tempdir().expect("outside");
+    let write = |path: &str| {
+        PublishDestination::Confined(ConfinedFile {
+            root: root.path().to_path_buf(),
+            path: PathBuf::from(path),
+        })
+        .write("export")
+    };
+    std::fs::create_dir_all(root.path().join("kept")).expect("directory");
+    std::fs::write(outside.path().join("file.md"), "before").expect("file");
+    symlink(outside.path(), root.path().join("out")).expect("link");
+    symlink(outside.path().join("file.md"), root.path().join("file.md")).expect("link");
+    symlink("kept", root.path().join("within")).expect("link");
+    for refused in [
+        "out/file.md",
+        "out/new/file.md",
+        "file.md",
+        "within/file.md",
+        "within/new/file.md",
+        "../file.md",
+        "kept/../../file.md",
+        "/file.md",
+        "",
+        "kept",
+    ] {
+        let error = write(refused).expect_err(refused);
+        assert!(matches!(error, StoreError::InvalidRequest(_)), "{error}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("file.md")).expect("file"),
+        "before"
+    );
+    assert_eq!(std::fs::read_dir(outside.path()).expect("list").count(), 1);
+    assert_eq!(
+        std::fs::read_dir(root.path().join("kept"))
+            .expect("list")
+            .count(),
+        0
+    );
+    for accepted in ["kept/a.md", "./new/deep/a.md", "kept/a.md"] {
+        let path = write(accepted).expect(accepted);
+        assert_eq!(std::fs::read_to_string(path).expect("file"), "export");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exports_refuse_links_unless_the_user_chose_the_path() {
+    let root = tempfile::tempdir().expect("repository");
+    let outside = tempfile::tempdir().expect("outside");
+    std::os::unix::fs::symlink(outside.path(), root.path().join(".bcode")).expect("link");
+    let bundle = ReviewBundle {
+        review_id: "review/1".to_owned(),
+        title: "Review".to_owned(),
+        repo_root: root.path().display().to_string(),
+        target: ReviewTarget::LastCommit,
+        files: Vec::new(),
+        surfaces: Vec::new(),
+        threads: Vec::new(),
+        generated_at_ms: 1,
+        pull_request: None,
+    };
+    for publisher_id in ["local_markdown", "markdown_file", "json_file"] {
+        let submit = |options: serde_json::Value| {
+            submit_bundle(&bcode_code_review_models::PublishBundleRequest {
+                publisher_id: publisher_id.to_owned(),
+                bundle: bundle.clone(),
+                options,
+            })
+        };
+        submit(serde_json::Value::Null).expect_err("the default file is behind a link");
+        assert_eq!(std::fs::read_dir(outside.path()).expect("list").count(), 0);
+
+        let chosen = root.path().join(".bcode").join(publisher_id);
+        submit(serde_json::json!({ "output_path": chosen })).expect("chosen path");
+        std::fs::remove_file(outside.path().join(publisher_id)).expect("written there");
+    }
+}
+
+#[test]
+fn a_repository_file_is_read_only_inside_the_repository() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("repo/src")).expect("repository");
+    let repo = initialized_test_repository(&temp.path().join("repo"));
+    std::fs::write(temp.path().join("outside.txt"), "outside").expect("file");
+    std::fs::write(repo.join("src/a.rs"), "inside").expect("file");
+    let read = |path: &str| {
+        repository_file(&RepositoryFileRequest {
+            repo_path: repo.display().to_string(),
+            file_path: path.to_owned(),
+        })
+        .map(|response| response.content)
+    };
+    assert_eq!(read("src/a.rs").expect("file").as_deref(), Some("inside"));
+    assert!(matches!(
+        read("../outside.txt"),
+        Err(StoreError::InvalidRequest(_))
+    ));
+    assert!(matches!(read("missing.rs"), Err(StoreError::Io(_))));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("src/a.rs", repo.join("inside-link")).expect("link");
+        symlink(temp.path().join("outside.txt"), repo.join("file-link")).expect("link");
+        symlink("../..", repo.join("src/directory-link")).expect("link");
+        assert_eq!(
+            read("inside-link").expect("file").as_deref(),
+            Some("inside")
+        );
+        for path in ["file-link", "src/directory-link/outside.txt"] {
+            let error = read(path).expect_err(path);
+            assert!(
+                error.to_string().contains("outside the repository"),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]

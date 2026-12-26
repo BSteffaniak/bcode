@@ -488,6 +488,71 @@ pub struct ReviewTools<'a> {
     providers: Option<&'a crate::provider::ProviderRegistry>,
 }
 
+/// The binding of `session_id` to the review it shows.
+fn shown_binding(
+    store: &ReviewStore,
+    repo_path: &Path,
+    session_id: &str,
+) -> Result<bcode_code_review_models::ReviewAssistantBinding, AssistantError> {
+    let binding = store
+        .assistant_binding(&GetReviewAssistantRequest {
+            repo_path: repo_path.to_path_buf(),
+            lookup: ReviewAssistantLookup::Session {
+                session_id: session_id.to_owned(),
+            },
+        })?
+        .binding
+        .ok_or_else(|| {
+            AssistantError::NotBound(
+                "this session is not attached to a review; pass `review` with a saved \
+                 review's id (code_review.list_reviews lists them)"
+                    .to_owned(),
+            )
+        })?;
+    if binding.is_detached() {
+        return Err(AssistantError::NotBound(DETACHED_MESSAGE.to_owned()));
+    }
+    Ok(binding)
+}
+
+/// The file [`ReviewTools::publish`] of `review` with a built-in publisher is given when the
+/// caller names none: `.bcode/reviews/<review>.<extension>` in the review's repository.
+///
+/// # Errors
+///
+/// * [`AssistantError::NotBound`] or [`AssistantError::NotFound`] when there is no such review.
+/// * [`AssistantError::Store`] for an unknown publisher, or when stored state cannot be read.
+pub fn default_publish_file(
+    store: &ReviewStore,
+    repo_path: &Path,
+    review: &ReviewRef,
+    publisher_id: &str,
+) -> Result<crate::store::ConfinedFile, AssistantError> {
+    let workspace = match review {
+        ReviewRef::Session(session_id) => shown_binding(store, repo_path, session_id)?.workspace,
+        ReviewRef::Workspace(id) => saved_review(store, repo_path, id)?,
+    };
+    Ok(crate::store::default_publish_file(
+        &workspace,
+        publisher_id,
+    )?)
+}
+
+/// The saved review `id`.
+fn saved_review(
+    store: &ReviewStore,
+    repo_path: &Path,
+    id: &str,
+) -> Result<ReviewWorkspace, AssistantError> {
+    store
+        .get_workspace(GetReviewWorkspaceRequest {
+            repo_path: repo_path.display().to_string(),
+            workspace_id: id.to_owned(),
+        })?
+        .workspace
+        .ok_or_else(|| AssistantError::NotFound(format!("no saved review has id {id}")))
+}
+
 impl<'a> ReviewTools<'a> {
     /// Operations reading with `data` and storing with `store`.
     pub const fn new(data: &'a ReviewData, store: &'a ReviewStore) -> Self {
@@ -568,25 +633,7 @@ impl<'a> ReviewTools<'a> {
     ) -> Result<OpenReview, AssistantError> {
         let (mut workspace, resolved, stacks, session_id, guide_grant) = match review {
             ReviewRef::Session(session_id) => {
-                let binding = self
-                    .store
-                    .assistant_binding(&GetReviewAssistantRequest {
-                        repo_path: repo_path.to_path_buf(),
-                        lookup: ReviewAssistantLookup::Session {
-                            session_id: session_id.clone(),
-                        },
-                    })?
-                    .binding
-                    .ok_or_else(|| {
-                        AssistantError::NotBound(
-                            "this session is not attached to a review; pass `review` with a saved \
-                             review's id (code_review.list_reviews lists them)"
-                                .to_owned(),
-                        )
-                    })?;
-                if binding.is_detached() {
-                    return Err(AssistantError::NotBound(DETACHED_MESSAGE.to_owned()));
-                }
+                let binding = shown_binding(self.store, repo_path, session_id)?;
                 (
                     binding.workspace,
                     binding.resolved,
@@ -596,9 +643,7 @@ impl<'a> ReviewTools<'a> {
                 )
             }
             ReviewRef::Workspace(id) => {
-                let workspace = self.saved(repo_path, id)?.ok_or_else(|| {
-                    AssistantError::NotFound(format!("no saved review has id {id}"))
-                })?;
+                let workspace = saved_review(self.store, repo_path, id)?;
                 (workspace, Vec::new(), Vec::new(), None, None)
             }
         };
@@ -2225,19 +2270,18 @@ impl<'a> ReviewTools<'a> {
         Ok(location_label(&anchor))
     }
 
-    /// Preview or submit the review with a built-in publisher (local markdown, a markdown or JSON
-    /// file). Returns the publisher's output.
+    /// Preview the review with a built-in publisher (local markdown, a markdown or JSON file), or
+    /// publish it to the file `submit_to`. Returns the publisher's output.
     ///
     /// # Errors
     ///
     /// * [`AssistantError::Store`] for an unknown publisher, or when the bundle cannot be built
-    ///   or written.
+    ///   or written, for example because the file would leave its directory.
     pub fn publish(
         &mut self,
         review: &OpenReview,
         publisher_id: &str,
-        submit: bool,
-        options: serde_json::Value,
+        submit_to: Option<crate::store::ConfinedFile>,
     ) -> Result<String, AssistantError> {
         let (target, _) = review.scope();
         let mut workspace = review.workspace.clone();
@@ -2249,10 +2293,10 @@ impl<'a> ReviewTools<'a> {
             workspace: Some(workspace),
             excluded_thread_anchors: Vec::new(),
             publisher_id: publisher_id.to_owned(),
-            options,
+            options: serde_json::Value::Null,
         };
-        if submit {
-            let response = self.store.publish_submit(request)?;
+        if let Some(file) = submit_to {
+            let response = self.store.publish_submit_to(request, file)?;
             Ok(format!(
                 "{}{}",
                 response.message,

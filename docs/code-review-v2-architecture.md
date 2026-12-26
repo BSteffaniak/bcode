@@ -2343,8 +2343,9 @@ linked session live, from the session's `SessionViewSnapshot` stream (13.3) inst
   `[agent.<id>.tools]` turns one off. Calls also declare the resources they touch as compound
   operations: `file_diff` and `file_content` the file they read (read rules apply),
   `pull_request` the repository's web address (web rules apply; without one it asks), and
-  `publish` with `output_path` the file it writes. `output_path` must be relative to the
-  session's working directory and stay inside it.
+  a submitting `publish` the file it writes. `output_path` must be relative to the session's
+  working directory and stay inside it; without one the file is the default one in the
+  repository. Neither may lead through a symbolic link.
 * **Live reflection.** After the follow streams drain, finished `code_review.*` writes in any
   followed session reload the annotations (and, for `mark_viewed`, the stored viewed state) and a
   finished `navigate` moves the cursor. Calls already finished when a found session is first

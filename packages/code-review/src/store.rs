@@ -239,6 +239,22 @@ impl ReviewStore {
     ) -> Result<ReviewDiffResponse, StoreError> {
         review_diff_for_request(request)
     }
+
+    /// Publish a review with a built-in publisher to `file` and record it for its workspace. An
+    /// `output_path` in the request's options is not used.
+    ///
+    /// # Errors
+    ///
+    /// * [`StoreError::InvalidRequest`] when `file` leaves its directory, leads through a
+    ///   symbolic link, or is not a file.
+    /// * See [`ReviewStore`].
+    pub fn publish_submit_to(
+        &self,
+        request: PublishReviewRequest,
+        file: ConfinedFile,
+    ) -> Result<PublishReviewResponse, StoreError> {
+        publish_and_record(request, Some(file), &self.config)
+    }
 }
 
 store_operations! {
@@ -468,7 +484,7 @@ pub fn create_review(request: &CreateReviewRequest) -> Result<ReviewSummary, Sto
 
 /// Read one repository file.
 ///
-/// The path check is lexical only: a symbolic link is followed, even out of the repository.
+/// A symbolic link is followed only to a file inside the repository.
 ///
 /// # Errors
 ///
@@ -512,14 +528,15 @@ pub fn preview_bundle(
 /// Submit a client-built bundle with a built-in publisher. No publish record is saved; the
 /// caller records each published bundle with [`ReviewStore::save_publish_record`].
 ///
-/// Only `markdown_file` with a `document` option confines its `output_path` to the repository.
-/// Other file exports use it as given, anywhere, a relative one against the working directory.
+/// An `output_path` is the user's choice and used as given, a relative one against the working
+/// directory. Only `markdown_file` with a `document` option confines it to the repository, as the
+/// default file always is.
 ///
 /// # Errors
 ///
 /// * [`StoreError::UnsupportedPublisher`] for an unknown publisher id.
-/// * [`StoreError::InvalidRequest`] when a `document` export's output path leaves the
-///   repository, is a symbolic link, or is not a file.
+/// * [`StoreError::InvalidRequest`] when the default file or a `document` export's output path
+///   leaves the repository, leads through a symbolic link, or is not a file.
 /// * [`StoreError::Io`] or [`StoreError::Json`] when the export cannot be written.
 pub fn submit_bundle(
     request: &bcode_code_review_models::PublishBundleRequest,
@@ -825,11 +842,39 @@ trait ReviewPublisher {
         options: &serde_json::Value,
     ) -> Result<String, StoreError>;
 
+    /// Extension of the files it writes.
+    fn extension(&self) -> &'static str {
+        "md"
+    }
+
+    /// Write what [`Self::preview`] shows to the file `options` name.
     fn submit(
         &self,
         bundle: &ReviewBundle,
         options: &serde_json::Value,
-    ) -> Result<PublishReviewResponse, StoreError>;
+    ) -> Result<PublishReviewResponse, StoreError> {
+        self.submit_to(
+            bundle,
+            options,
+            &publish_destination(bundle, options, self.extension()),
+        )
+    }
+
+    /// Write what [`Self::preview`] shows to `destination`.
+    fn submit_to(
+        &self,
+        bundle: &ReviewBundle,
+        options: &serde_json::Value,
+        destination: &PublishDestination,
+    ) -> Result<PublishReviewResponse, StoreError> {
+        let path = destination.write(&self.preview(bundle, options)?)?;
+        Ok(PublishReviewResponse {
+            publisher_id: self.manifest().id,
+            submitted: true,
+            output: Some(path.display().to_string()),
+            message: format!("wrote review export to {}", display_from_current_dir(&path)),
+        })
+    }
 }
 
 struct LocalMarkdownPublisher;
@@ -853,20 +898,6 @@ impl ReviewPublisher for LocalMarkdownPublisher {
         _options: &serde_json::Value,
     ) -> Result<String, StoreError> {
         Ok(publish_local_markdown(bundle))
-    }
-
-    fn submit(
-        &self,
-        bundle: &ReviewBundle,
-        options: &serde_json::Value,
-    ) -> Result<PublishReviewResponse, StoreError> {
-        write_file_publish(
-            self.manifest().id,
-            bundle,
-            options,
-            "md",
-            publish_local_markdown(bundle),
-        )
     }
 }
 
@@ -892,23 +923,6 @@ impl ReviewPublisher for MarkdownFilePublisher {
     ) -> Result<String, StoreError> {
         Ok(markdown_document(options).map_or_else(|| publish_markdown(bundle), str::to_owned))
     }
-
-    fn submit(
-        &self,
-        bundle: &ReviewBundle,
-        options: &serde_json::Value,
-    ) -> Result<PublishReviewResponse, StoreError> {
-        if let Some(document) = markdown_document(options) {
-            return write_document_publish(self.manifest().id, bundle, options, document);
-        }
-        write_file_publish(
-            self.manifest().id,
-            bundle,
-            options,
-            "md",
-            publish_markdown(bundle),
-        )
-    }
 }
 
 /// A ready-made markdown document to write instead of the review report (a guide export),
@@ -917,90 +931,161 @@ fn markdown_document(options: &serde_json::Value) -> Option<&str> {
     options.get("document").and_then(serde_json::Value::as_str)
 }
 
-/// Write a ready-made `document` to `output_path`, which must stay inside the repository: a
-/// relative path without `..` whose existing ancestors do not lead outside the repository
-/// through a symbolic link and which is not itself a symbolic link. Without a path the document goes to `.bcode/reviews/<review>.md`.
-fn write_document_publish(
-    publisher_id: String,
+/// A file a publish writes: `path`, relative to the directory `root`, which it must not leave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfinedFile {
+    /// Directory the file stays in.
+    pub root: PathBuf,
+    /// Path of the file relative to `root`.
+    pub path: PathBuf,
+}
+
+impl ConfinedFile {
+    /// The file's path, not resolved.
+    #[must_use]
+    pub fn full_path(&self) -> PathBuf {
+        self.root.join(&self.path)
+    }
+
+    /// The file's path under the resolved root, or why it cannot be written: `path` must be
+    /// relative, without `..`, name a regular file or nothing, and lead through no symbolic link.
+    fn resolve(&self) -> Result<PathBuf, StoreError> {
+        use std::path::Component;
+        let refuse =
+            |reason: &str| StoreError::InvalidRequest(format!("{} {reason}", self.path.display()));
+        let outside = || {
+            refuse(
+                "is outside the repository or working directory it belongs to; give a path inside it",
+            )
+        };
+        if self.path.as_os_str().is_empty()
+            || !self
+                .path
+                .components()
+                .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(outside());
+        }
+        let root = self.root.canonicalize()?;
+        let path = root.join(&self.path);
+        // `symlink_metadata` sees a link itself, dangling or not, so a link is never skipped as
+        // missing and then followed by the write.
+        let is_link = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        };
+        if is_link(&path) {
+            return Err(refuse("is a symbolic link; give a path to a regular file"));
+        }
+        let mut existing = path.as_path();
+        while std::fs::symlink_metadata(existing).is_err() {
+            existing = existing.parent().ok_or_else(outside)?;
+        }
+        if !existing
+            .canonicalize()
+            .is_ok_and(|resolved| resolved.starts_with(&root))
+        {
+            return Err(outside());
+        }
+        if existing
+            .ancestors()
+            .take_while(|ancestor| *ancestor != root)
+            .any(is_link)
+        {
+            return Err(refuse(
+                "leads through a symbolic link; give the path it leads to",
+            ));
+        }
+        if path.exists() && !path.is_file() {
+            return Err(refuse("is not a file"));
+        }
+        Ok(path)
+    }
+}
+
+/// Where a publish writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PublishDestination {
+    /// A path the user chose, used as given.
+    Chosen(PathBuf),
+    /// A file that must stay in its directory.
+    Confined(ConfinedFile),
+}
+
+impl PublishDestination {
+    /// Write `contents` and return the path written.
+    fn write(&self, contents: &str) -> Result<PathBuf, StoreError> {
+        let path = match self {
+            Self::Chosen(path) => path.clone(),
+            Self::Confined(file) => file.resolve()?,
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Self::Confined(file) = self {
+            file.resolve()?;
+        }
+        std::fs::write(&path, contents)?;
+        Ok(path)
+    }
+}
+
+/// Where `options` send a publish of `bundle`: to the `output_path` the user chose, as given. A
+/// ready-made `document` stays in the repository, and so does the default file.
+fn publish_destination(
     bundle: &ReviewBundle,
     options: &serde_json::Value,
-    document: &str,
-) -> Result<PublishReviewResponse, StoreError> {
-    let relative = options
+    extension: &str,
+) -> PublishDestination {
+    let output_path = options
         .get("output_path")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map_or_else(
-            || {
-                PathBuf::from(".bcode")
-                    .join("reviews")
-                    .join(format!("{}.md", safe_review_id(&bundle.review_id)))
-            },
-            PathBuf::from,
-        );
-    let path = confined_output_path(std::path::Path::new(&bundle.repo_root), &relative)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    confined_output_path(std::path::Path::new(&bundle.repo_root), &relative)?;
-    std::fs::write(&path, document)?;
-    Ok(PublishReviewResponse {
-        publisher_id,
-        submitted: true,
-        output: Some(path.display().to_string()),
-        message: format!("wrote {}", relative.display()),
+        .filter(|path| !path.trim().is_empty());
+    let root = PathBuf::from(&bundle.repo_root);
+    PublishDestination::Confined(match (output_path, markdown_document(options)) {
+        (Some(path), None) => return PublishDestination::Chosen(PathBuf::from(path)),
+        (Some(path), Some(_)) => ConfinedFile {
+            root,
+            path: PathBuf::from(path.trim()),
+        },
+        (None, _) => default_file(root, &bundle.review_id, extension),
     })
 }
 
-/// `relative` under `repo_root`, or why it would leave the repository.
-fn confined_output_path(repo_root: &Path, relative: &Path) -> Result<PathBuf, StoreError> {
-    use std::path::Component;
-    let outside = || {
-        StoreError::InvalidRequest(format!(
-            "{} is outside the repository; give a path inside it",
-            relative.display()
+/// `.bcode/reviews/<review>.<extension>` in the repository at `root`.
+fn default_file(root: PathBuf, review_id: &str, extension: &str) -> ConfinedFile {
+    ConfinedFile {
+        root,
+        path: PathBuf::from(".bcode")
+            .join("reviews")
+            .join(format!("{}.{extension}", safe_review_id(review_id))),
+    }
+}
+
+/// The file publishing `workspace` with a built-in publisher writes when no path is chosen.
+///
+/// # Errors
+///
+/// * [`StoreError::UnsupportedPublisher`] for an unknown publisher id.
+pub fn default_publish_file(
+    workspace: &ReviewWorkspace,
+    publisher_id: &str,
+) -> Result<ConfinedFile, StoreError> {
+    with_publisher(publisher_id, |publisher| {
+        Ok(default_file(
+            PathBuf::from(&workspace.repo_root),
+            &workspace_review_key(workspace),
+            publisher.extension(),
         ))
-    };
-    if relative.as_os_str().is_empty()
-        || !relative
-            .components()
-            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
-    {
-        return Err(outside());
-    }
-    let root = repo_root.canonicalize()?;
-    let path = root.join(relative);
-    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err(StoreError::InvalidRequest(format!(
-            "{} is a symbolic link; give a path to a regular file",
-            relative.display()
-        )));
-    }
-    // `symlink_metadata` sees a link itself, dangling or not, so a link is never skipped as
-    // missing and then followed by the write.
-    let mut existing = path.as_path();
-    while std::fs::symlink_metadata(existing).is_err() {
-        existing = existing.parent().ok_or_else(outside)?;
-    }
-    if !existing
-        .canonicalize()
-        .is_ok_and(|resolved| resolved.starts_with(&root))
-    {
-        return Err(outside());
-    }
-    if path.exists() && !path.is_file() {
-        return Err(StoreError::InvalidRequest(format!(
-            "{} is not a file",
-            relative.display()
-        )));
-    }
-    Ok(path)
+    })
 }
 
 struct JsonFilePublisher;
 
 impl ReviewPublisher for JsonFilePublisher {
+    fn extension(&self) -> &'static str {
+        "json"
+    }
+
     fn manifest(&self) -> ReviewPublisherManifest {
         ReviewPublisherManifest {
             pull_request_provider: None,
@@ -1019,20 +1104,6 @@ impl ReviewPublisher for JsonFilePublisher {
         _options: &serde_json::Value,
     ) -> Result<String, StoreError> {
         serde_json::to_string_pretty(bundle).map_err(StoreError::Json)
-    }
-
-    fn submit(
-        &self,
-        bundle: &ReviewBundle,
-        options: &serde_json::Value,
-    ) -> Result<PublishReviewResponse, StoreError> {
-        write_file_publish(
-            self.manifest().id,
-            bundle,
-            options,
-            "json",
-            serde_json::to_string_pretty(bundle)?,
-        )
     }
 }
 
@@ -1149,11 +1220,24 @@ fn publish_submit_for_request(
     request: PublishReviewRequest,
     config: &CodeReviewConfig,
 ) -> Result<PublishReviewResponse, StoreError> {
+    publish_and_record(request, None, config)
+}
+
+/// Publish to `file`, or without one where the request's options say, and record it.
+fn publish_and_record(
+    request: PublishReviewRequest,
+    file: Option<ConfinedFile>,
+    config: &CodeReviewConfig,
+) -> Result<PublishReviewResponse, StoreError> {
     let publisher_id = request.publisher_id.clone();
     let options = request.options.clone();
     let bundle = review_bundle_for_request(request.clone(), config)?;
     let response = with_publisher(&publisher_id, |publisher| {
-        publisher.submit(&bundle, &options)
+        let destination = file.map_or_else(
+            || publish_destination(&bundle, &options, publisher.extension()),
+            PublishDestination::Confined,
+        );
+        publisher.submit_to(&bundle, &options, &destination)
     })?;
     if let Some(workspace) = request.workspace {
         let record = ReviewPublishRecord {
@@ -1238,50 +1322,6 @@ fn with_publisher<T>(
         }
     }
     Err(StoreError::UnsupportedPublisher(publisher_id.to_string()))
-}
-
-fn write_file_publish(
-    publisher_id: String,
-    bundle: &ReviewBundle,
-    options: &serde_json::Value,
-    extension: &str,
-    contents: String,
-) -> Result<PublishReviewResponse, StoreError> {
-    let path = publish_output_path(bundle, options, extension);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, contents)?;
-    Ok(PublishReviewResponse {
-        publisher_id,
-        submitted: true,
-        output: Some(path.display().to_string()),
-        message: format!("wrote review export to {}", display_from_current_dir(&path)),
-    })
-}
-
-fn publish_output_path(
-    bundle: &ReviewBundle,
-    options: &serde_json::Value,
-    extension: &str,
-) -> PathBuf {
-    options
-        .get("output_path")
-        .and_then(serde_json::Value::as_str)
-        .filter(|path| !path.is_empty())
-        .map_or_else(
-            || {
-                std::path::Path::new(&bundle.repo_root)
-                    .join(".bcode")
-                    .join("reviews")
-                    .join(format!(
-                        "{}.{}",
-                        safe_review_id(&bundle.review_id),
-                        extension
-                    ))
-            },
-            PathBuf::from,
-        )
 }
 
 fn publish_local_markdown(bundle: &ReviewBundle) -> String {
@@ -2552,7 +2592,13 @@ fn repository_file_get(
             "file_path must be repository-relative".to_string(),
         ));
     }
-    let path = repo_root.join(relative_path);
+    let path = repo_root.join(relative_path).canonicalize()?;
+    if !path.starts_with(repo_root.canonicalize()?) {
+        return Err(StoreError::InvalidRequest(format!(
+            "{} leads outside the repository",
+            relative_path.display()
+        )));
+    }
     let metadata = std::fs::metadata(&path)?;
     let size_bytes = metadata.len();
     let mtime_ms = metadata

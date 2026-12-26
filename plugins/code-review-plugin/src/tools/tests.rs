@@ -496,6 +496,76 @@ fn publishing_writes_only_inside_the_working_directory_and_declares_the_file() {
 }
 
 #[test]
+fn publishing_without_a_path_declares_the_default_file_it_writes() {
+    let harness = Harness::new();
+    let submit = json!({"publisher": "json_file", "submit": true});
+    assert!(
+        harness
+            .prepare_raw("code_review.publish", &submit, SESSION)
+            .is_err(),
+        "a session without a review has no file to declare"
+    );
+    harness.bind(SESSION);
+    let preview = harness.prepare("code_review.publish", &json!({}), SESSION);
+    assert_eq!(
+        preview.authorization[0].metadata["operation"]["kind"], "mutating",
+        "a preview writes no file"
+    );
+    let reviews = harness.fixture.root().join(".bcode/reviews");
+    for (publisher, extension) in [
+        ("local_markdown", "md"),
+        ("markdown_file", "md"),
+        ("json_file", "json"),
+    ] {
+        let submit = json!({"publisher": publisher, "submit": true});
+        let prepared = harness.prepare("code_review.publish", &submit, SESSION);
+        let operations = &prepared.authorization[0].metadata["operation"]["operations"];
+        let declared = std::path::PathBuf::from(
+            operations[1]["paths"][0]
+                .as_str()
+                .unwrap_or_else(|| panic!("a declared write: {operations}")),
+        );
+        assert_eq!(declared.parent(), Some(reviews.as_path()));
+        assert_eq!(
+            declared.extension().and_then(std::ffi::OsStr::to_str),
+            Some(extension)
+        );
+        assert!(!declared.exists());
+        harness.ok("code_review.publish", &submit, SESSION);
+        assert!(declared.is_file(), "the declared file is the one written");
+        std::fs::remove_file(&declared).expect("remove");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_refuses_links() {
+    use std::os::unix::fs::symlink;
+    let harness = Harness::new();
+    harness.bind(SESSION);
+    let root = harness.fixture.root();
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::create_dir_all(root.join("kept")).expect("directory");
+    symlink(outside.path(), root.join("out")).expect("link");
+    symlink(outside.path().join("new.md"), root.join("file.md")).expect("link");
+    symlink("kept", root.join("within")).expect("link");
+    symlink(outside.path(), root.join(".bcode")).expect("link");
+    for publisher in ["local_markdown", "markdown_file", "json_file"] {
+        for path in ["out/a.md", "file.md", "within/a.md", ""] {
+            let response = harness.call(
+                "code_review.publish",
+                &json!({"publisher": publisher, "submit": true, "output_path": path}),
+                SESSION,
+            );
+            assert!(response.is_error, "{publisher} {path}: {}", response.output);
+        }
+    }
+    for directory in [outside.path(), &root.join("kept")] {
+        assert_eq!(std::fs::read_dir(directory).expect("list").count(), 0);
+    }
+}
+
+#[test]
 fn file_reads_declare_the_file_so_read_rules_apply() {
     let harness = Harness::new();
     for tool in ["code_review.file_diff", "code_review.file_content"] {
