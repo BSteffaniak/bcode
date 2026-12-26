@@ -412,7 +412,7 @@ impl ProviderClient {
         Ok(IntrospectionSnapshot {
             provider: provider_id.clone(),
             fetched_at_ms: unix_millis(),
-            source: SnapshotSource::provider_api(catalog_url),
+            source: SnapshotSource::provider_api(public_url(&catalog_url)),
             catalog,
             account,
             warnings,
@@ -543,7 +543,7 @@ impl ProviderClient {
         Ok(IntrospectionSnapshot {
             provider: provider_id.clone(),
             fetched_at_ms: unix_millis(),
-            source: SnapshotSource::provider_api(url),
+            source: SnapshotSource::provider_api(public_url(&url)),
             catalog: Some(partial_model_catalog(&value)),
             account: None,
             warnings: vec![IntrospectionWarning::new(
@@ -622,7 +622,7 @@ impl ProviderClient {
             provider_kind = %provider.kind().debug_name(),
             model_id = %model.id,
             upstream_model = %model.upstream_model,
-            base_url = %base_url,
+            base_url = %public_url(base_url),
             request_length = request_body.len(),
             "provider request initiated"
         );
@@ -1108,7 +1108,7 @@ fn empty_introspection_snapshot(provider_id: &ProviderId, endpoint: &str) -> Int
     IntrospectionSnapshot {
         provider: provider_id.clone(),
         fetched_at_ms: unix_millis(),
-        source: SnapshotSource::provider_api(endpoint),
+        source: SnapshotSource::provider_api(public_url(endpoint)),
         catalog: None,
         account: None,
         warnings: Vec::new(),

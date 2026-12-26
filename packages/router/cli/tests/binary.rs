@@ -563,10 +563,7 @@ mod unix {
     #[test]
     fn sessions_and_logs_of_a_stopped_server_are_complete() {
         let home = Home::new(CONFIG);
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("a port should be free")
-            .port();
+        let port = free_port();
         let mut server = Server(
             home.command(&["serve", "--port", &port.to_string()])
                 .stderr(Stdio::null())
@@ -603,6 +600,77 @@ mod unix {
         assert!(home.path("telemetry.db").exists());
         let sessions = home.run(&["sessions", "list"]);
         assert!(text(&sessions.stdout).contains("my-session"));
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a port should be free")
+            .port()
+    }
+
+    #[test]
+    fn the_server_does_not_show_a_password_of_a_base_url() {
+        let url = provider_with_key("right-key").replace("http://", "http://user:hunter2@");
+        let home = Home::new(&format!(
+            r#"
+            [telemetry]
+            disabled = true
+            [providers.compatible]
+            base_url = "{url}/public"
+            introspection = {{ enabled = true }}
+            [providers.claude]
+            kind = "anthropic"
+            base_url = "{url}/public"
+            introspection = {{ enabled = true }}
+            [providers.no_catalog]
+            kind = "anthropic"
+            base_url = "{url}/public"
+            introspection = {{ enabled = true, catalog = false }}
+            [models.good]
+            provider = "compatible"
+            model = "good-1"
+            context_window = 100000
+            capabilities = ["chat"]
+            "#
+        ));
+        let port = free_port();
+        let _server = Server(
+            home.command(&["serve", "--port", &port.to_string()])
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("brouter should start"),
+        );
+        let ask = |head: &str, body: &str| {
+            let mut stream = connect(port);
+            write!(
+                stream,
+                "{head} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("request should be sent");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("the server should answer");
+            response
+        };
+        let snapshots = ask("GET /v1/brouter/introspection", "");
+        ask(
+            "POST /v1/chat/completions",
+            r#"{"model":"good","messages":[{"role":"user","content":"hello"}]}"#,
+        );
+
+        let shown = url.replace("user:hunter2@", "") + "/public";
+        assert_eq!(snapshots.matches(&shown).count(), 3, "{snapshots}");
+        let log = std::fs::read_to_string(home.path("brouter.log")).expect("there is a log");
+        let request = log
+            .lines()
+            .find(|line| line.contains("provider request initiated"))
+            .unwrap_or_else(|| panic!("the request is not logged: {log}"));
+        assert!(request.contains(&shown), "{request}");
+        assert!(!snapshots.contains("hunter2") && !log.contains("hunter2"));
     }
 
     #[test]

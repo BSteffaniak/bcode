@@ -25,7 +25,7 @@ use crate::chat_input::{self, Part, ResponseFormat, ToolChoice};
 use crate::{
     ProviderCheck, ProviderError, ProviderResponse, ProviderStreamResponse, RequestTimeoutScope,
     apply_attribute_mappings, buffered_provider_response, byte_stream, error_stream_response,
-    send_provider_request, unsupported_request,
+    public_url, send_provider_request, unsupported_request,
 };
 
 const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -246,7 +246,15 @@ async fn fetch_usage_snapshot(
 
 fn codex_usage_endpoints(provider: &ProviderConfig) -> Vec<String> {
     if !provider.introspection.usage_endpoints.is_empty() {
-        return provider.introspection.usage_endpoints.clone();
+        let url = |endpoint: &String| {
+            if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+                endpoint.clone()
+            } else {
+                format!("https://chatgpt.com{endpoint}")
+            }
+        };
+        let endpoints = &provider.introspection.usage_endpoints;
+        return endpoints.iter().map(url).collect();
     }
     vec![
         "https://chatgpt.com/backend-api/codex/usage".to_string(),
@@ -262,13 +270,8 @@ async fn codex_usage_request(
     auth: &CodexAuth,
     endpoint: &str,
 ) -> Result<reqwest::Response, ProviderError> {
-    let url = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        endpoint.to_string()
-    } else {
-        format!("https://chatgpt.com{endpoint}")
-    };
     let mut builder = http
-        .get(url)
+        .get(endpoint)
         .bearer_auth(&auth.access_token)
         .header("OpenAI-Beta", "responses=experimental")
         .header("originator", "brouter")
@@ -361,7 +364,7 @@ fn resource_pool_from_object(
         provenance: MetadataProvenance {
             source: MetadataSource::ProviderApi,
             source_label: Some("openai_codex_usage".to_string()),
-            source_url: Some(endpoint.to_string()),
+            source_url: Some(public_url(endpoint)),
             reason: Some(path.to_string()),
             verified_at_ms: Some(unix_millis()),
         },
@@ -1487,11 +1490,14 @@ mod tests {
             }
         });
 
-        let pools = usage_resource_pools(&provider_id, "https://example.test/usage", &value);
+        let endpoint = "https://user:hunter2@example.test/usage?token=hunter2";
+        let pools = usage_resource_pools(&provider_id, endpoint, &value);
 
         assert_eq!(pools.len(), 1);
         assert_eq!(pools[0].kind, ResourceKind::PriorityAllowance);
         assert_eq!(pools[0].remaining, Some(2.0));
+        let source_url = pools[0].provenance.source_url.as_deref();
+        assert_eq!(source_url, Some("https://example.test/usage"));
         assert_eq!(
             pools[0].applies_to.attributes.get("latency_class"),
             Some(&"priority".to_string())
