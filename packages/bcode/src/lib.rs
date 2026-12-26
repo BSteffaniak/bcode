@@ -4695,6 +4695,12 @@ impl ToolInvoker for SdkToolInvoker {
                     ),
                 })
             }),
+            ToolSource::Host => Box::pin(async move {
+                Err(RuntimeError::ToolPreparation {
+                    tool_name: request.invocation.tool_name.clone(),
+                    message: "tools of the host run only in daemon sessions".to_owned(),
+                })
+            }),
         }
     }
 
@@ -4760,6 +4766,10 @@ impl ToolInvoker for SdkToolInvoker {
                     message: format!(
                         "client tools of '{provider_id}' run only in daemon sessions; register an inline tool instead"
                     ),
+                }),
+                ToolSource::Host => Err(RuntimeError::ToolExecution {
+                    tool_name: descriptor.tool_name.clone(),
+                    message: "tools of the host run only in daemon sessions".to_owned(),
                 }),
             }
         })

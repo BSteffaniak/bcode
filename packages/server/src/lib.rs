@@ -145,6 +145,9 @@ mod client_tools;
 #[cfg(all(test, unix))]
 mod client_tools_tests;
 mod host_failure_observers;
+mod on_demand_tools;
+#[cfg(all(test, unix))]
+mod on_demand_tools_tests;
 #[cfg(all(test, unix))]
 mod permission_mode_tests;
 mod prompt_contributions;
@@ -26190,6 +26193,13 @@ async fn prepare_static_model_turn_context_inner(
         config.system_prompt.sections.user_authority,
     );
     let tools = apply_tool_description_profile(base_tools, &profile);
+    // Last, so that a model can find exactly the tools it could have been given.
+    let (tools, on_demand) = on_demand_tools::OnDemandTools::split(tools, &config.tools.loading);
+    let tool_catalog = if on_demand.is_some() {
+        Arc::new(tool_catalog.with_on_demand(on_demand))
+    } else {
+        tool_catalog
+    };
     let tool_description_overrides = profile.tool_description_overrides.keys().cloned().collect();
     Ok(StaticModelTurnContext {
         optional_context_owner: Some((
@@ -29585,6 +29595,8 @@ struct ServerToolInvoker<'a> {
     /// Explicit host provenance for non-model invocations; never inferred from a model turn.
     invocation_provenance: Option<PluginInvocationScope>,
     record_dispatch_start: bool,
+    /// Answers of the host's own tools, by call id.
+    host_answers: BTreeMap<String, ToolInvocationResponse>,
 }
 
 impl<'a> ServerToolInvoker<'a> {
@@ -29600,7 +29612,14 @@ impl<'a> ServerToolInvoker<'a> {
             persist_lifecycle: true,
             invocation_provenance: None,
             record_dispatch_start: true,
+            host_answers: BTreeMap::new(),
         }
+    }
+
+    /// Answer the calls of the host's own tools with `answers`.
+    fn with_host_answers(mut self, answers: BTreeMap<String, ToolInvocationResponse>) -> Self {
+        self.host_answers = answers;
+        self
     }
 
     fn with_invocation_provenance(mut self, provenance: PluginInvocationScope) -> Self {
@@ -29727,6 +29746,18 @@ impl ToolInvoker for ServerToolInvoker<'_> {
             if let ToolSource::Client { read_only, .. } = &tool.source {
                 return self.prepare_client_tool(tool, *read_only, request, scope);
             }
+            if tool.source == ToolSource::Host {
+                // The host's own tools only look up what the turn already has.
+                return bcode_agent_profile::prepare_tool_policy(
+                    request,
+                    &tool.definition,
+                    bcode_agent_profile::ToolPolicyPreparation::read_only(),
+                )
+                .map_err(|message| RuntimeError::ToolPreparation {
+                    tool_name: request.invocation.tool_name.clone(),
+                    message,
+                });
+            }
             let ToolSource::Plugin { plugin_id } = &tool.source else {
                 return Err(RuntimeError::ToolPreparation {
                     tool_name: request.invocation.tool_name.clone(),
@@ -29789,6 +29820,9 @@ async fn invoke_server_registered_tool(
     } = &tool.source
     {
         return invoke_client_tool(invoker, provider_id, *deadline_ms, invocation, scope).await;
+    }
+    if tool.source == ToolSource::Host {
+        return answer_host_tool(invoker, invocation).await;
     }
     let ToolSource::Plugin { plugin_id } = &tool.source else {
         return Err(RuntimeError::ToolExecution {
@@ -29882,6 +29916,30 @@ async fn invoke_server_registered_tool(
         return Ok(result);
     }
     finish_server_registered_tool(invoker, call, result, tool_labels, tool_span, tool_start).await
+}
+
+/// Record the answer that the host already has for a call of one of its own tools.
+async fn answer_host_tool(
+    invoker: &ServerToolInvoker<'_>,
+    invocation: &PreparedToolInvocation,
+) -> Result<ToolInvocationResponse, RuntimeError> {
+    let call = bcode_model::ToolCall {
+        id: invocation.invocation.invocation_id.clone(),
+        name: invocation.invocation.tool_name.clone(),
+        arguments: invocation.invocation.arguments.clone(),
+    };
+    let result = invoker
+        .host_answers
+        .get(&call.id)
+        .cloned()
+        .unwrap_or_else(|| tool_error("the host has no answer for this call"));
+    let labels = tool_invocation_metric_labels(invoker.session_id, &call.name, None);
+    let span = invoker
+        .state
+        .metrics
+        .span("tool.invocation")
+        .labels(labels.clone());
+    finish_server_registered_tool(invoker, call, result, labels, span, Instant::now()).await
 }
 
 /// Send an authorized call to the client that provides the tool and record its result.
@@ -31297,7 +31355,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         }
         let producer_plugin_id = match &request.tool.source {
             ToolSource::Plugin { plugin_id } => Some(plugin_id.as_str()),
-            ToolSource::Client { .. } => None,
+            ToolSource::Client { .. } | ToolSource::Host => None,
             ToolSource::Inline => {
                 return ToolAuthorizationDecision::Deny(
                     "server cannot authorize an inline non-plugin tool".to_string(),
@@ -31771,7 +31829,16 @@ fn execute_model_tool_batch<'a>(
     tool_execution: bcode_tool::ToolExecutionOptions,
     tool_catalog: Option<Arc<tool_catalog::Snapshot>>,
 ) -> ProviderCallFuture<'a, tool_host_retry::ToolBatchOutcome> {
-    let pending_calls = calls.clone();
+    let on_demand = tool_catalog
+        .as_ref()
+        .and_then(|snapshot| snapshot.on_demand.clone());
+    // Only calls of plugins and clients need their producer; the host answers its own tools.
+    let mut pending_calls = calls.clone();
+    if let Some(on_demand) = &on_demand {
+        let resolved = on_demand.resolve(pending_calls);
+        pending_calls = resolved.calls;
+        pending_calls.retain(|call| !resolved.answers.contains_key(&call.id));
+    }
     execute_model_tool_batch_with_catalog(
         (
             state,
@@ -31782,6 +31849,7 @@ fn execute_model_tool_batch<'a>(
             command_context,
             execution,
             tool_execution,
+            on_demand,
         ),
         move || {
             let snapshot = tool_catalog.clone();
@@ -31809,6 +31877,7 @@ type ModelToolBatchInput<'a, 'context> = (
     &'a mut RuntimeCommandContext<'context>,
     &'a bcode_session_models::TurnExecutionOptions,
     bcode_tool::ToolExecutionOptions,
+    Option<Arc<on_demand_tools::OnDemandTools>>,
 );
 
 fn execute_model_tool_batch_with_catalog<'a>(
@@ -31828,6 +31897,7 @@ fn execute_model_tool_batch_with_catalog<'a>(
         command_context,
         execution,
         tool_execution,
+        on_demand,
     ) = input;
     let tool_allowlist = execution
         .tool_allowlist
@@ -31897,6 +31967,7 @@ fn execute_model_tool_batch_with_catalog<'a>(
                 command_context,
                 execution,
                 tool_execution,
+                on_demand,
             ),
             catalog,
             working_directory,
@@ -31946,9 +32017,35 @@ async fn record_model_tool_calls(
     }
 }
 
+/// Take the envelopes of on-demand loading off `calls` and register the host's own tools.
+fn resolve_on_demand_calls(
+    on_demand: Option<&on_demand_tools::OnDemandTools>,
+    catalog: &mut UnifiedToolCatalog,
+    calls: Vec<bcode_model::ToolCall>,
+) -> (
+    Vec<bcode_model::ToolCall>,
+    BTreeMap<String, ToolInvocationResponse>,
+) {
+    let Some(on_demand) = on_demand else {
+        return (calls, BTreeMap::new());
+    };
+    for definition in on_demand.definitions() {
+        catalog.insert(RegisteredTool {
+            definition: bcode_tool::ToolDefinition {
+                name: definition.name,
+                description: definition.description,
+                input_schema: definition.input_schema,
+            },
+            source: ToolSource::Host,
+        });
+    }
+    let resolved = on_demand.resolve(calls);
+    (resolved.calls, resolved.answers)
+}
+
 fn dispatch_prepared_model_tool_batch<'a>(
     input: ModelToolBatchInput<'a, '_>,
-    catalog: UnifiedToolCatalog,
+    mut catalog: UnifiedToolCatalog,
     working_directory: PathBuf,
     host_context: Vec<bcode_tool::ToolHostContextEntry>,
     agent_id: String,
@@ -31962,6 +32059,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
         command_context,
         execution,
         tool_execution,
+        on_demand,
     ) = input;
     let tool_policy = execution.tools;
     let permission_mode = execution.permission_mode;
@@ -31977,6 +32075,9 @@ fn dispatch_prepared_model_tool_batch<'a>(
             &working_directory,
         )
         .await;
+        // History keeps the calls as the model made them. Everything below sees the real tools.
+        let (calls, host_answers) =
+            resolve_on_demand_calls(on_demand.as_deref(), &mut catalog, calls);
         let sink_capacity = calls.len().saturating_mul(256).max(1_024);
         let (sink, sink_receiver) = SessionInvocationSink::new(sink_capacity);
         let sink_drain = drain_session_invocation_sink(state, session_id, sink_receiver);
@@ -31985,8 +32086,9 @@ fn dispatch_prepared_model_tool_batch<'a>(
             TurnGeneration::new(1),
             sink.clone(),
         );
-        let invoker =
-            ServerToolInvoker::new(state, session_id, cancel_state.as_ref()).for_production_batch();
+        let invoker = ServerToolInvoker::new(state, session_id, cancel_state.as_ref())
+            .for_production_batch()
+            .with_host_answers(host_answers);
         let coordinator = ServerAuthorizationCoordinator {
             allow_user_questions,
             pre_approved_tools: &pre_approved_tools,
@@ -62111,6 +62213,7 @@ library = "libbcode_shell_plugin.dylib"
                 &mut context,
                 &bcode_session_models::TurnExecutionOptions::default(),
                 options,
+                None,
             ),
             || {
                 Box::pin(async {
