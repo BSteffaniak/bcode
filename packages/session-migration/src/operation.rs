@@ -6,7 +6,7 @@ use bcode_session_models::{
 };
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
 
@@ -184,9 +184,11 @@ impl SessionMigrationOperation {
 
     async fn complete(&self, outcome: SessionOpenTerminalOutcome) {
         {
-            let Ok(_publication) = self.publication.lock() else {
-                return;
-            };
+            // The outcome must be published even when a run panicked while publishing progress.
+            let _publication = self
+                .publication
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut snapshot = self.snapshot();
             snapshot.revision = snapshot.revision.saturating_add(1);
             snapshot.outcome = Some(outcome);
@@ -233,8 +235,8 @@ impl SessionMigrationOperations {
     ///
     /// A finished operation, even a failed one, is reused until it is pruned, unless it failed
     /// with `OwnedByOtherDaemon` or called
-    /// [`SessionMigrationOperation::retry_after_completion`]. If `run` panics, the operation gets
-    /// no outcome and stays active.
+    /// [`SessionMigrationOperation::retry_after_completion`]. If `run` panics, the operation ends
+    /// as failed with `MigrationFailed`.
     ///
     /// # Panics
     ///
@@ -286,7 +288,15 @@ impl SessionMigrationOperations {
         };
         let task_operation = Arc::clone(&operation);
         tokio::spawn(async move {
-            let outcome = run(Arc::clone(&task_operation)).await;
+            // A task of its own contains a panic, both in creating the future and in polling it.
+            let run_operation = Arc::clone(&task_operation);
+            let outcome = tokio::spawn(async move { run(run_operation).await })
+                .await
+                .unwrap_or_else(|error| SessionOpenTerminalOutcome::Failed {
+                    kind: SessionOpenFailureKind::MigrationFailed,
+                    message: format!("session preparation stopped unexpectedly: {error}"),
+                    backup_path: task_operation.snapshot().backup_path,
+                });
             let terminal_stage = if matches!(outcome, SessionOpenTerminalOutcome::Ready) {
                 SessionMigrationStage::Complete
             } else {
@@ -601,6 +611,60 @@ mod tests {
             retry.snapshot().operation_id,
             blocked.snapshot().operation_id
         );
+    }
+
+    async fn assert_ends_as_failed(
+        operations: &SessionMigrationOperations,
+        operation: &SessionMigrationOperation,
+    ) {
+        let mut receiver = operation.subscribe();
+        let terminal = tokio::time::timeout(
+            Duration::from_secs(10),
+            receiver.wait_for(|snapshot| snapshot.outcome.is_some()),
+        )
+        .await
+        .expect("a panicked run must not leave its operation waiting")
+        .expect("terminal snapshot")
+        .clone();
+        assert!(matches!(
+            terminal.outcome,
+            Some(SessionOpenTerminalOutcome::Failed {
+                kind: SessionOpenFailureKind::MigrationFailed,
+                ..
+            })
+        ));
+        assert_eq!(terminal.progress.stage, SessionMigrationStage::Failed);
+        assert_eq!(operations.active_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_running_ends_the_operation_as_failed() {
+        let operations = SessionMigrationOperations::default();
+        let backup = std::path::PathBuf::from("/backup");
+        let expected = backup.clone();
+        let operation = operations
+            .start_or_join(snapshot(SessionId::new()), |operation| async move {
+                operation.publish_backup_path(backup);
+                tokio::task::yield_now().await;
+                panic!("run failed")
+            })
+            .await;
+        assert_ends_as_failed(&operations, &operation).await;
+        assert_eq!(operation.snapshot().backup_path, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn a_panic_before_the_first_poll_ends_the_operation_as_failed() {
+        fn run(
+            _operation: Arc<SessionMigrationOperation>,
+        ) -> std::future::Ready<SessionOpenTerminalOutcome> {
+            panic!("run was never created")
+        }
+        let operations = SessionMigrationOperations::default();
+        let operation = operations
+            .start_or_join(snapshot(SessionId::new()), run)
+            .await;
+        assert_ends_as_failed(&operations, &operation).await;
     }
 
     #[tokio::test]

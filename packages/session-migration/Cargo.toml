@@ -23,6 +23,7 @@ tokio                          = { workspace = true, features = ["macros", "rt",
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio    = { workspace = true, features = ["time"] }
 
 [features]
 default          = []
