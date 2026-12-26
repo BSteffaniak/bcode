@@ -186,14 +186,16 @@ impl OpenOptions {
         self
     }
 
-    /// Sets append-only write access.
+    /// Sets append-only write access. On Windows, also selecting [`Self::write`] grants
+    /// ordinary write access, so writes are not forced to the end of the file.
     #[must_use]
     pub const fn append(mut self, append: bool) -> Self {
         self.append = append;
         self
     }
 
-    /// Truncates an existing file to zero length. Requires write access.
+    /// Truncates an existing file to zero length. Requires [`Self::write`] and cannot be
+    /// combined with [`Self::append`].
     #[must_use]
     pub const fn truncate(mut self, truncate: bool) -> Self {
         self.truncate = truncate;
@@ -209,7 +211,8 @@ impl OpenOptions {
         self
     }
 
-    /// Selects whether the open may create the file.
+    /// Selects whether the open may create the file. Anything but [`Creation::Existing`]
+    /// requires write or append access.
     #[must_use]
     pub const fn creation(mut self, creation: Creation) -> Self {
         self.creation = creation;
@@ -314,7 +317,10 @@ impl Dir {
     ///
     /// # Errors
     ///
-    /// * The path is relative or contains `.`/`..` components.
+    /// * The path is relative or contains `..` components. `.` components after the root
+    ///   are ignored, except in Windows verbatim (`\\?\`) paths, where they are rejected.
+    /// * On Windows, the path does not start with a drive letter or UNC share, or a
+    ///   component contains `:` or ends with a dot or space.
     /// * Any component is missing, is a link, or is not a directory.
     pub fn open_strict(path: &Path) -> io::Result<Self> {
         sys::open_dir_path_strict(path).map(|file| Self { file })
@@ -472,7 +478,8 @@ impl Dir {
     }
 
     /// Returns whether only the current user (and the platform's administrators)
-    /// can access this directory.
+    /// can access this directory. On Unix, this requires ownership by the effective user
+    /// and no group or other permission bits; access control lists are not read.
     ///
     /// # Errors
     ///
@@ -568,7 +575,8 @@ pub fn available_bytes(file: &File) -> io::Result<u64> {
 }
 
 /// Returns whether only the current user (and the platform's administrators) can
-/// access an open file or directory.
+/// access an open file or directory. On Unix, this requires ownership by the effective
+/// user and no group or other permission bits; access control lists are not read.
 ///
 /// # Errors
 ///

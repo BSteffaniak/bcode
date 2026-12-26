@@ -395,7 +395,7 @@ pub fn hard_link_at(
     .map(drop)
 }
 
-/// Owns a `DIR` stream over a private duplicate of the directory descriptor.
+/// Owns a `DIR` stream over a private, freshly opened descriptor of the directory.
 pub struct Entries {
     stream: std::ptr::NonNull<libc::DIR>,
 }
