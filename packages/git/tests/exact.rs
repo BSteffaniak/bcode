@@ -1,12 +1,16 @@
 //! Operations act on exactly what was asked and never wait for an editor. Every test runs on
 //! real temporary repositories.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use bcode_git::models::{HeadState, RebaseAction, RebaseTodoItem, RepoOperation};
-use bcode_git::{CommandLog, CommitOptions, GitError, LogQuery, Repository};
+use bcode_git::models::{
+    DiffFile, DiffLineId, DiffLineKind, HeadState, RebaseAction, RebaseTodoItem, RepoOperation,
+};
+use bcode_git::patch::hunk_selection;
+use bcode_git::{CommandLog, CommitOptions, DiffTarget, GitError, LogQuery, Repository};
 use tempfile::TempDir;
 
 struct TempRepo {
@@ -57,6 +61,11 @@ impl TempRepo {
     fn summaries(&self) -> Vec<String> {
         let log = self.repo.log(&LogQuery::default()).unwrap();
         log.into_iter().map(|commit| commit.summary).collect()
+    }
+
+    /// The diff of `f` without context.
+    fn diff(&self, target: &DiffTarget) -> DiffFile {
+        self.repo.diff(target, &["f"], 0).unwrap().remove(0)
     }
 }
 
@@ -293,4 +302,153 @@ fn tag_messages_arrive_as_typed() {
         let (_, stored) = object.split_once("\n\n").unwrap();
         assert_eq!(stored, format!("{}\n", message.trim_end_matches('\n')));
     }
+}
+
+/// `lines` with only the selected lines of `file` changed, by the line numbers of the diff.
+/// Forward `lines` is the old side, in `reverse` the new one.
+fn changed(
+    lines: &str,
+    file: &DiffFile,
+    selection: &BTreeSet<DiffLineId>,
+    reverse: bool,
+) -> String {
+    let lines: Vec<&str> = lines.lines().collect();
+    let mut output: Vec<&str> = Vec::new();
+    let mut next = 0;
+    for (hunk_index, hunk) in file.hunks.iter().enumerate() {
+        let (start, count) = if reverse {
+            (hunk.new_start, hunk.new_count)
+        } else {
+            (hunk.old_start, hunk.old_count)
+        };
+        // An empty range names the line before it.
+        let start = start as usize - usize::from(count > 0);
+        output.extend(&lines[next..start]);
+        next = start + count as usize;
+        for (line_index, line) in hunk.lines.iter().enumerate() {
+            let selected = selection.contains(&DiffLineId {
+                hunk: hunk_index,
+                line: line_index,
+            });
+            let present = match line.kind {
+                DiffLineKind::Context => true,
+                DiffLineKind::Added => selected != reverse,
+                DiffLineKind::Removed => selected == reverse,
+            };
+            if present {
+                output.push(&line.content);
+            }
+        }
+    }
+    output.extend(&lines[next..]);
+    output.iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// Every hunk alone, every changed line alone, and every two hunks.
+fn selections(file: &DiffFile) -> Vec<BTreeSet<DiffLineId>> {
+    let hunks: Vec<_> = (0..file.hunks.len())
+        .map(|hunk| hunk_selection(file, hunk))
+        .collect();
+    let lines = hunks.iter().flatten().map(|line| BTreeSet::from([*line]));
+    let pairs = hunks.iter().enumerate().flat_map(|(index, first)| {
+        let later = hunks[index + 1..].iter();
+        later.map(move |second| first.union(second).copied().collect())
+    });
+    hunks.iter().cloned().chain(lines).chain(pairs).collect()
+}
+
+#[test]
+fn hunks_without_context_change_their_own_lines_only() {
+    // Lines written as single letters. Each change leaves the same lines elsewhere.
+    let cases = [
+        ("a a a a a a a a", "a a b a a a a b a a"),
+        ("x y x y x y x y x y", "x y x x y x y y x y"),
+        ("a b a b a b a b", "a b c b a a b a c"),
+        ("a b a b a b", "n a b a n b a b n"),
+        ("a b c a b c a b c", "b c a b c n n a b"),
+        ("a b", "c d e"),
+    ];
+    let text = |letters: &str| letters.replace(' ', "\n") + "\n";
+    for joined in ["0", "1"] {
+        for (old, new) in cases {
+            let (old, new) = (text(old), text(new));
+            let repo = TempRepo::init();
+            // Joins hunks that are close, with the lines between them as context.
+            repo.git(&["config", "diff.interHunkContext", joined]);
+            repo.commit("f", &old, "old");
+            repo.write("f", &new);
+            let index = || repo.git(&["show", ":f"]);
+
+            let unstaged = repo.diff(&DiffTarget::Unstaged);
+            for selection in selections(&unstaged) {
+                repo.repo.stage_lines(&unstaged, &selection).unwrap();
+                let expected = changed(&old, &unstaged, &selection, false);
+                assert_eq!(index(), expected, "stage {selection:?} of {old:?} {new:?}");
+                assert_eq!(repo.read("f"), new);
+                repo.git(&["reset", "--quiet"]);
+
+                repo.repo.discard_lines(&unstaged, &selection).unwrap();
+                let expected = changed(&new, &unstaged, &selection, true);
+                assert_eq!(
+                    repo.read("f"),
+                    expected,
+                    "discard {selection:?} of {old:?} {new:?}"
+                );
+                assert_eq!(index(), old);
+                repo.write("f", &new);
+            }
+
+            repo.git(&["add", "f"]);
+            let staged = repo.diff(&DiffTarget::Staged);
+            for selection in selections(&staged) {
+                repo.repo.unstage_lines(&staged, &selection).unwrap();
+                let expected = changed(&new, &staged, &selection, true);
+                assert_eq!(
+                    index(),
+                    expected,
+                    "unstage {selection:?} of {old:?} {new:?}"
+                );
+                repo.git(&["add", "f"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn hunks_without_context_keep_line_endings() {
+    let repo = TempRepo::init();
+    repo.commit("f", "a\r\nb\r\na\r\nb", "old");
+    repo.write("f", "a\r\nb\r\nn\r\na\r\nc");
+    let file = repo.diff(&DiffTarget::Unstaged);
+    assert_eq!(file.hunks.len(), 2);
+    repo.repo
+        .stage_lines(&file, &hunk_selection(&file, 1))
+        .unwrap();
+    assert_eq!(repo.git(&["show", ":f"]), "a\r\nb\r\na\r\nc");
+    let file = repo.diff(&DiffTarget::Unstaged);
+    repo.repo
+        .discard_lines(&file, &hunk_selection(&file, 0))
+        .unwrap();
+    assert_eq!(repo.read("f"), "a\r\nb\r\na\r\nc");
+}
+
+#[test]
+fn a_hunk_without_context_is_refused_once_the_file_changed() {
+    let repo = TempRepo::init();
+    repo.commit("f", "a\nb\na\nb\n", "old");
+    repo.write("f", "a\nb\nb\n");
+    let file = repo.diff(&DiffTarget::Unstaged);
+    let all = hunk_selection(&file, 0);
+    // The same lines exist, but no longer where the diff saw them.
+    let moved = "n\nn\na\nb\nb\n";
+    repo.write("f", moved);
+    for result in [
+        repo.repo.discard_lines(&file, &all),
+        repo.repo.stage_lines(&file, &all),
+    ] {
+        let error = result.unwrap_err().message();
+        assert!(error.contains("f changed since"), "{error}");
+    }
+    assert_eq!(repo.read("f"), moved);
+    assert_eq!(repo.git(&["show", ":f"]), "a\nb\na\nb\n");
 }

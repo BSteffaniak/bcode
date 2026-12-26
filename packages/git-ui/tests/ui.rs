@@ -3915,3 +3915,15 @@ fn checking_out_the_name_of_a_file_keeps_its_changes() {
     let content = std::fs::read_to_string(harness.path().join("notes")).unwrap();
     assert_eq!(content, "unsaved\n");
 }
+
+#[test]
+fn hunks_are_staged_without_context() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "x\ny\nx\ny\nx\ny\n", "init");
+        std::fs::write(path.join("a"), "x\ny\nx\nnew\ny\nx\ny\n").unwrap();
+    });
+    harness.keys(&["{", "{", "{", "2", "enter", "a", "space"]);
+    let screen = harness.screen(160, 40);
+    let index = git(harness.path(), &["show", ":a"]);
+    assert_eq!(index, "x\ny\nx\nnew\ny\nx\ny\n", "{screen}");
+}

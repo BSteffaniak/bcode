@@ -130,7 +130,9 @@ unaffected. Commands it only reads with (status, log, diffs) run on pipes and ar
 Hunk, line and range staging build a minimal patch from the selected lines and apply it with
 `git apply` (`--cached` for the index, `--reverse` for unstaging and discarding). Unselected
 changes are neutralised so the side the patch applies to stays untouched, and git verifies context,
-so a stale selection fails instead of corrupting the index. CRLF content, files without a final
+so a stale selection fails instead of corrupting the index. A diff shown without context gives git
+nothing to verify: it is applied by its line numbers (`--unidiff-zero`), and only while the file
+and the index still hold what the diff was read from. CRLF content, files without a final
 newline, renames and untracked files (via intent-to-add) are supported; binary files are refused.
 
 ### Language-aware diffs

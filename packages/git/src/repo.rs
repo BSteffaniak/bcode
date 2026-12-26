@@ -5,9 +5,9 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use bcode_git_models::{
-    Branch, ChangedFile, Commit, CommitMessageSource, DiffFile, DiffLineId, GitCommandRecord,
-    HeadState, LineStats, RebaseTodoItem, ReflogEntry, Remote, RemoteBranch, RepoOperation,
-    RepoPaths, ResetMode, StashEntry, StatusSnapshot, Submodule, Tag, Worktree,
+    Branch, ChangedFile, Commit, CommitMessageSource, DiffFile, DiffLineId, DiffLineKind,
+    GitCommandRecord, HeadState, LineStats, RebaseTodoItem, ReflogEntry, Remote, RemoteBranch,
+    RepoOperation, RepoPaths, ResetMode, StashEntry, StatusSnapshot, Submodule, Tag, Worktree,
 };
 
 use crate::diff::parse_unified_diff;
@@ -525,8 +525,7 @@ impl Repository {
     /// Diff for a target, optionally limited to paths (matched literally).
     ///
     /// Output is decoded as lossy UTF-8, so a patch built from lines that are not UTF-8 fails to
-    /// apply or writes replacement characters. A patch built with `context` 0 can add its lines at
-    /// the end of the file instead of their place.
+    /// apply or writes replacement characters.
     ///
     /// # Errors
     /// * [`GitError`] when git fails or output is malformed.
@@ -1244,7 +1243,8 @@ impl Repository {
         self.with_paths(&["restore", "--worktree"], paths)
     }
 
-    /// Apply a patch to the index or worktree.
+    /// Apply a patch to the index or worktree. Its hunks need context, which git checks their
+    /// place by; [`Self::stage_lines`] and its counterparts also take diffs without any.
     ///
     /// # Errors
     /// * [`GitError::Command`] when the patch does not apply cleanly.
@@ -1255,7 +1255,22 @@ impl Repository {
         target: ApplyTarget,
         reverse: bool,
     ) -> Result<(), GitError> {
+        self.apply(patch, target, reverse, false)
+    }
+
+    /// Apply a patch. `zero_context` takes the line numbers of hunks without context as they
+    /// are; without it, git only puts such hunks at the start or end of a file.
+    fn apply(
+        &self,
+        patch: &str,
+        target: ApplyTarget,
+        reverse: bool,
+        zero_context: bool,
+    ) -> Result<(), GitError> {
         let mut args = vec!["apply", "--whitespace=nowarn"];
+        if zero_context {
+            args.push("--unidiff-zero");
+        }
         if target == ApplyTarget::Index {
             args.push("--cached");
         }
@@ -1330,8 +1345,42 @@ impl Repository {
         target: ApplyTarget,
         reverse: bool,
     ) -> Result<(), GitError> {
-        build_patch(file, selection, direction)?
-            .map_or(Ok(()), |patch| self.apply_patch(&patch, target, reverse))
+        let Some(patch) = build_patch(file, selection, direction)? else {
+            return Ok(());
+        };
+        let zero_context = !has_context(file);
+        if zero_context {
+            // Unstaging is the one selection made from the staged diff.
+            let diff = if target == ApplyTarget::Index && reverse {
+                DiffTarget::Staged
+            } else {
+                DiffTarget::Unstaged
+            };
+            self.require_unchanged(file, &diff)?;
+        }
+        self.apply(&patch, target, reverse, zero_context)
+    }
+
+    /// Stop unless `target` still compares the contents `file` was read from. Without context,
+    /// git cannot notice that lines moved, and would change others that look the same.
+    fn require_unchanged(&self, file: &DiffFile, target: &DiffTarget) -> Result<(), GitError> {
+        let mut paths: Vec<&str> = [&file.old_path, &file.new_path]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        paths.dedup();
+        // The header names both contents by their object ids.
+        let current = self.diff(target, &paths, 0)?;
+        if current.iter().any(|current| current.header == file.header) {
+            Ok(())
+        } else {
+            Err(GitError::Unsupported(format!(
+                "{} changed since it was last shown; nothing was changed. Look at the diff and \
+                 try again",
+                file.path()
+            )))
+        }
     }
 
     /// Resolve a conflicted path (matched literally) by taking one side, then stage it.
@@ -2465,6 +2514,17 @@ fn since(base: Option<&str>) -> Result<String, GitError> {
         || Ok("HEAD".to_owned()),
         |base| Ok(format!("{}..HEAD", not_option(base)?)),
     )
+}
+
+/// Whether `file` was read with context: a hunk starts or ends with an unchanged line. One that
+/// replaces a whole file has none with any setting. Unchanged lines between changes say nothing,
+/// as `diff.interHunkContext` joins hunks without context too.
+fn has_context(file: &DiffFile) -> bool {
+    file.hunks
+        .iter()
+        .flat_map(|hunk| [hunk.lines.first(), hunk.lines.last()])
+        .flatten()
+        .any(|line| line.kind == DiffLineKind::Context)
 }
 
 fn head_moved() -> GitError {
