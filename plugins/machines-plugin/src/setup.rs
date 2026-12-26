@@ -203,15 +203,16 @@ pub async fn prepare(
 /// Have the machine's Bcode begin anew with settings that were just sent.
 ///
 /// A running daemon reads settings for each new session, but keeps the plugins and the environment
-/// that it started with, and refuses sessions whose settings name other plugins. An idle one is
-/// stopped here, and starts by itself when it is needed. One that has work is left alone.
+/// that it started with. An idle one is stopped here, and starts by itself when it is needed. One
+/// that has work is left alone. It refuses sessions whose settings name other plugins, and the first
+/// such session after its work is done replaces it; only a new environment needs another `sync`.
 pub async fn use_new_settings(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
     let answer = remote(provider, machine, &login(STOP_IDLE), &[]).await?;
     if let Some(reason) = not_restarted(&answer) {
         eprintln!(
             "{0}: Bcode there was not restarted ({reason}). New sessions use the new settings, \
-             except for environment variables, but it refuses them if the set of plugins changed. \
-             Repeat `bcode machine sync {0}` when its work is done.",
+             but if the set of plugins changed, they only start when that work is done. For new \
+             environment variables, repeat `bcode machine sync {0}` then.",
             machine.name
         );
     }

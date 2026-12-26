@@ -1146,14 +1146,25 @@ fn not_given(name: &str, failure: &NotGiven, file: Option<&Path>) -> String {
         |file| format!("--file {}", file.display()),
     );
     let again = format!("bcode machine task {name} {text}");
+    // What Bcode there advises to run is meant for the machine, not for this computer.
+    let there = |reason: &str| {
+        reason.replace(
+            "`bcode server stop`",
+            &format!("`bcode machine run {name} bcode server stop`"),
+        )
+    };
     match failure {
         NotGiven::Certainly(reason) => {
+            let reason = there(reason);
             format!("No agent on {name} got the task: {reason}\nGive it later with `{again}`.")
         }
-        NotGiven::Perhaps(reason) => format!(
-            "It is not certain that an agent on {name} got the task: {reason}\n\
-             Look at `bcode machine sessions` first. If none has it, give it with `{again}`."
-        ),
+        NotGiven::Perhaps(reason) => {
+            let reason = there(reason);
+            format!(
+                "It is not certain that an agent on {name} got the task: {reason}\n\
+                 Look at `bcode machine sessions` first. If none has it, give it with `{again}`."
+            )
+        }
     }
 }
 
@@ -1728,6 +1739,11 @@ mod tests {
         );
         assert!(message.contains("`bcode machine task web --file a.md`"));
         assert!(message.contains("it is slow") && !message.contains("machine sessions"));
+        let busy = NotGiven::Certainly("end its work with `bcode server stop`".to_owned());
+        assert!(
+            not_given("web", &busy, None).contains("`bcode machine run web bcode server stop`"),
+            "the daemon of this computer is not meant"
+        );
         let message = not_given("web", &NotGiven::Perhaps(reason()), None);
         assert!(message.contains("`bcode machine task web \"TASK\"`"));
         assert!(message.contains("`bcode machine sessions` first"));
