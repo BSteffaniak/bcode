@@ -81,6 +81,15 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.busy(session)
     }
 
+    /// What `session` does by its committed evidence: it runs, or waits for an answer.
+    #[must_use]
+    pub fn native_session_states(
+        &self,
+        session: SessionId,
+    ) -> Vec<bcode_session_models::SessionActivityState> {
+        self.activity.states(session)
+    }
+
     /// Native approvals the host decided for `session` whose decision is not yet delivered.
     pub fn take_native_approvals(
         &self,
@@ -464,7 +473,10 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             Err(error) => return Err(error),
         };
         policy::response(&target, &interaction, response)?;
-        self.mutate(owner, &request).await
+        let answered = self.mutate(owner, &request).await?;
+        self.activity
+            .answered(owner.session_id, &interaction.request_id);
+        Ok(answered)
     }
 
     /// Observe one bounded live page, persisting normalized observations before returning them.

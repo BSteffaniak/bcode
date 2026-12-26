@@ -2579,6 +2579,14 @@ async fn resolved_activity_by_id(
     {
         states.push(Status::Running);
     }
+    // A managed session's own agent does its work outside of Bcode's turns.
+    if let Some(backend) = state.managed_sessions.get() {
+        for status in backend.native_session_states(session_id) {
+            if !states.contains(&status) {
+                states.push(status);
+            }
+        }
+    }
     let (running_work, work_complete) = state
         .runtime_work
         .activity_count_for_session(session_id, 128)

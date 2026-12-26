@@ -322,6 +322,15 @@ pub trait ManagedSessionBackend: Send + Sync {
         let _ = session_id;
         false
     }
+    /// What the native agent of `session_id` does by its committed evidence: it runs, or waits
+    /// for an answer.
+    fn native_session_states(
+        &self,
+        session_id: SessionId,
+    ) -> Vec<bcode_session_models::SessionActivityState> {
+        let _ = session_id;
+        Vec::new()
+    }
     /// Admit an interactive attachment, drain once, then keep ingesting native observations in
     /// the daemon for as long as that client stays admitted. Committed pages reach the client
     /// through its ordinary session event subscription.
@@ -1211,6 +1220,12 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     }
     fn native_session_busy(&self, session_id: SessionId) -> bool {
         self.runtime.native_session_busy(session_id)
+    }
+    fn native_session_states(
+        &self,
+        session_id: SessionId,
+    ) -> Vec<bcode_session_models::SessionActivityState> {
+        self.runtime.native_session_states(session_id)
     }
     fn revoke_tool_queue_bypass(&self, session_id: SessionId) {
         self.tool_queues.revoke_bypass(session_id);
