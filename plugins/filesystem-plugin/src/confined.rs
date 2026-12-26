@@ -52,7 +52,8 @@ pub enum Publication {
     Unknown(io::Error),
 }
 
-/// Read exactly `buffer.len()` bytes at `offset` without moving a shared cursor.
+/// Read exactly `buffer.len()` bytes at `offset`, independent of the file cursor (which
+/// Windows nevertheless moves).
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -76,8 +77,9 @@ fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> 
     }
 }
 
-/// Whether staged metadata changed between verification reads. Unix compares mode and
-/// change time; Windows compares the attributes and last-write time it exposes.
+/// Whether staged metadata changed between verification reads. Both compare length and
+/// permissions; Unix also compares mode, modification and change times, and Windows the
+/// attributes and last-write time it exposes.
 fn staged_metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     if after.len() != before.len() || after.permissions() != before.permissions() {
         return true;

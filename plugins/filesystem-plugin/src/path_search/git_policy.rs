@@ -1,4 +1,5 @@
-//! Exact-grant, no-follow repository-local exclusion resources.
+//! Exact-grant, no-follow Git exclusion resources: system, user and repository configuration,
+//! and the global and repository-local exclude files.
 use super::{SearchPathsGrant, WorkspaceResourceGrant, ignore_policy, inventory};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};

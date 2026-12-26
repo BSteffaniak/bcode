@@ -45,11 +45,13 @@ type SearchPathsEndpoint = bcode_filesystem_models::contract::client::SearchPath
 
 /// Source of the instants a search's `timeout_ms` budget is measured on.
 ///
-/// The budget is user-facing: a search that runs out of it answers `time_limit` and the
-/// next request resumes from retained progress. Host authorization round trips count
-/// against it, so on a loaded machine the wall clock alone decides whether a small
-/// search completes. A caller that wants results rather than latency (a test) supplies
-/// a clock that only moves when it says so.
+/// The budget is user-facing: a search that runs out of it answers `time_limit`. In
+/// `Workspace` scope, a matching request (not a `refresh`) made soon afterwards resumes
+/// an unfinished traversal from retained progress. The budget starts after the initial
+/// directory authorization, but later host authorization round trips count against it,
+/// so on a loaded machine the wall clock alone can decide whether a small search
+/// completes. A caller that wants results rather than latency (a test) supplies a clock
+/// that only moves when it says so.
 pub trait SearchClock: Send + Sync {
     /// The current instant.
     fn now(&self) -> Instant;
@@ -87,13 +89,12 @@ impl<'a> Deadline<'a> {
     }
 }
 
-/// Answer one `search-paths` call. Every failure is a terminal search state, never a
-/// service error.
 /// Largest encoded search request served; a larger one is refused before any authorization.
 const MAX_REQUEST_BYTES: usize = 16_384;
 
 /// Answer one decoded search request: refused when its encoding exceeds the request bound,
-/// otherwise authorized and run exactly as a framed request is.
+/// otherwise authorized and run exactly as a framed request is. Every failure is a terminal
+/// search state, never a service error.
 pub(crate) fn serve_search(
     context: &NativeServiceContext,
     request: &SearchPathsRequest,
@@ -303,8 +304,9 @@ fn search_with_metadata(
     )
 }
 
-/// Confined traversal: every directory is opened relative to its pinned parent handle
-/// without following links, and bindings are revalidated by identity.
+/// Confined traversal: directories are opened without following links, either relative to
+/// a pinned parent handle or by strict path traversal, and bindings are revalidated by
+/// identity.
 mod walk {
     use super::{
         Component, Deadline, Path, PathBuf, SearchClock, SearchPathEntry, SearchPathKind,

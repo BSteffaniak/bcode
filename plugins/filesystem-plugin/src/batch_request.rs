@@ -297,7 +297,7 @@ impl PreparedTarget {
     }
 }
 
-/// Validate the already-decoded request before resolving any target paths.
+/// Validate the already-decoded request, then resolve its targets and capture their identities.
 /// Transport-level JSON allocation limits remain the invocation host's concern.
 pub fn prepare(arguments: &Value, root: Option<&Path>) -> Result<PreparedBatch, String> {
     validate(arguments)?;

@@ -2975,12 +2975,17 @@ bcode_plugin_sdk::__shared::packaged_entry!(plugin_definition);
 
 /// This plugin with its composer path search's `timeout_ms` budget measured on `C`
 /// instead of the system clock, for hosts and tests that decide when time passes.
+///
+/// # Panics
+/// Panics when the embedded declaration is invalid, which the crate's tests catch.
 #[must_use]
 pub fn plugin_definition_with_search_clock<C: path_search::SearchClock + Default + 'static>()
 -> bcode_plugin_sdk::definition::PluginDefinition {
     definition_on::<C>()
 }
 
+/// The terminal visual adapters for this plugin's file-change, request, draft and result
+/// visuals.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn filesystem_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {

@@ -1,4 +1,4 @@
-//! Producer-owned source/diff presentation shared by native and WASM BMUX hosts.
+//! Producer-owned filesystem presentation shared by native and WASM BMUX hosts.
 use bcode_tui_components::plugin_visual::{
     CanonicalPluginVisual,
     output::VisualRows,
@@ -365,8 +365,8 @@ fn project(
     Some(VisualRows::anchored(rows, anchors))
 }
 
-/// Static producer source/diff registrations.
-/// Statically linked source/diff adapters. The host still applies enabled-plugin
+/// Static producer registrations for the filesystem request, draft, result and change visuals.
+/// The adapters are statically linked. The host still applies enabled-plugin
 /// and selected-adapter policy; linking does not grant filesystem capabilities.
 #[must_use]
 pub fn portable_visual_registrations() -> Vec<PortableVisualRegistration> {
