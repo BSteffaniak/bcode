@@ -4359,8 +4359,8 @@ enum SessionCommand {
     /// Move canonical session storage to another configured state location.
     ///
     /// Relocation is an explicit maintenance operation: it refuses live owners, verifies every
-    /// copied byte before publishing, and only unlinks the source after a verified publish, so an
-    /// interruption always leaves the source authoritative.
+    /// copied byte and syncs it to disk before publishing, and only then removes the source. An
+    /// interruption always leaves one complete copy; run the same command again to finish.
     Relocate {
         /// Destination state root, or a `[state] profile` name via --to-profile.
         #[arg(long = "to", value_name = "ROOT", conflicts_with = "to_profile")]
@@ -7058,8 +7058,9 @@ fn handle_state_command(
 
 /// Inventory, and optionally remove, staging directories from interrupted relocations.
 ///
-/// Staging is derived state, so removing it never risks canonical history. Staging still held by a
-/// running relocation is reported as live and left alone.
+/// Staging never holds the only copy of a session, so removing it never risks canonical history.
+/// Staging still held by a running relocation is reported as live and left alone, as is staging
+/// that a repeated relocation needs to finish.
 fn prune_relocation_staging_command(
     root: Option<PathBuf>,
     apply: bool,
@@ -7099,6 +7100,18 @@ fn prune_relocation_staging_command(
         for entry in &report.live {
             println!(
                 "  {} — staging held by a running relocation",
+                entry.session_id
+            );
+        }
+    }
+    if !report.unfinished.is_empty() {
+        println!(
+            "Unfinished relocations ({}); not pruned:",
+            report.unfinished.len()
+        );
+        for entry in &report.unfinished {
+            println!(
+                "  {} — relocate it again to finish, with the same or a newer build",
                 entry.session_id
             );
         }
@@ -7219,8 +7232,8 @@ fn relocation_destination(
 
 /// Plan or apply an explicit cross-location session relocation.
 ///
-/// Ownership is fenced by the session domain's exclusive maintenance guard, which refuses every
-/// live owner, so a session can never be moved out from under a running daemon.
+/// Ownership is fenced by the session domain's exclusive maintenance guard in both locations, which
+/// refuses every live owner, so a session can never be moved out from under a running daemon.
 fn relocate_sessions_command(
     to: Option<PathBuf>,
     to_profile: Option<String>,
@@ -7235,6 +7248,7 @@ fn relocate_sessions_command(
         &source_root,
         &destination_root,
         sessions,
+        open_session_artifact,
         |session_id, root| {
             // A live owner is authoritative: probe without taking the guard so planning stays
             // non-mutating.
@@ -7254,34 +7268,46 @@ fn relocate_sessions_command(
         return Ok(());
     }
 
-    std::fs::create_dir_all(&destination_root).map_err(|error| {
-        CliError::InvalidArguments(format!(
-            "relocation destination {} is unavailable: {error}",
-            destination_root.display()
-        ))
-    })?;
-
     let report = bcode_session_migration::relocate_sessions(
         &source_root,
         &destination_root,
         &plan,
+        open_session_artifact,
         |session_id, apply| {
             // Exclusive maintenance refuses every live owner and is held for the whole move.
-            let Ok(guard) =
-                bcode_session::lease::acquire_session_maintenance_guard(&source_root, session_id)
-            else {
-                return Ok::<_, bcode_session::lease::SessionLeaseError>(
-                    bcode_session_migration::SessionRelocationOwnership::BlockedByOwner,
-                );
-            };
+            let mut guards = Vec::new();
+            for root in [&source_root, &destination_root] {
+                match bcode_session::lease::acquire_session_maintenance_guard(root, session_id) {
+                    Ok(guard) => guards.push(guard),
+                    Err(bcode_session::lease::SessionLeaseError::OwnedByOtherDaemon { .. }) => {
+                        return Ok(
+                            bcode_session_migration::SessionRelocationOwnership::BlockedByOwner,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             apply();
-            drop(guard);
+            drop(guards);
             Ok(bcode_session_migration::SessionRelocationOwnership::Available)
         },
     )
     .map_err(|error| CliError::InvalidArguments(error.to_string()))?;
 
-    print_relocation_report(&report, json)
+    print_relocation_report(&report, json)?;
+    if report.failed.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::InvalidArguments(format!(
+            "{} session(s) could not be relocated",
+            report.failed.len()
+        )))
+    }
+}
+
+fn open_session_artifact(path: &Path) -> std::io::Result<Option<Box<dyn std::io::Read>>> {
+    bcode_session::artifact_storage::open_stored_artifact(path)
+        .map(|artifact| artifact.map(|artifact| Box::new(artifact) as Box<dyn std::io::Read>))
 }
 
 fn print_relocation_plan(
@@ -7318,6 +7344,9 @@ fn print_relocation_plan(
             "    {} — {} byte(s){pinned}",
             entry.session_id, entry.canonical_bytes
         );
+        if let Some(detail) = &entry.detail {
+            println!("      {detail}");
+        }
     }
     if !plan.blocked.is_empty() {
         println!("  blocked: {} session(s)", plan.blocked.len());
@@ -7328,7 +7357,10 @@ fn print_relocation_plan(
     Ok(())
 }
 
-const fn describe_block(entry: &bcode_session_migration::SessionRelocationEntry) -> &'static str {
+fn describe_block(entry: &bcode_session_migration::SessionRelocationEntry) -> &str {
+    if let Some(detail) = &entry.detail {
+        return detail;
+    }
     match entry.blocked {
         Some(bcode_session_migration::SessionRelocationBlock::BlockedByOwner) => {
             "a live owner holds this session; stop it first"
@@ -7338,6 +7370,12 @@ const fn describe_block(entry: &bcode_session_migration::SessionRelocationEntry)
         }
         Some(bcode_session_migration::SessionRelocationBlock::Unreadable) => {
             "canonical storage is missing or unreadable"
+        }
+        Some(bcode_session_migration::SessionRelocationBlock::UnsupportedFile) => {
+            "it contains a symbolic link or special file, which relocation does not move"
+        }
+        Some(bcode_session_migration::SessionRelocationBlock::InProgress) => {
+            "another process is relocating this session"
         }
         None => "relocatable",
     }
@@ -7363,10 +7401,25 @@ fn print_relocation_report(
             println!("  {session_id}");
         }
     }
+    if !report.kept_artifacts.is_empty() {
+        println!(
+            "Kept {} older artifact(s) at the destination that differed:",
+            report.kept_artifacts.len()
+        );
+        for path in &report.kept_artifacts {
+            println!("  {}", path.display());
+        }
+    }
     if !report.blocked.is_empty() {
         println!("Skipped {} session(s):", report.blocked.len());
         for entry in &report.blocked {
             println!("  {} — {}", entry.session_id, describe_block(entry));
+        }
+    }
+    if !report.failed.is_empty() {
+        println!("Failed {} session(s):", report.failed.len());
+        for failure in &report.failed {
+            println!("  {} — {}", failure.session_id, failure.error);
         }
     }
     Ok(())

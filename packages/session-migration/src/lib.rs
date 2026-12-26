@@ -37,10 +37,10 @@ pub use operation::{
     SessionMigrationOperation, SessionMigrationOperations, SessionMigrationProgressReporter,
 };
 pub use relocation::{
-    RelocationStagingEntry, RelocationStagingReport, SessionRelocationBlock,
-    SessionRelocationEntry, SessionRelocationError, SessionRelocationOwnership,
-    SessionRelocationPlan, SessionRelocationReport, plan_session_relocation,
-    prune_relocation_staging, relocate_sessions, session_artifact_dir,
+    OpenArtifact, RelocationStagingEntry, RelocationStagingReport, SessionRelocationBlock,
+    SessionRelocationEntry, SessionRelocationError, SessionRelocationFailure,
+    SessionRelocationOwnership, SessionRelocationPlan, SessionRelocationReport,
+    plan_session_relocation, prune_relocation_staging, relocate_sessions, session_artifact_dir,
 };
 pub use service::SessionMigrationService;
 pub use storage::{

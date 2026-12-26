@@ -1237,6 +1237,34 @@ Recovery rules:
 * Remove empty historical coordination/root directories after successful relocation.
 * Repeated recovery is idempotent.
 
+## Relocation between state locations
+
+`bcode session relocate` moves sessions from one state location to another. The session-migration
+domain owns the move. The caller supplies exclusive maintenance ownership of the session in both
+locations.
+
+* Staging is `<sessions-root>/relocating-<session-id>/` in the destination. Its advisory lock is held
+  for the whole move. Pruning takes the same lock before it deletes anything.
+* The session and its artifacts are staged, verified and synced. Artifacts are published first,
+  where nothing refers to them yet. One no-replace rename of the session directory is the step that
+  moves the session.
+* Between disks, the source is retired with one rename after the publication is synced, and then
+  deleted. No reader sees a partial session in either location. On one disk the source directory
+  itself is renamed.
+* Artifacts also stay at the source, because recorded absolute URIs name them. The destination gets
+  verified copies, which share disk blocks where the filesystem can. They are never hard links,
+  because some artifacts are written in place.
+* Artifacts already at the destination, for example from an earlier move, are kept when their content
+  is equal, whether raw or compressed. If the session itself is not at the destination, a different
+  one is renamed to `<name>.kept-<n>` and the source's version takes its place. If the session is
+  there, a different artifact is a conflict, and the plan reports it.
+* A symbolic link or special file blocks the move of that session.
+* After an interruption there is at least one complete copy, and the same command finishes the move.
+  When both locations have the session, the source is removed only if the staging journal proves
+  that the destination was published from the unchanged source, or if the destination contains
+  everything in the source. Otherwise it is a destination conflict.
+* The report has one outcome for each session, and one failure does not stop the others.
+
 ## Canonical append and projections
 
 A canonical append and all required projection updates are one transaction. Before insertion, the

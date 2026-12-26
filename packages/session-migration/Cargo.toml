@@ -12,6 +12,7 @@ version     = { workspace = true }
 
 [dependencies]
 async-trait                    = { workspace = true }
+bcode_confined_fs              = { workspace = true }
 bcode_session_migration_target = { workspace = true }
 bcode_session_models           = { workspace = true }
 hex                            = { workspace = true }
