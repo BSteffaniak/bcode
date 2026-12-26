@@ -675,21 +675,6 @@ pub fn bundled_host_palette_commands() -> Vec<CommandContribution> {
     ]
 }
 
-/// Errors returned by command operations.
-///
-/// * Unknown command.
-/// * Invalid arguments.
-/// * Execution failed.
-#[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
-pub enum CommandError {
-    #[error("unknown command: {0}")]
-    UnknownCommand(String),
-    #[error("invalid arguments: {0}")]
-    InvalidArguments(String),
-    #[error("execution failed: {0}")]
-    ExecutionFailed(String),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
