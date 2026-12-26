@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Marks the sandboxes made through this provider; it never touches others.
+/// Marks the sandboxes that are machines, made here or by `bmux machine`; others are never touched.
 const LABEL: (&str, &str) = ("machine", "managed");
 const NOT_FOUND: &str = "machine_not_found";
 
