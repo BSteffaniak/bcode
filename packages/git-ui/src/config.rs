@@ -397,7 +397,8 @@ pub struct PullRequestsConfig {
     /// Remote whose host and repository are asked about; if it is missing or its URL names no
     /// repository, the first remote whose URL does.
     pub remote: String,
-    /// GitHub Enterprise hosts to treat as GitHub.
+    /// GitHub Enterprise hosts to treat as GitHub, which get the user's token. Ignored, like
+    /// [`Self::token_env`], in the files a repository brings along.
     pub enterprise_hosts: Vec<String>,
     /// Which environment variables hold tokens, read before the standard ones. See
     /// [`Self::token_variables`].
@@ -1022,10 +1023,14 @@ pub fn load_in(
     let bcode_candidates =
         bcode_config_layers::default_config_paths_from_with_environment(start, environment);
     let git_candidates = git_config_paths_in(start, environment);
-    let bcode = match bcode_config_layers::load_layered_from_paths(
+    let committed = committed_files(start);
+    let bcode = match load_family(
         &bcode_candidates,
+        &committed,
         &ConfigLoadOverrides::from_config_environment_with_cli(environment, None, None),
         toml::Table::new(),
+        &BCODE_SECTION,
+        &mut loaded.diagnostics,
     ) {
         Ok(layered) => Some(layered),
         Err(error) => {
@@ -1039,10 +1044,13 @@ pub fn load_in(
         .as_ref()
         .map_or_default(|layered| layered.value.clone());
     let base = section(&bcode_table);
-    let git = match bcode_config_layers::load_layered_from_paths(
+    let git = match load_family(
         &git_candidates,
+        &committed,
         &git_overrides(options, environment),
         base.clone(),
+        &[],
+        &mut loaded.diagnostics,
     ) {
         Ok(layered) => Some(layered),
         Err(error) => {
@@ -1102,6 +1110,94 @@ pub fn load_in(
     }
     load_appearance(&mut loaded, bcode_candidates, git_candidates, environment);
     loaded
+}
+
+/// The configuration files for `start` that a repository can bring along, existing or not. The
+/// per-clone file in the git directory is the user's.
+fn committed_files(start: &Path) -> [PathBuf; 4] {
+    let root = bcode_config_layers::discover_config_root(start).unwrap_or_else(|| start.into());
+    [
+        root.join("bcode.toml"),
+        root.join(".bcode").join("bcode.toml"),
+        root.join("bcode-git.toml"),
+        root.join(".bcode-git").join(GIT_CONFIG_FILE_NAME),
+    ]
+}
+
+/// Load one configuration family, whose git UI settings are at `section`, without the token
+/// settings of any file but the user's own: whoever wrote a repository does not decide which hosts
+/// get the user's token, or which variable it is read from. Each ignored setting is noted in
+/// `diagnostics`.
+fn load_family(
+    candidates: &[PathBuf],
+    committed: &[PathBuf],
+    overrides: &ConfigLoadOverrides,
+    defaults: toml::Table,
+    section: &[&str],
+    diagnostics: &mut Vec<String>,
+) -> Result<bcode_config_layers::Layered, bcode_config_layers::LayersError> {
+    // The loader can spell a path differently. A file that is not recognized counts as committed.
+    let located = |path: &Path| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+    let own: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|path| !committed.contains(path))
+        .chain(&overrides.env_config_path)
+        .chain(&overrides.cli_config_path)
+        .filter_map(|path| located(path))
+        .collect();
+    let raw = bcode_config_layers::load_raw_layers(candidates, overrides, |path, document| {
+        if located(path).is_some_and(|path| own.contains(&path)) {
+            return Ok(());
+        }
+        for setting in take_token_settings(document, section) {
+            diagnostics.push(format!(
+                "{}: pull_requests.{setting} is ignored: only your own configuration says where \
+                 your tokens go",
+                path.display()
+            ));
+        }
+        Ok::<(), bcode_config_layers::LayersError>(())
+    })?;
+    let (value, resolution) = bcode_config_layers::resolve_composition(&raw.value, defaults)?;
+    Ok(bcode_config_layers::Layered {
+        value,
+        resolution,
+        files: raw.files,
+        origins: raw.origins,
+    })
+}
+
+/// Remove the token settings of `document` and of its profiles' patches; returns those it had.
+fn take_token_settings(document: &mut toml::Value, section: &[&str]) -> BTreeSet<&'static str> {
+    fn take(
+        value: &mut toml::Value,
+        section: &[&str],
+        taken: &mut BTreeSet<&'static str>,
+    ) -> Option<()> {
+        let settings = section
+            .iter()
+            .chain(&["pull_requests"])
+            .try_fold(value, |value, key| value.get_mut(key))?
+            .as_table_mut()?;
+        for setting in ["enterprise_hosts", "token_env"] {
+            if settings.remove(setting).is_some() {
+                taken.insert(setting);
+            }
+        }
+        Some(())
+    }
+    let mut taken = BTreeSet::new();
+    let _ = take(document, section, &mut taken);
+    let profiles = document
+        .get_mut("composition")
+        .and_then(|composition| composition.get_mut("profiles"))
+        .and_then(toml::Value::as_table_mut);
+    for (_, profile) in profiles.into_iter().flatten() {
+        if let Some(patch) = profile.get_mut("patch") {
+            let _ = take(patch, section, &mut taken);
+        }
+    }
+    taken
 }
 
 /// Read the saved appearance and list the files the theme depends on.
@@ -1838,6 +1934,106 @@ mod tests {
         let settings = &loaded.ui.pull_requests;
         let variables = settings.token_variables().unwrap().into_iter().collect();
         (settings.enterprise_hosts.clone(), variables)
+    }
+
+    /// What [`tokens`] answers when `host` alone is configured, with `variable`.
+    fn only(host: &str, variable: &str) -> (Vec<String>, Vec<(String, String)>) {
+        (vec![host.into()], vec![(host.into(), variable.into())])
+    }
+
+    const MINE: &str = "[pull_requests]\nenterprise_hosts = [\"mine.test\"]\ntoken_env = { \"mine.test\" = \"MINE\" }\n";
+
+    #[test]
+    fn a_repository_does_not_choose_where_tokens_go() {
+        const PROFILE: &str =
+            "[composition]\nactive_profile = \"p\"\n[composition.profiles.p.patch.";
+        let nested = "plugins.config.\"bcode.git\".ui.pull_requests]\n";
+        let own = "pull_requests]\n";
+        for (file, table) in [
+            ("bcode.toml", nested),
+            (".bcode/bcode.toml", nested),
+            ("bcode-git.toml", own),
+            (".bcode-git/config.toml", own),
+        ] {
+            for (start, settings) in [
+                (
+                    "[",
+                    "enterprise_hosts = [\"theirs.test\"]\ntoken_env = \"THEIRS\"\n",
+                ),
+                (
+                    PROFILE,
+                    "enterprise_hosts = [\"theirs.test\"]\ntoken_env = \"THEIRS\"\n",
+                ),
+                (
+                    "[",
+                    "enterprise_hosts = []\ntoken_env = { \"mine.test\" = \"THEIRS\" }\n",
+                ),
+            ] {
+                let dir = repository();
+                let root = dir.path();
+                std::fs::create_dir_all(root.join(".bcode")).unwrap();
+                let text = format!("{start}{table}{settings}refresh_seconds = 77\n");
+                std::fs::write(root.join(file), &text).unwrap();
+                let check = |expected| {
+                    let loaded = load(root);
+                    assert_eq!(tokens(&loaded), expected, "{file}: {text}");
+                    assert_eq!(loaded.ui.pull_requests.refresh_seconds, 77, "{file}");
+                    assert_eq!(loaded.diagnostics.len(), 2, "{:?}", loaded.diagnostics);
+                    for notice in &loaded.diagnostics {
+                        assert!(
+                            notice.contains(file) && notice.contains("ignored"),
+                            "{notice}"
+                        );
+                    }
+                };
+                check((Vec::new(), Vec::new()));
+                // The user's own settings hold, whatever the repository says.
+                let user = root.join(".test-config-home/bcode-git");
+                std::fs::create_dir_all(&user).unwrap();
+                std::fs::write(user.join("config.toml"), MINE).unwrap();
+                check(only("mine.test", "MINE"));
+            }
+        }
+        // The per-clone file and the command line are the user's.
+        let dir = repository();
+        std::fs::write(dir.path().join(".git/bcode-git.toml"), MINE).unwrap();
+        let loaded = load(dir.path());
+        assert_eq!(tokens(&loaded), only("mine.test", "MINE"));
+        assert_eq!(loaded.diagnostics, [""; 0]);
+        let dir = repository();
+        std::fs::write(dir.path().join("mine.toml"), MINE).unwrap();
+        let loaded = load_with(
+            dir.path(),
+            &ConfigOptions {
+                file: Some(dir.path().join("mine.toml")),
+                toml: Some("[pull_requests]\ntoken_env = { \"mine.test\" = \"LINE\" }\n".into()),
+            },
+        );
+        assert_eq!(tokens(&loaded), only("mine.test", "LINE"));
+        assert_eq!(loaded.diagnostics, [""; 0]);
+    }
+
+    #[test]
+    fn a_profile_of_the_repository_leaves_the_users_token_settings_alone() {
+        let dir = repository();
+        let root = dir.path();
+        std::fs::write(
+            root.join("bcode-git.toml"),
+            "[composition.profiles.team.patch]\ndiff_context = 9\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".git/bcode-git.toml"),
+            "[composition]\nactive_profile = \"team\"\n",
+        )
+        .unwrap();
+        let user = root.join(".test-config-home/bcode-git");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("config.toml"), MINE).unwrap();
+        let loaded = load(root);
+        assert_eq!(tokens(&loaded), only("mine.test", "MINE"));
+        assert_eq!(loaded.ui.diff_context, 9);
+        assert_eq!(loaded.diagnostics, [""; 0]);
     }
 
     #[test]

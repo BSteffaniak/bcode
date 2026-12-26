@@ -392,7 +392,8 @@ enabled = true                  # pull requests from GitHub (see Pull requests)
 transport = "auto"              # "auto" (HTTPS API, then gh) | "http" | "cli" (gh)
 refresh_seconds = 120
 remote = "origin"               # whose host and repository are asked about
-enterprise_hosts = []           # GitHub Enterprise hosts to treat as GitHub
+enterprise_hosts = []           # GitHub Enterprise hosts to treat as GitHub (not read from
+                                # files committed in a repository; nor is token_env)
 # token_env = "MY_TOKEN"        # variable with the token of github.com, read before the standard
                                 # ones; with enterprise_hosts, name the variable of each host:
 # token_env = { "github.com" = "MY_TOKEN", "ghe.example.com" = "GHE_TOKEN" }
@@ -579,9 +580,10 @@ message names the variable and the `GH_HOST` that would change it.
 
 What is sent: the repository's owner and name, with your token, to the remote's GitHub host
 (`api.github.com` for github.com, `https://<host>/api/graphql` for an Enterprise host), one
-request per refresh. Nothing is sent for other hosts, or with `enabled = false`. These
-settings are the git UI's own; code reviews have
-[their own rule](code-review-app.md#github-enterprise).
+request per refresh. Nothing is sent for other hosts, or with `enabled = false`. Which Enterprise
+hosts get a token (`enterprise_hosts`) and where it is read from (`token_env`) is for you to say:
+both are ignored, with a notice, in the files committed in a repository. These settings are the git
+UI's own; code reviews have [their own rule](code-review-app.md#github-enterprise).
 
 ### Commit message prefill
 
