@@ -136,11 +136,13 @@ enum EvalCommand {
         /// Print the full JSON summary.
         #[arg(long)]
         json: bool,
-        /// Exit non-zero if the run fails or any variant's pass rate is below this threshold.
+        /// Exit non-zero if the run fails or any variant's pass rate is below this threshold (0-1).
         #[arg(long)]
         fail_under_pass_rate: Option<f64>,
     },
     /// Print a run summary.
+    ///
+    /// Without `--json`, this also rewrites the run's `summary.md`.
     Report {
         /// Run directory or summary.json path.
         run: PathBuf,
@@ -151,6 +153,9 @@ enum EvalCommand {
     /// Compare runs.
     Compare {
         /// Run directories or summary.json paths.
+        ///
+        /// For a variant id found in several runs, the JSON report and the pass-rate threshold use
+        /// only the last of those runs.
         runs: Vec<PathBuf>,
         /// Optional output JSON path.
         #[arg(long)]
@@ -158,7 +163,7 @@ enum EvalCommand {
         /// Optional Markdown output path.
         #[arg(long)]
         markdown: Option<PathBuf>,
-        /// Exit non-zero if any variant is below this pass-rate threshold.
+        /// Exit non-zero if any variant is below this pass-rate threshold (0-1).
         #[arg(long)]
         fail_under_pass_rate: Option<f64>,
     },

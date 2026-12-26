@@ -8,8 +8,15 @@ use bcode_plugin_sdk::tui::{
 use std::path::PathBuf;
 
 /// Eval run picker surface kind.
+///
+/// Options are the string `runs_root`, by default `target/bcode-evals/runs` and resolved against the
+/// request's `repo_path` when relative, and the boolean `open_latest`. The latter opens the first
+/// listed item: the most recently modified campaign if there is one, otherwise the latest run.
 pub const EVAL_RUN_PICKER_SURFACE_KIND: &str = "eval-run-picker";
 /// Eval run viewer surface kind.
+///
+/// Requires the string option `run_path`, a run directory or summary JSON path, resolved against the
+/// request's `repo_path` when relative.
 pub const EVAL_RUN_VIEWER_SURFACE_KIND: &str = "eval-run-viewer";
 
 /// Build a registry of the eval TUI surfaces and their keymap actions.
