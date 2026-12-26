@@ -1,9 +1,10 @@
 //! Checked frames of the generated harness contracts.
 //!
 //! Requests cross as the generated client's request frame of the operation they name, and
-//! responses as checked response frames. Decoding validates every invariant serde cannot
-//! express (`validate`), and a request whose kind names another operation than the one it
-//! was sent to is refused.
+//! responses as checked response frames. [`decode_harness_request`] also validates every
+//! invariant serde cannot express (`validate`); the other decoders leave that to the caller.
+//! Both request decoders refuse a request whose kind names another operation than the one it
+//! was sent to.
 use crate::bpdl::harness::client as harness;
 use crate::bpdl::harness_candidates::client as candidates;
 use crate::bpdl::harness_models::client as models;
@@ -241,7 +242,8 @@ pub fn encode_tool_queue_request(
 ///
 /// # Errors
 ///
-/// Rejects unknown operations, malformed frames and a request naming another operation.
+/// Rejects unknown operations, malformed or oversized frames and a request naming another
+/// operation. The decoded request is not validated.
 pub fn decode_tool_queue_request(
     operation: &str,
     payload: &[u8],

@@ -33,7 +33,8 @@ impl HarnessOperation {
             Self::AuthCancel => "auth_cancel",
         }
     }
-    /// Auth calls must bypass ordinary request/event tracing.
+    /// Login flow calls (begin, continue and cancel) must bypass ordinary request/event
+    /// tracing; this is `false` for `AuthStatus`.
     #[must_use]
     pub const fn is_sensitive(self) -> bool {
         matches!(
@@ -106,8 +107,10 @@ impl HarnessOpenRequest {
     /// * Returns [`HarnessContractError::BoundsExceeded`] when text, advertisement count,
     ///   or total wire size exceeds contract bounds.
     /// * Returns [`HarnessContractError::InvalidShape`] for zero generation, blank working
-    ///   directory, invalid advertisements, duplicate canonical/wire tool names, or blank
-    ///   context text.
+    ///   directory, malformed assistance grants, non-object tool input schemas, duplicate
+    ///   canonical/wire tool names, or blank context text.
+    /// * Returns [`HarnessContractError::UnsupportedVersion`] when `resume` has an unknown
+    ///   schema version.
     /// * Returns [`HarnessContractError::WrongOwner`] or
     ///   [`HarnessContractError::StaleGeneration`] when `resume` or `parent_assistance`
     ///   conflicts with this open request.
@@ -194,7 +197,8 @@ impl HarnessRequestKind {
 impl HarnessRequest {
     /// Validate size, compatibility, identity and internal ownership consistency.
     /// # Errors
-    /// Rejects unknown versions, invalid shape/identity and excessive payloads.
+    /// Rejects unknown versions, invalid shape/identity, wrong owners, stale generations and
+    /// excessive payloads.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         if self.schema_version != HARNESS_SCHEMA_VERSION {
             return Err(HarnessContractError::UnsupportedVersion);
@@ -274,9 +278,12 @@ impl HarnessRequest {
 }
 
 impl HarnessObservationPage {
-    /// Validate optional retention, hydration requests and non-atomic inventory progress.
+    /// Validate optional retention, hydration requests, non-atomic inventory progress, live
+    /// updates and the page's encoded size.
     /// # Errors
-    /// Rejects excessive/duplicate requests, malformed metadata or mismatched digest.
+    /// Rejects excessive/duplicate requests, malformed metadata or live updates, mismatched
+    /// digest, observations that cannot be digested when `retention` is present, or an
+    /// oversized page.
     pub fn validate_retention(&self) -> Result<(), HarnessContractError> {
         if let Some(retention) = &self.retention {
             retention.validate()?;
@@ -307,7 +314,8 @@ impl HarnessObservationPage {
 impl HarnessServiceResponse {
     /// Validate bounded data and compatibility independent of a pending request.
     /// # Errors
-    /// Rejects unknown versions, invalid identities and excessive pages/payloads.
+    /// Rejects unknown versions, invalid identities or shapes, inconsistent embedded evidence
+    /// and excessive pages/payloads.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         if self.schema_version != HARNESS_SCHEMA_VERSION {
             return Err(HarnessContractError::UnsupportedVersion);
@@ -386,7 +394,8 @@ impl HarnessServiceResponse {
     }
     /// Validate reply against exact request, including page size, generation and mutation IDs.
     /// # Errors
-    /// Rejects mismatched operation/correlation, owner, generation or response family.
+    /// Rejects an invalid request or response, and mismatched operation/correlation, owner,
+    /// generation or response family.
     pub fn validate_for(&self, request: &HarnessRequest) -> Result<(), HarnessContractError> {
         request.validate()?;
         self.validate()?;
@@ -472,7 +481,9 @@ impl HarnessServiceResponse {
 /// Validate the bounded Open envelope against its exact native instance.
 ///
 /// # Errors
-/// Rejects invalid identities, working directories, generations, or resume bindings.
+/// Rejects invalid identities, working directories, generations, resume bindings, assistance
+/// grants, tool advertisements, context or oversized requests. The instance itself is not
+/// validated.
 pub fn validate_open_request(
     value: &HarnessOpenRequest,
     instance: &HarnessInstance,

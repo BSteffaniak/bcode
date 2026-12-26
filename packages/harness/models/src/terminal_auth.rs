@@ -42,8 +42,9 @@ impl HarnessLoginPlan {
     ///
     /// # Errors
     ///
-    /// Rejects unsupported versions or methods, relative paths, malformed environment and
-    /// excessive data.
+    /// Rejects unsupported versions or methods (including one reporting an active native
+    /// login), invalid namespaces or expected versions, relative paths, missing or malformed
+    /// arguments, malformed environment and excessive data.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         let method = &self.method;
         if self.schema_version != HARNESS_SCHEMA_VERSION {
@@ -87,7 +88,8 @@ impl HarnessLoginReply {
     ///
     /// # Errors
     ///
-    /// Rejects unknown versions, a different correlation and an invalid plan.
+    /// Rejects unknown versions, a different correlation, an invalid plan and an oversized
+    /// reply.
     pub fn validate_for(&self, request: &HarnessLoginRequest) -> Result<(), HarnessContractError> {
         if self.schema_version != HARNESS_SCHEMA_VERSION {
             return Err(HarnessContractError::UnsupportedVersion);

@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 impl HarnessNativeReference {
     /// Match normalized evidence in this native namespace, never adapter IDs.
     ///
-    /// Item references require an exact turn correlation only when supplied by the
-    /// native protocol. This reusable join predicate is not authorization or completeness.
+    /// A reference of any kind requires an exact turn correlation only when it carries a
+    /// `native_turn_id`. This reusable join predicate is not authorization or completeness.
     #[must_use]
     pub fn matches_observation(&self, observation: &HarnessObservation) -> bool {
         use crate::{
@@ -112,7 +112,9 @@ impl HarnessHydrationRequest {
 impl HarnessHydrationReply {
     /// Validate bounded evidence and target scope; semantic association remains host-owned.
     /// # Errors
-    /// Rejects malformed IDs, zero revision, excessive/duplicate evidence or wrong owner.
+    /// Rejects malformed IDs or observations, zero revision, empty, excessive or duplicate
+    /// evidence, evidence of which no observation matches the reference, wrong owner or an
+    /// oversized reply.
     pub fn validate_for(
         &self,
         session_id: &str,
@@ -148,7 +150,8 @@ impl HarnessHydrationReply {
 impl HarnessRetentionContext {
     /// Validate target-scoped read-only evidence.
     /// # Errors
-    /// Rejects excessive/duplicate replies, malformed acknowledgement or wrong owners.
+    /// Rejects malformed identities, invalid or duplicate replies, too many replies or
+    /// observations across them, malformed acknowledgement, wrong owners or an oversized context.
     pub fn validate_for(
         &self,
         session_id: &str,

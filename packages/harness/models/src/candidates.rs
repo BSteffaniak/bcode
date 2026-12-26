@@ -71,7 +71,8 @@ impl HarnessInstallationCandidate {
 impl HarnessCandidatesResponse {
     /// Validate exact request/producer correlation, bounds and duplicate executable identities.
     /// # Errors
-    /// Rejects unknown versions, mismatches, malformed metadata and excessive payloads.
+    /// Rejects unknown versions, mismatches, duplicate executables, malformed metadata and
+    /// excessive payloads.
     pub fn validate_for(
         &self,
         request: &HarnessCandidatesRequest,

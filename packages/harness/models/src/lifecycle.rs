@@ -62,7 +62,8 @@ impl HarnessSessionBinding {
     }
     /// Check one inbound mutation against an already verified host binding.
     /// # Errors
-    /// Returns wrong-owner or stale-generation errors; never transfers authority.
+    /// Returns wrong-owner or stale-generation errors, or those of [`Self::validate`]; never
+    /// transfers authority.
     pub fn validate_owner(
         &self,
         session_id: &str,
@@ -152,7 +153,8 @@ impl HarnessSessionTarget {
     /// Check native-confirmation evidence against this retained routing target.
     /// Host must additionally verify native provenance before canonical promotion.
     /// # Errors
-    /// Rejects open, instance, native selection, version or generation contradictions.
+    /// Rejects malformed identifiers or bindings, and open, session, instance, native
+    /// selection, version or generation contradictions.
     pub fn validate_confirmation(
         &self,
         open_id: &str,
@@ -295,7 +297,8 @@ impl HarnessInteraction {
 impl HarnessResponse {
     /// Validate shape against the exact outstanding interaction.
     /// # Errors
-    /// Rejects stale generations, mismatched requests, invalid choices and kind mismatch.
+    /// Rejects invalid interactions or response identities, stale generations, mismatched
+    /// requests, invalid choices, kind mismatch, excessive text and blank or excessive reasons.
     pub fn validate_for(
         &self,
         interaction: &HarnessInteraction,
@@ -343,7 +346,8 @@ impl HarnessResponse {
 impl HarnessObservation {
     /// Validate normalized semantic payload and bounded vendor detail.
     /// # Errors
-    /// Returns an error for malformed, stale-shaped or excessive content.
+    /// Returns an error for malformed or excessive content, generation zero, or an embedded
+    /// interaction or binding that belongs to another session or generation.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         id(&self.observation_id)?;
         id(&self.session_id)?;

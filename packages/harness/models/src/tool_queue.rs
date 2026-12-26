@@ -22,9 +22,10 @@ impl ManagedToolQueueScope {
 }
 
 impl ManagedToolQueueRequest {
-    /// Validate bounded service payload.
+    /// Validate the scope and the encoded size; the response carried by `Complete` is not
+    /// otherwise checked.
     /// # Errors
-    /// Rejects malformed or oversized messages.
+    /// Rejects malformed scope identities, zero generation and oversized messages.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         self.scope().validate()?;
         wire(self, crate::MAX_MANAGED_TOOL_MESSAGE_BYTES)

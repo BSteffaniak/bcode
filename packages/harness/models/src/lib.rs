@@ -109,13 +109,13 @@ pub use bpdl::harness_tool_queue::{
     ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
 };
 
-/// Current envelope schema; other versions are rejected, not coerced.
 /// Vendor observation namespace for generic native context events.
 ///
 /// Detail `{"code": "compacted"}` reports that the native agent summarized earlier turns,
 /// dropping context the host added to them.
 pub const NATIVE_CONTEXT_NAMESPACE: &str = "bcode.harness.context";
 
+/// Current envelope schema; other versions are rejected, not coerced.
 pub const HARNESS_SCHEMA_VERSION: u16 = 1;
 /// Maximum encoded request or response, checked before decoding.
 pub const MAX_HARNESS_WIRE_BYTES: usize = 1024 * 1024;

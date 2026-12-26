@@ -187,7 +187,8 @@ fn fnv1a_64(input: &[u8], salt: u64) -> u64 {
 impl ManagedToolRequest {
     /// Validate shape and allocation limits, without granting authority.
     /// # Errors
-    /// Rejects unsupported versions, malformed identifiers and oversized requests.
+    /// Rejects unsupported versions, malformed identifiers or preparation digests, catalog
+    /// limits outside 1 to 64 and oversized requests.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         if self.version != MANAGED_TOOL_BRIDGE_VERSION {
             return Err(HarnessContractError::UnsupportedVersion);

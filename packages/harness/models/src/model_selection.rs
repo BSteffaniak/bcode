@@ -16,7 +16,7 @@ pub const MAX_HARNESS_MODELS: usize = 128;
 impl HarnessModel {
     /// Validate bounded metadata.
     /// # Errors
-    /// Rejects invalid identity or excessive text.
+    /// Rejects invalid identity, a blank display name or excessive text.
     pub fn validate(&self) -> Result<(), HarnessContractError> {
         id(&self.model_id)?;
         text(&self.display_name)?;
