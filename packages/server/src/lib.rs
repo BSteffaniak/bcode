@@ -10417,7 +10417,7 @@ async fn classify_session_compatibility(
                 bcode_session::SessionError::NotFound(_) => {
                     (Category::Missing, Action::Locate, false)
                 }
-                bcode_session::SessionError::Db(database) if database.is_lock_error() => {
+                error if error.is_lock_error() => {
                     (Category::TemporarilyLocked, Action::Retry, true)
                 }
                 bcode_session::SessionError::Db(
@@ -11642,6 +11642,10 @@ fn session_error_response_for_daemon_opt(
             bcode_session::lease::SessionLeaseError::OwnedByOtherDaemon { .. },
         ) => ErrorResponse::new(
             "session_active_elsewhere",
+            format!("{error}; {}", ownership_recovery_guidance()),
+        ),
+        bcode_session::SessionError::Lease(lease) if lease.is_lock_error() => ErrorResponse::new(
+            "session_database_locked",
             format!("{error}; {}", ownership_recovery_guidance()),
         ),
         bcode_session::SessionError::ProjectionStale { .. } => {

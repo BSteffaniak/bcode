@@ -652,6 +652,17 @@ pub enum SessionError {
 }
 
 impl SessionError {
+    /// Return whether a session or database lock another holder kept made this fail, so a later
+    /// try may succeed.
+    #[must_use]
+    pub fn is_lock_error(&self) -> bool {
+        match self {
+            Self::Db(error) => error.is_lock_error(),
+            Self::Lease(error) => error.is_lock_error(),
+            _ => false,
+        }
+    }
+
     /// Return a secret-safe static category for public observation diagnostics.
     ///
     /// Categories describe failure provenance, not permission to retry or repair.
@@ -659,7 +670,7 @@ impl SessionError {
     #[must_use]
     pub fn observation_category(&self) -> &'static str {
         match self {
-            Self::Db(error) if error.is_lock_error() => "database_locked",
+            _ if self.is_lock_error() => "database_locked",
             Self::Db(error) => match error {
                 db::SessionDbError::Connection(_) => "database_connection",
                 db::SessionDbError::Database(_) => "database_operation",
