@@ -452,7 +452,8 @@ pub trait InvocationServiceRouter: Send + Sync {
 /// Runtime-owned final-commit gate for one invocation artifact operation.
 ///
 /// Artifact sinks may prepare non-public staging before calling [`Self::commit`], but must remove
-/// that staging if the gate returns `None`. The commit closure must perform the externally visible
+/// that staging if the gate returns `None` or the write future is dropped, as turn cancellation
+/// does while it is pending. The commit closure must perform the externally visible
 /// publication. The gate holds the owning turn's publication lock across the closure, so
 /// cancellation or generation supersession linearizes strictly before or after the artifact
 /// commit. Commit closures must not synchronously emit to, cancel, complete, or supersede the turn
@@ -1237,7 +1238,7 @@ impl InvocationScope {
         self.turn.accepts_work()
     }
 
-    /// Register this invocation's opaque cancellation handle.
+    /// Register this invocation's opaque cancellation handle, replacing any earlier one.
     pub fn register_cancellation(&self, handle: Arc<dyn InvocationCancellation>) -> bool {
         self.turn
             .control()

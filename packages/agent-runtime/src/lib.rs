@@ -150,7 +150,7 @@ pub enum RuntimeError {
     /// tool, or a stream worker is interrupted.
     #[error("host extension failed: {0}")]
     HostExtension(String),
-    /// A tool was requested but no executor could handle it.
+    /// A tool was requested that the [`ToolCatalog`] does not contain.
     #[error("tool not found: {0}")]
     ToolNotFound(String),
     /// Tool execution failed.
@@ -417,6 +417,9 @@ pub struct AgentTurnResponse {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AgentRuntimeEvent {
     /// The provider accepted the turn.
+    ///
+    /// It arrives twice in a row for a provider that also reports its own start, so do not count
+    /// provider rounds by it.
     TurnStarted,
     /// Positioned semantic output from a v2 provider.
     Output {
@@ -486,13 +489,15 @@ pub enum AgentRuntimeEvent {
         /// Human-readable provider error message.
         message: String,
     },
-    /// Provider finished the turn.
+    /// Provider finished its turn.
+    ///
+    /// A provider/tool loop emits this after every provider round, not only at its end.
     Finished {
         /// Provider stop reason.
         stop_reason: StopReason,
         /// Last provider-reported token usage snapshot, when available.
         usage: Option<TokenUsage>,
-        /// Total turn latency in milliseconds when the finish event was emitted.
+        /// Latency of this provider turn in milliseconds when the finish event was emitted.
         latency_ms: u64,
     },
     /// The provider reported that its turn was cancelled. Cancellation detected by the runtime
