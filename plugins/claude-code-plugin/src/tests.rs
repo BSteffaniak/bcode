@@ -1174,7 +1174,7 @@ async fn refused_requests_do_not_start_a_runtime() {
         schema_version: HARNESS_SCHEMA_VERSION,
         request_id: "models".into(),
         instance: harness_instance(),
-        kind: bcode_harness_models::HarnessModelsRequestKind::DiscoverModels,
+        kind: bcode_harness_models::HarnessModelsRequestKind::DiscoverModels { also: None },
     };
     assert_eq!(
         refusal(plugin.open_selected(&cx, discover).await),

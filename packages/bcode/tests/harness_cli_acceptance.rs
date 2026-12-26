@@ -1478,23 +1478,27 @@ fn registered_installation_is_released_on_stop_and_resumed_after_restart() {
 impl Cli {
     /// Start a session of the only harness, as somebody would who knows just the tool's name.
     fn start_unattended(&self, message: &str) -> String {
+        let started = self.start_with("--model=Claude Fixture", message);
+        assert!(started.ok, "{} {}", started.output, self.daemon_warnings());
+        started.value["session_id"].as_str().unwrap().to_owned()
+    }
+
+    fn start_with(&self, model: &str, message: &str) -> Reply {
         let directory = self.root.path().to_str().unwrap();
-        let started = self.run(
+        self.run(
             &self.config,
             &[
                 "session",
                 "start",
                 "--harness=claude-code",
-                "--model=Claude Fixture",
+                model,
                 "--name=Unattended",
                 "--cwd",
                 directory,
                 "--json",
                 message,
             ],
-        );
-        assert!(started.ok, "{} {}", started.output, self.daemon_warnings());
-        started.value["session_id"].as_str().unwrap().to_owned()
+        )
     }
 
     /// Wait until the session does `wanted`, as `bcode session activity` tells it.
@@ -1567,6 +1571,48 @@ fn a_harness_works_on_messages_without_a_terminal_also_after_its_daemon_ended() 
     let refused = cli.run(&cli.config, &["send", &session, "turn-4", "--steering"]);
     assert!(!refused.ok && refused.output.contains("--steering"));
     cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_model_that_the_harness_takes_without_listing_it_is_used() {
+    let cli = Cli::registered("multi_turn");
+    let refused = cli.start_with("--model=claude-missing-1", "turn-1");
+    assert!(!refused.ok);
+    assert!(
+        refused.output.contains("claude-fixture (Claude Fixture)"),
+        "{}",
+        refused.output
+    );
+    let started = cli.start_with("--model=claude-fixture-9", "turn-2");
+    assert!(started.ok, "{} {}", started.output, cli.daemon_warnings());
+    cli.await_effect("turn-2");
+    assert!(
+        cli.native
+            .join("set-model-claude-fixture-9.effect")
+            .exists()
+    );
+    assert!(!cli.native.join("turn-1.effect").exists());
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_model_that_could_not_be_checked_is_asked_for_again() {
+    for (model, message) in [("claude-busy-1", "turn-1"), ("claude-slow-1", "turn-2")] {
+        let cli = Cli::registered("multi_turn");
+        let started = cli.start_with(&format!("--model={model}"), message);
+        assert!(started.ok, "{} {}", started.output, cli.daemon_warnings());
+        cli.await_effect(message);
+        assert!(cli.native.join(format!("{model}.failed")).exists());
+        assert!(
+            cli.native
+                .join(format!("set-model-{model}.effect"))
+                .exists()
+        );
+        assert!(!cli.native.join(format!("{message}.duplicate")).exists());
+        cli.stop();
+    }
 }
 
 #[test]

@@ -32,7 +32,7 @@ impl PluginState {
         credential: &InvocationCredential,
     ) -> Result<HarnessModelsResponseKind, HarnessFailure> {
         match &request.kind {
-            HarnessModelsRequestKind::DiscoverModels => {
+            HarnessModelsRequestKind::DiscoverModels { also } => {
                 // The configured instance owns executable, namespace and auth custody.
                 // No prompt, resume, native conversation adoption or default provider is used.
                 let options = selected.options_with_context(
@@ -50,8 +50,22 @@ impl PluginState {
                         .initialize()
                         .await
                         .map_err(|_| HarnessFailure::Unavailable)?;
-                    let models = bcode_claude_code::available_models(&initialize)
+                    let mut models = bcode_claude_code::available_models(&initialize)
                         .map_err(|_| HarnessFailure::Unsupported)?;
+                    if let Some(also) = also
+                        && models.len() < bcode_harness_models::MAX_HARNESS_MODELS
+                        && !models.iter().any(|model| model.value == *also)
+                        && client
+                            .takes_unlisted_model(also)
+                            .await
+                            .map_err(|_| HarnessFailure::Unavailable)?
+                    {
+                        models.push(bcode_claude_code::NativeModel {
+                            value: also.clone(),
+                            display_name: also.clone(),
+                            description: None,
+                        });
+                    }
                     Ok(HarnessModelsResponseKind::Models {
                         // The probed executable version that advertised this snapshot.
                         native_version: client.native_version().to_owned(),

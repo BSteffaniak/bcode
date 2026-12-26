@@ -155,6 +155,7 @@ pub async fn discover(
                     state,
                     &request.request_id,
                     request.instances,
+                    request.model_id.as_deref(),
                     &mut harness_issues,
                     view,
                 )
@@ -239,6 +240,7 @@ async fn discover_harnesses(
     state: &Arc<crate::ServerState>,
     request_id: &str,
     instances: Vec<bcode_harness_models::HarnessInstance>,
+    named: Option<&str>,
     issues: &mut Vec<ManagedExecutionCatalogIssue>,
     view: bcode_plugin::PluginServiceConfigView,
 ) -> Vec<ManagedHarnessExecutionCatalog> {
@@ -246,13 +248,14 @@ async fn discover_harnesses(
         let state = Arc::clone(state);
         let view = view.clone();
         let request_id = request_id.to_owned();
+        let also = named.map(ToOwned::to_owned);
         async move {
             let transport = HarnessPluginTransport::with_view(state, view);
             let native = HarnessModelsRequest {
                 schema_version: HARNESS_SCHEMA_VERSION,
                 request_id,
                 instance: instance.clone(),
-                kind: HarnessModelsRequestKind::DiscoverModels,
+                kind: HarnessModelsRequestKind::DiscoverModels { also },
             };
             let (models_res, auth_res) = tokio::join!(
                 transport.discover_models(&native),
@@ -445,11 +448,14 @@ pub async fn start_selected(
     let owner = admission.create_selected(caller, &request).await?;
     drop(admission);
     // Discovery for an already prepared open uses its pinned view, not a later client reload.
+    // It asks for the model by name although opening may check it once more: not every harness does.
+    // Codex starts a thread with any name, so an unknown one would only fail with a message.
     let mut issues = Vec::new();
     let harnesses = discover_harnesses(
         state,
         &request.open.open_id,
         vec![request.instance.clone()],
+        Some(&request.selection.model_id),
         &mut issues,
         super::configuration_views::for_owner(state, &owner).await?,
     )
@@ -513,6 +519,7 @@ mod tests {
                 request_id: "explicit-empty".into(),
                 instances: Vec::new(),
                 provider_plugin_id: None,
+                model_id: None,
             },
         )
         .await
@@ -598,6 +605,7 @@ mod tests {
                 request_id: "unowned".into(),
                 instances: Vec::new(),
                 provider_plugin_id: None,
+                model_id: None,
             },
         )
         .await;

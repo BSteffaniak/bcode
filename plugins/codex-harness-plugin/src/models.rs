@@ -96,7 +96,7 @@ impl PluginState {
         let configuration = Config::from_context(context)?;
         configuration.validate_instance(&request.instance)?;
         match &request.kind {
-            HarnessModelsRequestKind::DiscoverModels => {
+            HarnessModelsRequestKind::DiscoverModels { .. } => {
                 // A dedicated app-server in the configured namespace; no thread, prompt or
                 // account mutation.
                 let launch = launch(

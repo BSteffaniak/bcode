@@ -494,6 +494,10 @@ impl ManagedExecutionCatalogRequest {
                 .provider_plugin_id
                 .as_ref()
                 .is_some_and(|id| !bounded_identity(id))
+            || self
+                .model_id
+                .as_ref()
+                .is_some_and(|id| !bounded_identity(id))
         {
             return Err("invalid execution catalog request");
         }

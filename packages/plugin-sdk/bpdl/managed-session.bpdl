@@ -216,6 +216,9 @@ interface managed-session {
         request_id: string,
         instances: list<harness.harness-instance>,
         provider_plugin_id: string?,
+        /// A model somebody asked for. An instance that takes it lists it, also when its own
+        /// list does not have it.
+        model_id: string?,
     }
 
     /// Secret-safe discovery issue; a failed instance is not an empty catalog.

@@ -35,7 +35,7 @@ impl HarnessModelsRequestKind {
     #[must_use]
     pub const fn operation(&self) -> &'static str {
         match self {
-            Self::DiscoverModels => "discover_models",
+            Self::DiscoverModels { .. } => "discover_models",
             Self::OpenSelected { .. } => "open_selected",
         }
     }
@@ -51,9 +51,13 @@ impl HarnessModelsRequest {
         }
         id(&self.request_id)?;
         self.instance.validate()?;
-        if let HarnessModelsRequestKind::OpenSelected { open, selection } = &self.kind {
-            crate::service::validate_open_request(open, &self.instance)?;
-            id(&selection.model_id)?;
+        match &self.kind {
+            HarnessModelsRequestKind::OpenSelected { open, selection } => {
+                crate::service::validate_open_request(open, &self.instance)?;
+                id(&selection.model_id)?;
+            }
+            HarnessModelsRequestKind::DiscoverModels { also: Some(model) } => id(model)?,
+            HarnessModelsRequestKind::DiscoverModels { also: None } => {}
         }
         wire(self, MAX_HARNESS_WIRE_BYTES)
     }
@@ -75,7 +79,7 @@ impl HarnessModelsResponse {
         match (&request.kind, &self.kind) {
             (_, HarnessModelsResponseKind::Failure { .. }) => {}
             (
-                HarnessModelsRequestKind::DiscoverModels,
+                HarnessModelsRequestKind::DiscoverModels { .. },
                 HarnessModelsResponseKind::Models {
                     native_version,
                     models,
@@ -177,7 +181,18 @@ mod tests {
                     custody: crate::HarnessAuthCustody::NativeManaged,
                 },
             },
-            kind: HarnessModelsRequestKind::DiscoverModels,
+            kind: HarnessModelsRequestKind::DiscoverModels { also: None },
+        }
+    }
+
+    #[test]
+    fn a_model_that_is_asked_for_by_name_needs_a_valid_name() {
+        let mut request = discovery_request();
+        for (name, valid) in [("native-key", true), ("", false), (" native-key", false)] {
+            request.kind = HarnessModelsRequestKind::DiscoverModels {
+                also: Some(name.into()),
+            };
+            assert_eq!(request.validate().is_ok(), valid, "{name:?}");
         }
     }
 

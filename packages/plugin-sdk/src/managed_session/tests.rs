@@ -253,6 +253,7 @@ fn execution_catalog_is_explicit_and_bounded() {
         request_id: "discover".into(),
         instances: vec![instance()],
         provider_plugin_id: None,
+        model_id: None,
     };
     assert!(query.validate().is_ok());
     query.instances.push(instance());

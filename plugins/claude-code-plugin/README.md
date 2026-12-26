@@ -301,6 +301,11 @@ tools, and nothing here authorizes a native action.
   `Supported` (with constraints) for both `model_switch` and `permission_mode`.
   `Model` sends native `set_model` only between foreground turns (before the first prompt
   or while the next turn is admissible) and only for an init-advertised model key.
+  A new conversation may also name a model that Claude Code does not advertise by its full
+  ID, such as `claude-opus-5-6`: `harness-models/v1` lists it when it was asked for by name and
+  native `set_model` confirms exactly that ID, before any prompt. Claude Code checks such an
+  ID with a request of one token to the model. A rate limit, a server error or no answer is
+  `unavailable`; only its word that there is no such model means no.
   `PermissionMode` sends native `set_permission_mode` (`default`, `plan`, `acceptEdits`).
   `Acknowledged` is returned only after the correlated native control response. Each
   mutation identity is retained; a repeat reports `Uncertain` and is never re-sent.

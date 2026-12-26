@@ -173,6 +173,7 @@ async fn report_native(
             request_id: uuid::Uuid::new_v4().to_string(),
             instances: instances.values().cloned().collect(),
             provider_plugin_id: None,
+            model_id: None,
         },
     ))
     .await;
@@ -223,6 +224,7 @@ async fn report_providers(
                 request_id: uuid::Uuid::new_v4().to_string(),
                 instances: Vec::new(),
                 provider_plugin_id: Some(plugin_id.clone()),
+                model_id: None,
             },
         ))
         .await;

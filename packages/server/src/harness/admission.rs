@@ -1140,7 +1140,7 @@ pub(super) fn validate_retained_target(
         Some(ExternalHarnessRequestKind::OpenSelected(selected_open)) => {
             match &selected_open.request.kind {
                 HarnessModelsRequestKind::OpenSelected { open, .. } => Some(open.open_id.as_str()),
-                HarnessModelsRequestKind::DiscoverModels => None,
+                HarnessModelsRequestKind::DiscoverModels { .. } => None,
             }
         }
         _ => None,

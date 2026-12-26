@@ -925,7 +925,10 @@ interface harness-models {
     @strict
     @tag("operation")
     variant harness-models-request-kind {
-        discover_models,
+        /// List the advertised models. `also` names one that somebody asked for: if the native
+        /// side takes it, it belongs in the answer although it is not advertised. When the native
+        /// side cannot tell for the moment, the answer is a failure, not the list without it.
+        discover_models { also: string? },
         open_selected {
             @boxed open: harness.harness-open-request,
             selection: harness-model-selection,

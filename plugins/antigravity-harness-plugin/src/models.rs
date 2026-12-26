@@ -81,7 +81,7 @@ impl AntigravityHarness {
         let configuration = Config::from_context(context)?;
         configuration.validate_instance(&request.instance)?;
         match &request.kind {
-            HarnessModelsRequestKind::DiscoverModels => {
+            HarnessModelsRequestKind::DiscoverModels { .. } => {
                 if let Some((native_version, models)) = self
                     .state
                     .lock()

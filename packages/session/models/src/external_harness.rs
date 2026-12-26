@@ -242,7 +242,7 @@ impl ExternalHarnessRequest {
                 bcode_harness_models::HarnessModelsRequestKind::OpenSelected { open, .. } => {
                     Some(open)
                 }
-                bcode_harness_models::HarnessModelsRequestKind::DiscoverModels => None,
+                bcode_harness_models::HarnessModelsRequestKind::DiscoverModels { .. } => None,
             },
             _ => None,
         }

@@ -159,8 +159,12 @@ bcode tui ID                           # look at it, answer it, go on by hand
   is the only instance of `bcode.claude-code`. A tool that is installed and signed in but not set up
   in Bcode is set up by this, as first-run setup would. Without `--harness`, Bcode's own agent
   works, with `--provider` and `--model` or its usual model.
-* **Which model.** One that the harness lists, by its ID or shown name. An unknown one starts
-  nothing, and the error lists what there is.
+* **Which model.** One that the harness lists, by its ID or shown name, or one that it takes
+  without listing it: Claude Code lists `opus`, and takes `claude-opus-5-6`. Bcode asks the harness
+  whether it does. For an ID that it does not list, Claude Code finds out with a request of one
+  token to that model, up to three times for one start. An unknown one starts nothing, and the
+  error lists what there is. If the harness cannot find out, for example because of a rate limit,
+  Bcode asks again for some minutes.
 * **It keeps going.** The daemon delivers permission decisions and queued input to a native agent
   only while a client is attached (see [dormancy](daemon-dormancy.md)). A small process of `bcode`
   is that client. It outlives the shell and an SSH connection, and ends when the agent has nothing

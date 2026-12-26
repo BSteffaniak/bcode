@@ -8,6 +8,7 @@ fn catalog_frame() -> Vec<u8> {
                 request_id: "catalog".into(),
                 instances: Vec::new(),
                 provider_plugin_id: None,
+                model_id: None,
             },
         },
     )
@@ -47,6 +48,7 @@ fn catalog_cannot_smuggle_an_invalid_or_foreign_request() {
                 request_id: " padded".into(),
                 instances: Vec::new(),
                 provider_plugin_id: None,
+                model_id: None,
             },
         },
     )

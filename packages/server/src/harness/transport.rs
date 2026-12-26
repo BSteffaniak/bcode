@@ -818,7 +818,7 @@ impl HarnessPluginTransport {
     ) -> Result<bcode_harness_models::HarnessModelsResponse, ManagedHarnessError> {
         if !matches!(
             &request.kind,
-            bcode_harness_models::HarnessModelsRequestKind::DiscoverModels
+            bcode_harness_models::HarnessModelsRequestKind::DiscoverModels { .. }
         ) {
             return Err(ManagedHarnessError::Unsupported);
         }

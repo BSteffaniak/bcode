@@ -289,35 +289,40 @@ async fn route_backend_selection(
         request_id: uuid::Uuid::new_v4().to_string(),
         instances: catalog.instances.values().cloned().collect(),
         provider_plugin_id: provider,
+        model_id: None,
     };
     let result = Box::pin(async {
         if let Some(selection) = remembered.clone() {
             // Only the selected backend can gate a remembered launch. Optional
             // sources must not delay it or cause fallback to a different account.
-            let mut selected_request = request;
-            selected_request.instances.retain(|instance| {
-                matches!(&selection.route, Some(bcode_model::execution::ExecutionRoute::ManagedHarness { instance_id, .. }) if instance_id == &instance.instance_id)
-            });
+            let selected_request = remembered_request(request, &selection);
             let inventory = Box::pin(shell.wait("Checking selected execution route", async {
-                client.discover_execution_catalog(selected_request).await.map_err(bcode_tui::TuiError::from)
-            })).await?;
+                client
+                    .discover_execution_catalog(selected_request)
+                    .await
+                    .map_err(bcode_tui::TuiError::from)
+            }))
+            .await?;
             if let Some(inventory) = inventory {
                 let models: Vec<bcode_model::execution::ExecutionModel> =
                     inventory.models.into_iter().map(Into::into).collect();
-                Box::pin(launch_execution_choice(host, shell, &catalog, &models, selection, false, launch)).await?;
+                Box::pin(launch_execution_choice(
+                    host, shell, &catalog, &models, selection, false, launch,
+                ))
+                .await?;
             }
             return Ok(true);
         }
-        let current = bcode_tui::model_switcher::inventory::CurrentChoice {
-            route: config
-                .resolved_model_selection()
-                .provider_plugin_id
-                .map(|provider_plugin_id| bcode_model::execution::ExecutionRoute::ModelProvider {
-                    provider_plugin_id,
-                }),
-            model_id: config.resolved_model_selection().model_id,
-            account_reference: None,
-        };
+        let current =
+            bcode_tui::model_switcher::inventory::CurrentChoice {
+                route: config.resolved_model_selection().provider_plugin_id.map(
+                    |provider_plugin_id| bcode_model::execution::ExecutionRoute::ModelProvider {
+                        provider_plugin_id,
+                    },
+                ),
+                model_id: config.resolved_model_selection().model_id,
+                account_reference: None,
+            };
         match Box::pin(bcode_tui::run_model_switcher_in_shell(shell, current, None)).await? {
             bcode_tui::SwitcherExit::Chose(choice) => {
                 Box::pin(launch_switcher_choice(host, shell, *choice, launch)).await?;
@@ -337,6 +342,19 @@ async fn route_backend_selection(
         let _ = shell.show_error_without_retry("Execution startup did not complete. Inspect Sessions before starting another session. No provider fallback or billing change was selected.").await;
     }
     result
+}
+
+/// Discovery of only the backend that `selection` names, and of its model also when the backend
+/// does not list it.
+fn remembered_request(
+    mut request: bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest,
+    selection: &bcode_model::execution::ExecutionModelSelection,
+) -> bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
+    request.instances.retain(|instance| {
+        matches!(&selection.route, Some(bcode_model::execution::ExecutionRoute::ManagedHarness { instance_id, .. }) if instance_id == &instance.instance_id)
+    });
+    request.model_id = Some(selection.model_id.clone());
+    request
 }
 
 /// Start a conversation with a model chosen in the switcher.
@@ -1585,6 +1603,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_saved_model_is_asked_for_by_its_name_at_its_own_backend() {
+        let mut other = backend_instance();
+        other.instance_id = "another-account".into();
+        let request = bcode_plugin_sdk::managed_session::ManagedExecutionCatalogRequest {
+            request_id: "startup".into(),
+            instances: vec![other, backend_instance()],
+            provider_plugin_id: None,
+            model_id: None,
+        };
+        let saved = bcode_config::ExecutionPreference {
+            model_id: "claude-opus-5-6".into(),
+            route: bcode_model::execution::ExecutionRoute::ManagedHarness {
+                instance_id: "native-account".into(),
+                plugin_id: "test.harness".into(),
+            },
+            account_reference: Some("selected".into()),
+        };
+        let request = super::remembered_request(request, &saved.selection());
+        assert_eq!(request.model_id.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(request.instances, [backend_instance()]);
+        request.validate().unwrap();
     }
 
     fn backend_instance() -> bcode_harness_models::HarnessInstance {

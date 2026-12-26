@@ -442,6 +442,7 @@ async fn harness_model(
             request_id: uuid::Uuid::new_v4().to_string(),
             instances: vec![instance.clone()],
             provider_plugin_id: None,
+            model_id: Some(name.to_owned()),
         })
         .await?;
     if catalog.models.is_empty() {
@@ -452,7 +453,7 @@ async fn harness_model(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(no_answer(format!(
-            "the harness did not say which models it has ({reasons})"
+            "the harness could not say whether it has the model \"{name}\" ({reasons})"
         )));
     }
     let models = catalog

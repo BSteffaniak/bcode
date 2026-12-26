@@ -437,6 +437,27 @@ def main():
             value = request.get("model") if request["subtype"] == "set_model" else request.get("mode")
             if not isinstance(value, str) or not value or len(value) > 64 or not value.replace("-", "").replace("_", "").replace(".", "").isalnum():
                 raise ValueError()
+            if request["subtype"] == "set_model" and value != "claude-fixture":
+                # Like the real CLI: it takes the full IDs of models that it does not list, and
+                # says so by naming the model. Asking for the models has no session to change.
+                # It asks its API, so the answer can also be that it could not find out.
+                once = {"claude-busy-1":"rate_limit", "claude-slow-1":"check_unreachable"}
+                failed = root / (value + ".failed")
+                if value in once and not failed.exists():
+                    failed.touch()
+                    emit({"type":"control_response", "response":
+                          {"subtype":"error", "request_id":frame["request_id"],
+                           "error":"fixture could not check", "error_code":once[value]}})
+                    continue
+                taken = value == "claude-fixture-9" or value in once
+                if taken and session is not None:
+                    effect(root, "set-model-" + value)
+                emit({"type":"control_response", "response":
+                      {"subtype":"success", "request_id":frame["request_id"],
+                       "response":{"model":value}} if taken else
+                      {"subtype":"error", "request_id":frame["request_id"],
+                       "error":"Model '" + value + "' not found", "error_code":"not_found"}})
+                continue
             effect(root, request["subtype"].replace("_", "-") + "-" + value)
             emit({"type":"control_response", "response":{"subtype":"success",
                   "request_id":frame["request_id"], "response":{}}})

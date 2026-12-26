@@ -183,7 +183,7 @@ Say which agent that is for all machines, a provider or a profile, or with `--ha
 ```toml
 [plugins.config."bcode.machines".agent]
 harness = "claude-code"   # an installed tool, or an instance set up in Bcode. "none" is Bcode's agent
-model = "opus"            # as that agent names it; its usual one otherwise
+model = "opus"            # as that agent names it, also claude-opus-5-6; its usual one otherwise
 directory = "web"         # in the home directory, which is used otherwise
 
 [plugins.config."bcode.machines".profiles.docs]

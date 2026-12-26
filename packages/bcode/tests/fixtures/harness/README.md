@@ -112,6 +112,9 @@ when a retry changes request ID. No input body or secret enters those files.
   * `harness configure` model and permission-mode changes are acknowledged once
     (`set-model-<id>.effect`, `set-permission-mode-<mode>.effect`); an identical retry
     returns retained evidence without a `.duplicate` oracle.
+  * `session start --model claude-fixture-9` uses a model that the fixture takes without
+    advertising it; another full ID is refused before a message is sent. `claude-busy-1` and
+    `claude-slow-1` cannot be checked the first time, and are asked for again.
   * With the `rich-output` oracle the fixture streams partial `stream_event` deltas,
     thinking, one native `tool_use` with its `tool_result` user frame and result usage.
     With `hold-stream` it pauses after the text deltas until `release-stream` exists, so

@@ -1847,7 +1847,12 @@ async fn prepare_stream(
         let evidence = client
             .select_model_before_prompt(&initialize, &model.model_id)
             .await
-            .map_err(|_| HarnessFailure::Uncertain)?;
+            .map_err(|error| match error {
+                bcode_claude_code::Error::Refused(bcode_claude_code::Refusal::UnknownModel) => {
+                    HarnessFailure::InvalidRequest
+                }
+                _ => HarnessFailure::Uncertain,
+            })?;
         Some(bcode_harness_models::HarnessModelEvidence {
             requested_model_id: evidence.requested,
             effective_model_id: evidence.effective,
