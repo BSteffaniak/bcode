@@ -50,6 +50,8 @@ bcode_bundled_plugins = { workspace = true, features = [
     "git-ui",
     "static-bundled-worktree-plugin",
 ] }
+bcode_git_ui = { workspace = true }
+bcode_plugin = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 toml = { workspace = true }
 

@@ -236,8 +236,7 @@ fn session_import_config_examples() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_config::{ConfigDocSchema, FieldDoc, NestedFieldDoc};
-    use toml::Value;
+    use bcode_config::ConfigDocSchema;
 
     #[test]
     fn cli_reference_uses_real_root_command() {
@@ -339,65 +338,9 @@ mod tests {
         assert!(doc.contains("[session_import.pi]"));
     }
 
-    /// Add the keys of `value` that `fields` do not document to `unknown`.
-    fn collect_unknown_keys(
-        path: &str,
-        value: &Value,
-        fields: &[FieldDoc],
-        unknown: &mut Vec<String>,
-    ) {
-        let Some(table) = value.as_table() else {
-            return;
-        };
-        // A section that is itself a map has a single field without a name.
-        if let [field] = fields
-            && field.toml_key.is_empty()
-        {
-            collect_unknown_in_field(path, value, field, unknown);
-            return;
-        }
-        for (key, value) in table {
-            let path = format!("{path}.{key}");
-            match fields.iter().find(|field| field.toml_key == key) {
-                Some(field) => collect_unknown_in_field(&path, value, field, unknown),
-                None => unknown.push(path),
-            }
-        }
-    }
-
-    fn collect_unknown_in_field(
-        path: &str,
-        value: &Value,
-        field: &FieldDoc,
-        unknown: &mut Vec<String>,
-    ) {
-        match &field.nested {
-            Some(NestedFieldDoc::Inline { fields, .. }) => {
-                collect_unknown_keys(path, value, fields, unknown);
-            }
-            Some(NestedFieldDoc::Map { value_fields, .. }) => {
-                for (key, value) in value.as_table().into_iter().flatten() {
-                    collect_unknown_keys(&format!("{path}.{key}"), value, value_fields, unknown);
-                }
-            }
-            Some(NestedFieldDoc::List { item_fields, .. }) => {
-                for item in value.as_array().into_iter().flatten() {
-                    collect_unknown_keys(path, item, item_fields, unknown);
-                }
-            }
-            Some(NestedFieldDoc::MapValue { .. } | NestedFieldDoc::ListValue { .. }) | None => {}
-        }
-    }
-
-    fn unknown_config_keys(example: &str) -> Vec<String> {
-        let value: Value = toml::from_str(example).expect("example is TOML");
-        let mut unknown = Vec::new();
-        collect_unknown_keys("", &value, &BcodeConfig::field_docs(), &mut unknown);
-        unknown
-    }
-
+    /// `doc_pages` checks that the configuration accepts these examples.
     #[test]
-    fn config_examples_use_only_documented_keys_and_valid_values() {
+    fn every_config_section_shows_an_example() {
         for section in [
             model_config_examples(),
             auth_config_examples(),
@@ -407,30 +350,8 @@ mod tests {
             tools_config_examples(),
             session_import_config_examples(),
         ] {
-            let blocks: Vec<_> = section.split("```toml\n").skip(1).collect();
-            assert!(!blocks.is_empty(), "no example in: {section}");
-            for block in blocks {
-                let (example, _) = block.split_once("```").expect("closed code block");
-                assert_eq!(unknown_config_keys(example), [""; 0], "{example}");
-                toml::from_str::<BcodeConfig>(example)
-                    .unwrap_or_else(|error| panic!("{error}\n{example}"));
-            }
+            assert!(section.contains("```toml\n"), "no example in: {section}");
         }
-    }
-
-    #[test]
-    fn unknown_config_keys_are_found_at_every_depth() {
-        assert_eq!(
-            unknown_config_keys(
-                "[auth]\nactive_profile = \"x\"\n[auth.profiles.x]\napi_key_env = \"X\"\n\
-                 [agent.plan.permissions]\nread = \"allow\"\n"
-            ),
-            [
-                ".agent.plan.permissions",
-                ".auth.active_profile",
-                ".auth.profiles.x.api_key_env"
-            ]
-        );
     }
 
     #[test]

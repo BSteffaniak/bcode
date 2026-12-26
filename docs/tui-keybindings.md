@@ -126,7 +126,7 @@ Common defaults:
 | `Enter` | Send: start a turn when idle, steer the running turn when it can take steering, otherwise queue a follow-up |
 | `Ctrl+Shift+Enter` | Queue a follow-up |
 | `Shift+Enter` | Insert a newline |
-| `Esc` | Interrupt active work |
+| `Esc` twice | Interrupt active work |
 | `Ctrl+D` | Exit |
 | `Ctrl+C` | Clear |
 | `Ctrl+P` | Open the command palette |

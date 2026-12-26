@@ -2422,6 +2422,8 @@ dependencies = [
  "bcode_bundled_plugins",
  "bcode_cli",
  "bcode_config",
+ "bcode_git_ui",
+ "bcode_plugin",
  "hyperchad",
  "hyperchad_color",
  "hyperchad_docs_site",

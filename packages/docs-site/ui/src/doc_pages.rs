@@ -144,8 +144,15 @@ pub static DOC_PAGES: &[DocPage] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_config::{
+        BCODE_CONFIG_TOML_ENV, BcodeConfig, ConfigDocSchema, ConfigEnvironment, FieldDoc,
+        NestedFieldDoc,
+    };
     use hyperchad_docs_site::PageKind;
     use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use toml::Value;
 
     #[test]
     fn routes_are_unique() {
@@ -185,6 +192,14 @@ mod tests {
                 }
                 PageKind::Custom { .. } => {}
             }
+        }
+    }
+
+    fn page_markdown(page: &DocPage) -> Option<String> {
+        match page.kind {
+            PageKind::Markdown { contents } => Some(contents.to_owned()),
+            PageKind::GeneratedMarkdown { generate } => Some(generate()),
+            PageKind::Custom { .. } => None,
         }
     }
 
@@ -252,10 +267,8 @@ mod tests {
         let mut checked = 0;
         let mut rejected = Vec::new();
         for page in DOC_PAGES {
-            let contents = match page.kind {
-                PageKind::Markdown { contents } => contents.to_owned(),
-                PageKind::GeneratedMarkdown { generate } => generate(),
-                PageKind::Custom { .. } => continue,
+            let Some(contents) = page_markdown(page) else {
+                continue;
             };
             for block in code_blocks(&contents, &["sh", "bash", "text"]) {
                 for line in block.replace("\\\n", " ").lines() {
@@ -275,6 +288,228 @@ mod tests {
         }
         assert!(checked > 40, "only {checked} examples were found");
         assert!(rejected.is_empty(), "{}", rejected.join("\n"));
+    }
+
+    /// Add the keys of `value` that `fields` do not document to `unknown`.
+    fn collect_unknown_keys(
+        path: &str,
+        value: &Value,
+        fields: &[FieldDoc],
+        unknown: &mut Vec<String>,
+    ) {
+        let Some(table) = value.as_table() else {
+            return;
+        };
+        // A section that is itself a map has a single field without a name.
+        if let [field] = fields
+            && field.toml_key.is_empty()
+        {
+            collect_unknown_in_field(path, value, field, unknown);
+            return;
+        }
+        for (key, value) in table {
+            let path = format!("{path}.{key}");
+            match fields.iter().find(|field| field.toml_key == key) {
+                Some(field) => collect_unknown_in_field(&path, value, field, unknown),
+                None => unknown.push(path),
+            }
+        }
+    }
+
+    fn collect_unknown_in_field(
+        path: &str,
+        value: &Value,
+        field: &FieldDoc,
+        unknown: &mut Vec<String>,
+    ) {
+        match &field.nested {
+            Some(NestedFieldDoc::Inline { fields, .. }) => {
+                collect_unknown_keys(path, value, fields, unknown);
+            }
+            Some(NestedFieldDoc::Map { value_fields, .. }) => {
+                for (key, value) in value.as_table().into_iter().flatten() {
+                    collect_unknown_keys(&format!("{path}.{key}"), value, value_fields, unknown);
+                }
+            }
+            Some(NestedFieldDoc::List { item_fields, .. }) => {
+                for item in value.as_array().into_iter().flatten() {
+                    collect_unknown_keys(path, item, item_fields, unknown);
+                }
+            }
+            Some(NestedFieldDoc::MapValue { .. } | NestedFieldDoc::ListValue { .. }) | None => {}
+        }
+    }
+
+    fn unknown_config_keys(example: &str) -> Vec<String> {
+        let value: Value = toml::from_str(example).expect("example is TOML");
+        let mut unknown = Vec::new();
+        collect_unknown_keys("", &value, &BcodeConfig::field_docs(), &mut unknown);
+        unknown
+    }
+
+    #[test]
+    fn unknown_config_keys_are_found_at_every_depth() {
+        assert_eq!(
+            unknown_config_keys(
+                "[auth]\nactive_profile = \"x\"\n[auth.profiles.x]\napi_key_env = \"X\"\n\
+                 [agent.plan.permissions]\nread = \"allow\"\n"
+            ),
+            [
+                ".agent.plan.permissions",
+                ".auth.active_profile",
+                ".auth.profiles.x.api_key_env"
+            ]
+        );
+    }
+
+    /// The only configuration sources of an example; the computer's own are not read.
+    struct ExampleEnvironment(&'static str, String);
+
+    impl ConfigEnvironment for ExampleEnvironment {
+        fn var(&self, name: &str) -> Option<String> {
+            match name {
+                "HOME" => Some("/nonexistent/bcode-docs-home".to_owned()),
+                _ => (name == self.0).then(|| self.1.clone()),
+            }
+        }
+
+        fn var_os(&self, name: &str) -> Option<OsString> {
+            self.var(name).map(OsString::from)
+        }
+
+        fn current_dir(&self) -> PathBuf {
+            "/nonexistent/bcode-docs-workspace".into()
+        }
+    }
+
+    /// The problems that the git UI finds with configuration from the variable `name`.
+    fn git_ui_problems(name: &'static str, example: &str) -> Vec<String> {
+        let environment = ExampleEnvironment(name, example.to_owned());
+        let options = bcode_git_ui::config::ConfigOptions::default();
+        bcode_git_ui::config::load_in(&environment.current_dir(), &options, &environment)
+            .diagnostics
+    }
+
+    /// The problems that Bcode finds with an example for `bcode.toml`.
+    fn bcode_config_problems(example: &str) -> Vec<String> {
+        let mut problems = unknown_config_keys(example)
+            .into_iter()
+            .map(|key| format!("unknown key {key}"))
+            .collect::<Vec<_>>();
+        let environment = ExampleEnvironment(BCODE_CONFIG_TOML_ENV, example.to_owned());
+        if let Err(error) = bcode_config::load_config_with_environment(&environment) {
+            problems.push(error.to_string());
+        }
+        // The section that the Git plugin owns is opaque to the schema of `bcode.toml`.
+        problems.extend(git_ui_problems(BCODE_CONFIG_TOML_ENV, example));
+        problems
+    }
+
+    /// The problems with a part of a plugin manifest.
+    fn manifest_problems(example: &str) -> Vec<String> {
+        let example = format!(
+            "id = \"x\"\nname = \"x\"\nversion = \"1.0.0\"\n\
+             runtime = {{ type = \"native\", abi_version = 1, library = \"x\" }}\n{example}"
+        );
+        let manifest = match toml::from_str::<bcode_plugin::PluginManifest>(&example) {
+            Ok(manifest) => manifest,
+            Err(error) => return vec![error.to_string()],
+        };
+        // A manifest ignores unknown keys, so they are missing when it is written again.
+        let written = Value::try_from(manifest).expect("manifest serializes");
+        let written = &written["services"];
+        let example: Value = toml::from_str(&example).expect("example is TOML");
+        let services = example["services"].as_array().expect("services");
+        services
+            .iter()
+            .enumerate()
+            .flat_map(|(index, service)| {
+                service
+                    .as_table()
+                    .expect("service")
+                    .keys()
+                    .filter(move |key| written[index].get(key.as_str()).is_none())
+                    .map(|key| format!("unknown key services.{key}"))
+            })
+            .collect()
+    }
+
+    /// Whether every entry declares a Cargo dependency or a table of them.
+    fn is_cargo_manifest(example: &toml::Table) -> bool {
+        example.iter().all(|(key, value)| {
+            matches!(key.as_str(), "dependencies" | "dev-dependencies")
+                || value.get("path").is_some() && value.get("default-features").is_some()
+        })
+    }
+
+    fn toml_example_problems(route: &str, example: &str) -> Vec<String> {
+        let table = match toml::from_str::<toml::Table>(example) {
+            Ok(table) => table,
+            Err(error) => return vec![error.to_string()],
+        };
+        if is_cargo_manifest(&table) {
+            return Vec::new();
+        }
+        if table.keys().eq(["services"]) {
+            return manifest_problems(example);
+        }
+        if route == "/docs/git-ui" && !table.contains_key("plugins") {
+            return git_ui_problems(bcode_git_ui::config::GIT_CONFIG_TOML_ENV, example);
+        }
+        // A command rule on its own is shown without the section it belongs to.
+        if table.values().all(Value::is_str) && table.keys().all(|key| key.contains(' ')) {
+            let section = "[agent.build.permission.command_patterns]";
+            return bcode_config_problems(&format!("{section}\n{example}"));
+        }
+        bcode_config_problems(example)
+    }
+
+    #[test]
+    fn toml_examples_are_accepted_by_the_real_configuration() {
+        let mut checked = 0;
+        let mut rejected = Vec::new();
+        for page in DOC_PAGES {
+            let Some(contents) = page_markdown(page) else {
+                continue;
+            };
+            for example in code_blocks(&contents, &["toml"]) {
+                checked += 1;
+                let problems = toml_example_problems(page.route, &example);
+                if !problems.is_empty() {
+                    rejected.push(format!("{}:\n{example}{}", page.route, problems.join("\n")));
+                }
+            }
+        }
+        assert!(checked > 50, "only {checked} examples were found");
+        assert!(rejected.is_empty(), "{}", rejected.join("\n\n"));
+    }
+
+    #[test]
+    fn wrong_toml_examples_are_rejected() {
+        for (route, example) in [
+            (
+                "/docs/config",
+                "[agent.build.tools.shell]\nexecute = \"ask\"",
+            ),
+            ("/docs/config", "[auth]\nactive_profile = \"openai\""),
+            ("/docs/config", "[client]\nrequest_timeout_secs = 0"),
+            ("/docs/config", "[unknown]\nkey = 1"),
+            (
+                "/docs/git-ui",
+                "[plugins.config.\"bcode.git\".ui]\nunknown = 1",
+            ),
+            ("/docs/git-ui", "unknown = 1"),
+            (
+                "/docs/plugins",
+                "[[services]]\ninterface_id = \"x/v1\"\nunknown = 1",
+            ),
+            ("/docs/permissions", "\"git [unclosed\" = \"perhaps\""),
+        ] {
+            assert!(
+                !toml_example_problems(route, example).is_empty(),
+                "{example}"
+            );
+        }
     }
 
     #[test]
