@@ -25131,8 +25131,8 @@ fn serves_model_provider(state: &ServerState, provider_plugin_id: &str) -> bool 
         })
 }
 
-/// The model provider to call: `provider_plugin_id` when it serves the model-provider
-/// interface, otherwise the unique provider of that interface.
+/// The model provider to call: `provider_plugin_id`, which must serve the model-provider
+/// interface, or without one the unique provider of that interface.
 fn model_provider_route(
     state: &ServerState,
     provider_plugin_id: Option<&str>,

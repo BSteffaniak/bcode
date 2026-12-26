@@ -90,7 +90,7 @@ async fn probe_one(
     })
 }
 
-/// Probe each session in order. Per-session failures stay in their entries.
+/// Probe one session. A failure stays in its entry.
 pub async fn probe(
     state: &ServerState,
     session_id: SessionId,
