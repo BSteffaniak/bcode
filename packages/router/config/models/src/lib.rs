@@ -122,7 +122,8 @@ pub struct RouterConfig {
     pub metadata: MetadataConfig,
     #[serde(default)]
     pub dynamic_policy: DynamicPolicyConfig,
-    /// Rules checked in order; every matching rule applies.
+    /// Rules checked in order; every matching rule applies. If several set the same preferred or
+    /// required attribute, the first one wins.
     #[serde(default)]
     pub rules: Vec<RouterRuleConfig>,
     /// Extra model ids, each mapped to the id of a configured model it duplicates.
