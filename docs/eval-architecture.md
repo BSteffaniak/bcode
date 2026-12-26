@@ -137,6 +137,8 @@ Each generation records:
 * metric deltas versus parent and baseline
 * verdict and promotion eligibility
 
+A campaign keeps absolute run paths and can itself be moved.
+
 This makes iterative prompt/tool/policy experiments replayable and auditable. The campaign history is append-oriented so users can inspect every change, jump back to earlier generations, and later branch new improvement paths without losing evidence.
 
 ## Artifact Layout

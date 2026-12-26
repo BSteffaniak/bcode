@@ -517,7 +517,7 @@ fn with_execution_budget<T>(
     execute()
 }
 
-fn suite_parent(path: &Path) -> &Path {
+fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
@@ -538,7 +538,7 @@ pub fn run_loaded_suite(
     mut suite: EvalSuite,
 ) -> Result<EvalRunResult, EvalError> {
     validate_suite(&suite)?;
-    let suite_dir = suite_parent(&options.suite_path).canonicalize()?;
+    let suite_dir = parent_dir(&options.suite_path).canonicalize()?;
     suite.metadata.insert(
         "suite_dir".into(),
         serde_json::Value::String(suite_dir.display().to_string()),
@@ -2709,7 +2709,7 @@ pub fn start_improvement_campaign(
         name: options
             .name
             .unwrap_or_else(|| format!("{} improvement", suite.name)),
-        suite_path: suite_path.to_path_buf(),
+        suite_path: std::path::absolute(suite_path)?,
         suite_id: suite.id,
         created_unix_ms: now,
         output_dir: output_dir.clone(),
@@ -2903,6 +2903,8 @@ pub fn decide_improvement_generation(
 
 /// Load an eval improvement campaign.
 ///
+/// `output_dir` is the directory the campaign was loaded from, wherever it was started or moved.
+///
 /// # Errors
 ///
 /// Returns an error when the campaign JSON cannot be read or decoded.
@@ -2917,12 +2919,7 @@ pub fn load_improvement_campaign(
     };
     let mut campaign =
         serde_json::from_str::<EvalImprovementCampaign>(&fs::read_to_string(&campaign_path)?)?;
-    if campaign.output_dir.is_relative() {
-        campaign.output_dir = campaign_path
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-            .join(&campaign.output_dir);
-    }
+    campaign.output_dir = parent_dir(&campaign_path).to_path_buf();
     Ok(campaign)
 }
 
@@ -3059,19 +3056,16 @@ fn next_generation_id(campaign_dir: &Path) -> Result<String, EvalError> {
     Ok(format!("{:04}", max_id + 1))
 }
 
+/// The absolute directory of a run given by its directory or summary path.
+///
+/// A campaign outlives the working directory it was recorded from, so it keeps no relative path.
 fn normalize_run_dir(path: PathBuf) -> Result<PathBuf, EvalError> {
-    if path.is_dir() {
-        Ok(path)
+    let directory = if path.is_dir() {
+        path
     } else {
-        path.parent().map_or_else(
-            || {
-                Err(EvalError::Validation(
-                    "run summary has no parent directory".to_string(),
-                ))
-            },
-            |parent| Ok(parent.to_path_buf()),
-        )
-    }
+        parent_dir(&path).to_path_buf()
+    };
+    Ok(directory.canonicalize()?)
 }
 
 fn metric_delta_for_runs(
@@ -4931,14 +4925,14 @@ mod orchestration_tests;
 mod tests {
     #[test]
     fn bare_suite_filename_uses_current_directory_not_empty_parent() {
-        let parent = super::suite_parent(std::path::Path::new("suite.toml"));
+        let parent = super::parent_dir(std::path::Path::new("suite.toml"));
         assert_eq!(parent, std::path::Path::new("."));
         assert_eq!(
             parent.canonicalize().unwrap(),
             std::env::current_dir().unwrap().canonicalize().unwrap()
         );
         assert_eq!(
-            super::suite_parent(std::path::Path::new("fixtures/suite.toml")),
+            super::parent_dir(std::path::Path::new("fixtures/suite.toml")),
             std::path::Path::new("fixtures")
         );
     }
@@ -5506,6 +5500,38 @@ required = false
         let tools = &overlay["agent"]["review.strict"]["tools"];
         assert_eq!(tools["read"].as_bool(), Some(true));
         assert_eq!(tools["write"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn a_campaign_is_found_in_the_directory_it_is_loaded_from() {
+        let root = tempfile::tempdir().unwrap();
+        init_suite(root.path(), "suite", "Suite").unwrap();
+        let started = start_improvement_campaign(
+            root.path().join("suite.toml"),
+            EvalImprovementStartOptions {
+                output_root: root.path().join("campaigns"),
+                campaign_id: Some("campaign".into()),
+                name: None,
+                baseline_run: None,
+                objective: EvalImprovementObjective::default(),
+            },
+        )
+        .unwrap();
+        let moved = root.path().join("moved");
+        fs::rename(started.output_dir, &moved).unwrap();
+        // Started with a relative output root, as by default, or from another place.
+        for recorded in ["target/bcode-evals/improvements/campaign", "/elsewhere"] {
+            let path = moved.join("campaign.json");
+            let mut campaign: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            campaign["output_dir"] = recorded.into();
+            fs::write(&path, campaign.to_string()).unwrap();
+            for source in [&moved, &path] {
+                let campaign = load_improvement_campaign(source).unwrap();
+                assert_eq!(campaign.output_dir, moved);
+            }
+            assert_eq!(load_improvement_generations(&moved).unwrap().len(), 1);
+        }
     }
 
     fn usage_event(
