@@ -1665,8 +1665,9 @@ impl RetainedOutput<'_> {
 }
 
 /// Encode the model-visible result within the host's per-result context budget, so that
-/// its truncation indicators describe exactly the text the model receives, and the full
-/// retained result kept for traces. The model sees the beginning and the end of long output.
+/// its truncation indicators describe exactly the text the model receives, and the result kept
+/// for traces, whose output is bounded only by [`MAX_INLINE_TERMINAL_OUTPUT_BYTES`]. The model
+/// sees the beginning and the end of long output.
 fn encode_terminal_output(
     input: &TerminalOutputEncoding<'_>,
 ) -> Result<(String, String, ModelOutputView), String> {

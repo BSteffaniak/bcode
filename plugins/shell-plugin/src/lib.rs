@@ -16,7 +16,8 @@
 //! recording finalization. Terminated commands receive a bounded cleanup grace; an unfinished
 //! capture returns an explicit error and never supplies a complete replay reference. Unix PTY
 //! reads poll nonblocking descriptors so descendants retaining terminal handles cannot postpone
-//! the tool result indefinitely. Background jobs must detach stdin as well as stdout/stderr.
+//! the tool result indefinitely. Processes a foreground command leaves running must detach stdin
+//! as well as stdout/stderr.
 //! Recording workers coalesce committed-boundary notices; only the invocation thread publishes
 //! host presentation callbacks, keeping output capture independent of presentation throughput.
 
