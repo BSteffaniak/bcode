@@ -23,8 +23,14 @@
 //! `string.dump` and randomness. There is no `io`, `os`, `package`, `debug` or `coroutine`, and
 //! `wf.now()` is the only clock.
 //!
-//! `pairs` order can differ between reruns, so it must not order unkeyed `wf` calls or lists
-//! passed to any `wf` call. [`ScriptLimits::max_stack_bytes`] is not enforced.
+//! `pairs` and `next` go through a table in key order (numbers, strings, then booleans), so a
+//! rerun repeats it. More than one key of another type, such as a table, has no order that lasts
+//! and raises an error. The address in `tostring` of a table or function still differs on every
+//! run.
+//!
+//! Lua keeps its call stack on the heap, so [`ScriptLimits::max_stack_bytes`] is applied as a
+//! call depth of one frame per 256 bytes, checked every thousand instructions; past it the script
+//! gets a `stack overflow` error.
 //!
 //! An empty table a script creates becomes the JSON object `{}`, not an empty list. JSON `null`
 //! becomes `nil`, so `ipairs` and `#` can miss elements of a list that holds one, such as the

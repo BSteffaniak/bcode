@@ -4,7 +4,7 @@
 //! `collectgarbage`, plus `table`, `string` (without `string.dump`), `utf8` and `math` (without
 //! `math.random` and `math.randomseed`). There is no `io`, `os`, `package`, `debug` or
 //! `coroutine`. Chunks load as text only. A memory limit bounds allocation and an instruction
-//! hook enforces the deadline.
+//! hook enforces the deadline and the call depth.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -21,6 +21,10 @@ const PRELUDE: &str = include_str!("prelude.lua");
 
 /// Instructions between deadline checks.
 const HOOK_INTERVAL: u32 = 1_000;
+
+/// Bytes of [`ScriptLimits::max_stack_bytes`] one call takes: about a Lua frame with a few
+/// locals.
+const FRAME_BYTES: usize = 256;
 
 /// Why an execution stopped short of returning.
 #[derive(Default)]
@@ -126,12 +130,18 @@ impl Session {
         let halts = Rc::new(Halts::default());
         let deadline = Instant::now() + limits.max_execution;
         let watched = Rc::clone(&halts);
+        let max_depth = (limits.max_stack_bytes / FRAME_BYTES).max(1);
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
-            move |_, _| {
+            move |lua, _| {
                 if watched.timed_out.get() || Instant::now() >= deadline {
                     watched.timed_out.set(true);
                     return Err(mlua::Error::runtime("the script ran past its time limit"));
+                }
+                if lua.inspect_stack(max_depth, |_| ()).is_some() {
+                    return Err(mlua::Error::runtime(format!(
+                        "stack overflow: calls are nested more than {max_depth} deep"
+                    )));
                 }
                 Ok(VmState::Continue)
             },

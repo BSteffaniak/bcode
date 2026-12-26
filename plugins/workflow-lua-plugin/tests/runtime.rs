@@ -65,3 +65,25 @@ fn meta_exports_schemas() {
     assert_eq!(module.exports.meta.description.as_deref(), Some("d"));
     assert!(module.exports.meta.input.is_some());
 }
+
+#[test]
+fn the_stack_limit_bounds_the_call_depth() {
+    let nested = "local function depth(n)\n  if n == 0 then return 0 end\n  return 1 + depth(n - 1)\n\
+                  end\ndepth(3000)\nreturn function() end\n";
+    let load = |max_stack_bytes| {
+        bcode_workflow_lua_plugin::runtime().load(
+            &ScriptSource::new("nested.workflow.lua", nested),
+            &ScriptLimits {
+                max_stack_bytes,
+                ..ScriptLimits::default()
+            },
+        )
+    };
+    load(ScriptLimits::default().max_stack_bytes).expect("within the default limit");
+    let diagnostics = load(64 * 1024).expect_err("past the limit");
+    assert_eq!(diagnostics[0].code, "module_error");
+    assert!(
+        diagnostics[0].message.contains("stack overflow"),
+        "{diagnostics:?}"
+    );
+}
