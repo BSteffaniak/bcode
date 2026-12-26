@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 /// Top-level brouter configuration.
+///
+/// Unknown keys are ignored without an error, here and in the nested tables.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BrouterConfig {
     #[serde(default)]
@@ -28,6 +30,8 @@ pub struct BrouterConfig {
 /// HTTP server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerConfig {
+    /// IP address to listen on. Host names such as `localhost` are rejected at startup, and IPv6
+    /// addresses need brackets.
     #[serde(default = "default_host")]
     pub host: String,
     #[serde(default = "default_port")]
@@ -43,7 +47,8 @@ pub struct ServerConfig {
         deserialize_with = "deserialize_max_request_body_bytes"
     )]
     pub max_request_body_bytes: Option<usize>,
-    /// Origins allowed by CORS; `*` allows any. When empty, no CORS layer is added.
+    /// Origins allowed by CORS; `*` allows any. Without `*`, only the last valid entry takes
+    /// effect. When empty, no CORS layer is added.
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
 }
@@ -121,7 +126,7 @@ pub struct RouterConfig {
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
     /// Named sets of model ids. A request whose model is `group:<name>`, or the bare name, is
-    /// restricted to that set.
+    /// restricted to that set. An unknown `group:` name restricts nothing.
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
     /// Named profiles, added to the built-in `balanced`, `cheap`, `fast`, `strong`, `local` and
@@ -133,7 +138,8 @@ pub struct RouterConfig {
     #[serde(default)]
     pub llm_judge: Option<LlmJudgeConfig>,
     /// Whether, without `llm_judge`, the cheapest chat model is used as judge when at least two
-    /// chat models exist.
+    /// chat models exist. That judge's trigger matches no score gap or rule, so the server does
+    /// not call it.
     #[serde(default = "default_default_judge")]
     pub default_judge: bool,
     /// Consecutive failures after which a provider is skipped for a cooldown period.
@@ -209,6 +215,8 @@ impl Default for ContextReportingConfig {
 }
 
 /// Client-visible context reporting mode.
+///
+/// The server may rewrite response `usage` in every mode.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextReportingMode {
@@ -235,7 +243,8 @@ impl ContextReportingMode {
 /// Streaming response behavior configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamingConfig {
-    /// Whether successful response streams are inspected for token usage.
+    /// Whether successful response streams are inspected for token usage. A stream that reports
+    /// none gets an estimated usage chunk before its `[DONE]`.
     #[serde(default = "default_streaming_context_usage_observer")]
     pub context_usage_observer: bool,
     /// Not currently read. OpenAI-compatible streaming requests ask for usage unless the client
@@ -315,7 +324,8 @@ pub struct MetadataConfig {
     #[serde(default = "default_metadata_max_age_ms")]
     pub max_age_ms: u64,
     /// Whether providers are introspected live at server startup. Otherwise only fresh cached
-    /// data is used then.
+    /// data is used then. Configuration loading turns this on when it adds a provider from
+    /// environment variables.
     #[serde(default = "default_metadata_refresh_on_startup")]
     pub refresh_on_startup: bool,
     /// Period of the background refresh; `0` disables it.
@@ -481,7 +491,8 @@ pub struct RouterProfileConfig {
 ///
 /// A model must satisfy every non-empty field: be in each of the `models`, `upstream_models` and
 /// `providers` lists, and have all the capabilities and attributes. An empty selector matches all
-/// models.
+/// models. Unrecognized capability names are ignored, and `models` does not cover a listed model's
+/// aliases or virtual variants.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CandidateSelectorConfig {
     #[serde(default)]
@@ -545,6 +556,8 @@ const fn default_hard_deny() -> bool {
 }
 
 /// Configurable router rule.
+///
+/// Unrecognized capability names are ignored.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouterRuleConfig {
     pub name: String,
@@ -697,6 +710,7 @@ pub struct TelemetryConfig {
     #[serde(default)]
     pub disabled: bool,
     /// `SQLite` database file. Configuration loading sets a default unless telemetry is disabled.
+    /// The server does not expand a leading `~/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database_path: Option<String>,
     #[serde(default)]
@@ -762,8 +776,8 @@ pub struct ProviderConfig {
     /// this name in the `sshenv` auth profile. `openai-codex` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    /// HTTP request timeout. For streamed chat responses it limits only the wait for the
-    /// response to start.
+    /// HTTP request timeout. For streamed chat responses, except Anthropic ones, it limits only
+    /// the wait for the response to start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Highest estimated cost allowed for one chat completion attempt on this provider.
@@ -852,13 +866,16 @@ fn append_missing_strings(target: &mut Vec<String>, additions: &[String]) {
 /// Declarative provider controls for route variants and provider request fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderControlsConfig {
+    /// Configuration loading fills empty lists for `openai-codex` providers, unless introspection
+    /// is disabled.
     #[serde(default)]
     pub virtual_variants: VirtualVariantsConfig,
     /// Request changes keyed by model attribute name, then attribute value. Not applied to
     /// Anthropic providers.
     #[serde(default)]
     pub attribute_mappings: BTreeMap<String, BTreeMap<String, AttributeRequestMapping>>,
-    /// Fields removed from OpenAI-compatible chat completion requests.
+    /// Fields removed from OpenAI-compatible chat completion requests. When none are configured,
+    /// configuration loading adds `reasoning_effort` and `thinking` for `DeepSeek` base URLs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_request_fields: Vec<String>,
 }
@@ -908,7 +925,9 @@ pub struct ResourcePoolConfig {
 
 /// Configured resource selector.
 ///
-/// Every non-empty field must match, so an empty selector matches all models.
+/// Every non-empty field must match, so an empty selector matches all models. Unrecognized
+/// capability names are ignored, and `models` does not cover a listed model's aliases or virtual
+/// variants.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResourceSelectorConfig {
     #[serde(default)]
@@ -930,8 +949,8 @@ pub struct ProviderIntrospectionConfig {
     /// Turns introspection off, overriding `enabled`.
     #[serde(default)]
     pub disabled: bool,
-    /// Turns introspection on. Configuration loading also sets this for many providers, even if
-    /// configured as false; use `disabled` to opt out.
+    /// Turns introspection on. Configuration loading also sets this, `catalog`, `account` and
+    /// `limits` for many providers, even if configured as false; use `disabled` to opt out.
     #[serde(default)]
     pub enabled: bool,
     /// Requests the provider's model list.
@@ -1030,7 +1049,8 @@ pub struct ModelConfig {
     pub provider: String,
     /// Model name sent to the provider.
     pub model: String,
-    /// Context size in tokens. Live provider metadata takes precedence over this.
+    /// Context size in tokens. Live provider metadata takes precedence over this. A model with no
+    /// size from any source is not selected for chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
     /// Price per million input tokens. Live provider prices take precedence; if both configured
@@ -1052,7 +1072,8 @@ pub struct ModelConfig {
     /// Badges reported in response headers in place of ones derived from `attributes`.
     #[serde(default)]
     pub display_badges: Vec<String>,
-    /// Highest estimated cost allowed for one chat completion attempt on this model.
+    /// Highest estimated cost allowed for one chat completion attempt on this model. Not applied
+    /// to its aliases or virtual variants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_estimated_cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
