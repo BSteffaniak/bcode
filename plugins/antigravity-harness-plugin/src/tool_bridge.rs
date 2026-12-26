@@ -3,7 +3,9 @@
 //! Never calls back into the daemon synchronously: incoming MCP `tools/list` (when bound) and
 //! `tools/call` requests enqueue onto the bounded `harness-tool-queue/v1` queue, wait on a
 //! per-request condvar without holding plugin or queue locks, and return once the host completes
-//! the request or revokes the queue scope, or the wait times out.
+//! the request or revokes the queue scope, or the wait times out. A question to the user has no
+//! time limit: it waits until the turn ends or the client gives the call up, and the host is then
+//! told to cancel it, which closes the form.
 //!
 //! During `session/new` / `session/resume` (before the host's first `Submit` binds a live queue
 //! scope), `tools/list` immediately serves the non-authoritative `bridged_tools` advertisements
@@ -40,8 +42,16 @@ const MAX_CONCURRENT_CONNECTIONS: usize = MAX_MANAGED_TOOL_QUEUE + 4;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on waiting for a bound `tools/list` catalog response from the host.
 const CATALOG_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound on waiting for a bound `tools/call` response from the host (may include user approval).
+/// Upper bound on waiting for a bound `tools/call` response from the host (may include user
+/// approval), except for [`QUESTION_TOOL`].
 const CALL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Canonical name of Bcode's tool that asks the user.
+const QUESTION_TOOL: &str = "question";
+/// How often a waiting question checks that its client still waits for the answer.
+const CLIENT_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// Requests of the client that may wait at once. One place of the host's queue stays free, so
+/// that a question can be cancelled while every other place is taken.
+const MAX_PENDING_REQUESTS: usize = MAX_MANAGED_TOOL_QUEUE - 1;
 /// MCP protocol versions echoed directly during `initialize`.
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-11-25"];
 /// Default MCP protocol version when the client requests an unrecognized version.
@@ -70,17 +80,21 @@ impl Waiter {
         }
     }
 
-    fn wait(&self, timeout: Duration) -> Option<Value> {
-        let deadline = Instant::now() + timeout;
+    /// Wait up to `timeout`, or without one for as long as `client_waits`.
+    fn wait(&self, timeout: Option<Duration>, client_waits: &dyn Fn() -> bool) -> Option<Value> {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let Ok(mut guard) = self.response.lock() else {
             return None;
         };
         while guard.is_none() {
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None if client_waits() => CLIENT_CHECK_INTERVAL,
+                None => Duration::ZERO,
+            };
+            if remaining.is_zero() {
                 return None;
             }
-            let remaining = deadline.saturating_duration_since(now);
             match self.ready.wait_timeout(guard, remaining) {
                 Ok((next, _)) => guard = next,
                 Err(_) => return None,
@@ -92,14 +106,30 @@ impl Waiter {
 
 enum PendingOperation {
     Catalog,
-    Prepare { invocation_id: String },
-    Invoke,
+    Prepare {
+        invocation_id: String,
+    },
+    Invoke {
+        invocation_id: String,
+    },
+    /// Cancels an ended question. No client waits for the reply.
+    Cancel,
 }
 
 struct PendingCall {
     rpc_id: Value,
     operation: PendingOperation,
     waiter: Arc<Waiter>,
+    question: Question,
+}
+
+/// Whether a pending call asks the user.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Question {
+    No,
+    Waiting,
+    /// Its client was answered without the user. It stays pending until the host replies.
+    Ended,
 }
 
 enum EnqueueAction {
@@ -107,8 +137,18 @@ enum EnqueueAction {
     Wait {
         request_id: String,
         waiter: Arc<Waiter>,
-        timeout: Duration,
+        /// `None` for a question.
+        timeout: Option<Duration>,
     },
+}
+
+/// Time limit of a call that is not a question.
+struct CallLimit(Duration);
+
+impl Default for CallLimit {
+    fn default() -> Self {
+        Self(CALL_WAIT_TIMEOUT)
+    }
 }
 
 /// Ephemeral bounded host/adapter managed-tool queue for one Antigravity session.
@@ -126,6 +166,7 @@ pub struct Queue {
     changed: ToolQueueSignal,
     pending: BTreeMap<String, PendingCall>,
     next: u64,
+    call_limit: CallLimit,
 }
 
 impl Queue {
@@ -179,12 +220,15 @@ impl Queue {
         self.changed.wait()
     }
 
-    /// Drain queued requests for the exact bound scope.
+    /// Drain queued requests for the exact bound scope, as many as the host has places for.
     pub fn drain(&mut self, scope: &ManagedToolQueueScope) -> Option<Vec<ManagedToolRequest>> {
         if self.scope.as_ref() != Some(scope) {
             return None;
         }
-        Some(self.queued.drain(..).collect())
+        let at_host = self.pending.len().saturating_sub(self.queued.len());
+        let places = MAX_MANAGED_TOOL_QUEUE.saturating_sub(at_host);
+        let count = self.queued.len().min(places);
+        Some(self.queued.drain(..count).collect())
     }
 
     /// Consume one exact correlated host response. A `Prepared` outcome enqueues the exact
@@ -204,6 +248,13 @@ impl Queue {
         }
         let pending = self.pending.remove(&response.request_id).ok_or(())?;
         match (pending.operation, response.outcome) {
+            (PendingOperation::Cancel, _) => {}
+            // Prepared for nobody: release the preparation instead of asking the user.
+            (PendingOperation::Prepare { invocation_id }, ManagedToolOutcome::Prepared { .. })
+                if pending.question == Question::Ended =>
+            {
+                self.cancel_invocation(invocation_id);
+            }
             (
                 PendingOperation::Prepare { invocation_id },
                 ManagedToolOutcome::Prepared {
@@ -215,7 +266,7 @@ impl Queue {
                     version: MANAGED_TOOL_BRIDGE_VERSION,
                     request_id: response.request_id.clone(),
                     operation: ManagedToolOperation::Invoke {
-                        invocation_id,
+                        invocation_id: invocation_id.clone(),
                         preparation_sha256,
                     },
                 };
@@ -231,8 +282,9 @@ impl Queue {
                     response.request_id,
                     PendingCall {
                         rpc_id: pending.rpc_id,
-                        operation: PendingOperation::Invoke,
+                        operation: PendingOperation::Invoke { invocation_id },
                         waiter: pending.waiter,
+                        question: pending.question,
                     },
                 );
                 self.queued.push_back(request);
@@ -248,7 +300,7 @@ impl Queue {
                     .waiter
                     .resolve(json_rpc_result(&pending.rpc_id, &result));
             }
-            (PendingOperation::Invoke, ManagedToolOutcome::Recorded { result }) => {
+            (PendingOperation::Invoke { .. }, ManagedToolOutcome::Recorded { result }) => {
                 let Some(output) = result.get("model_output").and_then(Value::as_str) else {
                     pending.waiter.resolve(json_rpc_error(
                         &pending.rpc_id,
@@ -323,6 +375,82 @@ impl Queue {
     fn cancel_pending(&mut self, request_id: &str) {
         self.pending.remove(request_id);
         self.queued.retain(|req| req.request_id != request_id);
+    }
+
+    /// Answer the client of a waiting question with `message`, and cancel the question at the host.
+    fn end_question(&mut self, request_id: &str, message: &str) {
+        let Some(call) = self.pending.get_mut(request_id) else {
+            return;
+        };
+        if call.question != Question::Waiting {
+            return;
+        }
+        call.question = Question::Ended;
+        call.waiter
+            .resolve(json_rpc_error(&call.rpc_id, -32000, message));
+        let invoked = match &call.operation {
+            PendingOperation::Invoke { invocation_id } => Some(invocation_id.clone()),
+            _ => None,
+        };
+        let queued = self.queued.len();
+        self.queued
+            .retain(|request| request.request_id != request_id);
+        if self.queued.len() < queued {
+            // The host never got this step, so it will not reply to it.
+            self.pending.remove(request_id);
+        }
+        if let Some(invocation_id) = invoked {
+            self.cancel_invocation(invocation_id);
+        }
+    }
+
+    /// End every waiting question, because the turn that asked them is over.
+    pub fn end_questions(&mut self) {
+        let waiting: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, call)| call.question == Question::Waiting)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        for request_id in waiting {
+            self.end_question(&request_id, "The turn ended before the user answered");
+        }
+    }
+
+    /// End the question that the client's request `rpc_id` asked. Several MCP clients can use the
+    /// same ID, so nothing ends unless exactly one pending request has it.
+    fn end_cancelled_question(&mut self, rpc_id: &Value) {
+        let mut matching = self.pending.iter().filter(|(_, call)| {
+            call.rpc_id == *rpc_id && !matches!(call.operation, PendingOperation::Cancel)
+        });
+        let (Some((request_id, _)), None) = (matching.next(), matching.next()) else {
+            return;
+        };
+        let request_id = request_id.clone();
+        self.end_question(&request_id, "The call was cancelled");
+    }
+
+    fn cancel_invocation(&mut self, invocation_id: String) {
+        let Some(next) = self.next.checked_add(1) else {
+            return;
+        };
+        self.next = next;
+        let request_id = format!("queue:{next}");
+        self.pending.insert(
+            request_id.clone(),
+            PendingCall {
+                rpc_id: Value::Null,
+                operation: PendingOperation::Cancel,
+                waiter: Waiter::new(),
+                question: Question::No,
+            },
+        );
+        self.queued.push_back(ManagedToolRequest {
+            version: MANAGED_TOOL_BRIDGE_VERSION,
+            request_id,
+            operation: ManagedToolOperation::Cancel { invocation_id },
+        });
+        self.changed.notify();
     }
 
     fn resolve_canonical<'a>(&'a self, wire_or_canonical: &'a str) -> &'a str {
@@ -416,7 +544,7 @@ impl Queue {
                 &self.unbound_tools_list_result(),
             ));
         }
-        if self.pending.len() >= MAX_MANAGED_TOOL_QUEUE {
+        if self.pending.len() >= MAX_PENDING_REQUESTS {
             return EnqueueAction::Immediate(json_rpc_error(
                 &rpc_id,
                 -32000,
@@ -451,6 +579,7 @@ impl Queue {
                 rpc_id,
                 operation: PendingOperation::Catalog,
                 waiter: Arc::clone(&waiter),
+                question: Question::No,
             },
         );
         self.queued.push_back(request);
@@ -458,7 +587,7 @@ impl Queue {
         EnqueueAction::Wait {
             request_id,
             waiter,
-            timeout: CATALOG_WAIT_TIMEOUT,
+            timeout: Some(CATALOG_WAIT_TIMEOUT),
         }
     }
 
@@ -489,7 +618,7 @@ impl Queue {
                 ));
             }
         };
-        if self.pending.len() >= MAX_MANAGED_TOOL_QUEUE {
+        if self.pending.len() >= MAX_PENDING_REQUESTS {
             return EnqueueAction::Immediate(json_rpc_error(
                 &rpc_id,
                 -32000,
@@ -505,6 +634,7 @@ impl Queue {
         let invocation_id = format!("mcp:{}:{inv_seq}", scope.bridge_id);
         let request_id = format!("queue:{req_seq}");
         let canonical_name = self.resolve_canonical(wire_name).to_owned();
+        let is_question = canonical_name == QUESTION_TOOL;
         let request = ManagedToolRequest {
             version: MANAGED_TOOL_BRIDGE_VERSION,
             request_id: request_id.clone(),
@@ -529,6 +659,11 @@ impl Queue {
                 rpc_id,
                 operation: PendingOperation::Prepare { invocation_id },
                 waiter: Arc::clone(&waiter),
+                question: if is_question {
+                    Question::Waiting
+                } else {
+                    Question::No
+                },
             },
         );
         self.queued.push_back(request);
@@ -536,7 +671,7 @@ impl Queue {
         EnqueueAction::Wait {
             request_id,
             waiter,
-            timeout: CALL_WAIT_TIMEOUT,
+            timeout: (!is_question).then_some(self.call_limit.0),
         }
     }
 }
@@ -585,6 +720,13 @@ impl McpBridgeServer {
             shutdown,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    /// End every question that still waits for the user (see [`Queue::end_questions`]).
+    pub fn end_questions(&self) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.end_questions();
+        }
     }
 
     /// Loopback socket address of this server.
@@ -797,7 +939,8 @@ fn handle_connection(
         return;
     }
 
-    match dispatch_mcp_message(&message, queue, shutdown) {
+    let reply = dispatch_mcp_message(&message, queue, shutdown, &|| client_waits(&stream));
+    match reply {
         McpHttpReply::Accepted => {
             let _ = write_http_response(&mut stream, 202, "Accepted", &[], b"");
         }
@@ -813,6 +956,18 @@ fn handle_connection(
             }
         }
     }
+}
+
+/// Whether the client still holds the connection open to receive a response.
+fn client_waits(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let waits = match stream.peek(&mut [0]) {
+        Ok(read) => read > 0,
+        Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+    };
+    stream.set_nonblocking(false).is_ok() && waits
 }
 
 /// Close a connection whose request was answered before all of it was read. Closing a socket
@@ -831,10 +986,21 @@ enum McpHttpReply {
     Json(Value),
 }
 
+/// Act on a notification of the client. Only a cancelled request matters here.
+fn accept_notification(method: &str, message: &Value, queue: &Mutex<Queue>) {
+    if method == "notifications/cancelled"
+        && let Some(cancelled) = message.pointer("/params/requestId")
+        && let Ok(mut queue) = queue.lock()
+    {
+        queue.end_cancelled_question(cancelled);
+    }
+}
+
 fn dispatch_mcp_message(
     message: &Value,
     queue: &Arc<Mutex<Queue>>,
     shutdown: &AtomicBool,
+    client_waits: &dyn Fn() -> bool,
 ) -> McpHttpReply {
     if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
@@ -847,9 +1013,7 @@ fn dispatch_mcp_message(
 
     // Notifications carry no `id` field and are acknowledged with HTTP 202 Accepted.
     if message.get("id").is_none() {
-        if method == "notifications/initialized" || method.starts_with("notifications/") {
-            return McpHttpReply::Accepted;
-        }
+        accept_notification(method, message, queue);
         return McpHttpReply::Accepted;
     }
 
@@ -902,7 +1066,13 @@ fn dispatch_mcp_message(
                 };
                 guard.enqueue_tools_list(rpc_id.clone(), params)
             };
-            await_action(action, queue, &rpc_id, "Host tool catalog timed out")
+            await_action(
+                action,
+                queue,
+                &rpc_id,
+                "Host tool catalog timed out",
+                client_waits,
+            )
         }
         "tools/call" => {
             if shutdown.load(Ordering::SeqCst) {
@@ -922,7 +1092,13 @@ fn dispatch_mcp_message(
                 };
                 guard.enqueue_tools_call(rpc_id.clone(), params)
             };
-            await_action(action, queue, &rpc_id, "Host tool invocation timed out")
+            await_action(
+                action,
+                queue,
+                &rpc_id,
+                "Host tool invocation timed out",
+                client_waits,
+            )
         }
         _ => McpHttpReply::Json(json_rpc_error(
             &rpc_id,
@@ -937,6 +1113,7 @@ fn await_action(
     queue: &Arc<Mutex<Queue>>,
     rpc_id: &Value,
     timeout_message: &str,
+    client_waits: &dyn Fn() -> bool,
 ) -> McpHttpReply {
     match action {
         EnqueueAction::Immediate(response) => McpHttpReply::Json(response),
@@ -944,10 +1121,14 @@ fn await_action(
             request_id,
             waiter,
             timeout,
-        } => waiter.wait(timeout).map_or_else(
+        } => waiter.wait(timeout, client_waits).map_or_else(
             || {
                 if let Ok(mut guard) = queue.lock() {
-                    guard.cancel_pending(&request_id);
+                    if timeout.is_none() {
+                        guard.end_question(&request_id, "The client left");
+                    } else {
+                        guard.cancel_pending(&request_id);
+                    }
                 }
                 McpHttpReply::Json(json_rpc_error(rpc_id, -32000, timeout_message))
             },
@@ -1763,6 +1944,235 @@ mod tests {
         assert_eq!(resp["id"], 12);
         assert_eq!(resp["result"]["isError"], true);
         assert_eq!(resp["result"]["content"][0]["text"], "path is required");
+    }
+
+    const QUESTION_CALL: &[u8] = br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"question","arguments":{"questions":[{"question":"Which?"}]}}}"#;
+
+    fn question_ad() -> ManagedToolAdvertisement {
+        ManagedToolAdvertisement {
+            canonical_name: "question".into(),
+            wire_name: "question".into(),
+            description: "Ask the user".into(),
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+
+    /// The next request the host gets.
+    fn next_request(queue: &Mutex<Queue>) -> ManagedToolRequest {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut drained = queue.lock().expect("lock").drain(&scope()).expect("bound");
+            if !drained.is_empty() {
+                assert_eq!(drained.len(), 1);
+                return drained.remove(0);
+            }
+            assert!(Instant::now() < deadline, "no request arrived");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn reply(queue: &Mutex<Queue>, request_id: &str, outcome: ManagedToolOutcome) {
+        let response = ManagedToolResponse {
+            version: MANAGED_TOOL_BRIDGE_VERSION,
+            request_id: request_id.into(),
+            outcome,
+        };
+        let mut queue = queue.lock().expect("lock");
+        queue.complete(&scope(), response).expect("complete");
+    }
+
+    /// Reply to the preparation of the next call. Returns its invocation ID.
+    fn prepare_next(queue: &Mutex<Queue>) -> String {
+        let request = next_request(queue);
+        let ManagedToolOperation::Prepare { invocation_id, .. } = request.operation else {
+            panic!("expected Prepare");
+        };
+        reply(
+            queue,
+            &request.request_id,
+            ManagedToolOutcome::Prepared {
+                invocation_id: invocation_id.clone(),
+                preparation_sha256: "a".repeat(64),
+            },
+        );
+        invocation_id
+    }
+
+    fn assert_cancels(queue: &Mutex<Queue>, invocation_id: &str) {
+        let cancel = next_request(queue);
+        assert_eq!(
+            cancel.operation,
+            ManagedToolOperation::Cancel {
+                invocation_id: invocation_id.into()
+            }
+        );
+        reply(
+            queue,
+            &cancel.request_id,
+            ManagedToolOutcome::CancelRequested,
+        );
+    }
+
+    /// Send a request and leave the connection open without reading a response.
+    fn send_only(addr: SocketAddr, auth: &str, body: &[u8]) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).expect("connect loopback");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).expect("write headers");
+        stream.write_all(body).expect("write body");
+        stream
+    }
+
+    #[test]
+    fn a_question_answered_after_the_time_limit_of_calls_still_reaches_the_agent() {
+        let limit = Duration::from_millis(100);
+        let mut queue = Queue::with_advertisements(&[ocr_ad(), question_ad()]);
+        queue.call_limit = CallLimit(limit);
+        assert!(queue.bind(scope()));
+        let queue = Arc::new(Mutex::new(queue));
+        let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
+        let auth = auth_from_config(&server.mcp_server_config());
+        let addr = server.addr();
+
+        let client = thread::spawn({
+            let auth = auth.clone();
+            move || raw_http_request(addr, "POST", "/mcp", Some(&auth), QUESTION_CALL)
+        });
+        prepare_next(&queue);
+        let invoke = next_request(&queue);
+
+        // Another call, made after the question, runs out of time while the question waits.
+        let (_, body) = raw_http_request(
+            addr,
+            "POST",
+            "/mcp",
+            Some(&auth),
+            br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ocr_extract","arguments":{}}}"#,
+        );
+        let response: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            response["error"]["message"],
+            "Host tool invocation timed out"
+        );
+        thread::sleep(CLIENT_CHECK_INTERVAL * 2);
+        assert!(!client.is_finished());
+
+        reply(
+            &queue,
+            &invoke.request_id,
+            ManagedToolOutcome::Recorded {
+                result: json!({ "model_output": "Blue", "is_error": false }),
+            },
+        );
+        let (_, body) = client.join().expect("join client");
+        let response: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(response["result"]["content"][0]["text"], "Blue");
+    }
+
+    #[test]
+    fn a_question_is_cancelled_at_the_host_when_its_call_ends() {
+        let queue = Arc::new(Mutex::new(Queue::with_advertisements(&[question_ad()])));
+        let server = McpBridgeServer::start(Arc::clone(&queue)).expect("start server");
+        let auth = auth_from_config(&server.mcp_server_config());
+        assert!(queue.lock().expect("lock").bind(scope()));
+        let ask = || send_only(server.addr(), &auth, QUESTION_CALL);
+
+        // The client leaves while the user sees the form.
+        let client = ask();
+        let invocation_id = prepare_next(&queue);
+        let invoke = next_request(&queue);
+        drop(client);
+        assert_cancels(&queue, &invocation_id);
+        reply(&queue, &invoke.request_id, ManagedToolOutcome::Rejected);
+
+        // The client cancels the request, but keeps the connection.
+        let mut client = ask();
+        let invocation_id = prepare_next(&queue);
+        let invoke = next_request(&queue);
+        let (status, _) = raw_http_request(
+            server.addr(),
+            "POST",
+            "/mcp",
+            Some(&auth),
+            br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#,
+        );
+        assert_eq!(status, 202);
+        assert_cancels(&queue, &invocation_id);
+        reply(&queue, &invoke.request_id, ManagedToolOutcome::Rejected);
+        let mut response = String::new();
+        client.read_to_string(&mut response).expect("response");
+        assert!(response.contains("The call was cancelled"), "{response}");
+
+        // The turn ends before the host has prepared the question: the user never sees it.
+        let mut client = ask();
+        let prepare = next_request(&queue);
+        server.end_questions();
+        let mut response = String::new();
+        client.read_to_string(&mut response).expect("response");
+        assert!(response.contains("The turn ended"), "{response}");
+        let ManagedToolOperation::Prepare { invocation_id, .. } = prepare.operation else {
+            panic!("expected Prepare");
+        };
+        reply(
+            &queue,
+            &prepare.request_id,
+            ManagedToolOutcome::Prepared {
+                invocation_id: invocation_id.clone(),
+                preparation_sha256: "a".repeat(64),
+            },
+        );
+        assert_cancels(&queue, &invocation_id);
+        assert_eq!(queue.lock().expect("lock").pending.len(), 0);
+    }
+
+    #[test]
+    fn questions_can_be_cancelled_when_the_queue_is_full() {
+        let mut queue = Queue::with_advertisements(&[question_ad()]);
+        assert!(queue.bind(scope()));
+        let params = json!({ "name": "question", "arguments": {} });
+        for id in 0..MAX_PENDING_REQUESTS {
+            let action = queue.enqueue_tools_call(json!(id), &params);
+            assert!(matches!(action, EnqueueAction::Wait { timeout: None, .. }));
+        }
+        assert!(matches!(
+            queue.enqueue_tools_call(json!("one more"), &params),
+            EnqueueAction::Immediate(_)
+        ));
+        let queue = Mutex::new(queue);
+        let drain = || queue.lock().expect("lock").drain(&scope()).expect("bound");
+        for request in drain() {
+            let ManagedToolOperation::Prepare { invocation_id, .. } = request.operation else {
+                panic!("expected Prepare");
+            };
+            reply(
+                &queue,
+                &request.request_id,
+                ManagedToolOutcome::Prepared {
+                    invocation_id,
+                    preparation_sha256: "a".repeat(64),
+                },
+            );
+        }
+        let invoked = drain();
+        assert_eq!(invoked.len(), MAX_PENDING_REQUESTS);
+        queue.lock().expect("lock").end_questions();
+        // The host never gets more than it has places for.
+        for _ in &invoked {
+            let cancels = drain();
+            assert_eq!(cancels.len(), 1);
+            assert_eq!(drain(), []);
+            reply(
+                &queue,
+                &cancels[0].request_id,
+                ManagedToolOutcome::CancelRequested,
+            );
+        }
+        for request in &invoked {
+            reply(&queue, &request.request_id, ManagedToolOutcome::Rejected);
+        }
+        assert_eq!(queue.lock().expect("lock").pending.len(), 0);
     }
 
     #[test]

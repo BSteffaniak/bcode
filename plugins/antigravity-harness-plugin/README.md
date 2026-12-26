@@ -46,6 +46,9 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
   reached, a diagnostic says so; a subagent needing approval then waits until the turn is
   interrupted. See
   [Antigravity-native subagents](../../docs/managed-external-sessions.md#antigravity-native-subagents).
+* A question to the user (Bcode's `question` tool) waits as long as the turn runs, without the
+  300-second limit of other bridged calls. The form closes when the call ends without an answer:
+  the turn ends or is interrupted, or `agy` cancels the request or closes its connection.
 * Permission modes are matched against the session's advertised `modes.availableModes`.
 * `session/resume` and `session/close` are used only when advertised in `initialize`.
 * Native process loss reports a completeness gap after every frame received before the loss is

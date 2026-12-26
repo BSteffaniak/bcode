@@ -1071,6 +1071,125 @@ fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
     assert_eq!(resume_handshake["tools"][0]["name"], "ocr_extract");
 }
 
+/// The next request the host gets from the tool queue, answered with `outcome`.
+fn next_tool_request(
+    harness: &AntigravityHarness,
+    scope: &ManagedToolQueueScope,
+    outcome: impl FnOnce(&ManagedToolOperation) -> Option<ManagedToolOutcome>,
+) -> ManagedToolOperation {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let request = loop {
+        let drain = ManagedToolQueueRequest::Drain {
+            scope: scope.clone(),
+            wait_millis: 0,
+        };
+        let ManagedToolQueueResponse::Requests { mut requests } =
+            invoke_tool_queue(harness, &drain)
+        else {
+            panic!("expected Requests");
+        };
+        if let Some(request) = requests.pop() {
+            assert!(requests.is_empty());
+            break request;
+        }
+        assert!(Instant::now() < deadline, "no request arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if let Some(outcome) = outcome(&request.operation) {
+        let complete = ManagedToolQueueRequest::Complete {
+            scope: scope.clone(),
+            response: ManagedToolResponse {
+                version: MANAGED_TOOL_BRIDGE_VERSION,
+                request_id: request.request_id,
+                outcome,
+            },
+        };
+        assert_eq!(
+            invoke_tool_queue(harness, &complete),
+            ManagedToolQueueResponse::Completed
+        );
+    }
+    request.operation
+}
+
+#[test]
+fn an_interrupted_turn_cancels_its_question() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let instance = plugin_instance(&launch);
+    let harness = test_harness();
+    let open = HarnessOpenRequest {
+        context: None,
+        open_id: "open-1".into(),
+        session_id: "asking".into(),
+        generation: 1,
+        working_directory: launch.working_directory.to_string_lossy().into_owned(),
+        resume: None,
+        parent_assistance: None,
+        bridged_tools: vec![ManagedToolAdvertisement {
+            canonical_name: "question".into(),
+            wire_name: "question".into(),
+            ..ocr_advertisement()
+        }],
+    };
+    let opened = invoke_harness(
+        &harness,
+        &instance,
+        "open-1",
+        HarnessRequestKind::Open { request: open },
+    );
+    let HarnessServiceResponseKind::Opened { response: session } = opened else {
+        panic!("expected Opened, got {opened:?}");
+    };
+    let scope = ManagedToolQueueScope {
+        session_id: "asking".into(),
+        generation: 1,
+        bridge_id: "bridge-1".into(),
+    };
+    let bind = ManagedToolQueueRequest::Bind {
+        scope: scope.clone(),
+    };
+    assert_eq!(
+        invoke_tool_queue(&harness, &bind),
+        ManagedToolQueueResponse::Bound
+    );
+    let target = HarnessSessionTarget::Confirmed { session };
+    let submit = HarnessRequestKind::Submit {
+        target: target.clone(),
+        submission: HarnessSubmission {
+            session_id: "asking".into(),
+            ..submission("sub-1", "TRIGGER_MCP_CALL:question:{}")
+        },
+    };
+    invoke_harness(&harness, &instance, "sub-1", submit);
+    next_tool_request(&harness, &scope, |operation| match operation {
+        ManagedToolOperation::Prepare { invocation_id, .. } => Some(ManagedToolOutcome::Prepared {
+            invocation_id: invocation_id.clone(),
+            preparation_sha256: "b".repeat(64),
+        }),
+        other => panic!("expected Prepare, got {other:?}"),
+    });
+    let ManagedToolOperation::Invoke { invocation_id, .. } =
+        next_tool_request(&harness, &scope, |_| None)
+    else {
+        panic!("expected Invoke");
+    };
+    let interrupt = HarnessRequestKind::Interrupt {
+        request: HarnessControlRequest {
+            mutation_id: "interrupt-1".into(),
+            target,
+            expected_submission_id: None,
+        },
+    };
+    invoke_harness(&harness, &instance, "interrupt-1", interrupt);
+    assert_eq!(
+        next_tool_request(&harness, &scope, |_| Some(
+            ManagedToolOutcome::CancelRequested
+        )),
+        ManagedToolOperation::Cancel { invocation_id }
+    );
+}
+
 #[test]
 fn empty_bridged_tools_passes_empty_mcp_servers_and_keeps_queue_service_bindable() {
     let tmp = tempfile::tempdir().expect("tempdir");

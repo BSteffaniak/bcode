@@ -650,7 +650,7 @@ impl AcpSession {
         )?;
         self.cancel_pending_permissions();
         // agy stops the whole cascade tree on `session/cancel`, subagents included.
-        self.end_subagent_turn();
+        self.end_turn_interactions();
         Ok(true)
     }
 
@@ -872,7 +872,7 @@ impl AcpSession {
             self.gap_pending = true;
             self.active_turn = None;
             self.withdraw_all_permissions();
-            self.end_subagent_turn();
+            self.end_turn_interactions();
             self.display.clear();
             self.stage_notice_once(
                 "native_queue_overflow",
@@ -887,7 +887,7 @@ impl AcpSession {
             self.gap_pending = true;
             self.active_turn = None;
             self.withdraw_all_permissions();
-            self.end_subagent_turn();
+            self.end_turn_interactions();
             if let Some(flushed) = self.display.flush_active() {
                 self.push_observation(flushed, Vec::new());
             }
@@ -1077,7 +1077,7 @@ impl AcpSession {
         // The prompt is over; answer any leftover permission requests so none stay open
         // natively, and withdraw them from the host.
         self.cancel_pending_permissions();
-        self.end_subagent_turn();
+        self.end_turn_interactions();
 
         if let Some(flushed) = self.display.flush_active() {
             self.push_observation(flushed, Vec::new());
@@ -1179,9 +1179,13 @@ impl AcpSession {
         }
     }
 
-    /// Stop polling for subagents and withdraw their outstanding approvals: the turn that
-    /// launched them ended (completed, cancelled or lost).
-    fn end_subagent_turn(&mut self) {
+    /// The turn ended (completed, cancelled or lost): end the questions it still asks the user
+    /// through the tool bridge, stop polling for the subagents it launched and withdraw their
+    /// outstanding approvals.
+    fn end_turn_interactions(&mut self) {
+        if let Some(bridge) = &self.mcp_bridge {
+            bridge.end_questions();
+        }
         self.subagents.set_active(false);
         self.answered.clear();
         self.bridge_version = None;

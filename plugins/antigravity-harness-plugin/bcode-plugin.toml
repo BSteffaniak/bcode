@@ -53,8 +53,6 @@ covered_tools = [
     "filesystem.multi_edit",
     "web.fetch",
     "web.search",
-    "question",
-    "ask",
 ]
 
 # Native tool rows show their main argument in the transcript.

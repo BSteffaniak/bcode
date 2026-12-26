@@ -238,6 +238,12 @@ async fn assert_complement_and_all_modes(
         !covers_filesystem_read,
         "{plugin_id}: filesystem.read exposure under Complement must match manifest covered_tools"
     );
+    // Antigravity cannot ask the user by itself, so it needs Bcode's tool.
+    assert_eq!(
+        catalog.contains("question"),
+        plugin_id != CLAUDE_PLUGIN_ID,
+        "{plugin_id}: only Claude Code replaces Bcode's question tool with its own"
+    );
 
     // 2. Mode = All: exposes covered tools alongside Bcode-unique tools.
     let mut all_cfg = bcode_config::BcodeConfig::default();
