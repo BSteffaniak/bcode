@@ -11,7 +11,8 @@ The binary is named `brouter`. Run it from the workspace with
 
 - `serve [--config <path>] [-p|--port <port>]`: start the HTTP router.
 - `check-config [--config <path>] [--strict] [--json]`: validate the config.
-  `--strict` fails on warnings.
+  `--strict` fails on warnings. An `api_key_env` that is not set in the
+  environment causes a warning even when the key is in the auth vault.
 - `doctor [--config <path>] [--json]`: validate the config and check that each
   provider's `/models` endpoint is reachable. `--json` skips the reachability
   checks. The checks read API keys from environment variables only, not from the
@@ -35,7 +36,9 @@ The first existing file of these is used: `--config`, `$BROUTER_CONFIG`,
 when `XDG_CONFIG_HOME` is unset), and `./brouter.toml`. A `--config` path that
 does not exist therefore falls through to the next one. If none exists, `serve`
 starts with providers detected from the environment; `check-config`, `doctor`,
-`route`, and `sessions` fail.
+`route`, and `sessions` fail. Providers detected from the environment, for
+example through `OPENAI_API_KEY`, are also added to a config file that does not
+define them, so requests can be routed to them.
 
 ## Credentials
 
@@ -62,7 +65,9 @@ For a provider to use a stored API key, set its `auth_profile`, set
 `--vault`. The environment variable takes precedence over the vault.
 
 To use an `openai-codex` login, set the provider's `kind` to `openai-codex` and
-its `auth_profile` (and `auth_vault_path` if you used `--vault`).
+its `auth_profile` (and `auth_vault_path` if you used `--vault`). Do not name the
+provider `openai`: currently, that ID changes its `kind` to `open-ai-compatible`,
+and the login is not used.
 
 ## Logs and state
 
