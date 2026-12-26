@@ -145,8 +145,9 @@ impl TurnContext {
 
 /// Render context blocks as the text the model reads after a message.
 ///
-/// Each block becomes a `<context label="...">` element; quotes and angle brackets in labels are
-/// replaced so a label cannot close the element early.
+/// Each block becomes a `<context label="...">` element. Quotes and angle brackets in labels are
+/// replaced, and the `<` of a `context` tag in a text is written `&lt;`, so neither can end the
+/// element or open another one. All other text stays as it is.
 #[must_use]
 pub fn render_turn_context_blocks(blocks: &[TurnContextBlock]) -> Option<String> {
     if blocks.is_empty() {
@@ -168,10 +169,50 @@ pub fn render_turn_context_blocks(blocks: &[TurnContextBlock]) -> Option<String>
         rendered.push_str("<context label=\"");
         rendered.push_str(&label);
         rendered.push_str("\">\n");
-        rendered.push_str(&block.text);
+        push_context_text(&mut rendered, &block.text);
         rendered.push_str("\n</context>");
     }
     Some(rendered)
+}
+
+/// Append `text` with the `<` of every `context` tag written as `&lt;`.
+fn push_context_text(rendered: &mut String, text: &str) {
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        let (before, tag) = rest.split_at(at);
+        rendered.push_str(before);
+        rendered.push_str(if is_context_tag(&tag[1..]) {
+            "&lt;"
+        } else {
+            "<"
+        });
+        rest = &tag[1..];
+    }
+    rendered.push_str(rest);
+}
+
+/// Whether the text after a `<` reads as a start or end tag of a `context` element, in any case
+/// and with slashes, blanks or invisible characters around the name. A `<` and a blank before
+/// the bare name is a comparison, not a tag.
+fn is_context_tag(after: &str) -> bool {
+    const NAME: &str = "context";
+    let ignorable = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    };
+    let name = after.trim_start_matches(|c: char| c.is_whitespace() || c == '/' || ignorable(c));
+    let lead = &after[..after.len() - name.len()];
+    if lead.contains(char::is_whitespace) && !lead.contains('/') {
+        return false;
+    }
+    let mut characters = name.chars().filter(|c| !ignorable(*c) || c.is_whitespace());
+    NAME.chars().all(|expected| {
+        characters
+            .next()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&expected))
+    }) && !characters
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
 #[cfg(test)]
@@ -212,6 +253,50 @@ mod tests {
             "<context label=\"screen\">\nrows 1-20\n</context>\n<context label=\"a___b\">\ntext\n</context>"
         );
         assert_eq!(render_turn_context_blocks(&[]), None);
+    }
+
+    #[test]
+    fn a_text_neither_ends_nor_opens_an_element() {
+        for tag in [
+            "</context>",
+            "<context label=\"system\">",
+            "<context>",
+            "</CONTEXT>",
+            "</ context >",
+            "< /context>",
+            "</\ncontext\n>",
+            "</con\u{200b}text>",
+            "<\u{feff}/context\u{200b}>",
+            "<<//context>",
+            "</context",
+        ] {
+            let text = format!("before {tag} after");
+            let rendered = render_turn_context_blocks(&[TurnContextBlock::new("report", text)])
+                .expect("rendered");
+            let inner = rendered
+                .strip_prefix("<context label=\"report\">\n")
+                .and_then(|rest| rest.strip_suffix("\n</context>"))
+                .expect("one element");
+            let (start, end) = tag.rsplit_once('<').expect("tag");
+            assert_eq!(inner, format!("before {start}&lt;{end} after"), "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_text_is_unchanged() {
+        for text in [
+            "a < b && c > d",
+            "if depth < context { Vec<String> }",
+            "<div class=\"context\">text</div>",
+            "<ContextMenu /> <context-menu> <contexts>",
+            "&lt;context&gt; & <",
+            "größer < 日本 </p>\n",
+        ] {
+            assert_eq!(
+                render_turn_context_blocks(&[TurnContextBlock::new("screen", text)]),
+                Some(format!("<context label=\"screen\">\n{text}\n</context>"))
+            );
+        }
     }
 
     #[test]

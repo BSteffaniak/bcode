@@ -703,19 +703,40 @@ pub enum PermissionOwner {
 
 pub use bcode_page_models::PageResourceIssue;
 
-/// Hosts (with ports) of `urls`, in order, without repeats.
+/// Host (with port) a browser connects to for `url`: without user information, and with tabs,
+/// line breaks and backslashes read as browsers read them. Text without a scheme starts with
+/// the host.
+fn url_host(url: &str) -> String {
+    let url: String = url
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let rest = match url.split_once(':') {
+        Some((scheme, rest))
+            if ["http", "https"]
+                .iter()
+                .any(|web| scheme.eq_ignore_ascii_case(web)) =>
+        {
+            rest.trim_start_matches(['/', '\\'])
+        }
+        _ => url.split_once("://").map_or(url.as_str(), |(_, rest)| rest),
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .to_owned()
+}
+
+/// Hosts (with ports, without user information) of `urls`, in order, without repeats.
 #[must_use]
 pub fn url_hosts(urls: &[String]) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
     for url in urls {
-        let host = url
-            .split_once("://")
-            .map_or(url.as_str(), |(_, rest)| rest)
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default();
-        if !host.is_empty() && !hosts.iter().any(|known| known == host) {
-            hosts.push(host.to_owned());
+        let host = url_host(url);
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
         }
     }
     hosts
@@ -5892,6 +5913,37 @@ pub enum SessionEventKind {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_question_names_the_host_a_url_connects_to() {
+        for (url, host) in [
+            ("https://cdn.example/a.js", "cdn.example"),
+            ("https://cdn.example:8443?x=a@b", "cdn.example:8443"),
+            ("https://cdn.example/@scope/a.js", "cdn.example"),
+            ("https://cdn.example@other.test/a.js", "other.test"),
+            ("https://cdn.example:443@other.test:81/", "other.test:81"),
+            ("https://a@b@other.test#@cdn.example", "other.test"),
+            ("https://other.test\\@cdn.example/", "other.test"),
+            ("HTTPS:\\\\cdn.example@other.test", "other.test"),
+            (" https:/\t/cdn.example@\nother.test/", "other.test"),
+            ("https://user@[::1]:80/", "[::1]:80"),
+            ("cdn.example:80/a", "cdn.example:80"),
+        ] {
+            let urls = [url.to_owned()];
+            assert_eq!(super::url_hosts(&urls), [host], "{url:?}");
+            let owner = super::PermissionOwner::Page {
+                page_id: "page".to_owned(),
+                source_digest: String::new(),
+                message_sequence: 1,
+            };
+            assert_eq!(
+                owner.headline(&urls),
+                format!("This page wants to load 1 external resource from {host}")
+            );
+        }
+        let repeated = ["https://a@x.test/1", "https://b@x.test/2", "file:///x"].map(str::to_owned);
+        assert_eq!(super::url_hosts(&repeated), ["x.test"]);
+    }
+
     #[test]
     fn permission_summary_preserves_optional_field_defaults() {
         let session_id = super::SessionId::new();

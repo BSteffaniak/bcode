@@ -308,8 +308,9 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   is omitted from durable JSON when empty, so other turns are stored exactly as before.
 * Durable blocks are stored with the user message (in its admission metadata, not in the message
   text) and read by every later turn: the model reads the message text followed by the blocks,
-  each rendered as `<context label="...">` text. Transcripts and the bridge's view show the text
-  alone.
+  each rendered as `<context label="...">` text. The `<` of a `context` tag inside a block's text
+  is written `&lt;`, so the text stays inside its element; other text is passed on unchanged.
+  Transcripts and the bridge's view show the text alone.
 * Request-only blocks: admission moves them into bounded daemon memory (256 contexts, one hour)
   and records only the handle; durable admission refuses request-only blocks, and an
   application-supplied handle is rejected. Only the turn they were submitted with reads them.
