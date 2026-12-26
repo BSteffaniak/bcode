@@ -46,6 +46,12 @@ fail-on-warnings = [
 ]
 
 [dev-dependencies]
+bcode_bundled_plugins = { workspace = true, features = [
+    "git-ui",
+    "static-bundled-worktree-plugin",
+] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+toml = { workspace = true }
 
 [package.metadata.cargo-machete]
 ignored = [

@@ -20,13 +20,17 @@ const fn cli_examples() -> &'static str {
      ```bash\n\
      bcode tui\n\
      ```\n\n\
-     ### Attach to a recent session\n\n\
+     ### Find a session\n\n\
      ```bash\n\
-     bcode attach --recent\n\
+     bcode session list\n\
+     ```\n\n\
+     ### Follow a session\n\n\
+     ```bash\n\
+     bcode attach <session-id>\n\
      ```\n\n\
      ### Send a prompt from the shell\n\n\
      ```bash\n\
-     bcode send \"Summarize the current repository\"\n\
+     bcode send <session-id> \"Summarize the current repository\"\n\
      ```\n\n\
      ### Select a model profile\n\n\
      ```bash\n\
@@ -42,7 +46,7 @@ const fn cli_examples() -> &'static str {
      ```\n\n\
      ### Cancel active work\n\n\
      ```bash\n\
-     bcode cancel\n\
+     bcode cancel <session-id>\n\
      ```\n"
 }
 
@@ -125,14 +129,19 @@ fn model_config_examples() -> String {
 fn auth_config_examples() -> String {
     String::from(
         "### Auth Profile Examples\n\n\
-         API key auth profile:\n\n\
+         API key auth profile read from the environment, selected for its provider:\n\n\
          ```toml\n\
-         [auth]\n\
-         active_profile = \"openai\"\n\
-\n\
          [auth.profiles.openai]\n\
-         provider_plugin_id = \"bcode.openai-compatible\"\n\
-         api_key_env = \"OPENAI_API_KEY\"\n\
+         backend = \"env\"\n\
+         provider_id = \"openai\"\n\
+         owner_plugin_id = \"bcode.openai-compatible\"\n\
+         scheme = \"api_key\"\n\
+\n\
+         [auth.profiles.openai.map.api_key]\n\
+         env = \"OPENAI_API_KEY\"\n\
+\n\
+         [auth.bindings.openai]\n\
+         profile = \"openai\"\n\
          ```\n\n\
          Auth pool/failover profile set:\n\n\
          ```toml\n\
@@ -147,13 +156,15 @@ fn agent_config_examples() -> String {
     String::from(
         "### Agent Policy Example\n\n\
          ```toml\n\
-         [agent.plan.permissions]\n\
-         read = \"allow\"\n\
-         write = \"ask\"\n\
-         execute = \"deny\"\n\
+         [agent.plan.permission]\n\
+         external_directory = \"ask\"\n\
+         command = { \"cargo clippy *\" = \"allow\" }\n\
 \n\
-         [agent.build.tools.shell]\n\
-         execute = \"ask\"\n\
+         [agent.build.permission]\n\
+         command = { \"cargo *\" = \"allow\", \"git push *\" = \"deny\" }\n\
+\n\
+         [agent.build.tools]\n\
+         \"web.fetch\" = false\n\
          ```\n",
     )
 }
@@ -225,7 +236,8 @@ fn session_import_config_examples() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_config::ConfigDocSchema;
+    use bcode_config::{ConfigDocSchema, FieldDoc, NestedFieldDoc};
+    use toml::Value;
 
     #[test]
     fn cli_reference_uses_real_root_command() {
@@ -325,6 +337,101 @@ mod tests {
         assert!(doc.contains("[worktree.setup]"));
         assert!(doc.contains("[tools.shell.env]"));
         assert!(doc.contains("[session_import.pi]"));
+    }
+
+    /// Add the keys of `value` that `fields` do not document to `unknown`.
+    fn collect_unknown_keys(
+        path: &str,
+        value: &Value,
+        fields: &[FieldDoc],
+        unknown: &mut Vec<String>,
+    ) {
+        let Some(table) = value.as_table() else {
+            return;
+        };
+        // A section that is itself a map has a single field without a name.
+        if let [field] = fields
+            && field.toml_key.is_empty()
+        {
+            collect_unknown_in_field(path, value, field, unknown);
+            return;
+        }
+        for (key, value) in table {
+            let path = format!("{path}.{key}");
+            match fields.iter().find(|field| field.toml_key == key) {
+                Some(field) => collect_unknown_in_field(&path, value, field, unknown),
+                None => unknown.push(path),
+            }
+        }
+    }
+
+    fn collect_unknown_in_field(
+        path: &str,
+        value: &Value,
+        field: &FieldDoc,
+        unknown: &mut Vec<String>,
+    ) {
+        match &field.nested {
+            Some(NestedFieldDoc::Inline { fields, .. }) => {
+                collect_unknown_keys(path, value, fields, unknown);
+            }
+            Some(NestedFieldDoc::Map { value_fields, .. }) => {
+                for (key, value) in value.as_table().into_iter().flatten() {
+                    collect_unknown_keys(&format!("{path}.{key}"), value, value_fields, unknown);
+                }
+            }
+            Some(NestedFieldDoc::List { item_fields, .. }) => {
+                for item in value.as_array().into_iter().flatten() {
+                    collect_unknown_keys(path, item, item_fields, unknown);
+                }
+            }
+            Some(NestedFieldDoc::MapValue { .. } | NestedFieldDoc::ListValue { .. }) | None => {}
+        }
+    }
+
+    fn unknown_config_keys(example: &str) -> Vec<String> {
+        let value: Value = toml::from_str(example).expect("example is TOML");
+        let mut unknown = Vec::new();
+        collect_unknown_keys("", &value, &BcodeConfig::field_docs(), &mut unknown);
+        unknown
+    }
+
+    #[test]
+    fn config_examples_use_only_documented_keys_and_valid_values() {
+        let mut examples = 0;
+        for section in [
+            model_config_examples(),
+            auth_config_examples(),
+            agent_config_examples(),
+            skills_config_examples(),
+            worktree_config_examples(),
+            tools_config_examples(),
+            session_import_config_examples(),
+        ] {
+            for block in section.split("```toml\n").skip(1) {
+                let (example, _) = block.split_once("```").expect("closed code block");
+                assert_eq!(unknown_config_keys(example), [""; 0], "{example}");
+                toml::from_str::<BcodeConfig>(example)
+                    .unwrap_or_else(|error| panic!("{error}\n{example}"));
+                examples += 1;
+            }
+        }
+        assert!(examples >= 9, "only {examples} examples were found");
+    }
+
+    #[test]
+    fn unknown_config_keys_are_found_at_every_depth() {
+        assert_eq!(
+            unknown_config_keys(
+                "[auth]\nactive_profile = \"x\"\n[auth.profiles.x]\napi_key_env = \"X\"\n\
+                 [agent.plan.permissions]\nread = \"allow\"\n"
+            ),
+            [
+                ".agent.plan.permissions",
+                ".auth.active_profile",
+                ".auth.profiles.x.api_key_env"
+            ]
+        );
     }
 
     #[test]

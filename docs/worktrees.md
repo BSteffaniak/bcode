@@ -62,10 +62,10 @@ bcode worktree remove <path>
 
 The command palette includes:
 
-* `Worktree: List`
-* `Worktree: Create for Current Session`
-* `Worktree: Attach Current Session`
-* `Worktree: Remove`
+* `List Worktrees`
+* `Create Session Worktree`
+* `Attach Worktree`
+* `Remove Worktree`
 
 Slash commands are also available:
 
