@@ -424,6 +424,9 @@ fn legacy_state_path() -> PathBuf {
 ///
 /// Acquire after runtime registry and account-settings transactions. Never calls the
 /// permissive `load_state` fallback: damaged or unsupported state fails closed.
+///
+/// While this is held, do not call this module's free functions other than [`load_state`] on the
+/// same thread: they wait for the same lock and can deadlock.
 pub struct AuthPoolStateTransaction {
     _ownership: ObservationOwnership,
     path: PathBuf,

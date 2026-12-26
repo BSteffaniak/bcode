@@ -296,11 +296,12 @@ pub fn try_resolve_provider_request_context(
 ///
 /// This uses canonical credential materialization without inheriting the active
 /// model selection, auth pool, or fallback candidates. It does not refresh tokens
-/// or establish verified remote account identity.
+/// or establish verified remote account identity. Missing or unreadable credentials are not
+/// an error: `auth.credentials` is then incomplete or empty.
 ///
 /// # Errors
-/// Returns a normalized error for blank selection, invalid configuration/runtime
-/// metadata, or failure to materialize the requested profile.
+/// Returns a normalized error for blank selection, unverifiable ownership, a missing
+/// profile, or invalid configuration/runtime metadata.
 pub fn resolve_explicit_profile_context(
     config: &bcode_config::BcodeConfig,
     provider_plugin_id: &str,
@@ -689,7 +690,8 @@ pub fn resolve_provider_request_context_with_subscriptions(
 /// Pool ordering and candidate selection remain canonical. The resolver receives both
 /// configured profiles and profiles derived from runtime subscriptions. No native profile
 /// resolver or subscription discovery is invoked by this function; effects and credential
-/// custody of the supplied resolver remain the caller's responsibility.
+/// custody of the supplied resolver remain the caller's responsibility. External auth bindings
+/// and remembered launch environment selections are not handled.
 #[must_use]
 pub fn resolve_provider_request_context_with_resolver(
     request: ProviderRequestContextResolution<'_>,

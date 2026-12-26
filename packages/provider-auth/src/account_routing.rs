@@ -223,7 +223,8 @@ fn validate_required_route(
 /// environment fallback, pool priming, or candidates outside the explicit list.
 ///
 /// # Errors
-/// Rejects invalid ownership, unavailable credentials, and routes with no eligible account.
+/// Rejects invalid ownership, invalid credentials of a required account, and routes with no
+/// eligible account. Other accounts are accepted without usable credentials.
 pub fn freeze(
     config: &bcode_config::BcodeConfig,
     registry: &bcode_config::RuntimeAuthSubscriptions,

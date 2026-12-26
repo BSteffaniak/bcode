@@ -141,6 +141,9 @@ pub trait AuthDeviceFactorSource: Send + Sync {
     /// Failed or interrupted publication may leave an unused factor; implementations must not
     /// destroy or replace existing factors during provisioning.
     ///
+    /// Custody writes do not call this; they need [`Self::provisioning_identity`] and
+    /// [`Self::provision_attempt`].
+    ///
     /// # Errors
     /// Returns an error for unsupported provisioning, policy, or backend failure.
     fn provision(
