@@ -220,7 +220,7 @@ allow what is fine on such a machine in a file that only machines get:
 # ~/machines/unattended.toml, named by `config` in a profile
 [agent.build.permission]
 external_directory = "allow"
-command = { "*" = "allow", "git push *--force*" = "deny", "git push -f*" = "deny", "git push * -f*" = "deny" }
+command = { "*" = "allow", "git push *--force" = "deny", "git push *--force *" = "deny", "git push -f*" = "deny", "git push * -f*" = "deny" }
 write = { "**" = "allow" }
 edit = { "**" = "allow" }
 ```
