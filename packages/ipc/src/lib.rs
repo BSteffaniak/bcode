@@ -165,7 +165,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// Version 74 adds multiplexed session subscription connections with negotiated budgets.
 /// Version 75 adds newest-first milestone pages.
 /// Version 76 adds plugin service notification subscriptions on multiplexed connections.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 76;
+/// Version 77 adds to session glances who works in the session and what came of it last.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 77;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -4111,7 +4112,7 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 76);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 77);
         assert_ne!(ProtocolVersion(75), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());

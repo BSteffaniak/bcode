@@ -2277,7 +2277,7 @@ fn turn_failure(error: &Value) -> (&'static str, &'static str) {
             "Codex sign-in is missing, expired or revoked; run `codex login` and try again",
         ),
         Some("usageLimitExceeded" | "sessionBudgetExceeded") => (
-            "native_usage_limit",
+            bcode_harness_models::HARNESS_USAGE_LIMIT_DIAGNOSTIC,
             "Codex usage limit reached; native error details withheld",
         ),
         Some("rateLimitExceeded" | "serverOverloaded" | "flexUnavailable") => (
