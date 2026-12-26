@@ -316,6 +316,11 @@ mod system {
             for path in library.include_paths {
                 println!("cargo:include={}", path.display());
             }
+            // The wrapper calls Leptonica itself, and Tesseract names it only as a private
+            // requirement, which a shared link leaves out.
+            if pkg_config::Config::new().probe("lept").is_err() {
+                println!("cargo:rustc-link-lib=leptonica");
+            }
             return;
         }
 
