@@ -39,6 +39,11 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
   reports a gap and disconnected/unknown activity, not a terminal prompt outcome.
 * Approvals use only one-shot (`allow_once` / `reject_once`) options; `*_always` options are
   never selected on the user's behalf.
+* Native subagents' approval requests never arrive over ACP. The plugin reads them from `agy`'s
+  local loopback language server and offers them as ordinary approvals. If that API cannot be
+  reached, a diagnostic says so; a subagent needing approval then waits until the turn is
+  interrupted. See
+  [Antigravity-native subagents](../../docs/managed-external-sessions.md#antigravity-native-subagents).
 * Permission modes are matched against the session's advertised `modes.availableModes`.
 * `session/resume` and `session/close` are used only when advertised in `initialize`.
 * Native process loss reports a completeness gap after every frame received before the loss is
@@ -60,6 +65,11 @@ gemini_dir    = "/home/me/.gemini"
 exact_version = "1.5.15"
 ```
 
+An `instances` entry is optional. If present, all three keys are required, both paths must be
+absolute, and `executable` and `gemini_dir` must match the harness instance. The optional
+top-level `auth_working_directory` (absolute; default: the instance's Gemini directory) is the
+working directory for account inspection, login status checks and `agy models`.
+
 ## Tests
 
 * `cargo test -p bcode_antigravity_harness_plugin` — unit tests and offline fake ACP server
@@ -68,3 +78,7 @@ exact_version = "1.5.15"
   permission is answered), mid-session model/mode switching, process loss mid-turn, output
   ordering at exit, and physical reap recovery.
 * `tests/native_subscription.rs` (`#[ignore]`) — live opt-in turn against installed `agy`.
+  Run with
+  `cargo test -p bcode_antigravity_harness_plugin --test native_subscription -- --ignored --nocapture`;
+  set `BCODE_NATIVE_AGY_EXECUTABLE` to your `agy` path (the default is machine-specific).
+  `BCODE_NATIVE_AGY_GEMINI_DIR` overrides `~/.gemini`.
