@@ -100,6 +100,8 @@ pub fn home(
 }
 
 /// Render the stable, targeted application fragment used by live browser updates.
+///
+/// Its forms target `#bcode-web-shell`, an element that this fragment lacks and [`home`] adds.
 #[must_use]
 pub fn home_content(
     snapshot: &SessionViewSnapshot,
