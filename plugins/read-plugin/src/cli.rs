@@ -17,7 +17,7 @@ struct ReadCli {
     /// Open an alternate-screen pager.
     #[arg(short, long)]
     interactive: bool,
-    /// When to use document colors and text styles.
+    /// When to use document colors and text styles (default: always, or never with `NO_COLOR`).
     #[arg(long, value_enum)]
     color: Option<ColorMode>,
 }
