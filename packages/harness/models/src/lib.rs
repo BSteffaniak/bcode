@@ -139,6 +139,9 @@ pub const MAX_HARNESS_PREVIEW_BYTES: usize = 8 * 1024;
 pub const MAX_HARNESS_APPROVAL_INPUT_BYTES: usize = 256 * 1024;
 /// Maximum transient live updates carried beside one observation page.
 pub const MAX_HARNESS_LIVE_UPDATES: usize = 128;
+/// Code of the diagnostic with which a harness says that a turn failed because its usage limit is
+/// reached. Hosts tell such a turn apart from one that failed for another reason.
+pub const HARNESS_USAGE_LIMIT_DIAGNOSTIC: &str = "native_usage_limit";
 
 /// Secret-safe protocol failure. Never contains raw native payloads or input values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -86,6 +86,48 @@ pub struct SessionGlancePreview {
     pub truncated: bool,
 }
 
+/// How a session's last turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SessionGlanceOutcome {
+    /// It ran to its end.
+    Completed,
+    /// Somebody ended it.
+    Interrupted,
+    /// It ended with an error.
+    Failed {
+        /// What went wrong, bounded, when the session recorded it.
+        reason: Option<String>,
+    },
+    /// The use of its model is limited. It ended for that, or waits to try again.
+    UsageLimit {
+        /// What the provider said, bounded, when it is known.
+        reason: Option<String>,
+        /// When the limit ends, in milliseconds since the Unix epoch, when it is known.
+        until_ms: Option<u64>,
+    },
+    /// No end is recorded. The turn runs, or was cut off.
+    Unfinished,
+}
+
+/// Who works in a session and what came of it last, read from its newest events.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGlanceWork {
+    /// The harness instance that does the work. Absent for Bcode's own agent.
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// When the session last recorded work, in milliseconds since the Unix epoch. Clients that
+    /// come and go, titles and diagnostics do not count.
+    #[serde(default)]
+    pub last_activity_ms: Option<u64>,
+    /// The beginning of what the agent said last, at most [`MAX_SESSION_GLANCE_PREVIEW_BYTES`].
+    #[serde(default)]
+    pub last_text: Option<String>,
+    /// How the last turn ended. Absent when there was none, or when it is not known.
+    #[serde(default)]
+    pub outcome: Option<SessionGlanceOutcome>,
+}
+
 /// Derived per-session state read by the session owner for a glance.
 ///
 /// This is a projection read, not canonical state, and carries its own degradation reasons.
@@ -99,6 +141,9 @@ pub struct SessionGlanceProjection {
     pub usage: Option<SessionGlanceUsage>,
     /// Latest message preview, when the transcript projection is current and has one.
     pub preview: Option<SessionGlancePreview>,
+    /// Who works in the session and what came of it last.
+    #[serde(default)]
+    pub work: SessionGlanceWork,
     /// Reasons that individual fields are unavailable or stale.
     pub issues: Vec<String>,
 }
@@ -148,6 +193,9 @@ pub struct SessionGlance {
     pub children: SessionGlanceChildren,
     /// Pending permission and user-input requests observed for this session.
     pub pending_interactions: u32,
+    /// Who works in the session and what came of it last.
+    #[serde(default)]
+    pub work: SessionGlanceWork,
     /// `Complete` when every field was read from current state; otherwise `Degraded`.
     pub coverage: SessionActivityCoverage,
     /// Reasons for degraded coverage.
