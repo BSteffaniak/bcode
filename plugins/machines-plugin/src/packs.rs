@@ -33,7 +33,8 @@ struct Index {
     version: u32,
     /// By what a machine needs to be like, as machines describe themselves.
     systems: BTreeMap<String, Pack>,
-    /// Parts whose upload began and may not have ended.
+    /// Parts that no pack holds: those whose upload began and may not have ended, and those of
+    /// replaced packs that are still to be deleted.
     #[serde(default)]
     unfinished: Vec<Parts>,
 }
@@ -71,7 +72,8 @@ struct Later {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Parts {
     id: String,
-    /// The last one completes the others, but for those that come later.
+    /// With those that come later. The last of those needed first completes them, and the last of
+    /// all completes the later ones.
     count: usize,
 }
 
@@ -423,8 +425,8 @@ part() {
 }
 "#;
 
-/// Pack and send each part to its link, which are the lines of standard input. Answer with their
-/// size, without and with those after the first ones.
+/// Pack and send each part to its link, which are the lines of standard input. Answer with the size
+/// of the first ones and that of those after them.
 fn upload_script(first: usize) -> String {
     format!(
         r#"set -euo pipefail

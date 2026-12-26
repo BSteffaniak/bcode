@@ -43,7 +43,7 @@ fn file(provider: &str, id: &str) -> PathBuf {
     directory().join(format!("{}-{id}.json", safe(provider)))
 }
 
-/// The machine's record, or nothing when another computer set it up.
+/// The machine's record, or nothing when there is none to read, as when another computer set it up.
 pub fn load(provider: &str, machine: &Machine) -> Option<Record> {
     let text = std::fs::read(file(provider, &machine.id)).ok()?;
     serde_json::from_slice(&text).ok()

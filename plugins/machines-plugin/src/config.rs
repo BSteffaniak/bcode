@@ -57,7 +57,7 @@ pub struct MachinesConfig {
     pub claude: Option<ClaudeSignIn>,
     /// Other credentials, by name.
     pub credentials: BTreeMap<String, CredentialConfig>,
-    /// Local script to run on each new machine, last.
+    /// Local script to run on each new machine, after the rest of its setup and before its layers.
     pub setup: Option<PathBuf>,
     /// Gives each new machine its own access to the owner's auth broker.
     pub broker: Option<BrokerConfig>,
@@ -126,7 +126,7 @@ pub struct CredentialSource {
     pub file: Option<PathBuf>,
 }
 
-/// Where a credential goes: at least one of these.
+/// Where a credential goes: at least one of `env`, `file` and `git`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CredentialTarget {
@@ -200,7 +200,7 @@ pub struct Settings {
     usual_profile: Option<String>,
     /// What profiles are made of, by name.
     pub layers: BTreeMap<String, LayerConfig>,
-    /// Where prepared machines are kept. Needed only when several stores are ready.
+    /// Where prepared machines and saved work are kept. Needed only when several stores are ready.
     pub store: Option<String>,
 }
 

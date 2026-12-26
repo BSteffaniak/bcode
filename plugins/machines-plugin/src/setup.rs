@@ -199,7 +199,8 @@ pub async fn prepare(
     Ok(())
 }
 
-/// Take every sign-in off the machine, so that it can be copied.
+/// Take the sign-ins that setup gave the machine off it, so that it can be copied. Copied
+/// configuration and files stay, with any keys written in them.
 pub async fn sign_out(
     provider: &Provider<'_>,
     machine: &Machine,

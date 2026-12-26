@@ -157,7 +157,8 @@ pub async fn sign_in() -> Result<(), String> {
     Ok(())
 }
 
-/// Forget the saved sign-in. Machines keep it until they are set up again or deleted.
+/// Forget the saved sign-in. Machines keep it until what they get is sent to them again, or they
+/// are deleted.
 pub fn forget() -> Result<(), String> {
     match std::fs::remove_file(file()) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),

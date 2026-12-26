@@ -17,7 +17,8 @@ checkouts | while IFS= read -r at; do
 done"#
 );
 
-/// What would be lost with the machine, one line for each checkout. Empty when nothing would.
+/// The work in checkouts that would be lost with the machine, one line for each checkout that has
+/// some. Empty when none has.
 pub async fn on(provider: &Provider<'_>, machine: &Machine) -> Result<String, String> {
     let command = setup::login(LOOK);
     let answer = setup::remote(provider, machine, &command, &[]);

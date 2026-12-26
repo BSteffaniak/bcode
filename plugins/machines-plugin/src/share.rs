@@ -1,7 +1,7 @@
 //! What a machine gets from this computer: Bcode's configuration, who commits, and credentials.
 //!
-//! All of it is kept apart on the machine, in `~/.config/bcode/machine`, so that sending again
-//! replaces it and nothing stays behind on a machine that should no longer have it.
+//! The machine keeps its credentials and notes of what it got in `~/.config/bcode/machine`, so that
+//! sending again replaces them and nothing stays behind on a machine that should no longer have it.
 use crate::{
     config::{self, CredentialConfig, MachinesConfig},
     github::{self, Github},
@@ -313,7 +313,8 @@ impl Share {
     }
 }
 
-/// Take away everything the machine got, so that it can be copied.
+/// Take away the credentials and Git settings the machine got, so that it can be copied. Bcode's
+/// configuration and other copied files stay.
 pub async fn remove(provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
     let script = Share::default().script()?;
     remote(provider, machine, &login("sh -s"), script.as_bytes())

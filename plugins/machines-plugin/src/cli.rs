@@ -117,6 +117,9 @@ enum Operation {
     /// Add layers from the configuration to a machine. Those it already has are skipped.
     Apply(Apply),
     /// Make or renew a machine for others to copy: add its layers, sign it out and stop it.
+    ///
+    /// With a store, what layers keep is also packed. A machine that is gone once it is off is
+    /// deleted instead of stopped.
     Prepare(Prepare),
     /// Save a token for your Claude subscription, which new machines then sign in with.
     ///
@@ -130,7 +133,7 @@ enum Operation {
     ///
     /// Signs in with your browser, or reads a token from standard input when it is piped in.
     GithubLogin {
-        /// Delete the saved sign-in. Machines that have it keep it.
+        /// Delete the saved sign-in. Machines keep it until your settings are sent to them again.
         #[arg(long)]
         forget: bool,
     },
@@ -186,7 +189,7 @@ struct Prepare {
     /// Provider to create it with.
     #[arg(long)]
     provider: Option<String>,
-    /// Hours it may take before the machine stops by itself [default: 2].
+    /// Hours it may take before the machine stops by itself [default: as configured, else 2].
     #[arg(long)]
     hours: Option<f64>,
 }
@@ -215,10 +218,11 @@ pub(crate) struct Create {
     /// The provider's name for what it is part of, such as the repository whose runners to use.
     #[arg(long)]
     pub project: Option<String>,
-    /// Hours until it stops by itself [default: 2].
+    /// Hours until it stops by itself [default: as configured, else 2].
     #[arg(long)]
     pub hours: Option<f64>,
-    /// What Claude Code signs in with there [default: a saved token, else the broker].
+    /// What Claude Code signs in with there [default: as configured, else a saved token, else the
+    /// broker].
     #[arg(long, value_name = "SIGN_IN", conflicts_with = "no_setup")]
     pub claude: Option<ClaudeSignIn>,
     /// Leave the machine as the provider made it.
@@ -245,7 +249,7 @@ pub(crate) struct Continue {
     /// The provider's name for what it is part of.
     #[arg(long)]
     pub project: Option<String>,
-    /// Hours until it stops by itself [default: 2].
+    /// Hours until it stops by itself [default: as before, else as configured, else 2].
     #[arg(long)]
     pub hours: Option<f64>,
 }
