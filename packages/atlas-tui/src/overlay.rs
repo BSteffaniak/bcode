@@ -89,7 +89,7 @@ pub enum Setting {
     Grouping,
     /// Child placement policy.
     Placement,
-    /// Show sessions without observed work.
+    /// Show sessions observed to be idle.
     ShowIdle,
     /// Show only failed sessions.
     OnlyFailed,

@@ -395,7 +395,7 @@ async fn run_dispatch(
 }
 
 impl ClientHost {
-    /// A host running work for `client` on `tasks`.
+    /// A host running work for the client of `source` on `tasks`.
     #[must_use]
     pub fn new(
         tasks: tokio::runtime::Handle,

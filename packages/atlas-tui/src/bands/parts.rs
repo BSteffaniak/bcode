@@ -161,8 +161,9 @@ impl Component for Rows<'_> {
 
 /// The tail of a list: children laid out from the last upward until the rows run out.
 ///
-/// The kept children are stacked top to bottom. A child that does not fit whole is left out, except the last,
-/// which is kept and clipped to the area so a tall final item still shows its beginning.
+/// The kept children are stacked top to bottom. Each is offered the rows left, so the topmost
+/// may be cut short. One that comes out taller than that is left out, except the last, which is
+/// clipped to the area so a tall final item still shows its beginning.
 pub struct TailRows<'a> {
     id: &'static str,
     children: Vec<(Option<LayoutId>, Element<'a>)>,

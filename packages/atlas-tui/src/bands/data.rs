@@ -277,8 +277,8 @@ impl<'a> SessionData<'a> {
 /// How the rich adapter of a plugin node's kind answered, when the kind declares one.
 #[derive(Debug, Clone, Copy)]
 pub enum AdapterVisual<'a> {
-    /// The kind declares no visual, no adapter is installed, or no render has been requested:
-    /// the generic presentation.
+    /// The kind declares no visual or names no adapter, or no render has been requested: the
+    /// generic presentation.
     Unavailable,
     /// The adapter's answer is on its way: the generic presentation meanwhile.
     Pending,
