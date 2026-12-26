@@ -36,11 +36,12 @@ brouter_telemetry_models = { workspace = true }
 clap = { workspace = true, features = ["derive", "help", "std", "usage"] }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+rpassword = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
 sshenv_vault = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true, features = [
@@ -51,6 +52,10 @@ tracing-subscriber = { workspace = true, features = [
     "std",
 ] }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+bmux_pty = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 default = []

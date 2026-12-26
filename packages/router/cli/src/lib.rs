@@ -6,11 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
-use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,8 +43,6 @@ use sha2::{Digest as _, Sha256};
 use tracing::{debug, info, warn as tracing_warn};
 use zeroize::Zeroizing;
 
-static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
-
 /// Runs the brouter command-line interface.
 ///
 /// Arguments are read from the process command line. For `--help`, `--version`,
@@ -53,7 +50,8 @@ static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLo
 /// returning.
 ///
 /// This also tries to install a global `tracing` subscriber, which by default appends
-/// to a log file.
+/// to a log file. All log lines are written when this returns; `serve` returns on
+/// SIGINT and, on Unix, SIGTERM.
 ///
 /// # Errors
 ///
@@ -75,8 +73,9 @@ static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLo
 /// Panics if printing to standard output or standard error fails, or if a
 /// command that needs a Tokio runtime is run outside one.
 pub async fn run_cli() -> Result<()> {
-    init_tracing();
     let cli = Cli::parse();
+    // Writes the remaining log lines when dropped.
+    let _log_guard = init_tracing();
     match cli.command {
         Command::Serve { config, port } => serve(config.as_deref(), port).await,
         Command::CheckConfig {
@@ -114,7 +113,8 @@ pub async fn run_cli() -> Result<()> {
     }
 }
 
-fn init_tracing() {
+/// Installs the subscriber and returns the guard of the log file, if there is one.
+fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let json = std::env::var("BROUTER_LOG_FORMAT").is_ok_and(|value| value == "json");
@@ -128,7 +128,6 @@ fn init_tracing() {
             .open(&path)
         {
             let (writer, guard) = tracing_appender::non_blocking(file);
-            let _ = LOG_GUARD.set(guard);
             if json {
                 let _ = tracing_subscriber::fmt()
                     .json()
@@ -141,7 +140,7 @@ fn init_tracing() {
                     .with_env_filter(filter)
                     .try_init();
             }
-            return;
+            return Some(guard);
         }
     }
     if json {
@@ -152,6 +151,7 @@ fn init_tracing() {
     } else {
         let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     }
+    None
 }
 
 fn log_file_path() -> Option<PathBuf> {
@@ -197,8 +197,29 @@ async fn serve(config: Option<&Path>, port_override: Option<u16>) -> Result<()> 
     if let Some(port) = port_override {
         config.server.port = port;
     }
-    brouter_server::serve(config).await?;
+    tokio::select! {
+        result = brouter_server::serve(config) => result?,
+        signal = shutdown_signal() => tracing::info!(signal = signal?, "stopping brouter server"),
+    }
     Ok(())
+}
+
+/// Waits until the process is asked to stop, and returns the name of the signal.
+#[cfg(unix)]
+async fn shutdown_signal() -> std::io::Result<&'static str> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map(|()| "SIGINT"),
+        _ = terminate.recv() => Ok("SIGTERM"),
+    }
+}
+
+/// Waits until the process is asked to stop, and returns the name of the signal.
+#[cfg(not(unix))]
+async fn shutdown_signal() -> std::io::Result<&'static str> {
+    tokio::signal::ctrl_c().await.map(|()| "Ctrl-C")
 }
 
 fn check_config(config: &BrouterConfig, strict: bool, json_output: bool) -> Result<()> {
@@ -820,12 +841,16 @@ fn resolve_api_key(provided: Option<String>, env_var: &str, name: &str) -> Resul
         println!("Read {name} API key from {env_var} environment variable.");
         return Ok(key);
     }
-    print!(
-        "Enter your {name} API key (or paste the full https://api.openai.com/dashboard/API/... URL): "
-    );
-    std::io::stdout().flush()?;
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
+    let prompt = format!("Enter your {name} API key: ");
+    let input = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt)?
+    } else {
+        print!("{prompt}");
+        std::io::stdout().flush()?;
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        input
+    };
     let key = input.trim().to_string();
     if key.is_empty() {
         bail!("No API key provided");
