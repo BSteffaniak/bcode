@@ -4,6 +4,8 @@ Vox is a standalone local-first Rust dictation library and utility. It does not 
 
 ## Build
 
+On Linux, `linux-desktop` needs CMake and a C/C++ compiler for local inference, plus `pkg-config` and the ALSA development headers for audio capture.
+
 ```sh
 cargo build -p bcode_vox --features linux-desktop
 cargo install --path packages/vox --features linux-desktop --bin vox
@@ -32,15 +34,17 @@ vox status --json
 
 Use `vox --help` for the exact installed command syntax and `vox model list` for model IDs. Model installation is explicit and verifies a catalogued SHA-256 before publication. Downloaded model weights have their own licenses, separate from Vox and the inference library. Nothing uploads to a cloud service unless cloud recognition is explicitly selected.
 
-See `examples/config.toml` and `examples/hyprland.conf`. Start the service inside the graphical session with its Wayland, DBus, and audio environment. Do not run it as root. A service started over SSH normally lacks the required local desktop environment.
+See `examples/config.toml` and `examples/hyprland.conf`; `vox shortcuts hyprland` and `vox shortcuts sway` print compositor bindings. `examples/vox.service` is a systemd user unit; set its binary path before use. `vox transcribe input.wav` prints a WAV file's transcript to stdout without a running service. The default microphone is used unless `audio_device` names another. Start the service inside the graphical session with its Wayland, DBus, and audio environment. Do not run it as root. A service started over SSH normally lacks the required local desktop environment.
 
 Stopping `serve` with Ctrl-C or a signal leaves its socket behind, and the next `serve` fails until you remove it. After confirming no service is running, delete `$XDG_RUNTIME_DIR/vox/control-v1.sock`.
+
+If `serve` cannot initialize the model, audio or delivery, it keeps running and `vox status` reports `failed`. Fix the configuration, then restart it, removing the socket as above.
 
 A Vulkan build still uses the CPU unless the config sets `compute = "vulkan"` (or `"auto"`). Cloud recognition requires `backend = "cloud"`, `cloud_url` (the API base, such as `https://host/v1`), `cloud_model`, and an API key in the environment variable named by `cloud_key_env` (default `VOX_API_KEY`).
 
 ## Delivery policy
 
-Typing targets whichever field is focused when recognition finishes. It never silently switches to clipboard delivery. Wayland support requires a compositor exposing virtual-keyboard-v1; GNOME/KDE coverage must not be assumed. Clipboard mode is an explicit alternative and changes clipboard contents; clipboard managers may retain them. It needs the `clipboard` Cargo feature, which `linux-desktop` does not include (build with `--features linux-desktop,clipboard`), plus `delivery = "clipboard"`, a Wayland session, and a compositor exposing ext-data-control-v1.
+Typing targets whichever field is focused when recognition finishes. It never silently switches to clipboard delivery. Wayland support requires a compositor exposing virtual-keyboard-v1; GNOME/KDE coverage must not be assumed. X11 typing can only produce characters that have an unmodified key in the current keymap, so text containing capitals or shifted punctuation such as `?` is normally rejected without typing anything. Clipboard mode is an explicit alternative that changes clipboard contents and pastes with Ctrl+V; clipboard managers may retain them. It needs the `clipboard` Cargo feature, which `linux-desktop` does not include (build with `--features linux-desktop,clipboard`), plus `delivery = "clipboard"`, a Wayland session, and a compositor exposing ext-data-control-v1.
 
 No focus restoration or automatic Enter/submit. External typing defaults to single-line text. Bracketed paste is not a global desktop API: Bcode and cooperating terminal hosts should use semantic insertion instead. A failed delivery may have partially typed text and is never automatically replayed.
 
