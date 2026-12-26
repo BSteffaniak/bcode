@@ -175,11 +175,13 @@ HarnessRequestKind::control_mutation_id(&self) -> Option<&str>   // interrupt/cl
 
 ## 6. Storage schema and writer fences
 
-* `bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION = 58`.
-* `bcode_session_models::CURRENT_SESSION_STORAGE_WRITER_EPOCH = 26`.
+The current versions are `CURRENT_SESSION_EVENT_SCHEMA_VERSION` and
+`CURRENT_SESSION_STORAGE_WRITER_EPOCH` in `packages/session/models/src/lib.rs`. The numbers below
+are the first versions that may carry each kind of record; later versions keep accepting them.
+
 * `bcode_session_models::external_harness`:
   * `SELECTED_OPEN_EVENT_SCHEMA_VERSION = 57`, `SELECTED_OPEN_STORAGE_WRITER_EPOCH = 25` are
-    now **minimums** (selected-open checks accept `>= 57` / `>= 25` everywhere, including
+    **minimums** (selected-open checks accept `>= 57` / `>= 25` everywhere, including
     `require_selected_storage_contract`, `harness_prepare`, `verify_operation_writer`, spawn
     storage validation and migration normalization).
   * `NATIVE_PARITY_EVENT_SCHEMA_VERSION = 58`, `NATIVE_PARITY_STORAGE_WRITER_EPOCH = 26`.
@@ -202,9 +204,8 @@ HarnessRequestKind::control_mutation_id(&self) -> Option<&str>   // interrupt/cl
 Migration (`packages/session-migration`):
 
 * Writer 25 / schema 57 is released history: added to `RELEASED_HISTORICAL_WRITER_EPOCHS`,
-  `RELEASED_HISTORICAL_EVENT_SCHEMAS`, `RELEASED_WRITER_SCHEMA_COMBINATIONS`;
-  `LATEST_HISTORICAL_EVENT_SCHEMA = 57`.
-* New identity edge `session-writer-epoch-25-to-26` in `MIGRATION_STEPS` (payloads preserved;
+  `RELEASED_HISTORICAL_EVENT_SCHEMAS`, `RELEASED_WRITER_SCHEMA_COMBINATIONS`.
+* Identity edge `session-writer-epoch-25-to-26` in `MIGRATION_STEPS` (payloads preserved;
   schema 57 rows are representation-compatible and normalize to 58).
 * Historical fences: schema ≤ 57 rejects `reasoning`/`tool_result`/`usage` observations, any
   `segment_id`/`input_json`/`tool_name`/`input_preview` detail, and `configure` requests.

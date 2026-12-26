@@ -30,11 +30,11 @@ payloads and advances only the event schema (57 to 58) and writer contract.
 Schema 58 / writer 26 fences managed native-parity records: reasoning, native tool-result and
 native usage observations, text segment and tool input display metadata, interaction tool
 metadata, and configuration requests. Historical inputs at schema 57 or earlier that carry any
-of these are rejected rather than guessed. Recovery records remain unpublished at schema 58.
+of these are rejected rather than guessed. Recovery records are published behind the same fence.
 
 ## Writer-26 native usage projection catch-up
 
-Writer 26 shares current event schema 58 and persisted native harness usage observations without
+Writer 26 shares event schema 58 with writer 27 and persisted native harness usage observations without
 folding them into the session usage projection. Writer 27 makes that projection required, so the
 explicit `session-writer-epoch-26-to-27` edge preserves canonical payloads and rebuilds every
 current projection; native usage then joins the usage totals. Like writers 20 through 22 (which
@@ -78,7 +78,7 @@ approval decisions or an approval reason are rejected rather than guessed.
 
 ## Writer-30 feature-era transition
 
-Writer 30 shares current event schema 61. Writer 31 starts the feature era: it adds the
+Writer 30 shares event schema 61 with writer 31. Writer 31 starts the feature era: it adds the
 `session_storage_features` table and the `__bcode_session_schema_steps` ledger, and is the last writer epoch. The explicit
 `session-writer-epoch-30-to-31` edge preserves canonical payloads and rebuilds every current
 projection. Like writer 26, writer 30 has no separate schema fixture: every lifecycle-matrix fixture
