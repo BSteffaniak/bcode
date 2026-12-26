@@ -142,6 +142,7 @@ fn may_work_later(error: &CliError) -> bool {
                     "managed_session_deadline"
                         | "managed_session_unavailable"
                         | "managed_session_uncertain"
+                        | bcode_client::DAEMON_ANSWERS_REQUEST
                 ),
                 error => {
                     error.is_daemon_unavailable()
@@ -1055,6 +1056,7 @@ mod tests {
             }))
         };
         assert!(code("managed_session_unavailable"));
+        assert!(code(bcode_client::DAEMON_ANSWERS_REQUEST));
         assert!(!code("incompatible_config"));
     }
 

@@ -2620,6 +2620,7 @@ pub mod client_tools;
 pub mod lifecycle;
 mod presence;
 mod replacement;
+pub use replacement::DAEMON_ANSWERS_REQUEST;
 mod request_lanes;
 pub mod session_feed;
 
