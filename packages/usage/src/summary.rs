@@ -18,8 +18,11 @@ pub struct UsageSummaryAccumulator {
 
 impl UsageSummaryAccumulator {
     /// Accept the next page from the same query and index revision.
+    /// `after` is the cursor the page was requested with: `None` first, then the preceding page's
+    /// `next_after`.
     /// # Errors
-    /// Rejects duplicates, nonadvancing cursors, changed revisions, overflow, and oversized summaries.
+    /// Rejects duplicates, out-of-order or post-completion pages, unsupported versions,
+    /// nonadvancing cursors, changed revisions, overflow, and oversized pages or summaries.
     /// Failures do not modify previously accepted totals.
     pub fn accept(&mut self, after: Option<u64>, page: &UsageReport) -> Result<(), String> {
         if self.finished
@@ -69,7 +72,7 @@ impl UsageSummaryAccumulator {
 
     /// Finish only after end-of-source. Completeness applies to indexed snapshots, not provider invoices.
     /// # Errors
-    /// Rejects unfinished or empty traversals.
+    /// Rejects unfinished traversals, including those with no accepted page.
     pub fn finish(self) -> Result<UsageReport, String> {
         if !self.finished {
             return Err("usage summary traversal is incomplete".into());

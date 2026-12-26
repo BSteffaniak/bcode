@@ -34,7 +34,8 @@ fn add(target: &mut u64, value: u64) -> Result<(), String> {
 
 /// Add one accepted contribution, preserving unknown pricing and token coverage.
 /// # Errors
-/// Rejects malformed valuations or arithmetic overflow without modifying the original totals.
+/// Rejects usage that fails validation (inconsistent request identity or cost components) and
+/// arithmetic overflow, without modifying the original totals.
 pub fn contribute(totals: &mut UsageTotals, usage: &SessionTokenUsage) -> Result<(), String> {
     usage.validate()?;
     let mut next = totals.clone();
@@ -75,6 +76,7 @@ pub fn contribute(totals: &mut UsageTotals, usage: &SessionTokenUsage) -> Result
 }
 
 /// Build one bounded report page. Totals explicitly describe the supplied page, not unseen history.
+/// Rows that do not match the query's range, session, model, or provider filters are dropped.
 /// # Errors
 /// Rejects invalid queries, oversized input pages, malformed accounting, or overflow.
 pub fn report_page(

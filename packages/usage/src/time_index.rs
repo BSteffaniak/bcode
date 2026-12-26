@@ -14,7 +14,7 @@ fn cover(mut from: u64, to: u64) -> Vec<(u32, u64)> {
     nodes
 }
 
-/// Add one contribution to ancestors in a session/model-owned tree inside the caller transaction.
+/// Add one contribution to ancestors in a session/generation-owned tree inside the caller transaction.
 pub async fn add(
     db: &dyn Database,
     tree: &str,

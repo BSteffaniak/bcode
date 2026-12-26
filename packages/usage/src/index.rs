@@ -108,9 +108,11 @@ pub enum CollectionProgress {
 }
 
 impl UsageIndex {
-    /// Prepare a known reporting schema upgrade during explicit collection only.
+    /// Create missing reporting storage, or upgrade a known older schema, during explicit
+    /// collection only.
     /// # Errors
-    /// Rejects unknown versions or unverifiable exclusive access; preserves existing data.
+    /// Rejects unknown versions, unsafe or noncanonical paths, unverifiable exclusive access,
+    /// failed upgrades, and unavailable storage; preserves existing data.
     pub async fn prepare_collection(&self) -> Result<(), String> {
         let (_lock, _db) = self.open(true).await?;
         Ok(())
@@ -118,7 +120,8 @@ impl UsageIndex {
 
     /// Inspect one source checkpoint without creating storage or reading request contributions.
     /// # Errors
-    /// Rejects corrupt checkpoints or incompatible storage; a missing index is reported separately.
+    /// Rejects corrupt checkpoints and unsafe, locked, incompatible, or unavailable storage; a
+    /// missing index is reported separately.
     pub async fn collection_progress(
         &self,
         session_id: SessionId,
@@ -267,8 +270,12 @@ impl UsageIndex {
 
     /// Stage one bounded complete-range source page and atomically publish at end-of-source.
     /// Incomplete staging survives restart. Concurrent conflicting collectors fail closed.
+    /// `after` is the cursor this page was requested with; `None` starts or restarts collection.
+    /// Returns `true` once the collection is published, `false` while more pages are needed.
     /// # Errors
-    /// Rejects invalid pages, changed generations, duplicate contributions, or incompatible storage.
+    /// Rejects invalid pages, changed generations or cursors, restarting an active collection of
+    /// the same generation, duplicate contributions, overflow, and incompatible or unavailable
+    /// storage.
     pub async fn collect(
         &self,
         session_id: SessionId,
@@ -377,7 +384,8 @@ impl UsageIndex {
 
     /// Read exact whole-range totals for one completely published session snapshot.
     /// # Errors
-    /// Rejects missing, collecting, incompatible, or corrupt state. Source freshness is not implied.
+    /// Rejects invalid ranges, overflow, and missing, collecting, incompatible, unavailable, or
+    /// corrupt state. Source freshness is not implied.
     pub async fn session_range_totals(
         &self,
         session_id: SessionId,
@@ -404,9 +412,11 @@ impl UsageIndex {
         .await
     }
 
-    /// Read a bounded generation-fenced report page without initializing missing storage.
+    /// Read a bounded revision-fenced report page without initializing missing storage.
+    /// Filters apply after paging, so a page can have few or no matching rows and still continue.
     /// # Errors
-    /// Rejects invalid queries, incompatible storage, corrupt contributions, and changed revisions.
+    /// Rejects invalid queries, missing, incompatible, or unavailable storage, corrupt
+    /// contributions, changed revisions, and overflow.
     pub async fn query(&self, query: &UsageQuery) -> Result<UsageReport, String> {
         query.validate()?;
         let (_lock, db) = self.open(false).await?;
