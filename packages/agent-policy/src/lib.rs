@@ -147,7 +147,9 @@ pub fn agent_config(config: &AgentPermissionConfig, agent_id: &str) -> AgentConf
         })
 }
 
-/// Compute exact model-callable tool IDs visible for this agent.
+/// Return the tool IDs that [`AgentConfig::tools`] explicitly enables.
+///
+/// Tools without an entry are not listed.
 #[must_use]
 pub fn active_tools_for(config: &AgentConfig) -> Vec<String> {
     config
@@ -158,6 +160,14 @@ pub fn active_tools_for(config: &AgentConfig) -> Vec<String> {
 }
 
 /// Evaluate a Bcode tool call against an agent policy.
+///
+/// `cwd` must be absolute for the external directory rule to work; see [`is_external_path`].
+///
+/// A [`ToolPolicyOperation::Compound`] that is empty, nested, or longer than 32 operations is
+/// denied. So is a [`ToolPolicyOperation::Process`] whose executable file name is not made of
+/// ASCII letters, digits, `.`, `_` and `-`, that has more than 256 arguments or an argument
+/// that exceeds 16 KiB or contains NUL, or that names more than 24 read paths, write paths and
+/// URLs in total.
 ///
 /// When an operation made only of web reads is asked about, the response lists its URLs and
 /// proposes remembering the approval as `web` rules: for exactly those URLs or, when each has
@@ -1324,6 +1334,8 @@ pub fn candidate_paths(request: &EvaluateToolCallRequest) -> Vec<String> {
 ///
 /// Resolution is lexical: `.` and `..` are folded without consulting the filesystem, so
 /// symlinks are not followed.
+///
+/// `cwd` must be absolute, or the result can be wrong: with `.`, every path counts as inside.
 #[must_use]
 pub fn is_external_path(path: &str, cwd: &Path) -> bool {
     let resolved_cwd = absolutize(cwd, Path::new("."));
