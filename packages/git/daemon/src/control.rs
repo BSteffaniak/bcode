@@ -16,7 +16,8 @@ const GRACE: Duration = Duration::from_secs(3);
 pub struct Found {
     /// Its socket.
     pub socket: PathBuf,
-    /// The process serving it; `None` when nothing answers there (a stale socket).
+    /// The process serving it; `None` when no daemon welcomes us there: nothing listens (a
+    /// stale socket), or what does refuses our protocol, answers otherwise or not in time.
     pub pid: Option<u32>,
 }
 
@@ -28,7 +29,7 @@ pub enum Outcome {
     /// It did not exit when asked (it predates being asked, or is stuck) and was terminated
     /// by signal.
     Terminated,
-    /// Nothing answered; the leftover socket was removed.
+    /// No daemon had welcomed us there (see [`Found::pid`]); the socket file was removed.
     Stale,
     /// It could not be stopped.
     Failed(String),
@@ -97,6 +98,9 @@ pub fn stop_all(state_dir: &Path) -> Vec<(Found, Outcome)> {
 
 /// Stop one daemon: ask it, then (when it does not exit) terminate it by signal, and remove
 /// a socket it leaves behind. Its clients carry on serving themselves.
+///
+/// A daemon served by this process is never signalled: it is only asked, and counts as
+/// stopped once it agrees. Without a [`Found::pid`], only the socket file is removed.
 #[must_use]
 pub fn stop(found: &Found) -> Outcome {
     let Some(pid) = found.pid else {

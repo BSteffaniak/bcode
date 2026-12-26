@@ -62,7 +62,8 @@ impl ClientOptions {
 /// Failure to be served by the daemon. The caller serves itself instead.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
-    /// No daemon answers and none could be started.
+    /// No usable daemon: none answers and none was to be started, the started one did not
+    /// answer in time, the socket path is too long, or the answer was not the expected one.
     #[error("the bcode-git daemon is unavailable: {0}")]
     Unavailable(String),
     /// The daemon speaks another protocol.
@@ -71,7 +72,7 @@ pub enum ConnectError {
     /// The daemon cannot serve this worktree.
     #[error("the bcode-git daemon cannot serve this worktree: {0}")]
     Failed(String),
-    /// Talking to the daemon failed.
+    /// Preparing the socket, starting the daemon or talking to it failed.
     #[error("talking to the bcode-git daemon failed: {0}")]
     Io(#[from] std::io::Error),
 }

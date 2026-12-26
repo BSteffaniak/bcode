@@ -25,7 +25,8 @@ pub struct ServeOptions {
     /// Keep a worktree up to date this long after its last client left, so a client
     /// opening it again is served at once, without scanning.
     pub linger: Duration,
-    /// The clock `idle` and `linger` are judged by.
+    /// The clock `idle` and `linger` are judged by. Within a repository still served, how
+    /// long a departed client's worktree is kept follows the system's clock instead.
     pub clock: Clock,
 }
 
@@ -136,10 +137,14 @@ impl Shared {
     }
 }
 
-/// Serve until idle. Returns at once when another daemon already listens on the socket.
+/// Serve until idle or asked to stop. Returns at once when another daemon already listens on
+/// the socket.
 ///
 /// # Errors
 /// * [`std::io::Error`] when the socket cannot be created.
+///
+/// # Panics
+/// * When the thread that watches for idleness cannot be started.
 pub fn serve(options: &ServeOptions) -> std::io::Result<()> {
     if let Some((listener, inode)) = bind(&options.socket)? {
         run(listener, options, &shared(options, inode));
@@ -147,7 +152,8 @@ pub fn serve(options: &ServeOptions) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A daemon running on a thread of this process, for embedding and tests.
+/// A daemon running on a thread of this process, for embedding and tests. Dropping it stops
+/// the daemon.
 pub struct Server {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -157,7 +163,8 @@ impl Server {
     /// Start serving on a thread.
     ///
     /// # Errors
-    /// * [`std::io::Error`] when the socket cannot be created or is already served.
+    /// * [`std::io::Error`] when the socket cannot be created or is already served, or the
+    ///   daemon's thread cannot be started.
     pub fn spawn(options: ServeOptions) -> std::io::Result<Self> {
         let (listener, inode) = bind(&options.socket)?.ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::AddrInUse, "a daemon already listens")

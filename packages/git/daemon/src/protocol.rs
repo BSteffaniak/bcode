@@ -88,7 +88,7 @@ pub enum ServerMessage {
 /// Write one message and flush it.
 ///
 /// # Errors
-/// * [`std::io::Error`] when writing fails.
+/// * [`std::io::Error`] when the message cannot be serialized, or writing or flushing fails.
 pub fn write<T: Serialize>(writer: &mut impl Write, message: &T) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(message).map_err(std::io::Error::other)?;
     line.push(b'\n');
@@ -99,7 +99,8 @@ pub fn write<T: Serialize>(writer: &mut impl Write, message: &T) -> std::io::Res
 /// Read one message; `None` at the end of the stream.
 ///
 /// # Errors
-/// * [`std::io::Error`] when reading fails, or the message is malformed or too long.
+/// * [`std::io::Error`] when reading fails, or the message is malformed, too long or cut off
+///   by the end of the stream.
 pub fn read<T: DeserializeOwned>(reader: &mut impl BufRead) -> std::io::Result<Option<T>> {
     let mut line = Vec::new();
     let read = reader.take(MESSAGE_LIMIT).read_until(b'\n', &mut line)?;
