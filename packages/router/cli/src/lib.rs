@@ -52,6 +52,9 @@ static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLo
 /// or invalid arguments, this prints a message and exits the process instead of
 /// returning.
 ///
+/// This also tries to install a global `tracing` subscriber, which by default appends
+/// to a log file.
+///
 /// # Errors
 ///
 /// Returns an error when the selected command fails, including when:
@@ -1923,6 +1926,8 @@ enum Command {
     /// Starts the local HTTP router service.
     Serve {
         /// Path to the brouter TOML config.
+        ///
+        /// A path that does not exist is ignored and the other config locations are tried.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Override the server port (overrides config file setting).
@@ -1932,6 +1937,8 @@ enum Command {
     /// Validates the brouter TOML config.
     CheckConfig {
         /// Path to the brouter TOML config.
+        ///
+        /// A path that does not exist is ignored and the other config locations are tried.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Treat validation warnings as errors.
@@ -1949,8 +1956,13 @@ enum Command {
         command: AuthCommand,
     },
     /// Validates config and checks provider reachability.
+    ///
+    /// `openai-codex` providers are not contacted, and API keys are read only from
+    /// environment variables, not the auth vault.
     Doctor {
         /// Path to the brouter TOML config.
+        ///
+        /// A path that does not exist is ignored and the other config locations are tried.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Emit machine-readable JSON diagnostics, without checking provider reachability.
@@ -1960,25 +1972,39 @@ enum Command {
     /// Inspects session-scoped routing event logs.
     Sessions {
         /// Path to the brouter TOML config.
+        ///
+        /// A path that does not exist is ignored and the other config locations are tried.
         #[arg(long)]
         config: Option<PathBuf>,
         #[command(subcommand)]
         command: SessionsCommand,
     },
     /// Explains how a prompt would be routed.
+    ///
+    /// This can send the prompt to a judge model, even without `--judge`.
     Route {
         /// Path to the brouter TOML config.
+        ///
+        /// A path that does not exist is ignored and the other config locations are tried.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Prompt text to classify and route.
         prompt: String,
         /// Treat the prompt as the first message in a session.
+        ///
+        /// This is always on, with or without the flag.
         #[arg(long, default_value_t = true)]
         first_message: bool,
         /// Override the configured routing objective.
+        ///
+        /// Accepts `cheapest`, `fastest`, `strongest`, `local-only`, or `balanced`; an
+        /// unrecognized name means `balanced`.
         #[arg(long)]
         objective: Option<String>,
         /// Force LLM judge re-evaluation regardless of trigger settings.
+        ///
+        /// Ignored if no judge is available. If every judge fails, the original decision is
+        /// printed.
         #[arg(long)]
         judge: bool,
     },
