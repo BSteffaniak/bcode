@@ -292,8 +292,12 @@ mod tests {
         #[allow(clippy::large_stack_arrays)]
         #[inline(never)]
         fn use_half_the_stack() -> usize {
-            let frame = std::hint::black_box([1_u8; DRIVER_STACK_BYTES / 2]);
-            frame.iter().map(|byte| usize::from(*byte)).sum()
+            let frame = [1_u8; DRIVER_STACK_BYTES / 2];
+            // By reference: an unoptimized build would copy an array passed by value.
+            std::hint::black_box(&frame)
+                .iter()
+                .map(|byte| usize::from(*byte))
+                .sum()
         }
         let runtime = Runtime::new();
         let mut used = (0, 0);
