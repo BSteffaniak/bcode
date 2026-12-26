@@ -55,8 +55,10 @@ pub(super) fn consolidate(response: &str) -> Result<String, String> {
 /// Apply exact redundant-restatement reduction and the explicit fixture token preference.
 ///
 /// # Errors
-/// Refuses a result whose complete reconstructed carry exceeds the supplied target. The
-/// fixture uses the host's conservative four-characters-per-token estimate, never clipping.
+/// Fails as [`consolidate`] does, or when a needed target or carry cannot be read. Refuses a
+/// shortened result whose complete reconstructed carry exceeds the supplied target; unchanged
+/// results and protected carry formats are not checked against it. The fixture uses the host's
+/// conservative four-characters-per-token estimate, never clipping.
 pub(super) fn consolidate_with_budget(response: &str, prompt: &str) -> Result<String, String> {
     let output = consolidate(response)?;
     let value: serde_json::Value =

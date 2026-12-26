@@ -69,11 +69,14 @@ const FAKE_EVENT_SCRIPT_TURNS_SETTING: &str = "fake_event_script_turns";
 /// user's message (at most 32 markers; exactly one may match).
 const FAKE_EVENT_SCRIPT_TURNS_BY_MARKER_SETTING: &str = "fake_event_script_turns_by_prompt_marker";
 /// In a turn script, `{{last_tool_result:<JSON pointer>}}` inside a string becomes that value of
-/// the turn's latest tool result (parsed as JSON), so a scripted call can use what an earlier one
-/// returned (a created id).
+/// the turn's latest tool result that parses as JSON, so a scripted call can use what an earlier
+/// one returned (a created id).
 const LAST_TOOL_RESULT_PLACEHOLDER: &str = "{{last_tool_result:";
 
 /// One deterministic fake-provider event script.
+///
+/// Passed as JSON in the `fake_event_script` provider setting. A turn rejects a script without
+/// steps, with more than 1024 steps, or with an empty gate name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FakeProviderEventScript {
@@ -152,6 +155,9 @@ pub fn forget_fake_event_script_gate_ready(gate: &str) {
 }
 
 /// Reset every process-local fake-provider script gate.
+///
+/// Released gates hold again. Readiness acknowledgements are kept; see
+/// [`forget_fake_event_script_gate_ready`].
 #[cfg(feature = "script-controls")]
 pub fn reset_fake_event_script_gates() {
     let (gates, _) = &*FAKE_SCRIPT_GATES;
@@ -168,7 +174,8 @@ pub async fn fake_compaction_test_guard() -> tokio::sync::MutexGuard<'static, ()
     FAKE_COMPACTION_TEST_LOCK.lock().await
 }
 
-/// Reset the provider-compaction start signal used by static runtime tests.
+/// Reset the unkeyed signals used by static runtime tests: provider-compaction start,
+/// compaction-summary start, managed compaction emission, and the last parallel tool-call policy.
 #[cfg(feature = "script-controls")]
 pub fn reset_fake_compaction_started() {
     FAKE_COMPACTION_STARTED.store(false, Ordering::Release);
@@ -187,6 +194,8 @@ pub fn reset_fake_compaction_summary_signal(key: &str) {
 }
 
 /// Return whether a keyed fake compaction-summary model turn has started.
+///
+/// The key is the value of that turn's `fake_compaction_summary_signal` provider setting.
 #[cfg(feature = "script-controls")]
 #[must_use]
 pub fn fake_compaction_summary_signal_started(key: &str) -> bool {
@@ -197,6 +206,9 @@ pub fn fake_compaction_summary_signal_started(key: &str) -> bool {
 }
 
 /// Return the last provider-visible parallel tool-call policy observed by the fake adapter.
+///
+/// `true` only when that request explicitly enabled parallel calls. Rejected requests and turns
+/// served by the cache simulator are not observed.
 #[cfg(feature = "script-controls")]
 #[must_use]
 pub fn fake_last_parallel_tool_policy() -> bool {
@@ -237,8 +249,9 @@ pub const FAKE_AUTH_PROVIDER_ID: &str = "fake";
 pub const FAKE_AUTH_METHOD_ID: &str = "fake_token";
 /// Provider setting that asks a turn to persist a refreshed credential via the host bridge.
 ///
-/// The value becomes the new `access_token`. The turn errors when the host bridge is missing
-/// or rejects the update, so hosts can prove refresh persistence works end to end.
+/// The value becomes the new `access_token`. The turn errors when the request has no auth
+/// profile or the host bridge is missing or rejects the update, so hosts can prove refresh
+/// persistence works end to end.
 pub const FAKE_PERSIST_REFRESHED_TOKEN_SETTING: &str = "fake_persist_refreshed_access_token";
 
 impl Plugin for FakeProviderPlugin {
@@ -556,7 +569,8 @@ impl FakeProviderPlugin {
         workers.drain().await
     }
 
-    /// Run blocking `work` on one of this instance's workers; `None` once it is shutting down.
+    /// Run blocking `work` on one of this instance's workers; `None` when no worker is admitted
+    /// (as once it is shutting down) or `work` ends without a result.
     async fn on_worker<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
@@ -1068,7 +1082,8 @@ fn selected_event_script(request: &ModelTurnRequest) -> Result<Option<String>, S
         .map_err(|_| "invalid fake prompt script".to_owned())
 }
 
-/// The script of [`FAKE_EVENT_SCRIPT_TURNS_SETTING`] for this request, if configured and not
+/// The script of [`FAKE_EVENT_SCRIPT_TURNS_BY_MARKER_SETTING`], or else of
+/// [`FAKE_EVENT_SCRIPT_TURNS_SETTING`], for this request, if configured, matched and not
 /// exhausted.
 fn turn_event_script(request: &ModelTurnRequest) -> Result<Option<String>, String> {
     let settings = &request.provider_context.settings;
@@ -1131,7 +1146,8 @@ fn turn_event_script(request: &ModelTurnRequest) -> Result<Option<String>, Strin
 }
 
 /// `encoded` with every [`LAST_TOOL_RESULT_PLACEHOLDER`] replaced by the value its JSON pointer
-/// names in the turn's latest tool result (empty when there is none or it is not JSON).
+/// names in the turn's latest tool result that parses as JSON (empty when there is no such result
+/// or the pointer names nothing in it).
 fn with_last_tool_result(encoded: &str, messages: &[ModelMessage]) -> String {
     if !encoded.contains(LAST_TOOL_RESULT_PLACEHOLDER) {
         return encoded.to_owned();
@@ -2041,9 +2057,9 @@ fn fake_array_for_schema(schema: &serde_json::Value, depth: usize) -> Option<ser
 /// Detect model parameters this provider does not implement.
 ///
 /// The guard exists to catch the host sending sampling parameters the provider never advertised.
-/// Fields the provider does advertise are cleared before comparison: reasoning controls, and
-/// `max_output_tokens`, which this provider reports in its model list and therefore must accept
-/// when the host resolves it into a request.
+/// Reasoning controls are cleared before comparison, as is `max_output_tokens`, which this
+/// provider reports in its model list and therefore must accept when the host resolves it into a
+/// request.
 fn unsupported_fake_sampling_parameters(
     parameters: &bcode_model::ModelParameters,
 ) -> Option<(&'static str, &'static str)> {

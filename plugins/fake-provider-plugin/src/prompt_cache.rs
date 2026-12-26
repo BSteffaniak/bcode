@@ -4,7 +4,7 @@
 //! [`bcode_prompt_cache::simulation::PromptCacheSimulator`] so host planning, provider
 //! conformance, and eval telemetry can be verified against a deterministic reference cache
 //! without credentials. `fake-echo` keeps rejecting cache hints so callers that must not send
-//! them still fail fast.
+//! them still fail fast. Compaction requests to the cache models bypass the simulator.
 
 use bcode_model::{
     CapabilitySource, CapabilitySupport, ContentBlock, MessageRole, ModelCapability,
@@ -354,8 +354,9 @@ impl CacheStore {
 ///
 /// # Errors
 ///
-/// Returns the simulator's `UnsupportedFeature` error for unadvertised TTLs or misplaced cache
-/// points.
+/// Returns the simulator's `UnsupportedFeature` error for unadvertised TTLs, or for explicit
+/// cache points on an automatic-prefix profile. Nothing is rejected when the request's cache mode
+/// is disabled.
 pub fn validate(
     profile: &PromptCacheSimulatorProfile,
     request: &ModelTurnRequest,
@@ -363,14 +364,17 @@ pub fn validate(
     PromptCacheSimulator::validate(profile, request)
 }
 
-/// Serve one turn through the simulator, pushing the complete event stream onto `turn`.
+/// Serve one turn through the simulator, passing its events to `push`.
 ///
-/// The response is deterministic. A user prompt beginning with `read-files` followed by
-/// whitespace-separated paths drives a real tool loop: each round calls the first offered tool
-/// (normally `filesystem.read`) on the next unread path until every path has a tool result, then
-/// replies with text. Otherwise a required/named tool choice produces one call, an `Auto` prompt
-/// mentioning `probe` produces a `cache_probe` style call, and everything else is a short text
-/// reply. Usage always comes from the simulator so cache accounting reflects the real prefix.
+/// `TurnStarted` is left to the caller. The response is deterministic. A user prompt beginning
+/// with `read-files` followed by whitespace-separated paths drives a real tool loop: each round
+/// calls the first offered tool (normally `filesystem.read`) on the next unread path until every
+/// path has been called for, then replies with text. Otherwise, when the last message is the
+/// user's, a required/named tool choice produces one call and an `Auto` prompt mentioning `probe`
+/// produces a `cache_probe` style call. Everything else, including any request without tools or
+/// with tool choice `None`, is a short text reply. Usage always comes from the simulator so cache
+/// accounting reflects the real prefix. A failure is pushed as an `Error` event and an errored
+/// finish.
 pub fn serve_turn(
     profile: &PromptCacheSimulatorProfile,
     request: &ModelTurnRequest,

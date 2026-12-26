@@ -1,8 +1,9 @@
 //! Deterministic tool arguments derived from a tool's input schema.
 //!
-//! Generated calls satisfy the tool's canonical schema the way a real model's would: every
-//! required property gets a placeholder of its type, and open objects also carry the fake
-//! provider's correlation fields. Under strict tool schemas every optional property is sent as
+//! Generated calls follow the shape of the tool's canonical schema the way a real model's would:
+//! every required property gets a placeholder of its type, and an open root object also carries
+//! the fake provider's correlation fields. Constraints such as `pattern`, `minLength` and
+//! `minimum` are not honoured. Under strict tool schemas every optional property is sent as
 //! `null`, as strict provider dialects require for an omitted argument, so hosts exercise the
 //! same restoration they need for real strict providers.
 use serde_json::{Map, Value, json};
@@ -10,7 +11,7 @@ use serde_json::{Map, Value, json};
 /// Nesting bound for generated values and followed local references.
 const MAX_DEPTH: usize = 32;
 
-/// Arguments for `tool` that satisfy its input schema.
+/// Placeholder arguments for `tool`, shaped by its input schema.
 ///
 /// `correlation` fields (for example the fake call index) are added only where the root object
 /// accepts undeclared properties.

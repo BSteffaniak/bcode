@@ -93,6 +93,10 @@ impl Workers {
     /// Wait for every admitted worker to finish and join it.
     ///
     /// Joining threads blocks, so it runs on a thread of its own while the caller awaits it.
+    ///
+    /// # Errors
+    /// Fails when workers are still active after five seconds, the drain thread cannot be
+    /// started or does not answer, or the worker registry is poisoned.
     pub async fn drain(self: &Arc<Self>) -> Result<(), PluginError> {
         let workers = Arc::clone(self);
         let (done, drained) = tokio::sync::oneshot::channel();
