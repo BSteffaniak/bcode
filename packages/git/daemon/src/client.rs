@@ -158,6 +158,10 @@ mod unix {
         /// (`None`: without watching). Starts the daemon when none answers and
         /// `options.launch` says how.
         ///
+        /// When the daemon does not watch the repository (see [`LiveSession::watching`]), the
+        /// first update may be what it found for an earlier client; [`Request::Full`] brings
+        /// it up to date.
+        ///
         /// # Errors
         /// * [`ConnectError`] when the daemon cannot serve the client; serve it in-process
         ///   instead.
