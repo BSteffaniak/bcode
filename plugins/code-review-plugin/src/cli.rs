@@ -1,7 +1,8 @@
 //! `bcode review`: the code review app, contributed by the code review plugin.
 //!
 //! The command line and the app live in `bcode_code_review_ui`; `bcode review` runs the app in
-//! this process exactly as the standalone `bcode-review` binary does.
+//! this process, with this same program as its Bcode (the standalone `bcode-review` binary embeds
+//! its own).
 
 use bcode_code_review_ui::cli::{ReviewCli, requires_daemon};
 use bcode_plugin_sdk::{
@@ -26,7 +27,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
 }
 
 /// `bcode review` under the launch's execution mode: `--dangerously-bypass-all-permissions`
-/// starts the app with review-wide permission bypass on; `--disable-all-tools` does not apply,
+/// starts the app with review-wide permission bypass on; `--disable-all-tools` is refused,
 /// since the review's agents work through their tools.
 fn invoke_with_execution(
     matches: clap::ArgMatches,

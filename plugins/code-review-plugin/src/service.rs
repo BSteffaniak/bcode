@@ -1,7 +1,8 @@
 //! `code-review/v1` and `review-discovery/v1` over the typed data layer.
 //!
-//! Each operation calls one `bcode_code_review` function. Failures map to the operation's
-//! stable error code; an unreadable plugin configuration is `invalid_config`.
+//! Each operation calls one `bcode_code_review` function. Repository reads and discovery fail
+//! with the code of the underlying error, other operations with their own stable code; an
+//! unreadable plugin configuration is `invalid_config`.
 
 use bcode_code_review::data::DataError;
 use bcode_code_review::{CodeReviewConfig, ReviewStore, StoreError, store};

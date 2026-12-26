@@ -9,23 +9,28 @@
 //! tool:
 //!
 //! * Reads (`summary`, `list_files`, `file_diff`, `file_content`, `list_threads`, `get_thread`,
-//!   `list_reviews`) and `navigate` are read-only: allowed unless a rule says otherwise.
+//!   `list_reviews`, `find_paths`) and `navigate` are read-only: allowed unless a rule says
+//!   otherwise.
 //!   `list_threads` and `get_thread` read pull request threads from the snapshot the review app
 //!   keeps in the review store, so they never reach the forge.
 //!   `file_diff` and `file_content` also declare the file they read, so read path rules (such
 //!   as a denied `**/.env`) apply to them.
 //! * `pull_request` asks GitHub with the user's credentials, so it also declares the
 //!   repository's web address and web rules decide it; without a rule it asks.
-//! * Writes (`add_comment`, `reply`, `resolve_thread`, `mark_viewed`, `suggest_change`) are
-//!   mutating and ask by default. `reply` and `resolve_thread` change local threads only and
-//!   refuse a pull request thread.
+//! * Writes (`add_comment`, `add_comments`, `reply`, `resolve_thread`, `resolve_threads`,
+//!   `mark_viewed`, `suggest_change`, `create_review`, `update_review`, `delete_review`) are
+//!   mutating and ask by default. `reply`, `resolve_thread` and `resolve_threads` change local
+//!   threads only and refuse a pull request thread.
 //! * `search_code`, `diff_hunks` and `related_files` read code at the review's pinned revisions
 //!   (`filesystem.grep` reads the working tree); they are read-only and declare the paths they
-//!   read (`search_code` its path globs, or the repository when it names none).
-//! * Guide tools (`guide.start`, `guide.write`) change only a versioned guide of the review: they
-//!   are allowed by default like reads, under their own permission category `code_review.guide`,
-//!   which users can set to ask. They declare the files they read (context files, cited files).
-//!   `guide.get`, `guide.check`, `guide.plan` and `guide.export` are read-only.
+//!   are asked about (`search_code` its path globs, or the repository when it names none;
+//!   `diff_hunks` and `related_files` their file).
+//! * Guide tools (`guide.start`, `guide.write`) change only a versioned guide of the review, and
+//!   `guide_preferences` reads or changes the user's standing guide preferences: they are allowed
+//!   by default like reads, under their own permission category `code_review.guide`, which users
+//!   can set to ask. `guide.start` and `guide.write` declare the files they read (context files,
+//!   cited files). `guide.get`, `guide.check`, `guide.plan`, `guide.export` and `guide_status`
+//!   are read-only.
 //! * `publish` sends the review out of the repository and asks by default. An `output_path`
 //!   must be relative to the session's working directory and stay inside it; the publish also
 //!   declares that file as a write, so write path rules apply and the prompt names it.
@@ -63,7 +68,7 @@ pub const CATEGORY_READ: &str = "code_review.read";
 pub const CATEGORY_WRITE: &str = "code_review.write";
 /// Permission category of the tools that send the review out.
 pub const CATEGORY_PUBLISH: &str = "code_review.publish";
-/// Permission category of the tools that write guided-review guides.
+/// Permission category of the tools that write guided-review guides or guide preferences.
 pub const CATEGORY_GUIDE: &str = "code_review.guide";
 /// Bytes of tool output returned at most.
 const MAX_OUTPUT_BYTES: usize = 128 * 1024;
@@ -79,8 +84,8 @@ pub enum Access {
     Write,
     /// Sends it out of the repository.
     Publish,
-    /// Writes one of its guided-review guides: a derived, versioned artifact, allowed by
-    /// default like a read.
+    /// Writes one of its guided-review guides (a derived, versioned artifact) or the user's
+    /// guide preferences, allowed by default like a read.
     Guide,
 }
 
@@ -603,7 +608,10 @@ pub fn list() -> ToolList {
 ///
 /// # Errors
 ///
-/// Returns the refusal to answer with for an unknown tool or arguments it does not accept.
+/// Returns the refusal to answer with for an unknown tool; a missing, unreadable or relative
+/// session workspace; a declared path (including the `publish` output path) that is absolute or
+/// contains `..`; and guide or code read tool arguments that cannot be read or name too many
+/// paths.
 pub fn prepare_call(
     settings: &PluginConfigContext,
     request: &ToolPreparationRequest,

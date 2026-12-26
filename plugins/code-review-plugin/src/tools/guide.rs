@@ -409,8 +409,8 @@ fn citation_paths(name: &str, parsed: &GuideArguments) -> Result<Vec<String>, St
 /// The resources a call of `name` declares besides being read-only (or a guide write), and the
 /// context files it may read.
 ///
-/// `arguments` are the ones the invocation receives (blank values already removed), so every
-/// path the invocation reads is one declared here. Arguments that cannot be read are refused
+/// `arguments` are the ones the invocation receives (blank values already removed), so a path
+/// they name is declared as the invocation reads it. Arguments that cannot be read are refused
 /// rather than declaring nothing.
 ///
 /// # Errors

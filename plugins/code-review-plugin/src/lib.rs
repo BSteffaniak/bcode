@@ -5,10 +5,11 @@
 //! Local Git code review plugin for Bcode.
 //!
 //! The plugin serves `code-review/v1` (declared in BPDL with the review's model) over the
-//! `bcode_code_review` data layer, offers the review to agents as `code_review.*` tools ([`tools`]), and, when statically
-//! bundled, contributes the review app's keymap actions to bcode's
-//! keymap and registers the `bcode review` command, which runs the `bcode_code_review_ui` app in
-//! process.
+//! `bcode_code_review` data layer and Git topology discovery as `review-discovery/v1`, offers the
+//! review to agents as `code_review.*` tools ([`tools`]), and contributes the `diff.toggle`
+//! palette command. With the `tui` feature it also contributes the review app's keymap actions to
+//! bcode's keymap and registers the `bcode review` command, which runs the `bcode_code_review_ui`
+//! app in process.
 
 #[cfg(feature = "tui")]
 mod cli;
@@ -165,6 +166,9 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 }
 
 /// Component capabilities retained by the same shared plugin instance.
+///
+/// With the `tui` feature these are the `bcode review` command and the review keymap actions;
+/// without it there are none.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
