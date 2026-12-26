@@ -31,6 +31,9 @@ pub trait SharedRegistrationOwner: Send + Sync {
     /// Withdraw and drain activation registrations/producers. Keep lifecycle host
     /// services usable until author deactivation settles; they remain retained in
     /// `SharedActivationContext` and are not replaced with an unavailable port.
+    ///
+    /// # Errors
+    /// Reports registrations or producers that could not be withdrawn or drained.
     fn revoke_and_drain(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginLoadError>> + Send + '_>>;
@@ -835,7 +838,7 @@ impl ProductHostSession {
     }
 
     /// Recover retained jobs after an interrupted observer or failed admission.
-    /// No outcome is consumed by inspection.
+    /// No outcome is consumed by inspection. At most 100 jobs are returned.
     ///
     /// # Errors
     /// Reports poisoned lifecycle bookkeeping.
@@ -1264,7 +1267,7 @@ impl ProductHostJob {
     }
 
     /// Read a bounded page of idempotent operation keys, including ack tombstones.
-    /// The returned index/receipt remain meaningful only through this job capability.
+    /// The returned index remains meaningful only through this job capability.
     ///
     /// # Errors
     /// Reports poisoned operation bookkeeping.
@@ -1357,7 +1360,7 @@ impl ProductHostJob {
     /// `None` is pending. Repeated reads preserve the exact terminal record.
     ///
     /// # Errors
-    /// Rejects unknown operations or poisoned retained outcome state.
+    /// Rejects unknown or acknowledged operations and poisoned retained outcome state.
     pub fn terminal_record(&self, index: usize) -> bmux_plugin_sdk::Result<Option<Vec<u8>>> {
         let callbacks = self
             .inner

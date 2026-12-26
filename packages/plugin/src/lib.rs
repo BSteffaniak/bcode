@@ -384,6 +384,7 @@ pub struct PluginManifest {
     pub composer_contributions: Vec<bcode_plugin_models::composer::ComposerContribution>,
     #[serde(default)]
     pub visual_adapters: Vec<PluginVisualAdapterDeclaration>,
+    /// Request-draft presentation routes for the plugin's model-callable tools.
     #[serde(default)]
     pub tool_presentations: Vec<PluginToolPresentationDeclaration>,
     /// Structural presentation defaults (`[presentation]`) for the plugin's own tools.
@@ -411,8 +412,10 @@ pub struct PluginManifest {
     pub managed_tools: ManagedToolsManifestDeclaration,
     #[serde(default)]
     pub event_subscriptions: Vec<PluginEventSubscription>,
+    /// The configuration the plugin owns (`[config]`).
     #[serde(default)]
     pub config: Option<PluginManifestConfig>,
+    /// How many of the plugin's service invocations the runtime host runs at once.
     #[serde(default)]
     pub concurrency: PluginConcurrencyConfig,
     /// How the host hands this plugin credential material (`credential_delivery`).
@@ -504,18 +507,25 @@ impl ManagedToolsManifestDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginVisualAdapterDeclaration {
     pub id: String,
+    /// Artifact schema this adapter presents.
     #[serde(default, alias = "artifact_schema")]
     pub schema: String,
+    /// Lowest supported schema version, inclusive; `None` sets no lower bound.
     #[serde(default)]
     pub min_schema_version: Option<u32>,
+    /// Highest supported schema version, inclusive; `None` sets no upper bound.
     #[serde(default)]
     pub max_schema_version: Option<u32>,
+    /// Service interface carried by the resulting route; defaults to the tool service.
     #[serde(default = "default_tool_service_interface_id")]
     pub service_interface_id: String,
+    /// Surfaces the adapter can render on; empty means all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surfaces: Vec<String>,
+    /// Routing precedence; higher values come first.
     #[serde(default)]
     pub priority: i32,
+    /// Prefer this adapter, among equal priorities, for artifacts its own plugin produced.
     #[serde(default)]
     pub producer_default: bool,
     #[serde(default)]
@@ -803,6 +813,7 @@ impl PluginVisualAdapterDeclaration {
 /// Native TUI surface declared by a plugin manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginTuiSurfaceDeclaration {
+    /// Identifier by which the surface is looked up.
     pub kind: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -824,8 +835,11 @@ pub struct PluginService {
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// Concurrency reported in this service's [`ServiceRuntimePolicy`] in place of the plugin's.
+    /// The runtime host does not enforce it.
     #[serde(default)]
     pub concurrency: Option<PluginConcurrencyConfig>,
+    /// Scheduling class used instead of the one inferred from the interface and operation.
     #[serde(default)]
     pub class: Option<PluginInvocationClass>,
     /// Exact operations this service declares eligible for invocation-bound routing,
@@ -888,6 +902,7 @@ fn validate_command_invocation_declaration(
 /// Plugin config declaration from a plugin manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifestConfig {
+    /// Primary top-level config section the plugin owns.
     #[serde(default)]
     pub section: Option<String>,
     #[serde(default)]
@@ -964,6 +979,8 @@ pub struct PluginEventSubscription {
     pub topic: String,
     #[serde(default)]
     pub delivery: PluginEventDelivery,
+    /// Barrier delivery timeout used by the runtime host. It can only shorten the 5 second
+    /// default.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
@@ -979,6 +996,7 @@ pub enum PluginRuntime {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativePluginRuntime {
     pub abi_version: u16,
+    /// Library path; a relative path is resolved against the manifest's directory.
     pub library: PathBuf,
 }
 
@@ -1017,6 +1035,9 @@ impl RegisteredPlugin {
 }
 
 /// Invocation-time secret resolver owned by the host application.
+///
+/// It receives the interface ID, the operation and the plugin's resolved configuration, and
+/// returns the secrets for that call or an error message.
 pub type PluginSecretResolver = Arc<
     dyn Fn(&str, &str, &serde_json::Value) -> Result<BTreeMap<String, String>, String>
         + Send
@@ -1027,7 +1048,9 @@ pub type PluginSecretResolver = Arc<
 #[derive(Clone)]
 pub struct ResolvedPluginConfig {
     pub config: serde_json::Value,
+    /// Form of `config` safe to show in diagnostics.
     pub redacted_config: serde_json::Value,
+    /// Disposable plugin-owned state directory.
     pub state_root: Option<PathBuf>,
     /// Host-authorized durable plugin-owned state, independent of artifact caches.
     pub durable_state_root: Option<PathBuf>,
@@ -1344,7 +1367,7 @@ pub enum FrontendDeployment {
     Native(PathBuf),
 }
 
-/// Loaded native plugin.
+/// A plugin loaded from a native library or a statically linked definition.
 #[derive(Debug)]
 pub struct LoadedPlugin {
     manifest: PluginManifest,
@@ -1362,7 +1385,9 @@ impl LoadedPlugin {
     /// Retain extension access to this exact selected shared instance.
     ///
     /// # Errors
-    /// Returns an error for an inactive selected instance. No bundled substitute is selected.
+    /// Returns an error when a statically linked instance is not active. A dynamic library is not
+    /// checked here; its extension port checks activity when used. No bundled substitute is
+    /// selected.
     pub fn product_extensions(
         &self,
     ) -> Result<bcode_plugin_sdk::definition::ProductExtensions, PluginLoadError> {
@@ -1383,7 +1408,7 @@ impl LoadedPlugin {
     /// Frontend. Backend observers never become implicit frontend factories.
     ///
     /// # Errors
-    /// Returns an error for a backend selection or inactive component.
+    /// Returns an error for a backend selection, or as [`Self::product_extensions`] does.
     pub fn frontend_extensions(
         &self,
     ) -> Result<bcode_plugin_sdk::definition::ProductExtensions, PluginLoadError> {
@@ -1450,7 +1475,9 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error if the plugin activation hook returns a non-zero code.
+    /// Returns an error if the plugin was already activated or deactivated, another lifecycle
+    /// operation is in progress, the activation hook or contributions fail, or a statically
+    /// linked plugin's configuration does not carry the activation context it was loaded with.
     pub fn activate(&self) -> Result<(), PluginLoadError> {
         match &self.backend {
             LoadedPluginBackend::Shared(instance) => {
@@ -1471,7 +1498,8 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error if the hook returns a non-zero code.
+    /// Returns an error if the plugin is not active or a command contribution cannot be decoded.
+    /// Commands registered before the failing one stay registered.
     pub fn register_commands(
         &self,
         registry: &mut bcode_command::CommandRegistry,
@@ -1498,8 +1526,8 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error when the hook fails, emits malformed data, or contributes an invalid or
-    /// duplicate provider.
+    /// Returns an error when the plugin is not active, or a contribution is malformed, invalid or
+    /// a duplicate provider. Providers registered before the failing one stay registered.
     pub fn register_auth_providers(
         &self,
         registry: &mut AuthProviderRegistry,
@@ -1533,7 +1561,8 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error if the plugin deactivation hook returns a non-zero code.
+    /// Returns an error if another lifecycle operation is in progress, the deactivation hook
+    /// fails, or retained work or resources cannot be released.
     pub fn deactivate(&self) -> Result<(), PluginLoadError> {
         match &self.backend {
             LoadedPluginBackend::Shared(instance) => instance.deactivate(&self.manifest.id),
@@ -1551,7 +1580,8 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error when request encoding, FFI invocation, or response decoding fails.
+    /// Returns an error when secret resolution fails, the plugin is not active, or the invocation
+    /// itself fails. A service error reported by the plugin is returned in the response.
     pub fn invoke_service(
         &self,
         interface_id: impl Into<String>,
@@ -1565,7 +1595,7 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error when request encoding, FFI invocation, or response decoding fails.
+    /// Returns an error as [`Self::invoke_service`] does.
     pub fn invoke_service_with_events(
         &self,
         interface_id: impl Into<String>,
@@ -1615,8 +1645,8 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error when request encoding, FFI invocation, bridge handling, or response
-    /// decoding fails.
+    /// Returns an error as [`Self::invoke_service`] does, or when `cancellation` is already
+    /// cancelled. Errors from `on_bridge` are reported to the plugin.
     pub fn invoke_service_with_bridge(
         &self,
         interface_id: impl Into<String>,
@@ -1775,7 +1805,9 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error when event encoding fails or the plugin handler returns a non-zero code.
+    /// Returns an error when the plugin is not active, event encoding fails, or the handler
+    /// fails. A statically linked plugin whose handler fails stops being active and needs
+    /// deactivation.
     pub fn handle_event(
         &self,
         topic: impl Into<String>,
@@ -1858,7 +1890,7 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns an error when FFI invocation fails.
+    /// Returns an error as [`Self::invoke_service`] does.
     pub fn invoke_service_with_json(
         &self,
         interface_id: &str,
@@ -1895,7 +1927,7 @@ fn answer_without_host(request: &ServiceBridgeRequest) -> Result<ServiceBridgeRe
     }
 }
 
-/// Plugin discovery/loading errors.
+/// Errors from plugin discovery, loading, lifecycle, invocation and event delivery.
 #[derive(Debug, Error)]
 pub enum PluginLoadError {
     /// The plugin cannot serve a notification stream for the requested interface.
@@ -1990,6 +2022,7 @@ pub enum PluginLoadError {
         /// Resolved library path.
         path: PathBuf,
     },
+    /// A statically bundled plugin's embedded manifest did not parse; `library` is `<static>`.
     #[error("plugin manifest export from {library} did not parse: {source}")]
     ExportedManifestParse {
         library: PathBuf,
@@ -2010,6 +2043,7 @@ pub enum PluginLoadError {
     },
     #[error("plugin '{plugin_id}' tool catalog validation failed: {message}")]
     ToolCatalogValidation { plugin_id: String, message: String },
+    /// The plugin is absent, or it or the runtime is shutting down and admits no more work.
     #[error("plugin is not loaded: {0}")]
     PluginNotLoaded(String),
     #[error("no loaded plugin declares service interface '{0}'")]
@@ -2021,8 +2055,10 @@ pub enum PluginLoadError {
     },
     #[error("failed to encode service request: {0}")]
     ServiceEncode(#[source] serde_json::Error),
+    /// A service response, or a command or authentication provider contribution, did not decode.
     #[error("failed to decode service response: {0}")]
     ServiceDecode(#[source] serde_json::Error),
+    /// Also reported when a streaming invocation ends without delivering a response.
     #[error("plugin '{plugin_id}' service invocation failed with code {code}")]
     ServiceInvokeFailed { plugin_id: String, code: i32 },
     #[error("plugin '{plugin_id}' service invocation timed out after {timeout_ms} ms")]
@@ -2035,6 +2071,8 @@ pub enum PluginLoadError {
     EventDeliveryTimeout { plugin_id: String, timeout_ms: u64 },
     #[error("plugin invocation {invocation_id:?} was cancelled before it started")]
     InvocationCancelled { invocation_id: PluginInvocationId },
+    /// A lifecycle, invocation or event step of a loaded plugin was refused or failed; `hook`
+    /// names the step.
     #[error("plugin '{plugin_id}' {hook} hook failed with code {code}")]
     LifecycleFailed {
         plugin_id: String,
@@ -2390,7 +2428,8 @@ pub enum PluginConcurrencyConfig {
     /// Allow the runtime to execute invocations concurrently.
     #[default]
     Concurrent,
-    /// Serialize invocations for this plugin or service.
+    /// Serialize invocations. The runtime host enforces this for a plugin's `concurrency`; a
+    /// service's own value is only reported in its [`ServiceRuntimePolicy`].
     Exclusive,
     /// Allow up to `max` concurrent invocations.
     Limited { max: usize },
@@ -2467,7 +2506,7 @@ impl PluginInvocationScope {
         }
     }
 
-    /// Return this scope with a client owner attached.
+    /// Return this scope with a client owner attached. A global scope is returned unchanged.
     #[must_use]
     pub fn with_client_id(mut self, client_id: impl Into<String>) -> Self {
         if let Self::Session { client_id: id, .. } = &mut self {
@@ -2476,7 +2515,7 @@ impl PluginInvocationScope {
         self
     }
 
-    /// Return this scope with a turn owner attached.
+    /// Return this scope with a turn owner attached. A global scope is returned unchanged.
     #[must_use]
     pub fn with_turn_id(mut self, turn_id: impl Into<String>) -> Self {
         if let Self::Session { turn_id: id, .. } = &mut self {
@@ -2485,7 +2524,7 @@ impl PluginInvocationScope {
         self
     }
 
-    /// Return this scope with a runtime work owner attached.
+    /// Return this scope with a runtime work owner attached. A global scope is returned unchanged.
     #[must_use]
     pub fn with_work_id(mut self, work_id: impl Into<String>) -> Self {
         if let Self::Session { work_id: id, .. } = &mut self {
@@ -2507,6 +2546,7 @@ impl PluginInvocationId {
     }
 }
 
+/// Cancels one plugin invocation from outside the future or stream that awaits it.
 #[derive(Debug, Clone)]
 pub struct PluginInvocationCancelHandle {
     id: PluginInvocationId,
@@ -2828,6 +2868,9 @@ impl PluginInvocationBridge {
     }
 
     /// Create an owned asynchronous bridge handler without selecting an executor.
+    ///
+    /// Runtime host invocations require a synchronous handler and refuse this one with
+    /// [`PluginLoadError::UnsupportedAsyncBridge`].
     ///
     /// Each returned future retains its request state until completion or drop. The handler
     /// owns cancellation and cleanup policy; callers must retain admitted work as required.
@@ -3978,7 +4021,9 @@ where
 /// Runtime policy metadata for a declared plugin service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceRuntimePolicy {
+    /// The service's declared concurrency, or else the plugin's.
     pub concurrency: PluginConcurrency,
+    /// Declared scheduling class; `None` infers it from the interface and operation.
     pub class: Option<PluginInvocationClass>,
 }
 
@@ -4397,7 +4442,7 @@ impl PluginRuntimeHost {
         .map(|runtime| runtime.with_selection(selection.clone()))
     }
 
-    /// Return a clone with the resolved selection inventory attached.
+    /// Return this runtime host with the resolved selection inventory attached.
     #[must_use]
     pub fn with_selection(mut self, selection: PluginSelection) -> Self {
         self.selection = Arc::new(selection);
@@ -4448,7 +4493,7 @@ impl PluginRuntimeHost {
         self.registry.keymap_actions_page(after, limit)
     }
 
-    /// Return command contributions registered by loaded plugins.
+    /// Return command contributions registered by the host and loaded plugins.
     #[must_use]
     pub fn registered_command_contributions(
         &self,
@@ -4586,7 +4631,8 @@ impl PluginRuntimeHost {
     /// Query/control admission remains independent, and plugin-declared limits still apply.
     ///
     /// # Errors
-    /// Returns an error if another host or an admitted invocation retains the current limiter.
+    /// Returns an error if a clone of this host or one of its service configuration views shares
+    /// the current limiter.
     pub fn configure_invocation_limits(
         &mut self,
         global: std::num::NonZeroUsize,
@@ -4598,7 +4644,8 @@ impl PluginRuntimeHost {
         Ok(())
     }
 
-    /// Return a clone of this runtime host that emits runtime metrics to `metrics`.
+    /// Return this runtime host emitting runtime metrics to `metrics`. Executor metrics are
+    /// shared with its clones, which are redirected too.
     #[must_use]
     pub fn with_metrics(mut self, metrics: bcode_metrics::MetricsRegistry) -> Self {
         for executor in self.executors.values() {
@@ -4682,6 +4729,8 @@ impl PluginRuntimeHost {
     }
 
     /// Invoke a service operation with explicit scope and a cancellation-propagating timeout.
+    ///
+    /// The deadline does not cover the wait for resource admission.
     ///
     /// # Errors
     ///
@@ -4814,11 +4863,12 @@ impl PluginRuntimeHost {
         result
     }
 
-    /// Invoke a service operation on a loaded plugin by ID and collect incremental events.
+    /// Invoke a service operation on a loaded plugin by ID and receive incremental events.
     ///
     /// # Errors
     ///
-    /// Returns an error when the plugin is not loaded or service invocation fails.
+    /// Returns an error when the plugin is not loaded or the invocation cannot be started. Later
+    /// failures are reported by [`StreamingServiceInvocation::next_event`].
     pub async fn invoke_service_with_events(
         &self,
         plugin_id: &str,
@@ -4840,7 +4890,7 @@ impl PluginRuntimeHost {
     ///
     /// # Errors
     ///
-    /// Returns an error when the plugin is not loaded or service invocation fails.
+    /// Returns an error as [`Self::invoke_service_with_events`] does.
     pub async fn invoke_service_with_events_scoped(
         &self,
         plugin_id: &str,
@@ -4864,7 +4914,8 @@ impl PluginRuntimeHost {
     ///
     /// # Errors
     ///
-    /// Returns an error when the plugin is not loaded or service invocation fails.
+    /// Returns an error as [`Self::invoke_service_with_events`] does, or when the bridge is
+    /// asynchronous.
     pub async fn invoke_service_with_events_and_bridge_scoped(
         &self,
         plugin_id: &str,
@@ -5002,7 +5053,8 @@ impl PluginRuntimeHost {
     /// # Errors
     ///
     /// Returns an error when invocation fails, the plugin returns a service error, or the
-    /// request or response does not match the endpoint's contract.
+    /// request or response does not match the endpoint's contract. A failure to invoke is
+    /// reported as [`PluginServiceCallError::Service`] with code `plugin_invocation_failed`.
     pub async fn invoke_endpoint<E>(
         &self,
         plugin_id: &str,
@@ -5085,6 +5137,8 @@ impl PluginRuntimeHost {
 
     /// Call one operation of a BPDL-generated contract on a loaded plugin with explicit scope
     /// and a cancellation-propagating timeout.
+    ///
+    /// The deadline does not cover the wait for resource admission.
     ///
     /// # Errors
     ///
@@ -5177,6 +5231,8 @@ impl PluginRuntimeHost {
     }
 
     /// Invoke a typed service operation with explicit scope and cancellation-propagating timeout.
+    ///
+    /// The deadline does not cover the wait for resource admission.
     ///
     /// # Errors
     ///
@@ -5295,9 +5351,13 @@ impl PluginRuntimeHost {
 
     /// Publish an event to loaded plugins that subscribed to the event topic.
     ///
+    /// Returns how many deliveries were queued (asynchronous) or handled (barrier).
+    ///
     /// # Errors
     ///
-    /// Returns the first event handler error.
+    /// Returns an error when a subscriber is unavailable or a barrier delivery fails or times
+    /// out. Asynchronous failures are not returned here: a rejected event is logged, and a
+    /// failed handler is reported by deactivation.
     pub async fn publish_event(
         &self,
         topic: impl Into<String>,
@@ -5400,8 +5460,8 @@ impl PluginRuntimeHost {
     /// # Errors
     ///
     /// Returns the first cleanup error after attempting every plugin. Executors whose
-    /// event dispatcher failed to join are not deactivated because dispatched work
-    /// may still be running.
+    /// event dispatcher reported a failure, including any failed asynchronous delivery, are not
+    /// deactivated.
     pub fn deactivate_all(
         &self,
     ) -> impl std::future::Future<Output = Result<(), PluginLoadError>> + Send + '_ {

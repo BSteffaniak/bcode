@@ -15,10 +15,15 @@ use bcode_plugin_models::harness::{
 /// Secret-safe host routing failure. Native/plugin errors are never copied to diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessRoutingError {
+    /// A request, contribution or response violates the harness contract.
     Contract(HarnessContractError),
+    /// No harness declaration, or the requested plugin is not loaded.
     Unavailable,
+    /// More than one declaration or loaded plugin matches.
     Ambiguous,
+    /// The plugin invocation failed or returned a service error.
     Invocation,
+    /// The operation is sensitive and cannot use this routing path.
     SensitiveTransportRequired,
 }
 impl std::fmt::Display for HarnessRoutingError {
