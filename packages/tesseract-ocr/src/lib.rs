@@ -73,6 +73,24 @@ pub enum Error {
     #[error("bundled tesseract runtime root is invalid or unavailable")]
     BundledRuntimePathUnavailable,
 
+    /// The dimensions of an [`ImageView`] are impossible, unsupported, or describe more bytes
+    /// than its buffer holds.
+    #[error(
+        "invalid image buffer: {width}x{height} pixels, {bytes_per_pixel} bytes per pixel and {bytes_per_line} bytes per line do not fit {length} bytes"
+    )]
+    InvalidImage {
+        /// Given width in pixels.
+        width: i32,
+        /// Given height in pixels.
+        height: i32,
+        /// Given bytes per pixel.
+        bytes_per_pixel: i32,
+        /// Given bytes per line.
+        bytes_per_line: i32,
+        /// Length of the buffer in bytes.
+        length: usize,
+    },
+
     /// A Leptonica image operation failed.
     #[error("leptonica operation {operation} failed")]
     Leptonica { operation: &'static str },
@@ -250,8 +268,9 @@ impl ConfiguredTesseractEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if a variable contains a NUL byte or is rejected, or if
-    /// Tesseract fails recognition. Finding no text in the image is not an error.
+    /// Returns an error if the image buffer does not match its dimensions, a
+    /// variable contains a NUL byte or is rejected, or Tesseract fails recognition.
+    /// Finding no text in the image is not an error.
     pub fn recognize(&self, image: ImageView<'_>) -> Result<String> {
         self.engine.recognize(image, &self.recognition_options)
     }
@@ -750,8 +769,8 @@ pub struct InitOptions {
 
 /// Borrowed raw image buffer passed to Tesseract.
 ///
-/// Recognition does not check `bytes` against the dimensions: it must hold every
-/// row they describe, or Tesseract may read out of bounds.
+/// Recognition refuses a view whose `bytes` do not hold every row the dimensions
+/// describe. The last row may end after its last pixel, without line padding.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageView<'a> {
     /// Pixel buffer bytes.
@@ -760,10 +779,40 @@ pub struct ImageView<'a> {
     pub width: i32,
     /// Image height in pixels.
     pub height: i32,
-    /// Bytes per pixel.
+    /// Bytes per pixel: 1 (gray), 3 (RGB), 4 (RGBA), or 0 for one bit per pixel.
     pub bytes_per_pixel: i32,
     /// Bytes per image line.
     pub bytes_per_line: i32,
+}
+
+impl ImageView<'_> {
+    /// Checks that Tesseract can read every described pixel within `bytes`.
+    fn validate(&self) -> Result<()> {
+        if self.is_readable().unwrap_or(false) {
+            return Ok(());
+        }
+        Err(Error::InvalidImage {
+            width: self.width,
+            height: self.height,
+            bytes_per_pixel: self.bytes_per_pixel,
+            bytes_per_line: self.bytes_per_line,
+            length: self.bytes.len(),
+        })
+    }
+
+    /// `None` when a dimension is negative or the size overflows.
+    fn is_readable(&self) -> Option<bool> {
+        let width = usize::try_from(self.width).ok()?;
+        let height = usize::try_from(self.height).ok()?;
+        let line = usize::try_from(self.bytes_per_line).ok()?;
+        let row = match self.bytes_per_pixel {
+            0 => width.div_ceil(8),
+            bytes @ (1 | 3 | 4) => width.checked_mul(usize::try_from(bytes).ok()?)?,
+            _ => return None,
+        };
+        let needed = line.checked_mul(height.checked_sub(1)?)?.checked_add(row)?;
+        Some(width > 0 && line >= row && self.bytes.len() >= needed)
+    }
 }
 
 /// Per-recognition options.
@@ -931,9 +980,11 @@ impl TesseractEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if a variable contains a NUL byte or is rejected, or if
-    /// Tesseract fails recognition. Finding no text in the image is not an error.
+    /// Returns an error if the image buffer does not match its dimensions, a
+    /// variable contains a NUL byte or is rejected, or Tesseract fails recognition.
+    /// Finding no text in the image is not an error.
     pub fn recognize(&self, image: ImageView<'_>, options: &RecognitionOptions) -> Result<String> {
+        image.validate()?;
         unsafe {
             match &self.backend {
                 Backend::Linked => linked_set_image(
@@ -1371,5 +1422,77 @@ mod runtime_root_tests {
                 std::env::remove_var("BCODE_TESSERACT_RUNTIME_ROOT");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod image_view_tests {
+    use super::{Error, ImageView};
+
+    const fn view(bytes: &[u8], size: (i32, i32), pixel: i32, line: i32) -> ImageView<'_> {
+        ImageView {
+            bytes,
+            width: size.0,
+            height: size.1,
+            bytes_per_pixel: pixel,
+            bytes_per_line: line,
+        }
+    }
+
+    #[test]
+    fn a_buffer_holding_every_pixel_is_accepted() {
+        let bytes = [0_u8; 24];
+        for image in [
+            view(&bytes, (3, 2), 4, 12),
+            view(&bytes, (4, 2), 3, 12),
+            view(&bytes, (8, 3), 1, 8),
+            // One bit per pixel.
+            view(&bytes, (9, 12), 0, 2),
+            // The padding of the last line is not read.
+            view(&bytes[..20], (2, 2), 4, 12),
+        ] {
+            image.validate().expect("valid image");
+        }
+    }
+
+    #[test]
+    fn a_buffer_that_does_not_match_its_size_is_refused() {
+        let bytes = [0_u8; 24];
+        for image in [
+            view(&bytes[..23], (3, 2), 4, 12),
+            view(&[], (1, 1), 1, 1),
+            // Lines shorter than their pixels.
+            view(&bytes, (3, 2), 4, 11),
+            view(&bytes, (0, 2), 4, 12),
+            view(&bytes, (3, 0), 4, 12),
+            view(&bytes, (-3, 2), 4, 12),
+            view(&bytes, (3, -2), 4, 12),
+            view(&bytes, (3, 2), 4, -12),
+            view(&bytes, (3, 2), 2, 12),
+            view(&bytes, (3, 2), -1, 12),
+            view(&bytes, (i32::MAX, i32::MAX), 4, i32::MAX),
+        ] {
+            assert!(
+                matches!(image.validate(), Err(Error::InvalidImage { .. })),
+                "{image:?}"
+            );
+        }
+    }
+
+    #[cfg(bcode_tesseract_linked)]
+    #[test]
+    fn recognition_refuses_a_short_buffer() {
+        use super::{DetailedOptions, RecognitionOptions, TesseractEngine};
+
+        let engine = TesseractEngine::new().expect("engine");
+        let short = view(&[0; 4], (1000, 1000), 4, 4000);
+        assert!(matches!(
+            engine.recognize(short, &RecognitionOptions::default()),
+            Err(Error::InvalidImage { .. })
+        ));
+        assert!(matches!(
+            engine.recognize_detailed(short, &DetailedOptions::default()),
+            Err(Error::InvalidImage { .. })
+        ));
     }
 }

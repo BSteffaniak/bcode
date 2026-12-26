@@ -104,6 +104,7 @@ impl TesseractEngine {
     ///
     /// Returns an error if:
     /// * the engine uses a dynamically loaded runtime
+    /// * the image buffer does not match its dimensions
     /// * a variable contains a NUL byte
     /// * Tesseract rejects a variable or fails recognition
     pub fn recognize_detailed(
@@ -114,6 +115,7 @@ impl TesseractEngine {
         if !matches!(self.backend, Backend::Linked) {
             return Err(Error::LinkedRuntimeUnavailable);
         }
+        image.validate()?;
         let Some(rect) = options.rectangle else {
             return linked::recognize_detailed(self.handle, image, options);
         };
@@ -157,9 +159,17 @@ fn sub_view(image: ImageView<'_>, rect: BoundingBox) -> Option<SubView<'_>> {
     if width == 0 || height == 0 {
         return None;
     }
-    let start = usize::try_from(top * image.bytes_per_line + left * image.bytes_per_pixel).ok()?;
-    let len = usize::try_from((height - 1) * image.bytes_per_line + width * image.bytes_per_pixel)
-        .ok()?;
+    // Offsets of a large image exceed `i32`.
+    let offset = |rows: i32, columns: i32| {
+        let rows = usize::try_from(rows).ok()?;
+        let columns = usize::try_from(columns).ok()?;
+        let line = usize::try_from(image.bytes_per_line).ok()?;
+        let pixel = usize::try_from(image.bytes_per_pixel).ok()?;
+        rows.checked_mul(line)?
+            .checked_add(columns.checked_mul(pixel)?)
+    };
+    let start = offset(top, left)?;
+    let len = offset(height - 1, width)?;
     let bytes = image.bytes.get(start..start + len)?;
     Some(SubView {
         view: ImageView {

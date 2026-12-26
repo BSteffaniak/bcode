@@ -59,8 +59,8 @@ let text = engine.recognize(ImageView {
 The builder defaults to `RuntimeSelection::BundledDefault`. With system or vendored Tesseract, select
 `RuntimeSelection::Linked`.
 
-Recognition does not check `bytes` against the `ImageView` dimensions: the buffer must hold every
-row they describe, or Tesseract may read out of bounds.
+Recognition returns `Error::InvalidImage` when `bytes` does not hold every row the `ImageView`
+dimensions describe.
 
 ## Runtime lookup
 
