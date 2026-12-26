@@ -41,7 +41,9 @@ impl PromptCacheAnalysis {
 
 /// Summarize a sequence of rounds without judging them.
 ///
-/// Useful for telemetry where thresholds are applied later (for example eval baselines).
+/// Useful for telemetry where thresholds are applied later (for example eval baselines). Token and
+/// dropped-point totals that no round reported, and token ratios without usable counts, are absent
+/// rather than zero.
 #[must_use]
 pub fn measure_rounds(rounds: &[CacheRoundObservation]) -> BTreeMap<String, f64> {
     let mut analysis = PromptCacheAnalysis {
