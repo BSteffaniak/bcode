@@ -220,10 +220,8 @@ impl CacheRoundObservation {
     /// accounting rules apply to live and historical observations. Persisted usage carries no
     /// request projection, so point accounting fields stay `None`.
     ///
-    /// Usage details whose bucket is not spelled in snake case are silently ignored. This includes
-    /// the `cachereadinput` and `cachewriteinput` details that the server persists, so
-    /// [`detailed_cache_read_tokens`](Self::detailed_cache_read_tokens) and
-    /// [`cache_write_tokens_by_ttl`](Self::cache_write_tokens_by_ttl) omit them.
+    /// Buckets are read in snake case and in the `cachereadinput` and `cachewriteinput` spelling
+    /// that the server persists. Details with an unknown bucket are ignored.
     #[must_use]
     pub fn from_session_usage(
         round: usize,
@@ -236,8 +234,10 @@ impl CacheRoundObservation {
                 Some(bcode_model::ModelTokenUsageDetail {
                     bucket: match detail.bucket.as_str() {
                         "input" => ModelPricingBucket::Input,
-                        "cache_read_input" => ModelPricingBucket::CacheReadInput,
-                        "cache_write_input" => ModelPricingBucket::CacheWriteInput,
+                        "cache_read_input" | "cachereadinput" => ModelPricingBucket::CacheReadInput,
+                        "cache_write_input" | "cachewriteinput" => {
+                            ModelPricingBucket::CacheWriteInput
+                        }
                         "output" => ModelPricingBucket::Output,
                         _ => return None,
                     },
@@ -407,6 +407,39 @@ impl PromptCacheVerificationReport {
 mod tests {
     use super::*;
     use bcode_model::{ModelPricingContext, ModelTokenModality, ModelTokenUsageDetail};
+
+    #[test]
+    fn session_usage_keeps_cache_details_in_both_spellings() {
+        for (read, write) in [
+            ("cachereadinput", "cachewriteinput"),
+            ("cache_read_input", "cache_write_input"),
+        ] {
+            let usage: bcode_session_models::SessionTokenUsage =
+                serde_json::from_value(serde_json::json!({
+                    "input_tokens": 1_000,
+                    "output_tokens": 10,
+                    "total_tokens": 1_010,
+                    "cached_input_tokens": 600,
+                    "cache_write_input_tokens": 300,
+                    "pricing_usage_details": [
+                        {"bucket": read, "modality": "text", "tokens": 600},
+                        {"bucket": write, "modality": "text", "tokens": 300,
+                         "cache_ttl_seconds": 3_600},
+                    ],
+                }))
+                .expect("session usage decodes");
+            let observation = CacheRoundObservation::from_session_usage(0, &usage);
+            assert_eq!(observation.detailed_cache_read_tokens, Some(600), "{read}");
+            assert_eq!(
+                observation.cache_write_tokens_by_ttl,
+                vec![CacheWriteTtlTokens {
+                    ttl_seconds: Some(3_600),
+                    tokens: 300,
+                }],
+                "{write}"
+            );
+        }
+    }
 
     #[test]
     fn observation_normalizes_usage_and_projection() {
