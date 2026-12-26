@@ -957,7 +957,7 @@ fn register_picker_actions(
         (
             "session_search",
             "tui.search.nextMatch",
-            "Next match",
+            "Go on searching",
             vec!["alt+n"],
         ),
         (
