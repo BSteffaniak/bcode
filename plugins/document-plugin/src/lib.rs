@@ -5,12 +5,17 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
+mod download;
+mod extract;
 pub mod raster;
+
+#[cfg(test)]
+mod extraction_tests;
 
 #[cfg(feature = "tui")]
 mod document_tui;
 
-use bcode_model_provider_runtime::{ProviderRuntime, RetainedRuntime};
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
@@ -18,17 +23,19 @@ use bcode_tool::{
     ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
 };
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::io::AsyncReadExt as _;
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_MAX_BYTES: usize = 20 * 1024 * 1024;
 const MAX_BYTES: usize = 100 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const USER_AGENT: &str = concat!("Bcode/", env!("CARGO_PKG_VERSION"));
 const DOCUMENT_PLUGIN_ID: &str = "bcode.document";
 const DOCUMENT_REQUEST_SCHEMA: &str = "bcode.document.request";
@@ -294,7 +301,7 @@ impl DocumentPlugin {
         ));
         match invocation.name.as_str() {
             "document.extract" => {
-                self.invoke_extract(invocation, context.events.clone())
+                self.invoke_extract(invocation, context.events.clone(), &context.cancellation)
                     .await
             }
             "document.status" => invoke_status(&invocation.tool_call_id),
@@ -312,6 +319,7 @@ impl DocumentPlugin {
         &self,
         invocation: &ToolInvocationRequest,
         events: ServiceEventEmitter,
+        cancellation: &bcode_plugin_sdk::ServiceCancellation,
     ) -> ToolInvocationResponse {
         let mut request =
             match serde_json::from_value::<ExtractRequest>(invocation.arguments.clone()) {
@@ -341,10 +349,11 @@ impl DocumentPlugin {
                 .unwrap_or_else(|| PathBuf::from(".")),
         );
         progress.emit("document extraction started");
-        match runtime
-            .execute(extract_async(request, Some(progress)))
-            .await
-        {
+        let extraction = runtime.execute(extract_async(request, Some(progress)));
+        let Some(outcome) = until_cancelled(cancellation, extraction).await else {
+            return tool_error("document tool cancelled".to_owned());
+        };
+        match outcome {
             Ok(Ok(response)) => json_tool_response_with_artifact(
                 &response,
                 &invocation.tool_call_id,
@@ -358,13 +367,32 @@ impl DocumentPlugin {
     }
 }
 
-/// Input to PDF text extraction, built by deserializing its fields `url`, `path`, `max_bytes`
-/// and `timeout_ms`, all optional.
+/// Await `work`, or drop it and return `None` once the call is cancelled.
 ///
-/// Exactly one of `url` (`http://` or `https://`) and `path` must be nonempty. `max_bytes`
-/// defaults to 20 MiB and is clamped to between 1 byte and 100 MiB; it limits the returned text
-/// and also cuts off a downloaded PDF before it is parsed. `timeout_ms` applies only to the
-/// download and defaults to 30 seconds.
+/// Dropping work of the provider runtime aborts it, which ends its child processes.
+async fn until_cancelled<T>(
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let waiter = cancellation.link_shared().waiter();
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if waiter.poll_cancelled(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// Input to PDF text extraction, built by deserializing its fields `url`, `path`, `max_bytes`,
+/// `max_download_bytes` and `timeout_ms`, all optional.
+///
+/// Exactly one of `url` (`http://` or `https://`) and `path` must be nonempty. `max_bytes` limits
+/// only the returned text; it defaults to 20 MiB and is clamped to between 1 byte and 100 MiB.
+/// `max_download_bytes` limits only the downloaded file; it defaults to 100 MiB, which is also the
+/// most it can be, and a larger file is refused rather than cut. `timeout_ms` applies to the
+/// download and to each extractor separately, and defaults to 30 seconds.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExtractRequest {
     #[serde(default)]
@@ -373,6 +401,8 @@ pub struct ExtractRequest {
     path: Option<PathBuf>,
     #[serde(default)]
     max_bytes: Option<usize>,
+    #[serde(default)]
+    max_download_bytes: Option<u64>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
@@ -385,16 +415,22 @@ pub struct ExtractResponse {
     pub content_type: String,
     /// Always `document_extraction`.
     pub artifact_kind: String,
-    /// The extracted text, cut after `max_bytes` bytes. A character split by the cut becomes
-    /// U+FFFD, which can leave the text slightly longer than the limit.
+    /// The extracted text, cut at a character boundary to at most `max_bytes` bytes.
     pub text: String,
-    /// Whether the extracted text was longer than `max_bytes`. It does not report a download
-    /// that was cut off.
+    /// Whether the extracted text was longer than `max_bytes`, so that `text` is only its
+    /// beginning. The file itself is never cut.
     pub truncated: bool,
+    /// Length of `text` in bytes. Zero in results of versions that did not report it.
+    #[serde(default)]
+    pub text_bytes: usize,
+    /// Length of the whole extracted text in bytes. Zero in results of versions that did not
+    /// report it.
+    #[serde(default)]
+    pub full_text_bytes: usize,
     /// The backend whose text was kept: `native` or `pdftotext`.
     pub extractor: String,
     /// Why that backend's text was kept, when there is a reason to report: it scored higher than
-    /// the other's, native extraction failed, or native text was very short and `pdftotext` was
+    /// the other's, the other backend failed, or native text was very short and `pdftotext` was
     /// not available.
     pub fallback_used: Option<String>,
 }
@@ -424,57 +460,84 @@ enum DocumentError {
     InvalidSource,
     #[error("url must start with http:// or https://")]
     InvalidUrl,
-    #[error("document source must be a PDF for this extractor")]
-    UnsupportedDocument,
-    #[error("network request failed: {0}")]
-    Network(#[from] reqwest::Error),
+    #[error("document source must be a PDF for this extractor; this one is {0}")]
+    UnsupportedDocument(String),
+    #[error("document download failed: {0}")]
+    Download(String),
+    #[error("document download failed: the server answered with HTTP status {0}")]
+    HttpStatus(reqwest::StatusCode),
+    #[error("document download timed out after {0} ms")]
+    DownloadTimeout(u64),
+    #[error("document is larger than the download limit of {0} bytes")]
+    DownloadTooLarge(u64),
     #[error("I/O failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("native PDF extraction failed: {0}")]
-    NativeExtract(String),
-    #[error("pdftotext failed with status {status}: {stderr}")]
-    PdfToTextFailed { status: String, stderr: String },
+    #[error("no extractor could read the PDF; native: {native}; pdftotext: {pdftotext}")]
+    ExtractorsFailed {
+        native: extract::ExtractorError,
+        pdftotext: extract::ExtractorError,
+    },
 }
 
 /// Extract a local PDF through the document capability without model participation.
 ///
+/// Blocks the calling thread. A native extractor that exceeds its time limit cannot be
+/// interrupted; it is left behind on its own thread.
+///
 /// # Errors
 ///
 /// Returns an error when the runtime or scratch directory cannot be created, the path is empty or
-/// lacks a `.pdf` extension, `pdftotext` is installed but fails (even if native extraction
-/// succeeded), native extraction fails and `pdftotext` is not available, or the native extractor
-/// panics on a malformed PDF. Text over 20 MiB is truncated, not an error.
+/// unreadable, the file neither looks like a PDF nor is named `.pdf`, or neither native extraction
+/// nor `pdftotext` can read it within 30 seconds each. Text over 20 MiB is truncated, not an error.
 pub fn extract_document_path(path: &Path) -> Result<ExtractResponse, String> {
-    let runtime = ProviderRuntime::new().map_err(|error| error.to_string())?;
-    runtime
-        .block_on(extract_async(
-            ExtractRequest {
-                url: None,
-                path: Some(path.to_path_buf()),
-                max_bytes: None,
-                timeout_ms: None,
-            },
-            None,
-        ))
+    let request = ExtractRequest {
+        url: None,
+        path: Some(path.to_path_buf()),
+        max_bytes: None,
+        max_download_bytes: None,
+        timeout_ms: None,
+    };
+    run_to_completion(extract_async(request, None))
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
 }
 
+/// Block on `work` with a runtime of its own, without waiting for blocking work it left behind.
+///
+/// The runtime gets its own thread, so that the caller may itself be on a runtime.
+fn run_to_completion<T: Send>(work: impl Future<Output = T> + Send) -> std::io::Result<T> {
+    let run = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let output = runtime.block_on(work);
+        // Dropping the runtime would wait for an extractor that never returns.
+        runtime.shutdown_background();
+        Ok(output)
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("bcode-document".to_owned())
+            .spawn_scoped(scope, run)?
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("document extraction panicked")))
+    })
+}
+
 /// Extract a PDF from the request's local path or URL.
 ///
-/// PDF parsing and `pdftotext` run synchronously, blocking the polling thread.
+/// Dropping the future ends a running `pdftotext`. The native extractor cannot be interrupted: it
+/// runs on a blocking thread, which finishes on its own after a drop or timeout.
 ///
 /// # Errors
 ///
-/// Returns an error for an invalid source, download failure or timeout, I/O failure, input without
-/// a `.pdf` extension (for a URL, no `.pdf` in the address reached after redirects), or extraction
-/// failure, including a failing installed `pdftotext`. Exceeding `max_bytes` is not itself an
-/// error, and the HTTP status is not checked.
+/// Returns an error for an invalid source, a failed, refused (HTTP status), oversized or timed-out
+/// download, I/O failure, input that is not a PDF, or when every extractor failed. Text exceeding
+/// `max_bytes` is not an error.
 ///
 /// # Panics
 ///
-/// For a URL source, panics if not polled within a Tokio runtime that has I/O and time enabled.
-/// The native extractor can also panic on a malformed PDF.
+/// Panics if not polled within a Tokio runtime that has I/O and time enabled.
 pub async fn extract_document(request: ExtractRequest) -> Result<ExtractResponse, String> {
     extract_async(request, None)
         .await
@@ -491,42 +554,51 @@ async fn extract_async(
         .max_bytes
         .unwrap_or(DEFAULT_MAX_BYTES)
         .clamp(1, MAX_BYTES);
-    let document_path = match &source {
+    let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).max(1);
+    let (document_path, content_type) = match &source {
         DocumentSource::Url(url) => {
             if let Some(progress) = &progress {
                 progress.emit(format!("document download started: {url}"));
             }
-            download_document(
-                url,
-                scratch.path(),
-                max_bytes,
-                request.timeout_ms,
-                progress.clone(),
-            )
-            .await?
+            let limits = download::Limits {
+                max_bytes: request
+                    .max_download_bytes
+                    .unwrap_or(MAX_DOWNLOAD_BYTES)
+                    .clamp(1, MAX_DOWNLOAD_BYTES),
+                timeout_ms,
+            };
+            let download = download::download(url, scratch.path(), limits).await?;
+            if let Some(progress) = &progress {
+                progress.emit(format!("document received {} bytes", download.bytes));
+            }
+            (download.path, download.content_type)
         }
         DocumentSource::Path(path) => {
             if let Some(progress) = &progress {
                 progress.emit_path("document source path", path);
             }
-            path.clone()
+            (path.clone(), None)
         }
     };
-    if !is_pdf_path(&document_path) {
-        return Err(DocumentError::UnsupportedDocument);
-    }
+    require_pdf(&document_path, content_type.as_deref()).await?;
     if let Some(progress) = &progress {
         progress.emit("document text extraction started");
     }
-    let text_path = scratch.path().join("extracted.txt");
-    let extraction = extract_pdf_text(&document_path, &text_path, progress.as_ref())?;
-    let bytes = extraction.text.as_bytes();
-    let truncated = bytes.len() > max_bytes;
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).to_string();
+    let extraction = extract::extract_pdf_text(
+        &document_path,
+        &scratch.path().join("extracted.txt"),
+        OsStr::new(extract::PDFTOTEXT),
+        timeout_ms,
+    )
+    .await?;
+    let full_text_bytes = extraction.text.len();
+    let truncated = full_text_bytes > max_bytes;
+    let mut text = extraction.text;
+    text.truncate(text.floor_char_boundary(max_bytes));
     if let Some(progress) = &progress {
         progress.emit(format!(
-            "document text extracted: {} bytes{}",
-            bytes.len(),
+            "document text extracted by {}: {full_text_bytes} bytes{}",
+            extraction.extractor,
             if truncated { " (truncated)" } else { "" }
         ));
     }
@@ -534,131 +606,51 @@ async fn extract_async(
         source: source.as_string(),
         content_type: "application/pdf".to_string(),
         artifact_kind: "document_extraction".to_string(),
+        text_bytes: text.len(),
+        full_text_bytes,
         text,
         truncated,
-        extractor: extraction.extractor,
+        extractor: extraction.extractor.to_owned(),
         fallback_used: extraction.fallback_used,
     })
 }
 
-struct PdfExtraction {
-    text: String,
-    extractor: String,
-    fallback_used: Option<String>,
-}
-
-fn extract_pdf_text(
-    document_path: &Path,
-    text_path: &Path,
-    progress: Option<&ProgressReporter>,
-) -> Result<PdfExtraction, DocumentError> {
-    if let Some(progress) = &progress {
-        progress.emit("document extraction candidates started");
+/// Refuse a file that is not a PDF.
+///
+/// Its content decides first, then the type the server declared, and the name only when that type
+/// says nothing.
+async fn require_pdf(path: &Path, content_type: Option<&str>) -> Result<(), DocumentError> {
+    // Readers accept a header anywhere in the first 1024 bytes.
+    let mut head = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(1024)
+        .read_to_end(&mut head)
+        .await?;
+    if head.windows(5).any(|window| window == b"%PDF-") {
+        return Ok(());
     }
-    let native = extract_pdf_text_native(document_path);
-    let layout = pdftotext_available()
-        .then(|| extract_pdf_text_pdftotext(document_path, text_path))
-        .transpose()?;
-    match (native, layout) {
-        (Ok(native), Some(layout)) => {
-            let native_score = extraction_quality_score(&native);
-            let layout_score = extraction_quality_score(&layout);
-            let (text, extractor, fallback_used) = if layout_score > native_score {
-                (
-                    layout,
-                    "pdftotext".to_owned(),
-                    Some(format!(
-                        "selected_higher_quality_layout_{layout_score}_over_native_{native_score}"
-                    )),
-                )
+    let media_type = content_type
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match media_type.as_str() {
+        "application/pdf" | "application/x-pdf" => Ok(()),
+        "" | "application/octet-stream" | "binary/octet-stream" => {
+            if path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+            {
+                Ok(())
             } else {
-                (
-                    native,
-                    "native".to_owned(),
-                    (layout_score < native_score).then(|| {
-                        format!(
-                            "selected_higher_quality_native_{native_score}_over_layout_{layout_score}"
-                        )
-                    }),
-                )
-            };
-            if let Some(progress) = &progress {
-                progress.emit(format!(
-                    "document extraction selected {extractor}: {} bytes",
-                    text.len()
-                ));
+                Err(DocumentError::UnsupportedDocument(
+                    "of an unknown type".to_owned(),
+                ))
             }
-            Ok(PdfExtraction {
-                text,
-                extractor,
-                fallback_used,
-            })
         }
-        (Ok(text), None) if meaningful_text(&text) => Ok(PdfExtraction {
-            text,
-            extractor: "native".to_owned(),
-            fallback_used: None,
-        }),
-        (Ok(text), None) => Ok(PdfExtraction {
-            text,
-            extractor: "native".to_owned(),
-            fallback_used: Some("native_low_text".to_owned()),
-        }),
-        (Err(_), Some(text)) => Ok(PdfExtraction {
-            text,
-            extractor: "pdftotext".to_owned(),
-            fallback_used: Some("native_unavailable".to_owned()),
-        }),
-        (Err(error), None) => Err(error),
+        _ => Err(DocumentError::UnsupportedDocument(media_type)),
     }
-}
-
-fn extraction_quality_score(text: &str) -> i64 {
-    let tokens = text.split_whitespace().collect::<Vec<_>>();
-    if tokens.is_empty() {
-        return i64::MIN;
-    }
-    let isolated = tokens
-        .iter()
-        .filter(|token| {
-            token
-                .chars()
-                .filter(|character| character.is_alphanumeric())
-                .count()
-                == 1
-        })
-        .count();
-    let suspicious_lines = text
-        .lines()
-        .filter(|line| {
-            let line_tokens = line.split_whitespace().collect::<Vec<_>>();
-            let isolated = line_tokens
-                .iter()
-                .filter(|token| token.chars().count() == 1)
-                .count();
-            line_tokens.len() >= 8 && isolated * 2 >= line_tokens.len()
-        })
-        .count();
-    let section_hits = ["experience", "education", "skills", "technologies"]
-        .iter()
-        .filter(|heading| text.to_ascii_lowercase().contains(**heading))
-        .count();
-    i64::try_from(tokens.len()).unwrap_or(i64::MAX)
-        + i64::try_from(section_hits).unwrap_or_default() * 100
-        - i64::try_from(isolated).unwrap_or(i64::MAX) * 4
-        - i64::try_from(suspicious_lines).unwrap_or(i64::MAX) * 250
-}
-
-fn extract_pdf_text_native(document_path: &Path) -> Result<String, DocumentError> {
-    pdf_extract::extract_text(document_path)
-        .map_err(|error| DocumentError::NativeExtract(error.to_string()))
-}
-
-fn meaningful_text(text: &str) -> bool {
-    text.chars()
-        .filter(|character| !character.is_whitespace())
-        .count()
-        >= 20
 }
 
 #[derive(Debug, Clone)]
@@ -695,81 +687,11 @@ fn source(request: &ExtractRequest) -> Result<DocumentSource, DocumentError> {
     }
 }
 
-async fn download_document(
-    url: &str,
-    artifact_root: &Path,
-    max_bytes: usize,
-    timeout_ms: Option<u64>,
-    progress: Option<ProgressReporter>,
-) -> Result<PathBuf, DocumentError> {
-    let client = Client::builder()
-        .timeout(Duration::from_millis(
-            timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).max(1),
-        ))
-        .user_agent(USER_AGENT)
-        .build()?;
-    let response = client.get(url).send().await?;
-    let final_url = response.url().to_string();
-    if let Some(progress) = &progress {
-        progress.emit(format!("document response received: {final_url}"));
-    }
-    let bytes = response.bytes().await?;
-    if let Some(progress) = &progress {
-        progress.emit(format!("document received {} bytes", bytes.len()));
-    }
-    let extension = if final_url.to_ascii_lowercase().contains(".pdf") {
-        "pdf"
-    } else {
-        "bin"
-    };
-    let path = artifact_root.join(format!("{}.{extension}", stable_name(&final_url)));
-    std::fs::write(&path, &bytes[..bytes.len().min(max_bytes)])?;
-    if let Some(progress) = &progress {
-        progress.emit("document download staged for extraction");
-    }
-    Ok(path)
-}
-
-fn extract_pdf_text_pdftotext(
-    document_path: &Path,
-    text_path: &Path,
-) -> Result<String, DocumentError> {
-    let output = Command::new("pdftotext")
-        .arg("-layout")
-        .arg(document_path)
-        .arg(text_path)
-        .output()?;
-    if output.status.success() {
-        std::fs::read_to_string(text_path).map_err(DocumentError::Io)
-    } else {
-        Err(DocumentError::PdfToTextFailed {
-            status: output.status.to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        })
-    }
-}
-
 fn pdftotext_available() -> bool {
-    Command::new("pdftotext")
+    Command::new(extract::PDFTOTEXT)
         .arg("-v")
         .output()
         .is_ok_and(|output| output.status.success() || !output.stderr.is_empty())
-}
-
-fn is_pdf_path(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
-}
-
-fn stable_name(value: &str) -> String {
-    let mut output = String::new();
-    for character in value.chars().take(120) {
-        output.push(match character {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => character,
-            _ => '_',
-        });
-    }
-    output.trim_matches('_').to_string()
 }
 
 fn document_scratch_directory() -> Result<tempfile::TempDir, DocumentError> {
@@ -795,8 +717,9 @@ fn extract_tool_definition() -> ToolDefinition {
             "properties": {
                 "url": { "type": "string", "description": "HTTP(S) PDF URL. Provide exactly one nonempty url or path; omit or leave empty when using path." },
                 "path": { "type": "string", "description": "Local PDF path. Provide exactly one nonempty path or url; omit or leave empty when using url." },
-                "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_BYTES },
-                "timeout_ms": { "type": "integer", "minimum": 1 }
+                "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_BYTES, "description": "Most bytes of extracted text to return. Longer text is cut and marked truncated." },
+                "max_download_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_DOWNLOAD_BYTES, "description": "Largest file to download. A larger file is refused." },
+                "timeout_ms": { "type": "integer", "minimum": 1, "description": "Time limit of the download, and of each extractor. Defaults to 30000." }
             }
         }),
     }
@@ -1046,6 +969,7 @@ mod tests {
             url: None,
             path: Some(PathBuf::from("report.pdf")),
             max_bytes: None,
+            max_download_bytes: None,
             timeout_ms: None,
         };
         let descriptor = DocumentPreparationDescriptor {
@@ -1067,6 +991,7 @@ mod tests {
             url: None,
             path: Some(PathBuf::from("report.pdf")),
             max_bytes: None,
+            max_download_bytes: None,
             timeout_ms: None,
         };
 
@@ -1096,6 +1021,7 @@ mod tests {
                 url: None,
                 path: None,
                 max_bytes: None,
+                max_download_bytes: None,
                 timeout_ms: None
             })
             .is_err()
@@ -1105,6 +1031,7 @@ mod tests {
                 url: Some("https://example.com/a.pdf".to_string()),
                 path: Some(PathBuf::from("a.pdf")),
                 max_bytes: None,
+                max_download_bytes: None,
                 timeout_ms: None,
             })
             .is_err()
@@ -1174,6 +1101,7 @@ mod tests {
             url: Some("https://example.com/a.pdf".to_string()),
             path: None,
             max_bytes: None,
+            max_download_bytes: None,
             timeout_ms: None,
         })
         .expect("url source");
@@ -1199,6 +1127,8 @@ mod tests {
             artifact_kind: "document_extraction".to_owned(),
             text: "extracted".to_owned(),
             truncated: false,
+            text_bytes: 9,
+            full_text_bytes: 9,
             extractor: "native".to_owned(),
             fallback_used: None,
         };
@@ -1214,14 +1144,6 @@ mod tests {
                     .contains_key(removed)
             );
         }
-    }
-
-    #[test]
-    fn stable_names_are_path_safe() {
-        assert_eq!(
-            stable_name("https://example.com/a file.pdf"),
-            "https___example.com_a_file.pdf"
-        );
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn request_rows(
         text(arguments, "path").map(|path| context.display_path(path).to_string()),
         style,
     );
-    for key in ["url", "max_bytes", "timeout_ms"] {
+    for key in ["url", "max_bytes", "max_download_bytes", "timeout_ms"] {
         push_kv(&mut rows, key, value(arguments, key), style);
     }
     rows
@@ -81,13 +81,21 @@ fn extract_rows(payload: &Value, width: u16, style: ToolCardStyle) -> Vec<Line> 
         push_kv(&mut rows, "fallback", text(payload, "fallback_used"), style);
     }
     if payload.get("truncated").and_then(Value::as_bool) == Some(true) {
-        push_kv(&mut rows, "truncated", Some("yes"), style);
+        let summary = truncation_summary(payload).unwrap_or_else(|| "yes".to_owned());
+        push_kv(&mut rows, "truncated", Some(summary), style);
     }
     if let Some(text) = text(payload, "text") {
         rows.push(Line::raw(""));
         rows.extend(preview_rows(text, width, style));
     }
     rows
+}
+
+/// How much of the text is there, when the result says it.
+fn truncation_summary(payload: &Value) -> Option<String> {
+    let full = payload.get("full_text_bytes").and_then(Value::as_u64)?;
+    let kept = payload.get("text_bytes").and_then(Value::as_u64)?;
+    Some(format!("{kept} of {full} bytes"))
 }
 
 fn status_rows(payload: &Value, style: ToolCardStyle) -> Vec<Line> {
