@@ -2849,8 +2849,12 @@ impl App {
         self.snapshot.status = status;
         self.snapshot.line_counts = line_counts;
         self.observe_listed();
-        self.pulls
-            .set_remote(&self.snapshot.remotes, &self.config.pull_requests.remote);
+        if self
+            .pulls
+            .set_remote(&self.snapshot.remotes, &self.config.pull_requests.remote)
+        {
+            self.activity.end(crate::activity::Load::PullRequests);
+        }
         self.refresh_branch_colors();
         if self.remote.as_ref().is_some_and(|remote| {
             !self

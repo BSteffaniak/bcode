@@ -140,6 +140,10 @@ impl PullRequests {
         self.list.clear();
         self.matched.clear();
         self.requested = None;
+        // Answers and matches still on their way are about the repository left behind.
+        self.loading = false;
+        self.generation += 1;
+        self.match_generation += 1;
         self.status = match &repository {
             None => PullStatus::NoRemote,
             Some(repository) if !source.serves(repository) => {
@@ -205,8 +209,8 @@ impl PullRequests {
         Some((source, repository, self.generation))
     }
 
-    /// Apply an answer. Returns whether pull requests changed (so branches should be matched
-    /// again).
+    /// Apply an answer, unless it is to an earlier request or about another repository.
+    /// Returns whether pull requests changed (so branches should be matched again).
     pub fn answer(&mut self, generation: u64, result: Result<PullRequestList, ForgeError>) -> bool {
         if generation != self.generation {
             return false;
@@ -707,5 +711,46 @@ mod tests {
         assert!(!pulls.answer(generation, Err(ForgeError::Failed("offline".into()))));
         assert_eq!(pulls.status, PullStatus::Failed("offline".into()));
         assert_eq!(pulls.list.len(), 1);
+    }
+
+    #[test]
+    fn answers_about_the_remote_left_behind_are_thrown_away() {
+        let git = |path: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = ("git@github.com:octo/old.git", "git@github.com:octo/new.git");
+        git(dir.path(), &["init", "--quiet"]);
+        git(dir.path(), &["remote", "add", "origin", old]);
+        let repo = Repository::discover(dir.path(), bcode_git::CommandLog::default()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let hour = Duration::from_secs(3600);
+        let source: Arc<dyn PullRequestSource> =
+            Arc::new(Fixed(vec![pull(1, "x", PullRequestState::Open, None)]));
+        let mut pulls = PullRequests::new(Some(source), Some(cache.path().to_owned()));
+        pulls.set_remote(&repo.remotes().unwrap(), "origin");
+        let (source, repository, late) = pulls.due(hour, false).unwrap();
+        let matching = pulls.match_generation;
+
+        // The remote changes while the forge is still being asked.
+        git(dir.path(), &["remote", "set-url", "origin", new]);
+        assert!(pulls.set_remote(&repo.remotes().unwrap(), "origin"));
+        assert_ne!(pulls.match_generation, matching);
+        assert!(!pulls.answer(late, source.pull_requests(&repository)));
+        assert_eq!(pulls.status, PullStatus::Loading);
+        assert_eq!(pulls.list, []);
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+
+        // The new repository is asked about at once, and a late answer does not end that.
+        let (_, repository, generation) = pulls.due(hour, false).unwrap();
+        assert_eq!(repository.name, "new");
+        assert!(!pulls.answer(late, Err(ForgeError::Failed("late".into()))));
+        assert!(pulls.due(hour, true).is_none());
+        assert!(pulls.answer(generation, source.pull_requests(&repository)));
     }
 }
