@@ -5,8 +5,8 @@
 #![allow(clippy::multiple_crate_versions)]
 use bcode_claude_code::{
     BillingRoute, CallbackResponse, ClaudeSession, ControlRequest, Error, Event, IdentityState,
-    LaunchOptions, Limits, NativeAuthSupport, NativeEnvironment, SettingsInheritance, Settlement,
-    SettlementSupport, auth_status,
+    LaunchOptions, Limits, NativeAuthSupport, NativeEnvironment, Refusal, SettingsInheritance,
+    Settlement, SettlementSupport, auth_status,
 };
 use std::{collections::BTreeMap, time::Duration};
 
@@ -593,7 +593,7 @@ async fn model_and_permission_mode_switch_between_turns_after_native_acknowledgm
     // Native rejection is reported without terminating the session.
     assert!(matches!(
         client.select_model(&models, "claude-opus-4-1").await,
-        Err(Error::Protocol)
+        Err(Error::Refused(Refusal::UnknownModel))
     ));
     assert!(client.is_control_ready());
     for mode in [
@@ -624,5 +624,52 @@ async fn model_switch_is_rejected_while_a_foreground_turn_is_active() {
         client.select_model(&models, "sonnet").await,
         Err(Error::InvalidConfiguration(_))
     ));
+    session.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_model_id_that_is_not_listed_is_used_when_claude_code_takes_it() {
+    let start = async || {
+        let fake = Fake::new("configure");
+        let session = ClaudeSession::spawn(fake.options.clone())
+            .await
+            .expect("spawn");
+        let initialize = session.client().initialize().await.expect("initialize");
+        (fake, session, initialize)
+    };
+    let (_fake, session, _) = start().await;
+    let client = session.client();
+    for (model, taken) in [
+        ("claude-opus-4-6", true),
+        ("claude-opus-4-1", false),
+        ("opus-of-tomorrow", false),
+    ] {
+        let answer = client.takes_unlisted_model(model).await.expect("an answer");
+        assert_eq!(answer, taken, "{model}");
+    }
+    // Not to know is no answer.
+    let busy = client.takes_unlisted_model("claude-busy-1").await;
+    assert!(matches!(busy, Err(Error::Refused(Refusal::Other))));
+    let silent = client.takes_unlisted_model("claude-silent-1").await;
+    assert!(matches!(silent, Err(Error::Uncertain)));
+    session.close().await;
+
+    let (_fake, session, initialize) = start().await;
+    let client = session.client();
+    let selected = client
+        .select_model_before_prompt(&initialize, "claude-opus-4-6")
+        .await
+        .expect("a model that it takes");
+    assert_eq!(selected.effective.as_deref(), Some("claude-opus-4-6"));
+    session.close().await;
+
+    let (_fake, session, initialize) = start().await;
+    let client = session.client();
+    let refused = client
+        .select_model_before_prompt(&initialize, "claude-opus-4-1")
+        .await;
+    assert!(refused.is_err());
+    // Nothing can be sent to another model instead.
+    assert!(!client.is_control_ready());
     session.close().await;
 }

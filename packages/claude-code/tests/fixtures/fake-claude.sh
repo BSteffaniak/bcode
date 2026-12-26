@@ -38,8 +38,15 @@ while IFS= read -r frame; do
         *'"model":"sonnet"'*)
           printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"model":"claude-sonnet-4-6"}}}\n' "$request_id"
           ;;
+        *'"model":"claude-opus-4-6"'*)
+          printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"model":"claude-opus-4-6"}}}\n' "$request_id"
+          ;;
+        *'"model":"claude-busy-1"'*)
+          printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"API error: 429 slow down","error_code":"rate_limit"}}\n' "$request_id"
+          ;;
+        *'"model":"claude-silent-1"'*) ;;
         *)
-          printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"unknown model"}}\n' "$request_id"
+          printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"unknown model","error_code":"not_found"}}\n' "$request_id"
           ;;
       esac
       ;;

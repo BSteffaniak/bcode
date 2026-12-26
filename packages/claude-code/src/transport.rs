@@ -325,7 +325,7 @@ impl ControlTicket {
     }
     /// Wait for a correlated response. Timeout/disconnect are uncertain, not rejection.
     /// # Errors
-    /// Returns `Uncertain` on timeout/lost connection, or a sanitized native protocol error.
+    /// Returns `Uncertain` on timeout/lost connection, or `Refused` with the native error's kind.
     pub async fn wait(mut self) -> Result<Value, Error> {
         let receiver = self.response.take().ok_or(Error::Uncertain)?;
         let result = match tokio::time::timeout(self.shared.limits.request_timeout, receiver).await
@@ -1215,7 +1215,7 @@ fn handle_control_response(value: &Value, shared: &Shared, state: &mut State) ->
         .ok_or(Error::Protocol)?;
     let response = match body.get("subtype").and_then(Value::as_str) {
         Some("success") => Ok(body.get("response").cloned().unwrap_or_else(|| json!({}))),
-        Some("error") => Err(Error::Protocol),
+        Some("error") => Err(Error::Refused(crate::models::refusal(body))),
         _ => return Err(Error::Protocol),
     };
     if state.initialization_request_id.as_deref() == Some(id)
@@ -1867,7 +1867,7 @@ mod sdk_handshake_tests {
             .unwrap();
         };
         let (result, ()) = tokio::join!(rejecting, native);
-        assert!(matches!(result, Err(Error::Protocol)));
+        assert!(matches!(result, Err(Error::Refused(crate::Refusal::Other))));
         assert!(client.shared.lock().pending.is_empty());
         let mut cancelling = Box::pin(client.refresh_sdk_catalogs_acknowledged());
         tokio::select! {

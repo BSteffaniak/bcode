@@ -38,6 +38,16 @@ pub use transport::{
     PhysicalReap,
 };
 
+/// Why the native tool refused a control request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// There is no model of that name.
+    UnknownModel,
+    /// Anything else, such as a rate limit, a server error or a check that got no answer. The same
+    /// request may succeed later.
+    Other,
+}
+
 /// Transport errors deliberately omit native output and credential-bearing payloads.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -48,8 +58,10 @@ pub enum Error {
     /// A native I/O operation failed. Delivery may already have happened.
     #[error("Claude Code I/O failed")]
     Io(#[from] std::io::Error),
-    /// Native data or an identifier is malformed or unsupported, the native tool answered with
-    /// an error, or a submission UUID was reused.
+    /// The native tool answered a control request with an error. Its text is not kept.
+    #[error("Claude Code refused the request")]
+    Refused(Refusal),
+    /// Native data or an identifier is malformed or unsupported, or a submission UUID was reused.
     #[error("unsupported or malformed Claude Code protocol")]
     Protocol,
     /// A configured or fixed memory/concurrency bound was exceeded.

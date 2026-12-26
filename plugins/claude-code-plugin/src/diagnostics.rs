@@ -66,7 +66,9 @@ impl Refresh {
     pub(super) const fn classify(result: &Result<(), bcode_claude_code::Error>) -> Self {
         match result {
             Ok(()) => Self::Acknowledged,
-            Err(bcode_claude_code::Error::Protocol) => Self::Rejected,
+            Err(bcode_claude_code::Error::Protocol | bcode_claude_code::Error::Refused(_)) => {
+                Self::Rejected
+            }
             Err(_) => Self::Unknown,
         }
     }

@@ -1,6 +1,6 @@
 //! Bounded native initialize metadata, exact pre-prompt model selection, and mid-session
 //! model/permission-mode control between foreground turns.
-use crate::{ClaudeClient, ControlRequest, Error, PermissionMode};
+use crate::{ClaudeClient, ControlRequest, Error, PermissionMode, Refusal};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -136,6 +136,26 @@ fn selection_response_with_contract(
     })
 }
 
+/// What a native error answer means. Releases that give no `error_code` only say it in words.
+pub fn refusal(body: &Value) -> Refusal {
+    let text = |key| body.get(key).and_then(Value::as_str);
+    let unknown = text("error_code").map_or_else(
+        || {
+            text("error").is_some_and(|error| {
+                error.starts_with("Model ")
+                    && (error.contains(" not found")
+                        || error.contains(" is not a recognized model id"))
+            })
+        },
+        |code| matches!(code, "not_found" | "not_recognized"),
+    );
+    if unknown {
+        Refusal::UnknownModel
+    } else {
+        Refusal::Other
+    }
+}
+
 fn concrete_model_id(model: &str) -> bool {
     valid_id(model)
         && model.starts_with("claude-")
@@ -147,13 +167,42 @@ fn concrete_model_id(model: &str) -> bool {
 }
 
 impl ClaudeClient {
-    /// Select an exact advertised key on this initialized transport before any user prompt.
+    /// Ask the native side for a model that its list does not have, before any user prompt.
+    ///
+    /// Claude Code lists short names, and also takes the full IDs of models. For an ID that it does
+    /// not list, it asks its API with a request of one token to that model, which counts like any
+    /// other. Only a full ID is asked for. Only an answer that names exactly that ID means yes, and
+    /// only Claude Code's word that there is no such model means no.
+    ///
+    /// The transport keeps the model it was last asked for, so use one that is for discovery.
+    /// # Errors
+    /// Not control-ready, a prompt already submitted, or an uncertain transport outcome. Also
+    /// [`Refusal::Other`] when Claude Code could not find out, for example because of a rate limit;
+    /// it may tell later.
+    pub async fn takes_unlisted_model(&self, model: &str) -> Result<bool, Error> {
+        if !concrete_model_id(model) {
+            return Ok(false);
+        }
+        if !self.is_control_ready() || !self.is_before_first_prompt() {
+            return Err(Error::InvalidConfiguration(
+                "model selection requires pre-prompt custody",
+            ));
+        }
+        match self.request_model(model).await {
+            Ok(response) => Ok(response.get("model").and_then(Value::as_str) == Some(model)),
+            Err(Error::Refused(Refusal::UnknownModel)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Select an advertised key, or the full ID of a model, on this initialized transport before
+    /// any user prompt.
     /// The caller must retain exclusive custody until this operation completes. Native
     /// advertised route aliases use only the verified native acknowledgment contract;
     /// no catalog alias resolution, unknown-key fallback, retry or inference is performed.
     /// # Errors
     /// Not control-ready or a prompt already submitted, missing discovery, unknown model, native
-    /// rejection, mismatched effective model or uncertain transport outcome.
+    /// rejection (`Refused`), mismatched effective model or uncertain transport outcome.
     /// A failure terminates this transport so it cannot later submit with a native default.
     pub async fn select_model_before_prompt(
         &self,
@@ -167,6 +216,15 @@ impl ClaudeClient {
                 ));
             }
             let models = available_models(initialize)?;
+            if concrete_model_id(model) && !models.iter().any(|entry| entry.value == model) {
+                let selection = self.set_model(model, false).await?;
+                // Without its name in the answer, another model could have been chosen.
+                return if selection.effective.is_some() {
+                    Ok(selection)
+                } else {
+                    Err(Error::Protocol)
+                };
+            }
             self.set_advertised_model(&models, model).await
         }
         .await;
@@ -216,14 +274,30 @@ impl ClaudeClient {
                 "model is not native-advertised",
             ));
         }
-        let response = self
-            .request(ControlRequest::SetModel {
-                model: model.into(),
-            })
-            .await?
-            .wait()
-            .await?;
-        selection_response_with_contract(model, &response, self.model_selection_contract(), true)
+        self.set_model(model, true).await
+    }
+
+    async fn set_model(
+        &self,
+        model: &str,
+        advertised: bool,
+    ) -> Result<NativeModelSelection, Error> {
+        let response = self.request_model(model).await?;
+        selection_response_with_contract(
+            model,
+            &response,
+            self.model_selection_contract(),
+            advertised,
+        )
+    }
+
+    async fn request_model(&self, model: &str) -> Result<Value, Error> {
+        self.request(ControlRequest::SetModel {
+            model: model.into(),
+        })
+        .await?
+        .wait()
+        .await
     }
 
     /// Change the native permission mode for subsequent native tool use.
@@ -250,6 +324,57 @@ impl ClaudeClient {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_missing_model_is_an_unknown_one() {
+        // Answers of Claude Code 2.1.358 to a model that it does not list.
+        for (code, error, expected) in [
+            (
+                Some("not_found"),
+                "Model 'x' not found",
+                Refusal::UnknownModel,
+            ),
+            (
+                Some("rate_limit"),
+                "API error: 429 model: x · model not changed",
+                Refusal::Other,
+            ),
+            (
+                Some("check_server_error"),
+                "API error: 500 not found · model not changed",
+                Refusal::Other,
+            ),
+            (
+                Some("check_unreachable"),
+                "Couldn't confirm model \"x\" with the API. Try again.",
+                Refusal::Other,
+            ),
+            (
+                Some("unavailable_for_account"),
+                "Model 'x' isn't available for your account",
+                Refusal::Other,
+            ),
+            // Without a code.
+            (None, "Model 'x' not found", Refusal::UnknownModel),
+            (
+                None,
+                "Model \"x\" is not a recognized model id. Run /model to see available models.",
+                Refusal::UnknownModel,
+            ),
+            (
+                None,
+                "API error: 429 slow down · model not changed",
+                Refusal::Other,
+            ),
+        ] {
+            let mut body = json!({"subtype":"error","request_id":"1","error":error});
+            if let Some(code) = code {
+                body["error_code"] = code.into();
+            }
+            assert_eq!(refusal(&body), expected, "{body}");
+        }
+        assert_eq!(refusal(&json!({"subtype":"error"})), Refusal::Other);
+    }
 
     #[test]
     fn discovery_is_exact_bounded_metadata_not_a_builtin_catalog() {
