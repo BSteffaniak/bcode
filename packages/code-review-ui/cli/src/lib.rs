@@ -52,6 +52,13 @@ fn chosen_bcode(option: Option<PathBuf>, bcode_bin: Option<OsString>) -> ReviewB
 
 /// Run the review command, asking the executable to register its daemon only
 /// when the user has not selected an installed Bcode.
+///
+/// The arguments are the process's own, and `-C` changes its working directory. For `--help`,
+/// `--version` or a usage error, the process exits here instead of returning.
+///
+/// # Panics
+///
+/// Panics if printing to standard output or standard error fails.
 pub async fn run(embed_bcode: impl FnOnce() -> Result<(), String>) -> ExitCode {
     let args = Args::parse();
     if let Some(path) = &args.path
