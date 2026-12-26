@@ -501,10 +501,18 @@ fn parse_git_remote(url: &str) -> Result<GitRemote, GitError> {
         )));
     }
     let repository = RepositoryRef::from_remote_url(url)
-        .filter(|repository| !is_known_non_repo_path(&repository.owner))
+        .filter(|repository| {
+            !repository
+                .owner
+                .split('/')
+                .next()
+                .is_some_and(is_known_non_repo_path)
+        })
         .ok_or_else(|| {
             GitError::InvalidRequest(if scheme.is_some() {
-                "Git URL must include host, owner/group and repository".to_string()
+                "Git URL must name a repository by host, owner or group path, and repository, \
+                 without the path of a page in it (such as /tree/main)"
+                    .to_string()
             } else {
                 "url must be an http(s), ssh, git, or scp-like Git remote URL".to_string()
             })
@@ -563,8 +571,9 @@ fn is_known_non_repo_path(segment: &str) -> bool {
 
 fn default_destination(root: &Path, remote: &GitRemote) -> PathBuf {
     let mut path = root.join("git").join(sanitize_path_component(&remote.host));
-    if let Some(owner) = remote.owner.as_deref() {
-        path = path.join(sanitize_path_component(owner));
+    // A directory per group: `group/sub` and `group_sub` are different owners.
+    for group in remote.owner.iter().flat_map(|owner| owner.split('/')) {
+        path = path.join(sanitize_path_component(group));
     }
     path.join(sanitize_path_component(&remote.repo))
 }
@@ -801,6 +810,14 @@ mod tests {
     }
 
     #[test]
+    fn clones_repositories_in_nested_groups() {
+        let remote = parse_git_remote("https://gitlab.com/group/sub/project").expect("repo");
+        assert_eq!(remote.clone_url, "https://gitlab.com/group/sub/project.git");
+        assert_eq!(remote.owner.as_deref(), Some("group/sub"));
+        assert_eq!(remote.repo, "project");
+    }
+
+    #[test]
     fn preserves_scp_like_remotes() {
         let remote = parse_git_remote("git@gitlab.com:group/project.git").expect("repo");
         assert_eq!(remote.host, "gitlab.com");
@@ -810,7 +827,25 @@ mod tests {
     #[test]
     fn rejects_non_repo_urls() {
         assert!(parse_git_remote("https://example.com/repo").is_err());
+        assert!(parse_git_remote("https://gitlab.com/explore/projects/topics").is_err());
+        let error = parse_git_remote("https://github.com/owner/repo/tree/main").unwrap_err();
+        assert!(error.to_string().contains("/tree/main"), "{error}");
         assert!(parse_git_remote("https://github.com/features/actions").is_err());
+    }
+
+    #[test]
+    fn nested_groups_and_flat_ones_get_their_own_directories() {
+        let destination = |url: &str| {
+            default_destination(Path::new(""), &parse_git_remote(url).expect("repository"))
+        };
+        assert_eq!(
+            destination("https://gitlab.com/group/sub/tool"),
+            PathBuf::from("git/gitlab.com/group/sub/tool")
+        );
+        assert_eq!(
+            destination("https://gitlab.com/group_sub/tool"),
+            PathBuf::from("git/gitlab.com/group_sub/tool")
+        );
     }
 
     #[test]

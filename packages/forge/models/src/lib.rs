@@ -10,12 +10,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Public hosts where a repository is always `owner/name`.
+const HOSTS_WITHOUT_NESTED_GROUPS: [&str; 3] = ["github.com", "bitbucket.org", "codeberg.org"];
+
 /// A repository on a forge, as named by a git remote URL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RepositoryRef {
     /// Host name (`github.com`).
     pub host: String,
-    /// Owner or group (`octocat`).
+    /// Owner or group (`octocat`); a nested group is its whole path (`group/subgroup`).
     pub owner: String,
     /// Repository name, without `.git` (`hello-world`).
     pub name: String,
@@ -34,8 +37,11 @@ impl RepositoryRef {
     /// owner and repository, but a path with a drive letter and forward slashes (`C:/dir/repo`)
     /// is read as scp-like.
     ///
-    /// The host is lowercased and loses any port. Path segments after the second are ignored, so
-    /// a repository in a nested group is misread.
+    /// The host is lowercased and loses any port. The last path segment is the repository and
+    /// everything before it the owner, so nested groups are kept. `None` as well for a path that
+    /// cannot be a repository's: more than two segments on a host without nested groups (such as
+    /// `https://github.com/owner/repo/pull/1`), or a `-` segment, which starts a page's path on
+    /// GitLab.
     #[must_use]
     pub fn from_remote_url(url: &str) -> Option<Self> {
         let url = url.trim();
@@ -59,19 +65,24 @@ impl RepositoryRef {
             }
             (user_host.rsplit('@').next()?, path)
         };
-        let mut segments = path
-            .trim_start_matches('/')
+        let host = host.to_ascii_lowercase();
+        let segments: Vec<&str> = path
             .split('/')
-            .filter(|segment| !segment.is_empty());
-        let owner = segments.next()?;
-        let name = segments.next()?;
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let (name, owner) = segments.split_last()?;
         let name = name.strip_suffix(".git").unwrap_or(name);
-        if host.is_empty() || owner.is_empty() || name.is_empty() {
+        if host.is_empty()
+            || owner.is_empty()
+            || name.is_empty()
+            || segments.contains(&"-")
+            || (owner.len() > 1 && HOSTS_WITHOUT_NESTED_GROUPS.contains(&host.as_str()))
+        {
             return None;
         }
         Some(Self {
-            host: host.to_ascii_lowercase(),
-            owner: owner.to_owned(),
+            host,
+            owner: owner.join("/"),
             name: name.to_owned(),
         })
     }
@@ -319,9 +330,7 @@ pub trait PullRequestSource: Send + Sync {
     /// * [`ForgeError::Forbidden`] when the credentials may not do this.
     /// * [`ForgeError::Unavailable`] when the forge cannot be reached, fails on its side, or is
     ///   rate limiting.
-    /// * [`ForgeError::Failed`] when the request fails in another way. A source that uses a
-    ///   command-line client may also report missing or rejected credentials, or an unreachable
-    ///   forge, this way.
+    /// * [`ForgeError::Failed`] when the request fails in another way.
     ///
     /// # Panics
     /// An implementation may panic when called in an asynchronous context; `bcode_forge`'s GitHub
