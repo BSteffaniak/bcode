@@ -268,8 +268,8 @@ impl ResponsesInputAssembler {
     /// Start an input that continues a stored response covering all of `covered`.
     ///
     /// Tool calls at the end of `covered` were issued by the stored response, which still waits for
-    /// their outputs. They are open here without being part of the input. Calls followed by later
-    /// covered content were already answered.
+    /// their outputs. They are open here without being part of the input. Calls followed by a
+    /// covered user or tool message were already answered.
     #[must_use]
     pub fn continuing(
         covered: &[bcode_model::ModelMessage],
