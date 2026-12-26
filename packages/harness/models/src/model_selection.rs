@@ -10,7 +10,9 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-/// Discovery is one complete bounded native snapshot, not an unbounded catalog scan.
+/// Discovery is one bounded native snapshot, not an unbounded catalog scan.
+///
+/// The response cannot tell that models were left out to keep this bound.
 pub const MAX_HARNESS_MODELS: usize = 128;
 
 impl HarnessModel {
