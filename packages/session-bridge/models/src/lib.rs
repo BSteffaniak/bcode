@@ -290,7 +290,8 @@ pub enum BridgeRequest {
         permission_id: String,
         /// Allow or deny.
         approve: bool,
-        /// Remember the answer as a rule.
+        /// Remember the answer for later calls. Only works for a request that an active skill's
+        /// policy caused; no other answer is remembered, and the response does not say so.
         #[serde(default)]
         remember: bool,
     },
@@ -544,7 +545,7 @@ pub enum BridgeResponse {
     Submitted {
         /// The turn.
         turn_id: String,
-        /// Whether the turn waits behind another one.
+        /// Currently always `false`, even when the turn waits behind another one.
         queued: bool,
     },
     /// Permission requests waiting for an answer.
@@ -888,7 +889,7 @@ pub struct SessionView {
     /// Token and cost totals.
     #[serde(default)]
     pub usage: Usage,
-    /// Error the session reports, if any.
+    /// Error the session reports. Currently always `None`; a failed turn shows in `last_turn`.
     #[serde(default)]
     pub error: Option<String>,
     /// How the most recent finished turn ended, so an application sees a turn that failed
