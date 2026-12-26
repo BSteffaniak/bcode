@@ -30,6 +30,9 @@ pub trait TurnFixture: Default + Send + Sync + 'static {
     /// The product manifest declaring `model-provider/v1`.
     const MANIFEST: &'static str;
 
+    /// Change what the fake provider claims about its models.
+    fn adjust_models(_: &mut bcode_model::ModelList) {}
+
     fn run_turn(
         &self,
         fake: &FakeProviderPlugin,
@@ -78,9 +81,12 @@ impl<T: TurnFixture> Plugin for FixtureProvider<T> {
 }
 
 /// Answer every `model-provider/v1` operation except `run_turn` with the fake provider in
-/// `$fake`.
+/// `$fake`, and pass its models through `$adjust` when given.
 macro_rules! delegate_to_fake_provider {
     ($fake:ident) => {
+        crate::test_model_provider::delegate_to_fake_provider!($fake, |_| {});
+    };
+    ($fake:ident, $adjust:expr) => {
         async fn capabilities(
             &self,
             cx: &bmux_plugin_sdk::author::Call,
@@ -94,7 +100,11 @@ macro_rules! delegate_to_fake_provider {
             cx: &bmux_plugin_sdk::author::Call,
             request: bcode_model::ModelListRequest,
         ) -> bmux_plugin_sdk::author::Result<bcode_model::ModelList> {
-            bcode_model::contract::v1::ModelProvider::models(&self.$fake, cx, request).await
+            let adjust: fn(&mut bcode_model::ModelList) = $adjust;
+            let mut models =
+                bcode_model::contract::v1::ModelProvider::models(&self.$fake, cx, request).await?;
+            adjust(&mut models);
+            Ok(models)
         }
 
         async fn validate_config(
@@ -149,5 +159,5 @@ impl<T: TurnFixture> ModelProvider for FixtureProvider<T> {
             .await
     }
 
-    delegate_to_fake_provider!(fake);
+    delegate_to_fake_provider!(fake, T::adjust_models);
 }

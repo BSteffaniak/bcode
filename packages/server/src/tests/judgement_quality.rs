@@ -21,7 +21,7 @@ async fn run_capture_turn(
     .await
 }
 
-async fn run_capture_turn_with_execution(
+pub async fn run_capture_turn_with_execution(
     state: &Arc<ServerState>,
     session: SessionId,
     text: String,
@@ -126,7 +126,7 @@ async fn run_capture_turn_with_execution(
     completion
 }
 
-fn configure_normal_turn(state: &mut ServerState) {
+pub fn configure_normal_turn(state: &mut ServerState) {
     state.startup_config.skills.enabled = false;
     state.startup_config.system_prompt.mode = bcode_config::SystemPromptMode::Replace;
     state.startup_config.system_prompt.text = Some("Offline integration fixture. Preserve objectives, settled results and completion authority.".into());
@@ -152,7 +152,7 @@ fn configure_normal_turn(state: &mut ServerState) {
         .insert("fake_prompt_tool_directives".into(), "true".into());
 }
 
-async fn create_capture_session(state: &ServerState, root: &std::path::Path) -> SessionId {
+pub async fn create_capture_session(state: &ServerState, root: &std::path::Path) -> SessionId {
     let session = state
         .sessions
         .create_session(None, root.into())
