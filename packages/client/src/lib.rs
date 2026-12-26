@@ -6372,10 +6372,10 @@ impl BcodeClient {
         }
     }
 
-    /// Request cancellation only of the specified live or interrupted turn.
+    /// Request cancellation only of the specified live, queued or interrupted turn.
     ///
-    /// An interrupted turn is ended without replaying tools. Prior effects remain unverifiable.
-    /// Never clears queued work. A true acknowledgement is not by itself a terminal observation.
+    /// A queued turn never starts. An interrupted turn is ended without replaying tools. Prior
+    /// effects remain unverifiable. Never clears other queued work. A true acknowledgement is not by itself a terminal observation.
     ///
     /// # Errors
     ///

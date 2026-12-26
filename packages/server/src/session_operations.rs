@@ -1519,6 +1519,8 @@ async fn starting_turn(
 }
 
 /// Request canonical turn cancellation through the queued command path.
+///
+/// A target that has not started yet is taken out of the queue; other queued input stays.
 pub async fn cancel_turn(
     state: &Arc<ServerState>,
     session_id: bcode_session_models::SessionId,
@@ -1578,7 +1580,15 @@ pub async fn cancel_turn(
         .await
         {
             Ok(true) => return Ok(true),
-            Ok(false) => {}
+            Ok(false) => {
+                if Box::pin(super::submission_recovery::cancel_queued_turn(
+                    state, session_id, turn_id,
+                ))
+                .await?
+                {
+                    return Ok(true);
+                }
+            }
             // Recovery refuses a turn that holds execution ownership. One that began
             // starting after the check above is live: its actor takes the cancellation.
             Err(_) if starting_turn(state, session_id, turn_id).await => {}

@@ -135,8 +135,9 @@ Those controls must also be supplied by the execution integration.
   outcome: integrations must still observe the admitted turn's final event.
   The application client now exposes `cancel_exact_session_turn(session_id,
   turn_id)`, carrying the expected identity through IPC to the queue fence and
-  never clearing unrelated queued work. It only targets an active turn: false
-  does not prove the receipt completed or that queued work was cancelled.
+  never clearing unrelated queued work. An active turn is stopped, and a turn that
+  still waits in the queue is taken out of it. False does not prove the receipt
+  completed.
   Opt-in CLI timeout cancellation invokes this operation and performs a bounded
   terminal-outcome check; expiry of that check still leaves work unverified.
 * A transport failure or required resynchronization does not prove completion or
