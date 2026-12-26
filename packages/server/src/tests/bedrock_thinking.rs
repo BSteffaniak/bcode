@@ -122,6 +122,7 @@ async fn run_user_turn(
     state: &Arc<ServerState>,
     session_id: SessionId,
     address: std::net::SocketAddr,
+    effort: &str,
 ) -> ModelTurnCompletion {
     let provider_context = bcode_model::ProviderRequestContext {
         settings: BTreeMap::from([
@@ -135,16 +136,27 @@ async fn run_user_turn(
         )]),
         ..bcode_model::ProviderRequestContext::default()
     };
-    state.session_model_selections.lock().await.insert(
-        session_id,
-        SessionModelSelection {
-            provider_plugin_id: Some("bcode.bedrock".to_string()),
-            model_id: Some(MODEL.to_string()),
-            reasoning_effort: Some("high".to_string()),
-            provider_context,
-            ..SessionModelSelection::default()
-        },
-    );
+    let selection = SessionModelSelection {
+        provider_plugin_id: Some("bcode.bedrock".to_string()),
+        model_id: Some(MODEL.to_string()),
+        reasoning_effort: Some(effort.to_string()),
+        provider_context,
+        ..SessionModelSelection::default()
+    };
+    run_turn_with(state, session_id, selection).await
+}
+
+/// Run one user turn of the session with `selection`, through the session's own queue.
+pub(super) async fn run_turn_with(
+    state: &Arc<ServerState>,
+    session_id: SessionId,
+    selection: SessionModelSelection,
+) -> ModelTurnCompletion {
+    state
+        .session_model_selections
+        .lock()
+        .await
+        .insert(session_id, selection);
     let trigger = state
         .sessions
         .append_event(
@@ -227,7 +239,7 @@ async fn signed_thinking_returns_over_two_tool_rounds_and_stays_out_of_the_trans
         .id;
     let state = Arc::new(bedrock_state(sessions));
 
-    let completion = run_user_turn(&state, session_id, address).await;
+    let completion = run_user_turn(&state, session_id, address, "high").await;
     assert_eq!(completion.outcome, ModelTurnOutcome::Completed);
 
     let bodies = service.join().expect("service ends");
@@ -284,4 +296,37 @@ async fn signed_thinking_returns_over_two_tool_rounds_and_stays_out_of_the_trans
         .expect("delete session");
     assert!(!holds_thinking().await);
     drop(state);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_thinking_returns_after_the_effort_changed() {
+    let called = [
+        json!({"type": "thinking", "thinking": "think first", "signature": "sig-first"}),
+        json!({
+            "type": "tool_use", "id": "call-a", "name": "filesystem_read",
+            "input": {"path": "a.txt"},
+        }),
+    ];
+    let done = || response(&[json!({"type": "text", "text": "done"})], "end_turn");
+    let (address, service) = simulated_service(vec![response(&called, "tool_use"), done(), done()]);
+
+    let directory = tempfile::tempdir().expect("working directory");
+    std::fs::write(directory.path().join("a.txt"), "content a").expect("write a");
+    let store = tempfile::tempdir().expect("session store");
+    let sessions = SessionManager::persistent(store.path()).expect("persistent sessions");
+    let session_id = sessions
+        .create_session(None, directory.path().to_path_buf())
+        .await
+        .expect("create session")
+        .id;
+    let state = Arc::new(bedrock_state(sessions));
+    for effort in ["high", "low"] {
+        let completion = run_user_turn(&state, session_id, address, effort).await;
+        assert_eq!(completion.outcome, ModelTurnOutcome::Completed);
+    }
+    drop(state);
+
+    let bodies = service.join().expect("service ends");
+    assert_ne!(bodies[1]["thinking"], bodies[2]["thinking"]);
+    assert!(bodies[2].to_string().contains("sig-first"));
 }
