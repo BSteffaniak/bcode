@@ -207,6 +207,15 @@ impl FileSelection {
             || self.all
             || self.unchanged_since_look
     }
+
+    /// The paths named, without surrounding spaces and a leading `./`; blank ones left out.
+    fn named_paths(&self) -> BTreeSet<String> {
+        self.paths
+            .iter()
+            .map(|path| path.trim().trim_start_matches("./").to_owned())
+            .filter(|path| !path.is_empty())
+            .collect()
+    }
 }
 
 /// What a bulk viewed change did.
@@ -440,8 +449,8 @@ impl ReviewTools<'_> {
     ///
     /// # Errors
     ///
-    /// * [`AssistantError::Invalid`] when `selection` sets no selector, a glob is invalid, or a
-    ///   layer is not one of the review's.
+    /// * [`AssistantError::Invalid`] when `selection` sets no selector or names only blank paths, a
+    ///   glob is invalid, or a layer is not one of the review's.
     /// * [`AssistantError::Store`] / [`AssistantError::Data`] when state or the repository
     ///   cannot be read or written.
     pub fn mark_viewed_selection(
@@ -455,6 +464,12 @@ impl ReviewTools<'_> {
             return Err(AssistantError::Invalid(
                 "select files with `paths`, `glob`, `layers`, `all` or `unchanged_since_look`"
                     .to_owned(),
+            ));
+        }
+        // Naming nothing selects nothing, never every file.
+        if !selection.paths.is_empty() && selection.named_paths().is_empty() {
+            return Err(AssistantError::Invalid(
+                "`paths` names no file: every path is blank (`all` selects every file)".to_owned(),
             ));
         }
         let (mut selected, not_found) = self.select_files(review, selection)?;
@@ -558,12 +573,7 @@ impl ReviewTools<'_> {
             Some(layers) => self.entries_where(review, |index| layers.contains(&index))?,
             None => self.entries(review)?,
         };
-        let named: BTreeSet<String> = selection
-            .paths
-            .iter()
-            .map(|path| path.trim().trim_start_matches("./").to_owned())
-            .filter(|path| !path.is_empty())
-            .collect();
+        let named = selection.named_paths();
         let mut not_found: Vec<String> = named
             .iter()
             .filter(|path| {

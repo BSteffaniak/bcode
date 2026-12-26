@@ -1257,6 +1257,21 @@ fn files_are_marked_viewed_by_list_glob_layer_and_unchanged_since_a_pass() {
         "{}",
         bad.output
     );
+    // Paths that name nothing are a mistake, not every file.
+    let before = files(&harness);
+    for viewed in [true, false] {
+        let blank = harness.call(
+            "code_review.mark_viewed",
+            &json!({"review": id, "paths": ["", "  "], "viewed": viewed}),
+            SESSION,
+        );
+        assert!(
+            blank.is_error && blank.output.contains("paths"),
+            "{}",
+            blank.output
+        );
+    }
+    assert_eq!(files(&harness), before);
     // Everything off, then a pass recorded on the same revisions: every file is unchanged since.
     harness.ok(
         "code_review.mark_viewed",
