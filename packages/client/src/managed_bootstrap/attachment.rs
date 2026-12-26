@@ -20,6 +20,7 @@ use super::ManagedSessionClient;
 use std::{ops::Deref, sync::Arc};
 
 /// Clonable, session-bound commands independent of an attachment's in-flight event read.
+///
 /// Clones preserve the chosen configuration and normal host admission; no raw/model API exists
 /// except on the client from [`Self::host_client`].
 ///
