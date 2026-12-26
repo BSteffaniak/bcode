@@ -21,6 +21,10 @@ use std::io::Cursor;
 
 /// Analyze one complete shell program.
 ///
+/// In a command without an executable, substitutions inside an arithmetic or unsupported parameter
+/// expansion in an assignment value, as in `x=$(($(cmd)))`, are skipped without an error, and the
+/// result can still be [complete](ShellAnalysisCompleteness::Complete).
+///
 /// # Errors
 ///
 /// Returns an error when:
