@@ -34,7 +34,7 @@ recap --store /absolute/path/recaps tui --id existing-recap
 
 Bare `recap` opens the BMUX terminal application only with terminal stdin/stdout/stderr; otherwise it prints help. Explicit `recap tui` requires a terminal. Existing one-shot subcommands remain headless even in a terminal: no alternate screen, prompts or implicit browser opening.
 
-The TUI has source/model fields, source/transcript options, a bounded local library, stage/elapsed-time progress, a chapter reader, optional focus refinement, HTML export and explicit browser opening. `F2` generates, `F3` toggles chapters/library, `F4` opens focus/source options, `F5` exports, `F6` opens exported HTML, `F7` opens connection/model Settings, `F8` cycles themes, `F9` shows failure details, `F11`/`F12` move between chapters in the reader, and `F10`, `Ctrl+C`, or `Ctrl+Q` quits. Tab and mouse navigate controls. While working, `F3` toggles live output and Escape requests cancellation. Themes are currently per-launch presentation choices; `NO_COLOR` starts monochrome. Native still previews depend on the terminal's advertised BMUX image capabilities; HTML remains the video-playback surface. A theme change does not rewrite model configuration. Unless you enter an export destination, the TUI writes HTML into the store directory (`.recap` by default), not the current directory.
+The TUI has source/model fields, source/transcript options, a bounded local library, stage/elapsed-time progress, a chapter reader, optional focus refinement, HTML export and explicit browser opening. `F2` generates, `F3` toggles chapters/library, `F4` opens focus/source options, `F5` exports, `F6` opens exported HTML, `F7` opens connection/model Settings, `F8` cycles themes, `F9` shows failure details, `F11`/`F12` move between chapters in the reader, and `F10`, `Ctrl+C`, or `Ctrl+Q` quits. Tab and mouse navigate controls. While working, `F3` toggles live output and Escape requests cancellation. Themes are currently per-launch presentation choices; `NO_COLOR` starts monochrome. Native still previews depend on the terminal's advertised BMUX image capabilities; HTML remains the video-playback surface. A theme change does not rewrite model configuration. Unless you enter an export destination for `F5`, the TUI writes HTML into the store directory (`.recap` by default), not the current directory. The Resume control is an exception: it currently writes `DOCUMENT_ID.html` to the current directory.
 
 ## Generate
 
@@ -49,9 +49,11 @@ recap create --source 'https://www.youtube.com/watch?v=VIDEO_ID_11' \
   --id lesson --output lesson.html
 ```
 
-Inference uses the embedded SDK; no running Bcode daemon is required. Without `--model-config`, the existing Bcode model setup is discovered. TUI Settings choices are saved to `recap/selection.json` in Bcode's state directory and also apply to later one-shot commands; explicit flags override them. Model/profile selection is resolved centrally. Provider credentials never enter the HTML. Inference may incur provider charges according to the selected account.
+Inference uses the embedded SDK; no running Bcode daemon is required. Without `--model-config`, the existing Bcode model setup is discovered. The model must accept image input. Only the OpenAI-compatible provider is built into the executable; any other provider must be installed as a dynamic Bcode plugin. TUI Settings choices are saved to `recap/selection.json` in Bcode's state directory and also apply to later one-shot commands; explicit flags override them. Model/profile selection is resolved centrally. Provider credentials never enter the HTML. Inference may incur provider charges according to the selected account.
 
 For local files, supply timestamped VTT/SRT captions or configure an explicit transcription command with the CLI's transcription options. `recap create --help` documents supported tool paths, limits, configuration, and output controls. A source without a supplied transcript, downloaded captions, or a transcription command is recapped from visual evidence only.
+
+For a YouTube video with a description, creation also makes model requests to pick up to four supporting illustrations, searches Wikimedia Commons for their subjects, and embeds accepted images with attribution. The CLI has no option to turn this off.
 
 ## Refine and export
 
@@ -63,7 +65,7 @@ recap inspect lesson
 recap export lesson --output lesson-latest.html
 ```
 
-The default document store is `.recap`; use global `--store /absolute/path` to choose another location. Refine creates a revision with optimistic concurrency checks. An export is a snapshot, not a live agent connection. Existing output files are not overwritten unless explicitly allowed by the CLI.
+The default document store is `.recap`; use global `--store /absolute/path` to choose another location. Refine creates a revision with optimistic concurrency checks. It currently fails for a recap that contains supporting illustrations; create a new recap with `--focus` instead. An export is a snapshot, not a live agent connection. Existing output files are not overwritten unless explicitly allowed by the CLI.
 
 Refinement keeps the supporting illustrations that the new revision still shows, with their recorded source and license, and drops the others from the document. Their files stay in the store. When a picture file of the recap is missing, refinement stops before any model call and names the file to restore.
 
@@ -75,7 +77,8 @@ and completed model responses: treat the store as sensitive local data, not a
 public diagnostic report. Do not delete it while recovery is needed.
 
 Resume with `recap --store /path/to/store resume GENERATION_ID`, the TUI Resume
-control (or `resume:GENERATION_ID` in the source field), or `recap.resume` in Bcode.
+control (to choose a generation, first enter `resume:GENERATION_ID` in the source field;
+`Enter` there starts a new generation instead), or `recap.resume` in Bcode.
 Saved model settings are restored; pass model options only to override them. Refinement generation IDs are
 `DOCUMENT_ID-rNEXT_REVISION`. Recovery rejects incompatible model identities,
 changed requests/policies, damaged checkpoints and concurrent owners. Completed
@@ -112,7 +115,7 @@ more usage than Standard. Resource allowances remain explicit: CLI callers can s
 `--detailed-max-model-calls`, `--detailed-max-source-windows`, and
 `--detailed-max-repair-rounds`, `--detailed-max-concurrent-requests`, and
 `--detailed-max-in-flight-bytes`; library callers configure `EngineOptions::detailed`
-and `EngineOptions::inspection`. Exhausted allowances fail rather than quietly producing
+and `EngineOptions::inspection`. Model calls and source windows are unlimited by default. Exhausted allowances fail rather than quietly producing
 a shorter Standard document. Model adapters without typed analysis support fail explicitly.
 
 Independent passage requests execute in bounded waves (default three),
@@ -142,4 +145,4 @@ cargo test -p bcode_recap_cli # CLI, TUI, and embedded model adapter
 scripts/check-recap.sh
 ```
 
-The acceptance script uses local ffmpeg/ffprobe and deterministic model responses; it does not call a provider or download a source. Browser checks require an existing Playwright/Chromium installation and exercise offline `file://` reading with JavaScript on/off; set `RECAP_SKIP_BROWSER=1` to skip them. Those tests prove mechanics, not live model factual quality. Real acquisition, model generation/refinement, and Bcode-hosted execution require separate acceptance runs.
+The acceptance script uses local ffmpeg/ffprobe and deterministic model responses; it does not call a provider or download a source. Browser checks require Node, an existing Playwright module and an installed Google Chrome (or another Chromium with H.264 support, named by `RECAP_CHROMIUM_EXECUTABLE`), and exercise offline `file://` reading with JavaScript on/off; set `RECAP_SKIP_BROWSER=1` to skip them. Those tests prove mechanics, not live model factual quality. Real acquisition, model generation/refinement, and Bcode-hosted execution require separate acceptance runs.
