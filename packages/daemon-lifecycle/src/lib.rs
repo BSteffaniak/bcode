@@ -157,7 +157,8 @@ pub struct DaemonRecord {
     ///
     /// It is part of the registry file name, so daemons with different scopes keep
     /// separate records. A record whose scope is not this process's, such as one
-    /// copied or inherited from another location, is never contacted.
+    /// copied or inherited from another location, is contacted only by
+    /// [`DaemonTarget::verify`] when its caller selects that scope.
     #[serde(default)]
     pub state_location_id: Option<String>,
     /// Process identifier, when available.

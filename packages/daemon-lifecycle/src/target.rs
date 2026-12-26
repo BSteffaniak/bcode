@@ -41,7 +41,7 @@ pub enum DaemonTargetError {
 
 /// Verified running daemon artifact and state/configuration scope.
 ///
-/// Construction performs bounded identity discovery, not startup, replacement, repair or
+/// Construction performs identity discovery, not startup, replacement, repair or
 /// session access. Discovery records are evidence only: the live handshake must match too.
 /// Keeping this value does not reserve the daemon or confer session authority.
 #[derive(Debug, Clone)]
