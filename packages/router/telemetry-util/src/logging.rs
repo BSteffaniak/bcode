@@ -28,9 +28,9 @@ pub fn mask_sensitive(value: &str) -> String {
 /// Masks the value after the first `api_key=` in a URL
 ///
 /// The value ends at the next `&` or `api_key=`, or at the end of the string,
-/// and is masked as by [`mask_sensitive`]. Text from that `&` up to any later
-/// `api_key=` is dropped from the result. Later `api_key=` values are **not**
-/// masked. A URL without `api_key=` is returned unchanged.
+/// and is masked as by [`mask_sensitive`]. Text from that `&` up to the next
+/// `api_key=`, or to the end, is dropped from the result. Later `api_key=`
+/// values are **not** masked. A URL without `api_key=` is returned unchanged.
 ///
 /// # Panics
 ///
