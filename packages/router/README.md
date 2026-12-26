@@ -63,6 +63,10 @@ a specific model. `/v1/brouter/introspection` shows live/cache provider resource
 `/v1/brouter/status` summarizes active defaults. `/metrics` exposes basic
 Prometheus text metrics from telemetry events.
 
+Anthropic conversion does not forward tool definitions or `tool` messages, and
+streaming can lose output. Anthropic and `openai-codex` providers ignore
+`tool_choice` and `response_format`.
+
 ## Development
 
 Use a normal Rust toolchain for builds and tests, and Clippier for formatting
@@ -78,11 +82,17 @@ cargo test
 
 Run the commands below from `packages/router`.
 
-Start with no config if you have a supported provider environment variable such as `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_HOST`, or `DEEPSEEK_API_KEY`:
+Start with no config if you have a supported provider environment variable: `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`:
 
 ```sh
 cargo run -p brouter_cli -- serve
 ```
+
+With only `OPENROUTER_API_KEY`, prompts detected as coding, debugging, or
+high-reasoning are rejected, because the discovered models lack those
+capabilities. `OLLAMA_HOST` and `DEEPSEEK_API_KEY` also add providers, but you
+must configure their models, because brouter routes only to models with a known
+context window.
 
 Or copy the example config, edit providers/models for your environment, then start
 brouter:
@@ -90,6 +100,26 @@ brouter:
 ```sh
 cp brouter.example.toml brouter.toml
 cargo run -p brouter_cli -- serve --config brouter.toml
+```
+
+Currently, when a provider's live model list includes a configured model, the
+server replaces that model's `capabilities` with the few it can derive from the
+list, dropping `code`, `reasoning`, `local`, and `embeddings`. Requests that need
+those are then rejected. To keep the configured capabilities, turn introspection
+off for the provider, here `openai`:
+
+```toml
+[providers.openai.introspection]
+disabled = true
+```
+
+brouter also sends `reasoning_effort` with chat requests that do not set it, and
+`service_tier` for models with a `latency_class` attribute. If an
+OpenAI-compatible provider rejects these fields, remove them:
+
+```toml
+[providers.openai.controls]
+omit_request_fields = ["reasoning_effort", "service_tier"]
 ```
 
 For a release binary:
@@ -130,7 +160,9 @@ cargo run -p brouter_cli -- doctor --config brouter.toml
 unknown capabilities, missing provider environment variables, unknown rule
 intents/objectives, OpenAI-compatible providers without a `base_url`, and
 `local_only` rules without a local model. `--strict` turns those warnings into a
-non-zero exit. `doctor` also checks provider `/models` reachability. Most of the
+non-zero exit. `doctor` also checks provider `/models` reachability, but currently
+reports every `open-ai-compatible` provider as `failed (missing base_url)`, even
+when `base_url` is set. Most of the
 configuration schema is documented in `docs/config.md`;
 `config/models/src/lib.rs` defines all of it.
 
@@ -196,7 +228,8 @@ brouter sessions --config brouter.toml event <event-id> --json
 
 The timeline reads the configured telemetry SQLite database and shows why each
 request chose its model, service tier, reasoning effort, judge result, and
-provider attempts.
+provider attempts. Only requests that carry a session ID appear; clients send it
+in the `x-brouter-session` header or as `metadata.session_id`.
 
 ## Common setups
 
@@ -208,6 +241,9 @@ kind = "open-ai-compatible"
 base_url = "http://localhost:11434/v1"
 timeout_ms = 60000
 
+[providers.ollama.introspection]
+disabled = true # keeps the capabilities configured below
+
 [models.local]
 provider = "ollama"
 model = "qwen2.5-coder:7b"
@@ -215,7 +251,13 @@ context_window = 32768
 capabilities = ["chat", "code", "local"]
 ```
 
-OpenAI plus local fallback/private routing:
+A request is rejected when no model has every capability it needs. Add `tools`,
+`json` (for `response_format`), or `reasoning` (for prompts detected as
+high-reasoning, such as planning or math) if the model should handle those.
+
+OpenAI plus local fallback/private routing. Add the `ollama` provider from above
+and the `fast_local`, `cheap_cloud`, and `strong_cloud` models from
+`brouter.example.toml`:
 
 ```toml
 [router]
@@ -246,6 +288,9 @@ api_key_env = "OPENAI_API_KEY"
 timeout_ms = 60000
 # Optional provider-level per-request budget.
 # max_estimated_cost = 0.05
+
+[providers.openai.introspection]
+disabled = true # keeps the configured model capabilities
 ```
 
 Embeddings model:
