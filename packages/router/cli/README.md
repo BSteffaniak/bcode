@@ -12,8 +12,7 @@ The binary is named `brouter`. Run it from the workspace with
 - `serve [--config <path>] [-p|--port <port>]`: start the HTTP router.
 - `check-config [--config <path>] [--strict] [--json]`, also `validate`: report the
   errors and warnings that `serve` reports at the start. `--strict` fails on
-  warnings too. An `api_key_env` that is not set in the environment causes a
-  warning even when the key is in the auth vault.
+  warnings too.
 - `doctor [--config <path>] [--json]`: validate the config and check that each
   provider's `/models` endpoint is reachable. `--json` skips the reachability
   checks. The checks read API keys from environment variables only, not from the
@@ -75,7 +74,7 @@ Logs are appended to `router/brouter.log` in the Bcode state directory:
 `~/.local/state/bcode`. The default telemetry database (`brouter.db`) and
 introspection cache (`introspection.json`) are in the same `router` directory.
 
-- `BROUTER_LOG_FILE`: another log path, or `off` to log to the terminal.
+- `BROUTER_LOG_FILE`: another log path, or `off` to log to standard output.
 - `BROUTER_LOG_FORMAT=json`: JSON logs.
 - `RUST_LOG`: log filter, default `info`.
 
