@@ -769,6 +769,7 @@ async fn an_active_skill_that_cannot_be_loaded_denies_until_restored_or_deactiva
         }
         // Restoring the file is enough, although the session discovered its skills without it.
         std::fs::write(&file, &definition).unwrap();
+        forget_when_active_skills_were_missing(state, session).await;
         assert_repository_skill_in_force(&daemon, session).await;
     }
     std::fs::remove_file(&file).unwrap();
@@ -781,6 +782,46 @@ async fn an_active_skill_that_cannot_be_loaded_denies_until_restored_or_deactiva
         judge(state, session, "filesystem.read").await,
         SkillToolPolicyOutcome::NoOpinion
     );
+    daemon.server.abort();
+}
+
+/// Let the time pass after which a missing active skill is looked for again.
+async fn forget_when_active_skills_were_missing(state: &ServerState, session: SessionId) {
+    if let Some(later) = state
+        .session_skills
+        .lock()
+        .await
+        .get_mut(&session)
+        .and_then(|skills| skills.for_active.as_mut())
+    {
+        later.discovered_at = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_follow_a_changed_working_directory_without_a_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let (daemon, session, _) = daemon_with_repository_skill(root.path()).await;
+    daemon
+        .client()
+        .deactivate_skill(session, SkillId::new("guarded"))
+        .await
+        .unwrap();
+    let other = root.path().join("other");
+    write_skills(&other.join(".bcode/skills"), &[("there", "")]);
+    session_operations::change_working_directory(&daemon.state, session, other)
+        .await
+        .unwrap();
+    assert!(matches!(
+        session_operations::activate_skill(&daemon.state, session, SkillId::new("guarded")).await,
+        Err(session_operations::ActivateSkillError::Unknown(_))
+    ));
+    session_operations::activate_skill(&daemon.state, session, SkillId::new("there"))
+        .await
+        .unwrap();
+    assert!(daemon.active(session).await["there"].contains("Instructions of there."));
     daemon.server.abort();
 }
 
@@ -819,6 +860,18 @@ async fn a_skill_disabled_while_active_stays_in_force_until_it_is_deactivated() 
         let listed = daemon.client().active_skills(session).await.unwrap();
         assert!(listed[0].unavailable.is_some() && listed[0].model_policy.is_some());
     }
+    // With skills turned off, checks share one discovery.
+    let discovered_at = async || {
+        state.session_skills.lock().await[&session]
+            .for_active
+            .as_ref()
+            .unwrap()
+            .discovered_at
+    };
+    forget_when_active_skills_were_missing(state, session).await;
+    let before = discovered_at().await;
+    deny_reason(state, session, "filesystem.read").await;
+    assert_eq!(discovered_at().await, before);
     daemon
         .client()
         .deactivate_skill(session, SkillId::new("guarded"))

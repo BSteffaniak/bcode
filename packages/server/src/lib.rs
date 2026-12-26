@@ -501,7 +501,7 @@ pub struct ServerState {
         Mutex<BTreeMap<SessionId, provider_accounts::AuthorizedAccountCaller>>,
     session_config_launches: Mutex<BTreeMap<SessionId, bcode_config::ConfigLaunchContext>>,
     session_external_configs: Mutex<BTreeSet<SessionId>>,
-    session_skills: Mutex<BTreeMap<SessionId, Option<SkillRegistry>>>,
+    session_skills: Mutex<BTreeMap<SessionId, session_skills::SessionSkills>>,
     session_repository_roots: Mutex<BTreeMap<SessionId, (PathBuf, Option<PathBuf>)>>,
     selected_reasoning: bcode_config::ReasoningConfig,
     selected_reasoning_capabilities: Option<bcode_model::ModelReasoningInfo>,
@@ -2590,33 +2590,41 @@ impl ServerState {
             .lock()
             .await
             .insert(session_id, config.clone());
-        self.session_skills.lock().await.insert(session_id, skills);
+        self.session_skills.lock().await.insert(
+            session_id,
+            session_skills::SessionSkills::new(workspace, skills),
+        );
         config
     }
 
     /// The skills offered in the session, or `None` when its configuration turns skills off.
     ///
-    /// They are discovered on first use, so they do not depend on a prompt or on the directory
-    /// the daemon runs in.
-    async fn session_skills(&self, session_id: SessionId) -> Option<SkillRegistry> {
-        let known = self.session_skills.lock().await.get(&session_id).cloned();
-        if let Some(skills) = known {
-            return skills;
-        }
+    /// They are discovered on first use and again when the session's working directory changes,
+    /// so they do not depend on a prompt or on the directory the daemon runs in.
+    async fn session_skills(&self, session_id: SessionId) -> Option<Arc<SkillRegistry>> {
         let Ok(working_directory) = self.sessions.session_working_directory(session_id).await
         else {
-            return self.skills.clone();
+            return self.skills.clone().map(Arc::new);
         };
-        let skills =
-            session_skills::discover(self.session_config(session_id).await, working_directory)
-                .await;
+        if let Some(skills) = self.session_skills.lock().await.get(&session_id)
+            && skills.working_directory == working_directory
+        {
+            return skills.offered.clone();
+        }
+        let config = self.session_config(session_id).await;
+        let discovered = session_skills::discover(config, working_directory.clone()).await;
+        let mut sessions = self.session_skills.lock().await;
         // A prompt that set the session's configuration meanwhile has the newer skills.
-        self.session_skills
-            .lock()
-            .await
-            .entry(session_id)
-            .or_insert(skills)
-            .clone()
+        if let Some(skills) = sessions.get(&session_id)
+            && skills.working_directory == working_directory
+        {
+            return skills.offered.clone();
+        }
+        let skills = session_skills::SessionSkills::new(working_directory, discovered);
+        let offered = skills.offered.clone();
+        sessions.insert(session_id, skills);
+        drop(sessions);
+        offered
     }
 
     async fn session_config(&self, session_id: SessionId) -> bcode_config::BcodeConfig {

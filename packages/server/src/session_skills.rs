@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bcode_session::SessionError;
 use bcode_session_models::SessionId;
@@ -14,6 +15,36 @@ use bcode_skill::SkillRegistry;
 use bcode_skill_models::{SkillId, SkillManifest};
 
 use super::ServerState;
+
+/// How long a discovery that did not find an active skill is used before looking again.
+const MISSING_RETRY: Duration = Duration::from_secs(5);
+
+/// The skills discovered for a session, for as long as its configuration and working directory
+/// stay the same.
+#[derive(Debug)]
+pub struct SessionSkills {
+    pub working_directory: PathBuf,
+    /// The skills offered in the session, or `None` when its configuration turns skills off.
+    pub offered: Option<Arc<SkillRegistry>>,
+    /// A later discovery for active skills that are not among the offered ones.
+    pub for_active: Option<LaterDiscovery>,
+}
+
+impl SessionSkills {
+    pub fn new(working_directory: PathBuf, offered: Option<SkillRegistry>) -> Self {
+        Self {
+            working_directory,
+            offered: offered.map(Arc::new),
+            for_active: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LaterDiscovery {
+    pub discovered_at: Instant,
+    registry: Option<Arc<SkillRegistry>>,
+}
 
 /// One skill that is active in a session.
 #[derive(Debug, Clone)]
@@ -43,6 +74,54 @@ pub async fn discover(
         .flatten()
 }
 
+fn knows(registry: Option<&Arc<SkillRegistry>>, id: &SkillId) -> bool {
+    registry.is_some_and(|registry| registry.summary(id).is_some())
+}
+
+/// Discover the `missing` active skills, which the session's offered skills do not include: they
+/// were not there when those were discovered, or the configuration turns skills off.
+///
+/// Tool checks ask for this, so the result is kept. One that lacks a skill is only kept briefly,
+/// because the skill may be restored.
+async fn discover_for_active(
+    state: &ServerState,
+    session_id: SessionId,
+    mut config: bcode_config::BcodeConfig,
+    offered: Option<&Arc<SkillRegistry>>,
+    missing: &[&SkillId],
+) -> Result<Option<Arc<SkillRegistry>>, SessionError> {
+    let kept = state
+        .session_skills
+        .lock()
+        .await
+        .get(&session_id)
+        .and_then(|skills| skills.for_active.clone());
+    if let Some(kept) = kept
+        && (kept.discovered_at.elapsed() < MISSING_RETRY
+            || missing.iter().all(|id| knows(kept.registry.as_ref(), id)))
+    {
+        return Ok(kept.registry);
+    }
+    config.skills.enabled = true;
+    let working_directory = state.sessions.session_working_directory(session_id).await?;
+    let registry = discover(config, working_directory).await.map(Arc::new);
+    // Keep it only with the offered skills it was discovered next to: a new configuration or
+    // working directory replaces those.
+    if let Some(skills) = state.session_skills.lock().await.get_mut(&session_id)
+        && match (&skills.offered, offered) {
+            (Some(current), Some(offered)) => Arc::ptr_eq(current, offered),
+            (None, None) => true,
+            _ => false,
+        }
+    {
+        skills.for_active = Some(LaterDiscovery {
+            discovered_at: Instant::now(),
+            registry: registry.clone(),
+        });
+    }
+    Ok(registry)
+}
+
 /// The skills active in the session, each with its definition.
 ///
 /// # Errors
@@ -56,28 +135,34 @@ pub async fn active_skills(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut config = state.session_config(session_id).await;
+    let known = Box::pin(state.session_skills(session_id)).await;
+    let config = state.session_config(session_id).await;
     let skills_enabled = config.skills.enabled;
     let disabled_ids = config.skills.disabled_skill_ids();
-    let known = state.session_skills(session_id).await.map(Arc::new);
-    let is_known = |id: &SkillId| {
-        known
-            .as_ref()
-            .is_some_and(|registry| registry.summary(id).is_some())
-    };
-    // A skill that was missing when the session discovered its skills may be back, and with
-    // skills turned off none were discovered.
-    let fresh = if ids.iter().all(is_known) {
+    let missing = ids
+        .iter()
+        .filter(|id| !knows(known.as_ref(), id))
+        .collect::<Vec<_>>();
+    let later = if missing.is_empty() {
         None
     } else {
-        config.skills.enabled = true;
-        let working_directory = state.sessions.session_working_directory(session_id).await?;
-        discover(config, working_directory).await.map(Arc::new)
+        Box::pin(discover_for_active(
+            state,
+            session_id,
+            config,
+            known.as_ref(),
+            &missing,
+        ))
+        .await?
     };
     Ok(ids
         .into_iter()
         .map(|id| {
-            let registry = if is_known(&id) { &known } else { &fresh };
+            let registry = if knows(known.as_ref(), &id) {
+                &known
+            } else {
+                &later
+            };
             let definition = registry.as_ref().map_or_else(
                 || Err("skills could not be discovered".to_owned()),
                 |registry| {

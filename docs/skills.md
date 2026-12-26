@@ -359,7 +359,7 @@ A skill activated in a session stays active until it is deactivated, for every c
 daemon restarts. See [Session persistence](session-persistence-architecture.md#active-skills).
 
 Repository skills are discovered in the session's working directory, whichever client prompts and
-wherever the daemon runs.
+wherever the daemon runs, and again when that directory changes.
 
 While a skill with tool rules is active, each tool call is judged against them. The tools a skill
 names resolve through the aliases and capabilities the owning plugins report, which are loaded once
@@ -367,7 +367,7 @@ per tool catalog revision. Rules fail closed:
 
 * A call is denied when the active skills cannot be read, or when one of them cannot be loaded, for
   example because its file is missing or malformed. The reason names the skill. Restore it or
-  deactivate it to go on.
+  deactivate it to go on; a restored skill is found within seconds.
 * When a skill names tools and a plugin does not list or identify its tools in time, a call that the
   rules do not deny asks, and the question names the plugin. The answer applies to that call only: it
   is not remembered, and remembered decisions do not apply. The plugin is asked again after 30
