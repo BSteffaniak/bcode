@@ -30,7 +30,7 @@ const CONFIG_WORDS: &[&str] = &[
     "option",
     "toml",
 ];
-/// Words that mark a neighbouring identifier or number as an error code.
+/// Words that mark a neighbouring identifier as an error code.
 const ERROR_WORDS: &[&str] = &["error", "code", "errno", "reason", "kind"];
 /// Words that mark a neighbouring three-digit number as an HTTP status.
 const STATUS_WORDS: &[&str] = &["status", "http", "code"];

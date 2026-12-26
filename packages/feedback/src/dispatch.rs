@@ -2,9 +2,9 @@
 //!
 //! A request is written in the same transaction as its item, so a recorded item never loses
 //! the person's decision to triage it. Dispatchers (a submitting client, or the daemon's
-//! background dispatcher after a restart) take a short lease on a queued request before
-//! delivering it, so concurrent dispatchers deliver each generation at most once at a time;
-//! the intake session deduplicates repeated deliveries of one generation by idempotency key.
+//! background dispatcher) take a short lease on a queued request before delivering it, so
+//! concurrent dispatchers deliver each generation at most once at a time; the intake session
+//! deduplicates repeated deliveries of one generation by idempotency key.
 
 use bcode_feedback_models::{
     Actor, FeedbackChange, FeedbackId, FeedbackItem, FeedbackStatus, IntakeTurnEnding,
