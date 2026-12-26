@@ -9,7 +9,8 @@
 //!
 //! * [`expectations`] derives [`PromptCacheExpectations`] from normalized provider and model
 //!   capability claims.
-//! * [`planning`] places host-side cache breakpoints for a request from those same claims.
+//! * [`planning`] places host-side cache breakpoints for a request from the model's
+//!   [`ModelCacheInfo`](bcode_model::ModelCacheInfo).
 //! * [`analysis`] turns normalized usage into measurements and verdicts; it is the only place
 //!   cache-ratio arithmetic lives.
 //! * [`scenarios`] drives a live or in-process provider through a fixed set of cache workloads

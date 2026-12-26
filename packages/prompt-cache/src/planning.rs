@@ -55,10 +55,12 @@ pub struct PromptCachePlanInput<'a> {
 /// Plan prompt-cache hints and place conversation cache points into `messages`.
 ///
 /// Any cache points already present are removed first: they are projection artifacts from an
-/// earlier round and must not accumulate. When `mode` is [`PromptCacheMode::Off`] no hints or
-/// points are produced. Conversation points are placed only when the model advertises explicit
-/// cache points and the stable prefix up to each point is at least the model's minimum cacheable
-/// prefix; shorter prefixes would consume breakpoints without ever producing a cache hit.
+/// earlier round and must not accumulate. When `mode` is [`PromptCacheMode::Off`] no points are
+/// placed and the default [`PromptCacheHints`] are returned, whose `mode` is
+/// [`PromptCacheMode::Auto`], not `Off`. Conversation points are placed only when the model
+/// advertises explicit cache points and the stable prefix up to each point is at least the model's
+/// minimum cacheable prefix; shorter prefixes would consume breakpoints without ever producing a
+/// cache hit.
 #[must_use]
 pub fn plan_prompt_cache(
     messages: &mut [ModelMessage],
@@ -198,6 +200,9 @@ fn estimated_message_tokens(message: &ModelMessage) -> u64 {
 }
 
 /// Estimate the tokens contributed by tool definitions ahead of the conversation.
+///
+/// An empty slice estimates as 1, not 0, so [`plan_prompt_cache`] given that value still reserves
+/// a cache point for tools.
 #[must_use]
 pub fn estimated_tool_definition_tokens(tools: &[bcode_model::ToolDefinition]) -> u64 {
     serde_json::to_string(tools).map_or(u64::MAX, |serialized| {

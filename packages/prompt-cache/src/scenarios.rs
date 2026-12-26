@@ -68,7 +68,7 @@ pub struct PromptCacheScenarioOptions {
     pub resolved_model: Option<ModelInfo>,
     /// Expectation overrides for facts the claim source cannot express.
     pub overrides: PromptCacheExpectationOverrides,
-    /// Number of tool rounds in the tool-loop scenario.
+    /// Number of tool rounds in the tool-loop scenario. Zero fails that scenario.
     pub tool_rounds: usize,
     /// Number of appended exchanges in the growing-conversation scenario.
     pub conversation_turns: usize,
@@ -151,6 +151,10 @@ impl std::error::Error for PromptCacheScenarioError {}
 /// Returns an error when discovery fails, a provider operation cannot be invoked, the provider
 /// violates the event contract, a turn that had to complete ends in error or cancellation or
 /// without a usage snapshot, or a turn does not terminate within `turn_timeout`.
+///
+/// # Panics
+///
+/// Panics if the thread that enforces `turn_timeout` cannot be spawned.
 pub fn run_prompt_cache_scenarios<I>(
     invoker: &mut I,
     options: &PromptCacheScenarioOptions,
