@@ -16,7 +16,8 @@ pub use turn_stream::forward_turn;
 /// Caller must prove no partial output/tool effects and relinquished provider ownership.
 ///
 /// `attempt` counts retries from 1. Returns the delay before that retry, or `None` when the
-/// failure must not be retried or the delay would exceed `max_delay`.
+/// failure must not be retried or the provider's hint exceeds `max_delay`. Backoff from `base` is
+/// capped at `max_delay` instead.
 #[must_use]
 pub fn normalized_retry_delay(
     error: &bcode_model::ProviderError,
