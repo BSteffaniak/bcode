@@ -119,6 +119,7 @@ const OPENAI_NAMESPACED_DIALECT_SETTING: &str = "openai.dialect";
 /// These fields are intentionally separate from provider-neutral model parameters. The Chat
 /// Completions dialect rejects them before network work instead of silently ignoring them.
 /// Responses dialects send the set fields to the endpoint, which decides whether it supports them.
+/// Explicit context compaction and native web search ignore these fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenAiResponsesRequestOptions {
     /// Provider service tier.

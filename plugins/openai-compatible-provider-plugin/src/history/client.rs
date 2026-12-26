@@ -82,7 +82,7 @@ impl HistoryClient {
     /// Build a client with a positive response budget and a finite request timeout.
     ///
     /// # Errors
-    /// Rejects zero/excessive budgets or HTTP client initialization failures.
+    /// Rejects budgets of zero or over 64 MiB, or HTTP client initialization failures.
     pub fn new(max_response_bytes: usize) -> Result<Self, HistoryAccessError> {
         if max_response_bytes == 0 || max_response_bytes > 64 * 1024 * 1024 {
             return Err(HistoryAccessError::InvalidRequest);
@@ -105,9 +105,10 @@ impl HistoryClient {
     /// Account attributes are routing claims, not proof of durable remote identity.
     ///
     /// # Errors
-    /// Rejects missing profile/scheme/account/token or expired credentials before retrieval,
-    /// then returns the same bounded access errors as [`Self::list`], except that a rejected
-    /// token with an available refresh token reports [`HistoryAccessError::RefreshRequired`].
+    /// Rejects missing profile/scheme/account/token, or credentials expired or expiring within
+    /// 60 seconds, before retrieval, then returns the same bounded access errors as
+    /// [`Self::list`], except that a rejected token with an available refresh token reports
+    /// [`HistoryAccessError::RefreshRequired`].
     /// Returns [`HistoryAccessError::Cancelled`] once `cancellation` is signalled.
     pub async fn list_for_auth(
         &self,

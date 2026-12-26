@@ -43,8 +43,6 @@ fn host_request(
     })
 }
 
-/// Exchange once after admission. Dropping or failing the exchange deliberately leaves the fence.
-/// No newly rotated credential is returned to the caller until commit is acknowledged.
 fn admit_refresh<H>(
     begin: AuthRefreshBeginRequest,
     invocation_id: &str,
@@ -92,6 +90,8 @@ where
     Ok(commit)
 }
 
+/// Exchange once after admission. Dropping or failing the exchange deliberately leaves the fence.
+/// No newly rotated credential is returned to the caller until commit is acknowledged.
 pub async fn refresh<H, E, F>(
     settings: Settings,
     context: &ProviderRequestContext,
