@@ -24,7 +24,9 @@
 //! `wf.now()` is the only clock.
 //!
 //! `pairs` order can differ between reruns, so it must not order unkeyed `wf` calls or lists
-//! passed to them. [`ScriptLimits::max_stack_bytes`] is not enforced.
+//! passed to any `wf` call. [`ScriptLimits::max_stack_bytes`] is not enforced.
+//!
+//! An empty table a script creates becomes the JSON object `{}`, not an empty list.
 
 mod lua;
 mod plugin;
