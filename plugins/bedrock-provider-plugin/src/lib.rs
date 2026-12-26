@@ -1787,45 +1787,28 @@ fn mantle_network_error(code: &str, error: &reqwest::Error) -> ProviderError {
 
 #[derive(Default)]
 struct MantleSseDecoder {
-    buffer: Vec<u8>,
+    lines: bcode_openai_responses::StreamLineDecoder,
     data: Vec<String>,
 }
 
 impl MantleSseDecoder {
     fn push(&mut self, bytes: &[u8]) -> Result<Vec<serde_json::Value>, ProviderError> {
-        self.buffer.extend_from_slice(bytes);
-        let mut events = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let mut line = self.buffer.drain(..=position).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let line = String::from_utf8(line).map_err(|error| {
-                provider_error(
-                    "bedrock_mantle_stream_decode_failed",
-                    ProviderErrorCategory::ProviderInternal,
-                    format!("Bedrock Mantle stream was not valid UTF-8: {error}"),
-                )
-            })?;
-            self.process_line(&line, &mut events)?;
-        }
-        Ok(events)
+        self.lines.push(bytes);
+        self.process_complete_lines()
     }
 
     fn finish(&mut self) -> Result<Vec<serde_json::Value>, ProviderError> {
-        let mut events = Vec::new();
-        if !self.buffer.is_empty() {
-            let line = String::from_utf8(std::mem::take(&mut self.buffer)).map_err(|error| {
-                provider_error(
-                    "bedrock_mantle_stream_decode_failed",
-                    ProviderErrorCategory::ProviderInternal,
-                    format!("Bedrock Mantle stream was not valid UTF-8: {error}"),
-                )
-            })?;
-            self.process_line(line.trim_end_matches('\r'), &mut events)?;
-        }
+        self.lines.finish();
+        let mut events = self.process_complete_lines()?;
         self.flush(&mut events)?;
+        Ok(events)
+    }
+
+    fn process_complete_lines(&mut self) -> Result<Vec<serde_json::Value>, ProviderError> {
+        let mut events = Vec::new();
+        while let Some(line) = self.lines.next_line()? {
+            self.process_line(&line, &mut events)?;
+        }
         Ok(events)
     }
 
@@ -9294,6 +9277,16 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(events[0].as_str().unwrap()).unwrap()["type"],
             "message_start"
         );
+    }
+
+    #[test]
+    fn mantle_sse_decoder_does_not_retry_invalid_utf8() {
+        // The provider may bill every repeat of a request that already streamed.
+        let error = MantleSseDecoder::default()
+            .push(b"data: \xff\n")
+            .expect_err("invalid UTF-8 must fail");
+        assert_eq!(error.code, "stream_decode_failed");
+        assert!(!error.retryable);
     }
 
     #[test]
