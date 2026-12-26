@@ -852,7 +852,7 @@ fn chat_request(request: &Value, stream: bool) -> ChatCompletionRequest {
     serde_json::from_value(request).expect("request should be valid")
 }
 
-fn model() -> RouteableModel {
+pub fn model() -> RouteableModel {
     RouteableModel {
         id: ModelId::new("model"),
         provider: ProviderId::new("fake"),

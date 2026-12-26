@@ -164,7 +164,7 @@ impl ProviderClient {
     /// in the metadata of the model. For `OpenAI` Codex, output limits are left
     /// out with a warning in the log. `reasoning_effort` enables thinking only if the output
     /// limit leaves room for it and Anthropic allows it with the tool use of
-    /// the request.
+    /// the request. [`sent_controls`] tells what is sent.
     ///
     /// # Errors
     ///
@@ -526,10 +526,8 @@ impl ProviderClient {
             .as_deref()
             .unwrap_or("https://api.anthropic.com/v1");
         let url = format!("{}/messages", base_url.trim_end_matches('/'));
-        let request = chat_input::without_omitted_fields(provider, request);
         let stream = timeout_scope == RequestTimeoutScope::InitialResponse;
-        let body = anthropic::request_body(model, &request, stream)
-            .map_err(|message| unsupported_request(model, message))?;
+        let body = anthropic_request_body(provider, model, request, stream)?;
         let mut request_builder = self
             .http
             .post(url)
@@ -648,6 +646,64 @@ impl ProviderClient {
         }
 
         Ok(request_builder.send().await?)
+    }
+}
+
+fn anthropic_request_body(
+    provider: &ProviderConfig,
+    model: &RouteableModel,
+    request: &ChatCompletionRequest,
+    stream: bool,
+) -> Result<Value, ProviderError> {
+    let request = chat_input::without_omitted_fields(provider, request);
+    anthropic::request_body(model, &request, stream)
+        .map_err(|message| unsupported_request(model, message))
+}
+
+/// Request controls that a provider gets with a request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SentControls {
+    pub service_tier: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+/// Returns the request controls that forwarding a chat completion request sends.
+///
+/// They can differ from those of the request, as a provider may not support them and
+/// its configuration may omit or replace them. For Anthropic, the effort is that of
+/// the request if it enables thinking. The result is empty if the provider is missing
+/// or cannot express the request, as nothing is sent then.
+#[must_use]
+pub fn sent_controls(
+    registry: &ProviderRegistry,
+    model: &RouteableModel,
+    request: &ChatCompletionRequest,
+) -> SentControls {
+    let Some(provider) = registry.provider(&model.provider) else {
+        return SentControls::default();
+    };
+    let body = match provider.kind {
+        ProviderKind::OpenAiCompatible => {
+            Ok(openai_compatible_request_body(provider, model, request))
+        }
+        ProviderKind::Anthropic => {
+            anthropic_request_body(provider, model, request, false).map(|mut body| {
+                if body.get("thinking").is_some() {
+                    body["reasoning_effort"] = json!(request.reasoning_effort);
+                }
+                body
+            })
+        }
+        ProviderKind::OpenaiCodex => openai_codex::request_body(provider, model, request),
+    };
+    let Ok(body) = body else {
+        return SentControls::default();
+    };
+    let text = |value: &Value| value.as_str().map(ToOwned::to_owned);
+    SentControls {
+        service_tier: text(&body["service_tier"]),
+        reasoning_effort: text(&body["reasoning_effort"])
+            .or_else(|| text(&body["reasoning"]["effort"])),
     }
 }
 
@@ -1603,5 +1659,66 @@ mod tests {
             metadata: None,
             extra: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn sent_controls_are_those_in_the_provider_request() {
+        let provider = |id: &str, config: Value| {
+            let config = json!({"providers": {id: config}});
+            let config = serde_json::from_value(config).expect("config should be valid");
+            ProviderRegistry::from_config(&config)
+        };
+        let mut model = conversation_tests::model();
+        model.provider = ProviderId::new("p");
+        model
+            .attributes
+            .insert("latency_class".to_string(), "standard".to_string());
+        let mut request = chat_request(false);
+        request.reasoning_effort = Some(ReasoningEffort::Max);
+        request
+            .extra
+            .insert("service_tier".to_string(), json!("priority"));
+
+        let omits = json!({"controls": {
+            "omit_request_fields": ["reasoning_effort"],
+            "attribute_mappings": {
+                "latency_class": {"standard": {"omit_request_fields": ["service_tier"]}},
+            },
+        }});
+        for (id, config, service_tier, reasoning_effort) in [
+            ("p", json!({}), Some("priority"), Some("high")),
+            ("p", omits, None, None),
+            ("p", json!({"kind": "anthropic"}), None, Some("max")),
+            (
+                "p",
+                json!({"kind": "openai-codex"}),
+                Some("priority"),
+                Some("high"),
+            ),
+            ("other", json!({}), None, None),
+        ] {
+            let sent = sent_controls(&provider(id, config.clone()), &model, &request);
+            assert_eq!(sent.service_tier.as_deref(), service_tier, "{config}");
+            assert_eq!(
+                sent.reasoning_effort.as_deref(),
+                reasoning_effort,
+                "{config}"
+            );
+        }
+
+        // With this limit Anthropic gets no thinking budget.
+        request.max_tokens = Some(100);
+        let anthropic = provider("p", json!({"kind": "anthropic"}));
+        assert_eq!(
+            sent_controls(&anthropic, &model, &request),
+            SentControls::default()
+        );
+        // This request cannot be translated, so nothing is sent.
+        request.extra.insert("n".to_string(), json!(2));
+        let codex = provider("p", json!({"kind": "openai-codex"}));
+        assert_eq!(
+            sent_controls(&codex, &model, &request),
+            SentControls::default()
+        );
     }
 }
