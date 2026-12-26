@@ -40,7 +40,7 @@ const LOOK: Duration = Duration::from_secs(5);
 /// and begins again if it had to stop, so that the agent never waits for an answer that nobody gives.
 const LOOKS_PER_WATCH: u32 = 6;
 
-/// How often a lost connection to the daemon is tried again, a second apart.
+/// How often attaching is tried, a second apart, and how often a lost connection is made again.
 const TRIES: u32 = 5;
 
 /// How long what comes before a message is tried again. A computer whose disk is still being
@@ -828,8 +828,23 @@ async fn watch(commands: &ManagedSessionCommandHandle) -> Result<(), bcode_clien
 
 /// Attach to a session and, when its agent was let go or ended with an earlier daemon, bring the
 /// agent back first.
+///
+/// The daemon lets the agent go when its last client leaves. While it does that, attaching fails
+/// for a moment, so it is tried again.
 async fn attach_or_resume(session_id: SessionId) -> Result<Attached, CliError> {
-    match attach(session_id).await {
+    let mut tries = 1;
+    let attached = loop {
+        match attach(session_id).await {
+            Err(bcode_client::ClientError::Server { code, .. })
+                if code == "managed_session_storage_unavailable" && tries < TRIES =>
+            {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            attached => break attached,
+        }
+    };
+    match attached {
         Err(bcode_client::ClientError::Server { code, .. })
             if code == "managed_session_stale_owner" =>
         {
