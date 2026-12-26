@@ -1556,6 +1556,7 @@ mod tests {
             environment_method: None,
             environment_credential: None,
             context: None,
+            settings: std::collections::BTreeMap::new(),
         }
     }
 

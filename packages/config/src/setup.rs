@@ -5,24 +5,37 @@
 //!
 //! A command selects a provider plugin. A selected account or pool of another plugin would make
 //! every request fail, so the command replaces it by the account it configures.
+//!
+//! A read-only file, for example from Nix, stays as it is. The choice then goes to Bcode's own
+//! state; see [`remember_selection`].
 
 use crate::edit::ConfigDocument;
+use crate::startup::StartupSelection;
 use crate::{
-    AuthConfig, AuthMode, BcodeConfig, ConfigError, ModelConfig, RuntimeAuthSubscriptions,
+    AuthConfig, AuthMode, BcodeConfig, ConfigError, ModelConfig, RuntimeAuthProfile,
+    RuntimeAuthSubscriptions,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const OPENAI_COMPATIBLE_PLUGIN: &str = "bcode.openai-compatible";
 const BEDROCK_PLUGIN: &str = "bcode.bedrock";
+const AWS_DEFAULT_CHAIN: &str = "aws_default_chain";
 
-/// What a setup command did to the user's configuration file.
+mod state;
+pub use state::{SavedInState, remember_selection};
+
+/// What a setup command did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupResult {
-    /// The configuration file.
+    /// The file that holds the choice: the configuration file, or `startup.toml` for a choice
+    /// that was saved in state.
     pub path: PathBuf,
     /// One sentence for the user about each account, pool or model profile that was selected,
     /// deselected, or kept in place of the configured account.
     pub selection_notes: Vec<String>,
+    /// Set when the configuration file is read-only and the choice was saved in state instead.
+    pub saved_in_state: Option<SavedInState>,
 }
 
 /// Configure an OpenAI-compatible provider auth profile backed by an `sshenv` vault.
@@ -221,11 +234,14 @@ const fn auth_mode_setting(mode: &AuthMode) -> &'static str {
 /// Configure and select a Bedrock model profile using AWS's default credential chain.
 ///
 /// Options that are not given keep their value in an existing profile. Edits the file in place;
-/// see [`set_openai_compatible_sshenv_auth_method`].
+/// see [`set_openai_compatible_sshenv_auth_method`]. When the file is read-only, the account is
+/// saved in the runtime account registry and the choice with [`remember_selection`]. Options that
+/// are not given then keep the values that were saved there for the same account.
 ///
 /// # Errors
 ///
-/// Returns an error when the config cannot be read, updated, or written.
+/// * The config cannot be read or updated, or neither the config nor the state can be written.
+/// * The config is read-only and declares the account with another AWS profile.
 pub fn set_bedrock_model_profile(
     profile: &str,
     model_id: &str,
@@ -234,7 +250,7 @@ pub fn set_bedrock_model_profile(
     endpoint_url: Option<&str>,
     model_ids: &[String],
 ) -> Result<SetupResult, ConfigError> {
-    set_bedrock_model_profile_in(
+    let result = set_bedrock_model_profile_in(
         crate::writable_config_path(),
         crate::load_runtime_auth_subscriptions(),
         profile,
@@ -243,7 +259,103 @@ pub fn set_bedrock_model_profile(
         region,
         endpoint_url,
         model_ids,
-    )
+    );
+    if !matches!(result, Err(ConfigError::ReadOnly { .. })) {
+        return result;
+    }
+    let account_name = format!("{profile}-aws");
+    if let Some(aws_profile) = aws_profile {
+        check_declared_aws_profile(&crate::load_config()?, &account_name, aws_profile)?;
+    }
+    let registered = crate::try_load_runtime_auth_subscriptions()?
+        .profiles
+        .remove(&account_name)
+        .filter(|account| account.owner_plugin_id == BEDROCK_PLUGIN);
+    let previous = crate::startup::load_to_replace()?
+        .filter(|choice| {
+            choice.provider_plugin_id == BEDROCK_PLUGIN
+                && choice.auth_profile.as_ref() == Some(&account_name)
+        })
+        .unwrap_or_else(|| StartupSelection::new(BEDROCK_PLUGIN, model_id));
+    // The provider offers the selected model anyway, and older versions read a choice without
+    // settings.
+    let kept = |key: &str| previous.settings.get(key).cloned();
+    let models = if model_ids.is_empty() {
+        kept("models")
+    } else {
+        let others = model_ids.iter().any(|id| id != model_id);
+        others.then(|| model_ids.join(","))
+    };
+    let settings = [
+        (
+            "region",
+            region.map(str::to_owned).or_else(|| kept("region")),
+        ),
+        (
+            "endpoint_url",
+            endpoint_url
+                .map(str::to_owned)
+                .or_else(|| kept("endpoint_url")),
+        ),
+        ("models", models),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+    .collect();
+    let account = RuntimeAuthProfile {
+        provider_id: "bedrock".to_owned(),
+        owner_plugin_id: BEDROCK_PLUGIN.to_owned(),
+        backend: AWS_DEFAULT_CHAIN.to_owned(),
+        scheme: AWS_DEFAULT_CHAIN.to_owned(),
+        // The AWS chain keeps its own credentials; this names an AWS profile.
+        storage_profile: aws_profile.map_or_else(
+            || registered.map_or_default(|account| account.storage_profile),
+            str::to_owned,
+        ),
+        vault: PathBuf::new(),
+        map: BTreeMap::new(),
+        device_seal: None,
+    };
+    let selection = StartupSelection {
+        auth_profile: Some(account_name),
+        settings,
+        ..StartupSelection::new(BEDROCK_PLUGIN, model_id)
+    };
+    state::remember_with_account(&selection, account)
+}
+
+/// Refuse another AWS profile than the one that a read-only configuration declares for `account`:
+/// the declaration would win, and requests would go to an AWS account that was not asked for.
+fn check_declared_aws_profile(
+    config: &BcodeConfig,
+    account: &str,
+    aws_profile: &str,
+) -> Result<(), ConfigError> {
+    let Some(declared) = config.auth.profiles.get(account) else {
+        return Ok(());
+    };
+    // In a vault account `profile` names the vault entry.
+    let key = if declared.backend == "sshenv" {
+        "aws_profile"
+    } else {
+        "profile"
+    };
+    let current = declared.settings.get(key).map(String::as_str);
+    if config.active_context.is_some() || current == Some(aws_profile) {
+        return Ok(());
+    }
+    let mut lines = ConfigDocument::empty();
+    lines.set_str(&["auth", "profiles", account, "settings", key], aws_profile)?;
+    Err(ConfigError::Composition {
+        message: format!(
+            "Your configuration is read-only and declares account '{account}' with {}, which wins over '{aws_profile}'. Nothing was saved. Choose another --profile, or change these lines in your configuration:\n{}",
+            current.map_or_else(
+                || "no AWS profile".to_owned(),
+                |current| format!("the AWS profile '{current}'")
+            ),
+            lines.render()
+        ),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,7 +401,7 @@ fn set_bedrock_model_profile_in(
 
     let account = ["auth", "profiles", auth_profile.as_str()];
     for key in ["backend", "scheme"] {
-        edit.set(&[&account[..], &[key]].concat(), "aws_default_chain")?;
+        edit.set(&[&account[..], &[key]].concat(), AWS_DEFAULT_CHAIN)?;
     }
     let owner = edit.auth.profiles.get(&auth_profile);
     if owner.is_some_and(|account| account.owner_plugin_id.is_some()) {
@@ -499,6 +611,10 @@ impl SetupEdit {
     }
 
     fn apply(self, plugin: &str, account: &str) -> Result<SetupResult, ConfigError> {
+        if self.document.render() != self.document.original() {
+            // Say this first: what follows is advice about changing the file.
+            crate::edit::check_writable(self.document.path())?;
+        }
         let not_editable = |reason: &str| ConfigError::NotEditable {
             path: self.document.path().to_owned(),
             reason: reason.to_owned(),
@@ -521,6 +637,7 @@ impl SetupEdit {
         Ok(SetupResult {
             path: self.document.into_edit().apply()?,
             selection_notes: self.selection_notes,
+            saved_in_state: None,
         })
     }
 }

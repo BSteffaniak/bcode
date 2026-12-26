@@ -88,6 +88,7 @@ pub fn preview(config: &BcodeConfig, source: Source<'_>, name: &str) -> Result<R
         environment_method: None,
         environment_credential: None,
         context: config.active_context.clone(),
+        settings: BTreeMap::new(),
     };
     super::validate(&selection).map_err(|_| "unsupported preset references")?;
     Ok(Review {

@@ -1,14 +1,25 @@
 //! Versioned, non-secret remembered startup choices, separate from declarative configuration.
 
+mod origin;
 pub mod preset_import;
+
+pub(crate) use origin::selected;
+pub use origin::{SelectionOrigin, declaration, explain, selection_origin};
 
 use crate::{BcodeConfig, ConfigEnvironment, ProcessConfigEnvironment};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
+/// Version of a file whose choice has [`StartupSelection::settings`]. Readers of version 1 alone
+/// refuse it as unsupported, since they would use the provider without these settings.
+const SETTINGS_VERSION: u32 = 2;
 const MAX_BYTES: u64 = 16 * 1024;
+const MAX_SETTINGS: usize = 32;
+/// Provider settings that [`StartupSelection`] has a field for.
+const OWN_FIELDS: [&str; 4] = ["base_url", "dialect", "auth_mode", "catalog_provider_id"];
 
 /// Normalized references only. Credential values must never be stored here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +64,33 @@ pub struct StartupSelection {
     /// Context identity. An unscoped choice applies only outside a named context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// Further nonsecret provider settings, for example a cloud region. Keys with a field of
+    /// their own above are refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
+}
+
+impl StartupSelection {
+    /// A choice of a provider's model without an account or settings.
+    #[must_use]
+    pub fn new(provider_plugin_id: impl Into<String>, model_id: impl Into<String>) -> Self {
+        Self {
+            provider_plugin_id: provider_plugin_id.into(),
+            model_id: model_id.into(),
+            base_url: None,
+            dialect: None,
+            auth_mode: None,
+            catalog_provider_id: None,
+            auth_profile: None,
+            external_auth_binding: None,
+            environment_variable: None,
+            environment_auth_provider: None,
+            environment_method: None,
+            environment_credential: None,
+            context: None,
+            settings: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,7 +112,7 @@ pub enum StartupStateError {
         source: std::io::Error,
     },
     /// Malformed TOML, unknown fields, or invalid references. Existing state is preserved.
-    #[error("invalid startup state; review startup.toml explicitly")]
+    #[error("invalid startup state")]
     InvalidState,
     /// A version not understood by this artifact. Existing state is preserved.
     #[error("unsupported startup state version {version}")]
@@ -134,7 +172,7 @@ pub fn load_from(path: &Path) -> Result<Option<StartupSelection>, StartupStateEr
         .get("version")
         .and_then(toml::Value::as_integer)
         .ok_or(StartupStateError::InvalidState)?;
-    if version != i64::from(VERSION) {
+    if version != i64::from(VERSION) && version != i64::from(SETTINGS_VERSION) {
         return Err(StartupStateError::UnsupportedVersion { version });
     }
     let state: State = raw
@@ -153,6 +191,20 @@ pub(crate) fn validate(selection: &StartupSelection) -> Result<(), StartupStateE
             && value.trim() == value
             && !value.chars().any(char::is_control)
     };
+    let endpoint = |value: &str| {
+        (value.starts_with("https://") || value.starts_with("http://"))
+            && !value.contains(['@', '?', '#'])
+    };
+    if selection.settings.len() > MAX_SETTINGS
+        || selection.settings.iter().any(|(key, value)| {
+            !reference(key)
+                || OWN_FIELDS.contains(&key.as_str())
+                || !reference(value)
+                || (value.contains("://") && !endpoint(value))
+        })
+    {
+        return Err(StartupStateError::InvalidState);
+    }
     let source = [
         selection.environment_variable.as_deref(),
         selection.environment_auth_provider.as_deref(),
@@ -187,13 +239,10 @@ pub(crate) fn validate(selection: &StartupSelection) -> Result<(), StartupStateE
             .context
             .as_deref()
             .is_some_and(|value| !reference(value))
-        || selection.base_url.as_deref().is_some_and(|value| {
-            !reference(value)
-                || !(value.starts_with("https://") || value.starts_with("http://"))
-                || value.contains('@')
-                || value.contains('?')
-                || value.contains('#')
-        })
+        || selection
+            .base_url
+            .as_deref()
+            .is_some_and(|value| !reference(value) || !endpoint(value))
         || selection
             .dialect
             .as_deref()
@@ -265,7 +314,14 @@ fn write(path: &Path, selection: Option<StartupSelection>) -> Result<PathBuf, St
     lock.lock().map_err(|source| io(&lock_path, source))?;
     load_from(path)?;
     let text = toml::to_string(&State {
-        version: VERSION,
+        version: if selection
+            .as_ref()
+            .is_some_and(|choice| !choice.settings.is_empty())
+        {
+            SETTINGS_VERSION
+        } else {
+            VERSION
+        },
         selection,
     })
     .map_err(|_| StartupStateError::InvalidState)?;
@@ -274,6 +330,25 @@ fn write(path: &Path, selection: Option<StartupSelection>) -> Result<PathBuf, St
     }
     crate::edit::atomic_replace(path, text.as_bytes()).map_err(|source| io(path, source))?;
     Ok(path.to_path_buf())
+}
+
+/// Tell the user which file holds a choice that cannot be used, and how to go on.
+#[must_use]
+pub fn unusable(path: &Path, reason: &str) -> String {
+    format!(
+        "The saved choice in {} cannot be used: {reason}. Repair or delete that file, then choose again.",
+        path.display()
+    )
+}
+
+/// [`load`] with an error that names the file, for a command that is about to replace the choice.
+///
+/// # Errors
+/// The failures of [`load`].
+pub fn load_to_replace() -> Result<Option<StartupSelection>, crate::ConfigError> {
+    load().map_err(|error| crate::ConfigError::Composition {
+        message: unusable(&path(), &error.to_string()),
+    })
 }
 
 fn io(path: &Path, source: std::io::Error) -> StartupStateError {
@@ -321,6 +396,22 @@ pub fn apply_fallback(
     true
 }
 
+/// The environment variable that takes part in the selection, whether or not its value is usable.
+fn selecting_variable(environment: &impl ConfigEnvironment) -> Option<&'static str> {
+    [
+        crate::BCODE_MODEL_PROFILE_ENV,
+        "BCODE_MODEL_PROVIDER",
+        "BCODE_PROVIDER",
+        "BCODE_AUTH_PROFILE",
+    ]
+    .into_iter()
+    .find(|name| {
+        environment
+            .var(name)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
 pub(crate) fn has_selection(config: &BcodeConfig, environment: &impl ConfigEnvironment) -> bool {
     let effective = config.resolved_model_selection_with_environment(environment);
     effective.provider_plugin_id.is_some()
@@ -330,18 +421,7 @@ pub(crate) fn has_selection(config: &BcodeConfig, environment: &impl ConfigEnvir
         || config.model.auth_profile.is_some()
         || config.model.auth_pool.is_some()
         || config.model.external_auth_binding.is_some()
-        || [
-            crate::BCODE_MODEL_PROFILE_ENV,
-            "BCODE_MODEL_PROVIDER",
-            "BCODE_PROVIDER",
-            "BCODE_AUTH_PROFILE",
-        ]
-        .iter()
-        .any(|name| {
-            environment
-                .var(name)
-                .is_some_and(|value| !value.trim().is_empty())
-        })
+        || selecting_variable(environment).is_some()
         || !config.model.settings.is_empty()
 }
 
@@ -352,6 +432,7 @@ fn install(config: &mut BcodeConfig, selection: &StartupSelection) {
         .model
         .auth_profile
         .clone_from(&selection.auth_profile);
+    config.model.settings.extend(selection.settings.clone());
     if let Some(base_url) = &selection.base_url {
         config
             .model
@@ -383,7 +464,6 @@ fn install(config: &mut BcodeConfig, selection: &StartupSelection) {
 mod tests {
     use super::*;
     use crate::{ConfigEnvironmentSnapshot, ConfigLoadOverrides};
-    use std::collections::BTreeMap;
     use std::ffi::OsString;
 
     fn selection() -> StartupSelection {
@@ -401,6 +481,7 @@ mod tests {
             environment_method: Some("api_key".to_owned()),
             environment_credential: Some("api_key".to_owned()),
             context: None,
+            settings: BTreeMap::new(),
         }
     }
 
@@ -473,7 +554,7 @@ mod tests {
         let path = temp.path().join("startup.toml");
         for raw in [
             "not TOML",
-            "version = 2\n",
+            "version = 3\n",
             "version = 1\nunknown = true\n",
             "version = 1\n[selection]\nprovider_plugin_id = 'example'\nmodel_id = ''\n",
         ] {

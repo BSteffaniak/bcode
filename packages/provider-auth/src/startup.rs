@@ -58,6 +58,26 @@ fn validated_enabled_providers<'a>(
     Ok(enabled)
 }
 
+/// The choice to remember for a model that a provider recommends, used with `account`.
+#[must_use]
+pub fn recommended_choice(
+    recommended: &bcode_model::StartupRecommendation,
+    account: Option<String>,
+) -> bcode_config::startup::StartupSelection {
+    let setting = |key: &str| recommended.settings.get(key).cloned();
+    bcode_config::startup::StartupSelection {
+        base_url: setting("base_url"),
+        dialect: setting("dialect"),
+        auth_mode: setting("auth_mode"),
+        catalog_provider_id: setting("catalog_provider_id"),
+        auth_profile: account,
+        ..bcode_config::startup::StartupSelection::new(
+            &recommended.provider_plugin_id,
+            &recommended.model_id,
+        )
+    }
+}
+
 /// Non-secret reference to exactly one consented invocation source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedStartupEnvironment {
@@ -111,6 +131,10 @@ fn selected_environment_with_loader(
         ]
         .into_iter()
         .any(|(key, remembered)| selection.settings.get(key) != remembered.as_ref())
+        || state
+            .settings
+            .iter()
+            .any(|(key, remembered)| selection.settings.get(key) != Some(remembered))
     {
         return Err(startup_error(
             "remembered startup selection changed after configuration was loaded",
@@ -498,6 +522,7 @@ mod tests {
             catalog_provider_id: None,
             auth_profile: None,
             context: None,
+            settings: std::collections::BTreeMap::new(),
             environment_auth_provider: Some("fake".to_owned()),
             environment_method: Some("key".to_owned()),
             environment_credential: Some("api_key".to_owned()),

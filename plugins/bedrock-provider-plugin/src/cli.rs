@@ -79,6 +79,13 @@ fn run(command: ProviderCommand) -> Result<(), String> {
         &model_ids,
     )
     .map_err(|error| error.to_string())?;
+    if let Some(saved) = result.saved_in_state {
+        println!("Bedrock provider profile '{profile}' configured.");
+        for line in saved.messages() {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     println!(
         "Bedrock provider profile '{profile}' configured; config updated: {}",
         display_from_current_dir(&result.path)

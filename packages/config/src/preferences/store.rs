@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use super::SelectionPreferences;
 
 const VERSION: u32 = 1;
+/// Written only when a choice holds provider settings, which readers of version 1 do not know.
+const SETTINGS_VERSION: u32 = 2;
 const MAX_BYTES: usize = 1024 * 1024;
 const INVALID: &str = "Invalid selection preferences; restore a valid preferences file";
 const PRIVATE: &str =
@@ -94,7 +96,7 @@ fn load(dir: &Dir, name: &OsStr) -> Result<SelectionPreferences, String> {
         return Err("Selection preferences exceed the size limit".into());
     }
     let state: Envelope = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-    if state.version != VERSION {
+    if ![VERSION, SETTINGS_VERSION].contains(&state.version) {
         return Err(
             "Unsupported selection preferences version; use a compatible Bcode release".into(),
         );
@@ -253,7 +255,11 @@ pub(super) fn update(
         &dir,
         name,
         &Envelope {
-            version: VERSION,
+            version: if preferences.has_settings() {
+                SETTINGS_VERSION
+            } else {
+                VERSION
+            },
             preferences,
         },
     )
@@ -297,6 +303,45 @@ mod tests {
         assert_eq!(json["preferences"]["favorites"][0]["model_id"], "one");
         for file in [&path, &path.with_extension("json.lock")] {
             assert!(bcode_confined_fs::is_private(&File::open(file).unwrap()).unwrap());
+        }
+    }
+
+    #[test]
+    fn only_choices_with_settings_need_the_newer_version() {
+        let (_root, path) = location();
+        let version = || {
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            json["version"].clone()
+        };
+        let choice = crate::startup::StartupSelection {
+            settings: [("region".to_owned(), "eu-west-1".to_owned())].into(),
+            ..selection("one")
+        };
+        let edits: [fn(&mut SelectionPreferences, crate::startup::StartupSelection); 5] = [
+            |prefs, choice| prefs.fixed = Some(choice.into()),
+            |prefs, choice| prefs.last = Some(choice.into()),
+            |prefs, choice| {
+                let key = format!("directory:v1:{}", "a".repeat(64));
+                prefs.projects.insert(key, choice.into());
+            },
+            |prefs, choice| prefs.favorites.push(choice),
+            |prefs, choice| drop(prefs.presets.insert("work".into(), choice)),
+        ];
+        for edit in edits {
+            update(&path, |prefs| {
+                edit(prefs, choice.clone());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(version(), 2);
+            read(&path).unwrap();
+            update(&path, |prefs| {
+                *prefs = SelectionPreferences::default();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(version(), 1);
         }
     }
 
@@ -359,7 +404,7 @@ mod tests {
             r#""work":"#,
             r#""work":{"provider_plugin_id":"example.provider","model_id":"two"},"work":"#,
         );
-        json["version"] = 2.into();
+        json["version"] = 3.into();
         let future = json.to_string();
         json["version"] = 1.into();
         json["unexpected"] = "sensitive-marker".into();

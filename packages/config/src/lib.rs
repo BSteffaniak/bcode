@@ -5983,8 +5983,9 @@ pub fn upsert_agent_permission_rule(
 
 mod setup;
 pub use setup::{
-    OpenAiCompatibleAuthConfigUpdate, SetupResult, set_bedrock_model_profile,
-    set_openai_compatible_sshenv_auth_method, set_openai_compatible_sshenv_auth_mode,
+    OpenAiCompatibleAuthConfigUpdate, SavedInState, SetupResult, remember_selection,
+    set_bedrock_model_profile, set_openai_compatible_sshenv_auth_method,
+    set_openai_compatible_sshenv_auth_mode,
 };
 
 mod auth_enrollment;

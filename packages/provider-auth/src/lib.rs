@@ -1681,6 +1681,40 @@ pub fn resolve_auth_profile(
     ResolvedProviderAuth { auth, env }
 }
 
+/// Whether a request with `context` has credentials, or an account whose provider finds them.
+///
+/// An account of the AWS default chain is accepted without looking for credentials: they can come
+/// from the machine's role, which only a request shows. An `aws` account must name an AWS profile
+/// or bring keys, since the provider does not search for credentials on its behalf.
+#[must_use]
+pub fn can_authenticate(context: &bcode_model::ProviderRequestContext) -> bool {
+    let Some(auth) = &context.auth else {
+        return false;
+    };
+    let given = |value: Option<&String>| value.is_some_and(|value| !value.trim().is_empty());
+    let variable = |name: &str| given(context.env.get(name));
+    if !auth.credentials.is_empty() {
+        return true;
+    }
+    match auth.backend.as_deref() {
+        Some("aws_default_chain") => true,
+        Some("aws") => {
+            ["profile", "aws_profile"]
+                .into_iter()
+                .any(|key| given(auth.attributes.get(key)) || given(context.settings.get(key)))
+                || [
+                    "BCODE_BEDROCK_AWS_PROFILE",
+                    "AWS_PROFILE",
+                    "AWS_BEARER_TOKEN_BEDROCK",
+                ]
+                .into_iter()
+                .any(variable)
+                || (variable("AWS_ACCESS_KEY_ID") && variable("AWS_SECRET_ACCESS_KEY"))
+        }
+        _ => false,
+    }
+}
+
 fn merge_metadata_env(
     auth_profile: &bcode_config::AuthProfileConfig,
     profile: &str,
@@ -1929,6 +1963,50 @@ pub fn selected_auth_pool_routing(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_aws_account_needs_a_source_of_credentials() {
+        let context = |backend: &str, attributes: &[(&str, &str)], env: &[(&str, &str)]| {
+            let texts = |pairs: &[(&str, &str)]| {
+                pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            bcode_model::ProviderRequestContext {
+                auth: Some(bcode_model::ProviderAuthContext {
+                    backend: Some(backend.to_owned()),
+                    attributes: texts(attributes),
+                    ..Default::default()
+                }),
+                env: texts(env),
+                ..Default::default()
+            }
+        };
+        for (accepted, context) in [
+            (true, context("aws_default_chain", &[], &[])),
+            (true, context("aws", &[("profile", "admin")], &[])),
+            (true, context("aws", &[], &[("AWS_PROFILE", "admin")])),
+            (
+                true,
+                context(
+                    "aws",
+                    &[],
+                    &[
+                        ("AWS_ACCESS_KEY_ID", "id"),
+                        ("AWS_SECRET_ACCESS_KEY", "key"),
+                    ],
+                ),
+            ),
+            (false, context("aws", &[], &[])),
+            (false, context("aws", &[("profile", " ")], &[])),
+            (false, context("aws", &[], &[("AWS_ACCESS_KEY_ID", "id")])),
+            (false, context("sshenv", &[("profile", "admin")], &[])),
+            (false, bcode_model::ProviderRequestContext::default()),
+        ] {
+            assert_eq!(super::can_authenticate(&context), accepted, "{context:?}");
+        }
+    }
+
     #[test]
     fn environment_invocation_requires_declaration_and_unambiguous_keys() {
         use bcode_provider_auth_models::{

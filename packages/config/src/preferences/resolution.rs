@@ -122,6 +122,20 @@ pub(super) fn recheck(
     Ok(selection)
 }
 
+/// The file that makes the startup choice [`StartupSource::Unavailable`], unless the preference in
+/// it only names something that is gone.
+pub fn unusable_file(environment: &impl ConfigEnvironment) -> Option<std::path::PathBuf> {
+    let preferences = path_with_environment(environment);
+    let Ok(stored) = store::read(&preferences) else {
+        return Some(preferences);
+    };
+    matches!(
+        stored.slot(environment),
+        Ok((StartupSource::Legacy, Preference::Legacy))
+    )
+    .then(|| startup::path_with_environment(environment))
+}
+
 fn resolve_profile(config: &BcodeConfig, preference: &Preference) -> Option<String> {
     let Preference::Partial {
         provider_plugin_id,
@@ -257,12 +271,20 @@ impl Preference {
     }
 }
 
+/// Whether no layer but the file that `BCODE_CONFIG` names is given. That file is the user's
+/// configuration, so a choice may apply when it selects nothing itself.
+fn only_environment_file(overrides: &ConfigLoadOverrides) -> bool {
+    let mut others = overrides.clone();
+    others.env_config_path = None;
+    others.is_empty()
+}
+
 fn decide(
     config: &mut BcodeConfig,
     overrides: &ConfigLoadOverrides,
     environment: &impl ConfigEnvironment,
 ) -> Result<(StartupSource, Option<StartupSelection>), StartupSource> {
-    if !overrides.is_empty()
+    if !only_environment_file(overrides)
         || config.active_context.is_some()
         || config.execution.default_selection.is_some()
         || startup::has_selection(config, environment)

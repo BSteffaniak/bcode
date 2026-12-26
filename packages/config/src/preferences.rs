@@ -5,8 +5,8 @@
 
 mod resolution;
 mod scope;
-pub(crate) use resolution::apply;
 pub use resolution::{StartupSource, selected_startup};
+pub(crate) use resolution::{apply, unusable_file};
 mod store;
 #[cfg(test)]
 mod tests;
@@ -106,6 +106,23 @@ impl Default for SelectionPreferences {
             favorites: Vec::new(),
             presets: BTreeMap::new(),
         }
+    }
+}
+
+impl SelectionPreferences {
+    /// Whether a choice holds provider settings, which older versions cannot read.
+    fn has_settings(&self) -> bool {
+        self.fixed
+            .iter()
+            .chain(&self.last)
+            .chain(self.projects.values())
+            .filter_map(|preference| match preference {
+                Preference::Exact(choice) => Some(choice.as_ref()),
+                _ => None,
+            })
+            .chain(&self.favorites)
+            .chain(self.presets.values())
+            .any(|choice| !choice.settings.is_empty())
     }
 }
 

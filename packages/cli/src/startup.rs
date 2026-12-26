@@ -1162,7 +1162,7 @@ fn candidate_selections(
         .collect()
 }
 
-fn model_choices(
+pub fn model_choices(
     host: &bcode_plugin::PluginHost,
     config: &BcodeConfig,
     provider_id: &str,
@@ -1265,14 +1265,6 @@ fn recommended_selection(
         bcode_provider_auth::startup::StartupCredentialSource::Import { .. } => None,
     });
     Some(bcode_config::startup::StartupSelection {
-        provider_plugin_id: recommended.provider_plugin_id,
-        model_id: recommended.model_id,
-        base_url: recommended.settings.get("base_url").cloned(),
-        dialect: recommended.settings.get("dialect").cloned(),
-        auth_mode: recommended.settings.get("auth_mode").cloned(),
-        catalog_provider_id: recommended.settings.get("catalog_provider_id").cloned(),
-        auth_profile: profile,
-        external_auth_binding: None,
         environment_auth_provider: environment.as_ref().map(|_| provider_id.to_owned()),
         environment_method: environment.as_ref().map(|_| method_id.to_owned()),
         environment_credential: candidate
@@ -1280,6 +1272,7 @@ fn recommended_selection(
             .map(|candidate| candidate.credential_id.clone()),
         environment_variable: environment,
         context: config.active_context.clone(),
+        ..bcode_provider_auth::startup::recommended_choice(&recommended, profile)
     })
 }
 
@@ -1492,9 +1485,7 @@ fn local_readiness_with_policy(
         },
     )
     .map_err(|_| "The selected credentials are unavailable. Reconnect the selected account.")?;
-    if let Some(auth) = &context.auth
-        && !auth.credentials.is_empty()
-    {
+    if bcode_provider_auth::can_authenticate(&context) {
         return Ok(());
     }
     if selection.auth_profile.is_some() || selection.auth_pool.is_some() {
@@ -1946,6 +1937,7 @@ mod tests {
             environment_method: Some("key".to_owned()),
             environment_credential: Some("api_key".to_owned()),
             context: None,
+            settings: std::collections::BTreeMap::new(),
         };
         let candidate = super::StartupAuthCandidate {
             provider_id: "fake".to_owned(),

@@ -101,6 +101,13 @@ fn link_target(path: &Path) -> Result<PathBuf, ConfigError> {
     Err(invalid("Configuration file has too many symbolic links"))
 }
 
+/// Fail with [`ConfigError::ReadOnly`] when the file that `path` names exists and may not be
+/// changed. A directory that may not be written is noticed only by writing.
+pub(crate) fn check_writable(path: &Path) -> Result<(), ConfigError> {
+    let path = std::path::absolute(path).map_err(|source| io_error(path, source))?;
+    writable_metadata(&link_target(&path)?).map(|_| ())
+}
+
 /// Metadata of an existing file that may be changed, or `None` when there is no file yet.
 ///
 /// A rename needs only a writable directory, so the file itself is checked explicitly.
@@ -199,6 +206,15 @@ impl ConfigDocument {
             original,
             document,
         })
+    }
+
+    /// A document that belongs to no file, to render lines from.
+    pub(crate) fn empty() -> Self {
+        Self {
+            path: PathBuf::new(),
+            original: None,
+            document: toml_edit::DocumentMut::new(),
+        }
     }
 
     /// Set the value at `keys`, creating missing tables. An equal value stays as it is written, and

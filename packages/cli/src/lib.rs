@@ -12045,6 +12045,7 @@ fn apply_legacy_login_configuration(options: LegacyLoginConfiguration<'_>) {
         Ok(bcode_config::SetupResult {
             path: bcode_config::runtime_auth_subscriptions_path(),
             selection_notes: Vec::new(),
+            saved_in_state: None,
         })
     } else {
         bcode_config::set_openai_compatible_sshenv_auth_method(

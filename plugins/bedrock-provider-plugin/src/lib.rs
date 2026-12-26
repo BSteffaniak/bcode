@@ -2234,9 +2234,13 @@ async fn bedrock_sdk_config_with_region(
     }
     if let Some(credentials) = client_context_credentials(settings) {
         loader = loader.credentials_provider(credentials);
-    } else if settings.config_source.starts_with("request/") && settings.aws_profile.is_none() {
-        // A per-turn request must not inherit credentials from the daemon launcher's environment.
-        // Named profiles remain daemon-resolved; transient credentials arrive explicitly in the
+    } else if settings.config_source.starts_with("request/")
+        && settings.aws_profile.is_none()
+        && !settings.default_chain
+    {
+        // A per-turn request must not inherit credentials from the daemon launcher's environment
+        // unless its account asks for the default chain. Named profiles and the chain are resolved
+        // by the daemon; transient credentials arrive explicitly in the
         // request context and are kept in memory only.
         loader = loader.no_credentials();
     }
@@ -4425,6 +4429,9 @@ struct Settings {
     region: Option<String>,
     region_source: RegionSource,
     aws_profile: Option<String>,
+    /// The selected account names the AWS default credential chain as its backend, which permits
+    /// this process to use the credentials that the chain finds here.
+    default_chain: bool,
     endpoint_url: Option<String>,
     auth_credentials: BTreeMap<String, String>,
     env: BTreeMap<String, String>,
@@ -4496,7 +4503,7 @@ impl Settings {
         let request_env = request_context.map_or_default(|context| context.env.clone());
         let request_auth = request_context.and_then(|context| context.auth.as_ref());
         let request_auth_attributes = request_auth.map_or_default(|auth| auth.attributes.clone());
-        let vault_backed_auth = request_auth
+        let auth_backend = request_auth
             .and_then(|auth| auth.backend.as_deref())
             .or_else(|| {
                 config.as_ref().and_then(|config| {
@@ -4506,8 +4513,9 @@ impl Settings {
                         .and_then(|auth_profile| config.auth.profiles.get(auth_profile))
                         .map(|auth| auth.backend.as_str())
                 })
-            })
-            .is_some_and(|backend| backend == "sshenv");
+            });
+        let vault_backed_auth = auth_backend == Some("sshenv");
+        let default_chain = auth_backend == Some("aws_default_chain");
         let request_auth_credentials = request_auth.map_or_default(|auth| {
             auth.credentials
                 .iter()
@@ -4621,6 +4629,7 @@ impl Settings {
                     }
                 },
             ),
+            default_chain,
             endpoint_url,
             auth_credentials: request_auth_credentials,
             env: request_env,
@@ -9730,6 +9739,7 @@ mod tests {
             region: Some(DEFAULT_REGION.to_string()),
             region_source: RegionSource::Profile,
             aws_profile: None,
+            default_chain: false,
             endpoint_url: None,
             auth_credentials: BTreeMap::new(),
             env: BTreeMap::new(),
@@ -12821,6 +12831,7 @@ mod tests {
             region: None,
             region_source: RegionSource::AwsSdkDefaultChain,
             aws_profile: None,
+            default_chain: false,
             endpoint_url: None,
             auth_credentials: BTreeMap::new(),
             env: BTreeMap::new(),
@@ -12831,6 +12842,25 @@ mod tests {
 
         assert_eq!(config.region().map(Region::as_ref), Some(DEFAULT_REGION));
         assert!(config.credentials_provider().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_an_account_of_the_default_chain_uses_the_credentials_of_the_daemon() {
+        for (backend, expected) in [("aws_default_chain", true), ("aws", false), ("env", false)] {
+            let settings = Settings::resolve_from_context(&ProviderRequestContext {
+                auth: Some(bcode_model::ProviderAuthContext {
+                    backend: Some(backend.to_string()),
+                    ..bcode_model::ProviderAuthContext::default()
+                }),
+                ..ProviderRequestContext::default()
+            });
+            let config = bedrock_sdk_config(&settings).await;
+            assert_eq!(
+                config.credentials_provider().is_some(),
+                expected,
+                "{backend}"
+            );
+        }
     }
 
     #[test]
@@ -13321,6 +13351,7 @@ mod tests {
             region: Some("us-east-1".to_string()),
             region_source: RegionSource::Profile,
             aws_profile: None,
+            default_chain: false,
             endpoint_url: None,
             auth_credentials: BTreeMap::from([(
                 "bearer_token".to_string(),
