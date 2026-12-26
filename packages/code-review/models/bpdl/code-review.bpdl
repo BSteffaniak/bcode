@@ -299,6 +299,12 @@ interface review-model {
         /// current blob is the same; the review shows it as outdated once the file's content changed.
         /// Omitted when absent, so anchors without it serialize (and hash) exactly as before.
         blob_oid: string?,
+        /// Blob of the other file side, for anchors whose lines are on both sides (a selection over
+        /// removed and added lines): old-side lines are then lines of this blob and new-side lines of
+        /// `blob_oid`, or the other way round for anchors ending on a removed line. Both are needed to
+        /// follow such an anchor when the file changes. Omitted when absent, so other anchors hash as
+        /// before.
+        other_blob_oid: string?,
         /// The pull request thread a draft replies to (`provider/repository#number`, a `\u{1}`, and
         /// the provider's thread id): the draft is held for the next review of that pull request
         /// instead of starting a thread. Omitted when absent, so other anchors hash as before.
@@ -1903,6 +1909,8 @@ interface review-model {
         scope: review-scope?,
         /// Thread anchor.
         anchor: draft-anchor,
+        /// The thread. Without it, the thread `anchor` belongs to is meant.
+        thread_id: string?,
         /// Thread kind.
         thread_kind: review-thread-kind,
         /// Thread severity.
@@ -1927,6 +1935,8 @@ interface review-model {
         scope: review-scope?,
         /// Thread anchor.
         anchor: draft-anchor,
+        /// The thread. Without it, the thread `anchor` belongs to is meant.
+        thread_id: string?,
         /// Whether the thread should be resolved.
         resolved: bool,
     }
@@ -1947,6 +1957,9 @@ interface review-model {
         scope: review-scope?,
         /// Thread anchor.
         anchor: draft-anchor,
+        /// The thread; nothing is linked when it is gone. Without it, the thread `anchor` belongs
+        /// to is meant.
+        thread_id: string?,
         /// Bcode session id.
         session_id: string,
     }
@@ -2007,6 +2020,9 @@ interface review-model {
         scope: review-scope?,
         /// Draft anchor.
         anchor: draft-anchor,
+        /// The thread the draft replies to. Without it, the draft joins the thread `anchor` belongs
+        /// to: one on the same lines of the same content.
+        thread_id: string?,
         /// Markdown body.
         body: string,
     }
@@ -2530,6 +2546,109 @@ interface review-model {
         /// Repository-relative paths (at most [`crate::REVIEW_PATCH_IDS_MAX_PATHS`]); a renamed
         /// file is named by either path.
         paths: list<string>,
+    }
+
+    /// Request payload for `comments-follow`: where comments' lines are in the versions under review.
+    record review-comments-follow-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Comments to follow (at most [`REVIEW_FOLLOW_MAX_COMMENTS`]).
+        comments: list<review-follow-comment>,
+    }
+
+    /// One comment to follow.
+    record review-follow-comment {
+        /// The comment's original place. It is never changed.
+        anchor: draft-anchor,
+        /// Base side under review.
+        base: revision-ref,
+        /// Head side under review.
+        head: revision-ref,
+        /// The file's path in the version under review, when known. Without it the file is looked
+        /// for under its original path, then among the files renamed since the original commit.
+        path: string?,
+        /// The file's old path there, when the review shows it as renamed.
+        old_path: string?,
+    }
+
+    /// Response payload for `comments-follow`.
+    record review-comments-follow-response {
+        /// An answer per requested comment, in order.
+        comments: list<review-followed-comment>,
+    }
+
+    /// What became of a comment's lines.
+    enum review-follow-outcome {
+        /// The lines are unchanged, at the place given. For a comment on a removed line: the line
+        /// is still removed.
+        found,
+        /// The commented lines themselves changed or were removed, or a removed line is back.
+        changed,
+        /// The lines may be at more than one place, or the file is too large to compare.
+        unclear,
+        /// The file is gone from the version under review.
+        file_missing,
+        /// The original content is not known or no longer in the repository.
+        @default unavailable,
+        /// Content could not be read this time, so nothing is known: ask again.
+        unreadable,
+    }
+
+    /// Where a comment's lines are now, and what they were.
+    record review-followed-comment {
+        /// What became of the lines.
+        @default outcome: review-follow-outcome,
+        /// The file's path in the version under review, when it is there.
+        path: string?,
+        /// First old-side line now, when found.
+        old_start: u32?,
+        /// Last old-side line now, when found.
+        old_end: u32?,
+        /// First new-side line now, when found.
+        new_start: u32?,
+        /// Last new-side line now, when found.
+        new_end: u32?,
+        /// The commented lines as they were, up to [`REVIEW_FOLLOW_MAX_LINES`]; empty when the
+        /// original content is unavailable.
+        @default original: list<review-original-line>,
+        /// Commented lines left out of `original`.
+        @default omitted: u32,
+    }
+
+    /// One commented line as it was.
+    record review-original-line {
+        /// Removed or added when a commented range told the sides apart, else the commented line's
+        /// own kind.
+        kind: review-line-kind,
+        /// Line number in the original version, on the old side for removed lines.
+        line: u32,
+        /// Text, up to [`REVIEW_FOLLOW_MAX_LINE_CHARS`] characters.
+        text: string,
+    }
+
+    /// Request payload for `content-pin`: keep a working-tree file's content as a Git object, so a
+    /// comment on it can be followed.
+    record review-content-pin-request {
+        /// Absolute repository path.
+        repo_path: string,
+        /// Repository-relative path.
+        path: string,
+        /// Lines the content must have (the commented ones, as they were shown).
+        lines: list<review-pinned-line>,
+    }
+
+    /// A line `content-pin` expects.
+    record review-pinned-line {
+        /// Line number.
+        line: u32,
+        /// Text without its line ending.
+        text: string,
+    }
+
+    /// Response payload for `content-pin`.
+    record review-content-pin-response {
+        /// The object id; absent when the file is gone or no longer has the lines.
+        blob_oid: string?,
     }
 
     /// One side of a review: a concrete commit, the index, or the working tree.
@@ -3778,6 +3897,10 @@ interface code-review {
     command revisions-compare(request: review-model.review-revisions-compare-request) -> review-model.review-revisions-compare-response;
     /// The patch ids of several files of one revision pair (re-review).
     command patch-ids-get(request: review-model.review-patch-ids-request) -> review-model.review-patch-ids-response;
+    /// Where comments' lines are in the versions under review.
+    command comments-follow(request: review-model.review-comments-follow-request) -> review-model.review-comments-follow-response;
+    /// Keep a working-tree file's content as a Git object, so a comment on it can be followed.
+    command content-pin(request: review-model.review-content-pin-request) -> review-model.review-content-pin-response;
     /// Compare layers between versions.
     command compare-layers(request: review-model.review-compare-layers-request) -> review-model.review-compare-layers-response;
     /// Lines new or newly removed since a compared version.

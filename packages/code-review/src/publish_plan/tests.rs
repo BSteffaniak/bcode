@@ -87,6 +87,7 @@ fn anchor(
         group: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     }
 }
