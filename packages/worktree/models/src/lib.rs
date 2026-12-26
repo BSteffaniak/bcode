@@ -66,7 +66,9 @@ pub struct WorktreeListResponse {
 pub struct WorktreeCreateRequest {
     /// Human/task name used for default path and branch derivation, and as the title of a session
     /// created by `new_session`. It must not be blank. Derivation lowercases it and keeps only ASCII
-    /// letters, digits, `-`, `_`, and `.`, replacing other characters with `-`.
+    /// letters, digits, `-`, `_`, and `.`, replacing other characters with `-`. It adds a digest of
+    /// the name when other letters were replaced or nothing usable is left, so such names stay
+    /// distinct.
     pub name: String,
     /// Directory to discover the source repository from. The daemon client defaults it to the
     /// caller cwd; direct Git creation takes the directory as an argument and ignores this.
