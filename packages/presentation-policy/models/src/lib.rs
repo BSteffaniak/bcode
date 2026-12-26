@@ -75,8 +75,8 @@ pub const DEFAULT_UNIT_HEADER: [&str; 5] = ["marker", "label", "tool", "status",
 pub const DEFAULT_GROUP_HEADER: [&str; 5] = ["marker", "count", "tools", "status", "timing"];
 /// Field names that summary templates may substitute.
 ///
-/// The terminal renderer leaves `elapsed`, `count`, and `plural` empty in summaries, and fills only
-/// `title`, `tool`, `target`, and `status` in those of message units.
+/// The terminal renderer leaves `elapsed`, `count`, and `plural` empty in summaries, and `timing`
+/// too in those of message units.
 pub const TEMPLATE_FIELDS: [&str; 9] = [
     "tool",
     "target",
