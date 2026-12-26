@@ -18,7 +18,7 @@ pub struct ApplicationImportRequest {
 pub struct ApplicationImportResult {
     /// Verified canonical session summary.
     pub session: bcode_session_models::SessionSummary,
-    /// Normalized source warnings.
+    /// Normalized source warnings; empty when the session was already imported.
     pub warnings: Vec<crate::ImportWarning>,
 }
 
@@ -34,6 +34,8 @@ pub struct ImportApplicationFailure {
 /// Import access through the existing source routing and canonical import owners.
 pub trait ImportApplication: Sync {
     /// Discover source metadata without importing history.
+    ///
+    /// Disabled sources are omitted, so the list is empty when import is disabled.
     ///
     /// # Errors
     ///
@@ -68,12 +70,17 @@ pub trait ImportApplication: Sync {
     ) -> impl Future<Output = Result<crate::ImportableSession, ImportApplicationFailure>> + Send;
     /// Explicitly import through canonical identity, collision and ownership checks.
     ///
+    /// Only a session that discovery lists as available can be imported. An already imported
+    /// one is returned without reloading its source.
+    ///
     /// # Errors
     ///
     /// Fails when the host is shutting down or cannot be reached, the working directory is not
     /// absolute, import is disabled, the source or session cannot be found, or loading or
     /// creating the session fails. It can also fail after the session was imported, if that
     /// session cannot be read at the selected location or is active for an incompatible client.
+    /// A failure while creating the session can leave it partially written, and a later call can
+    /// return it as if complete.
     fn import_session(
         &self,
         request: ApplicationImportRequest,
