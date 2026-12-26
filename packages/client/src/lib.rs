@@ -1950,7 +1950,7 @@ pub struct SessionOpenProgressObserver {
     pub task: tokio::task::JoinHandle<Result<(), ClientError>>,
 }
 
-/// Full compatibility session catalog response; use the page API for bounded discovery.
+/// Compatibility session catalog response; use the page API for bounded discovery.
 pub type SessionList = bcode_session_models::SessionCatalogSnapshot;
 
 /// History returned when attaching to a session.
@@ -2696,6 +2696,9 @@ impl SessionCatalogWatcher {
 
     /// Wait for invalidation without fetching or accumulating catalog rows.
     ///
+    /// Revisions restart with a replacement daemon, and this method then skips changes until
+    /// they exceed the last one observed. [`Self::next_change`] handles replacement.
+    ///
     /// # Errors
     /// Returns an error when a lost daemon connection cannot be replaced, or an event cannot
     /// be decoded.
@@ -2712,6 +2715,8 @@ impl SessionCatalogWatcher {
     }
 
     /// Wait for the next catalog revision and fetch its snapshot.
+    ///
+    /// After a daemon replacement, this skips changes like [`Self::next_revision`].
     ///
     /// # Errors
     ///
@@ -3419,7 +3424,7 @@ impl BcodeClient {
         Ok(())
     }
 
-    /// Create an event-driven session catalog watcher.
+    /// Create an event-driven session catalog watcher for the current working directory.
     ///
     /// # Errors
     ///
@@ -3965,7 +3970,7 @@ impl BcodeClient {
         }
     }
 
-    /// List sessions.
+    /// List sessions of the current working directory.
     ///
     /// # Errors
     ///
@@ -3974,7 +3979,7 @@ impl BcodeClient {
         Ok(self.list_sessions_with_status().await?.sessions)
     }
 
-    /// List sessions and return the persistent catalog status observed by the server.
+    /// List sessions of the current working directory, with the server's catalog status.
     ///
     /// # Errors
     ///
@@ -3985,6 +3990,9 @@ impl BcodeClient {
     }
 
     /// List a scoped catalog window. Global callers should use the page API to continue.
+    ///
+    /// Across all working directories, at most 256 sessions are returned; a `Degraded` catalog
+    /// status reports that more exist.
     ///
     /// # Errors
     /// Returns transport, selection, or daemon errors.
@@ -4224,7 +4232,9 @@ impl BcodeClient {
         }
     }
 
-    /// Refresh the session catalog and return the refreshed snapshot.
+    /// Request catalog refresh for the current working directory.
+    ///
+    /// The returned snapshot may still be loading.
     ///
     /// # Errors
     ///
@@ -4358,6 +4368,9 @@ impl BcodeClient {
     }
 
     /// Wait for a newer worktree creation operation revision.
+    ///
+    /// The daemon waits at most 30 seconds, then returns the current status even if it is not
+    /// newer.
     ///
     /// # Errors
     ///
@@ -4555,6 +4568,8 @@ impl BcodeClient {
     }
 
     /// Read a bounded generic artifact range from canonical session metadata.
+    ///
+    /// `length` must be from 1 to [`bcode_session_models::MAX_SESSION_ARTIFACT_RANGE_BYTES`].
     ///
     /// # Errors
     /// Fails for invalid ranges, transport errors, rejected references, or unexpected responses.
@@ -4800,6 +4815,8 @@ impl BcodeClient {
 
     /// Measure physical session files with an explicit directory-entry budget.
     ///
+    /// `entry_budget` must be from 1 to 100,000.
+    ///
     /// # Errors
     ///
     /// Returns an error if the daemon rejects the budget or cannot inspect the storage roots.
@@ -4990,6 +5007,9 @@ impl BcodeClient {
 
     /// Explicitly purge one provider's derived session-search state.
     ///
+    /// The provider defines the required `confirmation`; the bundled providers expect
+    /// `purge-<provider_id>`.
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or the provider rejects the operation.
@@ -5011,6 +5031,9 @@ impl BcodeClient {
     }
 
     /// Explicitly recreate one provider's empty derived session-search state.
+    ///
+    /// The provider defines the required `confirmation`; the bundled providers expect
+    /// `rebuild-<provider_id>`.
     ///
     /// # Errors
     ///
@@ -5107,8 +5130,8 @@ impl BcodeClient {
     ///
     /// # Errors
     ///
-    /// Returns an error when the daemon cannot be reached, the operation is unknown, or the wait
-    /// bound is invalid.
+    /// Returns an error when the daemon cannot be reached, the operation is unknown, or
+    /// `timeout_ms` is not from 1 to 30,000.
     pub async fn session_search_backfill_wait(
         &self,
         operation_id: String,
@@ -5352,7 +5375,7 @@ impl BcodeClient {
 
     /// Resolve lifecycle records referenced by one bounded history window.
     /// # Errors
-    /// Returns lookup errors, or rejects windows exceeding the bounded lookup budget.
+    /// Returns lookup errors, or rejects windows referencing more than 256 submissions.
     pub async fn submissions_for_history(
         &self,
         session_id: SessionId,
@@ -5468,6 +5491,9 @@ impl BcodeClient {
 
     /// Set the model at the expected revision and return the resulting revision.
     ///
+    /// At most one of `account_reference` and `external_auth_binding` may be `Some`; a `None`
+    /// clears that selection.
+    ///
     /// # Errors
     /// Returns conflicts without retrying. Also fails on transport errors, other daemon
     /// rejections or an unexpected response.
@@ -5498,6 +5524,8 @@ impl BcodeClient {
 
     /// Set a session-specific model selection.
     ///
+    /// This clears any selected account or external credential connection.
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or rejects the request.
@@ -5512,7 +5540,8 @@ impl BcodeClient {
     }
 
     /// Set a session-specific model selection that also selects an approved external
-    /// credential connection, or clears one when `external_auth_binding` is `None`.
+    /// credential connection, or clears one when `external_auth_binding` is `None`. Any selected
+    /// account is cleared.
     ///
     /// # Errors
     ///
@@ -5770,6 +5799,8 @@ impl BcodeClient {
 
     /// Set a session-specific reasoning selection.
     ///
+    /// Replaces both values: `None` clears that one rather than leaving it unchanged.
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or rejects the request.
@@ -5793,6 +5824,9 @@ impl BcodeClient {
     }
 
     /// Append a durable presentation-only note to a session.
+    ///
+    /// `source_id`, `note_id` and `text` must not be blank and are limited to 128 bytes,
+    /// 256 bytes and 64 KiB.
     ///
     /// # Errors
     ///
@@ -5872,6 +5906,10 @@ impl BcodeClient {
 
     /// Probe exact models with explicit quota consent and persist scoped availability.
     ///
+    /// Takes 1 to 16 non-blank model IDs of at most 256 bytes each, a `timeout_seconds` from
+    /// 1 to 60, and requires `allow_provider_requests` to be `true`. A violation is not sent
+    /// and returns [`ClientError::UnexpectedResponse`].
+    ///
     /// # Errors
     /// Returns an error for invalid bounds, missing consent, unavailable provider setup,
     /// incompatible reports, or daemon communication failure.
@@ -5895,6 +5933,9 @@ impl BcodeClient {
     }
 
     /// Probe models with a caller-retained cancellation identity.
+    ///
+    /// `check_id` is 1 to 128 ASCII letters, digits, `-`, `_` or `.`. The other arguments are
+    /// limited as for [`Self::check_models`].
     ///
     /// # Errors
     /// Rejects invalid identities, bounds or consent; reports daemon/protocol failures.
@@ -6438,6 +6479,8 @@ impl BcodeClient {
 
     /// Return grouped runtime-work lifecycle spans for a session.
     ///
+    /// `limit` counts lifecycle events, not spans.
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or rejects the history request.
@@ -6770,6 +6813,9 @@ impl BcodeClient {
     /// permission owner store the rules of the remember choice its policy proposed with that
     /// scope (the request's [`bcode_session_models::PermissionSummary::remember_options`]).
     ///
+    /// `remember_scope` requires `approved` to be `true` and `remember` to be `false`.
+    /// Otherwise, or if that scope was not offered, this returns `false` and resolves nothing.
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or rejects the request.
@@ -7074,7 +7120,9 @@ impl BcodeClient {
     /// Invoke a plugin through a workspace-authorized, cancellable daemon scope.
     ///
     /// # Errors
-    /// Returns transport, context, authorization or invocation errors.
+    /// Returns transport, context, authorization or invocation errors. Returns
+    /// [`ClientError::UnexpectedResponse`] when 64 contextual invocations are already in flight
+    /// or one of them has the same `invocation_id`.
     pub async fn invoke_plugin_service_contextual(
         &self,
         context: bcode_ipc::PluginServiceContext,
@@ -7566,7 +7614,7 @@ impl ClientConnection {
 
     /// Resolve lifecycle records referenced by one bounded history window.
     /// # Errors
-    /// Returns lookup errors, or rejects windows exceeding the bounded lookup budget.
+    /// Returns lookup errors, or rejects windows referencing more than 256 submissions.
     pub async fn submissions_for_history(
         &mut self,
         session_id: SessionId,
@@ -7678,9 +7726,13 @@ impl ClientConnection {
 
     /// Refresh this long-lived connection's runtime context from the current process.
     ///
+    /// Interaction adapters and controller versions declared in the previous context are
+    /// dropped.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the daemon cannot be reached or rejects the request.
+    /// Returns an error when the current configuration or authentication cannot be resolved,
+    /// or the daemon cannot be reached or rejects the request.
     pub async fn refresh_runtime_context(&mut self) -> Result<(), ClientError> {
         self.update_runtime_context(Some(current_runtime_context()?))
             .await
@@ -7733,6 +7785,9 @@ impl ClientConnection {
     }
 
     /// List a scoped catalog window. Global callers should use the page API to continue.
+    ///
+    /// Across all working directories, at most 256 sessions are returned; a `Degraded` catalog
+    /// status reports that more exist.
     ///
     /// # Errors
     /// Returns transport, selection, or daemon errors.
@@ -7903,6 +7958,8 @@ impl ClientConnection {
     }
 
     /// Wait for a newer session-open snapshot or a bounded server timeout.
+    ///
+    /// The daemon waits at most 5 seconds, even if `timeout` is longer.
     ///
     /// # Errors
     ///

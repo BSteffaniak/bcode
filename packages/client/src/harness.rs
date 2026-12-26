@@ -626,6 +626,9 @@ impl BcodeClient {
     ///
     /// Steering is exact or rejected; [`Self::prepare_managed_composer_send`] instead queues
     /// input whose steering is unavailable for the next native turn.
+    ///
+    /// `identities` is the submission ID and the attempt ID. `None` means the session is not
+    /// managed.
     /// # Errors
     /// Rejects unavailable targets, unsupported steering, missing expected turns and invalid IDs.
     pub async fn prepare_managed_composer_submission(
@@ -666,6 +669,7 @@ impl BcodeClient {
     ///
     /// Returns the envelope and, when steering was preferred but unavailable, why it was queued
     /// instead, so the caller can say so. `None` means the session is not managed.
+    /// `identities` is the submission ID and the attempt ID.
     /// # Errors
     /// Rejects unavailable targets, failed capability inspection and invalid IDs.
     pub async fn prepare_managed_composer_send(

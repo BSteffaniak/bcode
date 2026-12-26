@@ -509,6 +509,8 @@ impl ManagedSessionCommandHandle {
     }
 
     /// Prepare exact retained managed composer intent, never an ordinary model prompt.
+    ///
+    /// `identities` is the submission ID and the attempt ID.
     /// # Errors
     /// Rejects lost managed association or unsupported/stale steering; no model fallback exists.
     pub async fn prepare_managed_composer_submission(
@@ -533,6 +535,8 @@ impl ManagedSessionCommandHandle {
 
     /// Capture ordinary composer input: steer the running native turn when the harness can,
     /// otherwise queue it for the next native turn, returning why steering was unavailable.
+    ///
+    /// `identities` is the submission ID and the attempt ID.
     /// # Errors
     /// Rejects unavailable targets, failed capability inspection and invalid identities.
     pub async fn prepare_managed_composer_send(

@@ -406,6 +406,7 @@ impl XrayClient {
     /// This never falls back to session files or reconstructs unavailable captures.
     /// A 15-second request deadline includes response headers and the complete body.
     /// Finalized payloads remain readable only until explicit release or server expiry.
+    /// `request.length` must be from 1 byte to 1 MiB.
     ///
     /// # Errors
     /// Rejects failed requests and response identity/range/version disagreement.
@@ -468,6 +469,8 @@ impl XrayClient {
     /// count, payload size, ranges and per-payload fetch time are bounded. The client
     /// checks full SHA-256 and length; sink `store_payload` checks them again before
     /// claiming local retention.
+    ///
+    /// `range_bytes` must be from 1 to 65,536, and a payload larger than 1 MiB fails.
     ///
     /// # Errors
     /// Fails for malformed/foreign references, missing bytes, changed metadata, bounds,

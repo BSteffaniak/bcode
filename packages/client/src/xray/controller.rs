@@ -356,6 +356,7 @@ impl XrayObservationController {
     /// A stream failure retains this transport for a non-renewable 30-second export
     /// window. Export/auth failures close it immediately; no stale credential retries.
     /// The caller still owns recording interruption semantics.
+    /// `range_bytes` must be from 1 to 65,536, and a payload larger than 1 MiB fails.
     ///
     /// # Errors
     /// Rejects disconnected controllers, foreign observations, malformed declarations,
