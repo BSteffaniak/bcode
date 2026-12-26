@@ -174,19 +174,20 @@ impl Share {
     }
 
     /// Give the machine all of this, in place of what it got before. When Bcode's settings were
-    /// edited there, `replace` decides whether the edited file is set aside or none of the
-    /// configuration is sent.
+    /// edited there, `replace` decides whether the edited file is set aside or kept in use, and
+    /// then none of the configuration is sent. Returns whether everything was sent.
     pub async fn send(
         &self,
         provider: &Provider<'_>,
         machine: &Machine,
         replace: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let settings = (self.configuration.as_ref())
             .is_some_and(|configuration| !configuration.settings.is_empty());
         let answer = remote(provider, machine, &login(&probe_command(settings)), &[]).await?;
         let (home, edited) = probed(&answer).ok_or("unexpected output from the machine")?;
-        if edited && !replace {
+        let held_back = edited && !replace;
+        if held_back {
             eprintln!(
                 "{}: Bcode's settings were changed there and stay; `bcode machine sync {}` \
                  replaces them",
@@ -211,7 +212,7 @@ impl Share {
             self.script()?.as_bytes(),
         )
         .await
-        .map(drop)
+        .map(|_| !held_back)
     }
 
     /// Lay the configuration out as the machine gets it, and name its parts.

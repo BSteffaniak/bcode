@@ -573,8 +573,9 @@ impl Wares {
         // A computer the user already had is left alone, unless it has something to give back.
         let untouched = before.is_none_or(|before| before.sent == self.record.sent);
         let shares = !(provider.info.existing && self.share.is_empty() && untouched);
-        if shares {
-            self.share.send(provider, machine, replace).await?;
+        if shares && !self.share.send(provider, machine, replace).await? {
+            // They differ until they are sent, so that this is told again.
+            self.record.sent = None;
         }
         if let Some(sign_in) = &self.sign_in {
             claude::apply(provider, machine, sign_in).await?;

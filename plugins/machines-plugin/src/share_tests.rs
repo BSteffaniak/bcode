@@ -449,3 +449,53 @@ fn what_is_about_this_computer_stays_here() {
     assert!(text.contains("accent") && text.contains("kept"));
     assert!(!text.contains("/here") && !text.contains("machines"));
 }
+
+#[tokio::test]
+async fn settings_that_were_changed_there_are_held_back() {
+    use crate::find::tests::{Fake, Fakes, machine};
+    let home = Home::new();
+    let fakes = Fakes::new([(
+        "one",
+        Fake {
+            // The command follows as `$0`.
+            reach: vec![
+                "-c".to_owned(),
+                format!(
+                    "HOME='{}' SHELL=/bin/sh; export HOME SHELL; eval \"$0\"",
+                    home.0.path().display()
+                ),
+            ],
+            ..Fake::default()
+        },
+    )]);
+    let providers = fakes.providers();
+    let provider = providers.all().await[0];
+    let machine = machine("a", "web");
+    let share = |settings: &str| Share {
+        configuration: Some(Configuration {
+            settings: settings.to_owned(),
+            ..Configuration::default()
+        }),
+        ..Share::default()
+    };
+    let settings = ".config/bcode/bcode.toml";
+    assert_eq!(
+        share("one = 1").send(provider, &machine, false).await,
+        Ok(true)
+    );
+    assert_eq!(home.read(settings), "one = 1");
+    fs::write(home.path(settings), "mine = 1").expect("edit");
+    // Each time, until they are replaced.
+    for _ in 0..2 {
+        assert_eq!(
+            share("two = 2").send(provider, &machine, false).await,
+            Ok(false)
+        );
+        assert_eq!(home.read(settings), "mine = 1");
+    }
+    assert_eq!(
+        share("two = 2").send(provider, &machine, true).await,
+        Ok(true)
+    );
+    assert_eq!(home.read(settings), "two = 2");
+}
