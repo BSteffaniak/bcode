@@ -69,11 +69,13 @@ pub struct ActivityMarker {
     pub session_id: SessionId,
     /// Its owning daemon.
     pub owner: FeedOwner,
-    /// Whether the owner holds the session now (false once it gave it up or stopped).
+    /// Whether the owner holds the session (false once it released the feed). It stays true if
+    /// the owner ended without releasing it, so it does not show that the owner is still alive.
     pub owning: bool,
-    /// Whether a model turn or runtime work is running.
+    /// Whether a model turn or runtime work is running, as far as the events published since the
+    /// owner's writer opened the feed show.
     pub busy: bool,
-    /// Increases with every change, so a reader can tell a new marker from a repeated one.
+    /// Increases with every marker one writer writes. A newly opened writer starts over at 0.
     pub generation: u64,
     /// Event schema version of the events the owner publishes.
     pub event_schema_version: u16,
@@ -299,17 +301,19 @@ impl FeedWriter {
 /// Why a feed cannot be shown by this build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedUnreadable {
-    /// A newer Bcode build owns the session; its feed or events are a format this build does
+    /// A newer Bcode build wrote the feed; its files or events are a format this build does
     /// not know.
     NewerBuild,
     /// The marker is damaged.
     Damaged,
 }
 
-/// Read `session_id`'s activity marker. `Ok(None)` when no feed was ever published.
+/// Read `session_id`'s activity marker. `Ok(None)` when the marker file cannot be read, as when
+/// no feed was ever published.
 ///
 /// # Errors
-/// Returns [`FeedUnreadable`] when the marker is damaged or from a newer format.
+/// Returns [`FeedUnreadable`] when the marker is damaged, or has a newer feed format or event
+/// schema version.
 pub fn read_marker(
     sessions_root: &Path,
     session_id: SessionId,
@@ -340,11 +344,12 @@ pub fn read_marker(
 pub enum FeedUpdate {
     /// A committed event, in order.
     Event(Box<SessionEvent>),
-    /// Events are missing before the next one; the view is incomplete.
+    /// Events may be missing here; the view may be incomplete.
     Gap,
     /// The marker changed (owner, owning, busy).
     Marker(Box<ActivityMarker>),
-    /// The feed can no longer be shown by this build.
+    /// The marker or an event record cannot be shown by this build. Following can go on, and
+    /// this may be delivered again.
     Unreadable(FeedUnreadable),
 }
 
@@ -444,8 +449,8 @@ impl FeedFollower {
         })
     }
 
-    /// The next update, waiting for the owner to publish one. `None` when the feed can no
-    /// longer be watched.
+    /// The next update, waiting for the owner to publish one. `None` when the feed directory
+    /// could not be watched and everything read from it has been delivered.
     pub async fn next(&mut self) -> Option<FeedUpdate> {
         loop {
             if let Some(update) = self.pending.pop_front() {
