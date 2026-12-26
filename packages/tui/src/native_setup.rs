@@ -439,9 +439,12 @@ fn only<T>(
 ) -> Result<Option<T>, CliError> {
     if found.len() > 1 {
         let names = found.iter().map(label).collect::<Vec<_>>().join(", ");
-        return Err(CliError::Io(std::io::Error::other(format!(
-            "\"{name}\" is more than one harness here: {names}. Name one that is set up in Bcode"
-        ))));
+        return Err(CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "\"{name}\" is more than one harness here: {names}. Name one that is set up in Bcode"
+            ),
+        )));
     }
     Ok(found.pop())
 }
@@ -455,7 +458,9 @@ fn only<T>(
 /// # Errors
 ///
 /// Returns an error when there is no such harness, when several could be meant, or when the one
-/// that is installed cannot be used.
+/// that is installed cannot be used. These are I/O errors of the kinds `NotFound`, `InvalidInput`
+/// and `Unsupported`. Any other kind means that this computer could not tell, for example because
+/// the tool did not answer in time, and that asking again may help.
 pub async fn harness_instance(
     name: &str,
 ) -> Result<bcode_harness_models::HarnessInstance, CliError> {
@@ -470,7 +475,7 @@ pub async fn harness_instance(
     if let Some(instance) = only(name, of_the_tool, |instance| instance.instance_id.clone())? {
         return Ok(instance);
     }
-    let (found, _) = candidates().await?;
+    let (found, complete) = candidates().await?;
     let known = found
         .iter()
         .map(|candidate| candidate.plugin_id.clone())
@@ -488,9 +493,14 @@ pub async fn harness_instance(
         } else {
             known
         };
-        return Err(CliError::Io(std::io::Error::other(format!(
-            "there is no harness \"{name}\" on this computer (installed: {known})"
-        ))));
+        return Err(CliError::Io(std::io::Error::new(
+            if complete {
+                std::io::ErrorKind::NotFound
+            } else {
+                std::io::ErrorKind::TimedOut
+            },
+            format!("there is no harness \"{name}\" on this computer (installed: {known})"),
+        )));
     };
     let unusable = match candidate.readiness {
         HarnessCandidateReadiness::LoginRequired => Some("is not signed in. Sign in to it first"),
@@ -500,9 +510,10 @@ pub async fn harness_instance(
         HarnessCandidateReadiness::ExistingNativeLogin | HarnessCandidateReadiness::Unknown => None,
     };
     if let Some(reason) = unusable {
-        return Err(CliError::Io(std::io::Error::other(format!(
-            "the harness \"{name}\" {reason}"
-        ))));
+        return Err(CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("the harness \"{name}\" {reason}"),
+        )));
     }
     register(candidate).await
 }

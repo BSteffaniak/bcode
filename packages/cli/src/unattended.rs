@@ -36,6 +36,16 @@ const LOOK: Duration = Duration::from_secs(5);
 /// How often a lost connection to the daemon is tried again, a second apart.
 const TRIES: u32 = 5;
 
+/// How long what comes before a message is tried again. A computer whose disk is still being
+/// filled needs minutes for what usually takes seconds.
+const PATIENCE: Duration = Duration::from_mins(5);
+
+/// The pause between two tries.
+const PAUSE: Duration = Duration::from_secs(5);
+
+/// How long one answer may take. Where a second try is not safe, waiting is all that helps.
+const ANSWER: Duration = Duration::from_mins(2);
+
 /// The new session of `bcode session start`, and its first message.
 #[derive(Debug, Args)]
 pub struct StartOptions {
@@ -77,8 +87,119 @@ fn failed(message: impl Into<String>) -> CliError {
     CliError::InvalidArguments(message.into())
 }
 
+/// As [`failed`], when the same may work later.
+fn no_answer(message: String) -> CliError {
+    CliError::Client(bcode_client::ClientError::Server {
+        code: "managed_session_unavailable".to_owned(),
+        message,
+    })
+}
+
+/// Why an agent was not given a message.
+#[derive(Debug)]
+struct NotGiven {
+    error: CliError,
+    /// The agent may have the message all the same, so it must not simply be given again.
+    perhaps: bool,
+}
+
+impl From<CliError> for NotGiven {
+    fn from(error: CliError) -> Self {
+        Self {
+            error,
+            perhaps: false,
+        }
+    }
+}
+
+/// Whether the same may work later, because something did not answer in time.
+fn may_work_later(error: &CliError) -> bool {
+    use bcode_client::ClientError;
+    match error {
+        CliError::Client(error) | CliError::Tui(bcode_tui::TuiError::Client(error)) => {
+            match error {
+                ClientError::RequestTimeout { .. }
+                | ClientError::ConnectTimeout { .. }
+                | ClientError::DaemonStartupTimeout { .. } => true,
+                ClientError::Server { code, .. } => matches!(
+                    code.as_str(),
+                    "managed_session_deadline"
+                        | "managed_session_unavailable"
+                        | "managed_session_uncertain"
+                ),
+                error => {
+                    error.is_daemon_unavailable()
+                        || ManagedSessionClient::start_may_succeed_later(error)
+                }
+            }
+        }
+        // See `bcode_tui::harness_instance`.
+        CliError::Tui(bcode_tui::TuiError::Io(error)) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::Unsupported
+        ),
+        _ => false,
+    }
+}
+
+/// Do something that gives no message to an agent, again and again while it may still work.
+async fn patiently<T, F>(patience: Duration, mut attempt: impl FnMut() -> F) -> Result<T, CliError>
+where
+    F: Future<Output = Result<T, CliError>> + Send,
+{
+    let end = tokio::time::Instant::now() + patience;
+    loop {
+        // The futures of a session's start are large.
+        match Box::pin(attempt()).await {
+            Err(error) if may_work_later(&error) && tokio::time::Instant::now() + PAUSE < end => {
+                eprintln!("not ready yet, trying again: {error}");
+                tokio::time::sleep(PAUSE).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// A client that waits long for each answer.
+fn harness_client() -> ManagedSessionClient {
+    let client = ManagedSessionClient::default_endpoint();
+    let answer = client.request_timeout().max(ANSWER);
+    client.with_request_timeout(answer)
+}
+
 /// Start a session, give its agent the first message, and return once the agent has it.
+///
+/// What comes before the message is tried again for a while when something does not answer in
+/// time. The message itself is given once.
 pub async fn start(options: StartOptions) -> Result<(), CliError> {
+    let json = options.json;
+    match Box::pin(start_session(options)).await {
+        Ok(session_id) => {
+            if json {
+                println!("{}", serde_json::json!({ "session_id": session_id }));
+            } else {
+                println!("{session_id}");
+            }
+            Ok(())
+        }
+        Err(NotGiven { error, perhaps }) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "error": error.to_string(),
+                        "message_may_have_arrived": perhaps,
+                    })
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn start_session(options: StartOptions) -> Result<SessionId, NotGiven> {
     let text = PromptInput {
         message: options.message,
         file: options.file,
@@ -91,19 +212,31 @@ pub async fn start(options: StartOptions) -> Result<(), CliError> {
         .filter(|directory| directory.is_dir())
         .ok_or_else(|| failed(format!("there is no directory {}", directory.display())))?;
     // Bcode reads a project's settings from the directory that it is started in.
-    std::env::set_current_dir(&directory)?;
-    let session_id = if let Some(harness) = &options.harness {
-        let instance = bcode_tui::harness_instance(harness).await?;
-        let session_id = open(instance, options.model.as_deref(), &directory).await?;
+    std::env::set_current_dir(&directory).map_err(CliError::from)?;
+    if let Some(harness) = &options.harness {
+        let instance = patiently(PATIENCE, || async {
+            Ok(bcode_tui::harness_instance(harness).await?)
+        })
+        .await?;
+        // A start that got no answer may have left a session. It has no message, and the next one
+        // is another session.
+        let session_id = patiently(PATIENCE, || async {
+            open(instance.clone(), options.model.as_deref(), &directory).await
+        })
+        .await?;
         if options.name.is_some() {
-            BcodeClient::default_endpoint()
-                .rename_session(session_id, options.name)
-                .await?;
+            patiently(PATIENCE, || async {
+                BcodeClient::default_endpoint()
+                    .rename_session(session_id, options.name.clone())
+                    .await?;
+                Ok(())
+            })
+            .await?;
         }
         hand_over(session_id, &directory, &text)
             .await
-            .map_err(|error| without_the_message(session_id, &error))?;
-        session_id
+            .map_err(|failure| without_the_message(session_id, &failure))?;
+        Ok(session_id)
     } else {
         start_own(
             options.name,
@@ -112,21 +245,25 @@ pub async fn start(options: StartOptions) -> Result<(), CliError> {
             directory,
             text,
         )
-        .await?
-    };
-    if options.json {
-        println!("{}", serde_json::json!({ "session_id": session_id }));
-    } else {
-        println!("{session_id}");
+        .await
     }
-    Ok(())
 }
 
-/// Says which session is there although its message did not arrive.
-fn without_the_message(session_id: SessionId, error: &CliError) -> CliError {
-    failed(format!(
-        "session {session_id} was made, but its agent did not take the message: {error}"
-    ))
+/// Says which session is there although its message did not arrive, or perhaps did not.
+fn without_the_message(session_id: SessionId, NotGiven { error, perhaps }: &NotGiven) -> NotGiven {
+    NotGiven {
+        error: failed(if *perhaps {
+            format!(
+                "it is not certain that the agent of session {session_id} got the message. Look \
+                 at the session before giving it again: {error}"
+            )
+        } else {
+            format!(
+                "session {session_id} was made, but its agent did not take the message: {error}"
+            )
+        }),
+        perhaps: *perhaps,
+    }
 }
 
 /// A session of Bcode's own agent.
@@ -136,37 +273,46 @@ async fn start_own(
     model: Option<String>,
     directory: PathBuf,
     text: String,
-) -> Result<SessionId, CliError> {
+) -> Result<SessionId, NotGiven> {
     let client = BcodeClient::default_endpoint();
-    let session_id = client
-        .create_session_in_working_directory(name, directory)
-        .await?
-        .id;
-    let submitted = async {
-        if let Some(model) = model {
+    let session_id = patiently(PATIENCE, || async {
+        Ok(client
+            .create_session_in_working_directory(name.clone(), directory.clone())
+            .await?
+            .id)
+    })
+    .await?;
+    if let Some(model) = model {
+        patiently(PATIENCE, || async {
             client
-                .set_session_model(session_id, provider, model)
+                .set_session_model(session_id, provider.clone(), model.clone())
                 .await?;
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|error| without_the_message(session_id, &error.into()))?;
+    }
+    // The daemon takes a turn with the same key once, however often it is asked.
+    let metadata = bcode_session_models::TurnAdmissionMetadata {
+        origin: Some(bcode_session_models::TurnOrigin {
+            producer: "bcode.cli".to_owned(),
+            correlation_id: None,
+            display_label: Some("Bcode CLI".to_owned()),
+        }),
+        idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
+        ..bcode_session_models::TurnAdmissionMetadata::default()
+    };
+    patiently(PATIENCE, || async {
         let admission = client
-            .submit_turn(
-                session_id,
-                text,
-                bcode_session_models::TurnAdmissionMetadata {
-                    origin: Some(bcode_session_models::TurnOrigin {
-                        producer: "bcode.cli".to_owned(),
-                        correlation_id: None,
-                        display_label: Some("Bcode CLI".to_owned()),
-                    }),
-                    ..bcode_session_models::TurnAdmissionMetadata::default()
-                },
-            )
+            .submit_turn(session_id, text.clone(), metadata.clone())
             .await?;
         crate::turn_admission_failure(&admission).map_or(Ok(()), Err)
-    };
-    submitted
-        .await
-        .map_err(|error: CliError| without_the_message(session_id, &error))?;
+    })
+    .await
+    .map_err(|error| {
+        let perhaps = may_work_later(&error);
+        without_the_message(session_id, &NotGiven { error, perhaps })
+    })?;
     Ok(session_id)
 }
 
@@ -176,7 +322,7 @@ async fn open(
     model: Option<&str>,
     directory: &Path,
 ) -> Result<SessionId, CliError> {
-    let client = ManagedSessionClient::default_endpoint();
+    let client = harness_client();
     let session_id = SessionId::new();
     let open = HarnessOpenRequest {
         context: None,
@@ -228,10 +374,11 @@ async fn open(
             )
             .await?;
         if let Some(error) = response.error {
-            return Err(failed(format!(
-                "the harness did not start: {} ({})",
-                error.message, error.code
-            )));
+            return Err(bcode_client::ClientError::Server {
+                code: error.code,
+                message: format!("the harness did not start: {}", error.message),
+            }
+            .into());
         }
         let response = managed::decode_response_frame::<endpoint::StartEndpoint>(&response.payload)
             .map_err(|_| failed("the harness gave an answer that Bcode does not understand"))?;
@@ -241,6 +388,15 @@ async fn open(
             }
             HarnessServiceResponseKind::Opened { response: session } => {
                 Some(bcode_harness_models::HarnessSessionTarget::Confirmed { session })
+            }
+            HarnessServiceResponseKind::Failure {
+                response:
+                    response @ (bcode_harness_models::HarnessFailure::Unavailable
+                    | bcode_harness_models::HarnessFailure::Uncertain),
+            } => {
+                return Err(no_answer(format!(
+                    "the harness did not start ({response:?})"
+                )));
             }
             HarnessServiceResponseKind::Failure { response } => {
                 return Err(failed(format!("the harness did not start ({response:?})")));
@@ -278,7 +434,7 @@ async fn harness_model(
             .map(|issue| issue.code)
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(failed(format!(
+        return Err(no_answer(format!(
             "the harness did not say which models it has ({reasons})"
         )));
     }
@@ -354,7 +510,9 @@ async fn go_to_session(session_id: SessionId) -> Result<PathBuf, CliError> {
 /// Give a message to the agent of a harness session, whether it is still running or not.
 pub async fn send(session_id: SessionId, text: &str, json: bool) -> Result<(), CliError> {
     let directory = go_to_session(session_id).await?;
-    let queued = hand_over(session_id, &directory, text).await?;
+    let queued = hand_over(session_id, &directory, text)
+        .await
+        .map_err(|failure| failure.error)?;
     if json {
         println!(
             "{}",
@@ -404,12 +562,15 @@ enum Delivery {
     Delivered { queued: bool },
     /// It did not arrive, for this reason.
     Failed(String),
+    /// Nobody can tell whether it arrived, for this reason.
+    Uncertain(String),
 }
 
 /// Leave a message and the agent that it is for to a process of its own, and wait only until the
 /// agent has the message. Returns whether the message is queued behind other work.
-async fn hand_over(session_id: SessionId, directory: &Path, text: &str) -> Result<bool, CliError> {
-    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+async fn hand_over(session_id: SessionId, directory: &Path, text: &str) -> Result<bool, NotGiven> {
+    let mut command =
+        tokio::process::Command::new(std::env::current_exe().map_err(CliError::from)?);
     command
         .args(selected_state_and_settings(std::env::args_os())?)
         .args(["session", "attend"])
@@ -419,20 +580,26 @@ async fn hand_over(session_id: SessionId, directory: &Path, text: &str) -> Resul
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     bcode_daemon_lifecycle::detach_process(&mut command);
-    let mut child = command.spawn()?;
+    let mut child = command.spawn().map_err(CliError::from)?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).await?;
+        // A process that is gone gives no answer below either.
+        let _ = stdin.write_all(text.as_bytes()).await;
     }
     let mut answer = String::new();
     if let Some(stdout) = child.stdout.take() {
-        tokio::io::BufReader::new(stdout)
+        let _ = tokio::io::BufReader::new(stdout)
             .read_line(&mut answer)
-            .await?;
+            .await;
     }
+    let uncertain = |reason: String| NotGiven {
+        error: failed(reason),
+        perhaps: true,
+    };
     match serde_json::from_str(&answer) {
         Ok(Delivery::Delivered { queued }) => Ok(queued),
-        Ok(Delivery::Failed(reason)) => Err(failed(reason)),
-        Err(_) => Err(failed(format!(
+        Ok(Delivery::Failed(reason)) => Err(failed(reason).into()),
+        Ok(Delivery::Uncertain(reason)) => Err(uncertain(reason)),
+        Err(_) => Err(uncertain(format!(
             "it is not certain that the message arrived. Look at session {session_id} before sending it again"
         ))),
     }
@@ -467,7 +634,11 @@ pub async fn attend(session_id: SessionId) -> Result<(), CliError> {
     tokio::io::stdin().read_to_string(&mut text).await?;
     let (delivery, attached) = match deliver(session_id, text).await {
         Ok((queued, attached)) => (Delivery::Delivered { queued }, Some(attached)),
-        Err(error) => (Delivery::Failed(error.to_string()), None),
+        Err(NotGiven {
+            error,
+            perhaps: false,
+        }) => (Delivery::Failed(error.to_string()), None),
+        Err(NotGiven { error, .. }) => (Delivery::Uncertain(error.to_string()), None),
     };
     // Whoever waits for the answer may be gone. The agent works on all the same.
     let _ = writeln!(
@@ -485,7 +656,7 @@ type Attached = (ManagedSessionConnection, ManagedSessionCommandHandle);
 
 /// Attach to a session as a terminal does, so that the daemon keeps its agent supplied.
 async fn attach(session_id: SessionId) -> Result<Attached, bcode_client::ClientError> {
-    let (connection, _) = ManagedSessionClient::default_endpoint()
+    let (connection, _) = harness_client()
         .attach_session_recent(session_id, 1)
         .await?;
     let commands = connection.command_handle();
@@ -503,7 +674,7 @@ async fn attach_or_resume(session_id: SessionId) -> Result<Attached, CliError> {
         Err(bcode_client::ClientError::Server { code, .. })
             if code == "managed_session_stale_owner" =>
         {
-            let (connection, _) = ManagedSessionClient::default_endpoint()
+            let (connection, _) = harness_client()
                 .attach_session_recent(session_id, 1)
                 .await?;
             let commands = connection.command_handle();
@@ -523,31 +694,58 @@ async fn attach_or_resume(session_id: SessionId) -> Result<Attached, CliError> {
     }
 }
 
-async fn deliver(session_id: SessionId, text: String) -> Result<(bool, Attached), CliError> {
-    let (connection, commands) = attach_or_resume(session_id).await?;
+async fn deliver(session_id: SessionId, text: String) -> Result<(bool, Attached), NotGiven> {
+    let (connection, commands) = patiently(PATIENCE, || attach_or_resume(session_id)).await?;
     let identities = (
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
     );
-    let request = commands
-        .prepare_managed_composer_submission(identities, text, false, None)
-        .await?;
-    let response = commands.submit_managed_composer_request(request).await?;
+    let request = patiently(PATIENCE, || async {
+        Ok(commands
+            .prepare_managed_composer_submission(identities.clone(), text.clone(), false, None)
+            .await?)
+    })
+    .await?;
+    // Once only: an agent that works on it already would get a second one as its next message.
+    let response = commands
+        .submit_managed_composer_request(request)
+        .await
+        .map_err(|error| {
+            use bcode_client::ClientError;
+            // The daemon refuses before it gives anything to the agent, unless it says otherwise.
+            let refused = matches!(&error, ClientError::Server { code, .. } if !matches!(
+                code.as_str(), "managed_session_uncertain" | "managed_session_deadline"));
+            NotGiven {
+                error: error.into(),
+                perhaps: !refused,
+            }
+        })?;
     let queued = match response.kind {
         ExternalHarnessResponseKind::Receipt(receipt) => match receipt.state {
             HarnessDeliveryState::Accepted => true,
             HarnessDeliveryState::Rejected => {
-                return Err(failed("the agent refused the message"));
+                return Err(failed("the agent refused the message").into());
             }
             HarnessDeliveryState::Uncertain => {
-                return Err(failed("it is not certain that the message arrived"));
+                return Err(NotGiven {
+                    error: failed("it is not certain that the message arrived"),
+                    perhaps: true,
+                });
             }
             _ => false,
         },
         ExternalHarnessResponseKind::Failure(failure) => {
-            return Err(failed(format!("the agent did not take it ({failure:?})")));
+            return Err(NotGiven {
+                error: failed(format!("the agent did not take it ({failure:?})")),
+                perhaps: failure == bcode_harness_models::HarnessFailure::Uncertain,
+            });
         }
-        _ => return Err(failed("the agent gave no answer to the message")),
+        _ => {
+            return Err(NotGiven {
+                error: failed("the agent gave no answer to the message"),
+                perhaps: true,
+            });
+        }
     };
     Ok((queued, (connection, commands)))
 }
@@ -637,6 +835,57 @@ mod tests {
             "readiness": "unknown"
         }))
         .expect("a model of a harness")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_did_not_answer_is_tried_again_and_a_refusal_is_not() {
+        let slow = || {
+            CliError::Client(bcode_client::ClientError::RequestTimeout {
+                timeout: Duration::from_secs(15),
+            })
+        };
+        let mut tries = 0;
+        let result = patiently(PATIENCE, || {
+            tries += 1;
+            std::future::ready(if tries < 4 { Err(slow()) } else { Ok(tries) })
+        })
+        .await;
+        assert_eq!(result.expect("the fourth try"), 4);
+
+        let mut tries = 0;
+        let refused = patiently(PATIENCE, || {
+            tries += 1;
+            std::future::ready(Err::<(), _>(failed("no such model")))
+        });
+        assert!(refused.await.is_err());
+        assert_eq!(tries, 1);
+
+        // It ends.
+        let begun = tokio::time::Instant::now();
+        let slow = patiently(PATIENCE, || std::future::ready(Err::<(), _>(slow()))).await;
+        assert!(may_work_later(&slow.expect_err("too slow")));
+        assert!(begun.elapsed() <= PATIENCE);
+    }
+
+    #[test]
+    fn a_harness_that_is_not_there_is_not_waited_for() {
+        let kind = |kind| {
+            may_work_later(&CliError::Tui(bcode_tui::TuiError::Io(
+                std::io::Error::new(kind, "no harness"),
+            )))
+        };
+        assert!(!kind(std::io::ErrorKind::NotFound));
+        assert!(!kind(std::io::ErrorKind::Unsupported));
+        assert!(kind(std::io::ErrorKind::TimedOut));
+        assert!(kind(std::io::ErrorKind::Other));
+        let code = |code: &str| {
+            may_work_later(&CliError::Client(bcode_client::ClientError::Server {
+                code: code.to_owned(),
+                message: String::new(),
+            }))
+        };
+        assert!(code("managed_session_unavailable"));
+        assert!(!code("incompatible_config"));
     }
 
     #[test]

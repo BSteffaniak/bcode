@@ -188,8 +188,9 @@ agent = { model = "sonnet" }
 * Without a `harness`, Bcode's own agent works, with the model of the machine's Bcode configuration
   unless you name one. `provider` says which plugin has that model, where several do. A level that
   names a `harness` does not keep an earlier `model`.
-* The tool must be installed and signed in there. When a task cannot begin, the machine stays, and
-  you can give the task again.
+* The tool must be installed and signed in there. On a new machine it may answer slowly at first, so
+  Bcode tries for some minutes, but never gives a task twice. When a task cannot begin, the machine
+  stays, and you are told how to give the task later, and whether an agent may have it already.
 * `bcode machine sessions` shows which sessions are `working` and which `waits for you`. Open one to
   answer it.
 * What the agent should do besides the task, such as how to hand in its work, belongs in your

@@ -76,6 +76,30 @@ impl ManagedSessionClient {
         }
     }
 
+    /// Configure the maximum wait for application IPC responses, also on connections made later.
+    #[must_use]
+    pub fn with_request_timeout(mut self, request_timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.with_request_timeout(request_timeout);
+        self
+    }
+
+    /// Return the maximum wait for one application IPC response.
+    #[must_use]
+    pub const fn request_timeout(&self) -> std::time::Duration {
+        self.inner.request_timeout()
+    }
+
+    /// Whether a failed start means that the tool did not answer, rather than that it refused:
+    /// another start, of another session, may succeed.
+    #[must_use]
+    pub fn start_may_succeed_later(error: &ClientError) -> bool {
+        use bcode_harness_models::HarnessFailure;
+        matches!(error, ClientError::Protocol(message)
+            if [HarnessFailure::Unavailable, HarnessFailure::Uncertain]
+                .into_iter()
+                .any(|failure| native_start_failure(failure) == message))
+    }
+
     /// The canonical managed binding of `session_id`, or `None` for an ordinary session.
     ///
     /// Reads retained canonical state only; it neither attaches nor invokes a native plugin.
@@ -466,11 +490,15 @@ impl ManagedSessionClient {
                 frame,
             )
             .await?;
-        if response.error.is_some()
-            || response.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES
-        {
+        if let Some(error) = response.error {
+            return Err(ClientError::Server {
+                code: error.code,
+                message: error.message,
+            });
+        }
+        if response.payload.len() > bcode_harness_models::MAX_HARNESS_WIRE_BYTES {
             return Err(ClientError::Protocol(
-                "execution application request failed".into(),
+                "execution application response exceeds its bound".into(),
             ));
         }
         managed::decode_response_frame::<E>(&response.payload)

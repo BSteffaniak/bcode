@@ -10,7 +10,9 @@ use crate::{
     record::{self, Record},
     setup,
     share::{self, Share},
-    stores, task, unsaved,
+    stores,
+    task::{self, NotGiven},
+    unsaved,
     work::{self, Doing},
 };
 use bcode_client::BcodeClient;
@@ -901,19 +903,15 @@ pub(crate) async fn create(
     if arguments.origin.is_none() {
         arguments.origin = origin().await;
     }
-    let task = the_task(arguments.task.take(), arguments.task_file.as_deref())?;
+    let file = arguments.task_file.clone();
+    let task = the_task(arguments.task.take(), file.as_deref())?;
     let (provider, machine) = make(client, providers, settings, arguments).await?;
     println!("{}", machine.name);
     if let Some(task) = task {
-        start_task(settings, provider, &machine, AgentConfig::default(), &task)
+        let chosen = AgentConfig::default();
+        start_task(settings, provider, &machine, chosen, &task, file.as_deref())
             .await
-            .map_err(|error| {
-                format!(
-                    "{0} is ready, but no agent got the task: {error}\n\
-                     Try again with `bcode machine task {0}`.",
-                    machine.name
-                )
-            })?;
+            .map_err(|error| format!("{} is ready. {error}", machine.name))?;
     }
     Ok(())
 }
@@ -1056,7 +1054,7 @@ async fn give_task(
         return Err(format!("{name} is {}", status(&machine)));
     }
     refresh(client, providers, settings, &name).await?;
-    start_task(settings, provider, &machine, agent, &task).await
+    start_task(settings, provider, &machine, agent, &task, file.as_deref()).await
 }
 
 /// Have an agent begin with a task, and say how to look at it.
@@ -1066,19 +1064,40 @@ async fn start_task(
     machine: &Machine,
     chosen: AgentConfig,
     task: &str,
+    file: Option<&Path>,
 ) -> Result<(), String> {
     let (record, config) = settings_of(settings, provider, machine)?;
     let agent = config
         .agent
         .with(record.unwrap_or_default().agent)
         .with(chosen);
-    let session = task::give(provider, machine, &agent, task).await?;
+    let session = task::give(provider, machine, &agent, task)
+        .await
+        .map_err(|failure| not_given(&machine.name, &failure, file))?;
     eprintln!(
         "An agent on {} has the task. Look at it with:",
         machine.name
     );
     println!("bcode machine open {} --session {session}", machine.name);
     Ok(())
+}
+
+/// Says that a task was not given, and how to give it later. `file` is where its text came from.
+fn not_given(name: &str, failure: &NotGiven, file: Option<&Path>) -> String {
+    let text = file.map_or_else(
+        || "\"TASK\"".to_owned(),
+        |file| format!("--file {}", file.display()),
+    );
+    let again = format!("bcode machine task {name} {text}");
+    match failure {
+        NotGiven::Certainly(reason) => {
+            format!("No agent on {name} got the task: {reason}\nGive it later with `{again}`.")
+        }
+        NotGiven::Perhaps(reason) => format!(
+            "It is not certain that an agent on {name} got the task: {reason}\n\
+             Look at `bcode machine sessions` first. If none has it, give it with `{again}`."
+        ),
+    }
 }
 
 /// The text of a file, or of standard input for `-`.
@@ -1704,6 +1723,21 @@ mod tests {
             assert!(parse(&["create", "box", told, "a"]).is_ok(), "{told}");
             assert!(parse(&["create", "box", told, "a", "--no-setup"]).is_err());
         }
+    }
+
+    #[test]
+    fn a_task_that_was_not_given_can_be_given_later() {
+        let reason = || "it is slow".to_owned();
+        let message = not_given(
+            "web",
+            &NotGiven::Certainly(reason()),
+            Some(Path::new("a.md")),
+        );
+        assert!(message.contains("`bcode machine task web --file a.md`"));
+        assert!(message.contains("it is slow") && !message.contains("machine sessions"));
+        let message = not_given("web", &NotGiven::Perhaps(reason()), None);
+        assert!(message.contains("`bcode machine task web \"TASK\"`"));
+        assert!(message.contains("`bcode machine sessions` first"));
     }
 
     #[test]

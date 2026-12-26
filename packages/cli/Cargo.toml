@@ -103,6 +103,7 @@ sshenv_vault = { workspace = true }
 bcode_hello_plugin = { workspace = true }
 switchy            = { workspace = true, features = ["database"] }
 tempfile           = { workspace = true }
+tokio              = { workspace = true, features = ["test-util"] }
 
 [features]
 _static-bundled = []

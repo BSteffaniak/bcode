@@ -7,27 +7,31 @@ use crate::{
 use bcode_machine_models::Machine;
 use bcode_session_models::SessionId;
 
+/// Why no session is known to have a task.
+#[derive(Debug, Eq, PartialEq)]
+pub enum NotGiven {
+    /// No agent has it, so it can be given again.
+    Certainly(String),
+    /// An agent may have it.
+    Perhaps(String),
+}
+
 /// Start a session with the task as its first message. Returns once its agent has the task, which
 /// it then works on without this computer.
+///
+/// The Bcode there tries for minutes where that cannot give the task twice. Nothing is tried again
+/// from here: a connection that ends does not tell how far it came.
 pub async fn give(
     provider: &Provider<'_>,
     machine: &Machine,
     agent: &AgentConfig,
     task: &str,
-) -> Result<SessionId, String> {
-    let output = remote(
-        provider,
-        machine,
-        &login(&start_command(agent)),
-        task.as_bytes(),
-    )
-    .await?;
-    started(&output).ok_or_else(|| {
-        format!(
-            "{} did not say which session has the task; see `bcode machine sessions`",
-            machine.name
-        )
-    })
+) -> Result<SessionId, NotGiven> {
+    let command = login(&start_command(agent));
+    let output = remote(provider, machine, &command, task.as_bytes())
+        .await
+        .map_err(NotGiven::Perhaps)?;
+    started(&output)
 }
 
 /// The command that starts the session, with the task on its standard input.
@@ -48,19 +52,38 @@ fn start_command(agent: &AgentConfig) -> String {
             command = format!("{command} {option}={}", quote(value));
         }
     }
-    command
+    // What it prints when it fails tells whether an agent may have the task.
+    format!("{command} || :")
 }
 
 /// The session among what the command printed. A login shell may print more.
-fn started(output: &str) -> Option<SessionId> {
+fn started(output: &str) -> Result<SessionId, NotGiven> {
     #[derive(serde::Deserialize)]
-    struct Started {
-        session_id: SessionId,
+    #[serde(untagged)]
+    enum Answer {
+        Started {
+            session_id: SessionId,
+        },
+        Failed {
+            error: String,
+            message_may_have_arrived: bool,
+        },
     }
-    output
+    let answer = output
         .lines()
-        .find_map(|line| serde_json::from_str::<Started>(line).ok())
-        .map(|started| started.session_id)
+        .find_map(|line| serde_json::from_str(line).ok());
+    match answer {
+        Some(Answer::Started { session_id }) => Ok(session_id),
+        Some(Answer::Failed {
+            error,
+            message_may_have_arrived: false,
+        }) => Err(NotGiven::Certainly(error)),
+        Some(Answer::Failed { error, .. }) => Err(NotGiven::Perhaps(error)),
+        // Earlier versions only say it for people.
+        None => Err(NotGiven::Perhaps(
+            "the machine did not say which session has the task".to_owned(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +121,7 @@ mod tests {
             assert!(output.status.success());
             assert_eq!(
                 started(&String::from_utf8(output.stdout).expect("text")),
-                Some(id)
+                Ok(id)
             );
             let read = |name| std::fs::read_to_string(home.path().join(name)).expect("read");
             assert_eq!(read("task"), task);
@@ -116,6 +139,28 @@ mod tests {
             give(&agent, "Say \"$HOME\"\nand 'that'"),
             format!("{usual}--cwd=work/a b\n--harness=some-tool\n--model=it's large\n")
         );
-        assert_eq!(started("welcome\n{}\n"), None);
+    }
+
+    #[test]
+    fn a_failure_tells_whether_an_agent_may_have_the_task() {
+        let failed = |perhaps| {
+            started(&format!(
+                "welcome\n{{\"error\":\"too slow\",\"message_may_have_arrived\":{perhaps}}}\n"
+            ))
+        };
+        let reason = || "too slow".to_owned();
+        assert_eq!(failed(false), Err(NotGiven::Certainly(reason())));
+        assert_eq!(failed(true), Err(NotGiven::Perhaps(reason())));
+        assert!(matches!(
+            started("welcome\n{}\n"),
+            Err(NotGiven::Perhaps(_))
+        ));
+        // The command itself succeeds, so that the answer is read.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &start_command(&AgentConfig::default())])
+            .env("PATH", "/nowhere")
+            .stderr(Stdio::null())
+            .status();
+        assert!(status.is_ok_and(|status| status.success()));
     }
 }
