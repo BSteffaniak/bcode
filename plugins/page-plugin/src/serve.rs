@@ -37,7 +37,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bcode_page_models::{
     PageBridgeMessage, PagePolicy, PageRef, ScriptPolicy, TakePageMessagesResponse,
@@ -54,6 +54,8 @@ const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
 pub const MAX_QUEUED_MESSAGES: usize = 32;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(15);
+/// How often a live update stream looks whether its reader is gone, which ends the connection.
+const READER_CHECK: Duration = Duration::from_secs(1);
 
 /// One servable version of a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +383,15 @@ fn start(key: &PageKey, messages: Arc<Messages>) -> std::io::Result<Arc<Page>> {
     Ok(page)
 }
 
+/// A counted connection of a page. Dropping it ends the count, however its thread ends.
+struct Connection(Arc<Page>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Answer the connections of one listener on its own thread until the page stops.
 fn accept(page: &Arc<Page>, listener: TcpListener, side: Side) -> std::io::Result<()> {
     let accept = Arc::clone(page);
@@ -397,16 +408,13 @@ fn accept(page: &Arc<Page>, listener: TcpListener, side: Side) -> std::io::Resul
                     let _ = respond(&stream, 503, "text/plain", &[], b"busy");
                     continue;
                 }
-                let page = Arc::clone(&accept);
-                let spawned = std::thread::Builder::new()
+                let connection = Connection(Arc::clone(&accept));
+                // Without a thread, the connection is dropped with the closure.
+                let _ = std::thread::Builder::new()
                     .name("bcode-page-conn".to_owned())
                     .spawn(move || {
-                        let _ = handle(&page, stream, side);
-                        page.connections.fetch_sub(1, Ordering::SeqCst);
+                        let _ = handle(&connection.0, stream, side);
                     });
-                if spawned.is_err() {
-                    accept.connections.fetch_sub(1, Ordering::SeqCst);
-                }
             }
         })?;
     Ok(())
@@ -824,8 +832,8 @@ fn percent_decode(text: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&text[index + 1..index + 3], 16)
+            && let Some(hex) = text.get(index + 1..index + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
         {
             out.push(byte);
             index += 3;
@@ -835,6 +843,18 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether the reader closed `stream`.
+fn reader_is_gone(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let gone = match stream.peek(&mut [0]) {
+        Ok(read) => read == 0,
+        Err(error) => error.kind() != std::io::ErrorKind::WouldBlock,
+    };
+    stream.set_nonblocking(false).is_err() || gone
 }
 
 fn events(page: &Page, mut stream: TcpStream) -> std::io::Result<()> {
@@ -849,12 +869,13 @@ fn events(page: &Page, mut stream: TcpStream) -> std::io::Result<()> {
         .latest;
     stream.write_all(format!("event: version\ndata: {seen}\n\n").as_bytes())?;
     stream.flush()?;
+    let mut last_write = Instant::now();
     loop {
         let latest = page
             .changed
             .wait_timeout_while(
                 page.versions.lock().unwrap_or_else(PoisonError::into_inner),
-                HEARTBEAT,
+                READER_CHECK,
                 |versions| versions.latest == seen && !page.stop.load(Ordering::SeqCst),
             )
             .unwrap_or_else(PoisonError::into_inner)
@@ -864,13 +885,20 @@ fn events(page: &Page, mut stream: TcpStream) -> std::io::Result<()> {
             let _ = stream.shutdown(Shutdown::Both);
             return Ok(());
         }
+        if reader_is_gone(&stream) {
+            return Ok(());
+        }
         if latest == seen {
+            if last_write.elapsed() < HEARTBEAT {
+                continue;
+            }
             stream.write_all(b": keep-alive\n\n")?;
         } else {
             seen = latest;
             stream.write_all(format!("event: version\ndata: {seen}\n\n").as_bytes())?;
         }
         stream.flush()?;
+        last_write = Instant::now();
     }
 }
 
@@ -950,6 +978,63 @@ mod tests {
             },
             digest: bcode_page::sha256_hex(html.as_bytes()),
             title: Some("Title".to_owned()),
+        }
+    }
+
+    /// More connections, one after another, than a page serves at once.
+    const MANY: usize = 2 * MAX_CONNECTIONS_PER_PAGE;
+
+    #[test]
+    fn broken_escapes_are_answered_and_block_no_page() {
+        let server = PageServer::default();
+        let url = server
+            .serve(
+                &key("s1", "report"),
+                None,
+                version("<p>v1</p>", ScriptPolicy::Off),
+            )
+            .unwrap();
+        let page = frame(&url);
+        for broken in ["%é", "%aé", "%", "%2", "%zz", "%2é", "é%"] {
+            for _ in 0..MANY {
+                let (head, _) = get(&format!("{page}{broken}"), None);
+                assert!(head.starts_with("HTTP/1.1 404"), "{broken}: {head:?}");
+            }
+        }
+        let (head, _) = get(&format!("{page}img%2Fa.png"), None);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    }
+
+    #[test]
+    fn closed_live_updates_make_room_for_new_ones() {
+        let server = PageServer::default();
+        let url = server
+            .serve(
+                &key("s1", "report"),
+                None,
+                version("<p>v1</p>", ScriptPolicy::Off),
+            )
+            .unwrap();
+        let (root, _) = url.trim_end_matches('/').rsplit_once('/').unwrap();
+        let (authority, path) = root["http://".len()..].split_once('/').unwrap();
+        // Two rounds that each fill the page, then leave.
+        for round in 0..2 {
+            let deadline = Instant::now() + 10 * READER_CHECK;
+            let mut readers = Vec::new();
+            while readers.len() < MAX_CONNECTIONS_PER_PAGE {
+                assert!(Instant::now() < deadline, "round {round} found no room");
+                let mut stream = TcpStream::connect(authority).unwrap();
+                let head = format!("GET /{path}/events HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+                // A full page answers without reading, which can fail this.
+                let _ = stream.write_all(head.as_bytes());
+                let mut status = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut status);
+                if status.starts_with("HTTP/1.1 200") {
+                    readers.push(stream);
+                } else {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
         }
     }
 
