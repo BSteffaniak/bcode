@@ -2,7 +2,8 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! The contract between Bcode's machine commands and the services machines run on.
+//! The contracts between Bcode's machine commands and the services machines run on, and between
+//! those commands and the services that keep files for machines.
 
 /// The contract generated from `bpdl/machine-provider.bpdl`.
 #[allow(
