@@ -71,7 +71,8 @@ impl SessionManager {
     /// Append a generic terminal invocation result record to a session.
     ///
     /// Repeating an append for an invocation that already has a terminal result is idempotent: the
-    /// original durable event is returned and no duplicate terminal record is written.
+    /// original durable event is returned and no duplicate terminal record is written. Mutation
+    /// subscribers are still notified again.
     ///
     /// # Errors
     ///

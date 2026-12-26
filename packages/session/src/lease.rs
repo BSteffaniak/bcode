@@ -45,7 +45,7 @@ pub struct SessionLeaseOwner {
     pub daemon_instance_id: Option<String>,
     /// Access registration time in Unix milliseconds.
     pub acquired_at_ms: u64,
-    /// Latest owner heartbeat/update time in Unix milliseconds.
+    /// Same as `acquired_at_ms`: there is no heartbeat, so this does not show liveness.
     pub last_seen_ms: u64,
 }
 
@@ -403,7 +403,7 @@ pub fn session_maintenance_is_active(
 /// # Errors
 ///
 /// Returns an error if locking or owner inspection fails, the coordinator lock stays contended for
-/// the bounded wait budget, or if any live owner exists.
+/// the bounded wait budget, or if an owner that is live or cannot be classified exists.
 pub fn acquire_session_maintenance_guard(
     root: &Path,
     session_id: SessionId,

@@ -39,6 +39,9 @@ impl SessionManager {
 
     /// Attach a client and return only the most recent replayable history events.
     ///
+    /// With persistent storage, `limit` counts transcript items rather than events (zero counts as
+    /// one), and the window is also bounded in bytes and events scanned.
+    ///
     /// # Errors
     ///
     /// Returns an error when the session does not exist.

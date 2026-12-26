@@ -150,7 +150,7 @@ const CONTEXT_OCCUPANCY_PROJECTION_ID: i32 = 1;
 /// Errors returned by Switchy-backed session database operations.
 #[derive(Debug, Error)]
 pub enum SessionDbError {
-    /// Exact turn evidence disagrees with canonical storage.
+    /// Stored or supplied data is invalid or inconsistent, not only turn evidence.
     #[error("invalid turn evidence: {0}")]
     InvalidData(String),
     /// Database connection initialization failed.
@@ -466,9 +466,9 @@ pub struct SessionDbState {
     pub latest_compaction_sequence: Option<u64>,
     /// Session picker visibility.
     pub visibility: SessionVisibility,
-    /// Background execution provenance, when applicable.
     /// Immutable ordinary-session parent, independent of execution provenance.
     pub parent_id: Option<SessionId>,
+    /// Background execution provenance, when applicable.
     pub execution: Option<ExecutionSessionProvenance>,
     /// Application that created the session, read from the creation event.
     ///
@@ -548,6 +548,9 @@ pub enum CatalogComposerDraftInventory {
 }
 
 /// Backend-agnostic handle for Bcode's global session catalog database.
+///
+/// Handles opened under the catalog lock hold it, shared by clones, until [`Self::close`] or
+/// the last clone is dropped.
 #[derive(Debug, Clone)]
 pub struct GlobalSessionDb {
     db: Arc<Box<dyn Database>>,
@@ -999,7 +1002,7 @@ impl GlobalSessionDb {
             .collect()
     }
 
-    /// Read a bounded activity-ordered candidate window using a keyset boundary.
+    /// Read a window of at most 256 activity-ordered candidates using a keyset boundary.
     /// Equal keys may be included when merging a later readable location.
     ///
     /// # Errors
@@ -1162,6 +1165,8 @@ impl GlobalSessionDb {
     }
 
     /// Upsert or clear a launch-directory-scoped draft-session composer draft.
+    ///
+    /// Non-empty text is ignored unless `updated_at_ms` is newer than the stored draft's.
     ///
     /// # Errors
     ///
@@ -2559,7 +2564,7 @@ impl SessionDb {
         Ok((envelopes, truncated))
     }
 
-    /// Return the first canonical event envelope outside current/released migration inventory.
+    /// Return the first envelope with a newer schema than current among the first 256 events.
     ///
     /// This bounded scalar query does not decode payloads, replay history, or mutate storage.
     ///
@@ -2647,10 +2652,11 @@ impl SessionDb {
             })
     }
 
-    /// Return a bounded, non-decoding inventory of canonical event envelopes.
+    /// Return a non-decoding inventory of all canonical event envelopes, as
+    /// `(event count, last sequence, counts by schema version, counts by event type)`.
     ///
-    /// This diagnosis path reads only indexed scalar columns and never deserializes payloads,
-    /// rebuilds projections, or mutates storage.
+    /// This diagnosis path reads scalar columns of every event row and never deserializes
+    /// payloads, rebuilds projections, or mutates storage.
     ///
     /// # Errors
     ///
@@ -2716,8 +2722,8 @@ impl SessionDb {
     ///
     /// # Errors
     ///
-    /// Returns an error for unknown migration history, dirty migrations, malformed contracts,
-    /// unsupported contract schemas, or future writer epochs.
+    /// Returns an error if a query fails or a row is malformed. The facts are not judged here;
+    /// see [`Self::storage_compatibility`].
     #[allow(clippy::too_many_lines)]
     pub async fn storage_compatibility_facts(
         &self,
@@ -2803,20 +2809,21 @@ impl SessionDb {
         }
     }
 
-    /// Return the durable storage writer epoch recorded by this session database.
+    /// Return the durable storage writer epoch recorded by this session database, or the legacy
+    /// epoch when none is recorded. This does not check compatibility.
     ///
     /// # Errors
     ///
-    /// Returns an error when compatibility inspection finds unsupported or damaged storage.
+    /// Returns an error if the query fails or the row is malformed.
     pub async fn storage_writer_epoch(&self) -> SessionDbResult<u64> {
         storage_writer_epoch_for(&**self.db).await
     }
 
-    /// Return a turn receipt by producer-scoped idempotency identity.
+    /// Return the canonical event at `sequence`, after validating write readiness.
     ///
     /// # Errors
     ///
-    /// Returns an error if the bounded indexed query fails or contains malformed identity data.
+    /// Returns an error if readiness validation, the query, or event decoding fails.
     pub(crate) async fn accepted_turn_event(
         &self,
         sequence: u64,
@@ -4752,9 +4759,10 @@ impl SessionDb {
         Ok(Some(event))
     }
 
-    /// Return exact canonical terminal evidence and the final correlated response for a turn.
+    /// Return exact canonical terminal evidence, the final correlated response and the latest
+    /// provider retry checkpoint for a turn.
     ///
-    /// Reads at most two indexed locators and two canonical events. Missing or stale
+    /// Reads at most three indexed locators and three canonical events. Missing or stale
     /// projections fail closed; this read never rebuilds derived state.
     ///
     /// # Errors
@@ -5053,7 +5061,7 @@ impl SessionDb {
         crate::submission::lookup(&**self.db, id).await
     }
 
-    /// Read a bounded acceptance-ordered pending page, without replay or repair.
+    /// Read an acceptance-ordered pending page of at most 256 records, without replay or repair.
     /// # Errors
     /// Fails closed on stale projections or invalid storage.
     pub async fn pending_submissions(
@@ -5080,7 +5088,7 @@ impl SessionDb {
             .collect()
     }
 
-    /// Read an indexed pending page for one exact resolved target.
+    /// Read an indexed pending page of at most 256 records for one exact resolved target.
     /// # Errors
     /// Returns stale projection or storage errors without replay or repair.
     pub async fn pending_submissions_for_turn(
@@ -5179,7 +5187,8 @@ impl SessionDb {
         }
     }
 
-    /// Explicitly rebuild model-context and transcript projections from strict canonical history.
+    /// Explicitly rebuild model-context, transcript and submission projections from strict
+    /// canonical history.
     ///
     /// This maintenance operation is never called by normal read or append paths.
     ///
@@ -5286,7 +5295,8 @@ impl SessionDb {
     ///
     /// # Errors
     ///
-    /// Returns an error when the projection row is missing or malformed.
+    /// Returns an error when the projection row is incompatible or malformed. A missing row is
+    /// generation `0`.
     pub async fn current_context_epoch(&self) -> SessionDbResult<u64> {
         let row = self
             .db
@@ -5736,8 +5746,8 @@ impl SessionDb {
         Ok(reference)
     }
 
-    /// Return the latest transcript projection rows as generic database rows for callers that
-    /// need a lightweight window before typed projection models are finalized.
+    /// Return the latest transcript projection rows, newest first, as generic database rows for
+    /// callers that need a lightweight window before typed projection models are finalized.
     ///
     /// # Errors
     ///

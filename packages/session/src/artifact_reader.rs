@@ -11,9 +11,6 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 const BUFFER_BYTES: u32 = 256 * 1024;
 
-/// Logical reader seeks are bounded to the requested buffer; direct tier transitions and explicit
-/// restore paths do not materialize a full uncompressed temporary.
-///
 /// Explicit representation selected by a compatibility-validated storage contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactEncoding {

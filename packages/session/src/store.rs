@@ -123,6 +123,9 @@ impl SessionStore {
     /// mutations and ownership still belong to the location that owns its canonical
     /// storage.
     ///
+    /// A session without a readable manifest is listed with placeholder metadata: no name,
+    /// zero timestamps, and the store root as its working directory.
+    ///
     /// A missing root yields an empty list rather than an error, so an unmounted volume
     /// is reported as an empty or degraded source instead of failing the whole catalog.
     ///
@@ -503,7 +506,8 @@ impl SessionStore {
     /// The continuation advances over candidates, including hidden or damaged entries.
     ///
     /// # Errors
-    /// Returns catalog open/query/close errors, preserving incompatible state.
+    /// Rejects a `limit` outside 1 to 256. Returns catalog open/query/close errors, preserving
+    /// incompatible state.
     pub async fn discovery_page(
         &self,
         after: Option<SessionId>,
@@ -553,7 +557,8 @@ impl SessionStore {
     /// Read bounded native candidates in recent-activity order without replay or repair.
     ///
     /// # Errors
-    /// Returns unsafe-path, catalog compatibility, query or close failures.
+    /// Rejects a `limit` outside 1 to 256. Returns unsafe-path, catalog compatibility, query or
+    /// close failures.
     pub async fn discovery_activity_page(
         &self,
         after: Option<bcode_session_models::SessionCatalogPosition>,

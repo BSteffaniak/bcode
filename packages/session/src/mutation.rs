@@ -89,6 +89,8 @@ impl SessionManager {
 
     /// Atomically admit an ordinary turn and return its durable receipt.
     ///
+    /// A repeated producer and idempotency key returns the existing receipt and ignores `text`.
+    ///
     /// # Errors
     ///
     /// Returns an error when the session does not exist, metadata is invalid, or persistence fails.
@@ -105,6 +107,9 @@ impl SessionManager {
     }
 
     /// Atomically admit an ordinary turn and return both its durable receipt and committed events.
+    ///
+    /// A repeated producer and idempotency key returns the existing receipt with no events and
+    /// ignores `text`.
     ///
     /// # Errors
     ///
@@ -294,6 +299,11 @@ impl SessionManager {
     }
 
     /// Append a permission-requested event to a session.
+    ///
+    /// # Panics
+    ///
+    /// With debug assertions, panics if `request` is not
+    /// [`SessionEventKind::PermissionRequested`]; otherwise any kind is appended.
     ///
     /// # Errors
     ///
@@ -659,6 +669,8 @@ impl SessionManager {
 
     /// Append provider-neutral token usage to a session.
     ///
+    /// `usage.cost` is ignored; the cost is recorded as unavailable.
+    ///
     /// # Errors
     ///
     /// Returns an error when the session does not exist or the event cannot be persisted.
@@ -678,6 +690,7 @@ impl SessionManager {
     /// Explicitly replace derived costs in a timestamp interval without changing history.
     /// Callers supply a pure, snapshot-bound pricing function; no catalog implementation leaks
     /// into session storage. Work is serialized with this session's appends.
+    /// Returns the number of requests repriced and the new summary.
     ///
     /// # Errors
     ///
@@ -701,6 +714,7 @@ impl SessionManager {
 
     /// Renormalize retained billing evidence with the owning provider and revalue the range.
     /// Provider work occurs before the atomic projection update, never under its transaction.
+    /// Returns the number of requests revalued and the new summary.
     ///
     /// # Errors
     ///
@@ -721,6 +735,8 @@ impl SessionManager {
     }
 
     /// Append immutable usage facts and atomically update the separately derived cost.
+    ///
+    /// `cost` is recorded; `usage.cost` is ignored.
     ///
     /// # Errors
     ///

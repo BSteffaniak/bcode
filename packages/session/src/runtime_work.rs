@@ -16,6 +16,8 @@ pub struct InterruptedRecoveryWork {
 impl SessionManager {
     /// Read current runtime-work projections for bounded exact owner identities.
     /// The actor retains its existing connection and validates projection freshness.
+    /// Accepts at most 200 distinct IDs of at most 512 bytes each, and a `max_bytes` of
+    /// 1 to 262144.
     ///
     /// # Errors
     /// Rejects unavailable/stale storage, missing identities, and count/byte budget overflow.
@@ -96,9 +98,12 @@ impl SessionManager {
 
     /// Return latest runtime-work rows from the DB read model.
     ///
+    /// Returns the newest `limit` rows, oldest first; a zero `limit` returns all rows.
+    ///
     /// # Errors
     ///
-    /// Returns [`SessionError::NotFound`] when the session does not exist, or
+    /// Returns [`SessionError::NotFound`] when the session does not exist,
+    /// [`SessionError::DbUnavailable`] without persistent storage, or
     /// [`SessionError::ProjectionStale`] when the DB projection is not current.
     pub async fn runtime_work_history(
         &self,
@@ -138,6 +143,8 @@ impl SessionManager {
     }
 
     /// Append a runtime-work started event to a session.
+    ///
+    /// `event` is appended as given; its kind is not checked.
     ///
     /// # Errors
     ///

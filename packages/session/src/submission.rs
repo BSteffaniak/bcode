@@ -760,7 +760,8 @@ impl crate::SessionManager {
         Ok((result.admission, result.events))
     }
 
-    /// Read a target-indexed bounded pending page without scanning unrelated submissions.
+    /// Read a target-indexed pending page, capped at 256 rows, without scanning unrelated
+    /// submissions.
     ///
     /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
     /// scoped database handle without acquiring a runtime lease.

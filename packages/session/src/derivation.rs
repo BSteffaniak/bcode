@@ -100,6 +100,9 @@ impl SessionManager {
     /// database closes, and the complete session directory is atomically renamed into its one
     /// canonical path.
     ///
+    /// Repeating a finished operation returns its recorded outcome, even a failure, and ignores
+    /// `provenance`.
+    ///
     /// # Errors
     ///
     /// Returns an error for invalid requests, source-generation changes, incompatible source
@@ -115,6 +118,8 @@ impl SessionManager {
     }
 
     /// Derive a new session from one exact bounded source prefix.
+    ///
+    /// Repeating a finished operation returns its recorded outcome, even a failure.
     ///
     /// # Errors
     ///
@@ -343,6 +348,9 @@ impl SessionManager {
     ///
     /// Terminal receipts and canonical destination directories are never removed. Missing,
     /// malformed, future-version, or ambiguous receipts fail closed.
+    ///
+    /// `max_operations` limits the receipts inspected, in name order and including terminal ones.
+    /// Any nonterminal operation counts as interrupted, so do not call this while one is running.
     ///
     /// # Errors
     ///

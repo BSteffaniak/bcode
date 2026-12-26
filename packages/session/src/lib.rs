@@ -367,7 +367,8 @@ pub struct SessionRuntimeSelection {
 ///
 /// # Errors
 ///
-/// Returns an error when provenance is not shared-sequential or does not identify `parent`.
+/// Returns an error when provenance is invalid, is not shared-sequential, or does not identify
+/// `parent`.
 pub fn shared_execution_session(
     parent: SessionId,
     provenance: &ExecutionSessionProvenance,
@@ -860,6 +861,10 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns an error if persisted session history cannot be loaded.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime if the catalog holds any session.
     pub fn persistent(root: impl Into<PathBuf>) -> Result<Self, SessionStoreError> {
         Self::persistent_with_metrics(root, MetricsRegistry::default())
     }
@@ -869,6 +874,10 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns an error if persisted session history cannot be loaded.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime if the catalog holds any session.
     pub fn persistent_with_metrics(
         root: impl Into<PathBuf>,
         metrics: MetricsRegistry,
@@ -884,6 +893,10 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns an error if persisted session history cannot be loaded.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime if the catalog holds any session.
     pub fn persistent_with_metrics_and_lease_owner(
         root: impl Into<PathBuf>,
         metrics: MetricsRegistry,
@@ -1035,6 +1048,9 @@ impl SessionManager {
 
     /// Load a session through the strict current runtime.
     ///
+    /// Loading a session this manager did not yet know applies pending additive storage upgrades
+    /// and keeps its runtime lease.
+    ///
     /// # Errors
     ///
     /// Returns an error when storage is not current-ready or loading fails.
@@ -1064,6 +1080,9 @@ impl SessionManager {
     /// previous owner ended without releasing it, as a killed daemon does, the session's id
     /// is announced. Work that owner was running is abandoned and needs recovery. `None` for
     /// a manager without persistent storage.
+    ///
+    /// Loading a session this manager did not yet know, as [`Self::load_current_session`] can,
+    /// takes it over without announcing it.
     #[must_use]
     pub fn subscribe_ownership_takeovers(
         &self,
@@ -1468,6 +1487,10 @@ impl SessionManager {
     }
 
     /// Start loading the persistent catalog in the background if it has not loaded yet.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime when a persistent catalog load has to be started.
     pub fn start_catalog_load(&self) {
         let Some(store) = self.store.clone() else {
             let _ = self.catalog_status_tx.send(CatalogLoadStatus::Loaded);
@@ -2151,7 +2174,8 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error if the session does not exist or the draft cannot be written.
+    /// Returns an error if the session does not exist or the draft cannot be written. A manager
+    /// without persistent storage returns [`SessionError::NotFound`].
     pub async fn set_session_composer_draft(
         &self,
         session_id: SessionId,
@@ -2182,6 +2206,8 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns an error if the session does not exist or the queue cannot be read or written.
+    /// A manager without persistent storage lists nothing and returns
+    /// [`SessionError::NotFound`] for changes.
     pub async fn native_input_queue(
         &self,
         session_id: SessionId,
@@ -2193,7 +2219,8 @@ impl SessionManager {
 
     /// Set or clear a launch-cwd-scoped draft-session composer draft.
     ///
-    /// Empty text clears the persisted draft without creating a session.
+    /// Empty text clears the persisted draft without creating a session. A manager without
+    /// persistent storage discards the text.
     ///
     /// # Errors
     ///
@@ -2244,13 +2271,18 @@ impl SessionManager {
         Ok(draft)
     }
 
-    /// List known sessions from the session catalog.
+    /// List known sessions for a working directory, excluding background execution sessions.
+    ///
+    /// Starts the background catalog load if needed but does not wait for it, so the list can be
+    /// incomplete until [`Self::catalog_loaded`].
     pub async fn list_sessions(&self, working_directory: &Path) -> Vec<SessionSummary> {
         self.list_sessions_with_background(working_directory, false)
             .await
     }
 
     /// List sessions for a working directory, optionally including background execution sessions.
+    ///
+    /// Like [`Self::list_sessions`], this does not wait for the catalog load.
     pub async fn list_sessions_with_background(
         &self,
         working_directory: &Path,
@@ -2268,7 +2300,8 @@ impl SessionManager {
         }
     }
 
-    /// List already-loaded sessions without touching persistent storage.
+    /// List already-loaded sessions for a working directory, including background execution
+    /// sessions, without touching persistent storage.
     pub async fn cached_sessions(&self, working_directory: &Path) -> Vec<SessionSummary> {
         let working_directory = normalize_working_directory(working_directory);
         let handles = {
@@ -2303,7 +2336,8 @@ impl SessionManager {
 
     /// Return one stable bounded page of native session summaries ordered by update time and ID.
     ///
-    /// An empty `session_ids` set selects from the complete native catalog. The cursor is exclusive.
+    /// The order is ascending and the timestamp bounds are inclusive. An empty `session_ids` set
+    /// selects from every loaded session. The cursor is exclusive.
     /// This method retains at most `limit + 1` summaries while scanning the loaded catalog, and
     /// returns all of them, so a result longer than `limit` means that more follow.
     pub async fn session_summaries_page(
@@ -2344,6 +2378,8 @@ impl SessionManager {
     }
 
     /// Read a bounded window of already-loaded summaries without cloning all handles.
+    ///
+    /// Returns at most 256 summaries, whatever `limit` asks, in ID order after `after`.
     pub async fn loaded_catalog_page(
         &self,
         after: Option<SessionId>,
@@ -2361,6 +2397,8 @@ impl SessionManager {
     }
 
     /// Select a bounded recent-activity window from an in-memory session manager.
+    ///
+    /// Returns at most 256 candidates, whatever `limit` asks.
     pub async fn loaded_catalog_activity_page(
         &self,
         after: Option<bcode_session_models::SessionCatalogPosition>,
@@ -2444,6 +2482,8 @@ impl SessionManager {
 
     /// Rename a session.
     ///
+    /// Whitespace runs in `name` are collapsed; `None` or a blank name clears it.
+    ///
     /// # Errors
     ///
     /// Returns an error when:
@@ -2476,6 +2516,8 @@ impl SessionManager {
     }
 
     /// Change a session's canonical working directory.
+    ///
+    /// Returns `None`, appending nothing, when the directory is unchanged.
     ///
     /// # Errors
     ///
@@ -2516,6 +2558,8 @@ impl SessionManager {
     /// Normalized compaction checkpoints summarize the preceding imported prefix;
     /// their boundaries are rebased to committed canonical event sequences.
     ///
+    /// The import is not atomic: a failure can leave a partially imported session.
+    ///
     /// # Errors
     ///
     /// Returns an error if session creation or event persistence fails.
@@ -2531,6 +2575,8 @@ impl SessionManager {
     }
 
     /// Import a fully normalized external session and record the application it belongs to.
+    ///
+    /// Like [`Self::import_session`], this is not atomic.
     ///
     /// # Errors
     ///
@@ -2712,7 +2758,8 @@ impl SessionManager {
 
     /// List durable milestones without admitting a writer or loading a generation plugin.
     /// # Errors
-    /// Returns invalid-query, missing-session, compatibility or storage errors.
+    /// Returns invalid-query, missing-session, compatibility or storage errors. Sessions without
+    /// persistent storage return [`SessionError::NotFound`].
     pub async fn session_milestones(
         &self,
         session_id: SessionId,
@@ -2782,6 +2829,8 @@ impl SessionManager {
     }
 
     /// Admit a durable milestone evaluation through the owning session actor.
+    ///
+    /// Returns `false` for an exact retry of an evaluation already admitted.
     /// # Errors
     /// Rejects stale admission, invalid boundaries, ownership and storage failures.
     pub async fn request_session_milestone_evaluation(
@@ -2981,6 +3030,7 @@ impl SessionManager {
     ///
     /// Returns [`SessionError::NotFound`] when the session does not exist, or an error if the
     /// request exceeds normal-read bounds or canonical candidate events cannot be decoded.
+    /// Sessions without persistent storage return [`SessionError::DbUnavailable`].
     pub async fn session_inspection_page(
         &self,
         session_id: SessionId,
@@ -3511,7 +3561,7 @@ impl SessionManager {
         result
     }
 
-    /// Return the latest session-specific model selection if one has been set.
+    /// Return the latest session-specific model selection, as `(provider plugin id, model id)`.
     ///
     /// # Errors
     ///
@@ -3524,7 +3574,7 @@ impl SessionManager {
         handle.current_model_selection().await
     }
 
-    /// Return the latest session-specific reasoning selection if one has been set.
+    /// Return the latest session-specific reasoning selection, as `(effort, summary)`.
     ///
     /// # Errors
     ///
@@ -3680,6 +3730,7 @@ impl SessionManager {
     ///
     /// The actor remains attached and reopens the database lazily on its next durable operation.
     /// Callers must ensure no model turn, runtime work, migration, or queued write is active.
+    /// Returns whether a cached handle was closed.
     ///
     /// # Errors
     ///
