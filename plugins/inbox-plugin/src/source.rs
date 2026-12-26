@@ -30,22 +30,46 @@ pub struct SessionInfo {
 #[async_trait]
 pub trait InboxSource: Send + Sync {
     /// Pending permission checkpoints, daemon-wide.
+    ///
+    /// # Errors
+    ///
+    /// * When the pending permissions cannot be read.
     async fn permissions(&self) -> Result<Vec<PermissionSummary>, String>;
 
     /// Pending tool exchanges (questions and forms), daemon-wide.
+    ///
+    /// # Errors
+    ///
+    /// * When the pending exchanges cannot be read.
     async fn questions(&self) -> Result<Vec<PendingToolExchangeSummary>, String>;
 
     /// Active workflow runs, newest first.
+    ///
+    /// # Errors
+    ///
+    /// * When the runs cannot be listed, such as when the workflow service is unavailable.
     async fn active_runs(&self) -> Result<Vec<RunSummary>, String>;
 
     /// One run with its tasks and open gates.
+    ///
+    /// # Errors
+    ///
+    /// * When the run cannot be read.
     async fn inspect_run(&self, run: &RunId) -> Result<RunSnapshot, String>;
 
     /// A session's parent and title.
+    ///
+    /// # Errors
+    ///
+    /// * When the session cannot be read.
     async fn session(&self, session_id: SessionId) -> Result<SessionInfo, String>;
 
     /// Resolve a permission checkpoint through its owner. Returns whether this call resolved
     /// it (false when it was no longer pending).
+    ///
+    /// # Errors
+    ///
+    /// * When the owner cannot be reached or rejects the request.
     async fn resolve_permission(
         &self,
         permission_id: &str,
@@ -54,6 +78,11 @@ pub trait InboxSource: Send + Sync {
     ) -> Result<bool, String>;
 
     /// Deliver a value to a workflow gate through the workflow service.
+    ///
+    /// # Errors
+    ///
+    /// * When the service call fails. A value the gate does not take is not an error: the
+    ///   returned [`SignalDelivery`] says what became of it.
     async fn signal(
         &self,
         target: SignalTarget,
@@ -62,6 +91,9 @@ pub trait InboxSource: Send + Sync {
 }
 
 /// [`InboxSource`] over a daemon client.
+///
+/// Only the newest [`MAX_RUN_LIST`] active workflow runs are listed; older ones are left out
+/// without notice.
 #[derive(Debug, Clone)]
 pub struct DaemonSource {
     client: BcodeClient,

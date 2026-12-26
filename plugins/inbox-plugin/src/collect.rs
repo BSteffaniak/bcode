@@ -2,8 +2,9 @@
 //! and open workflow gates, relate items to the viewing session, and order them.
 //!
 //! Reads are bounded: at most [`MAX_INSPECTED_RUNS`] workflow runs are inspected and at most
-//! [`MAX_SESSION_LOOKUPS`] session summaries are read per collection. Anything left out is
-//! reported as a diagnostic; no pending item is ever hidden, it only loses context.
+//! [`MAX_SESSION_LOOKUPS`] session summaries are read per collection, and exceeding either is
+//! reported as a diagnostic. These bounds never hide a pending permission or tool exchange, which
+//! only loses context, but the gates of a run that is not inspected are not listed.
 
 use std::collections::BTreeMap;
 

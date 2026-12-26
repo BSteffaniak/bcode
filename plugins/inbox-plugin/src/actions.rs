@@ -56,7 +56,7 @@ impl Decision {
 ///
 /// # Errors
 ///
-/// * [`InboxError`] when nothing or more than one item matches.
+/// * [`InboxError`] when the query is blank, or nothing or more than one item matches.
 pub fn find_item<'a>(
     snapshot: &'a InboxSnapshot,
     query: &str,
@@ -108,8 +108,9 @@ pub fn find_item<'a>(
 ///
 /// # Errors
 ///
-/// * [`InboxError`] when the decision does not apply to the item, the source rejects it, or
-///   the item was resolved elsewhere first. Messages say what to do instead.
+/// * [`InboxError`] when the decision does not apply to the item, the source cannot be reached
+///   or rejects it, or the item was resolved elsewhere first. Messages say what to do instead,
+///   except that a failed permission request only reports its cause.
 pub async fn decide(
     source: &dyn InboxSource,
     item: &AttentionItem,
