@@ -46,6 +46,7 @@ use bcode_model_provider_runtime::{
     ProviderRuntime, ProviderRuntimeError, RetainedRuntime, STRUCTURED_OUTPUT_WIRE_INSTRUCTION,
     StreamOutcome, StructuredOutputWireEncoding, SyntheticStructuredOutput, TurnState, TurnStore,
     forward_turn, provider_error, retry_hint_from_body, sanitize_provider_diagnostic,
+    wire_tool_name,
 };
 use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Activation, Call, Deactivation, Declarations, Plugin};
@@ -1043,7 +1044,7 @@ fn build_mantle_openai_request(
     let mut input = bcode_openai_responses::model_messages_to_responses_input_with_cache_boundaries(
         &request.messages,
         0,
-        &|name| bedrock_tool_name(name),
+        &wire_tool_name,
         explicit_prompt_cache,
     );
     let mut instructions = bcode_openai_responses::response_instruction_bundle(
@@ -1071,7 +1072,7 @@ fn build_mantle_openai_request(
         .iter()
         .map(|tool| bcode_openai_responses::ResponsesTool {
             r#type: "function",
-            name: bedrock_tool_name(&tool.name),
+            name: wire_tool_name(&tool.name),
             description: tool.description.clone(),
             parameters: tool.input_schema.clone(),
             strict: Some(false),
@@ -1249,7 +1250,7 @@ fn mantle_openai_tool_choice(
         ToolChoice::Required => Some(serde_json::json!("required")),
         ToolChoice::Tool { name } => Some(serde_json::json!({
             "type": "function",
-            "name": bedrock_tool_name(name),
+            "name": wire_tool_name(name),
         })),
     })
 }
@@ -3396,7 +3397,7 @@ fn build_anthropic_messages_request_value(
                     .iter()
                     .map(|tool| {
                         let projected = serde_json::json!({
-                            "name": bedrock_tool_name(&tool.name),
+                            "name": wire_tool_name(&tool.name),
                             "description": tool.description,
                             "input_schema": bedrock_tool_input_schema(tool)?,
                         });
@@ -3569,7 +3570,7 @@ fn anthropic_content_blocks(
                 }));
             }
             ContentBlock::ToolCall { call } => blocks.push(serde_json::json!({
-                "type": "tool_use", "id": call.id, "name": bedrock_tool_name(&call.name), "input": tool_use_input(&call.arguments),
+                "type": "tool_use", "id": call.id, "name": wire_tool_name(&call.name), "input": tool_use_input(&call.arguments),
             })),
             ContentBlock::ToolResult { result } => {
                 let mut content = Vec::with_capacity(result.content.len() + 1);
@@ -3635,7 +3636,7 @@ fn anthropic_tool_choice(request: &ModelTurnRequest) -> Result<serde_json::Value
                         format!("required Bedrock tool '{name}' is not registered"),
                     )
                 })?;
-            Ok(serde_json::json!({"type": "tool", "name": bedrock_tool_name(&tool.name)}))
+            Ok(serde_json::json!({"type": "tool", "name": wire_tool_name(&tool.name)}))
         }
         ToolChoice::None => Ok(serde_json::Value::Null),
     }
@@ -4072,7 +4073,7 @@ fn bedrock_content_blocks(
                 blocks.push(BedrockContentBlock::ToolUse(
                     ToolUseBlock::builder()
                         .tool_use_id(call.id.clone())
-                        .name(bedrock_tool_name(&call.name))
+                        .name(wire_tool_name(&call.name))
                         .input(json_value_to_document(&tool_use_input(&call.arguments)))
                         .build()
                         .map_err(|error| build_error(&error))?,
@@ -4254,7 +4255,7 @@ fn model_tools_to_bedrock_tool_config(
                 bcode_model_provider_runtime::ToolWireSchema::schema,
             );
             let mut specification = ToolSpecification::builder()
-                .name(bedrock_tool_name(&tool.name))
+                .name(wire_tool_name(&tool.name))
                 .description(tool.description.clone())
                 .input_schema(ToolInputSchema::Json(json_value_to_document(schema)));
             if request.tool_schema_mode == Some(bcode_model::ToolSchemaMode::Strict)
@@ -4303,7 +4304,7 @@ fn bedrock_tool_choice(
                     )
                 })?;
             SpecificToolChoice::builder()
-                .name(bedrock_tool_name(&tool.name))
+                .name(wire_tool_name(&tool.name))
                 .build()
                 .map(BedrockToolChoice::Tool)
                 .map(Some)
@@ -4322,7 +4323,7 @@ fn default_cache_point() -> CachePointBlock {
 fn bedrock_tool_name_map(tools: &[ToolDefinition]) -> BTreeMap<String, String> {
     tools
         .iter()
-        .map(|tool| (bedrock_tool_name(&tool.name), tool.name.clone()))
+        .map(|tool| (wire_tool_name(&tool.name), tool.name.clone()))
         .collect()
 }
 
@@ -4342,18 +4343,6 @@ fn tool_use_input(arguments: &serde_json::Value) -> serde_json::Value {
     } else {
         serde_json::json!({})
     }
-}
-
-fn bedrock_tool_name(name: &str) -> String {
-    name.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 fn model_parameters_to_inference_config(
@@ -11499,7 +11488,7 @@ mod tests {
 
     #[test]
     fn bedrock_tool_names_are_sanitized() {
-        assert_eq!(bedrock_tool_name("filesystem.read"), "filesystem_read");
+        assert_eq!(wire_tool_name("filesystem.read"), "filesystem_read");
     }
 
     #[test]
@@ -11552,6 +11541,39 @@ mod tests {
             panic!("expected tool use block");
         };
         assert_eq!(tool_use.name(), "shell_run");
+    }
+
+    #[test]
+    fn historical_tool_use_names_fit_the_bedrock_limits() {
+        let message = ModelMessage {
+            role: MessageRole::Assistant,
+            content: [String::new(), "x".repeat(200)]
+                .into_iter()
+                .map(|name| ContentBlock::ToolCall {
+                    call: ToolCall {
+                        id: format!("tooluse_{}", name.len()),
+                        name,
+                        arguments: serde_json::json!({}),
+                    },
+                })
+                .collect(),
+        };
+        let converse = bedrock_content_blocks(&message)
+            .expect("calls should convert")
+            .into_iter()
+            .map(|block| match block {
+                BedrockContentBlock::ToolUse(tool_use) => tool_use.name().to_string(),
+                other => panic!("expected tool use, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(converse[0], "unknown_tool");
+        assert_eq!(converse[1].len(), 64);
+        let messages = anthropic_content_blocks(&message, None).expect("calls should convert");
+        let messages = messages
+            .iter()
+            .map(|block| block["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(messages, converse);
     }
 
     #[test]
