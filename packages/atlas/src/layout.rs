@@ -139,7 +139,7 @@ pub struct Frame {
     pub parent: Option<FrameId>,
     /// Maps this frame's local units into the parent frame.
     pub transform: FrameTransform,
-    /// Natural size in local units.
+    /// Natural size in local units; zero for the root frame.
     pub natural: Size,
     /// Nesting depth below the root frame.
     pub depth: usize,
@@ -313,8 +313,11 @@ impl LayoutEngine {
             .map_or(self.config.inline_slot_height, |size| size.height)
     }
 
-    /// Size of `node`'s panel: its natural size when `nested`, otherwise the view's size
-    /// override for its child placement policy, if any.
+    /// Size of `node`'s panel: its [`Self::natural_size`] when `nested`, otherwise the view's
+    /// size override for its child placement policy, if any.
+    ///
+    /// A measured or pinned slot reshapes a nested session; [`Frame::natural`] has the size
+    /// it was laid out at.
     #[must_use]
     pub fn panel_size(&self, view: &NamedView, node: &NodeId, nested: bool) -> Size {
         let policy = view.settings.child_placement;

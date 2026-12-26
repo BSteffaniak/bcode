@@ -47,6 +47,9 @@ pub struct PluginLimits {
     /// Longest back-off after consecutive failures, in milliseconds.
     pub max_retry_after_ms: u64,
     /// Cached group assignments kept per grouper.
+    ///
+    /// Exceeding it clears that grouper's whole cache, so with more top-level sessions than
+    /// this, sessions keep losing their groups and being asked for again.
     pub max_group_cache: usize,
     /// Sessions whose decorations are kept.
     pub max_decorated_sessions: usize,
@@ -279,6 +282,8 @@ pub struct ProviderStatus<'a> {
     /// Its contributions, once described.
     pub contributions: Option<&'a AtlasContributions>,
     /// The state of its notification stream, as last pushed.
+    ///
+    /// [`PluginNotificationStatus::Starting`] is not recorded; the earlier state stays.
     pub stream: Option<&'a PluginNotificationStatus>,
     /// The last failure, cleared by the next successful description or node read.
     pub issue: Option<&'a str>,

@@ -89,7 +89,7 @@ impl<D: AtlasDataSource> AtlasDriver<D> {
         self.handles.len()
     }
 
-    /// Start running `commands`.
+    /// Queue `commands`; they run only while [`Self::next`] is awaited.
     pub fn submit(&mut self, commands: impl IntoIterator<Item = Command>) {
         for command in commands {
             self.submit_one(command);

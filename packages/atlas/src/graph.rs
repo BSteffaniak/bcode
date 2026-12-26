@@ -69,7 +69,11 @@ pub struct SessionOutline {
     pub next_after_sequence: Option<u64>,
     /// Whether the last read reached the end of the published milestones.
     pub caught_up: bool,
-    /// When the latest page was read, in Unix milliseconds.
+    /// When the latest page was read, in milliseconds on the coordinator's clock.
+    ///
+    /// This is the `now_ms` given to
+    /// [`Coordinator::complete`](crate::coordinator::Coordinator::complete), which need not be
+    /// Unix time.
     pub read_at_ms: u64,
 }
 
@@ -159,7 +163,7 @@ impl SessionNode {
 /// Catalog discovery progress.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CatalogProgress {
-    /// Last observed catalog revision.
+    /// Highest observed catalog revision; a replaced daemon restarts at lower ones.
     pub revision: u64,
     /// Cursor for the next page, when more remain.
     pub next_cursor: Option<SessionCatalogCursor>,
@@ -227,7 +231,7 @@ pub enum WorldUpdate {
         session: SessionId,
         /// The page.
         page: SessionMilestonePage,
-        /// Read time in Unix milliseconds.
+        /// Read time in milliseconds, on the coordinator's clock.
         read_at_ms: u64,
     },
 }
