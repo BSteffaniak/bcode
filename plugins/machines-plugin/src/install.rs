@@ -23,7 +23,8 @@ pub async fn ensure(
     }
     let (source, input) = match local {
         Some(path) => {
-            let build = std::fs::read(path)
+            let path = crate::config::local_path(path)?;
+            let build = std::fs::read(&path)
                 .map_err(|error| format!("could not read {}: {error}", path.display()))?;
             eprintln!("{}: copying {}", machine.name, path.display());
             (RECEIVE.to_owned(), build)

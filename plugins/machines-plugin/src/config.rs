@@ -470,6 +470,15 @@ mod tests {
         Settings::parse(text.parse::<Table>().expect("toml").into()).expect("settings")
     }
 
+    #[test]
+    fn a_path_may_begin_at_the_home_directory() {
+        let home = std::env::home_dir().expect("home");
+        let path = |path: &str| local_path(std::path::Path::new(path));
+        assert_eq!(path("~/bcode-linux"), Ok(home.join("bcode-linux")));
+        assert_eq!(path("/opt/bcode"), Ok("/opt/bcode".into()));
+        assert_eq!(path("~other/x"), Ok("~other/x".into()));
+    }
+
     fn levels() -> Settings {
         settings(
             r#"

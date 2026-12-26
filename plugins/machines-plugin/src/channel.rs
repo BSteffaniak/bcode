@@ -71,13 +71,19 @@ fn script(command: &str, input: &[u8]) -> String {
     let mut script = if input.is_empty() {
         format!("sh -c {command} </dev/null\n")
     } else {
-        let mut script = format!("base64 -d 2>/dev/null <<'{END}' | sh -c {command}\n");
+        // Without it the command would run on empty input, and might succeed.
+        let mut script = format!(
+            "if command -v base64 >/dev/null; then base64 -d 2>/dev/null <<'{END}' | sh -c {command}\n"
+        );
         let input = base64::engine::general_purpose::STANDARD.encode(input);
         for start in (0..input.len()).step_by(76) {
             script.push_str(&input[start..input.len().min(start + 76)]);
             script.push('\n');
         }
-        let _ = writeln!(script, "{END}");
+        let _ = writeln!(
+            script,
+            "{END}\nelse echo 'this machine has no base64' >&2; (exit 127); fi"
+        );
         script
     };
     let _ = writeln!(script, "printf '\\n%s %s\\n' '{END}' \"$?\"");
@@ -126,5 +132,22 @@ mod tests {
         );
         assert_eq!(run("exec true", b"x").await, Some((true, Vec::new())));
         assert_eq!(run("kill -9 $PPID", b"").await, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_does_not_run_without_its_input() {
+        let directory = tempfile::tempdir().expect("directory");
+        std::os::unix::fs::symlink("/bin/sh", directory.path().join("sh")).expect("shell");
+        let reach = MachineCommand {
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                format!("PATH='{}'; eval \"$0\"", directory.path().display()),
+            ],
+        };
+        let mut channel = Channel::open(&reach).expect("channel");
+        let answer = channel.run("sh -s", b"exit 0").await;
+        assert_eq!(answer, Some((false, Vec::new())));
+        assert_eq!(channel.run("exit 0", b"").await, Some((true, Vec::new())));
     }
 }

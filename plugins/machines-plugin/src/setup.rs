@@ -39,8 +39,9 @@ pub fn login(command: &str) -> String {
     let command = format!("PATH=\"$PATH:{PROGRAMS}\"; export PATH; {command}");
     // Shells disagree on quoting, but not about letters and digits.
     let command = base64::engine::general_purpose::STANDARD.encode(command);
+    // Where it cannot be decoded, nothing runs and that is a failure.
     login_shell(&format!(
-        "exec sh -c 'eval \"$(echo {command} | base64 -d)\"'"
+        "exec sh -c 'bcode_command=$(echo {command} | base64 -d) && eval \"$bcode_command\"'"
     ))
 }
 
@@ -107,7 +108,7 @@ async fn broker(config: &MachinesConfig, arguments: &[&str]) -> Result<(), Strin
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let output = Command::new(program)
         .args(["auth-broker", "machines", "--device"])
-        .arg(&broker.owner_device)
+        .arg(config::local_path(&broker.owner_device)?)
         .args(arguments)
         .stdin(Stdio::null())
         .output()
@@ -355,6 +356,27 @@ mod tests {
             let nested = login(&format!("printf %s {}", quote(word)));
             assert_eq!(shell(&nested), word);
         }
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_read_there_fails() {
+        let directory = tempfile::tempdir().expect("directory");
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &login("exit 0")])
+            .env("SHELL", "/bin/sh")
+            .env("PATH", directory.path())
+            .stderr(Stdio::null())
+            .status();
+        assert!(!status.expect("shell").success());
+        // The same with a shell but no `base64`.
+        std::os::unix::fs::symlink("/bin/sh", directory.path().join("sh")).expect("shell");
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &login("exit 0")])
+            .env("SHELL", "/bin/sh")
+            .env("PATH", directory.path())
+            .stderr(Stdio::null())
+            .status();
+        assert!(!status.expect("shell").success());
     }
 
     #[test]
