@@ -1006,6 +1006,9 @@ pub struct TaskInspectRequest {
 }
 
 /// Request to record a completed task outcome.
+///
+/// A successful outcome sets the task `completed`. Any other sets it `blocked`, with the summary
+/// as its blocker, until a later outcome succeeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutcomeRequest {
     /// Workspace or repository directory.
@@ -3853,8 +3856,22 @@ async fn apply_work_event_projection(
         BlimsEventPayload::TaskCreated { task } => {
             write_projection(database, &Recorded::new(task.clone(), recorded_at)).await?;
         }
-        BlimsEventPayload::TaskOutcomeRecorded { stats, .. } => {
+        BlimsEventPayload::TaskOutcomeRecorded {
+            task_id,
+            success,
+            summary,
+            stats,
+            ..
+        } => {
             write_projection(database, stats).await?;
+            let (status, blocker) = task_state_after_outcome(*success, summary);
+            database
+                .update("tasks")
+                .value("status", status)
+                .value("blocker", blocker)
+                .filter(Box::new(where_eq("id", task_id.clone())))
+                .execute(database)
+                .await?;
         }
         BlimsEventPayload::ReportGenerated { report } => {
             write_projection(database, &Recorded::new(report.clone(), recorded_at)).await?;
@@ -4044,6 +4061,15 @@ fn submitted_operation(
 
 fn operation_id(command_id: &str) -> String {
     format!("op-{command_id}")
+}
+
+/// A task's status and blocker once its outcome is recorded.
+fn task_state_after_outcome(success: bool, summary: &str) -> (&'static str, String) {
+    if success {
+        ("completed", String::new())
+    } else {
+        ("blocked", summary.to_string())
+    }
 }
 
 /// An artifact as it starts, whatever status its event names.
@@ -7829,8 +7855,19 @@ fn replay_task_event(payload: BlimsEventPayload, at: &str, state: &mut Projectio
         BlimsEventPayload::TaskCreated { task } => {
             state.tasks.insert(Recorded::new(task, at));
         }
-        BlimsEventPayload::TaskOutcomeRecorded { stats, .. } => {
+        BlimsEventPayload::TaskOutcomeRecorded {
+            task_id,
+            success,
+            summary,
+            stats,
+            ..
+        } => {
             state.agent_stats.insert(stats);
+            if let Some(task) = state.tasks.get_mut(&task_id) {
+                let (status, blocker) = task_state_after_outcome(success, &summary);
+                task.status = status.to_string();
+                task.blocker = blocker;
+            }
         }
         _ => {}
     }

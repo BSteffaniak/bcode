@@ -588,6 +588,65 @@ fn every_submitted_command_records_all_that_it_changes() {
 }
 
 #[test]
+fn a_task_goes_from_its_plan_through_review_to_its_outcome() {
+    let office = Office::with_plan();
+    let task = || office.query::<client::TaskInspectEndpoint>(json!({"task_id": "launch-build"}));
+    let inbox = || {
+        office
+            .query::<client::ProjectionCeoInboxGetEndpoint>(json!({}))
+            .into_iter()
+            .any(|item| item.id == "proposal-launch-build")
+    };
+    let proposed = || json!({"proposal_id": "proposal-launch-build"});
+    assert_eq!(task().status, "proposed");
+
+    office
+        .submit(
+            "work",
+            BlimsCommand::ScheduleTaskWork {
+                task_id: "launch-build".to_string(),
+            },
+        )
+        .unwrap();
+    office.command::<client::ProposalRegisterEndpoint, _>(proposal("launch-build"));
+    office.command::<client::ProposalRecordPatchEndpoint, _>(
+        json!({"proposal_id": "proposal-launch-build", "patch": "diff"}),
+    );
+    office.command::<client::ProposalMarkReadyEndpoint, _>(proposed());
+    assert!(inbox(), "a proposal ready for review waits for the CEO");
+    office.command::<client::ProposalApproveEndpoint, _>(proposed());
+    assert!(!inbox(), "an approved proposal waits no longer");
+
+    let outcome = |success: bool, summary: &str| {
+        office.command::<client::TaskRecordOutcomeEndpoint, _>(
+            json!({"task_id": "launch-build", "success": success, "summary": summary}),
+        )
+    };
+    outcome(false, "tests fail");
+    assert_eq!(
+        (task().status.as_str(), task().blocker.as_str()),
+        ("blocked", "tests fail")
+    );
+    let stats = outcome(true, "shipped");
+    assert_eq!(
+        (task().status.as_str(), task().blocker.as_str()),
+        ("completed", "")
+    );
+    let report = office.command::<client::ReportMorningEndpoint, _>(json!({}));
+    assert!(
+        report
+            .bullets
+            .contains(&"Completed work items: 1".to_string())
+    );
+
+    office.assert_rebuilds("the outcome");
+    let before = office.rows();
+    create_company_state(&office.directory).unwrap();
+    assert_eq!(office.rows(), before, "a restart changes nothing");
+    assert_eq!(stats.agent_id, "jules");
+}
+
+#[test]
 fn a_selected_world_replaces_the_one_before_it_and_stays() {
     let office = Office::open();
     for (template, rooms, player) in [
