@@ -79,8 +79,8 @@ pub enum FeedbackStoreError {
     /// nothing to act on.
     #[error("{0}")]
     Forbidden(&'static str),
-    /// An attachment source is missing or unreadable, is or contains a symbolic link or special
-    /// file, is too large or nested too deeply, or the item is full.
+    /// An attachment source is missing or cannot be inspected, is or contains a symbolic link or
+    /// special file, is too large or nested too deeply, or the item is full.
     #[error("attachment rejected: {0}")]
     AttachmentRejected(String),
     /// The item or its triage request is not in the expected state, for example because it
@@ -91,7 +91,7 @@ pub enum FeedbackStoreError {
     #[error("feedback store schema {0} is not supported by this build")]
     UnsupportedSchema(i64),
     /// The database path or an attachment's stored path is unusable, for example because a
-    /// directory cannot be created or a copy cannot be written.
+    /// directory cannot be created or a source file cannot be copied.
     #[error("feedback store path {0} is unusable: {1}")]
     Path(PathBuf, String),
     /// A stored row does not decode, or a value cannot be encoded for storage.

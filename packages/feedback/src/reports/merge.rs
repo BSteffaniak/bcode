@@ -137,7 +137,7 @@ impl FeedbackStore {
     }
 
     /// Undo the latest merge of `item`, as `actor`: its occurrences and notes move back and its
-    /// previous status returns. Returns the restored item.
+    /// previous status returns. Returns the restored item. The request's reason is not recorded.
     ///
     /// # Errors
     /// * [`FeedbackStoreError::Forbidden`] when the item is not merged or no merge of it is

@@ -215,7 +215,8 @@ pub enum Outcome {
 /// * otherwise up to [`MAX_ADJUDICATION_CANDIDATES`] candidates at or above the review
 ///   threshold go to review, best first.
 ///
-/// Ties break by lower item id.
+/// Equal composite scores break by lower item id. Several exact or alias matches prefer open,
+/// then agent-resolved, then verified items, and then the most recently active.
 #[must_use]
 pub fn decide(
     report: &Features,

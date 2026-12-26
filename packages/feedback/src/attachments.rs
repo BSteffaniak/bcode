@@ -38,10 +38,11 @@ impl FeedbackStore {
     /// # Errors
     /// * [`FeedbackStoreError::Invalid`] for a malformed request.
     /// * [`FeedbackStoreError::NotFound`] for an unknown item.
-    /// * [`FeedbackStoreError::AttachmentRejected`] when the source is missing or unreadable, is
-    ///   or contains a symbolic link or special file, is too large or nested too deeply, or the
-    ///   item already has [`MAX_ATTACHMENTS`].
-    /// * [`FeedbackStoreError::Path`] when the copy cannot be written, or a database error.
+    /// * [`FeedbackStoreError::AttachmentRejected`] when the source is missing or cannot be
+    ///   inspected, is or contains a symbolic link or special file, is too large or nested too
+    ///   deeply, or the item already has [`MAX_ATTACHMENTS`].
+    /// * [`FeedbackStoreError::Path`] when a source file cannot be read or the copy cannot be
+    ///   written, or a database error.
     pub fn attach_as(
         &self,
         request: &AttachFeedbackRequest,
