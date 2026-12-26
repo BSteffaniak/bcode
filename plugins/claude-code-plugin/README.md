@@ -147,7 +147,8 @@ interrupts and tool-queue drains are never queued behind it.
   before normalized activity. Contradictory IDs terminate; process loss remains
   uncertain. No sentinel binding, dummy prompt, or automatic retry is used.
   Host must persist Prepared before submission and confirmation before target
-  promotion. End-to-end create/resume behavior remains unvalidated.
+  promotion. The opt-in tests in `packages/bcode/tests/harness_native_acceptance.rs` cover
+  create and resume end to end.
 * Public `native_login_handoff_data(instance, options)` returns a versioned,
   namespace-bound direct-execution plan (`HarnessLoginPlan`). The plugin serves it
   through `harness-terminal-auth/v1`, operation `prepare_login`, without starting a
@@ -189,7 +190,7 @@ interrupts and tool-queue drains are never queued behind it.
   A cache miss always reconciles uncertain, never not-applied. This integration
   requirement must be verified before enabling mutation routing.
 * Session-state markers may lack a native turn identity. Such evidence is emitted
-  as settled status plus an explicit diagnostic, never a fabricated turn ID.
+  as settled status plus a `Vendor` observation, never a fabricated turn ID.
 * Inspection reports configured compatibility/provenance; spawning/auth status
   performs actual executable version verification. It is not a remote auth or
   executable digest verification.
