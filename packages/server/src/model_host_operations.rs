@@ -1190,7 +1190,11 @@ async fn validate_tool_capabilities(
                 .negotiate(&negotiation.model.feature_support, feature,),
             bcode_model::NegotiatedFeatureSupport::Guaranteed { .. }
         ) {
-            return Err("tool_capability_not_guaranteed");
+            return Err(match feature {
+                Feature::MediaInput(_) => "image_input_not_guaranteed",
+                Feature::StructuredOutput(_) => "structured_output_not_guaranteed",
+                _ => "tool_capability_not_guaranteed",
+            });
         }
     }
     Ok(())

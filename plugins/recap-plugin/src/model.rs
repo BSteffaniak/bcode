@@ -23,11 +23,20 @@ pub struct HostExecutor {
     pub bridge: ServiceBridge,
     pub invocation_id: String,
     pub cancellation: ServiceCancellation,
+    /// Reason of the host for refusing the latest failed call.
+    pub refusal: std::sync::Mutex<Option<String>>,
 }
 impl HostExecutor {
     pub fn check_admission(&self) -> Result<(), ModelError> {
         self.call::<client::AdmissionEndpoint>(&())?;
         Ok(())
+    }
+    /// Reason of the host for refusing the latest failed call, a machine-readable code.
+    pub fn refusal(&self) -> Option<String> {
+        self.refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     /// Call `E` over the bridge with its generated request frame.
     fn call<E: wire::TypedServiceEndpoint>(
@@ -73,6 +82,10 @@ impl HostExecutor {
                     _ => "host_operation_failed",
                 };
                 eprintln!("recap_model_host: {category}");
+                *self
+                    .refusal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
                 Err(ModelError::Unavailable)
             }
             ServiceBridgeResponse::Service(_) => Err(ModelError::Unavailable),
@@ -350,6 +363,7 @@ mod tests {
             bridge: ServiceBridge::default(),
             invocation_id: "cancelled-test".into(),
             cancellation: ServiceCancellation::default(),
+            refusal: std::sync::Mutex::default(),
         };
         let cancel = Cancellation::default();
         cancel.cancel();

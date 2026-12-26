@@ -212,6 +212,7 @@ pub async fn run(
         bridge: context.bridge.clone(),
         invocation_id: invocation.into(),
         cancellation: context.cancellation.clone(),
+        refusal: std::sync::Mutex::default(),
     };
     if matches!(operation, "recap.create" | "recap.refine" | "recap.resume") {
         executor.check_admission().map_err(
@@ -245,6 +246,7 @@ pub async fn run(
             root: &root,
             id,
             store_root: &store_root,
+            executor: &executor,
         },
         &engine,
         &cancel,
@@ -288,6 +290,7 @@ struct Invocation<'a> {
     root: &'a Path,
     id: &'a str,
     store_root: &'a Path,
+    executor: &'a super::model::HostExecutor,
 }
 async fn run_engine(
     invocation: Invocation<'_>,
@@ -301,7 +304,9 @@ async fn run_engine(
         root,
         id,
         store_root,
+        executor,
     } = invocation;
+    let diagnose = |error| super::diagnostics::engine(error, executor.refusal().as_deref());
     let operation = async {
         let mut progress = |_| {
             if context.cancellation.is_cancelled() {
@@ -325,7 +330,7 @@ async fn run_engine(
                 let document = engine
                     .generate(&request, cancel, &mut progress)
                     .await
-                    .map_err(super::diagnostics::engine)?;
+                    .map_err(diagnose)?;
                 serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
             }
             "recap.resume" => {
@@ -346,20 +351,18 @@ async fn run_engine(
                             .is_some_and(|value| value == "true"),
                     )
                     .await
-                    .map_err(super::diagnostics::engine)?;
+                    .map_err(diagnose)?;
                 serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
             }
             "recap.refine" => {
                 let document = engine
                     .refine(id, intent, cancel, &mut progress)
                     .await
-                    .map_err(super::diagnostics::engine)?;
+                    .map_err(diagnose)?;
                 serde_json::to_string(&document).map_err(|_| "recap encoding failed".into())
             }
             "recap.export" => {
-                let export = engine
-                    .export(id, cancel, &mut progress)
-                    .map_err(super::diagnostics::engine)?;
+                let export = engine.export(id, cancel, &mut progress).map_err(diagnose)?;
                 publish_export(store_root, id, &export.html)
             }
             _ => Err("unsupported recap operation".into()),

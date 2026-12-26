@@ -4,7 +4,8 @@ use bcode_recap::{
     source::SourceError,
 };
 
-pub fn engine(error: EngineError) -> String {
+/// Describe `error`. `host_code` is the model host's reason for refusing the latest call.
+pub fn engine(error: EngineError, host_code: Option<&str>) -> String {
     match error {
         EngineError::Generation(error) => format!("recap_generation_paused: {error}"),
         EngineError::Source(error @ SourceError::Acquisition { .. }) => format!("recap_acquisition_failed: {error}"),
@@ -13,7 +14,7 @@ pub fn engine(error: EngineError) -> String {
         EngineError::Source(_) => "recap_source_unavailable: check local video/transcript access or downloader configuration".into(),
         EngineError::Media(MediaError::Invalid(reason)) => format!("recap_media_invalid: {reason}; check video duration, tracks and extraction limits"),
         EngineError::Media(_) => "recap_media_unavailable: check media workspace access and metadata".into(),
-        EngineError::Composition(CompositionError::Model(bcode_recap::model::ModelError::Unavailable)) => "recap_model_unavailable: select an admitted executor supporting the requested mode; Detailed requires typed analysis and never falls back to Standard".into(),
+        EngineError::Composition(CompositionError::Model(bcode_recap::model::ModelError::Unavailable)) => model_unavailable(host_code),
         EngineError::Composition(CompositionError::Model(error)) => format!("recap_model_failed: {error}; check admitted profile and structured/image capabilities"),
         EngineError::Composition(CompositionError::Invalid(reason)) => format!("recap_grounding_invalid: {reason}; model output must reference actual evidence/assets"),
         EngineError::Composition(CompositionError::Limit { resource, actual, limit }) => format!("recap_composition_limit: {resource}: {actual} required, {limit} configured"),
@@ -26,6 +27,37 @@ pub fn engine(error: EngineError) -> String {
         EngineError::Cancelled => "recap_cancelled: operation cancelled; inspect retained artifacts before retrying".into(),
         EngineError::Invalid(reason) => format!("recap_operation_invalid: {reason}"),
     }
+}
+/// Only known codes are explained; the host's text never crosses the plugin boundary.
+fn model_unavailable(host_code: Option<&str>) -> String {
+    let cause = match host_code {
+        Some("model_host_not_admitted") => {
+            "the model host does not admit this plugin; check its model_host declaration and restart the daemon"
+        }
+        Some("model_profile_missing") => "the admitted model_profile is not configured",
+        Some("model_profile_incomplete") => {
+            "the admitted model profile lacks a provider or a model_id; set both, because recap never uses a provider's default model"
+        }
+        Some("image_input_not_guaranteed") => {
+            "the model of the admitted profile does not guarantee image input; select one that accepts images"
+        }
+        Some("structured_output_not_guaranteed") => {
+            "the model of the admitted profile does not guarantee strict JSON-schema output; select one that does"
+        }
+        Some("tool_capabilities_unavailable") => {
+            "the capabilities of the admitted profile's model could not be determined; check that its provider is available"
+        }
+        Some("model_unavailable" | "fixed_model_resolution_mismatch" | "provider_unavailable") => {
+            "the provider of the admitted profile does not offer its configured model"
+        }
+        Some(code) if code == "auth_unavailable" || code.starts_with("custody_") => {
+            "the credentials of the admitted profile are unavailable; sign in again or check its auth profile"
+        }
+        _ => {
+            "select an admitted executor supporting the requested mode; Detailed requires typed analysis and never falls back to Standard"
+        }
+    };
+    format!("recap_model_unavailable: {cause}")
 }
 fn process(error: &ProcessError) -> String {
     match error {
@@ -45,13 +77,28 @@ fn process(error: &ProcessError) -> String {
 mod tests {
     #[test]
     fn unsupported_analysis_is_actionable_without_a_standard_fallback() {
-        let message = super::engine(bcode_recap::engine::EngineError::Composition(
-            bcode_recap::composition::CompositionError::Model(
-                bcode_recap::model::ModelError::Unavailable,
-            ),
-        ));
-        assert!(message.starts_with("recap_model_unavailable:"));
-        assert!(message.contains("never falls back to Standard"));
+        let message = |code| {
+            super::engine(
+                bcode_recap::engine::EngineError::Composition(
+                    bcode_recap::composition::CompositionError::Model(
+                        bcode_recap::model::ModelError::Unavailable,
+                    ),
+                ),
+                code,
+            )
+        };
+        assert!(message(None).starts_with("recap_model_unavailable:"));
+        assert!(message(None).contains("never falls back to Standard"));
+        for (code, cause) in [
+            ("model_profile_incomplete", "model_id"),
+            ("image_input_not_guaranteed", "image input"),
+            ("structured_output_not_guaranteed", "JSON-schema"),
+            ("custody_unavailable", "credentials"),
+        ] {
+            assert!(message(Some(code)).starts_with("recap_model_unavailable:"));
+            assert!(message(Some(code)).contains(cause), "{code}");
+        }
+        assert!(!message(Some("PRIVATE")).contains("PRIVATE"));
     }
 
     #[test]
@@ -59,7 +106,7 @@ mod tests {
         let error = bcode_recap::engine::EngineError::Io(std::io::Error::other(
             "PRIVATE_TOKEN /secret/path",
         ));
-        let diagnostic = super::engine(error);
+        let diagnostic = super::engine(error, None);
         assert!(diagnostic.starts_with("recap_storage_io:"));
         assert!(!diagnostic.contains("PRIVATE_TOKEN"));
         assert!(!diagnostic.contains("/secret"));
@@ -68,6 +115,6 @@ mod tests {
                 std::io::Error::from(std::io::ErrorKind::NotFound),
             )),
         );
-        assert!(super::engine(missing).starts_with("recap_executable_missing:"));
+        assert!(super::engine(missing, None).starts_with("recap_executable_missing:"));
     }
 }
