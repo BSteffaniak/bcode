@@ -378,8 +378,9 @@ impl ServerState {
     /// Retrieve one unpublished history revision using an explicitly selected profile.
     ///
     /// This does not verify remote account scope, refresh credentials, or publish
-    /// a session. Callers must establish scope before canonical publication. The
-    /// daemon's import policy applies; no model selection or auth pool is inherited.
+    /// a session. Callers must establish scope before canonical publication. The import
+    /// policy configured for the source's working directory applies; no model selection
+    /// or auth pool is inherited.
     ///
     /// # Errors
     /// Returns a secret-safe error if policy forbids retrieval, authentication or

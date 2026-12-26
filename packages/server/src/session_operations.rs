@@ -1474,7 +1474,7 @@ pub async fn record_history_access(
 
 /// Track application consumption even when scheduling is opted out, so re-enabling cannot use
 /// timestamps that omit reads performed while disabled. Decoding and tracking are independent of
-/// the scheduling toggle. Automatic tiering remains disabled on all paths.
+/// the scheduling toggle. A failure to record stops this daemon's automatic tiering.
 pub async fn record_consumption(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,

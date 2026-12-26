@@ -77,7 +77,8 @@ pub enum XrayApplicationError {
     /// The selected session or sensitive capture is outside the authenticated scope.
     #[error("X-ray diagnostic access is not authorized")]
     Forbidden,
-    /// Canonical session health is missing, degraded, or unavailable.
+    /// Canonical session health is missing, degraded, or unavailable, or a retained payload
+    /// cannot be read.
     #[error("X-ray session access is unavailable; check session storage status")]
     Unavailable,
     /// The engine could not admit another bounded live observation.

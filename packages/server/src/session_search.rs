@@ -2820,7 +2820,7 @@ pub async fn search_federated_with_routes(
 ///
 /// # Errors
 ///
-/// Returns an invalid-request error when request or plan policy validation fails; provider failures
+/// Returns an invalid-request error when the request is invalid; plan policy and provider failures
 /// remain in the terminal aggregate.
 pub async fn search_federated_with_policy_and_routes(
     state: &ServerState,

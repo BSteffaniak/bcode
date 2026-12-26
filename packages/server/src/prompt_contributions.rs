@@ -2,7 +2,8 @@
 //!
 //! The host asks every provider of `prompt-contribution/v1` for sections, in plugin-id
 //! order, telling it the session, agent profile, offered tools, working directory, who reads the
-//! replies and which managed harness (if any) runs the session. The audience comes only from the
+//! replies and which managed harness (if any) runs the session. A harness process opened for a
+//! parent session's tool call answers that parent agent. Otherwise the audience comes only from the
 //! session's canonical creation: a child the host created through delegation answers its parent
 //! agent; every other session, including ordinary children people open directly, answers a
 //! person. A

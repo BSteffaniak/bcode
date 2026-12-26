@@ -4096,7 +4096,7 @@ async fn apply_invariant_selector_result(
     }
 }
 
-/// Run the local Bcode server until interrupted.
+/// Run the local Bcode server until it is stopped or shuts down when idle.
 ///
 /// # Errors
 ///
@@ -4106,7 +4106,8 @@ pub async fn run(endpoint: IpcEndpoint) -> Result<(), ServerError> {
     run_with_static_bundled(endpoint, &[]).await
 }
 
-/// Run the local Bcode server with caller-provided static bundled plugins until interrupted.
+/// Run the local Bcode server with caller-provided static bundled plugins until it is stopped or
+/// shuts down when idle.
 ///
 /// # Errors
 ///
@@ -31243,8 +31244,8 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
     }
 
     /// Whether a prompt the agent policy asked for, on its own, is answered by the turn's
-    /// pre-approval of the call's exact tool. Only a definite `ask` qualifies: denials, uncertain
-    /// analyses, skill prompts and `always_ask` turns always reach a person.
+    /// pre-approval of the call's exact tool. Only a definite `ask` qualifies, never denials,
+    /// uncertain analyses, skill prompts or `always_ask` turns.
     fn pre_approves(self, tool_name: &str, policy_asked_definitely: bool) -> bool {
         policy_asked_definitely
             && self.permission_mode != bcode_session_models::TurnPermissionMode::AlwaysAsk

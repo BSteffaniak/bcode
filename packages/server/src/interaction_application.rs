@@ -234,7 +234,7 @@ impl<'a> InteractionApplicationHandle<'a> {
     /// Read a committed view, including terminal state, without requiring a live wait.
     ///
     /// # Errors
-    /// Rejects disabled compatibility, unauthorized consumers and incompatible checkpoints.
+    /// Rejects unsupported versions, unauthorized consumers and incompatible checkpoints.
     pub(crate) async fn durable_controller_view(
         &self,
         store: &impl crate::durable_interaction::DurableInteractionStore,
@@ -262,7 +262,7 @@ impl<'a> InteractionApplicationHandle<'a> {
     /// Restore, validate and commit semantic input before returning its exact receipt.
     ///
     /// # Errors
-    /// Rejects disabled compatibility, conflicting retries, stale revisions and lost ownership.
+    /// Rejects unsupported versions, conflicting retries, stale revisions and lost ownership.
     pub(crate) async fn durable_controller_input(
         &self,
         store: &impl crate::durable_interaction::DurableInteractionStore,
