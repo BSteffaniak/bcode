@@ -683,9 +683,10 @@ pub async fn send(session_id: SessionId, text: &str, json: bool) -> Result<(), C
 /// Returns whether there was something to stop.
 pub async fn cancel(session_id: SessionId, clear_queue: bool) -> Result<bool, CliError> {
     go_to_session(session_id).await?;
-    let (connection, _) = ManagedSessionClient::default_endpoint()
-        .attach_session_recent(session_id, 1)
-        .await?;
+    let (connection, _) = once_let_go(|| {
+        Box::pin(ManagedSessionClient::default_endpoint().attach_session_recent(session_id, 1))
+    })
+    .await?;
     let commands = connection.command_handle();
     if clear_queue {
         for input in commands.queued_input().await?.queued {
@@ -807,8 +808,32 @@ pub async fn attend(session_id: SessionId) -> Result<(), CliError> {
 
 type Attached = (ManagedSessionConnection, ManagedSessionCommandHandle);
 
+/// Do something with a session that the daemon may be letting go of. It does that when the last
+/// client leaves, and attaching fails until it is done, so that is tried again.
+async fn once_let_go<T, F>(mut attempt: impl FnMut() -> F) -> Result<T, bcode_client::ClientError>
+where
+    F: Future<Output = Result<T, bcode_client::ClientError>> + Send,
+{
+    let mut tries = 1;
+    loop {
+        match attempt().await {
+            Err(bcode_client::ClientError::Server { code, .. })
+                if code == "managed_session_storage_unavailable" && tries < TRIES =>
+            {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Attach to a session as a terminal does, so that the daemon keeps its agent supplied.
 async fn attach(session_id: SessionId) -> Result<Attached, bcode_client::ClientError> {
+    once_let_go(|| Box::pin(attach_now(session_id))).await
+}
+
+async fn attach_now(session_id: SessionId) -> Result<Attached, bcode_client::ClientError> {
     let (connection, _) = harness_client()
         .attach_session_recent(session_id, 1)
         .await?;
@@ -828,29 +853,14 @@ async fn watch(commands: &ManagedSessionCommandHandle) -> Result<(), bcode_clien
 
 /// Attach to a session and, when its agent was let go or ended with an earlier daemon, bring the
 /// agent back first.
-///
-/// The daemon lets the agent go when its last client leaves. While it does that, attaching fails
-/// for a moment, so it is tried again.
 async fn attach_or_resume(session_id: SessionId) -> Result<Attached, CliError> {
-    let mut tries = 1;
-    let attached = loop {
-        match attach(session_id).await {
-            Err(bcode_client::ClientError::Server { code, .. })
-                if code == "managed_session_storage_unavailable" && tries < TRIES =>
-            {
-                tries += 1;
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            attached => break attached,
-        }
-    };
-    match attached {
+    match attach(session_id).await {
         Err(bcode_client::ClientError::Server { code, .. })
             if code == "managed_session_stale_owner" =>
         {
-            let (connection, _) = harness_client()
-                .attach_session_recent(session_id, 1)
-                .await?;
+            let (connection, _) =
+                once_let_go(|| Box::pin(harness_client().attach_session_recent(session_id, 1)))
+                    .await?;
             let commands = connection.command_handle();
             let binding = commands.binding().await?;
             // A session that came from another computer may use a tool that is not set up here yet.
@@ -995,6 +1005,26 @@ async fn stay(session_id: SessionId, attached: Attached) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn what_fails_while_an_agent_is_let_go_is_tried_again_and_nothing_else() {
+        let refused = |code: &str| bcode_client::ClientError::Server {
+            code: code.to_owned(),
+            message: "refused".to_owned(),
+        };
+        let answers = std::sync::Mutex::new(vec![
+            Err(refused("managed_session_stale_owner")),
+            Ok("attached"),
+            Err(refused("managed_session_storage_unavailable")),
+        ]);
+        let attempt = || async { answers.lock().unwrap().pop().unwrap() };
+        assert_eq!(once_let_go(attempt).await.unwrap(), "attached");
+        assert!(matches!(
+            once_let_go(attempt).await,
+            Err(bcode_client::ClientError::Server { code, .. })
+                if code == "managed_session_stale_owner"
+        ));
+    }
 
     #[test]
     fn only_a_failure_of_the_first_turn_before_the_model_is_asked_is_told() {
