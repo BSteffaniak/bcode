@@ -311,7 +311,7 @@ impl NotificationPanel {
         let before = self.selected().map(|n| n.id);
         let outcome = {
             let component = self.component(theme, area);
-            modal::route(&component, area, &layout, event)
+            self.list.route(&component, area, &layout, event)
         };
         if let Some(id) = self.list.take_activated() {
             self.list.activate_id(&id);

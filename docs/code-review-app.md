@@ -722,7 +722,9 @@ work the same with or without one.
   it reopens, marked as that choice.
 * **The version picker** lists the current pull request's versions newest first (`v1`..`vN`,
   when, what kind of change, and which you looked at or reviewed). `f` sets *from*, `t` sets
-  *to* (now by default), `enter` compares; a click sets *from*, a `shift`-click *to*. A
+  *to* (now by default), `enter` compares. A click on a row compares that version with *to*, or
+  with the *from* you set before in the picker; a click in the marks left of a row sets *from*, a
+  `shift`-click *to*. A
   comparison that ends at an older version shows only what changed, read-only: its lines take no
   comment and nothing about it is recorded as looked at.
 * **What shows.** The rebase is taken out: a layer only rebased collapses to one line, files
@@ -783,7 +785,8 @@ work the same with or without one.
   `alt+[`/`alt+]` where the terminal reports them) step that file alone to the previous or next
   push that changed it (read-only), and past the newest back to the pull request's comparison.
   The file panel's row follows the version shown.
-* **The history matrix** (`shift+b`) compares in place too: `enter` the cursor's pull request
+* **The history matrix** (`shift+b`) compares in place too: `enter` (or a click on a layer, at the
+  push clicked) the cursor's pull request
   with its version before, `p` the pushes between the pin (`f`) and the cursor, `s` everything
   since the cursor's column, `a` the whole stack at this push (the menu marks it *the whole
   stack as it was*), `r` since you last looked, `i` only real changes.
@@ -1462,7 +1465,8 @@ appearance picker opens with `ctrl+t` (on home and in a review), from the comman
 ("Appearance: the review's palette and profile…") and from home's keyboard help. It lists a
 **Follow Bcode** row (with bcode's current palette and profile), the palettes and the profiles;
 its first line says which mode is active. The cursor previews the row it is on on the whole
-app at once, without saving anything; `f` jumps to Follow Bcode. `enter` applies: a palette or
+app at once, without saving anything; `f` jumps to Follow Bcode. A click previews a
+row, and a click on the previewed row applies it as `enter` does. `enter` applies: a palette or
 profile row saves the review's own choice, the Follow Bcode row removes it so the review
 follows bcode's again. `esc` restores what was presented. The appearance watcher keeps
 running meanwhile, but its results wait until the picker closes, and results read from the

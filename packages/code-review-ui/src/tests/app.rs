@@ -1279,6 +1279,70 @@ fn a_dismissed_stack_warning_stays_dismissed_unless_configured_to_remind() {
 }
 
 #[test]
+fn a_click_on_a_command_of_homes_palette_or_help_runs_it_as_enter_does() {
+    let fixture = fixture();
+    let backend = Arc::new(TestBackend::default());
+    let command = "New review";
+    let (mut scenario, _) = open(&fixture, &backend, Entry::Home, 140, 40);
+    scenario.key(":");
+    scenario.paste(command);
+    scenario.key("enter");
+    settled(&mut scenario);
+    assert_eq!(scenario.surface().route_name(), RouteName::NewReview);
+
+    // The help has no filter: its rows are as they were painted.
+    for (overlay, query) in [(":", command), ("?", "")] {
+        let (mut scenario, _) = open(&fixture, &backend, Entry::Home, 140, 40);
+        scenario.key(overlay);
+        scenario.paste(query);
+        let screen = settled(&mut scenario);
+        // The last one: the palette paints its query above its rows.
+        let (x, y) = (0..screen.height())
+            .rev()
+            .filter(|y| screen.row_text(*y).contains('│'))
+            .find_map(|y| Some((screen.column_of(y, command)?, y)))
+            .unwrap_or_else(|| panic!("no row to click:\n{}", screen.text()));
+        scenario.click(x, y);
+        let after = settled(&mut scenario);
+        assert_eq!(
+            scenario.surface().route_name(),
+            RouteName::NewReview,
+            "{overlay}\n{}\n{}",
+            screen.text(),
+            after.text()
+        );
+    }
+}
+
+#[test]
+fn a_click_on_the_highlighted_row_runs_it_too() {
+    let fixture = fixture();
+    let backend = Arc::new(TestBackend::default());
+    // The palette's one match, and the help's first row: `enter` would run them.
+    for (overlay, query) in [(":", "Rename"), ("?", "")] {
+        let (mut scenario, _) = open(&fixture, &backend, Entry::Home, 140, 40);
+        let before = settled(&mut scenario).text();
+        scenario.key(overlay);
+        scenario.paste(query);
+        let screen = settled(&mut scenario);
+        let bar = "▌";
+        let row = (0..screen.height())
+            .find(|y| screen.row_text(*y).contains(&format!("│ {bar}")))
+            .unwrap_or_else(|| panic!("no highlighted row:\n{}", screen.text()));
+        let x = screen.column_of(row, bar).expect("bar") + 4;
+        scenario.click(x, row);
+        settled(&mut scenario);
+        // It ran: the overlay is gone (another `enter` or click is not needed).
+        let after = settled(&mut scenario);
+        assert!(
+            !after.contains("enter run"),
+            "{overlay}\n{}\n{before}",
+            after.text()
+        );
+    }
+}
+
+#[test]
 fn a_pull_requests_address_opens_it_in_the_repository_it_names() {
     let fixture = fixture();
     let backend = Arc::new(TestBackend::default().with_provider(FakeProvider::new(fixture.root())));

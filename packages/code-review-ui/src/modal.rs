@@ -6,7 +6,7 @@
 use super::theme::ReviewTheme;
 use bmux_keyboard::KeyCode;
 use bmux_tui::component::{Component, Constraints, EventCx, LayoutCx, LayoutId, LayoutNode};
-use bmux_tui::event::{Event, EventOutcome};
+use bmux_tui::event::{Event, EventOutcome, MouseButton, MouseEventKind};
 use bmux_tui::geometry::{Rect, Size};
 use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::text::{Line, Span};
@@ -153,6 +153,18 @@ impl MenuPanel {
         }
     }
 
+    /// Route a pointer event to `component`, which holds this menu, through the layout painted
+    /// in `area` (see [`click_active`]).
+    pub fn route(
+        &self,
+        component: &dyn Component,
+        area: Rect,
+        layout: &LayoutNode,
+        event: &Event,
+    ) -> EventOutcome {
+        click_active(&self.menu, event, || route(component, area, layout, event))
+    }
+
     /// The item a pointer event activated, if any (cleared on read).
     pub fn take_activated(&mut self) -> Option<String> {
         match self.outcome.replace(MenuOutcome::Ignored) {
@@ -211,6 +223,31 @@ pub fn paint(
         );
     });
     layout
+}
+
+/// Give `menu` pointer `event` through `send`, so that a click on its active row counts.
+///
+/// A BMUX menu reports a click only where it changes the selection, and the active row is the
+/// selected one: the selection is put aside while the button goes up.
+pub fn click_active<T>(menu: &Cell<MenuState>, event: &Event, send: impl FnOnce() -> T) -> T {
+    let released = matches!(
+        event,
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+    );
+    if !released {
+        return send();
+    }
+    let mut state = menu.get();
+    let selected = state.list.selected();
+    state.list.set_selected(None);
+    menu.set(state);
+    let answer = send();
+    let mut state = menu.get();
+    if state.list.selected().is_none() {
+        state.list.set_selected(selected);
+        menu.set(state);
+    }
+    answer
 }
 
 /// Route `event` through `component` laid out as `layout` at `area`.

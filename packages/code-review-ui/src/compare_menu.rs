@@ -711,12 +711,17 @@ pub struct VersionPick {
     pub to: usize,
 }
 
+/// Marks before the version compared to, the one compared from, and the others; all of one width.
+const MARKS: [&str; 3] = ["to ▸   ", "from ▸ ", "       "];
+
 /// The version picker of one pull request: one row per version, newest first.
 #[derive(Debug)]
 pub struct VersionPicker {
     layer: LayerTimeline,
     looks: Vec<LayerLook>,
     from: Option<usize>,
+    /// Whether `from` was set here, and not only preselected.
+    from_set: bool,
     to: usize,
     now_ms: u64,
     picker: Picker,
@@ -755,6 +760,7 @@ impl VersionPicker {
         picker.set_footer("f from · t to · enter compare · esc close");
         let mut this = Self {
             from: from.filter(|from| *from < layer.versions.len()),
+            from_set: false,
             to: to.unwrap_or(newest).min(newest),
             layer,
             looks,
@@ -805,11 +811,11 @@ impl VersionPicker {
         for (index, version) in self.layer.versions.iter().enumerate().rev() {
             let available = version.kind != ChangeKind::Unavailable;
             let mark = if index == self.to {
-                "to ▸   "
+                MARKS[0]
             } else if Some(index) == self.from {
-                "from ▸ "
+                MARKS[1]
             } else {
-                "       "
+                MARKS[2]
             };
             let when = if index == newest {
                 "now".to_owned()
@@ -858,6 +864,7 @@ impl VersionPicker {
             KeyCode::Char('f') if plain => {
                 if let Some(focused) = focused {
                     self.from = (self.from != Some(focused)).then_some(focused);
+                    self.from_set = self.from.is_some();
                     self.rebuild(theme);
                 }
                 return MenuOutcome::Redraw;
@@ -881,32 +888,51 @@ impl VersionPicker {
 
     /// Compare: from the `from` picked (else the focused version) to `to`.
     fn apply(&self, focused: Option<usize>) -> MenuOutcome<VersionPick> {
-        let Some(from) = self.from.or(focused) else {
-            return MenuOutcome::Ignored;
-        };
-        if from == self.to {
+        self.from
+            .or(focused)
+            .map_or(MenuOutcome::Ignored, |from| Self::compare(from, self.to))
+    }
+
+    /// Compare versions `one` and `other`, the older one first.
+    fn compare(one: usize, other: usize) -> MenuOutcome<VersionPick> {
+        if one == other {
             return MenuOutcome::Ignored;
         }
         MenuOutcome::Chose(VersionPick {
-            from: from.min(self.to),
-            to: from.max(self.to),
+            from: one.min(other),
+            to: one.max(other),
         })
     }
 
-    /// Answer a pointer event: a click on a row sets `from`; with a modifier, `to`.
+    /// Answer a pointer event: a click on a row compares that version, with the `from` set here,
+    /// else with `to`. A click on the marks left of the version sets `from`, and one with a
+    /// modifier `to`.
     pub fn mouse(&mut self, event: &Event, theme: &ReviewTheme) -> MenuOutcome<VersionPick> {
         let modified = matches!(event, Event::Mouse(mouse)
             if mouse.modifiers.shift || mouse.modifiers.ctrl || mouse.modifiers.alt);
         match self.picker.mouse(event, theme) {
             PickerOutcome::Picked(id) => {
-                if let Ok(index) = id.parse::<usize>() {
-                    if modified {
-                        self.to = index;
-                    } else {
-                        self.from = Some(index);
-                    }
-                    self.rebuild(theme);
+                let Ok(index) = id.parse::<usize>() else {
+                    return MenuOutcome::Redraw;
+                };
+                let marks = bmux_tui::text_width::display_width(MARKS[2]);
+                let on_marks = matches!(event, Event::Mouse(mouse)
+                    if self.picker.text_column(mouse.position.x, theme)
+                        .is_none_or(|column| column < marks));
+                if modified {
+                    self.to = index;
+                } else if on_marks {
+                    self.from = Some(index);
+                    self.from_set = true;
+                } else {
+                    // A preselected `from` is what was compared before, not what is clicked now.
+                    let other = self.from.filter(|_| self.from_set).unwrap_or(self.to);
+                    return match Self::compare(index, other) {
+                        MenuOutcome::Ignored => MenuOutcome::Redraw,
+                        outcome => outcome,
+                    };
                 }
+                self.rebuild(theme);
                 MenuOutcome::Redraw
             }
             PickerOutcome::Cancel => MenuOutcome::Close,
@@ -1017,6 +1043,81 @@ mod tests {
             MenuOutcome::Chose(VersionPick { from: 0, to: 1 })
         );
         assert_eq!(picker.key(key(KeyCode::Escape), &theme), MenuOutcome::Close);
+    }
+
+    /// Paint `picker` and click the row of version `version`, on its marks or on its text.
+    fn click(
+        picker: &mut VersionPicker,
+        theme: &ReviewTheme,
+        version: &str,
+        on_marks: bool,
+    ) -> MenuOutcome<VersionPick> {
+        use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
+        use bmux_tui::geometry::Point;
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buffer = bmux_tui::buffer::Buffer::empty(area);
+        let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+        picker.paint(theme, area, &mut PaintCx::new(&mut frame));
+        let y = (0..area.height)
+            .find(|y| {
+                buffer
+                    .row_symbols(*y)
+                    .is_some_and(|row| row.contains(version))
+            })
+            .expect("the version's row");
+        let text = (0..area.width)
+            .find(|x| picker.picker.text_column(*x, theme) == Some(0))
+            .expect("the row's text");
+        let marks = u16::try_from(MARKS[2].len()).expect("width");
+        let position = Point::new(if on_marks { text } else { text + marks }, y);
+        let mut outcome = MenuOutcome::Ignored;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let event = Event::Mouse(MouseEvent {
+                kind,
+                position,
+                modifiers: bmux_tui::event::MouseModifiers::default(),
+            });
+            outcome = picker.mouse(&event, theme);
+        }
+        outcome
+    }
+
+    #[test]
+    fn a_click_on_a_version_compares_that_version() {
+        let theme = ReviewTheme::derive(None, IconStyle::Unicode);
+        // Compared v1 with now before, which is preselected.
+        let reopened = || VersionPicker::new(layer(), Vec::new(), Some(0), Some(3), 4_000, &theme);
+        assert_eq!(
+            click(&mut reopened(), &theme, "v2", false),
+            MenuOutcome::Chose(VersionPick { from: 1, to: 3 })
+        );
+        assert_eq!(
+            click(&mut reopened(), &theme, "v1", false),
+            MenuOutcome::Chose(VersionPick { from: 0, to: 3 })
+        );
+        // Nothing to compare: a version with itself.
+        assert_eq!(
+            click(&mut reopened(), &theme, "v4", false),
+            MenuOutcome::Redraw
+        );
+        // A `from` set here, on the marks or with `f`, is compared with the version clicked.
+        let mut picker = VersionPicker::new(layer(), Vec::new(), None, None, 4_000, &theme);
+        assert_eq!(click(&mut picker, &theme, "v1", true), MenuOutcome::Redraw);
+        assert_eq!(picker.picked(), (Some(0), 3));
+        assert_eq!(
+            click(&mut picker, &theme, "v2", false),
+            MenuOutcome::Chose(VersionPick { from: 0, to: 1 })
+        );
+        let mut picker = VersionPicker::new(layer(), Vec::new(), None, Some(1), 4_000, &theme);
+        picker.key(key(KeyCode::Char('f')), &theme);
+        assert_eq!(picker.picked(), (Some(1), 1));
+        assert_eq!(
+            click(&mut picker, &theme, "v4", false),
+            MenuOutcome::Chose(VersionPick { from: 1, to: 3 })
+        );
     }
 
     fn menu_state() -> MenuState {

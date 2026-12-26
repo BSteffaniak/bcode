@@ -271,7 +271,7 @@ impl ImportFlow {
         };
         let outcome = {
             let component = self.component(theme, area);
-            modal::route(&component, area, &layout, event)
+            self.menu.route(&component, area, &layout, event)
         };
         if let Some(id) = self.menu.take_activated()
             && self.step == ImportStep::Importers

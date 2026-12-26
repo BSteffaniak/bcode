@@ -961,24 +961,8 @@ impl Home {
             return self.notifications_outcome(outcome, host);
         }
         if let Some(overlay) = self.overlay.as_mut() {
-            return match overlay.key(stroke, theme) {
-                OverlayOutcome::Close => {
-                    self.overlay = None;
-                    HomeOutcome::Redraw
-                }
-                OverlayOutcome::Run(action) => {
-                    self.overlay = None;
-                    let action = action.strip_prefix("bcode.code_review.").unwrap_or(&action);
-                    let outcome = self.action(action, host, theme);
-                    if outcome == HomeOutcome::Ignored {
-                        HomeOutcome::Redraw
-                    } else {
-                        outcome
-                    }
-                }
-                OverlayOutcome::Redraw => HomeOutcome::Redraw,
-                OverlayOutcome::Ignored => HomeOutcome::Ignored,
-            };
+            let outcome = overlay.key(stroke, theme);
+            return self.overlay_outcome(outcome, host, theme);
         }
         let before = self.status.clone();
         let outcome = match self.focus {
@@ -992,6 +976,33 @@ impl Home {
             self.status = None;
         }
         outcome
+    }
+
+    /// Carry out what a key or a click in the palette or the help asked.
+    fn overlay_outcome(
+        &mut self,
+        outcome: OverlayOutcome,
+        host: &UiContext,
+        theme: &ReviewTheme,
+    ) -> HomeOutcome {
+        match outcome {
+            OverlayOutcome::Close => {
+                self.overlay = None;
+                HomeOutcome::Redraw
+            }
+            OverlayOutcome::Run(action) => {
+                self.overlay = None;
+                let action = action.strip_prefix("bcode.code_review.").unwrap_or(&action);
+                let outcome = self.action(action, host, theme);
+                if outcome == HomeOutcome::Ignored {
+                    HomeOutcome::Redraw
+                } else {
+                    outcome
+                }
+            }
+            OverlayOutcome::Redraw => HomeOutcome::Redraw,
+            OverlayOutcome::Ignored => HomeOutcome::Ignored,
+        }
     }
 
     fn table_key(
@@ -1406,36 +1417,34 @@ impl Home {
     }
 
     /// Route a pointer event through the regions painted last.
-    pub fn mouse(&mut self, event: &Event, theme: &ReviewTheme) -> HomeOutcome {
+    pub fn mouse(&mut self, event: &Event, host: &UiContext, theme: &ReviewTheme) -> HomeOutcome {
         let Event::Mouse(mouse) = event else {
             return HomeOutcome::Ignored;
         };
         if let Some(outcome) = self.toasts.panel_event(event, theme) {
-            return match outcome {
-                // Copying needs the host, which pointer events do not carry; `y` copies.
-                crate::notifications::PanelOutcome::Ignored => HomeOutcome::Ignored,
-                _ => HomeOutcome::Redraw,
-            };
+            return self.notifications_outcome(outcome, host);
         }
         if self.overlay.is_none() && self.toasts.mouse(event, theme) {
             return HomeOutcome::Redraw;
         }
         if let Some(overlay) = self.overlay.as_mut() {
-            return match overlay.mouse(event, theme) {
-                OverlayOutcome::Close => {
-                    self.overlay = None;
-                    HomeOutcome::Redraw
-                }
-                OverlayOutcome::Redraw | OverlayOutcome::Run(_) => HomeOutcome::Redraw,
-                OverlayOutcome::Ignored => HomeOutcome::Ignored,
-            };
+            let outcome = overlay.mouse(event, theme);
+            return self.overlay_outcome(outcome, host, theme);
         }
         let at = |rect: Option<Rect>| rect.filter(|rect| rect.contains(mouse.position));
         if let Some(area) = at(self.regions.suggestions) {
             let menu = Menu::new(&self.suggestion_items)
                 .policy(theme.menu_policy(MenuPolicy::interactive()))
                 .styles(theme.component.selectable_list_styles());
-            return match menu.handle_event(area, &mut self.suggestion_state, event) {
+            let state = Cell::new(self.suggestion_state);
+            let outcome = super::modal::click_active(&state, event, || {
+                let mut inner = state.get();
+                let outcome = menu.handle_event(area, &mut inner, event);
+                state.set(inner);
+                outcome
+            });
+            self.suggestion_state = state.get();
+            return match outcome {
                 MenuOutcome::Activated { index, .. } => self.start_suggestion(index),
                 MenuOutcome::Ignored => HomeOutcome::Ignored,
                 _ => HomeOutcome::Redraw,

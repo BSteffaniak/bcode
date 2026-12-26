@@ -275,6 +275,15 @@ impl Picker {
         ))
     }
 
+    /// The column `x` (in screen cells) of the rows' text as last painted, counted from the text's
+    /// first cell; `None` before the picker is painted and left of the text.
+    #[must_use]
+    pub fn text_column(&self, x: u16, theme: &ReviewTheme) -> Option<usize> {
+        // The rows start with the selection bar.
+        let text = self.menu_area()?.x + theme.selection_bar_width();
+        x.checked_sub(text).map(usize::from)
+    }
+
     /// Whether `point` (in screen cells) is on the panel as last painted; `None` before it is
     /// painted.
     #[must_use]

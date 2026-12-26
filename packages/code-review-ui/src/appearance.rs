@@ -270,7 +270,7 @@ impl AppearanceOverlay {
     }
 
     /// Route a pointer event through the painted layout; a click previews the row it lands
-    /// on.
+    /// on, and applies it as `enter` does when it is previewed already.
     pub fn mouse(
         &mut self,
         event: &Event,
@@ -282,12 +282,15 @@ impl AppearanceOverlay {
         };
         let outcome = {
             let component = self.component(theme, area);
-            modal::route(&component, area, &layout, event)
+            self.menu.route(&component, area, &layout, event)
         };
         if let Some(pointer) = self.pointer.take() {
             return self.contrast_pointer(pointer, control);
         }
         if let Some(row) = self.menu.take_activated().as_deref().and_then(row_index) {
+            if row == self.picker.cursor() {
+                return self.apply(control);
+            }
             return self.select(row, control, theme);
         }
         if outcome == EventOutcome::Ignored {

@@ -594,3 +594,36 @@ fn the_contrast_rows_drop_labels_when_narrow_and_go_when_short() {
     assert_ne!(appearance.fingerprint(), before);
     scenario.key("esc");
 }
+
+#[test]
+fn a_click_previews_a_palette_and_a_second_click_keeps_it_as_enter_does() {
+    let appearance = Appearance::new();
+    let mut scenario = home(&appearance);
+    scenario.key("ctrl+t");
+    preview(&mut scenario, &appearance, "dracula");
+    scenario.key("up");
+    assert_ne!(appearance.presented().as_deref(), Some("dracula"));
+    let screen = render(&mut scenario, &appearance);
+    let at = screen
+        .find("dracula")
+        .or_else(|| screen.find("Dracula"))
+        .unwrap_or_else(|| panic!("not painted:\n{}", screen.text()));
+    scenario.click(at.x, at.y);
+    assert_eq!(appearance.presented().as_deref(), Some("dracula"));
+    assert!(scenario.surface().appearance_picker().is_some());
+    assert_eq!(appearance.saved().app, None, "one click only previews");
+
+    let screen = render(&mut scenario, &appearance);
+    let at = screen
+        .find("dracula")
+        .or_else(|| screen.find("Dracula"))
+        .expect("still painted");
+    scenario.click(at.x, at.y);
+    assert!(scenario.surface().appearance_picker().is_none());
+    let saved = appearance.saved();
+    assert_eq!(
+        saved.app.as_ref().and_then(|app| app.theme.as_deref()),
+        Some("dracula")
+    );
+    assert_eq!(appearance.presented().as_deref(), Some("dracula"));
+}

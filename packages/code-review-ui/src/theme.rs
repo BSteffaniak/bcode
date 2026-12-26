@@ -802,6 +802,16 @@ impl ReviewTheme {
         policy
     }
 
+    /// Cells the selection bar takes before the text of every menu row (see
+    /// [`Self::menu_policy`]).
+    #[must_use]
+    pub fn selection_bar_width(&self) -> u16 {
+        u16::try_from(bmux_tui::text_width::display_width(
+            self.icons.selection_bar,
+        ))
+        .unwrap_or(u16::MAX)
+    }
+
     /// The selection bar of trees and lists.
     #[must_use]
     pub const fn tree_selection_bar(&self) -> TreeViewSelectionBar {

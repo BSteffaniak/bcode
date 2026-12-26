@@ -676,7 +676,11 @@ impl ReviewSurface {
                 self.version_outcome(outcome, number, host)
             }
             Some(Modal::GuideVersions(_)) => self.guide_versions_mouse(event),
-            Some(Modal::History(_)) | None => Action::None,
+            Some(Modal::History(panel)) => {
+                let outcome = panel.mouse(event);
+                self.history_outcome(outcome, host)
+            }
+            None => Action::None,
         }
     }
 

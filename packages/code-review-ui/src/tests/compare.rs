@@ -14,6 +14,7 @@ use bcode_code_review::document::{CompareView, FileKey, ReviewDocument};
 use bcode_code_review_models::{
     DeltaKind, FileSince, LayerLook, ListLayerLooksRequest, ListLayerLooksResponse, LookKind,
 };
+use bmux_tui::event::{MouseButton, MouseEventKind};
 use std::sync::Arc;
 
 fn document(scenario: &Scenario<ReviewApp>) -> &ReviewDocument {
@@ -2126,4 +2127,61 @@ fn picked(review: &crate::surface::ReviewSurface, number: u64) -> bool {
         .picks()
         .keys()
         .any(|pull| pull.number == number)
+}
+
+/// The row of the open panel titled `title` that holds `text`.
+fn panel_row(screen: &Screen, title: &str, text: &str) -> (u16, u16) {
+    let top = (0..screen.height())
+        .find(|y| screen.row_text(*y).contains(title))
+        .unwrap_or_else(|| panic!("no panel {title:?}:\n{}", screen.text()));
+    let left = screen.column_of(top, title).expect("title column");
+    (top + 1..screen.height())
+        .find_map(|y| {
+            let x = screen.column_of(y, text)?;
+            (x + 4 >= left).then_some((x, y))
+        })
+        .unwrap_or_else(|| panic!("no row {text:?}:\n{}", screen.text()))
+}
+
+#[test]
+fn a_click_on_a_layer_of_the_history_matrix_compares_it_as_enter_does() {
+    let (_fixture, _backend, _, mut scenario) = reopened_after_a_restack(TestBackend::default());
+    scenario.key("shift+b");
+    let screen = settled(&mut scenario);
+    let (_, y) = panel_row(&screen, "Stack history", "#101 Layer 101");
+    // The second column: after the push, which is compared with the first.
+    let x = screen
+        .column_of(y, "+")
+        .expect("the push that changed #101");
+    // A press that ends elsewhere picks nothing.
+    scenario.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    scenario.mouse(MouseEventKind::Up(MouseButton::Left), x, y + 1);
+    let screen = settled(&mut scenario);
+    assert!(screen.contains("Stack history"), "{}", screen.text());
+
+    scenario.click(x, y);
+    let screen = settled(&mut scenario);
+    assert!(!screen.contains("Stack history"), "{}", screen.text());
+    let review = scenario.surface().review().expect("review");
+    let picked: Vec<u64> = review
+        .comparing()
+        .picks()
+        .keys()
+        .map(|pull| pull.number)
+        .collect();
+    assert_eq!(picked, [101]);
+}
+
+#[test]
+fn a_click_on_a_version_compares_it_as_enter_does() {
+    let (_fixture, _backend, _, mut scenario) = reopened_after_a_restack(TestBackend::default());
+    let screen = run(&mut scenario, "Compare versions of this pull request");
+    let title = "Versions of #";
+    assert!(screen.contains(title), "{}", screen.text());
+    let (x, y) = panel_row(&screen, title, "v1");
+    scenario.click(x, y);
+    let screen = settled(&mut scenario);
+    assert!(!screen.contains(title), "{}", screen.text());
+    let review = scenario.surface().review().expect("review");
+    assert!(!review.comparing().picks().is_empty());
 }

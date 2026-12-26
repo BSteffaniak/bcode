@@ -17,19 +17,27 @@ use bcode_code_review_models::{
     ReviewStack, StackTimeline,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
-use bmux_tui::composition::TextBlock;
-use bmux_tui::geometry::{Rect, Size};
+use bmux_tui::component::LayoutId;
+use bmux_tui::composition::{Column, TextBlock};
+use bmux_tui::event::{Event, MouseButton, MouseEventKind};
+use bmux_tui::geometry::{Point, Rect, Size};
 use bmux_tui::paint::PaintCx;
 use bmux_tui::text::{Line, Span, Text};
 use bmux_tui_components::picker_frame::{PickerFrame, PickerFrameComponent, PickerFramePolicy};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FRAME_ID: &str = "review.history";
+const MATRIX_ID: &str = "review.history.matrix";
 
 /// Width of the layer column.
 const LABEL_WIDTH: usize = 34;
+/// Cells between the labels and the first push.
+const LABEL_GAP: usize = 2;
+/// Cells of one push: its glyph and a space.
+const COLUMN_WIDTH: usize = 2;
 
 /// The stack a history is about, and what this reviewer reviewed.
 #[derive(Debug, Clone)]
@@ -92,12 +100,6 @@ fn fit_cells(text: &str, cells: usize) -> String {
     let pad = cells.saturating_sub(display_width(&fitted));
     fitted.push_str(&" ".repeat(pad));
     fitted
-}
-
-/// `text` padded to at least `cells` terminal cells (never cut).
-fn pad_cells(text: &str, cells: usize) -> String {
-    let pad = cells.saturating_sub(bmux_tui::text_width::display_width(text));
-    format!("{text}{}", " ".repeat(pad))
 }
 
 fn failed(message: impl Into<String>) -> ProviderCallError {
@@ -253,6 +255,19 @@ pub struct HistoryPanel {
     note: Option<String>,
     /// Each layer's reviews (approvals and requests for changes), from its conversation.
     reviews: BTreeMap<u64, Vec<ReviewMark>>,
+    /// Where the matrix was last painted.
+    painted: Cell<Option<Rect>>,
+    /// The cell the pointer went down on.
+    pressed: Option<MatrixCell>,
+}
+
+/// A place in the matrix as painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MatrixCell {
+    /// The layer; `None` on the header.
+    layer: Option<usize>,
+    /// The push; `None` on the labels left of the pushes.
+    column: Option<usize>,
 }
 
 /// A review shown on the timeline: who, what, and on which head.
@@ -277,6 +292,74 @@ impl HistoryPanel {
             from: None,
             note: Some("Reading the stack's history…".to_owned()),
             reviews: BTreeMap::new(),
+            painted: Cell::new(None),
+            pressed: None,
+        }
+    }
+
+    /// The columns of `timeline` that fit in `width` cells after the labels, keeping the cursor in
+    /// view.
+    fn shown_columns(&self, timeline: &StackTimeline, width: usize) -> std::ops::Range<usize> {
+        let columns = timeline.pushes.len() + 1;
+        let fit = (width.saturating_sub(LABEL_WIDTH + LABEL_GAP) / COLUMN_WIDTH).max(1);
+        let first = (self.column + 1)
+            .saturating_sub(fit)
+            .min(columns.saturating_sub(fit));
+        first..(first + fit).min(columns)
+    }
+
+    /// What of the matrix is painted at `point`.
+    fn cell_at(&self, point: Point) -> Option<MatrixCell> {
+        let timeline = self.timeline.as_ref()?;
+        let area = self.painted.get().filter(|area| area.contains(point))?;
+        // The row above the header says what the selected push is.
+        let row = usize::from(point.y - area.y).checked_sub(1)?;
+        let layer = row.checked_sub(1);
+        if layer.is_some_and(|layer| layer >= timeline.layers.len()) {
+            return None;
+        }
+        let shown = self.shown_columns(timeline, usize::from(area.width));
+        let column = usize::from(point.x - area.x)
+            .checked_sub(LABEL_WIDTH + LABEL_GAP)
+            .map(|cells| shown.start + cells / COLUMN_WIDTH);
+        if column.is_some_and(|column| !shown.contains(&column)) {
+            return None;
+        }
+        Some(MatrixCell { layer, column })
+    }
+
+    /// Answer a pointer event: a click on a layer compares it as `enter` does, at the push it is
+    /// on; a click above a push moves the cursor there.
+    pub fn mouse(&mut self, event: &Event) -> HistoryOutcome {
+        let Event::Mouse(mouse) = event else {
+            return HistoryOutcome::Ignored;
+        };
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pressed = self.cell_at(mouse.position);
+                HistoryOutcome::Ignored
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let pressed = self.pressed.take();
+                let Some(cell) = self
+                    .cell_at(mouse.position)
+                    .filter(|cell| pressed == Some(*cell))
+                else {
+                    return HistoryOutcome::Ignored;
+                };
+                if let Some(column) = cell.column {
+                    self.column = column;
+                }
+                let Some(layer) = cell.layer else {
+                    return HistoryOutcome::Redraw;
+                };
+                self.layer = layer;
+                match self.key(KeyStroke::simple(KeyCode::Enter)) {
+                    HistoryOutcome::Ignored => HistoryOutcome::Redraw,
+                    outcome => outcome,
+                }
+            }
+            _ => HistoryOutcome::Ignored,
         }
     }
 
@@ -460,13 +543,8 @@ impl HistoryPanel {
             )])];
         };
         let now = crate::display_clock::wall_ms();
-        let columns = timeline.pushes.len() + 1;
-        // The columns that fit, keeping the cursor in view.
-        let fit = (width.saturating_sub(LABEL_WIDTH + 2) / 2).max(1);
-        let first = (self.column + 1)
-            .saturating_sub(fit)
-            .min(columns.saturating_sub(fit));
-        let shown = first..(first + fit).min(columns);
+        let shown = self.shown_columns(timeline, width);
+        let gap = " ".repeat(LABEL_GAP);
         let mut lines = Vec::new();
         // What the selected column is.
         let describe = |column: usize| -> String {
@@ -481,10 +559,11 @@ impl HistoryPanel {
                 history::push_summary(push)
             )
         };
-        let mut header = vec![Span::styled(
-            format!("{}  ", pad_cells(&describe(self.column), LABEL_WIDTH)),
-            theme.title,
-        )];
+        lines.push(
+            Line::from_spans(vec![Span::styled(describe(self.column), theme.title)])
+                .truncate(width),
+        );
+        let mut header = vec![Span::raw(" ".repeat(LABEL_WIDTH + LABEL_GAP))];
         for column in shown.clone() {
             let mark = if column == self.column {
                 "▼"
@@ -503,7 +582,7 @@ impl HistoryPanel {
             } else {
                 theme.text
             };
-            let mut spans = vec![Span::styled(format!("{label}  "), style)];
+            let mut spans = vec![Span::styled(format!("{label}{gap}"), style)];
             for column in shown.clone() {
                 let (glyph, reviewed) = Self::cell(timeline, layer, column);
                 let style = if index == self.layer && column == self.column {
@@ -544,6 +623,7 @@ impl HistoryPanel {
 
     /// Paint over `area`.
     pub fn paint(&self, theme: &ReviewTheme, area: Rect, cx: &mut PaintCx<'_, '_>) {
+        self.painted.set(None);
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -565,9 +645,26 @@ impl HistoryPanel {
             .styles(theme.component.picker_frame_styles())
             .chrome(theme.component.chrome);
         let width = usize::from(max.width.saturating_sub(4));
-        let body = TextBlock::new(Text::from_lines(self.lines(theme, width)));
+        let body = Column::new()
+            .id(MATRIX_ID)
+            .child(TextBlock::new(Text::from_lines(self.lines(theme, width))));
         let component = PickerFrameComponent::new(FRAME_ID, frame, body);
-        let _ = modal::paint(&component, theme, area, cx);
+        let layout = modal::paint(&component, theme, area, cx);
+        // In a narrower body the lines wrap, and rows are not layers: nothing to click then.
+        self.painted.set(
+            layout
+                .find_rect(&LayoutId::new(MATRIX_ID))
+                .filter(|matrix| usize::from(matrix.width) >= width)
+                .map(|matrix| {
+                    Rect::new(
+                        area.x.saturating_add(matrix.x),
+                        area.y.saturating_add(matrix.y),
+                        max.width.saturating_sub(4),
+                        matrix.height,
+                    )
+                    .intersection(area)
+                }),
+        );
     }
 }
 

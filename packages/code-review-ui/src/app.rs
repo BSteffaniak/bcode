@@ -1049,7 +1049,7 @@ impl ReviewApp {
                 let outcome = match event {
                     Event::Key(stroke) => home.key(*stroke, host, &theme),
                     Event::Paste(text) => home.paste(text, &theme),
-                    Event::Mouse(_) => home.mouse(event, &theme),
+                    Event::Mouse(_) => home.mouse(event, host, &theme),
                     Event::Resize(_) => HomeOutcome::Redraw,
                     Event::Focus(FocusEvent::Gained) => {
                         home.refresh();

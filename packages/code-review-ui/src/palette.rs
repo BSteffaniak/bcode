@@ -13,10 +13,11 @@
 //! The overlay keeps the layout it was painted with; pointer events are routed through exactly
 //! that layout.
 
+use super::modal;
 use super::theme::ReviewTheme;
 use bcode_keymap::KeymapAction;
 use bmux_keyboard::{KeyCode, KeyStroke};
-use bmux_tui::component::{Component, Constraints, EventCx, LayoutCx, LayoutId, LayoutNode};
+use bmux_tui::component::{Component, Constraints, LayoutCx, LayoutId, LayoutNode};
 use bmux_tui::event::Event;
 use bmux_tui::geometry::{Rect, Size};
 use bmux_tui::paint::{LocalRect, PaintCx};
@@ -504,9 +505,8 @@ impl Overlay {
         self.outcome.set(MenuOutcome::Ignored);
         let outcome = {
             let frame = self.frame(theme, area.size());
-            let mut cx = EventCx::new(&layout);
-            cx.with_transform(0, 0, i32::from(area.x), i64::from(area.y), area, |cx| {
-                frame.event(event, &layout, cx)
+            modal::click_active(&self.menu, event, || {
+                modal::route(&frame, area, &layout, event)
             })
         };
         match self.outcome.replace(MenuOutcome::Ignored) {

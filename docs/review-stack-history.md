@@ -325,7 +325,8 @@ from ▸ v3  2d ago   ana   commits added  +40 −12 · 3 files   ◆ you viewed
 ```
 
 * `j`/`k` move; `f` sets *from*, `t` sets *to* (`to` defaults to now); `enter` applies; `esc`
-  cancels. A click on the left gutter of a row sets *from*; a click with a modifier sets *to*.
+  cancels. A click on the left gutter of a row sets *from*; a click with a modifier sets *to*; a
+  click elsewhere on a row compares that version with *to*, or with a *from* set in the picker.
   Unavailable rows cannot be picked.
 * Marks show looks (◆ viewed, ✓/✕ forge verdicts, ○ opened only).
 * `g` toggles a range-diff of the two versions' commits as a read-only detail pane.
