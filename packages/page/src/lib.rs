@@ -247,8 +247,9 @@ pub fn page_ref(
     page_ref_with_libraries(page_id, version, title, policy, html, assets, Vec::new())
 }
 
-/// A [`PageRef`] of sanitized `html` with `assets` inlined and `libraries` referenced by path
-/// (renderers load them by digest). The inline bound applies to the HTML with its inlined
+/// A [`PageRef`] of sanitized `html` with `assets` inlined and `libraries` referenced by path.
+///
+/// Renderers load libraries by digest. The inline bound applies to the HTML with its inlined
 /// assets only. [`PageRef::library_artifact`] is left `None` for the caller to set.
 #[must_use]
 pub fn page_ref_with_libraries(

@@ -275,7 +275,7 @@ pub struct FindArguments {
     pub filter: Option<String>,
     /// Only pull requests whose number, title or branch contains this.
     pub query: Option<String>,
-    /// Stacks returned at most: 10 when `None`, clamped to `1..=`[`MAX_FOUND`].
+    /// Stacks returned at most: 10 when `None`, from 1 to [`MAX_FOUND`].
     pub limit: Option<usize>,
 }
 

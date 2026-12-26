@@ -101,9 +101,10 @@ pub fn service_error(code: &str, message: impl Into<String>) -> HostError {
     }
 }
 
-/// This process's model selection as a recipe a run can act with after this process exits;
-/// with `offer_on_terminal`, first offering to save an environment-variable credential (see
-/// [`LaunchSelection::ClientOnTerminal`] for what that runs and changes).
+/// This process's model selection as a recipe a run can act with after this process exits.
+///
+/// With `offer_on_terminal` it first offers to save an environment-variable credential; see
+/// [`LaunchSelection::ClientOnTerminal`] for what that runs and changes.
 ///
 /// # Errors
 ///

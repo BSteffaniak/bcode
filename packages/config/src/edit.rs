@@ -644,6 +644,7 @@ pub fn plan_model_selection(
 }
 
 /// Plan provider, model, and optional local account selection as one reviewed edit.
+///
 /// Context selection never modifies global model defaults or sibling contexts.
 /// Also removes the target's `model.profile` and, when `auth_profile` is given, its `auth_pool`.
 ///

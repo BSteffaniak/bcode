@@ -158,7 +158,9 @@ pub const fn older_page(sequence: u64) -> ProjectionWindowRequest {
 }
 
 /// Follow `session_id` until `sink` reports it is gone, `commands` closes or the first
-/// attachment fails. A closed `commands` is not noticed while a resynchronization is still
+/// attachment fails.
+///
+/// A closed `commands` is not noticed while a resynchronization is still
 /// reattaching. A command that arrives while the feed waits for a dormant daemon is discarded.
 pub async fn run_feed(
     client: BcodeClient,

@@ -9,6 +9,7 @@ use super::{
 };
 
 /// Publish a validated enrollment against its exact preparation snapshot.
+///
 /// Credentials must already have been saved successfully by the caller.
 /// `pool` replaces any pool of that name, and the provider is bound to `name` only if unbound.
 ///

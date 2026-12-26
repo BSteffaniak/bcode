@@ -150,9 +150,10 @@ impl Application {
     }
 }
 
-/// The variables among the process's whose names mark them as credentials (`*TOKEN*`,
-/// `*SECRET*`, `*PASSWORD*`, API and cloud keys, including model providers'), to withhold from
-/// Bcode and what it runs with [`AttachOptions::remove_env`].
+/// The variables among the process's whose names mark them as credentials.
+///
+/// These are `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, API and cloud keys, including model providers'.
+/// Withhold them from Bcode and what it runs with [`AttachOptions::remove_env`].
 #[must_use]
 pub fn credential_env() -> BTreeSet<String> {
     std::env::vars_os()

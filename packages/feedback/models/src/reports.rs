@@ -772,8 +772,9 @@ pub struct UnmergeFeedbackRequest {
     pub reason: Option<String>,
 }
 
-/// Detach an occurrence: its report goes back to the intake agent, and the filter stops
-/// matching that report's fingerprint and entities to the item. The occurrence that created
+/// Detach an occurrence, whose report goes back to the intake agent.
+///
+/// The filter stops matching that report's fingerprint and entities to the item. The occurrence that created
 /// the item cannot be detached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachOccurrenceRequest {

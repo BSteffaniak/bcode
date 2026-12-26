@@ -44,7 +44,9 @@ fn git(home: Option<&Path>, arguments: &[&str]) -> Result<(bool, String), Failur
     Ok((output.status.success(), text))
 }
 
-/// Point Git at the broker for GitHub. Credential helpers set before this are no longer asked about
+/// Point Git at the broker for GitHub.
+///
+/// Credential helpers set before this are no longer asked about
 /// GitHub. `device_file` and `program` are written as given, so pass absolute paths. `home`
 /// replaces the user's Git settings, for tests.
 ///

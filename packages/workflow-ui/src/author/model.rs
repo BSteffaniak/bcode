@@ -308,7 +308,9 @@ fn optional_millis(field: &'static str, value: &str) -> Result<Option<u64>, Edit
 }
 
 /// Apply edited field values (by field id) to step `key` and return its key, which may be
-/// new. Nothing changes unless every value is valid. A field absent from `values` stays as it
+/// new.
+///
+/// Nothing changes unless every value is valid. A field absent from `values` stays as it
 /// is, and ids that [`step_fields`] does not list for the step are ignored. A new key renames
 /// as [`rename_step`] does.
 ///

@@ -12,8 +12,9 @@ use bmux_tui_components::plane::Heading;
 pub const PANEL_SCOPE: &str = "atlas.panel";
 /// Scope active while the dock (a pending permission or question) has the keyboard.
 pub const DOCK_SCOPE: &str = "atlas.dock";
-/// Scope of plane navigation chords, checked before the composer's: only keys bound here
-/// leave the composer. An unmodified character still types into a non-empty composer, and a
+/// Scope of plane navigation chords, checked before the composer's.
+///
+/// Only keys bound here leave the composer. An unmodified character still types into a non-empty composer, and a
 /// focused dock keeps the key for [`Action::Parent`].
 pub const PLANE_SCOPE: &str = "atlas.plane";
 /// Prefix of every Atlas scope.

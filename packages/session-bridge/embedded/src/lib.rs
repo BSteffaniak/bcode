@@ -46,7 +46,9 @@ pub fn running() -> bool {
 }
 
 /// Stop the embedded Bcode, if this process hosts one, waiting up to `wait` for it to release
-/// its sessions and plugins. This is final: the embedded Bcode cannot be started again in this
+/// its sessions and plugins.
+///
+/// This is final: the embedded Bcode cannot be started again in this
 /// process. A later attach still succeeds, but requests that need the daemon fail unless one
 /// outside this process answers.
 ///

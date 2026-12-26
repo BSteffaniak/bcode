@@ -1202,6 +1202,7 @@ impl ResolvedModelFeatureCapabilities {
 pub const APPLICATION_TURN_ID_METADATA_KEY: &str = "application_turn_id";
 
 /// Versioned capability advertisement and explicit host acceptance of timing events.
+///
 /// Hosts must check provider capability metadata before setting this request metadata key.
 /// Both metadata values are `"true"`.
 pub const PROVIDER_ATTEMPT_TIMING_V1: &str = "bcode_provider_attempt_timing_v1";
