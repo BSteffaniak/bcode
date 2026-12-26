@@ -817,7 +817,8 @@ impl CodexSession {
         result.map(|_| ())
     }
 
-    /// Native model reported for this thread, if known.
+    /// Native model reported at open, or since requested through an accepted
+    /// [`Self::configure`], if known.
     #[must_use]
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
@@ -946,6 +947,9 @@ impl CodexSession {
 
     /// Bounded native turn evidence. Terminal outcome does not prove background quiescence.
     ///
+    /// Call [`Self::take_live`] after each page: once too much live text is waiting, native
+    /// events are no longer read and pages stay empty.
+    ///
     /// # Errors
     /// Returns malformed protocol, callback overflow, or invalid normalized observations. Also
     /// rejects a zero or oversized `limit`, and is uncertain while retention is not ready for
@@ -1011,7 +1015,7 @@ impl CodexSession {
             || self.display.live_near_capacity()
     }
 
-    /// Whether only transient live text is waiting.
+    /// Whether transient live text is waiting; durable evidence may be waiting too.
     #[must_use]
     pub fn live_pending(&self) -> bool {
         self.display.live_pending()
