@@ -3,8 +3,8 @@
 The hello crate implements BMUX's author trait (`impl Plugin`) and serves its
 own contract, `example-hello/v1`, from the providers generated out of
 [`bpdl/hello.bpdl`](bpdl/hello.bpdl). It also serves one tool (`tool/v2`), a
-visual adapter (`tui-visual-adapter/v1`), an authentication provider and two
-event subscriptions, so it shows every kind of thing a plugin declares.
+visual adapter (`tui-visual-adapter/v1`), an authentication provider, a TUI
+surface (`hello-probe`, in builds with `tui`) and two event subscriptions.
 
 `bcode_plugin_sdk::declared_plugin!` turns the type and its `bcode-plugin.toml`
 into the crate's `plugin_definition()`. Bundled hosts register that definition
@@ -19,16 +19,32 @@ python3 scripts/package-plugin.py \
   --component backend --build
 ```
 
+This plugin is not bundled into the `bcode` executable. Package and install its
+backend into a plugin root:
+
+```sh
+python3 scripts/stage-plugin.py examples/hello-plugin target/hello-plugins
+```
+
+Installing a changed build into the same root leaves two backends, which
+discovery refuses, so remove the root first.
+
+Enable it in your Bcode configuration:
+
+```toml
+[plugins]
+enabled = ["example.hello"]
+```
+
 Call an operation with the JSON object of its parameters:
 
 ```sh
-bcode plugin invoke example.hello example-hello/v1 echo '{"message": "hello"}'
+bcode plugin invoke --root target/hello-plugins example.hello example-hello/v1 echo '{"message": "hello"}'
 ```
 
 See [Dynamic plugin packaging](../../docs/dynamic-plugin-packaging.md) for:
 
 - component features;
-- installation (`scripts/install-bundled-plugins.sh`, `--install-root`);
 - the test fixtures that package this crate for dynamic coverage.
 
 Native loading is trusted, not a sandbox. Installation publishes immutable
