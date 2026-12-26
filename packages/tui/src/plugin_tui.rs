@@ -579,6 +579,10 @@ impl PluginTuiPresentation {
     ///
     /// # Errors
     /// Returns missing-runtime, deployment, activation, compatibility or adapter admission errors.
+    ///
+    /// # Panics
+    /// Panics if called from within an asynchronous execution context instead of a blocking
+    /// thread.
     pub fn with_selected_frontend_deployments(
         runtime: PluginRuntimeHost,
         visual_adapter_config: bcode_config::TuiVisualAdapterConfig,
@@ -1603,7 +1607,8 @@ impl PluginTuiPresentation {
         }
     }
 
-    /// Return compatible routes in configured order whose native implementations are available.
+    /// Return compatible routes in configured order that a frontend registry supports or whose
+    /// plugin provides the visual adapter service.
     #[must_use]
     pub fn visual_routes(
         &self,
@@ -1630,7 +1635,7 @@ impl PluginTuiPresentation {
             .collect()
     }
 
-    /// Return the first configured route with an available native implementation.
+    /// Return the first of [`Self::visual_routes`].
     #[must_use]
     pub fn visual_route(
         &self,
@@ -1852,7 +1857,7 @@ impl PluginTuiPresentation {
         }
     }
 
-    /// Return whether the host can route one visual to a native TUI adapter.
+    /// Return whether the host can route one visual to a TUI adapter, native or service-backed.
     #[must_use]
     pub fn accepts_visual(
         &self,
@@ -2377,7 +2382,12 @@ fn load_presentation_fallback(
 ///
 /// # Errors
 ///
-/// Returns plugin loading errors from discovery, loading, activation, or frontend admission.
+/// Returns plugin loading errors from discovery, loading, activation, or frontend admission,
+/// including when no Tokio runtime is available.
+///
+/// # Panics
+///
+/// Panics if called from within an asynchronous execution context instead of a blocking thread.
 pub fn load_default_presentation_with_static_bundled(
     selection: &bcode_plugin::PluginSelection,
     visual_adapter_config: bcode_config::TuiVisualAdapterConfig,

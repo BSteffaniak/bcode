@@ -24,13 +24,15 @@ pub struct ParsedSessionSearchInput {
 /// Parse optional validated textual controls while retaining ordinary text as the query.
 ///
 /// Supported controls are `mode:`, `deep:`, `content:`, `cwd:`, `after:`, `before:`,
-/// `provider:`, `model:`, `agent:`, `tool:`, `status:`, `field:`, and `sort:`.
-/// Repeating a set-valued control adds another value.
+/// `provider:`, `model:`, `agent:`, `tool:`, `status:` (or `tool-status:`), `field:`, and
+/// `sort:`. Repeating a set-valued control adds another value. Other `name:value` words stay
+/// part of the query.
 ///
 /// # Errors
 ///
-/// Returns a concise error for unknown values, invalid timestamps, or a query containing only
-/// controls. Portable request validation remains authoritative after parsing.
+/// Returns a concise error for a word ending in its first `:`, unknown control values, invalid
+/// timestamps, a query containing only controls, or a request that fails portable request or
+/// plan-policy validation.
 pub fn parse_search_input(
     input: &str,
     mut controls: SessionSearchControls,

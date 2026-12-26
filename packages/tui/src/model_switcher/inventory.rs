@@ -202,7 +202,8 @@ impl Entry {
         (id != self.title()).then_some(id)
     }
 
-    /// The single most useful fact for comparing rows: price, context size, or billing.
+    /// The single most useful fact for comparing rows: input price or context size. Rows that
+    /// need connecting or setup say what choosing them does instead.
     #[must_use]
     pub fn summary(&self) -> Option<String> {
         match &self.access {

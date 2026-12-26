@@ -38,7 +38,7 @@ pub struct QuickOnboardingInput {
     pub recovery: Option<String>,
 }
 
-/// Explicit startup action, returned after restoring the terminal.
+/// Explicit startup action, returned after the screen's input reader has stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickOnboardingOutcome {
     /// Use the candidate at this index.

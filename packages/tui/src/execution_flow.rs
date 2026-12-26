@@ -109,7 +109,9 @@ pub fn managed_started_session(
     Ok(session_id)
 }
 
-/// Configure a native installation without starting a conversation.
+/// Run the setup choices: native installations, other agents' credentials, or provider setup.
+/// Does nothing when `no_discovery` is set. Signing in to a native tool starts a session to
+/// carry the login.
 /// # Errors
 /// Returns setup, configuration, authentication or terminal errors.
 pub async fn run_native_setup_in_shell(

@@ -543,7 +543,8 @@ pub fn terminal_colors() -> bmux_tui_runtime::TerminalColorsHandle {
     COLORS.clone()
 }
 
-/// BMUX color depth for a configured policy; `auto` follows terminal detection.
+/// BMUX color depth for a configured policy; `auto` honors detected monochrome and
+/// otherwise uses truecolor.
 #[must_use]
 pub fn terminal_color_depth(
     configured: bcode_config::TuiColorDepth,

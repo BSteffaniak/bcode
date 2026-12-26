@@ -118,7 +118,7 @@ impl TerminalShell {
     /// Borrow a fresh screen presenter without leaving the alternate screen.
     ///
     /// # Errors
-    /// Returns terminal dimension or writer errors.
+    /// Returns terminal dimension or writer errors, or refuses after an earlier screen failure.
     pub fn terminal(&mut self) -> Result<Terminal<&mut Stdout>, TuiError> {
         admit_screen(self.handoff_blocked, self.screen_error.is_some())?;
         let area = crate::terminal_area()?;
@@ -136,7 +136,7 @@ impl TerminalShell {
         self.handoff_blocked = true;
     }
 
-    /// Whether the user requested exit during the most recent initialization wait.
+    /// Whether the most recent initialization wait saw an exit request or a screen failure.
     ///
     /// Callers retain/reconcile its actual result before honoring this request.
     #[must_use]
@@ -159,7 +159,7 @@ impl TerminalShell {
     /// Run chat in this terminal lifetime.
     ///
     /// # Errors
-    /// Returns client, configuration, or terminal errors.
+    /// Returns client, configuration, plugin, or terminal errors.
     #[allow(clippy::future_not_send)]
     pub async fn run_chat(
         &mut self,
@@ -486,6 +486,8 @@ impl TerminalShell {
     /// Call only after the root runtime and its input reader have stopped, and
     /// after consent for the interface resolved from selected instance metadata.
     /// This does not infer readiness from child exit, retry login, or change custody.
+    /// Returns whether the login process exited successfully, and the re-inspected flow
+    /// snapshot; only the snapshot describes readiness.
     /// # Errors
     /// Returns terminal ownership, sealed auth admission or native handoff failures.
     #[cfg(unix)]
@@ -609,6 +611,7 @@ impl TerminalShell {
     /// # Errors
     /// Returns operation errors. Input/presentation failures request a stop while the operation
     /// drains; on success the actual result remains available to the caller for reconciliation.
+    /// Fails without running the operation when no screen can be borrowed (see [`Self::terminal`]).
     pub async fn wait<T>(
         &mut self,
         label: &str,
@@ -676,7 +679,7 @@ impl TerminalShell {
     /// Restore the terminal after the entire journey.
     ///
     /// # Errors
-    /// Returns terminal restoration errors.
+    /// Returns terminal restoration errors, and any screen failure retained from [`Self::wait`].
     pub fn finish(mut self) -> Result<(), TuiError> {
         let result = self.screen_error.take().map_or(Ok(()), Err);
         self.presentation_cache.take();

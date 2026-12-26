@@ -50,7 +50,8 @@ pub fn supported() -> bool {
 /// Select from a bounded auth catalog without entering the alternate screen.
 ///
 /// # Errors
-/// Returns terminal, input, or output errors. The BMUX guard restores terminal state.
+/// Returns `InvalidInput` for empty labels, or terminal, input, and output errors.
+/// The BMUX guard restores terminal state.
 pub fn choose(
     title: &str,
     labels: &[String],

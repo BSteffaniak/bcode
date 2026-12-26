@@ -48,7 +48,7 @@ pub enum OnboardingInputAction {
     Previous,
     /// Persist/currently select the focused section.
     Select,
-    /// Toggle/select a draft provider for the focused provider section.
+    /// Toggle the `openai-compatible` draft provider.
     ToggleProvider,
     /// Toggle/select a draft auth profile/subscription.
     ToggleAuthProfile,
@@ -60,7 +60,7 @@ pub enum OnboardingInputAction {
     ReviewSessionImport,
     /// Mark plugins reviewed.
     ReviewPlugins,
-    /// Apply generated setup plan and reconcile actual state.
+    /// Request confirmation to apply the generated setup plan.
     ApplyPlan,
     /// Confirm a pending modal/confirmation action.
     Confirm,
@@ -68,9 +68,9 @@ pub enum OnboardingInputAction {
     CancelConfirmation,
     /// Mark the focused setup section complete.
     Complete,
-    /// Mark the focused optional setup section skipped.
+    /// Mark the focused setup section skipped.
     Skip,
-    /// Mark first-run onboarding complete from the launch section.
+    /// Request launch; first-run completion is not recorded by this action.
     Launch,
     /// Quit/close onboarding.
     Quit,
@@ -81,17 +81,17 @@ pub enum OnboardingInputAction {
 pub enum OnboardingActionOutcome {
     /// Focus moved to another section.
     FocusChanged(SetupSectionId),
-    /// Focus was persisted/selected.
+    /// Focus was persisted, a draft choice for the section was saved, or the plan was applied.
     Selected(SetupSectionId),
     /// Focused section was marked complete.
     Completed(SetupSectionId),
     /// Focused section was skipped.
     Skipped(SetupSectionId),
-    /// First-run onboarding completed and launch is allowed.
+    /// Launch was requested; effective setup still has to be checked.
     LaunchReady,
     /// Onboarding should close.
     Quit,
-    /// No state changed.
+    /// No section outcome; the pending confirmation or status message may still have changed.
     Ignored,
 }
 
@@ -341,11 +341,11 @@ impl OnboardingShell {
         Ok(())
     }
 
-    /// Mark first-run onboarding complete when launch is selected.
+    /// Set the status message for a launch request. First-run completion is not recorded.
     ///
     /// # Errors
     ///
-    /// Returns an error when onboarding completion cannot be persisted.
+    /// Currently never returns an error.
     pub fn launch_from_onboarding(
         &mut self,
         _store: &SettingsStore,
@@ -359,7 +359,8 @@ impl OnboardingShell {
     ///
     /// # Errors
     ///
-    /// Returns an error when selecting the focused section cannot be persisted.
+    /// Returns an error when the action's section state or draft choice cannot be read or
+    /// persisted, or when applying the confirmed setup plan fails.
     pub fn handle_action(
         &mut self,
         action: OnboardingInputAction,

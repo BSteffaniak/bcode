@@ -22,8 +22,9 @@
 //! * every selectable theme also gets one swatch row per variant with the
 //!   resolved colors of its core roles.
 //!
-//! Each render is exactly [`GALLERY_WIDTH`] × [`GALLERY_HEIGHT`] cells, with
-//! trailing blank cells trimmed per row.
+//! Each render is laid out in [`GALLERY_WIDTH`] × [`GALLERY_HEIGHT`] cells.
+//! Trailing blank cells and rows are not printed, and a sample that reaches the
+//! last row is marked as clipped.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

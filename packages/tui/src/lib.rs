@@ -508,12 +508,12 @@ fn bundled_interaction_adapter(
     bcode_bundled_plugins::interaction_adapter(producer_id, schema, schema_version, platform_id)
 }
 
-/// Run the main terminal UI and open a plugin-owned surface on startup.
+/// Open a plugin-owned surface full screen on startup, without first running the main UI.
 ///
 /// # Errors
 ///
-/// Returns I/O or plugin service errors, or an error when the surface does not
-/// yet have a full-screen startup flow.
+/// Returns I/O or plugin service errors, including a missing or relative `repo_path` and a
+/// surface kind that no plugin, or more than one, declares.
 #[allow(clippy::future_not_send)]
 pub async fn run_plugin_surface(
     surface_kind: String,
@@ -605,6 +605,10 @@ impl TuiLaunchOptions {
 ///
 /// Returns I/O errors from terminal setup, event polling, drawing, or Bcode
 /// client operations.
+///
+/// # Panics
+///
+/// Panics if a different build identity was already installed in this process.
 #[allow(clippy::future_not_send)]
 pub async fn run(
     session_id: Option<SessionId>,
@@ -626,6 +630,10 @@ pub async fn run(
 ///
 /// Returns I/O errors from terminal setup, event polling, drawing, or Bcode
 /// client/plugin operations.
+///
+/// # Panics
+///
+/// Panics if a different build identity was already installed in this process.
 #[allow(clippy::future_not_send)]
 pub async fn run_with_static_bundled(
     session_id: Option<SessionId>,
@@ -647,6 +655,10 @@ pub async fn run_with_static_bundled(
 ///
 /// Returns I/O errors from terminal setup, event polling, drawing, or Bcode client/plugin
 /// operations.
+///
+/// # Panics
+///
+/// Panics if a different build identity was already installed in this process.
 #[allow(clippy::future_not_send)]
 pub async fn run_with_static_bundled_and_options(
     session_id: Option<SessionId>,

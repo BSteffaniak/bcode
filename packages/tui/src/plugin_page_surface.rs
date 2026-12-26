@@ -7,9 +7,9 @@
 //! renderer-neutral fallback. While it mounts one:
 //!
 //! * **Painting.** The page is laid out with the host's page engine at the region's width
-//!   (when the width or the page changes, outside painting), painted with `bmux_html_view`,
-//!   and scrolled by the host's logical row slices. Painting, clicks and focus come from the
-//!   same retained snapshot.
+//!   (when the width or the page changes, or the view leaves the laid-out rows), painted with
+//!   `bmux_html_view`, and scrolled by the host's logical row slices. Painting, clicks and
+//!   focus come from the same retained snapshot.
 //! * **Input.** `esc` and keys the page has no use for reach the surface (so it can close);
 //!   `tab` / `shift+tab` move the page focus; other keys, clicks and paste go to the page.
 //! * **Time.** A page with a pending timer or animation frame is ticked when the host polls

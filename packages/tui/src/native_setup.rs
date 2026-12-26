@@ -12,9 +12,10 @@ use bcode_harness_models::{HarnessInstanceSelection, HarnessNativeSetup as Nativ
 /// Result of one setup journey.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSetupOutcome {
-    /// Nothing changed.
+    /// Nothing for the caller to act on. A native installation may still have been saved if
+    /// the user closed the screen offered right after saving it.
     Unchanged,
-    /// Configuration changed; re-read execution choices.
+    /// Configuration may have changed; re-read execution choices.
     Refresh,
     /// The user approved another agent's credentials; the caller chooses a model for them.
     ExternalApproved(bcode_provider_auth_models::external::ExternalAuthCandidate),

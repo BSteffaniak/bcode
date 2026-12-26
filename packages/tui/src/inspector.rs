@@ -27,8 +27,8 @@ pub const INSPECTOR_HIT_ID: &str = "transcript-inspector";
 pub const INSPECTOR_SCROLL_ROWS: i64 = 3;
 /// Interactive defaults waiting to be persisted, at most.
 const MAX_PENDING_DEFAULTS: usize = 32;
-/// Bytes of one rendered fact or property value, at most; longer values end
-/// with an ellipsis. Values are bounded for work, never measured for layout.
+/// Bytes kept of one rendered fact or property value, at most; longer values are cut
+/// and gain an ellipsis. Values are bounded for work, never measured for layout.
 const MAX_VALUE_BYTES: usize = 256;
 /// Fact and property rows in one report, at most each.
 const MAX_REPORT_ROWS: usize = 256;
@@ -167,8 +167,8 @@ pub fn fact_rows(facts: &UnitFacts) -> Vec<(String, String)> {
     rows
 }
 
-/// Display text of a JSON value: strings unquoted, others compact JSON, at
-/// most [`MAX_VALUE_BYTES`] bytes (cut on a character boundary).
+/// Display text of a JSON value: strings unquoted, others compact JSON, bounded
+/// by [`bounded_text`].
 #[must_use]
 pub fn value_text(value: &serde_json::Value) -> String {
     let text = match value {
@@ -179,7 +179,8 @@ pub fn value_text(value: &serde_json::Value) -> String {
 }
 
 /// `text` cut to at most [`MAX_VALUE_BYTES`] bytes on a character boundary,
-/// ending with an ellipsis when cut. Bounds work, never measures layout.
+/// followed by an ellipsis (beyond that bound) when cut. Bounds work, never
+/// measures layout.
 #[must_use]
 pub fn bounded_text(mut text: String) -> String {
     if text.len() <= MAX_VALUE_BYTES {

@@ -105,7 +105,8 @@ impl SessionSearchCompletion {
 pub struct SessionSearchNavigationTarget {
     /// Canonical session containing the hydrated event.
     pub session_id: bcode_session_models::SessionId,
-    /// Exact canonical event sequence used as the surrounding-window anchor.
+    /// Canonical event sequence used as the surrounding-window anchor; for a milestone hit,
+    /// the anchor sequence of the milestone's source.
     pub sequence: u64,
 }
 
@@ -199,6 +200,7 @@ impl SessionSearchEffect {
     ///
     /// The prior task is aborted locally. Provider deadlines and cancellation remain enforced by
     /// the application/plugin boundary; stale completions are also rejected by generation.
+    /// Returns the new generation. A failed request sends no completion.
     pub fn replace(
         &mut self,
         client: bcode_client::BcodeClient,
