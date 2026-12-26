@@ -267,7 +267,8 @@ impl FeedbackStore {
     /// item, and the pair is recorded as known-distinct.
     ///
     /// # Errors
-    /// * [`FeedbackStoreError::Forbidden`] for the occurrence that created the item.
+    /// * [`FeedbackStoreError::Forbidden`] for an occurrence that created the item or an item
+    ///   merged into it.
     /// * [`FeedbackStoreError::NotFound`] when the item or attached occurrence is missing.
     /// * [`FeedbackStoreError::Invalid`] for a malformed reason or an invalid policy.
     /// * A database error.

@@ -320,6 +320,9 @@ impl FeedbackStore {
 
     /// How reports were settled, and what deduplication cost.
     ///
+    /// [`FeedbackStats::policy_problems`] is always empty, since the store does not read the
+    /// configuration.
+    ///
     /// # Errors
     /// A database error.
     pub fn stats(&self) -> Result<FeedbackStats, FeedbackStoreError> {
