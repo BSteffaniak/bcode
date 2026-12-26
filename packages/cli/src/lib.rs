@@ -190,6 +190,10 @@ pub enum CliError {
     SessionRepairUsage(String),
     #[error("invalid arguments: {0}")]
     InvalidArguments(String),
+    /// The agent of a harness session did not get a message, or perhaps did not. Says why, and
+    /// what to do.
+    #[error("{0}")]
+    MessageNotTaken(String),
     #[error("turn was rejected: {0:?}")]
     TurnRejected(bcode_session_models::TurnRejectionReason),
     #[error("turn was cancelled before start")]
@@ -297,7 +301,8 @@ impl CliError {
             | Self::InteractionControllerNotApplied
             | Self::InteractionResolutionNotApplied
             | Self::SessionCompressionIncomplete
-            | Self::SessionFilesNotImported(_) => 1,
+            | Self::SessionFilesNotImported(_)
+            | Self::MessageNotTaken(_) => 1,
             #[cfg(feature = "web-renderer")]
             Self::HyperChadRender(_) => 1,
         }

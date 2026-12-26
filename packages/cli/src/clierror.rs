@@ -78,6 +78,11 @@ impl CliDiagnosticError {
                     "Session storage operation failed; inspect session health through supported maintenance diagnostics before retrying.",
                 )
             }
+            CliError::MessageNotTaken(_) => Self::diagnostic(
+                "message_not_taken",
+                "delivery",
+                "The agent did not take the message, or it is not certain that it did; look at the session before sending it again.",
+            ),
             CliError::InvalidArguments(_)
             | CliError::InvalidSessionHistoryRange
             | CliError::NewSessionWithCommand => Self::diagnostic(

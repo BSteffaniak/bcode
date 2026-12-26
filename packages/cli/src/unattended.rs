@@ -11,8 +11,9 @@
 use crate::{BcodeClient, CliError, PromptInput};
 use bcode_client::{ManagedSessionClient, ManagedSessionCommandHandle, ManagedSessionConnection};
 use bcode_harness_models::{
-    HARNESS_SCHEMA_VERSION, HarnessDeliveryState, HarnessInstance, HarnessModelsResponseKind,
-    HarnessOpenRequest, HarnessRequest, HarnessRequestKind, HarnessServiceResponseKind,
+    HARNESS_SCHEMA_VERSION, HarnessDeliveryState, HarnessFailure, HarnessInstance,
+    HarnessModelsResponseKind, HarnessOpenRequest, HarnessRequest, HarnessRequestKind,
+    HarnessServiceResponseKind,
 };
 use bcode_model::execution::{ExecutionModel, ExecutionModelSelection, ExecutionRoute};
 use bcode_plugin_sdk::managed_session::{
@@ -99,6 +100,52 @@ pub struct StartOptions {
 
 fn failed(message: impl Into<String>) -> CliError {
     CliError::InvalidArguments(message.into())
+}
+
+/// Why the agent did not get a message, which is no mistake in the arguments.
+fn not_taken(reason: impl Into<String>) -> CliError {
+    CliError::MessageNotTaken(reason.into())
+}
+
+/// What `failure` means for a message to the agent of `session_id`, and what to do about it.
+fn why_not_taken(session_id: SessionId, failure: HarnessFailure) -> String {
+    let id = session_id;
+    let (reason, advice) = match failure {
+        HarnessFailure::Conflict => (
+            "it is still at work or waits for an answer",
+            format!(
+                "`bcode session activity {id}` shows what it does. Send the message again when \
+                 that is done, or end it with `bcode cancel {id}`"
+            ),
+        ),
+        HarnessFailure::Unavailable => (
+            "its tool cannot be reached now",
+            format!("Send the message again later. `bcode tui {id}` shows the session"),
+        ),
+        HarnessFailure::StaleGeneration => (
+            "it was started anew meanwhile",
+            "Send the message again".to_owned(),
+        ),
+        HarnessFailure::Authentication => (
+            "its tool is not signed in",
+            "Sign in, then send the message again".to_owned(),
+        ),
+        HarnessFailure::Policy => (
+            "the settings of Bcode or of its tool do not allow it",
+            "Change them, or start another session".to_owned(),
+        ),
+        HarnessFailure::Unsupported | HarnessFailure::InvalidRequest => (
+            "its tool cannot take a message like this",
+            "Change the message, or start another session".to_owned(),
+        ),
+        HarnessFailure::Uncertain => {
+            return format!(
+                "it is not certain that the agent got the message. Look at the session with \
+                 `bcode tui {id}` before sending it again"
+            );
+        }
+    };
+    format!("the agent did not take the message, because {reason}. {advice}")
 }
 
 /// As [`failed`], when the same may work later.
@@ -275,7 +322,7 @@ async fn start_session(options: StartOptions) -> Result<SessionId, NotGiven> {
 /// Says which session is there although its message did not arrive, or perhaps did not.
 fn without_the_message(session_id: SessionId, NotGiven { error, perhaps }: &NotGiven) -> NotGiven {
     NotGiven {
-        error: failed(if *perhaps {
+        error: not_taken(if *perhaps {
             format!(
                 "it is not certain that the agent of session {session_id} got the message. Look \
                  at the session before giving it again: {error}"
@@ -497,9 +544,7 @@ async fn open(
                 Some(bcode_harness_models::HarnessSessionTarget::Confirmed { session })
             }
             HarnessServiceResponseKind::Failure {
-                response:
-                    response @ (bcode_harness_models::HarnessFailure::Unavailable
-                    | bcode_harness_models::HarnessFailure::Uncertain),
+                response: response @ (HarnessFailure::Unavailable | HarnessFailure::Uncertain),
             } => {
                 return Err(no_answer(format!(
                     "the harness did not start ({response:?})"
@@ -700,12 +745,12 @@ async fn hand_over(session_id: SessionId, directory: &Path, text: &str) -> Resul
             .await;
     }
     let uncertain = |reason: String| NotGiven {
-        error: failed(reason),
+        error: not_taken(reason),
         perhaps: true,
     };
     match serde_json::from_str(&answer) {
         Ok(Delivery::Delivered { queued }) => Ok(queued),
-        Ok(Delivery::Failed(reason)) => Err(failed(reason).into()),
+        Ok(Delivery::Failed(reason)) => Err(not_taken(reason).into()),
         Ok(Delivery::Uncertain(reason)) => Err(uncertain(reason)),
         Err(_) => Err(uncertain(format!(
             "it is not certain that the message arrived. Look at session {session_id} before sending it again"
@@ -838,11 +883,11 @@ async fn deliver(session_id: SessionId, text: String) -> Result<(bool, Attached)
         ExternalHarnessResponseKind::Receipt(receipt) => match receipt.state {
             HarnessDeliveryState::Accepted => true,
             HarnessDeliveryState::Rejected => {
-                return Err(failed("the agent refused the message").into());
+                return Err(not_taken("the agent refused the message").into());
             }
             HarnessDeliveryState::Uncertain => {
                 return Err(NotGiven {
-                    error: failed("it is not certain that the message arrived"),
+                    error: not_taken(why_not_taken(session_id, HarnessFailure::Uncertain)),
                     perhaps: true,
                 });
             }
@@ -850,13 +895,13 @@ async fn deliver(session_id: SessionId, text: String) -> Result<(bool, Attached)
         },
         ExternalHarnessResponseKind::Failure(failure) => {
             return Err(NotGiven {
-                error: failed(format!("the agent did not take it ({failure:?})")),
-                perhaps: failure == bcode_harness_models::HarnessFailure::Uncertain,
+                error: not_taken(why_not_taken(session_id, failure)),
+                perhaps: failure == HarnessFailure::Uncertain,
             });
         }
         _ => {
             return Err(NotGiven {
-                error: failed("the agent gave no answer to the message"),
+                error: not_taken("the agent gave no answer to the message"),
                 perhaps: true,
             });
         }
@@ -1036,6 +1081,23 @@ mod tests {
         let slow = patiently(PATIENCE, || std::future::ready(Err::<(), _>(slow()))).await;
         assert!(may_work_later(&slow.expect_err("too slow")));
         assert!(begun.elapsed() <= PATIENCE);
+    }
+
+    #[test]
+    fn a_message_that_was_not_taken_comes_with_a_reason_and_advice() {
+        let id = SessionId::new();
+        let busy = not_taken(why_not_taken(id, HarnessFailure::Conflict)).to_string();
+        assert!(
+            busy.starts_with("the agent did not take the message, because it is still at work"),
+            "{busy}"
+        );
+        for command in ["bcode session activity", "bcode cancel"] {
+            assert!(busy.contains(&format!("`{command} {id}`")), "{busy}");
+        }
+        // Whoever is told to send it again must not give the agent the same work twice.
+        let uncertain = why_not_taken(id, HarnessFailure::Uncertain);
+        assert!(uncertain.contains("not certain"), "{uncertain}");
+        assert!(uncertain.contains("before sending it again"), "{uncertain}");
     }
 
     #[test]
