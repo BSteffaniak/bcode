@@ -60,23 +60,38 @@ impl Bucket {
         &self.address
     }
 
-    /// Whether the key can write, read and delete files.
+    /// Whether the key can write, read and delete files, and tell which ones are missing.
     pub fn check(&self) -> Result<(), String> {
         let name = "bcode-check";
         self.write(name, name)?;
-        let read = self.read(name)?;
+        let read = self.read(name);
         self.delete(&[name.to_owned()])?;
-        (read.as_deref() == Some(name))
-            .then_some(())
-            .ok_or_else(|| "the bucket did not return what was written to it".to_owned())
+        if read?.as_deref() != Some(name) {
+            return Err("the bucket did not return what was written to it".to_owned());
+        }
+        // Without the right to list the bucket, Amazon refuses to say that a file is missing.
+        match self.read(name) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err("the bucket still has a file that was deleted from it".to_owned()),
+            Err(error) => Err(format!(
+                "the key cannot tell which files are missing. On Amazon S3 it needs to list the \
+                 bucket (s3:ListBucket): {error}"
+            )),
+        }
     }
 
     pub fn read(&self, name: &str) -> Result<Option<String>, String> {
         let link = self.link("GET", name, SHORT)?;
-        match self.request(&format!("url = \"{link}\"\n"))? {
-            (200, text) => Ok(Some(text)),
-            (404, _) => Ok(None),
-            (status, text) => Err(self.refused(status, &text)),
+        let answer = self.request(&format!("url = \"{link}\"\n"))?;
+        match answer.status {
+            200 if !is_whole(&answer.headers, answer.body.len()) => {
+                Err(format!("{} sent only a part of {name}", self.address))
+            }
+            200 => String::from_utf8(answer.body)
+                .map(Some)
+                .map_err(|_| format!("{name} in {} is damaged", self.address)),
+            404 => Ok(None),
+            status => Err(self.refused(status, &answer.text())),
         }
     }
 
@@ -86,9 +101,10 @@ impl Bucket {
         file.write_all(content.as_bytes())
             .map_err(|error| error.to_string())?;
         let path = file.path().display().to_string().replace('\\', "/");
-        match self.request(&format!("url = \"{link}\"\nupload-file = \"{path}\"\n"))? {
-            (200..=299, _) => Ok(()),
-            (status, text) => Err(self.refused(status, &text)),
+        let answer = self.request(&format!("url = \"{link}\"\nupload-file = \"{path}\"\n"))?;
+        match answer.status {
+            200..=299 => Ok(()),
+            status => Err(self.refused(status, &answer.text())),
         }
     }
 
@@ -104,7 +120,8 @@ impl Bucket {
                 let link = self.link("DELETE", name, SHORT)?;
                 let _ = write!(requests, "url = \"{link}\"\nrequest = \"DELETE\"\n");
             }
-            let (last, text) = self.request(&requests)?;
+            let answer = self.request(&requests)?;
+            let (last, text) = (answer.status, answer.text());
             let statuses = text.lines().filter_map(|line| line.parse().ok());
             for status in statuses.chain([last]) {
                 if !matches!(status, 200..=299 | 404) {
@@ -128,10 +145,13 @@ impl Bucket {
     }
 
     /// Run `curl`, giving it links where other programs cannot see them.
-    fn request(&self, settings: &str) -> Result<(u16, String), String> {
+    /// An answer that arrived only in part is an error, unless it is a refusal anyway.
+    fn request(&self, settings: &str) -> Result<Answer, String> {
+        let headers = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
         let mut child = Command::new("curl")
             .args(["-q", "-sS", "--connect-timeout", "20", "--max-time", "120"])
-            .args(["-w", "\n%{http_code}", "-K", "-"])
+            .args(["-w", "\n%{http_code}", "-K", "-", "-D"])
+            .arg(headers.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -145,16 +165,32 @@ impl Bucket {
         let output = child
             .wait_with_output()
             .map_err(|error| error.to_string())?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let (text, status) = text.rsplit_once('\n').unwrap_or(("", &text));
-        match status.trim().parse() {
-            Ok(status) if status != 0 => Ok((status, text.to_owned())),
-            _ => Err(format!(
-                "{} did not answer: {}",
-                self.address,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
+        let mut body = output.stdout;
+        // The status is on a line of its own after the body.
+        let end = body.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+        let status = String::from_utf8_lossy(&body.split_off(end))
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let refused = status >= 400 && status != 404;
+        if output.status.success() && status != 0 || refused {
+            let headers = std::fs::read(headers.path()).map_err(|error| error.to_string())?;
+            return Ok(Answer {
+                status,
+                headers: String::from_utf8_lossy(&headers).into_owned(),
+                body,
+            });
         }
+        let problem = if status == 0 {
+            "did not answer"
+        } else {
+            "did not finish its answer"
+        };
+        Err(format!(
+            "{} {problem}: {}",
+            self.address,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
     }
 
     /// An address that allows one method on one file until it expires.
@@ -217,6 +253,39 @@ impl Bucket {
     }
 }
 
+/// What a service answered. The headers are those of the first request.
+struct Answer {
+    status: u16,
+    headers: String,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Whether a body of this length is all that the headers announce. One whose end cannot be told
+/// from a broken connection is not.
+fn is_whole(headers: &str, length: usize) -> bool {
+    let mut announced = None;
+    let mut has_end = false;
+    for line in headers.lines() {
+        if line.starts_with("HTTP/") {
+            // Those before it were a proxy's. From version 2 on, every answer marks its end.
+            announced = None;
+            has_end = !line.starts_with("HTTP/1");
+        } else if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                announced = value.trim().parse().ok();
+            }
+            has_end |= name.eq_ignore_ascii_case("transfer-encoding");
+        }
+    }
+    announced.map_or(has_end, |announced: usize| announced == length)
+}
+
 /// The host, with its port, of an address that can be used.
 fn host(address: &str) -> Option<&str> {
     let rest = address
@@ -232,7 +301,10 @@ fn host(address: &str) -> Option<&str> {
 }
 
 fn usual_region(host: &str) -> String {
-    let labels: Vec<_> = host.split('.').collect();
+    let labels: Vec<_> = host
+        .split('.')
+        .filter(|label| *label != "dualstack")
+        .collect();
     let named = labels
         .iter()
         .position(|label| *label == "s3")
@@ -356,6 +428,11 @@ mod tests {
                 "eu-west-1",
             ),
             (
+                "https://box.s3.dualstack.eu-west-1.amazonaws.com",
+                "https://box.s3.dualstack.eu-west-1.amazonaws.com/x?",
+                "eu-west-1",
+            ),
+            (
                 "http://localhost:9000/box",
                 "http://localhost:9000/box/x?",
                 "us-east-1",
@@ -379,6 +456,92 @@ mod tests {
         ] {
             assert!(bucket(address).is_err(), "{address}");
         }
+    }
+
+    /// A service on this computer that gives each request to `answer`, one connection at a time.
+    fn serve(mut answer: impl FnMut(&str) -> String + Send + 'static) -> Bucket {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let mut connection = connection.expect("connection");
+                let mut request = Vec::new();
+                let mut part = [0; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("Content-Length: "))
+                            .map_or(0, |length| length.parse().expect("length"));
+                        if body.len() >= length {
+                            break;
+                        }
+                    }
+                    let count = connection.read(&mut part).expect("request");
+                    request.extend_from_slice(&part[..count]);
+                }
+                let answer = answer(&String::from_utf8_lossy(&request));
+                connection.write_all(answer.as_bytes()).expect("answer");
+                // The connection is cut here, whatever the answer announced.
+            }
+        });
+        bucket(&format!("http://{address}/box")).expect("bucket")
+    }
+
+    #[test]
+    fn a_transfer_that_breaks_is_no_file() {
+        let read = |answer: &'static str| serve(move |_| answer.to_owned()).read("state");
+        let whole = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nall\nof 1";
+        assert_eq!(read(whole), Ok(Some("all\nof 1".to_owned())));
+        let parts = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nall\r\n0\r\n\r\n";
+        assert_eq!(read(parts), Ok(Some("all".to_owned())));
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(read(missing), Ok(None));
+        for cut in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nthe first pa",
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nall\r\n",
+            // Nothing tells whether this is all.
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nperhaps all",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\nno",
+            "",
+        ] {
+            assert!(read(cut).is_err(), "{cut}");
+        }
+        let refused = "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n<Code>Denied</Code>";
+        assert!(read(refused).expect_err("refused").ends_with("403 Denied"));
+    }
+
+    #[test]
+    fn a_key_has_to_tell_which_files_are_missing() {
+        let keeps = |missing: &'static str| {
+            let mut file: Option<String> = None;
+            serve(move |request| {
+                let (head, body) = request.split_once("\r\n\r\n").expect("request");
+                let (status, body) = match head.split(' ').next() {
+                    Some("PUT") => {
+                        file = Some(body.to_owned());
+                        ("200 OK", String::new())
+                    }
+                    Some("DELETE") => {
+                        file = None;
+                        ("200 OK", String::new())
+                    }
+                    _ => file
+                        .clone()
+                        .map_or_else(|| (missing, String::new()), |file| ("200 OK", file)),
+                };
+                format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+        };
+        assert_eq!(keeps("404 Not Found").check(), Ok(()));
+        let error = keeps("403 Forbidden").check().expect_err("cannot list");
+        assert!(error.contains("s3:ListBucket"), "{error}");
     }
 
     #[test]

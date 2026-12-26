@@ -12,8 +12,8 @@ bcode s3-store logout      # forgets the bucket and its key here; the files stay
 
 `login` asks for an access key and tries it. It also asks for the address when you leave it out. The key needs to read, write and delete objects in this
 bucket, on Amazon S3 also to list it (`s3:ListBucket`), and nothing else. Without that permission,
-Amazon S3 answers 403 instead of 404 for a file that is not there yet: `login` succeeds, but
-`bcode machine prepare` cannot pack. Without a terminal, name the address, and give the key's ID and its secret as two lines of standard
+Amazon S3 answers 403 instead of 404 for a file that is not there yet, so `login` refuses the key.
+Without a terminal, name the address, and give the key's ID and its secret as two lines of standard
 input. `--region` is needed only where the address does not show it and it is not `us-east-1`. R2 needs none.
 
 * **Keep the bucket private.** What is packed may hold your code. Machines never get the key, only
