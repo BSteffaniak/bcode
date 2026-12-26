@@ -51,7 +51,8 @@ unsafe extern "C" {
     /// # Safety
     ///
     /// `handle` must be a live handle from [`TessBaseAPICreate`]. `datapath` and
-    /// `language` must each be null or a NUL-terminated string.
+    /// `language` must each be null or a NUL-terminated string. Result iterators
+    /// obtained from `handle` earlier must not be used afterwards.
     pub fn TessBaseAPIInit2(
         handle: *mut c_void,
         datapath: *const c_char,
@@ -65,7 +66,10 @@ unsafe extern "C" {
     /// # Safety
     ///
     /// * `handle` must be a live handle from [`TessBaseAPICreate`].
-    /// * `data` must be readable for `data_size` bytes.
+    /// * `data` must be readable for `data_size` bytes. When that is 0, `data` is
+    ///   instead a datapath, and must be null or a NUL-terminated string.
+    /// * Result iterators obtained from `handle` earlier must not be used
+    ///   afterwards.
     /// * `language` must be null or a NUL-terminated string.
     /// * `configs` must hold `configs_size` NUL-terminated strings, and may be
     ///   null when that is 0.
@@ -91,7 +95,8 @@ unsafe extern "C" {
     ///
     /// `handle` must be a live handle from [`TessBaseAPICreate`]. `imagedata`
     /// must be readable for `height` rows of `bytes_per_line` bytes, and the
-    /// dimensions must describe that layout.
+    /// dimensions must describe that layout. Result iterators obtained from
+    /// `handle` must not be used afterwards.
     pub fn TessBaseAPISetImage(
         handle: *mut c_void,
         imagedata: *const u8,
@@ -154,10 +159,14 @@ unsafe extern "C" {
     /// # Safety
     ///
     /// `handle` must be a live handle from [`TessBaseAPICreate`], and `pix` a
-    /// live Leptonica image.
+    /// live Leptonica image. Result iterators obtained from `handle` must not be
+    /// used afterwards.
     pub fn TessBaseAPISetImage2(handle: *mut c_void, pix: *mut Pix);
 
-    /// Sets the source resolution in pixels per inch.
+    /// Sets the source resolution of the current image in pixels per inch.
+    ///
+    /// Does nothing before an image is set, and setting another image replaces
+    /// the value.
     ///
     /// # Safety
     ///
@@ -165,6 +174,9 @@ unsafe extern "C" {
     pub fn TessBaseAPISetSourceResolution(handle: *mut c_void, ppi: c_int);
 
     /// Restricts recognition to a rectangle of the current image.
+    ///
+    /// Does nothing before an image is set, and setting another image removes
+    /// the restriction.
     ///
     /// # Safety
     ///
@@ -406,7 +418,8 @@ unsafe extern "C" {
     /// point to a live image.
     pub fn pixBackgroundNormSimple(pixs: *mut Pix, pixim: *mut Pix, pixg: *mut Pix) -> *mut Pix;
 
-    /// Adaptive local contrast normalization. Returns null on failure.
+    /// Adaptive local contrast normalization of an 8 bpp image without a
+    /// colormap. Returns `pixd` on failure, so null unless working in place.
     ///
     /// # Safety
     ///
@@ -422,7 +435,8 @@ unsafe extern "C" {
         smoothy: c_int,
     ) -> *mut Pix;
 
-    /// Sauvola local binarization over `nx` x `ny` tiles. Returns 0 on success.
+    /// Sauvola local binarization of an 8 bpp image without a colormap, over
+    /// `nx` x `ny` tiles. Returns 0 on success.
     ///
     /// # Safety
     ///
@@ -439,6 +453,7 @@ unsafe extern "C" {
     ) -> c_int;
 
     /// Finds the skew angle and returns a deskewed copy (or a clone when no skew is found).
+    /// Returns null on failure.
     ///
     /// # Safety
     ///
