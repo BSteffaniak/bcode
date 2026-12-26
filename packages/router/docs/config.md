@@ -1,8 +1,8 @@
 # brouter config schema
 
-`brouter` uses one TOML file. Nix modules generate this same TOML; non-Nix deployments can write it directly.
+`brouter` uses one TOML file.
 
-An unknown key is an error. So are unknown names of objectives, intents, presets, and of capabilities in rules and selectors, and numbers that make no sense, such as a negative budget. Settings without effect and references to unknown models or providers are warnings. `brouter validate` and `brouter serve` report the same.
+An unknown key is an error. So are unknown names of objectives, intents, presets, and of capabilities in rules and selectors, and numbers that make no sense, such as a negative budget. So is a model whose `provider` is unknown. Settings without effect and other references to unknown models or providers are warnings. `brouter validate` and `brouter serve` report the same.
 
 The file is the one named by `--config` or else by `$BROUTER_CONFIG`; if a file named in one of these ways does not exist, that is an error. Otherwise brouter reads `$XDG_CONFIG_HOME/brouter/brouter.toml` (or `~/.config/brouter/brouter.toml`) or, if there is none, `./brouter.toml`.
 
@@ -25,6 +25,8 @@ The file is the one named by `--config` or else by `$BROUTER_CONFIG`; if a file 
 - `max_session_estimated_cost` optional float; per-session budget using `x-brouter-session` or `metadata.session_id`. The attempts of the judge count.
 - `metadata` live metadata/cache policy
 - `dynamic_policy` generic account/quota policy thresholds
+- `debug_headers` boolean, default `false`; has no effect yet
+- `classifier` optional table with `provider` and `model`, which are both required in it; has no effect yet, as no classifier is called
 - `aliases` map of alias model IDs to configured model IDs
 - `groups` map of group names to model ID arrays; clients can request `group:<name>`. An unknown group gets status 400.
 
@@ -49,7 +51,7 @@ Generic account/resource policy applied to introspected resource pools:
 - `critical_remaining_ratio` float, default `0.05`
 - `low_remaining_penalty` float, default `30.0`
 - `exclude_when_exhausted` boolean, default `true`
-- `disable_attributes_when_low` map, for example `{ latency_class = "priority" }`
+- `disable_attributes_when_low` map of attribute names to the values that are not used while a pool is low, default `{ latency_class = "priority", reasoning_effort = "high" }`. A name that is not set keeps its default.
 
 A provider whose account is disabled is always excluded. Pools count until they expire.
 
@@ -76,6 +78,16 @@ An LLM that decides between the best candidates; see the [README](../README.md#l
 - `safety_margin_ratio` float, default `0.15`; added to the estimated input plus output context requirement
 - `preserve_session_context_floor` boolean, default `true`; keeps later requests in a session from falling back below the highest context requirement seen in that server process
 - `allow_context_downgrade` boolean, default `false`; when true, session high-water context does not block smaller models if the current request fits
+
+## `[router.context_reporting]`
+
+- `mode` string, default `"headers"`; `"headers"` adds the `x-brouter-context-*` and `x-brouter-session*` headers to responses and `"compat"` leaves them out. `"envelope"` and `"rewrite_usage"` are reserved and work like `"headers"`.
+
+## `[router.streaming]`
+
+- `context_usage_observer` boolean, default `true`; read the token usage in streamed responses. A stream that reports none gets a chunk with an estimate before its `[DONE]`.
+- `request_usage` boolean, default `true`; has no effect yet. To not ask an OpenAI-compatible provider for usage, add `stream_options` to its `controls.omit_request_fields`.
+- `usage_buffer_limit_bytes` integer, default `65536`; longest line of a stream that is read for usage. Longer ones are passed on unread.
 
 ## `[router.profiles.<name>]`
 
@@ -213,7 +225,7 @@ Built-in profiles available without config: `balanced`, `cheap`, `fast`, `strong
 - `controls.omit_request_fields` removes request fields before sending. For `anthropic` and `openai-codex` it also accepts requests that would otherwise get status 400 because the provider has no equivalent, such as `stop` for `openai-codex`; see the [provider README](../provider/README.md#translation).
 - Legacy top-level `virtual_variants`, `attribute_mappings`, and `omit_request_fields` remain supported and are merged with `controls`.
 
-Provider introspection is generic: adapters translate provider API responses into provider-neutral catalog/account snapshots. Current adapters fetch OpenAI-compatible `/models` metadata, including OpenRouter-style `context_length`, `pricing`, and `supported_parameters` when present, OpenRouter-compatible `/auth/key` credit/account data, and Anthropic `/models` as a partial catalog. Discovered catalog models become routeable automatically. Missing fields continue through the generic resolver to user overrides and the fallback catalog.
+Provider introspection is generic: adapters translate provider API responses into provider-neutral catalog/account snapshots. Current adapters fetch OpenAI-compatible `/models` metadata, including OpenRouter-style `context_length`, `pricing`, and `supported_parameters` when present, OpenRouter-compatible `/auth/key` credit/account data, and Anthropic `/models` as a partial catalog. Discovered catalog models become routeable automatically if the provider reports their context window. For a model that is also in `[models]`, fields that the provider does not report come from the other sources, such as metadata overrides and the fallback catalog. A model that is only discovered has just what the provider reports: its capabilities are `chat` and, if the provider lists the parameters for them, `tools` and `json`, and a missing price is unknown and counts as 0 in cost estimates. Configure the model to add what is missing.
 
 ```toml
 [providers.openrouter.introspection]
@@ -275,8 +287,8 @@ brouter auth openai-codex login --profile openai-max --headless
 - `provider` provider ID
 - `model` upstream model name
 - `context_window` optional integer, at least `1`; user-provided context metadata. A size that the provider reports takes precedence. If neither is known, brouter tries user metadata overrides and then the built-in fallback catalog.
-- `input_cost_per_million` optional float; `0` means free. Each price is taken from the first source that has it: this setting, the live provider data, the fallback catalog. A price that no source has is shown as unknown and left out of cost estimates. Earlier versions preferred the live price and took `0` as unset; remove a `0` that was only a placeholder, or cost limits do not apply to the model. `brouter serve` and `brouter doctor` warn about a `0` that replaces a price.
-- `output_cost_per_million` optional float
+- `input_cost_per_million` optional float; `0` means free. Each price is taken from the first source that has it: [metadata overrides](#modelsidmetadata_overrides) with `mode = "force"`, this setting, the live provider data, metadata overrides with `mode = "fallback"`, the fallback catalog. A price that no source has is shown as unknown and left out of cost estimates. Earlier versions preferred the live price and took `0` as unset; remove a `0` that was only a placeholder, or cost limits do not apply to the model. `brouter serve` and `brouter doctor` warn about a `0` that replaces a price.
+- `output_cost_per_million` optional float; like `input_cost_per_million`, but resolved on its own
 - `quality` optional integer 0-255
 - `capabilities` array: `chat`, `code`, `json`, `tools`, `vision`, `local`, `reasoning`, `embeddings`. If set, this replaces what the provider reports.
 - `attributes` optional map of arbitrary routing dimensions, for example `latency_class = "priority"`

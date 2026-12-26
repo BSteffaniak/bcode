@@ -30,7 +30,7 @@ pub enum MetadataSource {
 
 /// User override behavior for configured model metadata.
 ///
-/// An output price override is ignored unless the input price is overridden too.
+/// Each value is resolved on its own, so one price can be overridden without the other.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataOverrideMode {
@@ -132,10 +132,11 @@ pub struct CatalogModelMetadata {
     /// routeable model of its own.
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
-    /// Price per million input tokens. Routing treats `None` as zero.
+    /// Price per million input tokens. `None` is an unknown price, which counts as zero in
+    /// cost estimates; see [`ResolvedModelMetadata::has_known_price`].
     pub input_cost_per_million: Option<f64>,
-    /// Price per million output tokens. Routing treats `None` as zero, and
-    /// ignores this price for configured models if the input price is `None`.
+    /// Price per million output tokens, resolved apart from the input price. `None` has the
+    /// same meaning as there.
     pub output_cost_per_million: Option<f64>,
     /// Capability names; unrecognized names are ignored during routing setup.
     pub capabilities: Vec<String>,

@@ -44,7 +44,7 @@ low_remaining_ratio = 0.25
 critical_remaining_ratio = 0.05
 low_remaining_penalty = 30.0
 exclude_when_exhausted = true
-# disable_attributes_when_low = { latency_class = "priority" }
+# disable_attributes_when_low = { latency_class = "priority", reasoning_effort = "high" }
 
 [router.context]
 # Protect conversations from silently falling back to a smaller context window.
@@ -127,7 +127,7 @@ include_judge_prompt = false
 
 # Logs default to ~/.local/state/bcode/router/brouter.log. Override with
 # BROUTER_LOG_FILE=/path/to/log, BROUTER_LOG_FILE=off, RUST_LOG=debug, and/or
-# BROUTER_LOG_FORMAT=json.
+# BROUTER_LOG_FORMAT=json. RUST_LOG=trace also logs prompts.
 
 [providers.ollama]
 kind = "open-ai-compatible"
@@ -234,7 +234,8 @@ display_badges = ["priority"]
 # max_output_tokens = 128000
 
 # OpenRouter — aggregates many model providers. Create credentials with:
-#   brouter auth openrouter login --profile openrouter [--api-key sk-orv-...]
+#   brouter auth openrouter login --profile openrouter \
+#     --vault ~/.local/state/brouter/auth/openrouter_vault [--api-key sk-orv-...]
 # [providers.openrouter]
 # kind = "open-ai-compatible"
 # base_url = "https://openrouter.ai/api/v1"
@@ -264,7 +265,8 @@ display_badges = ["priority"]
 # display_badges = ["priority"]
 
 # OpenCode Zen — OpenCode's own LLM service. Create credentials with:
-#   brouter auth opencode-zen login --profile opencode-zen [--api-key ...]
+#   brouter auth opencode-zen login --profile opencode-zen \
+#     --vault ~/.local/state/brouter/auth/opencode_zen_vault [--api-key ...]
 # [providers.opencode_zen]
 # kind = "open-ai-compatible"
 # base_url = "https://opencode.ai/zen/v1"
