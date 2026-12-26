@@ -36,14 +36,13 @@ use serde::{Deserialize, Serialize};
 
 pub use decode::{
     ReasoningItemAccumulator, ResponsesStreamLine, StreamLineDecoder, ToolCallAccumulator,
-    classify_responses_stream_line, drain_complete_stream_lines, ensure_reasoning_activity_started,
-    parse_tool_arguments, process_responses_function_arguments_delta,
-    process_responses_function_arguments_done, process_responses_output_item,
-    process_responses_reasoning_delta, process_responses_reasoning_done,
-    process_responses_reasoning_output_item, reasoning_output_index, reported_output_index,
-    responses_event_type, responses_incomplete_reason, responses_output_item_is_refusal,
-    responses_output_item_text, responses_text_delta, stream_decode_failed, stream_line_data,
-    tool_call_output_index,
+    classify_responses_stream_line, ensure_reasoning_activity_started, parse_tool_arguments,
+    process_responses_function_arguments_delta, process_responses_function_arguments_done,
+    process_responses_output_item, process_responses_reasoning_delta,
+    process_responses_reasoning_done, process_responses_reasoning_output_item,
+    reasoning_output_index, reported_output_index, responses_event_type,
+    responses_incomplete_reason, responses_output_item_is_refusal, responses_output_item_text,
+    responses_text_delta, stream_decode_failed, stream_line_data, tool_call_output_index,
 };
 mod decode;
 mod projection;

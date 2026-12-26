@@ -1284,7 +1284,7 @@ async fn read_mantle_openai_stream(
     requested_cache_retention: Option<&str>,
 ) -> Result<StreamOutcome, ProviderError> {
     let sink = MantleTurnEventSink(turn);
-    let mut buffer = String::new();
+    let mut lines = bcode_openai_responses::StreamLineDecoder::default();
     let mut state = MantleOpenAiStreamState::default();
     let mut requested = BTreeMap::new();
     if let Some(tier) = requested_service_tier {
@@ -1321,26 +1321,46 @@ async fn read_mantle_openai_stream(
                             "Bedrock Mantle OpenAI stream ended before reporting completion",
                         ));
                     };
-                    buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-                    for line in bcode_openai_responses::drain_complete_stream_lines(&mut buffer) {
-                        if let Some(outcome) =
-                            process_mantle_openai_line(
-                                &line,
-                                &sink,
-                                &mut state,
-                                name_map,
-                                requested_service_tier,
-                                requested_cache_retention,
-                            )?
-                        {
-                            return Ok(outcome);
-                        }
+                    lines.push(&chunk);
+                    if let Some(outcome) = process_mantle_openai_lines(
+                        &mut lines,
+                        &sink,
+                        &mut state,
+                        name_map,
+                        requested_service_tier,
+                        requested_cache_retention,
+                    )? {
+                        return Ok(outcome);
                     }
                 }
                 () = turn.cancelled() => return Ok(StreamOutcome::Cancelled),
         }
     }
+}
+
+/// Process the lines that are complete, up to a terminal outcome.
+fn process_mantle_openai_lines<'a>(
+    lines: &mut bcode_openai_responses::StreamLineDecoder,
+    sink: &'a (impl bcode_openai_responses::ResponsesEventSink + Sync),
+    state: &mut MantleOpenAiStreamState<'a>,
+    name_map: &BTreeMap<String, String>,
+    requested_service_tier: Option<&str>,
+    requested_cache_retention: Option<&str>,
+) -> Result<Option<StreamOutcome>, ProviderError> {
+    while let Some(line) = lines.next_line()? {
+        let outcome = process_mantle_openai_line(
+            &line,
+            sink,
+            state,
+            name_map,
+            requested_service_tier,
+            requested_cache_retention,
+        )?;
+        if outcome.is_some() {
+            return Ok(outcome);
+        }
+    }
+    Ok(None)
 }
 
 /// Adapter letting the shared Responses decoder report events into the Bedrock turn runtime.
@@ -8889,6 +8909,56 @@ mod tests {
             )),
             "tool call must be reported with its original name and decoded arguments: {events:?}"
         );
+    }
+
+    #[test]
+    fn mantle_openai_stream_survives_a_split_at_every_byte() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"😀 漢字\"}\r\n\r\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{",
+            "\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"write\",",
+            "\"arguments\":\"{\\\"text\\\":\\\"漢😀\\\"}\"}}\r\n\r\n",
+            "data: {\"type\":\"response.completed\"}\r\n\r\n",
+        )
+        .as_bytes();
+        for split in 0..=body.len() {
+            let turn = TurnState::default();
+            let sink = MantleTurnEventSink(&turn);
+            let mut state = MantleOpenAiStreamState::default();
+            let mut lines = bcode_openai_responses::StreamLineDecoder::default();
+            let mut outcome = None;
+            for chunk in [&body[..split], &body[split..]] {
+                lines.push(chunk);
+                if outcome.is_none() {
+                    outcome = process_mantle_openai_lines(
+                        &mut lines,
+                        &sink,
+                        &mut state,
+                        &BTreeMap::new(),
+                        None,
+                        None,
+                    )
+                    .expect("stream decodes");
+                }
+            }
+            assert_eq!(outcome, Some(StreamOutcome::ToolCall), "split at {split}");
+            let events = turn.drain();
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    ProviderTurnEvent::TextDelta { text } if text == "😀 漢字"
+                )),
+                "split at {split}: {events:?}"
+            );
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    ProviderTurnEvent::ToolCallFinished { call }
+                        if call.arguments == serde_json::json!({"text": "漢😀"})
+                )),
+                "split at {split}: {events:?}"
+            );
+        }
     }
 
     #[test]

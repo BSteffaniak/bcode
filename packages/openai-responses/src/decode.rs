@@ -679,25 +679,6 @@ impl StreamLineDecoder {
     }
 }
 
-/// Split a streaming buffer into complete SSE lines, leaving any partial trailing line in place.
-///
-/// Handles both `\n` and `\r\n` terminators and trims each yielded line, so a caller can feed
-/// arbitrarily fragmented network chunks without reimplementing framing. A UTF-8 character split
-/// between chunks must be reassembled before it is appended to `buffer`; [`StreamLineDecoder`] takes
-/// the bytes instead.
-pub fn drain_complete_stream_lines(buffer: &mut String) -> Vec<String> {
-    let mut lines = Vec::new();
-    while let Some(position) = buffer.find('\n') {
-        let mut line = buffer[..position].to_string();
-        if line.ends_with('\r') {
-            line.pop();
-        }
-        buffer.drain(..=position);
-        lines.push(line.trim().to_string());
-    }
-    lines
-}
-
 /// The event type reported by a Responses stream event, or an empty string when absent.
 #[must_use]
 pub fn responses_event_type(event: &serde_json::Value) -> &str {
@@ -876,30 +857,6 @@ mod tests {
         let error = decoder.next_line().expect_err("invalid UTF-8 must fail");
         assert_eq!(error.code, "stream_decode_failed");
         assert!(!error.retryable);
-    }
-
-    #[test]
-    fn draining_handles_fragmented_chunks_and_both_line_terminators() {
-        let mut buffer = String::from("data: a\r\ndata: b\n");
-        assert_eq!(
-            drain_complete_stream_lines(&mut buffer),
-            vec!["data: a".to_string(), "data: b".to_string()]
-        );
-        assert_eq!(buffer, "");
-
-        // A partial trailing line stays buffered until its terminator arrives.
-        let mut buffer = String::from("data: {\"ty");
-        assert_eq!(
-            drain_complete_stream_lines(&mut buffer),
-            [] as [std::string::String; 0]
-        );
-        assert_eq!(buffer, "data: {\"ty");
-        buffer.push_str("pe\":\"x\"}\n");
-        assert_eq!(
-            drain_complete_stream_lines(&mut buffer),
-            vec!["data: {\"type\":\"x\"}".to_string()]
-        );
-        assert_eq!(buffer, "");
     }
 
     #[test]
