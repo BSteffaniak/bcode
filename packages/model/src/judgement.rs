@@ -585,7 +585,7 @@ pub enum OptionalOperationOutcome {
     Advice,
 }
 
-/// Bounded, secret-free facts attached only to the transient optional request result.
+/// Bounded, secret-free facts about one optional operation, also stored in eval captures.
 ///
 /// Invocation counts measure application/service entries attempted, not HTTP attempts or retries.
 /// Provider-private transport and verification billing are unknown at this boundary.

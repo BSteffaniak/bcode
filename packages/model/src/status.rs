@@ -32,7 +32,9 @@ pub struct SessionModelStatus {
     /// Authoritative active context occupancy.
     #[serde(default)]
     pub context_occupancy: Option<Box<bcode_session_models::RequestContextOccupancy>>,
-    /// Projection error preventing a trustworthy occupancy value.
+    /// Error resolving the occupancy or the authentication profile.
+    ///
+    /// After a profile error, `context_occupancy` may still be present and valid.
     #[serde(default)]
     pub request_context_error: Option<String>,
     /// Selected authentication profile identifier, never credentials.
