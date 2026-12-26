@@ -392,7 +392,7 @@ impl StorageAdmissionRegistry {
     /// read concurrently. The returned guard must cover both content reads and access persistence.
     ///
     /// # Errors
-    /// Returns contention, unsafe files, persistence failures, or unsupported existing state.
+    /// Returns contention, unsafe files, or persistence failures.
     pub fn admit_read(&self, participant: SessionId) -> io::Result<StorageReadAdmission> {
         let gate = self.gate()?;
         gate.try_lock_shared().map_err(io::Error::from)?;
@@ -606,7 +606,8 @@ impl StorageAdmissionRegistry {
 
     /// Register a degraded reader without treating damaged participant state as clean.
     ///
-    /// This marker is durable before content is exposed and is never automatically repaired.
+    /// This marker is durable before content is exposed and is never marked clean. Session
+    /// maintenance may retire it after resetting the access age.
     /// It is useful when a previously admitted read cannot commit its access timestamp.
     ///
     /// # Errors

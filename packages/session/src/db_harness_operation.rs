@@ -2130,8 +2130,8 @@ async fn verify_operation_writer(
     Ok(())
 }
 
-/// Whether `owner` is a recovered generation whose configuration is the exact
-/// `RecoveryPrepared` transfer from the owner of the earlier `page` event.
+/// Whether `owner` is a recovered generation whose configuration is a `RecoveryPrepared`
+/// transfer that followed the `page` event of an earlier generation.
 async fn recovered_from_page_owner(
     db: &dyn Database,
     owner: &ExternalHarnessOwner,
@@ -3640,7 +3640,8 @@ async fn validate_accepted_submission_claim(
     Ok(())
 }
 
-/// Fetch the latest version of each retained lifecycle identity, not the first N pages.
+/// Fetch the latest version of each unfinished, obligated, failed or interrupted lifecycle
+/// identity, not the first N pages.
 async fn inventory_relevant_window(
     db: &dyn Database,
     root: Option<InventoryLink>,

@@ -626,7 +626,7 @@ pub enum SessionError {
     /// A retry reused an operation identity with different canonical request facts.
     #[error("conflicting duplicate session derivation operation: {0}")]
     DerivationOperationConflict(bcode_session_models::SessionDerivationOperationId),
-    /// The requested derivation operation does not exist in this daemon lifecycle.
+    /// The requested derivation operation does not exist.
     #[error("session derivation operation not found: {0}")]
     DerivationOperationNotFound(bcode_session_models::SessionDerivationOperationId),
     /// Derivation operation facts could not be serialized safely.
@@ -2632,6 +2632,8 @@ impl SessionManager {
     }
 
     /// Delete a session.
+    ///
+    /// The session's directory below `session-artifacts` stays; the caller must remove it.
     ///
     /// # Errors
     ///
