@@ -155,8 +155,9 @@ impl<'a> AuthVaultLifecycle<'a> {
         Ok(ciphertext)
     }
 
-    /// Construct a lifecycle service after validating provider, plugin, profile, scheme, method,
-    /// and credential ownership.
+    /// Construct a lifecycle service after validating profile ownership, backend, and scheme.
+    ///
+    /// Credential IDs are validated by the operations that use them.
     ///
     /// # Errors
     ///

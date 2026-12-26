@@ -602,8 +602,9 @@ pub struct RegisteredAuthProviderOwner<'a> {
 /// Host-owned resolution for one `provider-auth/v1` bridge request.
 ///
 /// Both the daemon and the embedded runtime route plugin-initiated
-/// `update-credentials` (and refresh) requests through this function so the
-/// ownership rules stay identical across hosts:
+/// `update-credentials` (and refresh) requests through
+/// [`resolve_credential_update_service_request_with_custody`], which this function calls
+/// without custody, so the ownership rules stay identical across hosts:
 ///
 /// * The caller plugin must be the plugin that registered the target auth provider.
 /// * The requested profile must resolve for that provider and owner.
