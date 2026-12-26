@@ -57,8 +57,17 @@ impl Record {
     }
 }
 
+#[cfg(not(test))]
 pub fn directory() -> PathBuf {
     bcode_config::default_state_dir().join("machines")
+}
+
+/// Tests leave what this computer remembers alone.
+#[cfg(test)]
+pub fn directory() -> PathBuf {
+    static DIRECTORY: std::sync::LazyLock<tempfile::TempDir> =
+        std::sync::LazyLock::new(|| tempfile::tempdir().expect("directory"));
+    DIRECTORY.path().join("machines")
 }
 
 /// A provider's identifier in the names of files. It has no `-`.
@@ -67,7 +76,12 @@ fn safe(provider: &str) -> String {
 }
 
 fn file(provider: &str, id: &str) -> PathBuf {
-    directory().join(format!("{}-{id}.json", safe(provider)))
+    file_in(&directory(), provider, id)
+}
+
+/// The file about a machine in a directory that has one for each.
+pub fn file_in(directory: &Path, provider: &str, id: &str) -> PathBuf {
+    directory.join(format!("{}-{id}.json", safe(provider)))
 }
 
 /// How the user names a machine: its name, which may follow its provider, as in `boat/web`.
@@ -91,7 +105,7 @@ impl<'a> Named<'a> {
         }
     }
 
-    fn may_be_on(&self, provider: &str) -> bool {
+    pub fn may_be_on(&self, provider: &str) -> bool {
         self.provider
             .is_none_or(|named| safe(named) == safe(provider))
     }
@@ -238,6 +252,7 @@ pub fn with_work() -> Vec<(Work, Record)> {
 }
 
 pub fn forget(provider: &str, id: &str) -> Result<(), String> {
+    crate::look::forget(provider, id);
     match std::fs::remove_file(file(provider, id)) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
         _ => Ok(()),

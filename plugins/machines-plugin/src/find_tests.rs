@@ -1,13 +1,13 @@
 use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
-    MachineCommand, MachineList, MachineProviderInfo, MachineState, contract,
-    contract::client as api,
+    MachineAllowance, MachineCommand, MachineDeleted, MachineList, MachineProviderInfo,
+    MachineState, SleepingMachines, allowances, contract, contract::client as api, sleep,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
 use futures_util::future::BoxFuture;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
 /// One provider plugin that is not there.
 #[derive(Clone, Default)]
@@ -24,6 +24,14 @@ pub struct Fake {
     /// How its machines are reached.
     pub reach: Vec<String>,
     pub disposable: bool,
+    /// How many hours are left, and how many are used in one.
+    pub allowance: Option<(f64, f64)>,
+    /// Those that sleep, of the machines that are stopped.
+    pub asleep: Vec<&'static str>,
+    /// How long it takes to list its machines.
+    pub slow: Duration,
+    /// So many first questions about itself fail.
+    pub fails_at_first: usize,
 }
 
 /// Stands in for the daemon and its plugins, and notes what they are asked.
@@ -31,6 +39,26 @@ pub struct Fake {
 pub struct Fakes {
     pub plugins: BTreeMap<&'static str, Fake>,
     asked: Mutex<Vec<String>>,
+    /// What was changed, in the order in which it was asked for.
+    changes: Mutex<Vec<String>>,
+    /// The states of machines that are not as they were at first.
+    states: Mutex<BTreeMap<String, Option<MachineState>>>,
+    /// How often each was asked about itself.
+    described: Mutex<BTreeMap<String, usize>>,
+}
+
+/// What a request holds, once its interface was checked.
+fn body(request: &ServiceRequest) -> &[u8] {
+    let interfaces = [
+        (contract::INTERFACE_ID_STR, contract::SERVICE_CONTRACT),
+        (allowances::INTERFACE_ID_STR, allowances::SERVICE_CONTRACT),
+        (sleep::INTERFACE_ID_STR, sleep::SERVICE_CONTRACT),
+    ];
+    let mut interfaces = interfaces.into_iter();
+    let (interface, identity) = interfaces
+        .find(|(interface, _)| request.interface_id == *interface)
+        .expect("interface");
+    service_contract::decode_for(interface, identity, &request.payload).expect("request")
 }
 
 impl Fakes {
@@ -38,15 +66,76 @@ impl Fakes {
         Self {
             plugins: plugins.into_iter().collect(),
             asked: Mutex::default(),
+            changes: Mutex::default(),
+            states: Mutex::default(),
+            described: Mutex::default(),
         }
     }
 
-    pub fn providers(&self) -> Providers<'_> {
-        Providers::new(self, self.plugins.keys().map(|id| format!("plugin.{id}")))
+    /// What was changed since the last question, by machine.
+    pub fn changes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.changes.lock().expect("changes"))
     }
 
-    fn asked(&self) -> Vec<String> {
+    pub fn set(&self, id: &str, state: MachineState) {
+        let mut states = self.states.lock().expect("states");
+        states.insert(id.to_owned(), Some(state));
+    }
+
+    /// Its machines as they are now.
+    fn machines(&self, fake: &Fake) -> Vec<Machine> {
+        let states = self.states.lock().expect("states");
+        let mut machines = fake.machines.clone();
+        machines.retain_mut(|machine| match states.get(&machine.id) {
+            Some(None) => false,
+            Some(Some(state)) => {
+                machine.state = *state;
+                true
+            }
+            None => true,
+        });
+        machines
+    }
+
+    fn change(&self, fake: &Fake, id: &str, what: &str, state: Option<MachineState>) -> Machine {
+        (self.changes.lock().expect("changes")).push(what.to_owned());
+        let machine = self.machines(fake).into_iter().find(|one| one.id == id);
+        let mut machine = machine.expect("machine");
+        self.states
+            .lock()
+            .expect("states")
+            .insert(id.to_owned(), state);
+        machine.state = state.unwrap_or(machine.state);
+        machine
+    }
+
+    pub fn providers(&self) -> Providers<'_> {
+        let plugins = self.plugins.iter().map(|(id, fake)| {
+            let allowance = fake.allowance.is_some();
+            let serves = [
+                (contract::INTERFACE_ID_STR, true),
+                (allowances::INTERFACE_ID_STR, allowance),
+                (sleep::INTERFACE_ID_STR, !fake.asleep.is_empty()),
+            ];
+            let serves = serves.into_iter().filter(|(_, serves)| *serves);
+            let serves = serves.map(|(interface, _)| interface.to_owned()).collect();
+            (format!("plugin.{id}"), serves)
+        });
+        Providers::new(self, plugins)
+    }
+
+    pub fn asked(&self) -> Vec<String> {
         std::mem::take(&mut *self.asked.lock().expect("asked"))
+    }
+
+    /// Whether this is one of the first questions about itself, which fail.
+    fn fails_now(&self, id: &str, fake: &Fake) -> bool {
+        let mut described = self.described.lock().expect("described");
+        let times = described.entry(id.to_owned()).or_default();
+        *times += 1;
+        let times = *times;
+        drop(described);
+        times <= fake.fails_at_first
     }
 
     fn answer(&self, plugin: &str, request: &ServiceRequest) -> ServiceResponse {
@@ -55,12 +144,10 @@ impl Fakes {
         if let Some(reason) = fake.fails {
             return ServiceResponse::error("failed", reason.to_owned());
         }
-        let body = service_contract::decode_for(
-            contract::INTERFACE_ID_STR,
-            contract::SERVICE_CONTRACT,
-            &request.payload,
-        )
-        .expect("request");
+        if request.operation == "describe" && self.fails_now(id, fake) {
+            return ServiceResponse::error("failed", "not yet".to_owned());
+        }
+        let body = body(request);
         let payload = match &*request.operation {
             "describe" => encode_service_message(&MachineProviderInfo {
                 provider_id: id.to_owned(),
@@ -72,7 +159,7 @@ impl Fakes {
                 disposable: fake.disposable,
             }),
             "list-machines" => encode_service_message(&MachineList {
-                machines: fake.machines.clone(),
+                machines: self.machines(fake),
                 problems: fake.problems.clone(),
             }),
             "get" => {
@@ -80,15 +167,58 @@ impl Fakes {
                 if fake.fails_for == Some(&*wanted.request.id) {
                     return ServiceResponse::error("failed", "no answer".to_owned());
                 }
-                let mut machines = fake.machines.iter();
+                let mut machines = self.machines(fake).into_iter();
                 match machines.find(|machine| machine.id == wanted.request.id) {
-                    Some(machine) => encode_service_message(machine),
+                    Some(machine) => encode_service_message(&machine),
                     None => return ServiceResponse::error("machine_not_found", "gone".to_owned()),
                 }
             }
-            "reach" => encode_service_message(&MachineCommand {
-                program: "sh".to_owned(),
-                args: fake.reach.clone(),
+            "reach" => {
+                let wanted: api::ReachRequest = decode_service_message(body).expect("reach");
+                let id = &wanted.request.id;
+                let args = fake.reach.iter().map(|word| word.replace("ID", id));
+                encode_service_message(&MachineCommand {
+                    program: "sh".to_owned(),
+                    args: args.collect(),
+                })
+            }
+            "extend" => {
+                let wanted: api::ExtendRequest = decode_service_message(body).expect("extend");
+                let (id, seconds) = (&wanted.request.id, wanted.request.lifetime_seconds);
+                let running = Some(MachineState::Running);
+                let did = format!("extend {id} {seconds}");
+                encode_service_message(&self.change(fake, id, &did, running))
+            }
+            "start" => {
+                let wanted: api::StartRequest = decode_service_message(body).expect("start");
+                let (id, seconds) = (&wanted.request.id, wanted.request.lifetime_seconds);
+                let running = Some(MachineState::Running);
+                let did = format!("start {id} {seconds}");
+                encode_service_message(&self.change(fake, id, &did, running))
+            }
+            "stop" => {
+                let wanted: api::StopRequest = decode_service_message(body).expect("stop");
+                let id = &wanted.request.id;
+                let stopped = Some(MachineState::Stopped);
+                encode_service_message(&self.change(fake, id, &format!("stop {id}"), stopped))
+            }
+            "delete" => {
+                let wanted: api::DeleteRequest = decode_service_message(body).expect("delete");
+                let id = wanted.request.id;
+                self.change(fake, &id, &format!("delete {id}"), None);
+                encode_service_message(&MachineDeleted { id })
+            }
+            "allowance" => {
+                let (left, used) = fake.allowance.expect("allowance");
+                encode_service_message(&MachineAllowance {
+                    left,
+                    unit: "hours".to_owned(),
+                    used_per_hour: Some(used),
+                    renews_at: None,
+                })
+            }
+            "asleep" => encode_service_message(&SleepingMachines {
+                ids: fake.asleep.iter().map(|id| (*id).to_owned()).collect(),
             }),
             other => panic!("{other} was not expected"),
         };
@@ -104,8 +234,18 @@ impl Host for Fakes {
         let mut asked = self.asked.lock().expect("asked");
         asked.push(format!("{plugin_id} {}", request.operation));
         drop(asked);
+        let id = plugin_id.strip_prefix("plugin.").expect("plugin");
+        let slow = match &*request.operation {
+            "list-machines" => self.plugins[id].slow,
+            _ => Duration::ZERO,
+        };
         let answer = self.answer(&plugin_id, &request);
-        Box::pin(std::future::ready(answer))
+        Box::pin(async move {
+            if !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
+            answer
+        })
     }
 }
 
@@ -318,4 +458,18 @@ async fn a_provider_can_be_named() {
     assert!(error.contains("no provider is called one") && error.contains("rate limit"));
     let asked = fakes.asked();
     assert!(asked.iter().all(|asked| asked.ends_with("describe")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_does_not_answer_hides_no_other_machine() {
+    let mut hangs = with(&[("a", "api")]);
+    hangs.slow = Duration::from_secs(300);
+    let fakes = Fakes::new([("one", hangs), ("two", with(&[("b", "web")]))]);
+    let began = tokio::time::Instant::now();
+    let providers = fakes.providers();
+    let answers = asked(&providers).await;
+    assert!(began.elapsed() < Duration::from_secs(21));
+    assert_eq!(answers.machines.len(), 1);
+    let problems: Vec<_> = answers.problems().collect();
+    assert_eq!(problems, ["ONE: did not answer within 20 seconds"]);
 }

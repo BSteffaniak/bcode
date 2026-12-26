@@ -47,20 +47,32 @@ impl Channel {
     /// Run a command line with this input. Returns whether it succeeded and what it printed, or
     /// nothing when the connection ended. The channel is of no use then.
     pub async fn run(&mut self, command: &str, input: &[u8]) -> Option<(bool, Vec<u8>)> {
+        let mut output = Vec::new();
+        let succeeded = self.run_into(command, input, &mut output).await?;
+        Some((succeeded, output))
+    }
+
+    /// The same, with what it printed so far in `output` for whoever stops waiting. The channel is of
+    /// no use then either.
+    pub async fn run_into(
+        &mut self,
+        command: &str,
+        input: &[u8],
+        output: &mut Vec<u8>,
+    ) -> Option<bool> {
         let script = script(command, input);
         self.stdin.write_all(script.as_bytes()).await.ok()?;
         self.stdin.flush().await.ok()?;
-        let mut output = Vec::new();
         loop {
             let start = output.len();
-            if self.stdout.read_until(b'\n', &mut output).await.ok()? == 0 {
+            if self.stdout.read_until(b'\n', output).await.ok()? == 0 {
                 return None;
             }
             if let Some(status) = output[start..].strip_prefix(END.as_bytes()) {
                 let succeeded = status.trim_ascii() == b"0";
                 // Without the line break before the end mark.
                 output.truncate(start.saturating_sub(1));
-                return Some((succeeded, output));
+                return Some(succeeded);
             }
         }
     }

@@ -120,27 +120,37 @@ pub fn list_sessions() -> String {
 /// One session in JSON on each line.
 pub const LIST_SESSIONS: &str = "bcode session list --all-directories --json";
 
-/// What the sessions do whose agents do something.
-pub fn doing(output: &str) -> BTreeMap<SessionId, Doing> {
+/// What each session does that was asked about and that is understood.
+pub fn activities(output: &str) -> BTreeMap<SessionId, Vec<SessionActivityState>> {
     output
         .lines()
         .filter_map(|line| {
             let (id, states) = line.split_once('\t')?;
-            let states: Vec<SessionActivityState> = serde_json::from_str(states).ok()?;
-            let has =
-                |wanted: &[SessionActivityState]| states.iter().any(|state| wanted.contains(state));
-            let doing = if has(&[
-                SessionActivityState::PermissionWait,
-                SessionActivityState::InputWait,
-            ]) {
-                Doing::Waiting
-            } else if has(&[SessionActivityState::Running, SessionActivityState::Queued]) {
-                Doing::Working
-            } else {
-                return None;
-            };
-            Some((id.parse().ok()?, doing))
+            Some((id.parse().ok()?, serde_json::from_str(states).ok()?))
         })
+        .collect()
+}
+
+/// What an agent does, if it does something.
+pub fn doing_in(states: &[SessionActivityState]) -> Option<Doing> {
+    let has = |wanted: &[SessionActivityState]| states.iter().any(|state| wanted.contains(state));
+    if has(&[
+        SessionActivityState::PermissionWait,
+        SessionActivityState::InputWait,
+    ]) {
+        Some(Doing::Waiting)
+    } else if has(&[SessionActivityState::Running, SessionActivityState::Queued]) {
+        Some(Doing::Working)
+    } else {
+        None
+    }
+}
+
+/// What the sessions do whose agents do something.
+pub fn doing(output: &str) -> BTreeMap<SessionId, Doing> {
+    activities(output)
+        .into_iter()
+        .filter_map(|(id, states)| Some((id, doing_in(&states)?)))
         .collect()
 }
 

@@ -1,12 +1,12 @@
 //! Finding machines by name among several providers, of which some may fail.
 use crate::{
     carry::ended,
-    providers::{Provider, Providers},
+    providers::{Provider, Providers, seconds},
     record::{self, Known, Named},
 };
 use bcode_machine_models::Machine;
 use futures_util::future::join_all;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 /// What the providers answered.
 pub struct Answers<'b, 'a> {
@@ -55,6 +55,18 @@ impl<'b, 'a> Answers<'b, 'a> {
         for problem in self.problems() {
             eprintln!("{problem}");
         }
+        self.tell_not_set_up();
+    }
+
+    /// Without any machine, say how the providers that were never set up are.
+    pub fn tell_not_set_up(&self) {
+        if self.machines.is_empty() {
+            for (_, problem) in &self.failed {
+                if !self.problems().any(|told| told == problem) {
+                    eprintln!("{problem}");
+                }
+            }
+        }
     }
 
     /// Take the machine of this name out, unless there are several.
@@ -91,16 +103,14 @@ pub enum Looked<'b, 'a> {
 /// The machines of every provider that answers. The others' problems are shown, unless they were
 /// never set up and there are machines without them.
 pub async fn all_machines<'a, 'b>(providers: &'b Providers<'a>) -> Answers<'b, 'a> {
-    let answers = ask(providers.all().await).await;
+    let answers = asked(providers).await;
     answers.tell();
-    if answers.machines.is_empty() {
-        for (_, problem) in &answers.failed {
-            if !answers.problems().any(|told| told == problem) {
-                eprintln!("{problem}");
-            }
-        }
-    }
     answers
+}
+
+/// The same, with the problems left to the caller.
+pub async fn asked<'a, 'b>(providers: &'b Providers<'a>) -> Answers<'b, 'a> {
+    ask(providers.all().await, providers.list_limit).await
 }
 
 /// The named machine.
@@ -169,7 +179,7 @@ async fn look_up_with<'a, 'b>(
     };
     let mut answers = Answers {
         remembered,
-        ..ask(asked).await
+        ..ask(asked, providers.list_limit).await
     };
     let Some((provider, machine)) = answers.take(named.name)? else {
         return Ok(Looked::Missing(answers));
@@ -189,7 +199,9 @@ async fn look_up_with<'a, 'b>(
             provider.info.display_name, provider.info.display_name
         ));
     }
-    answers.tell();
+    for problem in answers.problems() {
+        eprintln!("{problem}");
+    }
     Ok(Looked::Found(provider, machine))
 }
 
@@ -268,13 +280,15 @@ fn unanswered(name: &str, known: &Known, provider: &Provider<'_>, problem: &str)
     )
 }
 
-/// Ask these providers at once.
-async fn ask<'a, 'b>(providers: Vec<&'b Provider<'a>>) -> Answers<'b, 'a> {
+/// Ask these providers at once. One that takes longer than `limit` hides no other's machines.
+async fn ask<'a, 'b>(providers: Vec<&'b Provider<'a>>, limit: Duration) -> Answers<'b, 'a> {
     let asked = providers.iter().map(async |provider| {
         if let Some(problem) = provider.problem() {
             return (Vec::new(), vec![problem]);
         }
-        match provider.machines().await {
+        let list = tokio::time::timeout(limit, provider.machines()).await;
+        let late = || Err(provider.says(&format!("did not answer within {}", seconds(limit))));
+        match list.unwrap_or_else(|_| late()) {
             Ok(list) => {
                 let problems = list.problems.iter();
                 let problems = problems.map(|problem| provider.says(problem)).collect();

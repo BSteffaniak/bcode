@@ -4,7 +4,7 @@ use crate::{
     claude::{self, SignIn},
     config::{self, MachinesConfig},
     github,
-    providers::Provider,
+    providers::{Provider, seconds},
     share::{self, Share},
 };
 use bcode_machine_models::Machine;
@@ -43,6 +43,42 @@ pub fn login(command: &str) -> String {
     login_shell(&format!(
         "exec sh -c 'bcode_command=$(echo {command} | base64 -d) && eval \"$bcode_command\"'"
     ))
+}
+
+/// Run a command line on the machine without input for at most `limit`. Returns what it printed until
+/// then, and why that is not all of it, if so.
+///
+/// # Errors
+/// Fails when it printed nothing at all.
+pub async fn remote_within(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    command: &str,
+    limit: std::time::Duration,
+) -> Result<(String, Option<String>), String> {
+    let mut output = Vec::new();
+    let answer = async {
+        let mut channel = match provider.channels.take(&machine.id) {
+            Some(channel) => channel,
+            None => Channel::open(&provider.reach(&machine.id, false).await?)?,
+        };
+        let ended = channel.run_into(command, &[], &mut output).await;
+        let succeeded = ended.ok_or("the connection ended")?;
+        provider.channels.put(&machine.id, channel);
+        if succeeded {
+            Ok(())
+        } else {
+            Err("a command failed there".to_owned())
+        }
+    };
+    let ended = tokio::time::timeout(limit, answer).await;
+    let ended = ended.unwrap_or_else(|_| Err(format!("did not answer within {}", seconds(limit))));
+    let output = String::from_utf8_lossy(&output).into_owned();
+    match ended {
+        Ok(()) => Ok((output, None)),
+        Err(problem) if output.trim().is_empty() => Err(problem),
+        Err(problem) => Ok((output, Some(problem))),
+    }
 }
 
 /// Run a shell command line on the machine and return what it prints.

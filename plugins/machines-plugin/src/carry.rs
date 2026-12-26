@@ -4,7 +4,7 @@
 //! computer: a process in the background waits until a machine is about to end. When this computer
 //! was off then, it goes on with what the machine saved last.
 use crate::{
-    cli::{Continue, Create, create, now, settings_of, status},
+    cli::{Continue, Create, create, now, settings_of},
     config::Settings,
     find::{Answers, Looked, Purpose, find, look_up},
     providers::{Provider, Providers},
@@ -176,7 +176,7 @@ fn untold(work: &Work, problem: &str) -> String {
     format!(
         "{name} saved work on {provider}, which cannot tell now whether that machine ended:\n\
          {problem}\nTry again later. If you mean a machine of another provider, name both, as in \
-         PROVIDER/{name}. `bcode machine forget {provider}/{name} --discard` deletes the work."
+         PROVIDER/{name}. `bcode machine forget {provider}/{name}` deletes the work."
     )
 }
 
@@ -234,9 +234,7 @@ pub async fn go_on(
         Box::pin(create(client, providers, settings, new)).await?;
     }
     let (owner, machine) = find(providers, &target).await?;
-    if machine.state != MachineState::Running {
-        return Err(format!("{target} is {}", status(&machine)));
-    }
+    let machine = owner.usable(machine)?;
     let restored = work::restore(&store, &work, owner, &machine)
         .await
         .map_err(|error| {
@@ -283,9 +281,7 @@ async fn running(
     let Some(work) = record.work.clone() else {
         return Err(format!("{name} does not save its work"));
     };
-    if machine.state != MachineState::Running {
-        return Err(format!("{name} is {}", status(&machine)));
-    }
+    let machine = owner.usable(machine)?;
     if !has_target {
         return Err(format!(
             "{name} is still there; name the new machine with --as"

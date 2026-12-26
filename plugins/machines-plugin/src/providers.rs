@@ -1,15 +1,26 @@
 //! The enabled providers and their machines.
-use crate::channel::Channels;
+use crate::{channel::Channels, cli::status};
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Machine, MachineCommand, MachineCommandRequest, MachineCreateRequest, MachineExtendRequest,
-    MachineList, MachineProviderInfo, MachineRequest, MachineState, contract,
-    contract::client as api,
+    Machine, MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
+    allowances, contract, contract::client as api, sleep,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
 use futures_util::future::{BoxFuture, join_all};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 use tokio::sync::OnceCell;
+
+/// How long a plugin may take to describe itself. It asks no service for that.
+const DESCRIBE_LIMIT: Duration = Duration::from_secs(10);
+/// How long it may take to list its machines or to tell of one. One that needs longer must not hide
+/// the others'.
+pub const LIST_LIMIT: Duration = Duration::from_secs(20);
 
 /// What reaches plugins: the daemon's client.
 pub trait Host: Sync {
@@ -45,28 +56,55 @@ impl Host for BcodeClient {
 /// and requests to its service.
 pub struct Providers<'a> {
     host: &'a dyn Host,
-    plugins: Vec<(String, OnceCell<Provider<'a>>)>,
+    plugins: Vec<(Plugin, OnceCell<Provider<'a>>)>,
+    /// How long one may take to list its machines.
+    pub list_limit: Duration,
 }
 
+/// A plugin's identifier, with the interfaces that it serves.
+type Plugin = (String, BTreeSet<String>);
+
 impl<'a> Providers<'a> {
-    pub fn new(host: &'a dyn Host, plugin_ids: impl IntoIterator<Item = String>) -> Self {
-        let plugins = plugin_ids
+    pub fn new(host: &'a dyn Host, plugins: impl IntoIterator<Item = Plugin>) -> Self {
+        let plugins = plugins
             .into_iter()
-            .map(|plugin_id| (plugin_id, OnceCell::new()))
+            .map(|plugin| (plugin, OnceCell::new()))
             .collect();
-        Self { host, plugins }
+        Self {
+            host,
+            plugins,
+            list_limit: LIST_LIMIT,
+        }
+    }
+
+    /// The same providers, of which nothing is known yet.
+    pub fn afresh(&self) -> Self {
+        let plugins = self.plugins.iter().map(|(plugin, _)| plugin.clone());
+        Self {
+            list_limit: self.list_limit,
+            ..Self::new(self.host, plugins)
+        }
+    }
+
+    /// Forget what providers told that had a problem. It may be solved by now.
+    pub fn ask_again(&mut self) {
+        for (_, provider) in &mut self.plugins {
+            if provider.get().is_some_and(|one| one.problem().is_some()) {
+                drop(provider.take());
+            }
+        }
     }
 
     /// Every provider, whether or not it can be used now.
     pub async fn all(&self) -> Vec<&Provider<'a>> {
         let plugins = self.plugins.iter();
-        join_all(plugins.map(|(plugin_id, provider)| self.described(plugin_id, provider))).await
+        join_all(plugins.map(|(plugin, provider)| self.described(plugin, provider))).await
     }
 
     /// The provider of a plugin, unless that is not enabled.
     pub async fn of(&self, plugin_id: &str) -> Option<&Provider<'a>> {
-        let (plugin_id, provider) = self.plugins.iter().find(|(id, _)| id == plugin_id)?;
-        Some(self.described(plugin_id, provider).await)
+        let (plugin, provider) = (self.plugins.iter()).find(|((id, _), _)| id == plugin_id)?;
+        Some(self.described(plugin, provider).await)
     }
 
     /// The provider that the user named. Its plugin's identifier will do, as when it cannot tell
@@ -94,12 +132,20 @@ impl<'a> Providers<'a> {
 
     async fn described<'b>(
         &self,
-        plugin_id: &str,
+        (plugin_id, serves): &Plugin,
         provider: &'b OnceCell<Provider<'a>>,
     ) -> &'b Provider<'a> {
         let describe = async || {
-            let info = call::<api::DescribeEndpoint>(self.host, plugin_id, &()).await;
+            let info = call::<api::DescribeEndpoint>(self.host, plugin_id, &());
+            let info = tokio::time::timeout(DESCRIBE_LIMIT, info).await;
+            let info = info.unwrap_or_else(|_| {
+                Err(ServiceError {
+                    code: "no_answer".to_owned(),
+                    message: format!("it did not answer within {}", seconds(DESCRIBE_LIMIT)),
+                })
+            });
             Provider {
+                serves: serves.clone(),
                 is_described: info.is_ok(),
                 host: self.host,
                 plugin_id: plugin_id.to_owned(),
@@ -114,6 +160,7 @@ impl<'a> Providers<'a> {
                     disposable: false,
                 }),
                 channels: Channels::default(),
+                asleep: Mutex::default(),
             }
         };
         provider.get_or_init(describe).await
@@ -124,10 +171,18 @@ impl<'a> Providers<'a> {
 pub struct Provider<'a> {
     host: &'a dyn Host,
     plugin_id: String,
+    serves: BTreeSet<String>,
     /// Whether it told about itself. Otherwise its identifier here is that of its plugin.
     pub is_described: bool,
     pub info: MachineProviderInfo,
     pub channels: Channels,
+    /// Those of its machines that slept when it was last asked about any.
+    asleep: Mutex<BTreeSet<String>>,
+}
+
+/// A time limit for people.
+pub fn seconds(limit: Duration) -> String {
+    format!("{} seconds", limit.as_secs())
 }
 
 impl Provider<'_> {
@@ -148,8 +203,67 @@ impl Provider<'_> {
             .map(|problem| self.says(problem))
     }
 
+    /// Whether its machines may sleep.
+    fn lets_sleep(&self) -> bool {
+        self.serves.contains(sleep::INTERFACE_ID_STR)
+    }
+
+    /// End the connection to one of its machines after a look, when that would keep it awake.
+    pub fn leave(&self, id: &str) {
+        if self.lets_sleep() {
+            drop(self.channels.take(id));
+        }
+    }
+
+    /// Whether it can tell what is left there.
+    pub fn tells_allowance(&self) -> bool {
+        self.serves.contains(allowances::INTERFACE_ID_STR)
+    }
+
     pub async fn machines(&self) -> Result<MachineList, String> {
-        self.call::<api::ListMachinesEndpoint>(&()).await
+        let list = self.call::<api::ListMachinesEndpoint>(&()).await?;
+        self.see_asleep(&list.machines).await;
+        Ok(list)
+    }
+
+    /// Learn which of these sleep. That wakes none of them.
+    async fn see_asleep(&self, machines: &[Machine]) {
+        let mut states = machines.iter().map(|machine| machine.state);
+        if !states.any(|state| state == MachineState::Stopped) || !self.lets_sleep() {
+            return;
+        }
+        // One that fails to tell has machines that are off, which nothing wakes by accident.
+        let found = self.call::<sleep::client::AsleepEndpoint>(&()).await;
+        let ids = found.map_or_default(|found| found.ids);
+        *self.asleep.lock().unwrap_or_else(PoisonError::into_inner) = ids.into_iter().collect();
+    }
+
+    /// Whether it is not off, but wakes when it is used.
+    pub fn is_asleep(&self, machine: &Machine) -> bool {
+        let asleep = self.asleep.lock().unwrap_or_else(PoisonError::into_inner);
+        machine.state == MachineState::Stopped && asleep.contains(&machine.id)
+    }
+
+    /// The state of one of its machines, for people.
+    pub fn status(&self, machine: &Machine) -> String {
+        if self.is_asleep(machine) {
+            "asleep".to_owned()
+        } else {
+            status(machine)
+        }
+    }
+
+    /// The machine to run something on, or an error when it is off. One that sleeps wakes with that,
+    /// so this is only for machines that the user named.
+    pub fn usable(&self, mut machine: Machine) -> Result<Machine, String> {
+        if self.is_asleep(&machine) {
+            machine.state = MachineState::Running;
+        }
+        if machine.state == MachineState::Running {
+            Ok(machine)
+        } else {
+            Err(format!("{} is {}", machine.name, status(&machine)))
+        }
     }
 
     /// The machine as it is now, or nothing when it no longer exists.
@@ -157,12 +271,19 @@ impl Provider<'_> {
         let request = api::GetRequest {
             request: MachineRequest { id: id.to_owned() },
         };
-        match call::<api::GetEndpoint>(self.host, &self.plugin_id, &request).await {
+        let answer = call::<api::GetEndpoint>(self.host, &self.plugin_id, &request);
+        let Ok(answer) = tokio::time::timeout(LIST_LIMIT, answer).await else {
+            return Err(self.says(&format!("did not answer within {}", seconds(LIST_LIMIT))));
+        };
+        match answer {
             // One that keeps nothing is no machine any more once it has ended.
             Ok(machine) if self.info.disposable && machine.state == MachineState::Failed => {
                 Ok(None)
             }
-            Ok(machine) => Ok(Some(machine)),
+            Ok(machine) => {
+                self.see_asleep(std::slice::from_ref(&machine)).await;
+                Ok(Some(machine))
+            }
             Err(error) if error.code == "machine_not_found" => Ok(None),
             Err(error) => Err(self.says(&error.message)),
         }
@@ -170,8 +291,10 @@ impl Provider<'_> {
 
     pub async fn get(&self, id: &str) -> Result<Machine, String> {
         let request = MachineRequest { id: id.to_owned() };
-        self.call::<api::GetEndpoint>(&api::GetRequest { request })
-            .await
+        let get = api::GetRequest { request };
+        let machine = self.call::<api::GetEndpoint>(&get).await?;
+        self.see_asleep(std::slice::from_ref(&machine)).await;
+        Ok(machine)
     }
 
     pub async fn create(&self, request: MachineCreateRequest) -> Result<Machine, String> {
@@ -221,6 +344,12 @@ impl Provider<'_> {
             .await
     }
 
+    /// What is left to use there. Only one that [tells it](Self::tells_allowance) can.
+    pub async fn allowance(&self) -> Result<MachineAllowance, String> {
+        self.call::<allowances::client::AllowanceEndpoint>(&())
+            .await
+    }
+
     async fn call<E: TypedServiceEndpoint>(
         &self,
         request: &E::Request,
@@ -250,11 +379,13 @@ pub async fn enabled(client: &BcodeClient) -> Result<Providers<'_>, String> {
         .plugin_services()
         .await
         .map_err(|error| error.to_string())?;
-    let plugin_ids = services
-        .into_iter()
-        .filter(|service| service.interface_id == contract::INTERFACE_ID_STR)
-        .map(|service| service.plugin_id);
-    Ok(Providers::new(client, plugin_ids))
+    let mut plugins = BTreeMap::<String, BTreeSet<String>>::new();
+    for service in services {
+        let serves = plugins.entry(service.plugin_id).or_default();
+        serves.insert(service.interface_id);
+    }
+    plugins.retain(|_, serves| serves.contains(contract::INTERFACE_ID_STR));
+    Ok(Providers::new(client, plugins))
 }
 
 /// The provider to make a machine with, or with `existing` to add a computer with: the named one,

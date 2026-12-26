@@ -1,0 +1,476 @@
+use super::*;
+use crate::{
+    find::tests::{Fakes, machine},
+    fleet::{Fleet, asking, failed, finished, limited, session, silent, working},
+};
+use bcode_session_models::{SessionActivityState, SessionGlanceOutcome, SessionStatus};
+
+fn all() -> Which {
+    Which::new(&[], true)
+}
+
+/// One machine for each state of a session, one that is slow, one that cannot be reached, one that
+/// is off, and many that work.
+fn fleet() -> Fleet {
+    let mut names: Vec<_> = (0..30).map(|at| format!("many{at}")).collect();
+    let idle = &[SessionActivityState::Idle][..];
+    let interrupted = Some(SessionGlanceOutcome::Interrupted);
+    let states: Vec<(&str, Vec<SessionStatus>)> = vec![
+        ("asks", vec![asking("Tabs", "p1", "Run rm -r build")]),
+        ("fails", vec![failed("Tabs", "the stream broke")]),
+        ("limited", vec![limited("Tabs", false)]),
+        ("silent", vec![silent("Tabs")]),
+        ("works", vec![working("Tabs"), finished("Docs")]),
+        ("interrupted", vec![session("Tabs", idle, interrupted, 5)]),
+        ("done", vec![finished("Tabs")]),
+        ("idle", vec![session("Tabs", idle, None, 5)]),
+        ("empty", vec![]),
+    ];
+    names.extend(states.iter().map(|(name, _)| (*name).to_owned()));
+    names.extend(["slow", "unreachable"].map(str::to_owned));
+    let mut fleet = Fleet::new(names.iter().map(|name| &**name));
+    for name in &names[..30] {
+        fleet.agents(name, &[working("Many")]);
+    }
+    for (name, agents) in states {
+        fleet.agents(name, &agents);
+    }
+    fleet.write("slow", "slow", "");
+    fleet.write("unreachable", "unreachable", "");
+    let mut off = machine("off", "off");
+    off.state = MachineState::Stopped;
+    fleet.fake.machines.push(off);
+    fleet.fake.machines[0].stops_at = Some(crate::cli::now() + 3 * 3600 + 30);
+    fleet.fake.allowance = Some((30.0, 12.0));
+    fleet
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn those_that_need_somebody_come_first_and_nobody_holds_up_the_others() {
+    let fleet = fleet();
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    // The slow machine needs 20 seconds.
+    let began = Instant::now();
+    let found = gather(&providers, &all(), look::LIMIT).await;
+    assert!(began.elapsed() < Duration::from_secs(19));
+    assert_eq!(found.machines.len(), 42);
+    assert_eq!(found.problems, Vec::<String>::new());
+
+    let text = shown(&found);
+    let lines: Vec<_> = text.lines().collect();
+    let states: Vec<_> = lines[1..]
+        .iter()
+        .map(|line| {
+            let mut words = line.split("  ").filter(|word| !word.is_empty());
+            (
+                words.next().expect("state"),
+                words.next().unwrap_or("").trim(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states[..10],
+        [
+            ("waits for an answer", "asks"),
+            ("failed", "fails"),
+            ("at a usage limit", "limited"),
+            ("silent", "silent"),
+            ("no answer", "slow"),
+            ("no answer", "unreachable"),
+            ("interrupted", "interrupted"),
+            ("finished", "done"),
+            ("working", "many0"),
+            ("working", "many1"),
+        ],
+        "{text}"
+    );
+    let line = |name: &str| {
+        let found = lines
+            .iter()
+            .find(|line| line.contains(&format!("  {name} ")));
+        *found.unwrap_or_else(|| panic!("{name} in {text}"))
+    };
+    assert!(line("asks").ends_with("some-harness large · Run rm -r build"));
+    assert!(line("fails").ends_with("the stream broke"));
+    assert!(line("limited").contains("ends in 1h") && line("limited").contains("weekly limit"));
+    assert!(line("silent").contains("50m"));
+    // What a machine says does not control the terminal.
+    assert!(line("done").ends_with("Said last in Tabs [2J"));
+    assert!(line("many0").contains("3h00m"));
+    assert!(line("slow").contains("did not answer in the time"));
+    assert!(line("empty").starts_with("no agent"));
+    assert!(line("off").starts_with("stopped"));
+    assert_eq!(
+        *lines.last().expect("allowance"),
+        "one: 30.0 hours left, 12.0 used in an hour now, which lasts 2h30m"
+    );
+
+    // Scripts read what was written.
+    let json = serde_json::to_string(&found).expect("json");
+    let read: MachinesStatus = serde_json::from_str(&json).expect("status");
+    assert_eq!(read, found);
+}
+
+#[tokio::test]
+async fn an_old_look_is_shown_with_its_age() {
+    let mut fleet = Fleet::new(["seen-before"]);
+    fleet.agents("seen-before", &[working("Tabs")]);
+    let look = async |fleet: &Fleet| {
+        let fakes = fleet.fakes();
+        gather(&fakes.providers(), &all(), look::LIMIT).await
+    };
+    assert_eq!(look(&fleet).await.machines[0].problem, None);
+    fleet.write("seen-before", "unreachable", "");
+    let mut found = look(&fleet).await;
+    assert!(found.machines[0].problem.is_some());
+    found.observed_at_ms += 5 * MINUTE;
+    let text = shown(&found);
+    assert!(
+        text.contains("no answer") && text.contains("as of 5m ago"),
+        "{text}"
+    );
+    assert!(text.contains("working"), "{text}");
+    fleet.fake.machines[0].state = MachineState::Stopped;
+    let text = shown(&look(&fleet).await);
+    assert!(
+        text.contains("\nstopped") && !text.contains("working"),
+        "{text}"
+    );
+    record::forget("one", "seen-before").expect("forgotten");
+    assert!(look(&fleet).await.machines[0].look.is_none());
+}
+
+#[test]
+fn a_checkout_is_told_with_what_is_only_there() {
+    let mut checkout = CheckoutStatus {
+        directory: "web".to_owned(),
+        branch: Some("tabs".to_owned()),
+        unread: false,
+        uncommitted_files: 2,
+        unpushed_commits: 1,
+        stashes: 0,
+        pull_request: None,
+    };
+    assert_eq!(branch(&checkout), "tabs +2 ^1");
+    checkout.uncommitted_files = 0;
+    checkout.pull_request = Some(bcode_machine_models::PullRequestStatus {
+        number: 7,
+        url: String::new(),
+    });
+    assert_eq!(branch(&checkout), "tabs ^1 #7");
+    checkout.unread = true;
+    assert_eq!(branch(&checkout), "tabs ^1 ? #7");
+}
+
+const SOON: Duration = Duration::from_millis(50);
+
+fn after(limit: Duration) -> Instant {
+    Instant::now() + limit
+}
+
+/// The machine and the state of the first event.
+fn first(waited: &MachinesWaited) -> (&str, &'static str) {
+    assert_eq!(waited.outcome, WaitOutcome::Happened, "{waited:?}");
+    let event = &waited.events[0];
+    let state = event.agent.as_ref().map_or("", |agent| word(&agent.state));
+    (&event.machine, state)
+}
+
+/// What waiting comes to when `change` happens after the first look at every machine.
+async fn waited_with(fleet: &Fleet, change: impl FnOnce(&Fakes)) -> MachinesWaited {
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let which = all();
+    let ends = Some(after(Duration::from_secs(30)));
+    let waited = wait_for(&providers, &which, ends, SOON);
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        change(&fakes);
+    };
+    join(waited, change).await.0.expect("waited")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_ends_when_an_agent_ends_its_turn() {
+    for (ends, state) in [
+        (finished("Tabs"), "finished"),
+        (failed("Tabs", "the stream broke"), "failed"),
+        (asking("Tabs", "p1", "Run ls"), "waits for an answer"),
+        (limited("Tabs", false), "at a usage limit"),
+        (
+            session("Tabs", &[SessionActivityState::Unknown], None, 1),
+            "unknown",
+        ),
+    ] {
+        let fleet = Fleet::new(["web", "done", "gone"]);
+        let begun = working("Tabs");
+        let mut ends = ends;
+        ends.glance.session_id = begun.glance.session_id;
+        fleet.agents("web", &[begun]);
+        fleet.agents("done", &[finished("Docs"), failed("Old", "long ago")]);
+        fleet.write("gone", "unreachable", "");
+        let waited = waited_with(&fleet, |_| fleet.agents("web", &[ends])).await;
+        assert_eq!(first(&waited), ("web", state));
+        assert_eq!(waited.events.len(), 1);
+        let text = serde_json::to_string(&waited).expect("json");
+        let read: MachinesWaited = serde_json::from_str(&text).expect("waited");
+        assert_eq!((read.version, read), (MACHINE_STATUS_VERSION, waited));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_goes_on_while_a_limited_agent_does() {
+    let fleet = Fleet::new(["web"]);
+    let begun = limited("Tabs", true);
+    let mut ends = limited("Tabs", false);
+    ends.glance.session_id = begun.glance.session_id;
+    fleet.agents("web", &[begun]);
+    let waited = waited_with(&fleet, |_| fleet.agents("web", &[ends])).await;
+    assert_eq!(first(&waited), ("web", "at a usage limit"));
+    // One that ended before is no reason to wait.
+    let fakes = fleet.fakes();
+    let waited = wait_for(&fakes.providers(), &all(), None, SOON).await;
+    assert_eq!(waited.expect("waited").outcome, WaitOutcome::NothingWorks);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_bcode_tells_that_an_agent_stopped() {
+    let fleet = Fleet::new(["old"]);
+    let agent = working("Tabs");
+    let id = agent.glance.session_id;
+    fleet.agents("old", &[agent]);
+    let sessions = std::fs::read_to_string(fleet.home("old").join("sessions")).expect("sessions");
+    // Its list names no parent as `null`, and it knows no `session status`.
+    let sessions = sessions.replacen('{', "{\"parent_id\":null,", 1);
+    fleet.write("old", "sessions", &sessions);
+    fleet.write("old", "does", "running");
+    fleet.program(
+        "old",
+        "bcode",
+        "#!/bin/sh\ncase \"$*\" in\n\"session list --all-directories --json\") cat \"$HOME/sessions\" ;;\n\
+         \"session activity\"*) printf '%s\\t[\"%s\"]\\n' \"$3\" \"$(cat \"$HOME/does\")\" ;;\n\
+         *) exit 2 ;;\nesac\n",
+    );
+    let waited = waited_with(&fleet, |_| fleet.write("old", "does", "idle")).await;
+    assert_eq!(first(&waited), ("old", "ended"));
+    let agent = waited.events[0].agent.as_ref().expect("agent");
+    assert_eq!(agent.session_id, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_never_answers_holds_up_nobody() {
+    let fleet = Fleet::new(["web", "slow"]);
+    // It takes 20 seconds for each look.
+    fleet.write("slow", "slow", "");
+    let begun = working("Tabs");
+    let mut ends = finished("Tabs");
+    ends.glance.session_id = begun.glance.session_id;
+    fleet.agents("web", &[begun]);
+    let start = Instant::now();
+    let waited = waited_with(&fleet, |_| fleet.agents("web", &[ends])).await;
+    assert_eq!(first(&waited), ("web", "finished"));
+    assert!(start.elapsed() < Duration::from_secs(8));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_works_is_only_said_where_everybody_tells() {
+    let fleet = Fleet::new(["web", "gone", "mute"]);
+    fleet.agents("web", &[finished("Tabs")]);
+    fleet.write("gone", "unreachable", "");
+    fleet.program("mute", "bcode", "#!/bin/sh\nexit 2\n");
+    let fakes = fleet.fakes();
+    let waited = wait_for(&fakes.providers(), &all(), None, SOON).await;
+    let waited = waited.expect("waited");
+    assert_eq!(waited.outcome, WaitOutcome::Unknown);
+    assert_eq!(waited.problems.len(), 2, "{:?}", waited.problems);
+    // The newest agents are still told.
+    assert_eq!(waited.events[0].machine, "web");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_does_not_last_when_nothing_works_or_the_time_is_up() {
+    let fleet = Fleet::new(["web"]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    fleet.agents("web", &[finished("Tabs")]);
+    let ended = async |limit: Option<Duration>| {
+        let waited = wait_for(&providers, &all(), limit.map(after), SOON).await;
+        waited.expect("waited")
+    };
+    let nothing = ended(None).await;
+    assert_eq!(nothing.outcome, WaitOutcome::NothingWorks);
+    assert_eq!(nothing.events.len(), 1);
+    // A silent agent may go on.
+    fleet.agents("web", &[silent("Tabs")]);
+    assert_eq!(ended(Some(SOON)).await.outcome, WaitOutcome::TimeIsUp);
+    // One that asks already is told at once.
+    fleet.agents("web", &[asking("Tabs", "p1", "Run ls")]);
+    assert_eq!(first(&ended(None).await).0, "web");
+    let nobody = Which::new(&["wbe".to_owned()], false);
+    assert!(wait_for(&providers, &nobody, None, SOON).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_ends_while_its_agent_works_is_told() {
+    let fleet = Fleet::new(["web"]);
+    fleet.agents("web", &[working("Tabs")]);
+    let waited = waited_with(&fleet, |fakes| {
+        fakes.set("web", MachineState::Stopped);
+        // As when the connection ends with the machine.
+        fleet.write("web", ".profile", "exit 255\n");
+        fleet.write("web", "unreachable", "");
+    })
+    .await;
+    assert_eq!(first(&waited), ("web", ""));
+    let text = told(&waited.events[0]);
+    assert!(text.contains("stopped"), "{text}");
+}
+
+/// What `most` makes of looks that take so many seconds.
+async fn in_time(seconds: impl IntoIterator<Item = u64>) -> (usize, Vec<usize>, u64) {
+    let began = tokio::time::Instant::now();
+    let mut looks: Vec<BoxFuture<'_, bool>> = Vec::new();
+    for seconds in seconds {
+        looks.push(Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            seconds < 30
+        }));
+    }
+    let (found, late) = most(looks, 48, |answered| *answered).await;
+    let late = late.into_iter().collect();
+    (found.len(), late, began.elapsed().as_secs())
+}
+
+#[tokio::test(start_paused = true)]
+async fn those_that_waited_for_their_turn_get_as_long_as_the_first() {
+    // Each of 64 takes 6 seconds, and 48 are looked at at once.
+    assert_eq!(in_time([6; 64]).await, (64, vec![], 12));
+    assert_eq!(in_time([15; 100]).await, (100, vec![], 45));
+    // One of few that needs longer than all others is given up.
+    let few = (0..40).map(|at| if at == 7 { 30 } else { 1 });
+    assert_eq!(in_time(few).await, (39, vec![7], 10));
+    // Of many, that one began with the first and has had its time already.
+    let many = (0..64).map(|at| if at == 7 { 30 } else { 1 });
+    assert_eq!(in_time(many).await, (63, vec![7], 11));
+}
+
+#[tokio::test]
+async fn a_provider_that_failed_is_asked_again_for_the_next_look() {
+    let mut fleet = Fleet::new(["web"]);
+    fleet.fake.fails_at_first = 1;
+    let fakes = fleet.fakes();
+    let mut providers = fakes.providers().afresh();
+    let found = gather(&providers, &all(), look::LIMIT).await;
+    assert_eq!(found.machines.len(), 0);
+    let problems = &found.problems;
+    assert!(problems[0].ends_with("plugin.one: not yet"), "{problems:?}");
+    providers.ask_again();
+    let found = gather(&providers, &all(), look::LIMIT).await;
+    assert_eq!((found.machines.len(), found.problems.len()), (1, 0));
+    // One without a problem is not.
+    fakes.asked();
+    providers.ask_again();
+    gather(&providers, &all(), look::LIMIT).await;
+    assert!(!fakes.asked().contains(&"plugin.one describe".to_owned()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_looks_at_a_machine_that_sleeps() {
+    let mut fleet = Fleet::new(["naps", "awake"]);
+    fleet.fake.machines[0].state = MachineState::Stopped;
+    fleet.fake.asleep = vec!["naps"];
+    fleet.agents("naps", &[asking("Tabs", "p1", "Run ls")]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let found = gather(&providers, &all(), look::LIMIT).await;
+    let naps = found.machines.iter().find(|one| one.machine.name == "naps");
+    let naps = naps.expect("naps");
+    assert!(naps.asleep && naps.look.is_none());
+    assert!(shown(&found).contains("\nasleep"));
+    let waited = wait_for(&providers, &all(), None, SOON).await;
+    assert_eq!(waited.expect("waited").outcome, WaitOutcome::NothingWorks);
+    let reached = fakes.asked();
+    let reached = reached.iter().filter(|it| it.ends_with(" reach"));
+    // Each look at the other one had a connection of its own, which would keep it awake.
+    assert_eq!(reached.count(), 2);
+}
+
+/// What a machine with a damaged session tells: that session is only an issue.
+async fn look_beside_a_damaged_session(agents: &[SessionStatus]) -> MachineLook {
+    let fleet = Fleet::new(["web"]);
+    fleet.agents("web", agents);
+    let status = std::fs::read_to_string(fleet.home("web").join("status")).expect("status");
+    let damaged = status.replace("\"issues\":[]", "\"issues\":[\"an old one is damaged\"]");
+    assert_ne!(damaged, status);
+    fleet.write("web", "status", &damaged);
+    let found = gather(&fleet.fakes().providers(), &all(), look::LIMIT).await;
+    let text = shown(&found);
+    let lines: Vec<_> = text.lines().skip(1).collect();
+    // The line of what is not known tells why, and hides none of the others.
+    assert_eq!(lines.len(), agents.len() + 1, "{text}");
+    assert!(lines[0].starts_with("unknown  web"), "{text}");
+    assert!(lines[0].ends_with("an old one is damaged"), "{text}");
+    let look = found.machines[0].look.clone().expect("look");
+    assert!(look.agents_unknown);
+    look
+}
+
+#[tokio::test]
+async fn waiting_goes_on_while_an_agent_works_beside_a_damaged_session() {
+    let works = look_beside_a_damaged_session(&[working("Tabs")]).await;
+    let nothing = look_beside_a_damaged_session(&[]).await;
+    let mut seen = Seen::default();
+    for _ in 0..3 * MOST_LOST {
+        assert_eq!(seen.take(&works), []);
+        assert_eq!(seen.prospect(MachineState::Running), Prospect::Open);
+    }
+    assert!(seen.problem.is_some());
+    // Looks that do not show it count, and only those that follow each other.
+    for _ in 1..MOST_LOST {
+        seen.take(&nothing);
+    }
+    assert_eq!(seen.prospect(MachineState::Running), Prospect::Open);
+    seen.take(&works);
+    for _ in 1..MOST_LOST {
+        seen.take(&nothing);
+    }
+    assert_eq!(seen.prospect(MachineState::Running), Prospect::Open);
+    seen.take(&nothing);
+    assert_eq!(seen.prospect(MachineState::Running), Prospect::Unknown);
+}
+
+#[tokio::test]
+async fn a_machine_that_does_not_tell_of_its_agents_is_not_shown_as_one_without() {
+    let fleet = Fleet::new(["busy", "web"]);
+    fleet.agents("busy", &[working("Docs")]);
+    fleet.agents("web", &[asking("Tabs", "p1", "Run rm -r build")]);
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    gather(&providers, &all(), look::LIMIT).await;
+    fleet.program("web", "bcode", "#!/bin/sh\nexit 2\n");
+    // Also the second time, what was asked is still known.
+    for _ in 0..2 {
+        let found = gather(&providers, &all(), look::LIMIT).await;
+        assert_eq!(found.machines[0].machine.name, "web");
+        let text = shown(&found);
+        let line = text.lines().nth(1).expect("line");
+        assert!(line.starts_with("unknown  web"), "{text}");
+        let asked = "waits for an answer: Run rm -r build";
+        assert!(line.contains("as of ") && line.contains(asked), "{text}");
+        assert!(!text.contains("no agent"), "{text}");
+    }
+    let one = &fleet.fake.machines[1];
+    let provider = providers.all().await[0];
+    let kept = look::kept(provider, one).expect("kept");
+    assert_eq!(kept.agents.len(), 1);
+    // Once it tells again, that counts.
+    fleet.program("web", "bcode", "#!/bin/sh\ncat \"$HOME/status\"\n");
+    fleet.agents("web", &[]);
+    let text = shown(&gather(&providers, &all(), look::LIMIT).await);
+    assert!(
+        text.contains("no agent") && !text.contains("unknown"),
+        "{text}"
+    );
+    assert_eq!(look::kept(provider, one).expect("kept").agents.len(), 0);
+}
