@@ -149,8 +149,11 @@ impl Plugin for DefaultAgentsPlugin {
     }
 }
 
-/// `agent-profile/v1`. Every operation is local computation over the caller's effective
-/// configuration and the policy state file.
+/// `agent-profile/v1`. Every operation is local computation, normally over the caller's effective
+/// configuration and the runtime permissions state file. `policy_status`, and other operations
+/// without a usable effective configuration, load the local configuration instead.
+/// `preview_command` uses only the caller's configuration: it never loads the local one and
+/// leaves the state file out.
 impl contract::v1::AgentProfile for DefaultAgentsPlugin {
     fn list_agents(
         &self,
@@ -396,9 +399,11 @@ fn claim_exposes(agent_id: &str, mutating: bool) -> bool {
 
 /// Expose tools that a connected application offers in the session through a claim.
 ///
-/// The claim is an exposure choice, like the default build tools: it never grants permission,
-/// so mutating tools still ask. A tool stays hidden when configuration disables it, when the
-/// agent's tool map turns it off, or when the tool default is `none`.
+/// The claim is an exposure choice, like the default build tools: it adds no permission rule,
+/// so a mutating tool still asks unless an exact rule for it decides otherwise, or it needs no
+/// permission because its application confirms each call. A claim does not expose a tool that
+/// configuration disables or the agent's tool map turns off, nor any tool when the tool default
+/// is `none`.
 fn expose_claimed_tools(
     agent: &mut AgentConfig,
     tools_config: &bcode_config::ToolsConfig,
