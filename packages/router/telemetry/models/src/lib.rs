@@ -121,6 +121,9 @@ pub enum RoutingEventKind {
     DynamicPolicyAdjustment,
     UserPreferenceApplied,
     IntrospectionRefresh,
+    /// A kind that this version does not know, as of an event that a newer one recorded.
+    #[serde(other)]
+    Unknown,
 }
 
 impl RoutingEventKind {
@@ -136,6 +139,23 @@ impl RoutingEventKind {
             Self::DynamicPolicyAdjustment => "dynamic_policy_adjustment",
             Self::UserPreferenceApplied => "user_preference_applied",
             Self::IntrospectionRefresh => "introspection_refresh",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Returns the event kind with a name from [`Self::as_str`], or [`Self::Unknown`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "route_decision" => Self::RouteDecision,
+            "judge_invocation" => Self::JudgeInvocation,
+            "controls_applied" => Self::ControlsApplied,
+            "provider_attempt" => Self::ProviderAttempt,
+            "fallback_attempt" => Self::FallbackAttempt,
+            "dynamic_policy_adjustment" => Self::DynamicPolicyAdjustment,
+            "user_preference_applied" => Self::UserPreferenceApplied,
+            "introspection_refresh" => Self::IntrospectionRefresh,
+            _ => Self::Unknown,
         }
     }
 }

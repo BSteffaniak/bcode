@@ -52,28 +52,20 @@ impl TelemetryStore {
     /// Creates a `SQLite` telemetry store using `switchy_database`.
     ///
     /// An existing database at `path` is reused. Missing parent directories and
-    /// tables are created, and an attempt is made to add newer columns to an
-    /// older `usage_events` table; failures to add them are ignored.
+    /// tables are created, and newer columns are added to an older `usage_events`
+    /// table.
     ///
     /// # Errors
     ///
     /// Returns an error when the `SQLite` database cannot be opened or the
-    /// telemetry schema cannot be initialized.
+    /// telemetry schema cannot be initialized or upgraded.
     pub async fn sqlite(path: &Path) -> Result<Self, TelemetryError> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let database = switchy_database_connection::init_sqlite_rusqlite(Some(path))?;
         create_telemetry_tables(&*database).await?;
-        for (name, data_type) in ADD_USAGE_EVENT_COLUMNS {
-            if let Err(error) = alter_table("usage_events")
-                .add_column((*name).to_owned(), data_type.clone(), true, None)
-                .execute(&*database)
-                .await
-            {
-                drop(error);
-            }
-        }
+        add_missing_usage_columns(&*database).await?;
         Ok(Self {
             backend: TelemetryBackend::Database(Arc::new(database)),
         })
@@ -435,6 +427,26 @@ async fn create_telemetry_tables(database: &dyn Database) -> Result<(), Database
     Ok(())
 }
 
+/// Adds the columns that an older `usage_events` table lacks.
+async fn add_missing_usage_columns(database: &dyn Database) -> Result<(), DatabaseError> {
+    for (name, data_type) in ADD_USAGE_EVENT_COLUMNS {
+        if database.column_exists("usage_events", name).await? {
+            continue;
+        }
+        let added = alter_table("usage_events")
+            .add_column((*name).to_owned(), data_type.clone(), true, None)
+            .execute(database)
+            .await;
+        // Another process may have added it in the meantime.
+        if let Err(error) = added
+            && !database.column_exists("usage_events", name).await?
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 const ADD_USAGE_EVENT_COLUMNS: &[(&str, DataType)] = &[
     ("provider", DataType::Text),
     ("upstream_model", DataType::Text),
@@ -559,7 +571,7 @@ fn row_to_routing_event(row: &Row) -> RoutingEvent {
         event_id: get_string(row, "event_id"),
         session_id: optional_string_column(row, "session_id"),
         request_id: get_string(row, "request_id"),
-        kind: routing_event_kind(&get_string(row, "kind")),
+        kind: RoutingEventKind::from_name(&get_string(row, "kind")),
         client: optional_string_column(row, "client"),
         payload: row
             .get("payload_json")
@@ -569,19 +581,6 @@ fn row_to_routing_event(row: &Row) -> RoutingEvent {
                     .and_then(|value| serde_json::from_str(value).ok())
             })
             .unwrap_or(Value::Null),
-    }
-}
-
-fn routing_event_kind(value: &str) -> RoutingEventKind {
-    match value {
-        "judge_invocation" => RoutingEventKind::JudgeInvocation,
-        "controls_applied" => RoutingEventKind::ControlsApplied,
-        "provider_attempt" => RoutingEventKind::ProviderAttempt,
-        "fallback_attempt" => RoutingEventKind::FallbackAttempt,
-        "dynamic_policy_adjustment" => RoutingEventKind::DynamicPolicyAdjustment,
-        "user_preference_applied" => RoutingEventKind::UserPreferenceApplied,
-        "introspection_refresh" => RoutingEventKind::IntrospectionRefresh,
-        _ => RoutingEventKind::RouteDecision,
     }
 }
 
@@ -683,6 +682,89 @@ mod tests {
             }
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_upgrade_of_an_older_table_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path =
+            std::env::temp_dir().join(format!("brouter-telemetry-read-only-{}.db", now_millis()));
+        let database = switchy_database_connection::init_sqlite_rusqlite(Some(&path)).unwrap();
+        create_table("usage_events")
+            .column(Column {
+                name: "id".to_owned(),
+                nullable: false,
+                auto_increment: false,
+                data_type: DataType::Int,
+                default: None,
+            })
+            .primary_key("id")
+            .execute(&*database)
+            .await
+            .unwrap();
+        create_telemetry_tables(&*database).await.unwrap();
+        drop(database);
+        let set_mode = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o400);
+        // Root may write anyway.
+        if std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .is_err()
+        {
+            let error = TelemetryStore::sqlite(&path).await.unwrap_err();
+            assert!(matches!(error, TelemetryError::Database(_)), "{error}");
+        }
+        set_mode(0o600);
+        TelemetryStore::sqlite(&path).await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_event_kind_of_a_newer_version_is_unknown() {
+        let path = std::env::temp_dir().join(format!("brouter-telemetry-kind-{}.db", now_millis()));
+        let store = TelemetryStore::sqlite(&path).await.unwrap();
+        let TelemetryBackend::Database(database) = &store.backend else {
+            panic!("expected database backend");
+        };
+        for kind in ["route_decision", "introspection_refresh", "teleportation"] {
+            database
+                .insert("routing_events")
+                .value("timestamp_ms", 1_i64)
+                .value("event_id", kind)
+                .value("request_id", "r")
+                .value("kind", kind)
+                .value("payload_json", "{}")
+                .execute(&***database)
+                .await
+                .unwrap();
+        }
+        let kinds = store
+            .routing_events()
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                RoutingEventKind::RouteDecision,
+                RoutingEventKind::IntrospectionRefresh,
+                RoutingEventKind::Unknown
+            ]
+        );
+        std::fs::remove_file(path).unwrap();
+        for kind in kinds {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+        let parsed = serde_json::from_value::<RoutingEventKind>(json!("teleportation")).unwrap();
+        assert_eq!(parsed, RoutingEventKind::Unknown);
     }
 
     #[tokio::test]
