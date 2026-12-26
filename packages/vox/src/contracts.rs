@@ -116,6 +116,12 @@ pub trait Recognizer: Send {
         options: &RecognitionOptions,
         cancel: &Cancellation,
     ) -> Result<Transcript>;
+    /// Whether [`RecognitionOptions::vocabulary`] takes effect. If not, callers leave it out
+    /// and tell the user; see
+    /// [`drop_unsupported_hints`](crate::recognition::drop_unsupported_hints).
+    fn supports_vocabulary(&self) -> bool {
+        true
+    }
 }
 /// Speech gate returns whether a recording contains speech.
 pub trait SpeechGate: Send {

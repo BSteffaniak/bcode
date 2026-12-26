@@ -162,6 +162,41 @@ fn a_panic_in_recognition_costs_one_dictation() {
 }
 
 #[test]
+fn a_vocabulary_without_support_is_left_out_and_reported_once() {
+    let mut config = Config {
+        model_path: Some("/private/models/parakeet.gguf".into()),
+        ..Config::default()
+    };
+    config.recognition.vocabulary = vec!["Vox".into()];
+
+    let stage = Stage::default();
+    let handle = stage.spawn(config.clone());
+    dictate(&stage, &handle);
+    assert_eq!(stage.with(|script| script.vocabulary.clone()), ["Vox"]);
+    assert_eq!(stage.with(|script| script.reports.len()), 0);
+
+    let stage = Stage::default();
+    stage.with(|script| script.no_vocabulary = true);
+    let handle = stage.spawn(config);
+    dictate(&stage, &handle);
+    // A panic makes it load again; the user already knows.
+    stage.with(|script| script.panic = true);
+    handle.action(Action::Start).unwrap();
+    handle.action(Action::Stop).unwrap();
+    until_status(&handle, "it fails", failed);
+    dictate(&stage, &handle);
+    assert_eq!(stage.with(|script| script.vocabulary.len()), 0);
+    let reports = stage.with(|script| std::mem::take(&mut script.reports));
+    let about: Vec<_> = reports
+        .iter()
+        .filter(|report| report.contains("`vocabulary`"))
+        .collect();
+    assert_eq!(about.len(), 1, "{reports:?}");
+    assert!(about[0].contains("parakeet.gguf"));
+    assert!(!about[0].contains("/private"));
+}
+
+#[test]
 fn shutdown_ends_the_workers_after_a_failed_load() {
     let stage = Stage::default();
     stage.with(|script| script.load_errors.push_back(Error::Busy));

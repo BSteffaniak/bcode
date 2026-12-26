@@ -174,6 +174,7 @@ fn silence_skips_recognizer_construction_and_text_processing() {
         &Processor,
         &Cancellation::new(),
         || panic!("silence must not construct a recognizer"),
+        |_| panic!("nothing to tell"),
     )
     .unwrap();
     assert_eq!(transcript.text, "");
@@ -192,6 +193,7 @@ fn final_transcript_passes_through_processor_without_desktop_delivery() {
                 cancel_after_recognition: false,
             }))
         },
+        |_| panic!("nothing to tell"),
     )
     .unwrap();
     assert_eq!(transcript.text, "final:hello");
@@ -208,7 +210,8 @@ fn cancelled_or_oversize_input_never_constructs_recognizer() {
             &mut Gate(true),
             &Processor,
             &cancel,
-            || panic!("cancelled")
+            || panic!("cancelled"),
+            |_| panic!("nothing to tell"),
         ),
         Err(Error::Cancelled)
     ));
@@ -223,7 +226,8 @@ fn cancelled_or_oversize_input_never_constructs_recognizer() {
             &mut Gate(true),
             &Processor,
             &Cancellation::new(),
-            || panic!("oversize")
+            || panic!("oversize"),
+            |_| panic!("nothing to tell"),
         )
         .is_err()
     );
@@ -240,7 +244,8 @@ fn cancellation_after_recognition_discards_final_text() {
             &Cancellation::new(),
             || Ok(Box::new(FakeRecognizer {
                 cancel_after_recognition: true
-            }))
+            })),
+            |_| panic!("nothing to tell"),
         ),
         Err(Error::Cancelled)
     ));
@@ -259,6 +264,7 @@ fn recognition_failure_is_returned_without_retry_or_fallback() {
             calls += 1;
             Err(Error::Backend("not available".into()))
         },
+        |_| panic!("nothing to tell"),
     );
     assert!(matches!(result, Err(Error::Backend(_))));
     assert_eq!(calls, 1);
@@ -354,6 +360,49 @@ fn configuration_errors_tell_what_to_change() {
     assert_eq!(
         diagnostic(&error),
         "invalid configuration: compute must be one of: cpu, cpu-accel, auto, vulkan, metal"
+    );
+}
+
+struct WithoutVocabulary;
+impl Recognizer for WithoutVocabulary {
+    fn recognize(
+        &mut self,
+        _: &Recording,
+        options: &RecognitionOptions,
+        _: &Cancellation,
+    ) -> Result<Transcript> {
+        assert_eq!(options.vocabulary, [""; 0]);
+        Ok(Transcript {
+            text: "hello".into(),
+        })
+    }
+    fn supports_vocabulary(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_file_is_transcribed_without_an_unsupported_vocabulary_and_the_user_learns_it() {
+    let mut config = Config {
+        model_path: Some("/models/parakeet.gguf".into()),
+        ..Config::default()
+    };
+    config.recognition.vocabulary = vec!["Vox".into()];
+    let mut notices = Vec::new();
+    let transcript = transcribe_recording(
+        &recording(),
+        &config,
+        &mut Gate(true),
+        &Processor,
+        &Cancellation::new(),
+        || Ok(Box::new(WithoutVocabulary)),
+        |notice| notices.push(notice.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(transcript.text, "final:hello");
+    assert_eq!(
+        notices,
+        ["the model parakeet.gguf does not support `vocabulary`; dictation works without it"]
     );
 }
 

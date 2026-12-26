@@ -225,6 +225,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                         notify(&format!("recognition could not start: {error}"), cli.json);
                     })
                 },
+                |message| notify(message, cli.json),
             )?;
             cancel.check()?;
             let mut output = io::stdout().lock();
@@ -356,6 +357,7 @@ fn transcribe_recording<F>(
     processor: &dyn TextProcessor,
     cancel: &Cancellation,
     recognizer: F,
+    notify: impl FnOnce(&str),
 ) -> Result<Transcript>
 where
     F: FnOnce() -> Result<Box<dyn crate::contracts::Recognizer>>,
@@ -378,6 +380,12 @@ where
         });
     }
     let mut recognizer = recognizer()?;
+    let mut config = config.clone();
+    if let Some(notice) =
+        crate::recognition::drop_unsupported_hints(recognizer.as_ref(), &mut config)
+    {
+        notify(&notice);
+    }
     let transcript = recognizer.recognize(recording, &config.recognition, cancel)?;
     cancel.check()?;
     let text = processor.process(&transcript.text)?;

@@ -20,10 +20,14 @@ pub struct Script {
     pub hold_recognition: bool,
     /// The next recognition panics.
     pub panic: bool,
+    /// The recognizer lacks support for vocabulary.
+    pub no_vocabulary: bool,
     pub loads: usize,
     pub loading: bool,
     pub recordings: usize,
     pub recognitions: usize,
+    /// Vocabulary of the latest recognition.
+    pub vocabulary: Vec<String>,
     /// What the runtime told the user.
     pub reports: Vec<String>,
 }
@@ -146,17 +150,22 @@ impl Recognizer for Stage {
     fn recognize(
         &mut self,
         _: &Recording,
-        _: &RecognitionOptions,
+        options: &RecognitionOptions,
         _: &Cancellation,
     ) -> Result<Transcript> {
         let panics = self.with(|script| {
             script.recognitions += 1;
+            script.vocabulary.clone_from(&options.vocabulary);
             std::mem::take(&mut script.panic)
         });
         assert!(!panics, "the fake recognizer panics");
         self.until("recognition is released", |script| !script.hold_recognition);
         let text = self.with(|script| format!("text {}", script.recognitions));
         Ok(Transcript { text })
+    }
+
+    fn supports_vocabulary(&self) -> bool {
+        self.with(|script| !script.no_vocabulary)
     }
 }
 

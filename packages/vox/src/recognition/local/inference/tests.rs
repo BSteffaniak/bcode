@@ -79,7 +79,7 @@ fn missing_model_has_a_safe_explicit_error() {
 }
 
 #[test]
-fn vocabulary_is_not_silently_ignored() {
+fn recognition_refuses_a_vocabulary_the_model_would_ignore() {
     let options = RecognitionOptions {
         language: Some("en".into()),
         vocabulary: vec!["Vox".into()],

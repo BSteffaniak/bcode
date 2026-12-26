@@ -16,8 +16,9 @@ mod inference;
 /// # Errors
 ///
 /// * Returns [`crate::Error::Unsupported`] when `local-inference` or the
-///   requested compute/model capabilities or recognition hints are unavailable,
-///   or the native library is incompatible with this build.
+///   requested compute/model capabilities or language are unavailable,
+///   or the native library is incompatible with this build. A vocabulary without
+///   support is no error here; see [`Recognizer::supports_vocabulary`].
 /// * Returns [`crate::Error::Invalid`] for invalid configuration, a missing
 ///   model path/file, or malformed recognition options.
 /// * Returns [`crate::Error::Backend`] for model loading or session

@@ -74,7 +74,8 @@ pub(super) fn recognizer(config: &Config) -> Result<Box<dyn Recognizer>> {
         }
     }
     let vocabulary = model.supports(Feature::Vocabulary);
-    validate_options(&capabilities, vocabulary, &config.recognition)?;
+    // The caller leaves out a vocabulary without support; `recognize` refuses it.
+    validate_options(&capabilities, true, &config.recognition)?;
     let session = model.session().map_err(|error| native_error(&error))?;
     let limits = session.limits().map_err(|error| native_error(&error))?;
     Ok(Box::new(LocalRecognizer {
@@ -143,6 +144,10 @@ impl Recognizer for LocalRecognizer {
             final_transcript(result, aborted, truncated)
         })
     }
+
+    fn supports_vocabulary(&self) -> bool {
+        self.vocabulary
+    }
 }
 
 fn validate_options(
@@ -169,7 +174,7 @@ fn validate_options(
     if !options.vocabulary.is_empty() && !vocabulary {
         // Upstream may otherwise silently ignore vocabulary with a warning.
         return Err(Error::Unsupported(
-            "local model does not support priority vocabulary".into(),
+            "local model does not support `vocabulary`".into(),
         ));
     }
     if options

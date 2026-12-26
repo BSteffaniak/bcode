@@ -84,8 +84,9 @@ pub fn spawn(config: Config) -> Result<Handle> {
 /// Until then the capture ownership is free, so another process can dictate; while it does,
 /// loading again fails as busy.
 ///
-/// `report` receives each failure when it happens. It runs on a worker and must not block.
-/// The messages contain no audio, transcripts or credentials.
+/// `report` receives what the user should learn: each failure when it happens, and once that
+/// a configured hint has no effect. It runs on a worker and must not block. The messages
+/// contain no audio, transcripts or credentials.
 ///
 /// # Errors
 /// Returns an error of `configuration`, invalid configuration, singleton contention (`Busy`),
@@ -214,6 +215,7 @@ where
     L: FnMut() -> Result<(Microphone, LoadEngine)>,
 {
     let mut engine = None;
+    let mut said = None;
     while let Some(work) = shared.work() {
         match work {
             Work::Load => {
@@ -223,12 +225,23 @@ where
                     shared.reserve(reserve.as_mut())?;
                     let (microphone, rest) = load()?;
                     shared.offer_microphone(microphone);
-                    rest()
+                    let mut loaded = rest()?;
+                    let notice = crate::recognition::drop_unsupported_hints(
+                        loaded.recognizer.as_ref(),
+                        &mut loaded.config,
+                    );
+                    Ok((loaded, notice))
                 });
                 match loaded.unwrap_or_else(|| Err(panicked())) {
-                    Ok(loaded) => {
+                    Ok((loaded, notice)) => {
                         engine = Some(loaded);
                         shared.loaded();
+                        if let Some(notice) = notice
+                            && said.as_ref() != Some(&notice)
+                        {
+                            (shared.report)(&notice);
+                            said = Some(notice);
+                        }
                     }
                     Err(error) => shared.load_failed(&error),
                 }

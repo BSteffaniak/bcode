@@ -42,7 +42,7 @@ If `serve` cannot initialize the model, audio or delivery, it keeps running, wri
 
 While the model is loading, `vox start` already records; the recording is transcribed once the model has loaded. `vox cancel` discards what is recorded or transcribed at that moment, and the next start records at once, even if the cancelled transcription has not returned yet.
 
-Local recognition fails to initialize when `vocabulary` is set, as in `examples/config.toml`, and the model does not support it; remove that setting for such a model.
+If the model does not support `vocabulary`, dictation works without it, and `serve` and `transcribe` say so once on stderr. The Whisper models of the catalog support it, the Parakeet model does not; `replacements` work with every model.
 
 `vox doctor` rejects unknown settings and values and names the allowed values; `serve` and `transcribe` refuse them as well. An unknown value of a setting without use, such as `compute` with the cloud backend, is only a warning of `vox doctor`.
 

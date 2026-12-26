@@ -62,7 +62,8 @@ An embedding host must account for that process-level behavior when calling run(
 JSON line per changed state, polling every 250 ms; service failures terminate the
 watch, with no reconnect or action retry. A `failed` state carries the reason.
 Errors go to stderr and are redacted. `serve` also writes each failed dictation to
-stderr; with `--json` as `{ "notice": ... }`.
+stderr, and once that the model does not support `vocabulary`; with `--json` as
+`{ "notice": ... }`.
 Exit codes: 0 success, 2 invalid input/config, 130 cancellation, 1 other failure.
 Doctor fails for unknown settings and values and names the allowed values. Unknown
 values of settings that the backend or delivery does not use are warnings
