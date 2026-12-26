@@ -5017,8 +5017,9 @@ impl SessionView {
         )
     }
 
-    /// Inspect all owned projector state, including the semantic snapshot and
-    /// retained fences which may outlive visible transcript items.
+    /// Inspect all owned projector state except the bookkeeping of [`window_ops`],
+    /// including the semantic snapshot and retained fences which may outlive
+    /// visible transcript items.
     ///
     /// # Errors
     /// Returns an error on a nested rejection, structural limit, or overflow.

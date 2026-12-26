@@ -313,7 +313,8 @@ impl Builder<'_> {
 /// The composer submission whose canonical user message `event` projects, with native resend
 /// suffixes removed so it names the identity the composer staged.
 ///
-/// Malformed envelopes project nothing and therefore name no submission.
+/// The event is not validated: a malformed one can name a submission although
+/// [`project_external_event`] rejects it and no user message appears.
 #[must_use]
 pub fn projected_submission_id(event: &SessionEvent) -> Option<&str> {
     let submission = match &event.kind {

@@ -44,6 +44,8 @@ pub fn newest_observations<'a>(
 }
 
 /// Bounded parent bird's-eye summary. Counts describe observed sessions, not all descendants.
+///
+/// Only `pages` are counted: include `root` there to count its children.
 #[must_use]
 pub fn overview_label<'a>(
     root: &SessionActivityPage,

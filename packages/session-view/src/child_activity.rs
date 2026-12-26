@@ -156,7 +156,10 @@ fn merge_observation(
 }
 
 /// Combine a watch's loaded windows in cursor order, keeping the newest facts
-/// per session. Continuations never claim whole-scope completeness on their own.
+/// per session.
+///
+/// Mark the coverage of a last continuation `Partial` first. One that is `Complete` and has no
+/// children counts as an own-only observation, so the result keeps the previous `next_after`.
 #[must_use]
 pub fn combine_activity_windows(pages: Vec<SessionActivityPage>) -> Option<SessionActivityPage> {
     use std::collections::btree_map::Entry;
