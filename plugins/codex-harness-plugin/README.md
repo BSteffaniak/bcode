@@ -19,8 +19,9 @@ contract, not a model provider. Verified against the installed Codex CLI `0.164.
   * `harness-recovery/v1` — exact resume preflight and physical release evidence;
   * `harness-terminal-auth/v1` — client-terminal `codex login` preparation;
   * `harness-tool-queue/v1` — host-issued ordinary-tool queue for bridged Bcode tools
-    advertised via `thread/start` `dynamicTools` and executed on `item/tool/call` (ephemeral
-    inspection/auth threads remain `no_mcp`-isolated with no bridged tools). `[managed_tools]`
+    advertised via `thread/start` `dynamicTools` and executed on `item/tool/call` (inspection
+    and auth start no thread; `CodexSession::open_ephemeral` threads get no bridged tools and
+    refuse configured MCP servers). `[managed_tools]`
     declares Codex's `covered_tools` (`shell.run`, `filesystem.write`, `filesystem.edit`,
     `filesystem.multi_edit`, `web.search`) with no MCP `bridge_tool_prefix`.
 * The plugin is `concurrent`: operations serialize on retained state, and only an
@@ -36,10 +37,11 @@ contract, not a model provider. Verified against the installed Codex CLI `0.164.
 `plugins.config."bcode.codex-harness"` decodes into `config::Config`:
 
 ```toml
+[plugins.config."bcode.codex-harness"]
 # Optional; defaults to the instance's CODEX_HOME.
 auth_working_directory = "/absolute/dir"
 
-[instances.codex]            # written by setup discovery
+[plugins.config."bcode.codex-harness".instances.codex]  # written by setup discovery
 executable    = "/etc/profiles/per-user/me/bin/codex"   # PATH spelling, not the store path
 codex_home    = "/home/me/.codex"
 exact_version = "0.164.0"
@@ -48,6 +50,9 @@ exact_version = "0.164.0"
 A present instance entry must match the generic instance exactly (executable, namespace,
 `bcode.codex` provider, native or vault custody); otherwise every operation fails closed.
 Absent entries keep the legacy behavior of using the generic instance alone.
+
+Update `exact_version` after upgrading Codex: sessions still open with a stale value, but the
+client refuses the `codex login` handoff.
 
 The generic instance is not declared here. Add it through Setup, or declare it under
 [`plugins.config."bcode.harness"`](../harness-plugin/README.md#external-instance-configuration),
@@ -119,7 +124,8 @@ Normalization follows `docs/claude-code-native-parity-contract.md`:
   does not interpret (output deltas, diffs, rate limits, warnings), so streaming cannot
   exhaust the bounded queue. A waiting observe holds a live-only page for up to 10 ms, and not
   at all after 80 ms without a live flush.
-* Pages with nothing to transfer carry no retention page and no successor cursor.
+* Pages with nothing to transfer carry no retention page and return the current cursor
+  unchanged in `next_after`.
 * Approvals carry `tool_name` (`shell` / `apply_patch`) and a bounded `input_preview` (command,
   cwd and reason, or the retained diff).
 * Failed turns produce a closed-vocabulary `Diagnostic` (`native_unauthorized`,
