@@ -605,7 +605,54 @@ pub(super) fn render_filesystem_find_result(artifact: &ToolArtifactView) -> Opti
 }
 
 pub(super) fn render_filesystem_grep_result(artifact: &ToolArtifactView) -> Option<Containers> {
+    let metadata = &artifact.artifact.metadata;
+    let list = |key| metadata.get(key).and_then(serde_json::Value::as_array);
+    if let Some(files) = list("files") {
+        let files = files
+            .iter()
+            .filter_map(|file| Some((file.as_str()?, None)))
+            .collect::<Vec<_>>();
+        return Some(render_matching_files(
+            metadata,
+            "Files with matches",
+            &files,
+        ));
+    }
+    if let Some(counts) = list("counts") {
+        let files = counts
+            .iter()
+            .filter_map(|file| {
+                let path = file.get("path").and_then(serde_json::Value::as_str)?;
+                Some((path, file.get("count").and_then(serde_json::Value::as_u64)))
+            })
+            .collect::<Vec<_>>();
+        return Some(render_matching_files(metadata, "Match counts", &files));
+    }
     render_grep_matches(artifact, "Search matches")
+}
+
+/// The files that a search found, each with the number of its matches if that is known.
+fn render_matching_files(
+    metadata: &serde_json::Value,
+    title: &str,
+    files: &[(&str, Option<u64>)],
+) -> Containers {
+    container! {
+        div border=((1, surface::BORDER)) border-radius=((radius::CONTROL)) background=(surface::INSET) padding=((space::S10)) margin-top=((space::SM)) {
+            div color=(color::INFO) margin-bottom=((space::S6)) { (format!("{title} ({})", files.len())) }
+            @if files.is_empty() { div color=(color::MUTED) font-size=((typeface::LABEL)) { "No text matches." } }
+            @for (path, count) in files.iter().take(30) {
+                div color=(color::STRONG) font-size=((typeface::LABEL)) font-family="monospace" white-space="preserve-wrap" border-top=((1, surface::BORDER)) padding-top=((space::XS)) margin-top=((space::XS)) {
+                    (*path)
+                    @if let Some(count) = count { ": " (count.to_string()) }
+                }
+            }
+            @if files.len() > 30 {
+                div color=(color::MUTED) font-size=((typeface::LABEL)) margin-top=((space::SM)) { "… " ((files.len() - 30).to_string()) " more files" }
+            }
+            (filesystem_result_metadata(metadata))
+        }
+    }
 }
 
 pub(super) fn render_filesystem_stat_result(artifact: &ToolArtifactView) -> Option<Containers> {
