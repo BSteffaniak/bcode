@@ -5668,4 +5668,57 @@ status = "stable"
             }
         }
     }
+
+    #[tokio::test]
+    async fn mantle_anthropic_offers_the_claude_models_that_it_serves() {
+        let picker = |api_surface: &str| {
+            let list = model_list(
+                vec![listed_model("anthropic.claude-opus-5", true)],
+                bcode_model::ModelCatalogPolicy::ExpandSupported {
+                    provider_id: "bedrock".to_string(),
+                    target: bcode_model::ModelCatalogSupportHint {
+                        provider: "bedrock".to_string(),
+                        auth_mode: "bearer_token".to_string(),
+                        api_surface: api_surface.to_string(),
+                        integration: Some("bcode".to_string()),
+                    },
+                    authority: bcode_model::ModelListAuthority::Authoritative,
+                },
+            );
+            async move {
+                ModelCatalogResolver::embedded()
+                    .resolve_view(
+                        list,
+                        None,
+                        None,
+                        &BTreeSet::new(),
+                        ModelListView::UserVisible,
+                    )
+                    .await
+                    .models
+                    .into_iter()
+                    .map(|model| model.model_id)
+                    .filter(|id| id.contains("claude"))
+                    .collect::<BTreeSet<_>>()
+            }
+        };
+        assert_eq!(
+            picker("messages").await,
+            [
+                "anthropic.claude-fable-5",
+                "anthropic.claude-fable-5-1",
+                "anthropic.claude-mythos-5",
+                "anthropic.claude-opus-4-7",
+                "anthropic.claude-opus-5",
+                "anthropic.claude-sonnet-5",
+            ]
+            .map(str::to_string)
+            .into()
+        );
+        // The configured model stays, and the Responses surface gains no Claude model.
+        assert_eq!(
+            picker("responses").await,
+            ["anthropic.claude-opus-5".to_string()].into()
+        );
+    }
 }
