@@ -58,7 +58,8 @@ async fn run_capture_turn_with_execution(
         .find(|event| matches!(event.kind, SessionEventKind::SubmissionActivated { .. }))
         .unwrap();
     let mut permit = SessionTurnPermit::new(session);
-    let (followup_tx, mut followup) = mpsc::channel(1);
+    let (followup_tx, followup) = mpsc::channel(1);
+    let mut followup = crate::FollowupQueue::new(followup);
     let (steering_tx, mut steering) = mpsc::channel(1);
     let (cancel_tx, mut cancel) = mpsc::channel(1);
     let queued = Arc::new(crate::activity_changes::ActivityCounter::new(0));

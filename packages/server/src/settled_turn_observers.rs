@@ -1169,7 +1169,8 @@ mod tests {
         assert_eq!(activated.priority, TurnPriority::Interactive);
     }
     async fn dispatch_fixture(state: &crate::ServerState, facts: SettledTurn, persisted: bool) {
-        let (_followup, mut followups) = tokio::sync::mpsc::channel(1);
+        let (_followup, followups) = tokio::sync::mpsc::channel(1);
+        let mut followups = crate::FollowupQueue::new(followups);
         let (_steering, mut steering) = tokio::sync::mpsc::channel(1);
         let (_cancel, mut cancels) = tokio::sync::mpsc::channel(1);
         let queued = crate::activity_changes::ActivityCounter::new(0);
@@ -1293,7 +1294,8 @@ mod tests {
         state: &crate::ServerState,
         facts: SettledTurn,
     ) {
-        let (_followup, mut followups) = tokio::sync::mpsc::channel(1);
+        let (_followup, followups) = tokio::sync::mpsc::channel(1);
+        let mut followups = crate::FollowupQueue::new(followups);
         let (_steering, mut steering) = tokio::sync::mpsc::channel(1);
         let (_cancel, mut cancels) = tokio::sync::mpsc::channel(1);
         let queued = crate::activity_changes::ActivityCounter::new(0);

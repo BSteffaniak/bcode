@@ -833,7 +833,7 @@ fn completed_result_after_cancellation<T, E>(
 }
 
 struct RuntimeCommandContext<'a> {
-    followup_commands: &'a mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &'a mut FollowupQueue,
     steering_commands: &'a mut mpsc::Receiver<SteeringCommand>,
     cancel_commands: &'a mut mpsc::Receiver<CancelCommand>,
     queued_followups: &'a ActivityCounter,
@@ -842,7 +842,7 @@ struct RuntimeCommandContext<'a> {
 
 impl<'a> RuntimeCommandContext<'a> {
     const fn new(
-        followup_commands: &'a mut mpsc::Receiver<FollowupCommand>,
+        followup_commands: &'a mut FollowupQueue,
         steering_commands: &'a mut mpsc::Receiver<SteeringCommand>,
         cancel_commands: &'a mut mpsc::Receiver<CancelCommand>,
         queued_followups: &'a ActivityCounter,
@@ -905,6 +905,71 @@ enum FollowupCommand {
         response: oneshot::Sender<Result<String, CompactionError>>,
         ownership: bcode_session::SessionOwnershipGuard,
     },
+}
+
+/// Every follow-up command of one session that its loop has not started.
+///
+/// A command waits in the channel until the loop takes it, and then in `dispatch_hints` until
+/// durable acceptance order lets it run. Cancellation that clears the queue must reach both, so
+/// whoever serves cancel commands holds both.
+#[derive(Debug)]
+struct FollowupQueue {
+    channel: mpsc::Receiver<FollowupCommand>,
+    dispatch_hints: Vec<FollowupCommand>,
+}
+
+impl FollowupQueue {
+    const fn new(channel: mpsc::Receiver<FollowupCommand>) -> Self {
+        Self {
+            channel,
+            dispatch_hints: Vec::new(),
+        }
+    }
+
+    const fn has_hint_capacity(&self) -> bool {
+        self.dispatch_hints.len() < MAX_RETAINED_DISPATCH_HINTS
+    }
+
+    /// Hold a command taken from the channel until it may run.
+    fn retain(&mut self, command: FollowupCommand, queued_followups: &ActivityCounter) {
+        count_followup_taken(&command, queued_followups);
+        retain_dispatch_hint(&mut self.dispatch_hints, command);
+    }
+
+    /// Drop every command that has not started and return how many there were.
+    ///
+    /// The continuation of an interrupted turn stays: that turn has started, and without its
+    /// continuation it would block the session's later input.
+    fn clear_unstarted(&mut self, queued_followups: &ActivityCounter) -> usize {
+        let mut waiting = std::mem::take(&mut self.dispatch_hints);
+        while let Ok(command) = self.channel.try_recv() {
+            count_followup_taken(&command, queued_followups);
+            waiting.push(command);
+        }
+        let total = waiting.len();
+        waiting.retain(|command| {
+            matches!(
+                command,
+                FollowupCommand::ExecuteTurn {
+                    recovering: true,
+                    ..
+                }
+            )
+        });
+        let cleared = total - waiting.len();
+        for command in waiting {
+            retain_dispatch_hint(&mut self.dispatch_hints, command);
+        }
+        cleared
+    }
+}
+
+/// Account for a command that left the session's channel.
+fn count_followup_taken(command: &FollowupCommand, queued_followups: &ActivityCounter) {
+    queued_followups.fetch_sub(1, Ordering::AcqRel);
+    if let Some(queued_steering) = queued_steering_counter(command) {
+        queued_steering.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug)]
@@ -14355,11 +14420,13 @@ async fn run_session_runtime_inner(
     current_turn: Arc<Mutex<Option<RuntimeCurrentTurn>>>,
 ) {
     let mut permit = SessionTurnPermit::new(session_id);
-    let mut followup_commands = followup_commands
-        .lock()
-        .await
-        .take()
-        .expect("session runtime followup receiver should be present");
+    let mut followup_commands = FollowupQueue::new(
+        followup_commands
+            .lock()
+            .await
+            .take()
+            .expect("session runtime followup receiver should be present"),
+    );
     let mut steering_commands = steering_commands
         .lock()
         .await
@@ -14372,7 +14439,6 @@ async fn run_session_runtime_inner(
         .expect("session runtime cancel receiver should be present");
     let mut shutdown = state.subscribe_shutdown();
     let mut pending_cursor = None;
-    let mut dispatch_hints = Vec::new();
     let mut idle_since = Instant::now();
     loop {
         if state.shutdown_requested.load(Ordering::SeqCst) {
@@ -14390,21 +14456,20 @@ async fn run_session_runtime_inner(
             process_steering_message_command(&state, permit.session_id(), command).await;
         }
         // Transfer a bounded channel page; durable acceptance chooses execution order.
-        for _ in 0..32.min(MAX_RETAINED_DISPATCH_HINTS.saturating_sub(dispatch_hints.len())) {
-            let Ok(command) = followup_commands.try_recv() else {
+        for _ in 0..32 {
+            if !followup_commands.has_hint_capacity() {
+                break;
+            }
+            let Ok(command) = followup_commands.channel.try_recv() else {
                 break;
             };
-            queued_followups.fetch_sub(1, Ordering::AcqRel);
-            if let Some(counter) = queued_steering_counter(&command) {
-                counter.fetch_sub(1, Ordering::AcqRel);
-            }
-            retain_dispatch_hint(&mut dispatch_hints, command);
+            followup_commands.retain(command, queued_followups.as_ref());
         }
         let pending = match Box::pin(next_pending_submission_command(
             &state,
             session_id,
             &mut pending_cursor,
-            &mut dispatch_hints,
+            &mut followup_commands.dispatch_hints,
         ))
         .await
         {
@@ -14415,14 +14480,14 @@ async fn run_session_runtime_inner(
             }
         };
         if pending.is_some()
-            || !dispatch_hints.is_empty()
+            || !followup_commands.dispatch_hints.is_empty()
             || queued_followups.load(Ordering::Acquire) > 0
         {
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= Duration::from_secs(2) {
             let lock = turn_admission_lock(&state, session_id).await;
             let _guard = lock.lock().await;
-            if followup_commands.is_empty()
+            if followup_commands.channel.is_empty()
                 && queued_followups.load(Ordering::Acquire) == 0
                 && current_turn.lock().await.is_none()
                 && state
@@ -14431,7 +14496,7 @@ async fn run_session_runtime_inner(
                     .await
                     .is_ok_and(|pending| pending.is_empty())
             {
-                followup_commands.close();
+                followup_commands.channel.close();
                 steering_commands.close();
                 cancel_commands.close();
                 state.stalled_submissions.clear_session(session_id);
@@ -14447,15 +14512,13 @@ async fn run_session_runtime_inner(
                 biased;
                 _ = shutdown.recv() => break,
                 command = cancel_commands.recv() => command.map(RuntimeQueueCommand::Cancel),
-                command = followup_commands.recv(), if dispatch_hints.len() < MAX_RETAINED_DISPATCH_HINTS => command.map(|command| {
-                    queued_followups.fetch_sub(1, Ordering::AcqRel);
-                    if let Some(counter) = queued_steering_counter(&command) { counter.fetch_sub(1, Ordering::AcqRel); }
-                    RuntimeQueueCommand::Followup(Box::new(command))
-                }),
+                command = followup_commands.channel.recv(), if followup_commands.has_hint_capacity() => {
+                    command.map(|command| RuntimeQueueCommand::Followup(Box::new(command)))
+                }
                 () = tokio::time::sleep(Duration::from_millis(250)) => continue,
             };
             if let Some(RuntimeQueueCommand::Followup(command)) = received {
-                retain_dispatch_hint(&mut dispatch_hints, *command);
+                followup_commands.retain(*command, queued_followups.as_ref());
                 continue;
             }
             received
@@ -14739,22 +14802,11 @@ fn queued_steering_counter(command: &FollowupCommand) -> Option<&ActivityCounter
     }
 }
 
-fn drain_followup_commands(followup_commands: &mut mpsc::Receiver<FollowupCommand>) -> usize {
-    let mut cleared = 0_usize;
-    while let Ok(command) = followup_commands.try_recv() {
-        cleared = cleared.saturating_add(1);
-        if let Some(queued_steering) = queued_steering_counter(&command) {
-            queued_steering.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    cleared
-}
-
 async fn service_cancel_commands(
     state: &ServerState,
     session_id: SessionId,
     cancel_commands: &mut mpsc::Receiver<CancelCommand>,
-    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &mut FollowupQueue,
     queued_followups: &ActivityCounter,
 ) {
     while let Ok(command) = cancel_commands.try_recv() {
@@ -14816,24 +14868,27 @@ async fn cancel_pending_turn_submissions(
 async fn process_cancel_turn_command(
     state: &ServerState,
     session_id: SessionId,
-    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &mut FollowupQueue,
     queued_followups: &ActivityCounter,
     command: CancelCommand,
 ) {
-    Box::pin(process_cancel_turn_command_inner(
-        state,
-        session_id,
-        followup_commands,
-        queued_followups,
-        command,
-    ))
-    .await;
+    // Every phase of a turn embeds this future. Erasing its type keeps theirs shallow enough for
+    // the compiler to prove them `Send`.
+    let cancelled: Pin<Box<dyn Future<Output = ()> + Send + '_>> =
+        Box::pin(process_cancel_turn_command_inner(
+            state,
+            session_id,
+            followup_commands,
+            queued_followups,
+            command,
+        ));
+    cancelled.await;
 }
 
 async fn process_cancel_turn_command_inner(
     state: &ServerState,
     session_id: SessionId,
-    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &mut FollowupQueue,
     queued_followups: &ActivityCounter,
     command: CancelCommand,
 ) {
@@ -14905,9 +14960,8 @@ async fn process_cancel_turn_command_inner(
                 break;
             }
         }
-        let cleared = drain_followup_commands(followup_commands);
+        let cleared = followup_commands.clear_unstarted(queued_followups);
         if cleared > 0 {
-            queued_followups.fetch_sub(cleared, Ordering::AcqRel);
             append_system_event(
                 state,
                 session_id,
@@ -15178,7 +15232,7 @@ async fn process_existing_user_event_command(
     state: &Arc<ServerState>,
     permit: &mut SessionTurnPermit,
     phase: Arc<ActivityMutex<SessionRuntimePhase>>,
-    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &mut FollowupQueue,
     steering_commands: &mut mpsc::Receiver<SteeringCommand>,
     cancel_commands: &mut mpsc::Receiver<CancelCommand>,
     queued_followups: &ActivityCounter,
@@ -15222,7 +15276,7 @@ async fn process_skill_invocation_command(
     state: &Arc<ServerState>,
     permit: &mut SessionTurnPermit,
     phase: Arc<ActivityMutex<SessionRuntimePhase>>,
-    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &mut FollowupQueue,
     steering_commands: &mut mpsc::Receiver<SteeringCommand>,
     cancel_commands: &mut mpsc::Receiver<CancelCommand>,
     queued_followups: &ActivityCounter,
@@ -15386,7 +15440,7 @@ async fn process_restart_session_compaction_command(
     state: &ServerState,
     session_id: SessionId,
     phase: Arc<ActivityMutex<SessionRuntimePhase>>,
-    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &mut FollowupQueue,
     steering_commands: &mut mpsc::Receiver<SteeringCommand>,
     cancel_commands: &mut mpsc::Receiver<CancelCommand>,
     queued_followups: &ActivityCounter,
@@ -15436,7 +15490,7 @@ async fn process_compact_session_command(
     state: &ServerState,
     session_id: SessionId,
     phase: Arc<ActivityMutex<SessionRuntimePhase>>,
-    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &mut FollowupQueue,
     steering_commands: &mut mpsc::Receiver<SteeringCommand>,
     cancel_commands: &mut mpsc::Receiver<CancelCommand>,
     queued_followups: &ActivityCounter,
@@ -17124,7 +17178,7 @@ async fn handle_rebuild_session_summary(
 async fn process_rebuild_summary_command(
     state: &ServerState,
     phase: Arc<ActivityMutex<SessionRuntimePhase>>,
-    followup_commands: &mut mpsc::Receiver<FollowupCommand>,
+    followup_commands: &mut FollowupQueue,
     steering_commands: &mut mpsc::Receiver<SteeringCommand>,
     cancel_commands: &mut mpsc::Receiver<CancelCommand>,
     queued_followups: &ActivityCounter,
@@ -38828,6 +38882,7 @@ mod tests {
 
     include!("session_operations/submission_tests.rs");
     mod bedrock_thinking;
+    mod cancellation;
     mod judgement_quality;
     mod provider_retry;
     mod tool_argument_repetition;
@@ -42768,6 +42823,7 @@ library = "test"
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn discovery_backoff_services_runtime_cancel_command_before_dispatch() {
         let sessions = SessionManager::default();
         let session_id = sessions
@@ -42789,7 +42845,8 @@ library = "test"
             selection: None,
             admitted_account: None,
         })));
-        let (followup_commands, mut followups) = mpsc::channel(1);
+        let (followup_commands, followups) = mpsc::channel(1);
+        let mut followups = FollowupQueue::new(followups);
         let (steering_commands, mut steering) = mpsc::channel(1);
         let (cancel_commands, mut cancels) = mpsc::channel(1);
         let queued = Arc::new(ActivityCounter::new(0));
@@ -42884,7 +42941,8 @@ library = "test"
             .expect("session");
         let session_id = session.id;
         let state = Arc::new(test_server_state_with_fake_provider(sessions));
-        let (followup_commands, mut followups) = mpsc::channel(8);
+        let (followup_commands, followups) = mpsc::channel(8);
+        let mut followups = FollowupQueue::new(followups);
         let (steering_commands, _steering) = mpsc::channel(8);
         let (cancel_commands, mut cancels) = mpsc::channel(1);
         let cancel_state = Arc::new(TurnCancelState::default());
@@ -42979,7 +43037,8 @@ library = "test"
     async fn cancellation_without_runtime_rejects_without_queue_mutation() {
         let state = test_server_state_with_fake_provider(SessionManager::default());
         let session_id = SessionId::new();
-        let (_sender, mut followups) = mpsc::channel(1);
+        let (_sender, followups) = mpsc::channel(1);
+        let mut followups = FollowupQueue::new(followups);
         let queued_followups = ActivityCounter::new(1);
         for expected_turn_id in [Some("finished".to_owned()), None] {
             let (response, completion) = oneshot::channel();
@@ -43087,7 +43146,8 @@ library = "test"
             .find(|event| matches!(event.kind, SessionEventKind::UserMessage { .. }))
             .expect("user event");
         let state = Arc::new(test_server_state(sessions.clone()));
-        let (_followup, mut followups) = mpsc::channel(1);
+        let (_followup, followups) = mpsc::channel(1);
+        let mut followups = FollowupQueue::new(followups);
         let (_steering, mut steering) = mpsc::channel(1);
         let (_cancel, mut cancels) = mpsc::channel(1);
         let queued = ActivityCounter::new(0);
@@ -43154,7 +43214,8 @@ library = "test"
                 admission: bcode_session_models::TurnAdmissionMetadata::default(),
             },
         );
-        let (_followup, mut followups) = mpsc::channel(1);
+        let (_followup, followups) = mpsc::channel(1);
+        let mut followups = FollowupQueue::new(followups);
         let (_steering, mut steering) = mpsc::channel(1);
         let (_cancel, mut cancels) = mpsc::channel(1);
         let queued = ActivityCounter::new(0);
@@ -45451,7 +45512,8 @@ library = "test"
         runtime_context: ClientRuntimeContext,
     ) -> ModelTurnCompletion {
         let mut permit = SessionTurnPermit::new(session_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -45484,7 +45546,8 @@ library = "test"
         cancel_state: Option<Arc<TurnCancelState>>,
     ) -> ModelTurnCompletion {
         let mut permit = SessionTurnPermit::new(session_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -45544,7 +45607,8 @@ library = "test"
                 );
             });
         let mut permit = SessionTurnPermit::new(session_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -46981,7 +47045,8 @@ library = "test"
             "openai-compatible-turn-17".into()
         };
         assert_ne!(execution_id, request.turn_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued = ActivityCounter::new(0);
@@ -49833,7 +49898,8 @@ library = "test"
         isolate_compaction_request_fixture(&mut state);
         state.startup_config.model.compaction.keep_recent_tokens = 1;
         state.startup_config.model.compaction.backend = bcode_config::CompactionBackend::Local;
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -57322,7 +57388,7 @@ library = "libbcode_shell_plugin.dylib"
             )
             .await
             .expect("queued ownership");
-        let (sender, mut receiver) = mpsc::channel(1);
+        let (sender, receiver) = mpsc::channel(1);
         let (response, _completion) = oneshot::channel();
         sender
             .send(FollowupCommand::CompactSession {
@@ -57335,7 +57401,9 @@ library = "libbcode_shell_plugin.dylib"
             .expect("queue command");
         drop(sender);
 
-        assert_eq!(drain_followup_commands(&mut receiver), 1);
+        let queued = ActivityCounter::new(1);
+        assert_eq!(FollowupQueue::new(receiver).clear_unstarted(&queued), 1);
+        assert_eq!(queued.load(Ordering::Acquire), 0);
         tokio::time::timeout(Duration::from_secs(1), async {
             while sessions.session_is_owned(session.id).await {
                 tokio::task::yield_now().await;
@@ -57730,7 +57798,8 @@ library = "libbcode_shell_plugin.dylib"
             .await
             .unwrap();
         let state = Arc::new(test_server_state(sessions));
-        let (followup_commands, mut followups) = mpsc::channel(8);
+        let (followup_commands, followups) = mpsc::channel(8);
+        let mut followups = FollowupQueue::new(followups);
         let (steering_commands, mut steering) = mpsc::channel(8);
         let (cancel_commands, mut cancels) = mpsc::channel(8);
         let current = Arc::new(Mutex::new(None));
@@ -57894,7 +57963,8 @@ library = "libbcode_shell_plugin.dylib"
             .await
             .unwrap();
         let state = test_server_state(sessions);
-        let (_followup_tx, mut followups) = mpsc::channel(1);
+        let (_followup_tx, followups) = mpsc::channel(1);
+        let mut followups = FollowupQueue::new(followups);
         let (_steering_tx, mut steering) = mpsc::channel(1);
         let (_cancel_tx, mut cancels) = mpsc::channel(1);
         let queued = ActivityCounter::new(0);
@@ -58912,7 +58982,8 @@ library = "libbcode_shell_plugin.dylib"
             .await
             .unwrap();
         let state = Arc::new(test_server_state(sessions));
-        let (followup_commands, mut followups) = mpsc::channel(1);
+        let (followup_commands, followups) = mpsc::channel(1);
+        let mut followups = FollowupQueue::new(followups);
         let (steering_commands, _steering) = mpsc::channel(1);
         let (cancel_commands, _cancels) = mpsc::channel(1);
         let queued = Arc::new(ActivityCounter::new(0));
@@ -58979,7 +59050,7 @@ library = "libbcode_shell_plugin.dylib"
                 ))
         );
         assert_eq!(queued.load(Ordering::Acquire), 0);
-        assert!(followups.try_recv().is_err());
+        assert!(followups.channel.try_recv().is_err());
         drop(state);
     }
 
@@ -60836,7 +60907,8 @@ library = "libbcode_shell_plugin.dylib"
         let sessions =
             SessionManager::persistent(workspace.path().join("sessions")).expect("batch sessions");
         let state = test_server_state_with_filesystem_plugin(sessions);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued = ActivityCounter::new(0);
@@ -61624,7 +61696,8 @@ library = "libbcode_shell_plugin.dylib"
             "unrelated.malformed".into(),
             tool_host_retry::PreparationFailure::Permanent,
         );
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued = ActivityCounter::new(0);
@@ -61697,7 +61770,8 @@ library = "libbcode_shell_plugin.dylib"
             state.startup_config.tools.execution.host_retry_max_delay_ms = 1;
             state
         });
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -61783,7 +61857,8 @@ library = "libbcode_shell_plugin.dylib"
             state.trace_store = TraceStore::new(workspace.path().join("traces"));
             state
         });
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -61914,7 +61989,8 @@ library = "libbcode_shell_plugin.dylib"
             state.trace_store = TraceStore::new(workspace.path().join("traces"));
             state
         });
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued = ActivityCounter::new(0);
@@ -62101,7 +62177,8 @@ library = "libbcode_shell_plugin.dylib"
         let task_state = Arc::clone(&state);
         let task_cancel = Arc::clone(&cancel_state);
         let task = tokio::spawn(async move {
-            let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+            let (_followup_tx, followup_rx) = mpsc::channel(1);
+            let mut followup_rx = FollowupQueue::new(followup_rx);
             let (_steering_tx, mut steering_rx) = mpsc::channel(1);
             let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
             let queued_followups = ActivityCounter::new(0);
@@ -62298,7 +62375,8 @@ library = "libbcode_shell_plugin.dylib"
         let task_state = Arc::clone(&state);
         let task_cancel = Arc::clone(&cancel_state);
         let task = tokio::spawn(async move {
-            let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+            let (_followup_tx, followup_rx) = mpsc::channel(1);
+            let mut followup_rx = FollowupQueue::new(followup_rx);
             let (_steering_tx, mut steering_rx) = mpsc::channel(1);
             let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
             let queued_followups = ActivityCounter::new(0);
@@ -71726,7 +71804,8 @@ library = "libbcode_shell_plugin.dylib"
             ..ClientRuntimeContext::default()
         };
         let mut permit = SessionTurnPermit::new(session_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -71922,7 +72001,8 @@ library = "libbcode_shell_plugin.dylib"
             },
         );
         let mut permit = SessionTurnPermit::new(session_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -71998,6 +72078,7 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn max_output_tokens_compacts_before_continuing() {
         let sessions = SessionManager::default();
         let summary = sessions
@@ -72050,7 +72131,8 @@ library = "libbcode_shell_plugin.dylib"
             },
         );
         let mut permit = SessionTurnPermit::new(session_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -72225,7 +72307,8 @@ library = "libbcode_shell_plugin.dylib"
             },
         );
         let mut permit = SessionTurnPermit::new(session_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -72467,7 +72550,8 @@ library = "libbcode_shell_plugin.dylib"
         drop((before, after, history));
 
         let mut permit = SessionTurnPermit::new(session_id);
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -73045,6 +73129,7 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn large_tool_result_followup_triggers_one_useful_proactive_compaction() {
         let compaction_cwd = tempfile::tempdir().expect("isolated compaction cwd");
         let sessions = SessionManager::default();
@@ -73084,7 +73169,8 @@ library = "libbcode_shell_plugin.dylib"
         );
         let followup_tokens = estimated_model_messages_tokens(&followup_messages);
         assert_large_followup_summary_prefit(&state, session_id, &selection, &history).await;
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);
@@ -73356,7 +73442,8 @@ library = "libbcode_shell_plugin.dylib"
         let gate = format!("{signal}-summary-held");
         let selection = held_proactive_summary_selection(&signal, &gate);
         let cancel_state = TurnCancelState::default();
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued_followups = ActivityCounter::new(0);

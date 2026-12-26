@@ -11,7 +11,8 @@ async fn same_session_shell_batch_finalizes_recordings_before_presentation_drain
         .unwrap()
         .id;
     let state = Arc::new(test_server_state_with_shell_plugin(sessions));
-    let (_followups, mut followup_rx) = mpsc::channel(1);
+    let (_followups, followup_rx) = mpsc::channel(1);
+    let mut followup_rx = crate::FollowupQueue::new(followup_rx);
     let (_steering, mut steering_rx) = mpsc::channel(1);
     let (_cancel, mut cancel_rx) = mpsc::channel(1);
     let queued = ActivityCounter::new(0);

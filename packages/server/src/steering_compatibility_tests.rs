@@ -98,7 +98,8 @@ async fn running_turn_with(
         .await
         .unwrap();
     let state = Arc::new(crate::tests::test_server_state(sessions));
-    let (followup_commands, mut followups) = mpsc::channel(8);
+    let (followup_commands, followups) = mpsc::channel(8);
+    let mut followups = crate::FollowupQueue::new(followups);
     let (steering_commands, mut steering) = mpsc::channel(8);
     let (cancel_commands, mut cancels) = mpsc::channel(8);
     let current = Arc::new(Mutex::new(None));

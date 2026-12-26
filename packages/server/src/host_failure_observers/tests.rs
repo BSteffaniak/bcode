@@ -232,7 +232,8 @@ async fn run_batch(
     calls: Vec<bcode_model::ToolCall>,
     execution: &bcode_session_models::TurnExecutionOptions,
 ) -> ToolBatchOutcome {
-    let (_followups, mut followup_rx) = tokio::sync::mpsc::channel(1);
+    let (_followups, followup_rx) = tokio::sync::mpsc::channel(1);
+    let mut followup_rx = crate::FollowupQueue::new(followup_rx);
     let (_steering, mut steering_rx) = tokio::sync::mpsc::channel(1);
     let (_cancel, mut cancel_rx) = tokio::sync::mpsc::channel(1);
     let queued = ActivityCounter::new(0);

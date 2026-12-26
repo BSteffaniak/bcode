@@ -1070,7 +1070,8 @@ mod tests {
             let mut rounds = ModelTurnRoundState::new(Some(5));
             let mut segment = 0;
             let mut position = 0;
-            let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+            let (_followup_tx, followup_rx) = mpsc::channel(1);
+            let mut followup_rx = crate::FollowupQueue::new(followup_rx);
             let (_steering_tx, mut steering_rx) = mpsc::channel(1);
             let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
             let queued = crate::activity_changes::ActivityCounter::new(0);
@@ -1126,7 +1127,8 @@ mod tests {
         let mut rounds = ModelTurnRoundState::new(Some(5));
         let mut segment = 0;
         let mut position = 0;
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+        let (_followup_tx, followup_rx) = mpsc::channel(1);
+        let mut followup_rx = crate::FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(1);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
         let queued = crate::activity_changes::ActivityCounter::new(0);

@@ -312,7 +312,8 @@ mod tests {
             SessionRuntimePhase::Idle,
         ));
         let current = Arc::new(Mutex::new(None));
-        let (_followup_tx, mut followup_rx) = mpsc::channel(4);
+        let (_followup_tx, followup_rx) = mpsc::channel(4);
+        let mut followup_rx = crate::FollowupQueue::new(followup_rx);
         let (_steering_tx, mut steering_rx) = mpsc::channel(4);
         let (_cancel_tx, mut cancel_rx) = mpsc::channel(4);
         let queued = crate::activity_changes::ActivityCounter::new(0);

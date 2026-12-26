@@ -815,7 +815,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut permit = crate::SessionTurnPermit::new(session_id);
-        let (_followup, mut followups) = tokio::sync::mpsc::channel(1);
+        let (_followup, followups) = tokio::sync::mpsc::channel(1);
+        let mut followups = crate::FollowupQueue::new(followups);
         let (_steering, mut steering) = tokio::sync::mpsc::channel(1);
         let (cancel, mut cancels) = tokio::sync::mpsc::channel(1);
         let queued = crate::activity_changes::ActivityCounter::new(0);

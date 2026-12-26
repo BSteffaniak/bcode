@@ -80,7 +80,8 @@ async fn alternating_timeouts_retry_until_success_without_replaying_tools() {
         .expect("session");
     let session_id = session.id;
     drop(session);
-    let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+    let (_followup_tx, followup_rx) = mpsc::channel(1);
+    let mut followup_rx = crate::FollowupQueue::new(followup_rx);
     let (_steering_tx, mut steering_rx) = mpsc::channel(1);
     let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
     let queued = crate::activity_changes::ActivityCounter::new(0);
@@ -161,7 +162,8 @@ async fn maximum_backoff_is_cancellable_even_when_control_channel_is_closed() {
         .create_session(None, "/tmp/retry-cancellation".into())
         .await
         .expect("session");
-    let (_followup_tx, mut followup_rx) = mpsc::channel(1);
+    let (_followup_tx, followup_rx) = mpsc::channel(1);
+    let mut followup_rx = crate::FollowupQueue::new(followup_rx);
     let (_steering_tx, mut steering_rx) = mpsc::channel(1);
     let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
     drop(cancel_tx);
