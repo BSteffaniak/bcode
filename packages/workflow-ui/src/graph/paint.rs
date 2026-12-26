@@ -24,7 +24,7 @@ use crate::styles::{Styles, status_glyph};
 /// What one paint of a plane needs besides the view.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanePaintRequest<'a> {
-    /// Where to paint, in the paint context's (screen) coordinates.
+    /// Where to paint, in the paint context's coordinates.
     pub viewport: Rect,
     /// Styles.
     pub styles: &'a Styles,
