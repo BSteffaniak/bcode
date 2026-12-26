@@ -404,6 +404,7 @@ config = { command = "cargo test", transient_codes = [75] }
 | `command` | `config`, or the step input when `config` has none | Required. |
 | `cwd` | step input, then `config` | Working directory. Relative paths resolve against the run's working directory, which is also the default. |
 | `env` | `config`, then step input (the input wins per name) | Extra environment variables. |
+| `inherit_env` | `config` | Names of private variables that the command inherits all the same, such as `["GH_TOKEN"]`. |
 | `stdin` | step input | Text written to standard input. |
 | `max_output_bytes` | `config` | Bytes kept of stdout and of stderr each (default 1 MiB); the rest is dropped and flagged. |
 | `success_codes` | `config` | Exit codes that complete the step (default `[0]`). |
@@ -412,6 +413,33 @@ config = { command = "cargo test", transient_codes = [75] }
 The output is `{ exit_code, signal, success, stdout, stderr, stdout_truncated,
 stderr_truncated, duration_ms }`. A failing exit fails the step with `exit_status`, carrying
 the same object as the error's detail.
+
+The command inherits the environment of Bcode without the private variables that `shell.run`
+removes too:
+
+* `GH_TOKEN` and `GITHUB_TOKEN`
+* `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_URL`
+* `BCODE_IPC_ENDPOINT`, `BCODE_IPC_ENDPOINT_NAMESPACE`, `BCODE_DAEMON_LOG` and
+  `BCODE_EXECUTABLE_DIGEST`
+* those that an application which hosts Bcode registers
+* those in the configured `tools.shell.remove_env`
+
+A step that needs one of the first three groups names it in `inherit_env`; the value comes from the
+environment and appears neither in the workflow nor in its run:
+
+```toml
+[[steps]]
+key = "pull-request"
+kind = "shell.exec"
+config = { command = "gh pr create --fill", inherit_env = ["GH_TOKEN"] }
+```
+
+The last two groups stay private: naming one of those in `inherit_env` fails the step with
+`shell_configuration`. So does a shell configuration (`bcode.toml`) that cannot be read, and the
+command does not start. A variable that `env` names is always set.
+
+> **Upgrading:** earlier versions passed every variable on. A step that runs `gh`, or another
+> program that reads one of these variables, now needs `inherit_env`.
 
 `shell.exec` is `unsafe` by default: a command cut off by a crash is not rerun, and the step
 fails as `interrupted`. Declare `effect = "idempotent"` on steps that are safe to repeat. An

@@ -1,5 +1,7 @@
 //! `shell.exec` through its step contract: run, resume, abort and lost handles.
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -24,12 +26,17 @@ fn request(key: &str, config: Value, input: Value, directory: Option<&Path>) -> 
     }
 }
 
+/// Run one phase without private variables.
+fn run(jobs: &Jobs, request: &StepRunRequest) -> StepRunResponse {
+    jobs.run(request, |_, _| Ok(Vec::new()))
+}
+
 /// Run `request` as the engine does: resume with the handle until the step settles.
 fn settle(jobs: &Jobs, mut request: StepRunRequest) -> (StepRunResponse, usize) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut pendings = 0;
     loop {
-        match jobs.run(&request) {
+        match run(jobs, &request) {
             StepRunResponse::Pending { handle, .. } => {
                 pendings += 1;
                 request.resume = Some(handle);
@@ -142,8 +149,8 @@ fn a_long_command_answers_pending_and_is_found_again_by_its_key() {
         Some(directory.path()),
     );
     // A repeated first call, as after a timed-out call, attaches to the running command.
-    assert!(matches!(jobs.run(&long), StepRunResponse::Pending { .. }));
-    assert!(matches!(jobs.run(&long), StepRunResponse::Pending { .. }));
+    assert!(matches!(run(&jobs, &long), StepRunResponse::Pending { .. }));
+    assert!(matches!(run(&jobs, &long), StepRunResponse::Pending { .. }));
     std::fs::write(directory.path().join("finish"), "").expect("finish");
     let (response, _) = settle(&jobs, long);
     let StepRunResponse::Completed { output } = response else {
@@ -168,14 +175,14 @@ fn an_abort_kills_the_command_and_its_children_and_refuses_to_start_it_again() {
     );
     let started = Instant::now();
     assert!(matches!(
-        jobs.run(&running),
+        run(&jobs, &running),
         StepRunResponse::Pending { .. }
     ));
     jobs.abort(&abort("aborted"));
     assert!(!jobs.is_running("aborted"));
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(matches!(
-        jobs.run(&running),
+        run(&jobs, &running),
         StepRunResponse::Failed { code, .. } if code == "aborted"
     ));
     std::thread::sleep(Duration::from_millis(2_500));
@@ -196,10 +203,92 @@ fn an_unknown_handle_is_reported_as_lost() {
     );
     lost.resume = Some(json!({ "job": "restarted" }));
     assert!(matches!(
-        jobs.run(&lost),
+        run(&jobs, &lost),
         StepRunResponse::Failed { code, class: FailureClass::Ambiguous, .. }
             if code == HANDLE_UNKNOWN_CODE
     ));
+}
+
+#[test]
+fn a_command_does_not_inherit_private_variables_but_sees_those_the_step_names() {
+    let mut process = super::shell("true");
+    // Stands in for what the process inherited: tests share the real environment.
+    process
+        .env("PRIVATE", "inherited")
+        .env("NAMED", "inherited")
+        .env("PUBLIC", "inherited");
+    super::set_environment(
+        &mut process,
+        &BTreeMap::from([("NAMED".to_owned(), "step".to_owned())]),
+        &["PRIVATE".to_owned(), "NAMED".to_owned()],
+    );
+    let environment: BTreeMap<_, _> = process.get_envs().collect();
+    assert_eq!(environment[OsStr::new("PRIVATE")], None);
+    assert_eq!(environment[OsStr::new("NAMED")], Some(OsStr::new("step")));
+    assert_eq!(
+        environment[OsStr::new("PUBLIC")],
+        Some(OsStr::new("inherited"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn private_variables_are_looked_up_for_the_directory_of_the_command() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(directory.path().join("sub")).expect("sub");
+    // The test runner sets this variable, so the process really inherits it.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let start = |key: &str, env: Value| {
+        Jobs::default().run(
+            &request(
+                key,
+                json!({
+                    "command": "printf %s \"${CARGO_MANIFEST_DIR-unset}\"",
+                    "cwd": "sub",
+                    "env": env,
+                    "inherit_env": ["GH_TOKEN"],
+                }),
+                Value::Null,
+                Some(directory.path()),
+            ),
+            |cwd, inherited| {
+                assert_eq!(inherited, ["GH_TOKEN"]);
+                assert_eq!(cwd, directory.path().join("sub"));
+                Ok(vec!["CARGO_MANIFEST_DIR".to_owned()])
+            },
+        )
+    };
+    for (key, env, expected) in [
+        ("private", json!({}), "unset"),
+        ("named", json!({ "CARGO_MANIFEST_DIR": "step" }), "step"),
+    ] {
+        let StepRunResponse::Completed { output } = start(key, env) else {
+            panic!("{key} completes");
+        };
+        assert_eq!(output["stdout"], expected);
+    }
+}
+
+#[test]
+fn a_step_whose_private_variables_are_unknown_fails_without_starting() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let jobs = Jobs::default();
+    let answer = jobs.run(
+        &request(
+            "unreadable",
+            json!({ "command": "echo ran > marker" }),
+            Value::Null,
+            Some(directory.path()),
+        ),
+        |_, _| Err("no".to_owned()),
+    );
+    assert!(matches!(
+        &answer,
+        StepRunResponse::Failed { code, class: FailureClass::Terminal, .. }
+            if code == "shell_configuration"
+    ));
+    assert!(!jobs.is_running("unreadable"));
+    assert!(!directory.path().join("marker").exists());
 }
 
 #[test]
@@ -210,12 +299,15 @@ fn the_service_describes_and_runs() {
         described.kinds[0].effect,
         bcode_workflow_models::EffectClass::Unsafe
     );
-    let answer = Jobs::default().run(&request(
-        "service",
-        json!({ "command": "printf hi" }),
-        Value::Null,
-        Some(Path::new("/")),
-    ));
+    let answer = run(
+        &Jobs::default(),
+        &request(
+            "service",
+            json!({ "command": "printf hi" }),
+            Value::Null,
+            Some(Path::new("/")),
+        ),
+    );
     let StepRunResponse::Completed { output } = answer else {
         panic!("{answer:?}");
     };

@@ -104,11 +104,23 @@ impl bcode_workflow_models::contract::step::v1::WorkflowStep for ShellPlugin {
 
     fn run(
         &self,
-        _cx: &Call,
+        cx: &Call,
         request: bcode_workflow_models::contract::step::StepRunRequest,
     ) -> impl Future<Output = author::Result<bcode_workflow_models::contract::step::StepRunResponse>>
     + Send {
-        std::future::ready(Ok(crate::workflow_step::jobs().run(&request)))
+        let response = crate::workflow_step::jobs().run(&request, |cwd, inherited| {
+            // A call that did not arrive through a host has no delivered configuration.
+            let delivered = if cx.host().is_some() {
+                bcode_plugin_sdk::definition::product_invocation(cx)
+                    .map_err(|error| error.message().to_owned())?
+                    .config
+            } else {
+                bcode_plugin_sdk::PluginConfigContext::default()
+            };
+            effective_shell_config(&delivered, Some(cwd))
+                .and_then(|config| private_step_environment(&config.remove_env, inherited))
+        });
+        std::future::ready(Ok(response))
     }
 
     fn abort(
@@ -679,18 +691,9 @@ fn run_background_shell_tool(
         );
     };
     let cwd = resolve_effective_cwd(&arguments, descriptor.workspace_root.as_deref());
-    let shell_config = match context.config.config.get("shell") {
-        Some(value) => match serde_json::from_value::<ShellToolConfig>(value.clone()) {
-            Ok(config) => config,
-            Err(_) => return error("invalid host-delivered shell configuration".to_owned()),
-        },
-        None => match shell_config_with_environment(
-            cwd.as_deref(),
-            &bcode_config::ProcessConfigEnvironment,
-        ) {
-            Ok((config, _)) => config,
-            Err(message) => return error(message),
-        },
+    let shell_config = match effective_shell_config(&context.config, cwd.as_deref()) {
+        Ok(config) => config,
+        Err(message) => return error(message),
     };
     // The log keeps everything the command prints, so there is no direnv prelude to hide.
     let mut env_config = shell_config.env;
@@ -902,6 +905,19 @@ fn resolve_effective_cwd(
         },
     );
     cwd.map(|cwd| dunce::simplified(&cwd).to_path_buf())
+}
+
+/// The shell configuration that the host delivered, or else the one that applies in `cwd`.
+fn effective_shell_config(
+    delivered: &bcode_plugin_sdk::PluginConfigContext,
+    cwd: Option<&Path>,
+) -> Result<ShellToolConfig, String> {
+    if let Some(value) = delivered.config.get("shell") {
+        return serde_json::from_value(value.clone())
+            .map_err(|_| "invalid host-delivered shell configuration".to_owned());
+    }
+    shell_config_with_environment(cwd, &bcode_config::ProcessConfigEnvironment)
+        .map(|(config, _)| config)
 }
 
 /// Shell configuration plus the host's per-tool-result model context budget (characters).
@@ -1742,6 +1758,26 @@ fn private_shell_environment(configured: &[String]) -> Vec<String> {
         .chain(bcode_config::host_environment::host_private_env())
         .chain(configured.iter().cloned())
         .collect()
+}
+
+/// Variables the command of a workflow step does not inherit: those of
+/// [`private_shell_environment`] without the ones of Bcode's own that the step asks for. What the
+/// hosting process or `remove_env` keeps private stays so, and asking for it is an error.
+fn private_step_environment(
+    configured: &[String],
+    inherited: &[String],
+) -> Result<Vec<String>, String> {
+    let mut kept = bcode_config::host_environment::host_private_env();
+    kept.extend(configured.iter().cloned());
+    if let Some(name) = inherited.iter().find(|name| kept.contains(name)) {
+        return Err(format!(
+            "`inherit_env` names `{name}`, which `tools.shell.remove_env` or the application that \
+             hosts Bcode keeps from every command"
+        ));
+    }
+    let mut private = private_shell_environment(configured);
+    private.retain(|name| !inherited.contains(name));
+    Ok(private)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3080,6 +3116,94 @@ mod tests {
             ("BCODE_TEST_PUBLIC", "retained"),
         ];
         assert!(terminal_child_succeeds(script, &parent, &[]));
+    }
+
+    #[test]
+    fn delivered_configuration_decides_the_removed_variables() {
+        let delivered = bcode_plugin_sdk::PluginConfigContext {
+            config: json!({"shell": {"remove_env": ["BCODE_TEST_CONFIGURED"]}}),
+            ..bcode_plugin_sdk::PluginConfigContext::default()
+        };
+        let config = effective_shell_config(&delivered, None).unwrap();
+        let private = private_shell_environment(&config.remove_env);
+        assert!(private.contains(&"BCODE_TEST_CONFIGURED".to_owned()));
+        assert!(private.contains(&"GITHUB_TOKEN".to_owned()));
+        let invalid = bcode_plugin_sdk::PluginConfigContext {
+            config: json!({"shell": null}),
+            ..bcode_plugin_sdk::PluginConfigContext::default()
+        };
+        assert!(effective_shell_config(&invalid, None).is_err());
+    }
+
+    #[test]
+    fn a_step_can_inherit_only_what_bcode_itself_keeps_private() {
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let configured = names(&["BCODE_TEST_CONFIGURED"]);
+        let private = private_step_environment(&configured, &names(&["GH_TOKEN"])).unwrap();
+        assert!(!private.contains(&"GH_TOKEN".to_owned()));
+        assert!(private.contains(&"GITHUB_TOKEN".to_owned()));
+        assert!(private.contains(&"BCODE_TEST_CONFIGURED".to_owned()));
+        let refused = private_step_environment(&configured, &configured).unwrap_err();
+        assert!(refused.contains("BCODE_TEST_CONFIGURED"), "{refused}");
+    }
+
+    /// The step reads the configuration of its own directory, through the plugin's service.
+    #[cfg(unix)]
+    #[test]
+    fn a_workflow_step_does_not_inherit_the_configured_variables() {
+        use bcode_workflow_models::contract::step::v1::WorkflowStep as _;
+        use bcode_workflow_models::contract::step::{StepRunRequest, StepRunResponse};
+
+        // Cargo sets both for every test, so the command would inherit them.
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        assert!(std::env::var_os("CARGO_PKG_VERSION").is_some());
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("bcode.toml"),
+            "[tools.shell]\nremove_env = [\"CARGO_PKG_NAME\"]\n",
+        )
+        .unwrap();
+        let run = |key: &str, inherit_env: &[&str]| {
+            let mut request = StepRunRequest {
+                kind: crate::workflow_step::EXEC_KIND.into(),
+                version: 1,
+                run_id: "run".into(),
+                task_id: key.into(),
+                step_key: None,
+                idempotency_key: key.into(),
+                input: serde_json::Value::Null,
+                config: json!({
+                    "command": "printf '%s,%s' \"${CARGO_PKG_NAME+set}\" \"${CARGO_PKG_VERSION+set}\"",
+                    "inherit_env": inherit_env,
+                }),
+                resume: None,
+                working_directory: Some(directory.path().to_string_lossy().into_owned()),
+            };
+            loop {
+                let call = Call::detached();
+                let answer = futures::executor::block_on(ShellPlugin.run(&call, request.clone()));
+                match answer.unwrap() {
+                    StepRunResponse::Pending { handle, .. } => request.resume = Some(handle),
+                    settled => return settled,
+                }
+            }
+        };
+        let StepRunResponse::Completed { output } = run("wiring-removed", &[]) else {
+            panic!("the command completes at once");
+        };
+        assert_eq!(output["stdout"], ",set");
+        let StepRunResponse::Failed { code, message, .. } =
+            run("wiring-refused", &["CARGO_PKG_NAME"])
+        else {
+            panic!("a configured variable is not inherited");
+        };
+        assert_eq!(code, "shell_configuration");
+        assert!(message.contains("remove_env"), "{message}");
     }
 
     /// Run `script` on a terminal as shell commands run, with `parent` standing in for

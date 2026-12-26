@@ -11,14 +11,17 @@
 //! | `command` | config, or input when config has none | Required. Run by `bash -o pipefail -c` (`cmd /C` on Windows). |
 //! | `cwd` | input, then config | Working directory; relative paths resolve against the run's working directory, which is the default. |
 //! | `env` | config, then input (input wins per name) | Extra environment variables. |
+//! | `inherit_env` | config | Names of variables that the command inherits though Bcode keeps them private, such as `GH_TOKEN`. |
 //! | `stdin` | input | Text written to the command's standard input. |
 //! | `max_output_bytes` | config | Bytes kept of stdout and of stderr each (default 1 MiB); the rest is dropped and flagged. |
 //! | `success_codes` | config | Exit codes that complete the step (default `[0]`). |
 //! | `transient_codes` | config | Failing exit codes that are retryable (`transient`); others fail as `terminal`. |
 //!
 //! Unknown fields, including a config-only field given in input, and an input that is not an
-//! object are ignored without an error. The command inherits this process's whole environment,
-//! including private variables that `shell.run` removes.
+//! object are ignored without an error. The command inherits this process's environment without
+//! the private variables that `shell.run` removes too: Bcode's own, those of the hosting process
+//! and the configured `tools.shell.remove_env`. A variable that `env` names is still set, and one
+//! of Bcode's own that `inherit_env` names is inherited.
 //!
 //! # Output
 //!
@@ -88,6 +91,7 @@ struct ExecConfig {
     command: Option<String>,
     cwd: Option<PathBuf>,
     env: BTreeMap<String, String>,
+    inherit_env: Vec<String>,
     max_output_bytes: Option<usize>,
     success_codes: Option<Vec<i32>>,
     transient_codes: Vec<i32>,
@@ -108,6 +112,7 @@ struct Resolved {
     line: String,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
+    inherit_env: Vec<String>,
     stdin: Option<String>,
     max_output_bytes: usize,
     success_codes: Vec<i32>,
@@ -167,6 +172,7 @@ fn resolve(
         line,
         cwd,
         env,
+        inherit_env: config.inherit_env,
         stdin: input.stdin,
         max_output_bytes: config.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
         success_codes: config.success_codes.unwrap_or_else(|| vec![0]),
@@ -225,6 +231,14 @@ const fn signal_name(_status: std::process::ExitStatus) -> Option<String> {
     None
 }
 
+/// Remove the variables `private`, then set those that the step names, `private` or not.
+fn set_environment(process: &mut Command, env: &BTreeMap<String, String>, private: &[String]) {
+    for name in private {
+        process.env_remove(name);
+    }
+    process.envs(env);
+}
+
 /// One running command.
 struct Job {
     child: Child,
@@ -236,11 +250,12 @@ struct Job {
 }
 
 impl Job {
-    fn start(command: Resolved) -> Result<Self, StepRunResponse> {
+    /// Start `command` without the inherited variables `private`.
+    fn start(command: Resolved, private: &[String]) -> Result<Self, StepRunResponse> {
         let mut process = shell(&command.line);
+        set_environment(&mut process, &command.env, private);
         process
             .current_dir(&command.cwd)
-            .envs(&command.env)
             .stdin(if command.stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -385,8 +400,16 @@ impl Jobs {
     }
 
     /// Run one phase of a `shell.exec` task.
+    ///
+    /// `private_env` names the inherited variables that a command started in a directory must not
+    /// see, given those that the step wants to inherit. When it fails, so does the step, and no
+    /// command starts.
     #[must_use]
-    pub fn run(&self, request: &StepRunRequest) -> StepRunResponse {
+    pub fn run(
+        &self,
+        request: &StepRunRequest,
+        private_env: impl FnOnce(&Path, &[String]) -> Result<Vec<String>, String>,
+    ) -> StepRunResponse {
         if request.kind != EXEC_KIND {
             return invalid(format!("the shell plugin has no step {}", request.kind));
         }
@@ -401,14 +424,18 @@ impl Jobs {
                     "the command this step started is no longer known here, as after a restart",
                 );
             }
-        } else if let Err(response) = self.start(request) {
+        } else if let Err(response) = self.start(request, private_env) {
             return response;
         }
         self.wait(key, CALL_WAIT)
     }
 
     /// Start `request`'s command unless it runs already or its task was aborted.
-    fn start(&self, request: &StepRunRequest) -> Result<(), StepRunResponse> {
+    fn start(
+        &self,
+        request: &StepRunRequest,
+        private_env: impl FnOnce(&Path, &[String]) -> Result<Vec<String>, String>,
+    ) -> Result<(), StepRunResponse> {
         let key = &request.idempotency_key;
         let mut state = self.lock();
         if state.aborted.contains(key) {
@@ -433,7 +460,14 @@ impl Jobs {
             &request.input,
             request.working_directory.as_deref().map(Path::new),
         )?;
-        let job = Job::start(command)?;
+        let private = private_env(&command.cwd, &command.inherit_env).map_err(|message| {
+            failed(
+                FailureClass::Terminal,
+                "shell_configuration",
+                format!("the environment of the command is not known: {message}"),
+            )
+        })?;
+        let job = Job::start(command, &private)?;
         state.running.insert(key.clone(), job);
         drop(state);
         Ok(())

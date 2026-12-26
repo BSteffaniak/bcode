@@ -47,7 +47,7 @@ output_from = "{'build': steps.build.output.stdout, 'review': steps.review.outpu
 [[steps]]
 key = "build"
 kind = "shell.exec"
-config = { command = "printf built" }
+config = { command = 'printf "built$GITHUB_TOKEN$CONFIGURED_PRIVATE$PUBLIC"' }
 
 [[steps]]
 key = "review"
@@ -123,6 +123,11 @@ impl Fixture {
         std::fs::write(workflows.join("build-and-review.workflow.toml"), WORKFLOW).unwrap();
         std::fs::write(workflows.join("summarize.workflow.toml"), STRUCTURED).unwrap();
         std::fs::write(workflows.join("shared-review.workflow.toml"), SHARED).unwrap();
+        std::fs::write(
+            workspace.join("bcode.toml"),
+            "[tools.shell]\nremove_env = [\"CONFIGURED_PRIVATE\"]\n",
+        )
+        .unwrap();
         // By default the fake model answers each turn after a delay, long enough to kill the daemon
         // while the agent's turn runs. Short leases let the next daemon take the run over
         // quickly.
@@ -174,6 +179,10 @@ lease_ttl_ms = 2000
             .env("PATH", "/usr/bin:/bin")
             .env("BCODE_CONFIG", &self.config)
             .env("BCODE_DISABLE_REMOTE_MODEL_CATALOG", "1")
+            // A step's command inherits only the last of these.
+            .env("GITHUB_TOKEN", "-token")
+            .env("CONFIGURED_PRIVATE", "-configured")
+            .env("PUBLIC", "-public")
             .arg("--state-root")
             .arg(self.root.path().join("state"))
             .current_dir(&self.workspace)
@@ -374,7 +383,7 @@ fn a_workflow_survives_its_daemon_being_killed_mid_agent_turn() {
     let _second = fixture.daemon("second");
     let done = fixture.inspect_until(&run, "its end", |snapshot| status(snapshot) != "active");
     assert_eq!(status(&done), "completed", "{done:#}{}", fixture.logs());
-    assert_eq!(done["output"]["build"], "built", "{done:#}");
+    assert_eq!(done["output"]["build"], "built-public", "{done:#}");
     let review = done["output"]["review"].as_str().unwrap_or_default();
     assert!(
         review.starts_with("fake: "),
