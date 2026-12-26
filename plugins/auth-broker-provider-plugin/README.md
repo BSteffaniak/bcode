@@ -4,11 +4,13 @@
 
 ```sh
 # On the machine: make its identity. Prints the public key.
+mkdir -p ~/.config/bcode
 bcode auth-broker init --device ~/.config/bcode/broker-device.json \
   --broker-url https://broker.example --name build-1
-# On an owner's device: let it use two credentials for a day.
+# On an owner's device: let it use three credentials for a day.
 bcode auth-broker machines --device ~/.config/bcode/broker-device.json \
-  add build-1 --public-key <key> --allow anthropic --allow openai --expires-in-secs 86400
+  add build-1 --public-key <key> --allow anthropic --allow openai --allow github \
+  --expires-in-secs 86400
 # On the machine: point Claude Code, Codex and Git at the broker.
 bcode auth-broker connect --device ~/.config/bcode/broker-device.json \
   --claude anthropic --codex openai --github github
@@ -48,6 +50,7 @@ bcode --no-credential-discovery --json-errors auth-broker prepare \
 ```
 
 To use the result, run Bcode with `--config-only /private/runner/scratch/broker.toml --profile github-broker`.
+`bcode run` also requires `--state-root`, an absolute path that does not exist yet.
 
 `cli_registration()` contributes this local-only CLI without a daemon.
 The plugin also serves `auth-broker-setup/v1` (declared in
@@ -57,6 +60,7 @@ The plugin also serves `auth-broker-setup/v1` (declared in
 points share the Rust implementation. OIDC request URL/token
 (`ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) are environment-only;
 credentials are never arguments, service payloads, config values or output.
+GitHub sets these two variables only in a job with the `id-token: write` permission.
 
 The exchange uses bounded HTTPS requests without redirects or automatic retry.
 Returned lifetime cannot exceed 900 seconds; execution must fit actual remaining
@@ -82,8 +86,8 @@ using a mock binary. These tests are not evidence of live OIDC/provider acceptan
 
 
 `bcode.auth-broker-provider` implements actual normalized start/poll/cancel/finish HTTP
-operations over the admitted broker gateway. It has native dynamic and `static-bundled`
-entry points. Workspace registration and distribution bundling are required by the host.
+operations over the admitted broker gateway. The `bcode` package bundles it with its feature
+`static-bundled-auth-broker-provider-plugin`, which `distribution` includes.
 
 Configure an explicit model profile:
 
@@ -109,16 +113,16 @@ structured output and model-managed context remain unsupported, as are `temperat
 `top_p` and stop sequences. This is source-level
 contract integration, not proof of a live coding-agent/provider deployment.
 
-HTTPS origins only; no redirects or URL credentials. Requests/responses are bounded to
-1 MiB; connection timeout is 10 seconds, total exchange timeout 30 seconds, and local turn
+HTTPS origins only; no redirects or URL credentials. Responses are bounded to 1 MiB, and the
+request that starts a turn to 192 KiB, 128 tools and 128 messages including the system prompt; connection timeout is 10 seconds, total exchange timeout 30 seconds, and local turn
 retention is limited to 64. There is no automatic start retry after ambiguous transport
 failure. Poll validates cursor order and accepts only normalized text/tool, usage and terminal events;
 provider-private/error payloads are not surfaced. Cancel/finish target the returned opaque
-turn identity under the same lease. Finish rejection leaves local state for explicit retry.
+turn identity under the same lease. Finish rejection leaves local state, and only plugin deactivation retries it.
 Lease expiry rejects further requests; the broker owns expiry cancellation/reaping.
 Poll failures attempt explicit finish; unverified cleanup is surfaced and retains local
 identity for retry. State locks are released before network operations; reservations bound
-concurrent starts and per-turn claims serialize lifecycle/cursor changes.
+concurrent starts.
 Errors and `Debug` never expose bearer tokens, response bodies or upstream auth.
 
 Offline tests cover HTTPS/lease rejection, secret-safe Debug, route confinement, cursor
@@ -126,7 +130,7 @@ validation, private event rejection, text/tool delivery, tool-result continuatio
 string tool-result continuation -> rejected finish -> verified retry on deactivation, and, separately, cancellation.
 Every captured start body is decoded and semantically validated by the shared gateway
 contract. A regression test rejects object-valued tool output, and a malformed poll test
-requires cleanup uncertainty to surface while preserving retry identity/cursor. Loopback
+requires cleanup uncertainty to surface while preserving retry identity. Loopback
 HTTP is constructed only inside the test module; production configuration still requires HTTPS.
 These tests do not establish live provider support, deployment, external ingress or
 GitHub workflow acceptance.
