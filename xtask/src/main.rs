@@ -1457,7 +1457,9 @@ const BROWSER_BUNDLE_FILES: [&str; 7] = [
     "manifest.json",
 ];
 
-/// Verify and snapshot publication bytes before staging; never copy a mutable tree.
+/// Verifies a browser TUI distribution and returns the bytes of its files by name.
+///
+/// Builds embed the files from `root`, not these bytes.
 fn verified_browser_bundle(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     if !fs::symlink_metadata(root)?.file_type().is_dir() {
         return Err(format_error(
@@ -2783,8 +2785,9 @@ fn write_mismatched_browser_bundle(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Every client pins its executable image before dispatching a command, so a rejected launch
-/// may leave that pin (image, lease, and lock files) but no daemon record, log, or session.
+/// Checks that `state` holds nothing beyond a client's pin of its executable image.
+///
+/// The pin consists of image, lease, and lock files. A daemon record, log, or session is more.
 fn state_holds_only_client_image_pin(state: &Path) -> Result<bool> {
     let entries = match fs::read_dir(state) {
         Ok(entries) => entries,

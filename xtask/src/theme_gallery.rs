@@ -2,8 +2,8 @@
 //!
 //! The page is rendered by the `bcode_tui` `theme_gallery` example through the
 //! real TUI sample render path. Running it as a separate Cargo invocation keeps
-//! the TUI out of xtask's own dependency graph, so release and architecture
-//! tasks do not compile it.
+//! the TUI out of xtask's own dependency graph, so building xtask does not
+//! compile it.
 
 use std::env;
 use std::process::{Command, Stdio};
