@@ -399,7 +399,8 @@ pub struct PullRequestsConfig {
     pub remote: String,
     /// GitHub Enterprise hosts to treat as GitHub.
     pub enterprise_hosts: Vec<String>,
-    /// Environment variable to read a token from before `GITHUB_TOKEN` and `GH_TOKEN`.
+    /// Environment variable to read a token from before those `gh` reads for the host
+    /// (`GITHUB_TOKEN` and `GH_TOKEN` only for github.com).
     pub token_env: Option<String>,
 }
 
