@@ -131,6 +131,8 @@ pub struct StashOptions {
 }
 
 /// Side to take when resolving a conflicted file.
+///
+/// In a rebase, ours is the branch rebased onto and theirs the commit being applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictSide {
     /// Our version.
@@ -489,7 +491,8 @@ impl Repository {
     /// Diff for a target, optionally limited to paths.
     ///
     /// Output is decoded as lossy UTF-8, so a patch built from lines that are not UTF-8 fails to
-    /// apply or writes replacement characters.
+    /// apply or writes replacement characters. A patch built with `context` 0 can add its lines at
+    /// the end of the file instead of their place.
     ///
     /// # Errors
     /// * [`GitError`] when git fails or output is malformed. `git stash show` takes no paths, so
@@ -1002,6 +1005,8 @@ impl Repository {
     }
 
     /// Resolve a revision to a full object id.
+    ///
+    /// A full object id is returned as it is, even when no such object exists.
     ///
     /// # Errors
     /// * [`GitError`] when the revision does not exist or git fails.
