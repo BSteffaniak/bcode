@@ -3,7 +3,8 @@
 //! Typing never emits Enter, Tab, modifiers, or other command keys. Newlines are
 //! flattened by default; multiline typing fails closed. Explicit Wayland clipboard
 //! mode owns the regular selection and sends one Ctrl+V gesture. Host delivery
-//! must be supplied by the embedding application through its own `TextSink`.
+//! calls no `TextSink`: the embedding application takes the text with
+//! [`Handle::take_final_text`](crate::runtime::Handle::take_final_text).
 
 use std::io::Write;
 

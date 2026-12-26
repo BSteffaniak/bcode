@@ -148,7 +148,7 @@ impl Runtime {
     /// Assemble injected adapters without opening capture or executing inference.
     ///
     /// Validation occurs in `into_handle`, including for injected configurations.
-    /// Injected adapters are intentionally not subject to the machine singleton;
+    /// Injected adapters are intentionally not subject to the per-user singleton;
     /// real plugin/standalone callers should use `spawn` or `build`.
     #[must_use]
     pub fn new(
