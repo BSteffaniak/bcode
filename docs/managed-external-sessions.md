@@ -181,12 +181,20 @@ Native agents keep their own system prompts. Bcode adds a short supplement of Bc
 instructions, composed by the daemon for each native process. It is not Bcode's native system
 prompt: the harness already brings its base instructions, environment and git facts, tool
 rules and repository instruction files (`AGENTS.md`, `CLAUDE.md`), so those are not repeated.
+What it does not know is your own `AGENTS.md` in the Bcode configuration directory, so that is
+included.
 
-* **Contents.** A one-paragraph preamble, then the sections `[harness.context]` enables:
-  plugin contributions (`prompt-contribution/v1`, such as page or feedback guidance),
-  asked with the harness instance and the bridged tools as the offered tools, and the
-  user-authority guidance. Configured `text` comes last. Sections that would pass
-  `max_chars` are left out whole.
+* **Contents.** A one-paragraph preamble, then the sections `[harness.context]` enables, in
+  this order: plugin contributions (`prompt-contribution/v1`, such as page or feedback
+  guidance), asked with the harness instance and the bridged tools as the offered tools;
+  your user instructions; and the user-authority guidance. Configured `text` comes last.
+* **User instructions.** `AGENTS.md` in the Bcode configuration directory, the same file and
+  the same bounded reading as for Bcode's own agents: a file over 256 KiB, not valid UTF-8 or
+  otherwise unreadable is left out whole and the session shows a note saying why. The setting
+  `user_instructions` turns it off, for all harnesses or for one instance.
+* **Limits.** At most `max_chars` characters and 64 KiB are delivered. Your instructions get
+  the room the other sections leave; when they do not fit they are cut with a visible marker
+  and the session shows a note. Any other section that would pass the limit is left out whole.
 * **Delivery.** The daemon attaches the text to each Open it delivers, new or resumed, as
   `HarnessOpenRequest::context`. The harness plugin delivers it through the native mechanism:
 
@@ -206,7 +214,8 @@ rules and repository instruction files (`AGENTS.md`, `CLAUDE.md`), so those are 
 * **Audience.** A harness process opened for a parent session's tool call (`harness.delegate`,
   `harness.continue`) answers that parent's model, so contributors are told
   `audience = parent_agent` and leave out guidance meant for people, such as pages. A process
-  you open or attach to yourself answers you.
+  you open or attach to yourself answers you. Your user instructions go to both, because they
+  describe the environment both work in.
 
 ```toml
 [harness.context]
@@ -215,6 +224,7 @@ text = ""                # extra instructions, appended last
 max_chars = 16000
 [harness.context.sections]
 plugin_contributions = true
+user_instructions = true # your AGENTS.md in the Bcode configuration directory
 user_authority = true
 [harness.context.instances.codex]   # per-instance overrides
 mode = "off"

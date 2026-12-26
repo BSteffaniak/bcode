@@ -151,6 +151,8 @@ pub struct HarnessContextSections {
     /// Sections enabled plugins contribute (`prompt-contribution/v1`), such as page or
     /// feedback guidance.
     pub plugin_contributions: bool,
+    /// The user's own `AGENTS.md` in the Bcode configuration directory.
+    pub user_instructions: bool,
     /// Bcode's guidance on the user's authority over contextual workflow guidance.
     pub user_authority: bool,
 }
@@ -159,6 +161,7 @@ impl Default for HarnessContextSections {
     fn default() -> Self {
         Self {
             plugin_contributions: true,
+            user_instructions: true,
             user_authority: true,
         }
     }
@@ -177,6 +180,9 @@ pub struct HarnessContextOverride {
     /// Whether this instance receives plugin-contributed sections.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_contributions: Option<bool>,
+    /// Whether this instance receives the user's own instructions file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_instructions: Option<bool>,
     /// Whether this instance receives the user-authority section.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_authority: Option<bool>,
@@ -193,7 +199,8 @@ pub struct HarnessContextConfig {
     /// Extra instructions appended after the sections.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
-    /// Most characters delivered; sections that would exceed it are left out whole.
+    /// Most characters delivered. The user's instructions are shortened to what the other
+    /// sections leave; other sections that would exceed it are left out whole.
     pub max_chars: usize,
     /// Per-instance overrides keyed by managed harness `instance_id`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -249,6 +256,9 @@ impl HarnessContextConfig {
             if let Some(enabled) = instance.plugin_contributions {
                 effective.sections.plugin_contributions = enabled;
             }
+            if let Some(enabled) = instance.user_instructions {
+                effective.sections.user_instructions = enabled;
+            }
             if let Some(enabled) = instance.user_authority {
                 effective.sections.user_authority = enabled;
             }
@@ -274,6 +284,11 @@ impl crate::ConfigDocSchema for HarnessContextSections {
                 "Sections enabled plugins contribute, such as page or feedback guidance.",
             ),
             crate::config_field(
+                "user_instructions",
+                "bool",
+                "The user's own AGENTS.md in the Bcode configuration directory.",
+            ),
+            crate::config_field(
                 "user_authority",
                 "bool",
                 "Guidance on the user's authority over contextual workflow guidance.",
@@ -284,6 +299,7 @@ impl crate::ConfigDocSchema for HarnessContextSections {
     fn default_values() -> BTreeMap<String, String> {
         BTreeMap::from([
             ("plugin_contributions".into(), "true".into()),
+            ("user_instructions".into(), "true".into()),
             ("user_authority".into(), "true".into()),
         ])
     }
@@ -306,6 +322,11 @@ impl crate::ConfigDocSchema for HarnessContextOverride {
                 "plugin_contributions",
                 "bool",
                 "Optional override for plugin-contributed sections.",
+            ),
+            crate::config_field(
+                "user_instructions",
+                "bool",
+                "Optional override for the user's own instructions file.",
             ),
             crate::config_field(
                 "user_authority",
@@ -348,7 +369,7 @@ impl crate::ConfigDocSchema for HarnessContextConfig {
             crate::config_field(
                 "max_chars",
                 "integer",
-                "Most characters delivered; sections that would exceed it are left out whole.",
+                "Most characters delivered. The user's instructions are shortened to fit; other sections that would exceed it are left out whole.",
             ),
             crate::dynamic_map_section_doc::<HarnessContextOverride>(
                 "instances",
@@ -500,6 +521,7 @@ mod tests {
         let effective = config.harness.context.effective_for_instance("claude-code");
         assert_eq!(effective.mode, HarnessContextMode::Append);
         assert!(effective.sections.plugin_contributions);
+        assert!(effective.sections.user_instructions);
         assert!(effective.sections.user_authority);
         assert_eq!(effective.max_chars, DEFAULT_HARNESS_CONTEXT_MAX_CHARS);
 
@@ -511,6 +533,7 @@ mod tests {
             user_authority = false
             [harness.context.instances.codex]
             mode = "off"
+            user_instructions = false
             [harness.context.instances.claude-code]
             text = "claude only"
             user_authority = true
@@ -521,10 +544,12 @@ mod tests {
         assert_eq!(codex.mode, HarnessContextMode::Off);
         assert_eq!(codex.text, "global");
         assert!(!codex.sections.user_authority);
+        assert!(!codex.sections.user_instructions);
         let claude = config.harness.context.effective_for_instance("claude-code");
         assert_eq!(claude.mode, HarnessContextMode::Append);
         assert_eq!(claude.text, "claude only");
         assert!(claude.sections.user_authority);
+        assert!(claude.sections.user_instructions);
         assert!(claude.sections.plugin_contributions);
         assert!(
             toml::from_str::<crate::BcodeConfig>("[harness.context]\nmode = \"sometimes\"")

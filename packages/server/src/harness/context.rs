@@ -4,7 +4,7 @@
 //! the host does not send its native system prompt. It composes a short supplement from the
 //! Bcode-specific sections `[harness.context]` enables: plugin contributions
 //! (`prompt-contribution/v1`, asked with the harness instance and the bridged tools), the
-//! user-authority guidance, and the configured extra text.
+//! user's own instructions file, the user-authority guidance, and the configured extra text.
 //!
 //! The context is request-only: it is composed for each delivered Open (new or resumed
 //! process) and attached to the delivered copy of the request, never to the admitted or
@@ -13,6 +13,7 @@
 
 use bcode_harness_models::{HarnessContext, HarnessInstance, HarnessOpenRequest};
 use bcode_session_models::SessionId;
+use std::path::Path;
 
 use crate::ServerState;
 use crate::prompt_contributions::HarnessScope;
@@ -26,12 +27,13 @@ with your harness's safety or permission rules, those rules win.";
 /// it off or nothing is enabled.
 ///
 /// `opened_by_parent_tool` says the host admitted this Open for a parent session's tool call,
-/// so the replies go to that parent's model.
+/// so the replies go to that parent's model. `config_dir` holds the user's instructions file.
 pub(super) async fn compose(
     state: &ServerState,
     open: &HarnessOpenRequest,
     instance: &HarnessInstance,
     opened_by_parent_tool: bool,
+    config_dir: Option<&Path>,
 ) -> Option<HarnessContext> {
     let session_id = open.session_id.parse::<SessionId>().ok()?;
     let settings = state
@@ -68,11 +70,32 @@ pub(super) async fn compose(
     if let Some(guidance) = guidance {
         sections.push(format!("Plugin guidance:\n\n{guidance}"));
     }
+    let instructions_at = sections.len();
     if settings.sections.user_authority {
         sections.push(crate::USER_AUTHORITY_PROMPT.to_owned());
     }
     if !settings.text.trim().is_empty() {
         sections.push(settings.text.trim().to_owned());
+    }
+    if settings.sections.user_instructions
+        && let Some(config_dir) = config_dir
+    {
+        // The user's file can be long, so it gets the room the short sections leave.
+        let others = assemble(&sections, settings.max_chars);
+        let others = others.as_deref().unwrap_or(PREAMBLE);
+        let instructions = crate::user_instructions::for_harness(
+            state,
+            session_id,
+            config_dir,
+            settings
+                .max_chars
+                .saturating_sub(others.chars().count() + 2),
+            bcode_harness_models::MAX_HARNESS_TEXT_BYTES.saturating_sub(others.len() + 2),
+        )
+        .await;
+        if let Some(instructions) = instructions {
+            sections.insert(instructions_at, instructions);
+        }
     }
     assemble(&sections, settings.max_chars).map(|text| HarnessContext { text })
 }
@@ -135,7 +158,7 @@ mod tests {
         let state = crate::tests::test_server_state(crate::SessionManager::default());
         let session = SessionId::new();
         let open = open(session);
-        let context = compose(&state, &open, &instance("claude-code"), false)
+        let context = compose(&state, &open, &instance("claude-code"), false, None)
             .await
             .unwrap();
         assert!(context.text.starts_with(PREAMBLE));
@@ -154,10 +177,10 @@ mod tests {
         config.harness.context.sections.user_authority = false;
         state.session_configs.lock().await.insert(session, config);
         assert_eq!(
-            compose(&state, &open, &instance("claude-code"), false).await,
+            compose(&state, &open, &instance("claude-code"), false, None).await,
             None
         );
-        let codex = compose(&state, &open, &instance("codex"), false)
+        let codex = compose(&state, &open, &instance("codex"), false, None)
             .await
             .unwrap();
         drop(state);
@@ -165,6 +188,44 @@ mod tests {
             codex.text,
             format!("{PREAMBLE}\n\nPrefer pages for diagrams.")
         );
+    }
+
+    #[tokio::test]
+    async fn the_users_instructions_come_before_bcodes_guidance_and_never_displace_it() {
+        let state = crate::tests::test_server_state(crate::SessionManager::default());
+        let session = SessionId::new();
+        let open = open(session);
+        let instance = instance("claude-code");
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("AGENTS.md");
+        std::fs::write(&file, "Answer in plain words.\n").unwrap();
+        let config_dir = Some(directory.path());
+
+        let short = compose(&state, &open, &instance, false, config_dir)
+            .await
+            .unwrap()
+            .text;
+        let instructions = short.find("Answer in plain words.").unwrap();
+        assert!(instructions < short.find(crate::USER_AUTHORITY_PROMPT).unwrap());
+        // A delegated agent works in the same environment and follows the same instructions.
+        let delegated = compose(&state, &open, &instance, true, config_dir).await;
+        assert!(delegated.unwrap().text.contains("Answer in plain words."));
+
+        std::fs::write(&file, "x".repeat(60_000)).unwrap();
+        let long = compose(&state, &open, &instance, false, config_dir)
+            .await
+            .unwrap()
+            .text;
+        assert!(long.contains("[User instructions truncated: omitted "));
+        assert!(long.ends_with(crate::USER_AUTHORITY_PROMPT));
+        assert!(long.chars().count() <= bcode_config::DEFAULT_HARNESS_CONTEXT_MAX_CHARS);
+
+        let mut config = state.startup_config.clone();
+        config.harness.context.sections.user_instructions = false;
+        state.session_configs.lock().await.insert(session, config);
+        let off = compose(&state, &open, &instance, false, config_dir).await;
+        drop(state);
+        assert!(!off.unwrap().text.contains("User instructions"));
     }
 
     #[test]

@@ -1,11 +1,12 @@
-//! The user-scoped instructions file in the stable system prompt.
+//! The user-scoped instructions file, for Bcode's own agents and for managed harnesses.
 //!
 //! `AGENTS.md` in the Bcode configuration directory holds facts about the user's own environment
 //! that apply in every repository, such as intentionally configured global Git hooks. It is
 //! loaded with bounded, fail-closed reads, labeled as user instructions, and appended to the
 //! stable part of the system prompt so provider prompt caches stay valid while the file is
 //! unchanged. The file is the user's own, so it may be a symlink to anywhere (such as a
-//! home-manager link into the Nix store).
+//! home-manager link into the Nix store). Managed harnesses do not use that system prompt; they
+//! receive the same file in the context Bcode gives them ([`for_harness`]).
 //!
 //! When the file exists but cannot be loaded, the daemon logs a warning and the session shows a
 //! one-line presentation-only note. The note is excluded from model context and never enters the
@@ -30,6 +31,8 @@ const USER_INSTRUCTIONS_PREAMBLE: &str = "User instructions:\n\nThe following in
 const NOTICE_SOURCE_ID: &str = "bcode.user-instructions";
 /// Identifier of the load-failure note in session history.
 const NOTICE_ID: &str = "user-instructions-load";
+/// Room kept for the marker that says how much was left out.
+const MAX_MARKER_CHARS: usize = 80;
 /// Most sessions whose last notice is remembered before the memory is reset.
 const MAX_REMEMBERED_SESSIONS: usize = 1024;
 
@@ -58,8 +61,72 @@ pub async fn apply(
     notify: bool,
 ) -> String {
     let (stable, notice) = append(stable, config, config_dir);
-    if notify
-        && let Some(text) = first_notice(session_id, notice)
+    if notify {
+        show_notice(state, session_id, notice).await;
+    }
+    stable
+}
+
+/// The user instructions block for a managed harness in at most `max_chars` characters and
+/// `max_bytes` bytes. A longer file is shortened with a visible marker. The session is told when
+/// the file could not be loaded or did not fit.
+pub async fn for_harness(
+    state: &ServerState,
+    session_id: SessionId,
+    config_dir: &Path,
+    max_chars: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    let (section, notice) = match read(config_dir) {
+        Ok(None) => (None, None),
+        Ok(Some(content)) => harness_section(&content, max_chars, max_bytes),
+        Err(notice) => (None, Some(notice)),
+    };
+    show_notice(state, session_id, notice).await;
+    section
+}
+
+/// The block for `content` within both limits, and what to tell the user when some of it was
+/// left out.
+fn harness_section(
+    content: &str,
+    max_chars: usize,
+    max_bytes: usize,
+) -> (Option<String>, Option<String>) {
+    if content.is_empty() {
+        return (None, None);
+    }
+    let whole = format!("{USER_INSTRUCTIONS_PREAMBLE}\n\n{content}");
+    if whole.chars().count() <= max_chars && whole.len() <= max_bytes {
+        return (Some(whole), None);
+    }
+    let around = USER_INSTRUCTIONS_PREAMBLE.len() + 2 + MAX_MARKER_CHARS;
+    let mut bytes = max_bytes.saturating_sub(around);
+    let kept = content
+        .chars()
+        .take(max_chars.saturating_sub(around))
+        .take_while(|character| {
+            let fits = character.len_utf8() <= bytes;
+            bytes = bytes.saturating_sub(character.len_utf8());
+            fits
+        })
+        .count();
+    let total = content.chars().count();
+    let notice = format!(
+        "Only {kept} of the {total} characters of your user instructions fit in this agent's context. Raise harness.context.max_chars to give it more."
+    );
+    let section = (kept > 0).then(|| {
+        format!(
+            "{USER_INSTRUCTIONS_PREAMBLE}\n\n{}",
+            truncate(content, kept)
+        )
+    });
+    (section, Some(notice))
+}
+
+/// Show the session a notice it has not just seen.
+async fn show_notice(state: &ServerState, session_id: SessionId, notice: Option<String>) {
+    if let Some(text) = first_notice(session_id, notice)
         && let Err(error) = crate::session_operations::append_presentation_note(
             state,
             session_id,
@@ -72,7 +139,6 @@ pub async fn apply(
     {
         tracing::warn!(%error, "user instructions notice was not recorded");
     }
-    stable
 }
 
 /// The notice to show when it differs from the one this session last saw; a successful load
@@ -125,22 +191,31 @@ fn section(
     let Some(config_dir) = config_dir else {
         return (None, None);
     };
-    let file = match load_user_instructions(config_dir, DEFAULT_MAX_INSTRUCTION_BYTES) {
-        Ok(Some(file)) => file,
+    let content = match read(config_dir) {
+        Ok(Some(content)) => content,
         Ok(None) => return (None, None),
-        Err(error) => {
-            tracing::warn!(%error, "user instructions file was not loaded");
-            return (None, Some(failure_notice(config_dir, &error)));
-        }
+        Err(notice) => return (None, Some(notice)),
     };
-    let content = file.content.trim();
-    let content = config
-        .user_instructions_max_chars
-        .map_or_else(|| content.to_owned(), |max| truncate(content, max.get()));
+    let content = match config.user_instructions_max_chars {
+        Some(max) => truncate(&content, max.get()),
+        None => content,
+    };
     (
         Some(format!("{USER_INSTRUCTIONS_PREAMBLE}\n\n{content}")),
         None,
     )
+}
+
+/// The file's trimmed text, nothing when there is no file, or the notice for one that cannot be
+/// loaded.
+fn read(config_dir: &Path) -> Result<Option<String>, String> {
+    match load_user_instructions(config_dir, DEFAULT_MAX_INSTRUCTION_BYTES) {
+        Ok(file) => Ok(file.map(|file| file.content.trim().to_owned())),
+        Err(error) => {
+            tracing::warn!(%error, "user instructions file was not loaded");
+            Err(failure_notice(config_dir, &error))
+        }
+    }
 }
 
 /// One secret-safe line naming the file and why it was left out. I/O failures report only
@@ -313,6 +388,32 @@ mod tests {
         )
         .unwrap();
         assert!(stable(&config(), Some(dir.path())).ends_with("\n\nfrom the store"));
+    }
+
+    #[test]
+    fn a_harness_gets_the_whole_file_or_as_much_as_fits() {
+        let content = "日本語".repeat(400);
+        let (whole, notice) = harness_section(&content, 16_000, 65_536);
+        assert_eq!(
+            whole,
+            Some(format!("{USER_INSTRUCTIONS_PREAMBLE}\n\n{content}"))
+        );
+        assert_eq!(notice, None);
+        for (chars, bytes) in [(1_200, 65_536), (16_000, 2_000)] {
+            let (part, notice) = harness_section(&content, chars, bytes);
+            let part = part.expect("some of it fits");
+            assert!(part.chars().count() <= chars && part.len() <= bytes);
+            assert!(part.contains("\n[User instructions truncated: omitted "));
+            assert!(notice.expect("the user is told").starts_with("Only "));
+        }
+        let (none, notice) = harness_section(&content, 100, 65_536);
+        assert_eq!(none, None);
+        assert!(
+            notice
+                .expect("the user is told")
+                .starts_with("Only 0 of the 1200 ")
+        );
+        assert_eq!(harness_section("", 100, 100), (None, None));
     }
 
     fn notes(history: &[bcode_session_models::SessionEvent]) -> Vec<String> {

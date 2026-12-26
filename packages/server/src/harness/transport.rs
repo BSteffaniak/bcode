@@ -176,8 +176,15 @@ impl HarnessPluginTransport {
             Some((crate::harness_dispatch::ManagedCaller::Invocation { .. }, _))
         );
         let mut candidates = Vec::with_capacity(3);
-        if let Some(context) =
-            super::context::compose(&self.state, &bridged, instance, opened_by_parent_tool).await
+        let config_dir = crate::user_instructions::config_dir();
+        if let Some(context) = super::context::compose(
+            &self.state,
+            &bridged,
+            instance,
+            opened_by_parent_tool,
+            config_dir.as_deref(),
+        )
+        .await
         {
             let mut full = bridged.clone();
             full.context = Some(context);
