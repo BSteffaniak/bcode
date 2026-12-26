@@ -181,8 +181,8 @@ struct Reached {
     schema: Schema,
 }
 
-/// Compiles schemas with their imports, remembering every imported package once, in the
-/// order first reached.
+/// Compiles schemas with their imports, remembering every imported package once, each after
+/// the packages it imports.
 struct Resolver {
     /// The crate whose build script runs, and its directory.
     crate_name: String,
