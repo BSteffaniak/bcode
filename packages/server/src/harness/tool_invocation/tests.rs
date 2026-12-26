@@ -1,6 +1,7 @@
 //! Host boundary behavior; no providers, native programs or SQL fixtures.
 mod cross_harness;
 mod native_observation;
+mod native_requests;
 mod progress;
 use super::*;
 use crate::harness::test_tool_queue::tool_queue_provider;
@@ -45,17 +46,18 @@ impl NeverNative {
         request: HarnessRequest,
     ) -> impl Future<Output = author::Result<HarnessServiceResponse>> + Send + use<> {
         assert_eq!(request.kind.operation(), operation);
+        let served = native_requests::serve(&request);
         assert!(
-            matches!(request.kind, HarnessRequestKind::Respond { .. }),
+            served.is_some() || matches!(request.kind, HarnessRequestKind::Respond { .. }),
             "only explicit offline approval delivery may invoke this fixture"
         );
         std::future::ready(Ok(HarnessServiceResponse {
             schema_version: HARNESS_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
             operation,
-            kind: HarnessServiceResponseKind::Acknowledged {
+            kind: served.unwrap_or(HarnessServiceResponseKind::Acknowledged {
                 mutation_id: request.request_id,
-            },
+            }),
         }))
     }
 }

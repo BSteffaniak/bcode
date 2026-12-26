@@ -151,6 +151,7 @@ mod scoped_permission_tests {
     ) -> PendingPermission {
         PendingPermission {
             summary: PermissionSummary {
+                native_request: None,
                 permission_id: id.into(),
                 interaction_route: None,
                 session_id,
@@ -1532,6 +1533,7 @@ pub async fn restore_permission(
     };
     let pending = PendingPermission {
         summary: bcode_session_models::PermissionSummary {
+            native_request: None,
             permission_id: permission_id.clone(),
             session_id: checkpoint.session_id(),
             tool_call_id: tool_call_id.clone(),
@@ -1568,7 +1570,8 @@ pub async fn restore_permission(
     Ok(())
 }
 
-/// Return current pending permission summaries without transport framing.
+/// Return current pending permission summaries without transport framing: what Bcode's own tools
+/// ask, and what native agents ask through their harness.
 pub async fn list_permissions(state: &ServerState) -> Vec<bcode_session_models::PermissionSummary> {
     let mut permissions = state
         .pending_permissions
@@ -1577,11 +1580,13 @@ pub async fn list_permissions(state: &ServerState) -> Vec<bcode_session_models::
         .values()
         .map(|permission| permission.summary.clone())
         .collect::<Vec<_>>();
+    permissions.extend(crate::native_requests::permissions(state).await);
     permissions.sort_by(|left, right| left.permission_id.cmp(&right.permission_id));
     permissions
 }
 
-/// How many permissions and tool questions the session's agent waits for right now.
+/// How many permissions and questions the session's agent waits for right now, from Bcode's
+/// tools and from its harness.
 ///
 /// Background interactions are not counted: no invocation waits on them.
 pub async fn waiting_counts(state: &ServerState, session_id: SessionId) -> (u32, u32) {
@@ -1598,7 +1603,12 @@ pub async fn waiting_counts(state: &ServerState, session_id: SessionId) -> (u32,
         .iter()
         .filter(|exchange| exchange.session_id == session_id)
         .count();
-    (count(permissions), count(exchanges))
+    let (native_approvals, native_questions) =
+        crate::native_requests::waiting_counts(state, session_id);
+    (
+        count(permissions + native_approvals),
+        count(exchanges + native_questions),
+    )
 }
 
 /// Inspect a bounded, indexed session page or one complete batch.
@@ -2909,6 +2919,7 @@ async fn register_exchange_after_checkpoint(
         .and_then(|turn| turn.interaction_route);
     let pending = PendingToolExchange {
         summary: PendingToolExchangeSummary {
+            native_request: None,
             background: false,
             interaction_route: route.clone(),
             session_id,
@@ -2960,6 +2971,7 @@ pub async fn register_background_exchange(
     };
     entry.insert(PendingToolExchange {
         summary: PendingToolExchangeSummary {
+            native_request: None,
             background: true,
             interaction_route: route.clone(),
             session_id,
@@ -3139,7 +3151,7 @@ where
 }
 
 /// Return the current bounded pending tool-exchange summaries: the interactions sessions own,
-/// oldest first, then the ones an invocation is waiting for.
+/// oldest first, then the ones an invocation is waiting for, then what native agents ask.
 pub async fn list_pending_tool_exchanges(state: &ServerState) -> Vec<PendingToolExchangeSummary> {
     let mut exchanges = state
         .pending_tool_exchanges
@@ -3156,7 +3168,11 @@ pub async fn list_pending_tool_exchanges(state: &ServerState) -> Vec<PendingTool
         .collect::<Vec<_>>();
     // The registry is ordered by identity, which the stable sort keeps among equals.
     exchanges.sort_by_key(|(asked, _)| *asked);
-    exchanges.into_iter().map(|(_, summary)| summary).collect()
+    exchanges
+        .into_iter()
+        .map(|(_, summary)| summary)
+        .chain(crate::native_requests::exchanges(state))
+        .collect()
 }
 
 /// Wait for one pending exchange resolution or abort it when the owning turn is cancelled.
@@ -3401,6 +3417,16 @@ pub async fn resolve_tool_exchange(
     resolution: ToolExchangeResolution,
 ) -> Result<bool, ResolveToolExchangeError> {
     validate_client_resolution(&resolution)?;
+    if let Some(answered) = Box::pin(crate::native_requests::resolve_exchange(
+        state,
+        client_id,
+        interaction_id,
+        &resolution,
+    ))
+    .await
+    {
+        return answered.map(|()| true);
+    }
     let pending = state
         .pending_tool_exchanges
         .lock()

@@ -2683,6 +2683,7 @@ mod tests {
 
     fn permission(arguments_json: &str) -> bcode_session_models::PermissionSummary {
         bcode_session_models::PermissionSummary {
+            native_request: None,
             permission_id: "perm-1".into(),
             interaction_route: None,
             session_id: SessionId::new(),

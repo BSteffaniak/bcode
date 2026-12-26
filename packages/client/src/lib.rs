@@ -8823,6 +8823,7 @@ mod client_timeout_tests {
     #[test]
     fn pending_exchange_selection_preserves_schema_and_rejects_ambiguity() {
         let exchange = bcode_session_models::PendingToolExchangeSummary {
+            native_request: None,
             background: false,
             interaction_route: None,
             session_id: bcode_session_models::SessionId::new(),

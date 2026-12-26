@@ -96,6 +96,15 @@ after the rules change, even if they would now allow or deny it: it was put to y
 it. The next request follows the new rules. This is the same for Bcode's own sessions and for
 managed external sessions.
 
+### Requests of native agents
+
+`bcode permission list`, `approve` and `deny` include the approvals that native agents of managed
+external sessions wait for (`native_request` in the JSON names the harness's own request). They
+cannot be remembered or decided in batches. A client answers them with the same authority as any
+other pending permission: it must be connected to the daemon that runs the session, but need not
+be in the session's directory. The same holds for `bcode harness respond`, which takes the harness's
+own ids instead. See [the inbox](inbox.md#native-agents).
+
 ## Categories
 
 * `command` — legacy Pi/OpenCode-style text globs matched against each shell command subject.

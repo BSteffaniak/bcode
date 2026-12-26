@@ -635,24 +635,7 @@ impl CanonicalManagedAdmission {
         }
         let cwd = match caller {
             ManagedCaller::Client(client) => {
-                if state.client_runtime_context(*client).await.is_none() {
-                    tracing::debug!(
-                        stage = "caller_context",
-                        "managed harness admission rejected"
-                    );
-                    return Err(ManagedHarnessError::StaleOwner);
-                }
-                if state
-                    .active_session_namespace_mismatch(target, *client)
-                    .await
-                    .is_some()
-                {
-                    tracing::debug!(
-                        stage = "caller_namespace",
-                        "managed harness admission rejected"
-                    );
-                    return Err(ManagedHarnessError::StaleOwner);
-                }
+                Self::connected_client(&state, *client, target).await?;
                 state
                     .client_working_directory(*client)
                     .await
@@ -663,6 +646,21 @@ impl CanonicalManagedAdmission {
                         );
                         ManagedHarnessError::StaleOwner
                     })?
+            }
+            ManagedCaller::Decision { client, session_id } => {
+                // The user may answer what waits in any session from anywhere, as for Bcode's
+                // own permissions, so the workspace is the session's. The caller is limited to
+                // that answer where calls are executed.
+                if creating || *session_id != target {
+                    return Err(ManagedHarnessError::StaleOwner);
+                }
+                Self::connected_client(&state, *client, target).await?;
+                state
+                    .sessions
+                    .session_summary(target)
+                    .await
+                    .map_err(|_| ManagedHarnessError::Storage)?
+                    .working_directory
             }
             ManagedCaller::Invocation {
                 session_id,
@@ -715,6 +713,33 @@ impl CanonicalManagedAdmission {
             }
         };
         canonical_directory(&cwd).await
+    }
+
+    /// Require `client` to be connected in the namespace that runs `target`.
+    async fn connected_client(
+        state: &crate::ServerState,
+        client: bcode_session_models::ClientId,
+        target: SessionId,
+    ) -> Result<(), ManagedHarnessError> {
+        if state.client_runtime_context(client).await.is_none() {
+            tracing::debug!(
+                stage = "caller_context",
+                "managed harness admission rejected"
+            );
+            return Err(ManagedHarnessError::StaleOwner);
+        }
+        if state
+            .active_session_namespace_mismatch(target, client)
+            .await
+            .is_some()
+        {
+            tracing::debug!(
+                stage = "caller_namespace",
+                "managed harness admission rejected"
+            );
+            return Err(ManagedHarnessError::StaleOwner);
+        }
+        Ok(())
     }
 
     /// Require `child` to be an existing managed session whose immutable canonical parent is
@@ -873,8 +898,11 @@ impl CanonicalManagedAdmission {
             return Err(ManagedHarnessError::StaleOwner);
         }
         match caller {
-            // Delegating authority covers an existing child's tool grant, never creation.
-            ManagedCaller::ParentDelegation { .. } => return Err(ManagedHarnessError::StaleOwner),
+            // Delegating authority covers an existing child's tool grant, never creation, and a
+            // user's decision covers one answer.
+            ManagedCaller::ParentDelegation { .. } | ManagedCaller::Decision { .. } => {
+                return Err(ManagedHarnessError::StaleOwner);
+            }
             ManagedCaller::Invocation {
                 session_id: source, ..
             } if request.parent_session_id != Some((*source).into()) => {
@@ -941,8 +969,11 @@ impl CanonicalManagedAdmission {
             return Err(ManagedHarnessError::Invalid);
         }
         match caller {
-            // Delegating authority covers an existing child's tool grant, never creation.
-            ManagedCaller::ParentDelegation { .. } => return Err(ManagedHarnessError::StaleOwner),
+            // Delegating authority covers an existing child's tool grant, never creation, and a
+            // user's decision covers one answer.
+            ManagedCaller::ParentDelegation { .. } | ManagedCaller::Decision { .. } => {
+                return Err(ManagedHarnessError::StaleOwner);
+            }
             ManagedCaller::Invocation {
                 session_id: source, ..
             } if parent_id != Some(*source) => {

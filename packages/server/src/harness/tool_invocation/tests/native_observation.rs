@@ -6,6 +6,15 @@ pub(super) async fn observe_native_read(
     caller: &ManagedCaller,
     call: &ManagedSessionCall,
 ) {
+    let (owner, target) = open_native(state, call).await;
+    Box::pin(approve_and_observe(state, caller, call, &owner, target)).await;
+}
+
+/// Record that the native conversation of `call` was opened and works on a message.
+pub(super) async fn open_native(
+    state: &Arc<ServerState>,
+    call: &ManagedSessionCall,
+) -> (ExternalHarnessOwner, HarnessSessionTarget) {
     let session = call.session_id.unwrap();
     let snapshot = state
         .sessions
@@ -69,7 +78,7 @@ pub(super) async fn observe_native_read(
         },
     )
     .await;
-    Box::pin(approve_and_observe(state, caller, call, &owner, target)).await;
+    (owner, target)
 }
 
 async fn approve_and_observe(
@@ -80,7 +89,7 @@ async fn approve_and_observe(
     target: HarnessSessionTarget,
 ) {
     let session = owner.session_id;
-    let page = approval_page(owner);
+    let page = approval_page(&session.to_string(), owner.generation);
     state
         .sessions
         .commit_external_harness_page(owner, None, &page, Vec::new())
@@ -187,8 +196,7 @@ pub(super) fn opening_request(
     }
 }
 
-fn approval_page(owner: &ExternalHarnessOwner) -> HarnessObservationPage {
-    let session = owner.session_id;
+pub(super) fn approval_page(session: &str, generation: u64) -> HarnessObservationPage {
     let status = HarnessExecutionStatus {
         connectivity: HarnessConnectivity::Connected,
         activity: HarnessActivity::Running,
@@ -204,8 +212,8 @@ fn approval_page(owner: &ExternalHarnessOwner) -> HarnessObservationPage {
         inventory_page: None,
         observations: vec![HarnessObservation {
             observation_id: "fixture-approval".into(),
-            session_id: session.to_string(),
-            generation: owner.generation,
+            session_id: session.to_owned(),
+            generation,
             native_correlations: vec![],
             completeness: HarnessCompleteness::Complete,
             kind: HarnessObservationKind::Interaction {
@@ -213,8 +221,8 @@ fn approval_page(owner: &ExternalHarnessOwner) -> HarnessObservationPage {
                     input_preview: None,
                     tool_name: None,
                     request_id: "native-approval".into(),
-                    session_id: session.to_string(),
-                    generation: owner.generation,
+                    session_id: session.to_owned(),
+                    generation,
                     kind: HarnessInteractionKind::Approval,
                     prompt: "Allow native wrapper?".into(),
                     scope: "mcp__bcode-tools__filesystem_read".into(),

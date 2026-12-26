@@ -159,6 +159,12 @@ impl AttentionItem {
         );
         let mut detail = vec![format!("From: {}", request.producer_id)];
         detail.extend(workflow_lines(workflow.as_ref()));
+        if question.native_request.is_some() {
+            detail.push(
+                "Payload: {\"choice\": \"<id of a choice>\"}, {\"text\": \"<answer>\"}, or both"
+                    .to_owned(),
+            );
+        }
         detail.extend([
             format!("Schema: {} v{}", request.schema, request.schema_version),
             format!(

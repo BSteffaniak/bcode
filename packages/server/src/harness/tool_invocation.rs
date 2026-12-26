@@ -102,7 +102,7 @@ impl Grant {
             ManagedCaller::Client(client) => self.check_bootstrap(state, *client).await?,
             // Re-admitted below against the child's recorded parent and workspace.
             ManagedCaller::ParentDelegation { .. } => {}
-            ManagedCaller::Invocation { .. } => return Err(()),
+            ManagedCaller::Invocation { .. } | ManagedCaller::Decision { .. } => return Err(()),
         }
         let hold = self.check_owner(state).await?;
         bridge_stage("grant_workspace_start");

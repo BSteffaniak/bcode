@@ -166,6 +166,7 @@ impl Fixture {
     async fn ask(&self, id: &str, requires_permission: bool) -> PendingPermission {
         let pending = PendingPermission {
             summary: PermissionSummary {
+                native_request: None,
                 interaction_route: None,
                 permission_id: id.to_owned(),
                 session_id: self.child,
@@ -350,6 +351,7 @@ async fn a_coordinator_answers_a_childs_question() {
         "q".to_owned(),
         PendingToolExchange {
             summary: bcode_session_models::PendingToolExchangeSummary {
+                native_request: None,
                 session_id: fixture.child,
                 interaction_route: None,
                 request: ToolExchangeRequest {
