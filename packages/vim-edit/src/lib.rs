@@ -46,6 +46,11 @@ pub enum VimEditObservationGranularity {
     #[default]
     Step,
     /// Observe after each key token inside key steps.
+    ///
+    /// This affects only live frames sent to an observer, not recorded events.
+    /// Key steps containing an operator, visual-mode, or similar token (such as
+    /// `c`, `d`, `p`, or `v`) still produce one frame for the whole step.
+    /// Interactive sessions ignore this setting.
     Key,
 }
 
@@ -57,12 +62,20 @@ pub struct VimEditRequest {
     /// Optional Neovim executable override.
     pub nvim_executable: Option<PathBuf>,
     /// Ordered Vim edit steps.
+    ///
+    /// Interactive sessions do not run these; pass each step to
+    /// [`VimEditSession::input`].
     pub steps: Vec<VimEditStep>,
     /// Preview or apply behavior.
+    ///
+    /// Interactive sessions ignore this; the argument to
+    /// [`VimEditSession::finish`] decides.
     pub mode: VimEditMode,
     /// Sandbox policy used while executing steps.
     pub sandbox: VimEditSandbox,
-    /// Timeout for the full operation.
+    /// Time limit for the Neovim work after startup. Neovim startup has its own
+    /// limit. An interactive session applies this limit separately to its
+    /// initial setup and to each later call.
     pub timeout: Duration,
     /// Live observation granularity.
     pub observation_granularity: VimEditObservationGranularity,
@@ -82,7 +95,11 @@ pub enum VimEditMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VimEditSandbox {
-    /// Default safer mode that blocks obvious external/file-escape commands.
+    /// Safer mode that allows only the `s`, `substitute`, and `nohlsearch` Ex
+    /// commands, both in Ex steps and after `:` in key steps.
+    ///
+    /// Only the leading command name is checked, and other key input and
+    /// inserted text are not checked, so this is not a security boundary.
     Default,
     /// Explicit dangerous bypass for users who intentionally opt out of checks.
     DangerouslyDisabled,
@@ -122,7 +139,7 @@ pub struct VimEditResult {
 pub struct CursorPosition {
     /// One-indexed line number.
     pub line: usize,
-    /// One-indexed column number.
+    /// One-indexed column number, counted in bytes.
     pub column: usize,
 }
 
@@ -144,11 +161,14 @@ pub struct VimEditMultiFileResult {
     pub changed: bool,
     /// File-specific diff.
     pub diff: String,
-    /// Final cursor position after the last ordered entry for this file.
+    /// Cursor position read after switching back to this file once all entries
+    /// have run.
     pub cursor: CursorPosition,
-    /// Final Neovim mode after the last ordered entry for this file.
+    /// Neovim mode read at that same point, after all entries have run.
     pub nvim_mode: String,
-    /// Final bounded context after the last ordered entry for this file.
+    /// Bounded context read at that same point. If this file was still the
+    /// current one, switching back reloads its original contents, so this shows
+    /// those instead of the edited text.
     pub final_context: TextContext,
     /// Events recorded while this file's entries were active.
     pub events: Vec<VimEditEvent>,
@@ -168,7 +188,9 @@ pub struct VimEditMultiFileEntry {
 pub struct VimEditMultiFileRequest {
     /// Ordered file operations. Entries execute strictly in array order; repeated
     /// paths are allowed and reuse the same Neovim buffer/temp file so registers
-    /// and other Neovim state persist across file switches.
+    /// and other Neovim state persist across file switches. However, an entry
+    /// with the same path as the entry just before it reloads the original
+    /// contents, so earlier edits to that file are lost.
     pub files: Vec<VimEditMultiFileEntry>,
     /// Optional Neovim executable override.
     pub nvim_executable: Option<PathBuf>,
@@ -176,7 +198,8 @@ pub struct VimEditMultiFileRequest {
     pub mode: VimEditMode,
     /// Sandbox policy for every step.
     pub sandbox: VimEditSandbox,
-    /// Timeout for the whole ordered workflow.
+    /// Time limit for the Neovim work of the whole ordered workflow, not
+    /// counting Neovim startup, which has its own limit.
     pub timeout: Duration,
     /// Live observation granularity.
     pub observation_granularity: VimEditObservationGranularity,
@@ -185,7 +208,7 @@ pub struct VimEditMultiFileRequest {
 /// Result of a multi-file Vim edit request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VimEditMultiFileEditResult {
-    /// Per-file results.
+    /// Per-file results, one for each distinct path, sorted by path.
     pub files: Vec<VimEditMultiFileResult>,
     /// Combined diff containing every changed file.
     pub diff: String,
@@ -289,6 +312,9 @@ pub struct VimEditSessionFinishResult {
 }
 
 /// Long-lived RPC-backed Vim edit session.
+///
+/// Dropping an open session shuts Neovim down without writing to the requested
+/// file. Dropping it from within a Tokio runtime panics.
 pub struct VimEditSession {
     runtime: tokio::runtime::Runtime,
     session: Option<NeovimSession>,
@@ -320,6 +346,9 @@ pub struct VimEditEvent {
     /// Context after this step.
     pub context: TextContext,
     /// Whether the buffer changed compared with the previous observation.
+    ///
+    /// Per-key frames count as observations, so this is `false` for a key step
+    /// that was observed key by key.
     pub changed: bool,
     /// Optional step message.
     pub message: Option<String>,
@@ -346,15 +375,15 @@ pub struct VimEditFrame {
     pub substep_total: Option<usize>,
     /// Key token that produced this frame.
     pub input_token: Option<String>,
-    /// Cursor before this step.
+    /// Cursor before this step, or before this key token in a per-key frame.
     pub before_cursor: CursorPosition,
-    /// Cursor after this step.
+    /// Cursor after this step, or after this key token in a per-key frame.
     pub after_cursor: CursorPosition,
-    /// Neovim mode after this step.
+    /// Neovim mode after this step or key token.
     pub nvim_mode: String,
-    /// Bounded context after this step.
+    /// Bounded context after this step or key token.
     pub context: TextContext,
-    /// Whether this step changed the buffer.
+    /// Whether this step or key token changed the buffer.
     pub changed: bool,
     /// Optional status message.
     pub message: Option<String>,
@@ -380,6 +409,9 @@ pub struct VimEditFailureState {
 #[derive(Debug, Error)]
 pub enum VimEditError {
     /// Vim key notation was malformed.
+    ///
+    /// Public functions report this as the message of
+    /// [`VimEditError::StepFailed`], not as this variant.
     #[error("invalid Vim key notation at byte {index} in {input:?}: {message}")]
     InvalidKeyNotation {
         /// Full input.
@@ -411,7 +443,7 @@ pub enum VimEditError {
     /// A temporary edit file could not be created or written.
     #[error("failed to create temporary edit file: {0}")]
     TempFile(io::Error),
-    /// Neovim could not be started.
+    /// Neovim, or the Tokio runtime that drives it, could not be started.
     #[error("failed to start `{executable}`: {source}")]
     StartNeovim {
         /// Neovim executable.
@@ -422,10 +454,12 @@ pub enum VimEditError {
     /// Neovim RPC failed.
     #[error("Neovim RPC error: {0}")]
     Rpc(String),
-    /// Neovim exited unexpectedly before or during RPC editing.
+    /// Neovim exited unexpectedly before or during RPC editing, or an
+    /// interactive session was already closed.
     #[error("Neovim exited unexpectedly: {0}")]
     UnexpectedExit(String),
-    /// A Vim edit step failed after Neovim reported an error.
+    /// A Vim edit step failed, or was rejected before it ran, for example by
+    /// sandbox policy.
     #[error("step {state_step} failed: {message}", state_step = state.step_index)]
     StepFailed {
         /// Observable state at the failing step.
@@ -434,6 +468,9 @@ pub enum VimEditError {
         message: String,
     },
     /// A Vim edit step was rejected by sandbox policy.
+    ///
+    /// Public functions report this as the message of
+    /// [`VimEditError::StepFailed`], not as this variant.
     #[error("step {step_index} rejected by sandbox: {reason}")]
     UnsafeCommand {
         /// Rejected step index.
@@ -457,15 +494,19 @@ pub enum VimEditError {
 
 /// Run explicit ordered multi-file Vim edit steps.
 ///
-/// Apply mode is all-or-nothing with respect to Bcode writes: every declared
-/// file is edited against a temporary copy in one shared Neovim process first,
-/// and changed requested files are written only after the full ordered workflow
-/// succeeds.
+/// In apply mode, every declared file is edited against a temporary copy in one
+/// shared Neovim process first, and changed requested files are written only
+/// after the full ordered workflow succeeds. The writes happen one at a time, so
+/// a failed write leaves earlier files modified.
 ///
 /// # Errors
 ///
-/// Returns an error if any file validation, sandbox check, Neovim step, timeout,
-/// or final write fails.
+/// Returns an error if any file validation, temporary copy, Neovim startup or
+/// shutdown, sandbox check, Neovim step, timeout, or final write fails.
+///
+/// # Panics
+///
+/// Panics if called from within a Tokio runtime.
 pub fn run_vim_multi_file_edit(
     request: &VimEditMultiFileRequest,
 ) -> Result<VimEditMultiFileEditResult, VimEditError> {
@@ -474,9 +515,16 @@ pub fn run_vim_multi_file_edit(
 
 /// Run multi-file Vim edit steps and emit compact live frames after each completed step.
 ///
+/// With [`VimEditObservationGranularity::Key`], some key steps emit a frame after
+/// each key token instead.
+///
 /// # Errors
 ///
 /// Returns the same errors as [`run_vim_multi_file_edit`].
+///
+/// # Panics
+///
+/// Panics if called from within a Tokio runtime.
 pub fn run_vim_multi_file_edit_observed(
     request: &VimEditMultiFileRequest,
     observer: Option<VimEditFrameSink<'_>>,
@@ -517,6 +565,10 @@ async fn run_vim_multi_file_edit_inner(
 ///
 /// Returns an error for the same file validation, Neovim startup, timeout, and
 /// RPC failures as [`run_vim_edit`].
+///
+/// # Panics
+///
+/// Panics if called from within a Tokio runtime.
 pub fn start_vim_edit_session(request: VimEditRequest) -> Result<VimEditSession, VimEditError> {
     VimEditSession::start(request)
 }
@@ -527,7 +579,12 @@ impl VimEditSession {
     /// # Errors
     ///
     /// Returns an error if the file cannot be read, the file is unsupported,
-    /// Neovim cannot be started, or the initial session snapshot fails.
+    /// the temporary copy cannot be created, Neovim cannot be started, or the
+    /// initial Neovim setup fails or times out.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from within a Tokio runtime.
     pub fn start(request: VimEditRequest) -> Result<Self, VimEditError> {
         let original = read_text_file(&request.path)?;
         let temp_file = temp_file_with_contents(&original)?;
@@ -571,7 +628,13 @@ impl VimEditSession {
     /// # Errors
     ///
     /// Returns an error when sandbox policy rejects the step, Neovim reports a
-    /// step failure, the session times out, or the session has already ended.
+    /// step failure, Neovim cannot be queried, the session times out, or the
+    /// session has already ended. A [`VimEditError::Timeout`] or
+    /// [`VimEditError::UnexpectedExit`] error closes the session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on an open session from within a Tokio runtime.
     pub fn input(&mut self, step: VimEditStep) -> Result<VimEditSessionInputResult, VimEditError> {
         self.touch();
         let step_index = self.next_step_index;
@@ -616,6 +679,10 @@ impl VimEditSession {
     /// # Errors
     ///
     /// Returns an error when the session has ended, timed out, or cannot query Neovim.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on an open session from within a Tokio runtime.
     pub fn snapshot(&mut self) -> Result<VimEditSessionSnapshot, VimEditError> {
         self.touch();
         let timeout = self.timeout;
@@ -645,8 +712,12 @@ impl VimEditSession {
     ///
     /// # Errors
     ///
-    /// Returns an error when the final state cannot be read or the requested file
-    /// cannot be written in apply mode.
+    /// Returns an error when the final state cannot be read, Neovim cannot be
+    /// shut down, or the requested file cannot be written in apply mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from within a Tokio runtime.
     pub fn finish(mut self, apply: bool) -> Result<VimEditSessionFinishResult, VimEditError> {
         self.touch();
         let timeout = self.timeout;
@@ -690,6 +761,10 @@ impl VimEditSession {
     }
 
     /// Cancel the session without writing to the requested file.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from within a Tokio runtime.
     pub fn cancel(mut self) {
         let _ = self.shutdown_session();
     }
@@ -821,18 +896,31 @@ async fn session_snapshot(
 ///
 /// * the requested file cannot be read or written
 /// * the file is too large or not UTF-8 text
-/// * Neovim cannot be started or controlled through RPC
+/// * the temporary copy cannot be created
+/// * Neovim cannot be started, controlled through RPC, or shut down
+/// * a step fails
 /// * default sandbox mode rejects a step
 /// * the operation times out
+///
+/// # Panics
+///
+/// Panics if called from within a Tokio runtime.
 pub fn run_vim_edit(request: VimEditRequest) -> Result<VimEditResult, VimEditError> {
     run_vim_edit_observed(request, None)
 }
 
 /// Run Vim edit steps and emit compact live frames after each completed step.
 ///
+/// With [`VimEditObservationGranularity::Key`], some key steps emit a frame after
+/// each key token instead.
+///
 /// # Errors
 ///
 /// Returns the same errors as [`run_vim_edit`].
+///
+/// # Panics
+///
+/// Panics if called from within a Tokio runtime.
 pub fn run_vim_edit_observed(
     request: VimEditRequest,
     observer: Option<VimEditFrameSink<'_>>,
