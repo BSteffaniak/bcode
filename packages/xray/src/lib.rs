@@ -376,7 +376,7 @@ impl XrayHub {
     /// Attach with an optional hard capture cutoff, independent of scheduler wakeups.
     ///
     /// At or after the deadline no new events or payloads are retained. Existing
-    /// evidence remains drainable until normal finalization/drop. None is unbounded.
+    /// evidence remains drainable until the observation is dropped. None is unbounded.
     /// This does not schedule shutdown, cancel execution or grant authorization.
     ///
     /// # Errors
