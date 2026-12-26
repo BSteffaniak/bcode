@@ -700,6 +700,8 @@ struct ShellSubjectDecision {
     span: Option<bcode_shell_command_analysis_models::ShellSourceSpan>,
     kind: ShellPolicySubjectKind,
     locator: Option<(usize, bool, usize)>,
+    /// Whether a restriction view decided instead of the command as written.
+    restriction_view: bool,
 }
 
 // Defaults restrict the original subject only. Reapplying a catch-all after
@@ -836,6 +838,7 @@ fn evaluate_ordered_subject(
         span: Some(subject.span),
         kind: ShellPolicySubjectKind::Command,
         locator,
+        restriction_view: restriction_only,
     }
 }
 
@@ -1012,6 +1015,7 @@ fn evaluate_base_subject(
         span: Some(subject.span),
         kind: ShellPolicySubjectKind::Command,
         locator,
+        restriction_view: restriction_only,
     }
 }
 
@@ -1205,6 +1209,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
             span: Some(redirect.span),
             kind: ShellPolicySubjectKind::Redirection,
             locator: None,
+            restriction_view: false,
         });
     }
 
@@ -1223,7 +1228,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
     });
     let certainty = if possible { "possible" } else { "definite" };
     let aggregate_reason = format!(
-        "{} shell program: {} '{}' at bytes {}..{} using candidate '{}' matched rule '{}' ({:?}); configured action {:?}, {} match; aggregate precedence deny > ask > allow selected {:?}",
+        "{} shell program: {} '{}' at bytes {}..{} using candidate '{}'{} matched rule '{}'{} ({:?}); configured action {:?}, {} match; aggregate precedence deny > ask > allow selected {:?}",
         match decision {
             AgentDecision::Allow => "allowed",
             AgentDecision::Ask => "asks before",
@@ -1237,7 +1242,15 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         winner.span.map_or(0, |span| span.start),
         winner.span.map_or(0, |span| span.end),
         winner.candidate,
+        if winner.restriction_view {
+            " (the command without prefix and path)"
+        } else {
+            ""
+        },
         winner.rule.pattern,
+        winner
+            .locator
+            .map_or_default(|(layer, ..)| format!(" of command policy layer {layer}")),
         analysis.dialect,
         agent_decision(winner.rule.action),
         certainty,
@@ -1956,6 +1969,38 @@ mod tests {
         for source in git_forms("rebase --continue") {
             assert_eq!(decision(&config, &source), AgentDecision::Deny, "{source}");
         }
+    }
+
+    #[test]
+    fn a_denial_names_its_layer_and_the_view_that_matched() {
+        let config = rebase_denied_below(Vec::new());
+        let reason = |config: &AgentConfig, source: &str| {
+            evaluate_tool_call(config, &request(BUILD_AGENT, source), Path::new("/tmp"))
+                .response
+                .reason
+                .unwrap()
+        };
+        let plain = reason(&config, "git rebase");
+        assert!(plain.contains("'git <options>* rebase ...' of command policy layer 0"));
+        assert!(!plain.contains("prefix"), "{plain}");
+        let config = rebase_denied_below(vec![
+            layer(&[("*", Action::Allow)], &[]),
+            layer(&[], &[("git merge", Action::Deny)]),
+        ]);
+        let wrapped = reason(&config, "command git merge");
+        assert!(
+            wrapped.contains(
+                "candidate 'git merge' (the command without prefix and path) \
+                 matched rule 'git merge' of command policy layer 2"
+            ),
+            "{wrapped}"
+        );
+        let missing = reason(&ordered_config(Vec::new()), "git merge");
+        assert!(missing.contains("layer 0"), "{missing}");
+        let mut unmatched = AgentConfig::default();
+        unmatched.permission.command.clear();
+        let unmatched = reason(&unmatched, "git merge");
+        assert!(!unmatched.contains("layer"), "{unmatched}");
     }
 
     #[test]
