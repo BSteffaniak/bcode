@@ -5324,13 +5324,13 @@ async fn cached_or_new_discovery(
 /// Discovery is normally warmed at plugin activation, so this wait only matters on the very
 /// first picker open (or after a profile switch) and keeps the picker path bounded.
 const PICKER_DISCOVERY_WAIT: Duration = Duration::from_millis(1500);
-/// How long a recorded discovery failure suppresses new control-plane discovery attempts by a
-/// picker that has no cached model list.
+/// How long a recorded discovery failure suppresses new control-plane discovery attempts by the
+/// picker, whether or not it has an old model list to show.
 ///
 /// Every model request build lists models several times. When live discovery fails (for example
 /// a Bedrock API key without control-plane access, or an offline host), re-running the paginated
 /// discovery calls on each list would add a full network round trip per call while the host still
-/// expands membership from the bundled catalog. Such a picker therefore retries a failure at most
+/// expands membership from the bundled catalog. The picker therefore retries a failure at most
 /// once per cooldown; `validate_config` is not suppressed and runs discovery again.
 const DISCOVERY_FAILURE_RETRY_COOLDOWN: Duration = Duration::from_mins(1);
 
@@ -5338,11 +5338,12 @@ const DISCOVERY_FAILURE_RETRY_COOLDOWN: Duration = Duration::from_mins(1);
 ///
 /// The model picker is an interactive, bounded path, so it must not block indefinitely on
 /// paginated Bedrock API calls. A fresh cache is returned immediately; a stale cache is returned
-/// immediately while a refresh runs in the background. When nothing is cached yet, the picker
-/// waits at most [`PICKER_DISCOVERY_WAIT`] for the (shared, deduplicated) discovery task before
-/// returning an empty live list, which the host still expands from the bundled catalog. A
-/// discovery failure recorded within [`DISCOVERY_FAILURE_RETRY_COOLDOWN`] returns the empty live
-/// list immediately instead of repeating the failed control-plane calls.
+/// immediately while a refresh runs in the background, unless discovery failed within
+/// [`DISCOVERY_FAILURE_RETRY_COOLDOWN`]. When nothing is cached yet, the picker waits at most
+/// [`PICKER_DISCOVERY_WAIT`] for the (shared, deduplicated) discovery task before returning an
+/// empty live list, which the host still expands from the bundled catalog. A failure recorded
+/// within the cooldown returns that empty live list immediately instead of repeating the failed
+/// control-plane calls.
 async fn discovery_for_picker(
     runtime: &ProviderRuntime,
     cache: &Arc<Mutex<DiscoveryCache>>,
@@ -5360,11 +5361,14 @@ async fn discovery_for_picker(
     if let Some(discovery) = cached_discovery(&cache, &key) {
         return discovery;
     }
+    let failed_recently = discovery_failure_is_recent(&cache, &key);
     if let Some(stale) = stale_cached_discovery(&cache, &key) {
-        spawn_discovery_refresh(runtime, cache, settings, key);
+        if !failed_recently {
+            spawn_discovery_refresh(runtime, cache, settings, key);
+        }
         return stale;
     }
-    if discovery_failure_is_recent(&cache, &key) {
+    if failed_recently {
         return ModelDiscovery::default();
     }
     // Run discovery as an independent task so a picker timeout never cancels it mid-flight; the
@@ -12196,6 +12200,79 @@ mod tests {
         // A successful discovery clears the recorded failure entirely.
         store_discovery(&cache, key.clone(), ModelDiscovery::default());
         assert!(last_discovery_failure(&cache, &key).is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_picker_list_waits_out_the_discovery_failure_cooldown() {
+        let plugin = BedrockProviderPlugin::default();
+        let runtime = plugin.runtime.get().expect("provider runtime");
+        let cache = Arc::clone(&plugin.discovery);
+        // Nothing listens here, so a started discovery stays local and fails.
+        let mut settings = test_settings();
+        settings.endpoint_url = Some("http://127.0.0.1:1".to_string());
+        settings.config_source = "request/test".to_string();
+        settings
+            .auth_credentials
+            .insert("bearer_token".to_string(), "test-token".to_string());
+        let key = discovery_cache_key(&settings).await;
+        let models = model_infos_from_ids(&["test-model".to_string()], None);
+        store_discovery(
+            &cache,
+            key.clone(),
+            ModelDiscovery {
+                models: models.clone(),
+                default_model_id: None,
+            },
+        );
+        let failed_at = Instant::now();
+        {
+            let mut cache = cache.lock().expect("cache");
+            cache
+                .entries
+                .get_mut(&key)
+                .expect("stored entry")
+                .discovered_at = failed_at
+                .checked_sub(MODEL_DISCOVERY_TTL)
+                .expect("TTL fits within process uptime");
+            cache.failures.insert(
+                key.clone(),
+                DiscoveryFailure {
+                    code: "bedrock_model_discovery_failed".to_string(),
+                    category: ProviderErrorCategory::ProviderInternal,
+                    message: "request failed".to_string(),
+                    failed_at,
+                },
+            );
+        }
+        let discovery_started = |since: Instant| {
+            let cache = cache.lock().expect("cache");
+            cache.inflight.contains_key(&key) || cache.failures[&key].failed_at != since
+        };
+
+        let listed = discovery_for_picker(runtime, &cache, &settings).await;
+        assert_eq!(listed.models, models);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!discovery_started(failed_at));
+
+        let expired = failed_at
+            .checked_sub(DISCOVERY_FAILURE_RETRY_COOLDOWN)
+            .expect("cooldown fits within process uptime");
+        cache
+            .lock()
+            .expect("cache")
+            .failures
+            .get_mut(&key)
+            .expect("recorded failure")
+            .failed_at = expired;
+        let listed = discovery_for_picker(runtime, &cache, &settings).await;
+        assert_eq!(listed.models, models);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !discovery_started(expired) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an expired cooldown lets discovery run again");
     }
 
     #[test]
