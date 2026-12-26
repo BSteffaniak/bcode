@@ -327,7 +327,8 @@ impl Handle {
     /// A new start discards any unconsumed host result.
     ///
     /// # Errors
-    /// Returns `Busy` until existing work (even cancelled work) releases its
+    /// Returns `Busy` for a start (including a toggle that resolves to start) during
+    /// initialization or until existing work (even cancelled work) releases its
     /// reservation, or a safe error when the worker is unavailable or IDs exhaust.
     pub fn action(&self, action: Action) -> Result<Status> {
         let shared = &self.controller.shared;

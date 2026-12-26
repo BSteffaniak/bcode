@@ -64,7 +64,8 @@ pub fn source(config: &Config) -> Result<Box<dyn AudioSource>> {
 /// # Errors
 /// * Returns `Io` when opening the file fails.
 /// * Returns `Invalid` for corrupt, empty, non-finite or oversized audio.
-/// * Returns `Unsupported` for unsupported WAV sample formats.
+/// * Returns `Unsupported` for a sample format or width that the header parser
+///   accepts but this function does not; headers the parser rejects are `Invalid`.
 /// * Returns `Backend` if resampling or allocation fails.
 ///
 /// Decoder diagnostics are normalized and never include file contents or paths.

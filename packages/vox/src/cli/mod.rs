@@ -126,8 +126,9 @@ enum ConfigCommand {
 ///
 /// Default configuration is read from `$XDG_CONFIG_HOME/vox/config.toml`, or
 /// `$HOME/.config/vox/config.toml`. An absent default file uses built-in defaults;
-/// an unreadable or malformed existing file is an error. An explicit `--config`
-/// is always required to exist. No command automatically launches a service,
+/// an unreadable or malformed existing file is an error. Only `serve`, `transcribe`
+/// and `doctor` load configuration; for them an explicit `--config` file must
+/// exist, and other commands ignore it. No command automatically launches a service,
 /// registers a global shortcut, captures audio, or falls back to a cloud backend.
 /// Only `serve` constructs the capture runtime; `start` and `toggle` request it
 /// from the existing service. `transcribe` writes final text to stdout only.

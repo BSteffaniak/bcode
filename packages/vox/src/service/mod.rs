@@ -268,8 +268,9 @@ fn valid_token(token: &str) -> bool {
 /// Serve the standalone runtime in this process until an explicit shutdown.
 ///
 /// # Errors
-/// Fails on insecure/missing runtime directories, root execution, an existing
-/// socket, unsupported platforms, runtime startup failure, or listener failure.
+/// Fails on invalid configuration, insecure/missing runtime directories, root
+/// execution, an existing socket, unsupported platforms, runtime startup failure,
+/// or listener failure.
 /// It never removes a pre-existing socket or starts another process.
 pub fn serve(config: Config) -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -287,8 +288,8 @@ pub fn serve(config: Config) -> Result<()> {
 ///
 /// # Errors
 /// Returns transport, version, identity, local random-source, sequence-exhaustion,
-/// unsupported-platform, or redacted runtime errors. For callers requiring retry
-/// recovery, retain an [`OperationId`] and use [`action_with_id`].
+/// identity-capacity, unsupported-platform, or redacted runtime errors. For callers
+/// requiring retry recovery, retain an [`OperationId`] and use [`action_with_id`].
 pub fn action(action: Action) -> Result<Status> {
     action_with_id(operation_id()?, action)
 }
@@ -348,7 +349,7 @@ pub fn status() -> Result<Status> {
 ///
 /// # Errors
 /// Returns transport, ownership, version, unsupported-platform, mutation-identity,
-/// capacity, or cancellation errors; failed cancellation leaves the server running.
+/// or cancellation errors; failed cancellation leaves the server running.
 /// An ambiguous reply must not be retried with a fresh ID.
 pub fn shutdown(id: OperationId) -> Result<Status> {
     exchange(Command::Shutdown { id })

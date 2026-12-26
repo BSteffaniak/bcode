@@ -27,7 +27,8 @@ pub struct Config {
     pub delivery: DeliveryMode,
     /// auto, wayland or x11.
     pub delivery_backend: String,
-    /// Allow multiline text (external typing is single-line by default).
+    /// Keep line breaks in stdout and clipboard delivery instead of flattening them to
+    /// spaces. Typing delivery rejects text with line breaks when this is set.
     pub multiline: bool,
     /// Optional cloud base URL; no credentials.
     pub cloud_url: Option<String>,
@@ -71,7 +72,8 @@ impl Config {
     /// Load an explicit TOML file. Missing files are errors, not silent defaults.
     ///
     /// # Errors
-    /// Returns file access, malformed configuration, or validation errors.
+    /// Returns file access, malformed configuration, or validation errors, and an
+    /// error for a non-regular file or one larger than 1 MiB.
     pub fn load(path: &Path) -> Result<Self> {
         use std::io::Read;
         const MAX_BYTES: u64 = 1_048_576;

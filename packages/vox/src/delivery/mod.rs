@@ -22,8 +22,8 @@ const MAX_TEXT_BYTES: usize = 1_048_576;
 
 /// Construct the explicitly configured sink without delivering any text.
 ///
-/// `auto` selects Wayland when its environment is present, otherwise X11. A
-/// selected but unavailable backend is an error, never a reason to try another
+/// `auto` selects Wayland when its environment is present, otherwise X11 when
+/// `DISPLAY` is set. A selected but unavailable backend is an error, never a reason to try another
 /// backend. Desktop connections are opened only by `deliver`, after cancellation
 /// and whole-input validation. No focus is captured or restored.
 ///
