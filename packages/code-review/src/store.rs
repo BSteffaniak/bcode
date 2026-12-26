@@ -768,6 +768,7 @@ fn review_bundle_for_request(
         hydrate_bundle_line_anchor_metadata(&mut selected_lines, &thread.anchor);
         ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: thread.thread_id,
             anchor: thread.anchor,
             comments: thread.comments,
