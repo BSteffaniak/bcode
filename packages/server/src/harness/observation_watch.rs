@@ -8,7 +8,8 @@
 //! every page is re-admitted as an interactive client attached to the session, falling back
 //! to the requesting client while it remains connected. The watch ends when no such client
 //! remains or the owner generation changes, except that a session whose native work is still
-//! running when its last client leaves is observed by the daemon itself, with no client and no
+//! running when its last client leaves, or when none of its clients may observe it (one that works
+//! in another directory may not), is observed by the daemon itself, with no client and no
 //! credentials, until that work ends (see `docs/daemon-dormancy.md`). Otherwise nothing would
 //! record that it ended, and the session would look busy forever. When the watch ends with no
 //! client and no live native work, the daemon releases the session's native transport, so an
@@ -33,7 +34,7 @@ use crate::ServerState;
 use bcode_agent_runtime::CancellationToken;
 use bcode_plugin_sdk::managed_session::ManagedSessionPollRequest;
 use bcode_session_models::{ClientId, SessionId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,8 @@ const WATCH_WAIT_MILLIS: u32 = 20_000;
 /// Sessions that may hold a long adapter wait at once. Each wait occupies a shared plugin
 /// invocation slot, so excess watches fall back to short, backed-off pages.
 const MAX_LONG_WAITS: usize = 16;
+/// How long a client whose page was refused is passed over before it is asked again.
+const REFUSED_RETRY: Duration = Duration::from_secs(30);
 /// Live watches across all sessions and clients.
 const MAX_WATCHES: usize = 256;
 const MIN_IDLE_BACKOFF: Duration = Duration::from_millis(50);
@@ -266,6 +269,25 @@ pub(super) fn next_delay(progress: usize, waited: bool, previous: Duration) -> D
     }
 }
 
+/// Before a page: deliver what the host decided when it is due, such as an answer that could not be
+/// delivered before. How long the adapter may hold the page: shorter while an answer still waits,
+/// so that an idle native agent does not keep the next attempt back.
+async fn deliver_due(
+    backend: &dyn crate::harness_dispatch::ManagedSessionBackend,
+    session_id: SessionId,
+) -> u32 {
+    if backend.answer_due(session_id) == Some(Duration::ZERO) {
+        // A failure is logged by the backend, which keeps the answer.
+        let _ = backend.apply_agent_policy(session_id).await;
+    }
+    backend
+        .answer_due(session_id)
+        .map_or(WATCH_WAIT_MILLIS, |due| {
+            u32::try_from(due.max(super::native_approvals::MIN_RETRY).as_millis())
+                .map_or(WATCH_WAIT_MILLIS, |due| due.min(WATCH_WAIT_MILLIS))
+        })
+}
+
 /// After a page: deliver what the host decided about the approvals in it, and for an admitted
 /// client send input queued while the native agent was busy. Whether either happened.
 async fn act_after_page(
@@ -287,22 +309,70 @@ async fn act_after_page(
     policy || input
 }
 
-/// Whether the client that admitted the last page is no longer the one that would be chosen,
-/// including when none is left (the daemon then observes on its own).
-async fn state_changed_caller_or_left(
-    state: &Weak<ServerState>,
-    session_id: SessionId,
-    admitted: Option<ClientId>,
-) -> bool {
-    let Some(admitted) = admitted else {
-        return false;
-    };
-    let Some(live) = state.upgrade() else {
-        return false;
-    };
-    live.managed_ingestion_caller(session_id, admitted)
+/// Who admits the next page of a session.
+enum Observer {
+    /// An attached client, or the one that asked for the watch.
+    Client(ClientId),
+    /// The daemon itself: no client is left, or the page of each was refused.
+    Daemon { clients_refused: bool },
+}
+
+/// Clients whose page was refused, for example because they work in another directory. One of them
+/// must not end the observation for the others.
+#[derive(Default)]
+struct Refused {
+    clients: BTreeSet<ClientId>,
+    /// When they are asked again, because what a client may do can change.
+    retry_at: Option<Instant>,
+}
+
+impl Refused {
+    fn add(&mut self, client: ClientId) {
+        self.clients.insert(client);
+        self.retry_at = Some(Instant::now() + REFUSED_RETRY);
+    }
+
+    async fn next_observer(
+        &mut self,
+        live: &ServerState,
+        session_id: SessionId,
+        preferred: ClientId,
+    ) -> Observer {
+        if self.retry_at.is_some_and(|at| Instant::now() >= at) {
+            *self = Self::default();
+        }
+        if let Some(client) = live
+            .managed_ingestion_caller(session_id, preferred, &self.clients)
+            .await
+        {
+            return Observer::Client(client);
+        }
+        let anyone = live
+            .managed_ingestion_caller(session_id, preferred, &BTreeSet::new())
+            .await;
+        Observer::Daemon {
+            clients_refused: anyone.is_some(),
+        }
+    }
+}
+
+/// Nothing needs the native process any more: release it so it does not hold this daemon (or the
+/// conversation) until the daemon stops. Reopening resumes it. Why the watch stops.
+async fn release_idle(
+    backend: &dyn crate::harness_dispatch::ManagedSessionBackend,
+    query: &ManagedSessionPollRequest,
+) -> &'static str {
+    match backend
+        .release_idle_transport(SessionId::from(query.session_id), query.generation)
         .await
-        .is_none_or(|next| next != admitted)
+    {
+        Ok(true) => "released_idle",
+        Ok(false) => "no_attached_client",
+        Err(error) => {
+            tracing::warn!(target: "bcode_server::harness", category = %error, "idle native transport was not released");
+            "no_attached_client"
+        }
+    }
 }
 
 async fn drive(
@@ -315,6 +385,7 @@ async fn drive(
     let session_id = SessionId::from(query.session_id);
     let mut delay = Duration::ZERO;
     let mut consecutive_failures: u32 = 0;
+    let mut refused = Refused::default();
     loop {
         if !delay.is_zero() {
             tokio::select! {
@@ -338,38 +409,34 @@ async fn drive(
         let Some(backend) = live.managed_sessions.get().cloned() else {
             return "backend_unavailable";
         };
-        let admitted = live.managed_ingestion_caller(session_id, client).await;
+        let observer = refused.next_observer(&live, session_id, client).await;
         drop(live);
-        if admitted.is_none() && !backend.native_session_busy(session_id) {
-            report(state, query, None);
-            // Nothing needs the native process any more: release it so it does not hold this
-            // daemon (or the conversation) until the daemon stops. Reopening resumes it.
-            return match backend
-                .release_idle_transport(session_id, query.generation)
-                .await
-            {
-                Ok(true) => "released_idle",
-                Ok(false) => "no_attached_client",
-                Err(error) => {
-                    tracing::warn!(target: "bcode_server::harness", category = %error, "idle native transport was not released");
-                    "no_attached_client"
+        let admitted = match observer {
+            Observer::Client(client) => Some(client),
+            Observer::Daemon { clients_refused } => {
+                if !backend.native_session_busy(session_id) {
+                    report(state, query, None);
+                    // An attached client keeps the native process, even one that is refused.
+                    return if clients_refused {
+                        "owner_or_caller_changed"
+                    } else {
+                        release_idle(backend.as_ref(), query).await
+                    };
                 }
-            };
-        }
+                None
+            }
+        };
         tracing::trace!(target: "bcode_server::harness", requester = %client, admitted = ?admitted, "managed observation watch page");
         let caller = admitted.map(crate::harness_dispatch::ManagedCaller::Client);
+        let hold = deliver_due(backend.as_ref(), session_id).await;
         let permit = Arc::clone(long_waits).try_acquire_owned().ok();
-        let wait = if permit.is_some() {
-            WATCH_WAIT_MILLIS
-        } else {
-            0
-        };
+        let wait = if permit.is_some() { hold } else { 0 };
         let started = Instant::now();
         // Never abandon an in-flight page: the adapter may already have offered it, and the
         // canonical commit must complete before the next page acknowledges it.
         let result = match &caller {
             Some(caller) => backend.poll_observations(caller, query, wait).await,
-            // No client: the daemon observes its own session.
+            // No client that may: the daemon observes its own session.
             None => backend.poll_owned_observations(query, wait).await,
         };
         drop(permit);
@@ -384,14 +451,16 @@ async fn drive(
                     delay = Duration::ZERO;
                 }
             }
-            // The admitting client may have disconnected during the page; pick another
-            // attached client (or observe as the daemon) before concluding the owner changed.
-            Err(ManagedHarnessError::StaleOwner)
-                if state_changed_caller_or_left(state, session_id, admitted).await =>
-            {
-                delay = MIN_IDLE_BACKOFF;
-            }
             Err(error) if terminal(error) => {
+                // The client may have disconnected during the page, or may not observe the
+                // session. Only the daemon's own page tells whether the owner changed.
+                if error == ManagedHarnessError::StaleOwner
+                    && let Some(admitted) = admitted
+                {
+                    refused.add(admitted);
+                    delay = MIN_IDLE_BACKOFF;
+                    continue;
+                }
                 tracing::warn!(target: "bcode_server::harness", category = %error, "managed observation watch stopped by a failed page");
                 report_stopped(state, query, error);
                 return "owner_or_caller_changed";
@@ -450,12 +519,9 @@ async fn drive_delegated(
             return "settled";
         }
         first = false;
+        let hold = deliver_due(backend.as_ref(), SessionId::from(query.session_id)).await;
         let permit = Arc::clone(long_waits).try_acquire_owned().ok();
-        let wait = if permit.is_some() {
-            WATCH_WAIT_MILLIS
-        } else {
-            0
-        };
+        let wait = if permit.is_some() { hold } else { 0 };
         let started = Instant::now();
         let result = backend.poll_owned_observations(query, wait).await;
         drop(permit);

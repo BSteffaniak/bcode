@@ -40,7 +40,7 @@ pub struct ManagedHarnessRuntime<S, T = HarnessPluginTransport> {
     store: S,
     transport: T,
     activity: super::activity::NativeActivity,
-    approvals: super::native_policy::NativeApprovals,
+    approvals: std::sync::Arc<super::native_approvals::NativeApprovals>,
     /// Status of the last page committed per session, so an idle poll that changes nothing
     /// is not written to history.
     committed_status: std::sync::Mutex<
@@ -62,12 +62,12 @@ const fn taken(response: &HarnessServiceResponse) -> bool {
 impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S, T> {
     /// Bind canonical persistence and selected-plugin transport. No native process is started.
     #[must_use]
-    pub const fn new(store: S, transport: T) -> Self {
+    pub fn new(store: S, transport: T) -> Self {
         Self {
             store,
             transport,
             activity: super::activity::NativeActivity::new(),
-            approvals: super::native_policy::NativeApprovals::new(),
+            approvals: std::sync::Arc::default(),
             committed_status: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             replaced_pages: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
@@ -130,17 +130,23 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.reserve(session, request_id)
     }
 
-    /// The host's decision for `request_id` was never sent, so the user answers.
+    /// The host's decision for `request_id` was not sent yet, so the user may answer too.
     pub fn native_decision_undelivered(&self, session: SessionId, request_id: &str) {
         self.activity.undelivered(session, request_id);
     }
 
-    /// Native approvals the host decided for `session` whose decision is not yet delivered.
-    pub fn take_native_approvals(
-        &self,
-        session: SessionId,
-    ) -> Vec<super::native_policy::DecidedApproval> {
-        self.approvals.take(session)
+    /// The session stepped out of permission bypass: what bypass approved and was not sent yet is
+    /// the user's to answer.
+    pub fn revoke_bypass_approvals(&self, session: SessionId) {
+        for request_id in self.approvals.revoke_bypass(session) {
+            self.activity.undelivered(session, &request_id);
+        }
+    }
+
+    /// The host's decisions for native approvals whose answer is not recorded yet.
+    #[must_use]
+    pub fn native_approvals(&self) -> &super::native_approvals::NativeApprovals {
+        &self.approvals
     }
 
     /// Whether new input for `session` must wait: a native foreground turn is running, or its
@@ -285,6 +291,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             }
             (HarnessRequestKind::Close { .. }, HarnessServiceResponseKind::Acknowledged { .. }) => {
                 self.activity.closed(owner.session_id);
+                self.approvals.closed(owner.session_id);
             }
             _ => {}
         }
@@ -526,6 +533,15 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             Err(error) => return Err(error),
         };
         policy::response(&target, &interaction, response)?;
+        // The last moment before the answer is claimed: the session may have left bypass while
+        // this answer waited for its turn.
+        if self.approvals.is_revoked(
+            owner.session_id,
+            &interaction.request_id,
+            &response.response_id,
+        ) {
+            return Err(ManagedHarnessError::Unsupported);
+        }
         let _delivery = self
             .activity
             .deliver(owner.session_id, &interaction.request_id);
@@ -618,7 +634,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         } else {
             let committed = self
                 .store
-                .observation_page(owner, previous_after.as_deref(), &page)
+                .observation_page(owner, previous_after.as_deref(), &page, &self.approvals)
                 .await?;
             host_decisions = committed.host_decisions;
             approval_inputs = std::mem::take(&mut page.approval_inputs);
@@ -649,8 +665,6 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             },
             &page.status,
         );
-        self.approvals
-            .observed(owner.session_id, &page.observations, &host_decisions);
         if !page.live.is_empty() {
             self.store.publish_live(owner, &page).await;
         }

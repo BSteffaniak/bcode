@@ -2508,7 +2508,8 @@ impl ServerState {
     }
 
     /// A live interactive client that may authorize ingestion for `session_id`: a client
-    /// attached to the session, otherwise `preferred` while it is still connected.
+    /// attached to the session, otherwise `preferred` while it is still connected. Clients in
+    /// `refused` are passed over.
     ///
     /// Requests may arrive on short-lived connections, so an attachment's long-lived
     /// ingestion follows the session's attached clients rather than the requesting connection.
@@ -2516,6 +2517,7 @@ impl ServerState {
         &self,
         session_id: SessionId,
         preferred: ClientId,
+        refused: &BTreeSet<ClientId>,
     ) -> Option<ClientId> {
         // Never hold both locks at once, matching the other attached-client readers; the
         // collection is what releases the first lock before the second is taken.
@@ -2531,8 +2533,8 @@ impl ServerState {
         let contexts = self.client_runtime_contexts.lock().await;
         attached
             .into_iter()
-            .find(|client| contexts.contains_key(client))
-            .or_else(|| contexts.contains_key(&preferred).then_some(preferred))
+            .chain(std::iter::once(preferred))
+            .find(|client| contexts.contains_key(client) && !refused.contains(client))
     }
 
     /// The configuration context a client's requests are admitted under.

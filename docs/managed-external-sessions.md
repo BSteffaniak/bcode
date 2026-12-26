@@ -200,6 +200,19 @@ A native conversation uses the same Bcode agents as any conversation:
   cover, is left for the user, or refused with the reason when
   [nobody attends the agent](permissions.md#agents-that-nobody-attends). Permission bypass approves every native approval without
   consulting the agent's policy, overriding its denials, exactly as for Bcode's own tools.
+* The daemon keeps a decision until its answer is recorded. A delivery that fails is logged without
+  contents and tried again with the same response identity, with a pause that grows from 250
+  milliseconds to 30 seconds. Meanwhile the user may answer the request too. When the session steps
+  out of permission bypass, what bypass approved and was not sent yet is not sent any more, and the
+  user is asked instead; with `permissions.bypass_step_out = "next_turn"` it is still sent. An
+  answer is claimed in the canonical record before it is sent, so a request takes only one, and an
+  answer whose result is uncertain is never sent twice. A withdrawn request or a closed native
+  transport drops the decision. Decisions are kept in memory only: when the daemon ends, so does the
+  native process that waited.
+* An attached client whose observation is refused, for example because it works in another directory,
+  is passed over for 30 seconds. When no other attached client may observe the session, the daemon
+  observes it on its own while native work runs, as it does [when no client is
+  attached](daemon-dormancy.md).
 * A denial always says why. The decision carries the policy's reason (or a plain default),
   and approval answers carry an optional `reason` that plugins deliver through the native
   protocol where it has a place for one (Claude Code's deny `message`); the user's own denial

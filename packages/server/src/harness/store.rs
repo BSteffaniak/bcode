@@ -261,6 +261,9 @@ pub trait ManagedHarnessStore: Send + Sync {
     /// An observation storage refuses on its own evidence is refused on every retry, so it must
     /// not hold every later one back: record a notice in its place and return that page.
     ///
+    /// An implementation that decides approvals tells `approvals` about each committed page, even
+    /// when the caller stops waiting for the commit, so that every recorded decision is delivered.
+    ///
     /// # Errors
     /// Fails when the page cannot be committed; the default fails as `observations` does.
     fn observation_page(
@@ -268,8 +271,9 @@ pub trait ManagedHarnessStore: Send + Sync {
         owner: &HarnessOwner,
         after: Option<&str>,
         page: &HarnessObservationPage,
+        approvals: &std::sync::Arc<super::native_approvals::NativeApprovals>,
     ) -> impl Future<Output = Result<CommittedPage, ManagedHarnessError>> + Send {
-        let _ = after;
+        let _ = (after, approvals);
         let committed = self.observations(owner, page);
         async move { committed.await.map(|()| CommittedPage::default()) }
     }

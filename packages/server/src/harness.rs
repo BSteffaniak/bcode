@@ -16,6 +16,7 @@ pub(crate) mod execution_catalog;
 mod grant_watch;
 mod history;
 mod live;
+mod native_approvals;
 pub(crate) mod native_policy;
 mod observation_watch;
 
@@ -81,6 +82,7 @@ pub use auth_inspection::{
 };
 pub use canonical::CanonicalHarnessStore;
 pub use history::canonical_history;
+pub use native_approvals::Delivery;
 pub use runtime::ManagedHarnessRuntime;
 pub use store::{DeliveryClaim, HarnessOwner, ManagedHarnessStore, ManagedSession};
 pub use transport::{

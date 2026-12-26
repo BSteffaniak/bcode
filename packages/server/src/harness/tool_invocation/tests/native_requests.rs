@@ -686,6 +686,238 @@ async fn the_user_answers_what_the_host_decided_but_never_sent() {
         Ok(true)
     );
     assert_eq!(answers(native.session).len(), 1);
+    // The host tries again, and leaves the answer of the user alone.
+    let backend = native.backend();
+    until(async || {
+        let _ = backend.apply_agent_policy(native.session).await;
+        backend.answer_due(native.session).is_none()
+    })
+    .await;
+    let mut given = answers(native.session);
+    given.sort_by(|left, right| left.0.cmp(&right.0));
+    drop(native);
+    let answer = |request_id: &str, yes| {
+        let matches = |given: &(String, HarnessResponseValue)| {
+            given.0 == request_id
+                && matches!(given.1, HarnessResponseValue::Approval { approved, .. } if approved == yes)
+        };
+        given.iter().filter(|given| matches(given)).count()
+    };
+    assert_eq!(given.len(), 2);
+    assert_eq!((answer("erase", true), answer("run", false)), (1, 1));
+}
+
+/// What bypass approved is not sent any more once the session left bypass: not by a retry, and not
+/// by an attempt that already waits behind another one.
+#[tokio::test]
+async fn an_approval_by_bypass_is_the_users_after_the_session_left_it() {
+    use bcode_session_models::TurnPermissionMode::{Bypass, Enforce};
+    let native = Native::working(Reply::Taken).await;
+    crate::permission_mode::set(&native.state, native.session, Bypass).await;
+    assert_eq!(native.observe().await, 3);
+    let backend = native.backend();
+    let stopping = &native.state.shutdown_requested;
+    stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(backend.apply_agent_policy(native.session).await, Ok(false));
+    stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::permission_mode::set(&native.state, native.session, Enforce).await;
+    assert_eq!(backend.apply_agent_policy(native.session).await, Ok(false));
+    assert_eq!(backend.answer_due(native.session), None);
+    assert_eq!(answers(native.session), Vec::new());
+    let waiting = native.waiting().await;
+    assert_eq!(waiting.len(), 2);
+    let denied = native
+        .application()
+        .resolve_permission(native.session, &waiting["run"], false, false)
+        .await;
+    assert_eq!(denied, Ok(true));
+    assert_eq!(backend.apply_agent_policy(native.session).await, Ok(false));
+    let given = answers(native.session);
+    drop(native);
+    assert!(
+        matches!(&given[..], [(id, HarnessResponseValue::Approval { approved: false, .. })] if id == "run")
+    );
+
+    let native = Native::working(Reply::Held).await;
+    crate::permission_mode::set(&native.state, native.session, Bypass).await;
+    assert_eq!(native.observe().await, 3);
+    let backend = native.backend();
+    let (applied, ()) = tokio::join!(backend.apply_agent_policy(native.session), async {
+        until(async || answers(native.session).len() == 1).await;
+        crate::permission_mode::set(&native.state, native.session, Enforce).await;
+        AGENTS
+            .lock()
+            .unwrap()
+            .get_mut(&native.session.to_string())
+            .unwrap()
+            .reply = Reply::Taken;
+    });
+    assert_eq!(applied, Ok(true));
+    let given = answers(native.session);
+    let waiting = native.waiting().await;
+    drop(native);
+    assert_eq!((given.len(), waiting.len()), (1, 1));
+    assert!(!waiting.contains_key(&given[0].0));
+}
+
+/// Give a second delivery the time to happen, then expect one answer to each approval.
+async fn assert_answered_once(native: &Native) {
+    until(async || answers(native.session).len() >= 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let mut given: Vec<_> = answers(native.session)
+        .into_iter()
+        .map(|answer| answer.0)
+        .collect();
+    given.sort_unstable();
+    assert_eq!(given, ["erase", "run"]);
+}
+
+/// The first delivery fails after the page is recorded. The decision is kept and delivered once
+/// when another client attaches.
+#[tokio::test]
+async fn a_decision_of_the_host_that_was_not_delivered_is_tried_again_and_given_once() {
+    let native = Native::working(Reply::Taken).await;
+    crate::permission_mode::set(&native.state, native.session, TurnPermissionMode::Bypass).await;
+    assert_eq!(native.observe().await, 3);
+    let backend = native.backend();
+    let stopping = &native.state.shutdown_requested;
+    stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(backend.apply_agent_policy(native.session).await, Ok(false));
+    stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(answers(native.session), Vec::new());
+    assert!(backend.answer_due(native.session).is_some());
+    let watches = crate::harness::ObservationWatches::default();
+    watches.start(
+        Arc::downgrade(&native.state),
+        ClientId::new(),
+        native.query.clone(),
+    );
+    assert_answered_once(&native).await;
+    watches.shutdown();
+    let waiting = native.waiting().await;
+    let due = backend.answer_due(native.session);
+    drop(native);
+    assert_eq!((waiting, due), (BTreeMap::new(), None));
+}
+
+/// Whoever observes a page may go away while it is recorded. What it decided is not forgotten, and
+/// the same page decided otherwise is refused and changes nothing.
+#[tokio::test]
+async fn a_recorded_decision_outlives_its_observer_and_is_not_replaced() {
+    use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
+    let native = Native::working(Reply::Taken).await;
+    let owner = native
+        .state
+        .sessions
+        .session_external_harness_state(native.session)
+        .await
+        .unwrap()
+        .unwrap()
+        .owner;
+    let session = native.session.to_string();
+    let page = HarnessObservationPage {
+        observations: asked(&session, owner.generation),
+        next_after: Some("asked".into()),
+        ..native_observation::approval_page(&session, owner.generation)
+    };
+    let approvals = Arc::new(crate::harness::native_approvals::NativeApprovals::new());
+    let commit = |approved| {
+        crate::harness::canonical::commit_page(
+            &native.state,
+            &approvals,
+            owner.clone(),
+            Some("works"),
+            page.clone(),
+            vec![HostApprovalDecision {
+                request_id: "run".into(),
+                approved,
+                decided_by: HostApprovalAuthority::PermissionBypass,
+                reason: None,
+            }],
+            0,
+        )
+    };
+    // It is polled once and dropped.
+    let mut left = Box::pin(commit(true));
+    let ready = std::future::poll_fn(|context| {
+        std::task::Poll::Ready(left.as_mut().poll(context).is_ready())
+    })
+    .await;
+    assert!(!ready);
+    drop(left);
+    until(async || approvals.due(native.session).is_some()).await;
+    assert!(commit(false).await.is_err());
+    let kept = approvals.claim(native.session).pop().unwrap();
+    assert!(kept.decision.approved);
+    kept.settled();
+    drop(native);
+}
+
+/// Neither do several clients that act at once give an answer twice, nor a retry after an answer
+/// whose result nobody knows.
+#[tokio::test]
+async fn a_decision_of_the_host_is_never_sent_twice() {
+    for reply in [Reply::Taken, Reply::Garbled] {
+        let native = Native::working(reply).await;
+        crate::permission_mode::set(&native.state, native.session, TurnPermissionMode::Bypass)
+            .await;
+        assert_eq!(native.observe().await, 3);
+        let backend = native.backend();
+        let act = || backend.apply_agent_policy(native.session);
+        let (first, second, third) = tokio::join!(act(), act(), act());
+        assert!(first.is_ok() && second.is_ok() && third.is_ok());
+        assert_eq!(act().await, Ok(false));
+        assert_eq!(backend.answer_due(native.session), None);
+        assert_answered_once(&native).await;
+        drop(native);
+    }
+}
+
+/// Clients in another directory are attached too. The session is observed for the one that may, or
+/// by the daemon when there is none.
+#[tokio::test]
+async fn clients_that_are_refused_do_not_end_the_observation() {
+    for with_owner in [true, false] {
+        clients_elsewhere(with_owner).await;
+    }
+}
+
+async fn clients_elsewhere(with_owner: bool) {
+    let native = Native::working(Reply::Taken).await;
+    crate::permission_mode::set(&native.state, native.session, TurnPermissionMode::Bypass).await;
+    let elsewhere = native.state.client_runtime_context(native.client).await;
+    let ManagedCaller::Client(owner) = native.owner else {
+        panic!("client")
+    };
+    let mut attached = vec![native.client];
+    if with_owner {
+        // Clients are asked in the order of their ids: refused ones come before the owner.
+        attached.push(owner);
+        attached.extend((0..3).map(|id| ClientId(uuid::Uuid::from_u128(id))));
+    }
+    for client in attached {
+        if client != owner {
+            native
+                .state
+                .set_client_runtime_context(client, elsewhere.clone())
+                .await;
+        }
+        native
+            .state
+            .attached_client_sessions
+            .lock()
+            .await
+            .insert(client, native.session);
+    }
+    let watches = crate::harness::ObservationWatches::default();
+    watches.start(
+        Arc::downgrade(&native.state),
+        native.client,
+        native.query.clone(),
+    );
+    assert_answered_once(&native).await;
+    watches.shutdown();
+    drop(native);
 }
 
 /// A request takes one answer. When that is recorded but did not reach the agent for certain,

@@ -12,7 +12,8 @@
 //!
 //! Decisions are made before the page that raised the approval is committed and are committed
 //! with it, so an approval the host answers is never offered to the user, and the answer (with
-//! its reason) is exactly what the record says.
+//! its reason) is exactly what the record says. `native_approvals` keeps each decision until
+//! that answer is delivered.
 
 use bcode_agent_profile::{AgentDecision, ToolPolicyOperation};
 use bcode_harness_models::{
@@ -22,74 +23,6 @@ use bcode_harness_models::{
 use bcode_plugin::{NativeToolOperation, NativeToolPolicyDeclaration};
 use bcode_session_models::SessionId;
 use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-
-/// Native approvals the host decided, per session, process-local, awaiting delivery of that
-/// decision.
-#[derive(Debug, Default)]
-pub struct NativeApprovals {
-    pending: Mutex<BTreeMap<SessionId, BTreeMap<String, DecidedApproval>>>,
-}
-
-/// A committed native approval and the host's committed decision for it.
-pub type DecidedApproval = (HarnessInteraction, HostApprovalDecision);
-
-impl NativeApprovals {
-    /// No approvals awaiting a decision.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            pending: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// Track approvals the host decided in one committed page, and drop approvals withdrawn.
-    pub fn observed(
-        &self,
-        session: SessionId,
-        observations: &[HarnessObservation],
-        decisions: &[HostApprovalDecision],
-    ) {
-        let Ok(mut pending) = self.pending.lock() else {
-            return;
-        };
-        for observation in observations {
-            match &observation.kind {
-                HarnessObservationKind::Interaction { interaction }
-                    if interaction.kind == HarnessInteractionKind::Approval =>
-                {
-                    if let Some(decision) = decisions
-                        .iter()
-                        .find(|decision| decision.request_id == interaction.request_id)
-                    {
-                        pending.entry(session).or_default().insert(
-                            interaction.request_id.clone(),
-                            (interaction.clone(), decision.clone()),
-                        );
-                    }
-                }
-                HarnessObservationKind::InteractionWithdrawn { request_id } => {
-                    if let Some(session) = pending.get_mut(&session) {
-                        session.remove(request_id);
-                    }
-                }
-                _ => {}
-            }
-        }
-        pending.retain(|_, approvals| !approvals.is_empty());
-    }
-
-    /// Take every decided approval awaiting delivery for `session`. Each is delivered at
-    /// most once.
-    pub fn take(&self, session: SessionId) -> Vec<DecidedApproval> {
-        self.pending
-            .lock()
-            .ok()
-            .and_then(|mut pending| pending.remove(&session))
-            .map_or_default(|approvals| approvals.into_values().collect())
-    }
-}
 
 /// The policy operation a declared native tool performs with `input`, or `None` when the
 /// input does not name what the declaration needs.
@@ -533,70 +466,6 @@ mod tests {
                 url: Some("https://example.com".into())
             })
         );
-    }
-
-    #[test]
-    fn decided_approvals_are_delivered_once_and_withdrawn_ones_are_dropped() {
-        let approvals = NativeApprovals::default();
-        let session = SessionId::new();
-        let interaction = |request_id: &str| HarnessObservation {
-            observation_id: request_id.into(),
-            session_id: session.to_string(),
-            generation: 1,
-            native_correlations: Vec::new(),
-            completeness: bcode_harness_models::HarnessCompleteness::Complete,
-            kind: HarnessObservationKind::Interaction {
-                interaction: HarnessInteraction {
-                    request_id: request_id.into(),
-                    session_id: session.to_string(),
-                    generation: 1,
-                    kind: HarnessInteractionKind::Approval,
-                    prompt: String::new(),
-                    scope: String::new(),
-                    choices: Vec::new(),
-                    tool_name: Some("Bash".into()),
-                    input_preview: None,
-                },
-            },
-        };
-        let decided = |request_id: &str| HostApprovalDecision {
-            request_id: request_id.into(),
-            approved: false,
-            decided_by: HostApprovalAuthority::AgentPolicy,
-            reason: Some("no".into()),
-        };
-        // Only approvals the host decided are delivered by the host; the rest are the user's.
-        approvals.observed(
-            session,
-            &[
-                interaction("kept"),
-                interaction("withdrawn"),
-                interaction("users"),
-            ],
-            &[decided("kept"), decided("withdrawn")],
-        );
-        approvals.observed(
-            session,
-            &[HarnessObservation {
-                kind: HarnessObservationKind::InteractionWithdrawn {
-                    request_id: "withdrawn".into(),
-                },
-                ..interaction("withdrawal")
-            }],
-            &[],
-        );
-        let taken = approvals.take(session);
-        assert_eq!(
-            taken
-                .iter()
-                .map(|(approval, decision)| {
-                    assert_eq!(approval.request_id, decision.request_id);
-                    approval.request_id.as_str()
-                })
-                .collect::<Vec<_>>(),
-            ["kept"]
-        );
-        assert_eq!(approvals.take(session).len(), 0);
     }
 
     const BRIDGE_APPROVAL_MANIFEST: &str = r#"

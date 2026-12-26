@@ -170,8 +170,9 @@ ends, so the watch must keep running while there is work, or the session looks b
 pins the daemon. Before this, a daemon was seen held for hours that way: the watch ran only while
 a client was attached, and its last client had left mid-work.
 
-So when no client is attached but the tracker says the session's native work is still running,
-the daemon keeps observing on its own until the work ends:
+So when no client is attached (or none that may observe the session, for example because it works
+in another directory) but the tracker says the session's native work is still running, the daemon
+keeps observing on its own until the work ends:
 
 * It checks only that the session's canonical owner (instance and generation) is the one the
   watch follows, and revalidates that owner before every page.
@@ -183,7 +184,8 @@ the daemon keeps observing on its own until the work ends:
 * It sends no queued input; that still needs a client.
 * It delivers what the host decided about a native approval (by the agent's policy or a permission
   bypass). The decision is recorded with the request, and the user is not asked, so the agent
-  would wait forever without it. The delivery authorizes only that one answer. Every other
+  would wait forever without it. A delivery that fails is [tried
+  again](managed-external-sessions.md). It authorizes only that one answer. Every other
   approval waits for a person, in the session and in [the inbox](inbox.md#native-agents), and the
   session stays busy meanwhile.
 * A client attaching again takes the watch back. Once the work ends, the watch stops.

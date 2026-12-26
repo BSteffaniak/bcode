@@ -33,6 +33,38 @@ fn storage_failure(
     ManagedHarnessError::Storage
 }
 
+/// Commit a page and track what the host decided in it. Both happen even when the caller stops
+/// waiting, so that a recorded decision is always delivered. `revocations` is what
+/// `NativeApprovals::revocations` gave before the decisions were made.
+pub(super) async fn commit_page(
+    state: &crate::ServerState,
+    approvals: &Arc<super::native_approvals::NativeApprovals>,
+    owner: ExternalHarnessOwner,
+    after: Option<&str>,
+    page: HarnessObservationPage,
+    decisions: Vec<bcode_session_models::external_harness::HostApprovalDecision>,
+    revocations: u64,
+) -> Result<(), bcode_session::SessionError> {
+    let session = owner.session_id;
+    let sessions = state.sessions.clone();
+    let approvals = Arc::clone(approvals);
+    let after = after.map(str::to_owned);
+    tokio::spawn(async move {
+        sessions
+            .commit_external_harness_page(&owner, after.as_deref(), &page, decisions.clone())
+            .await?;
+        approvals.recorded(
+            owner.session_id,
+            &page.observations,
+            &decisions,
+            revocations,
+        );
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err(bcode_session::SessionError::DbUnavailable(session)))
+}
+
 /// Whether a page brings a new approval that the host's rules may answer.
 fn raises_approval(observations: &[HarnessObservation]) -> bool {
     observations.iter().any(|observation| {
@@ -852,9 +884,11 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
         owner: &HarnessOwner,
         after: Option<&str>,
         page: &HarnessObservationPage,
+        approvals: &Arc<super::native_approvals::NativeApprovals>,
     ) -> Result<super::store::CommittedPage, ManagedHarnessError> {
         let state = self.state()?;
         Self::local_owner(&state, owner)?;
+        let revocations = approvals.revocations(owner.session_id);
         // Decided before commit, so an approval the host answers is never offered to the user.
         let host_decisions = if raises_approval(&page.observations) {
             let plugin_id = self.selected(owner).await?.instance.plugin_id;
@@ -875,11 +909,18 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
             ..page.clone()
         };
         let durable = self.durable(owner)?;
-        let error = match state
-            .sessions
-            .commit_external_harness_page(&durable, after, page, host_decisions.clone())
-            .await
-        {
+        let commit = |page: &HarnessObservationPage, decisions: &[_]| {
+            commit_page(
+                &state,
+                approvals,
+                durable.clone(),
+                after,
+                page.clone(),
+                decisions.to_vec(),
+                revocations,
+            )
+        };
+        let error = match commit(page, &host_decisions).await {
             Ok(()) => {
                 return Ok(super::store::CommittedPage {
                     host_decisions,
@@ -930,17 +971,7 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
                     continue;
                 };
                 let host_decisions = super::refused::decisions(&replaced, &host_decisions);
-                if state
-                    .sessions
-                    .commit_external_harness_page(
-                        &durable,
-                        after,
-                        &replaced,
-                        host_decisions.clone(),
-                    )
-                    .await
-                    .is_ok()
-                {
+                if commit(&replaced, &host_decisions).await.is_ok() {
                     tracing::warn!(target: "bcode_server::harness", skipped = skipped.len(), "refused native observation skipped");
                     return Ok(super::store::CommittedPage {
                         host_decisions,

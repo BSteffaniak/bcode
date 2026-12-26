@@ -13,7 +13,7 @@ use bcode_plugin_sdk::managed_session::{
     self as managed, CallOperation, ManagedSessionCall, contract, contract::client,
 };
 use bcode_session_models::{ClientId, SessionId};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 /// Sendable application operation tied to the caller/admission borrow.
 pub type ManagedSessionTask<'a, T> =
@@ -203,11 +203,18 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// or a permission bypass); others stay with the user. Returns whether any was answered.
     ///
     /// # Errors
-    /// The default never fails. Implementations fail when the session's state cannot be read; an
-    /// approval whose answer was never sent stays with the user.
+    /// The default never fails. An answer that was not sent is kept for a later call (see
+    /// [`Self::answer_due`]), and the user may give one meanwhile.
     fn apply_agent_policy(&self, session_id: SessionId) -> Task<'_, bool> {
         let _ = session_id;
         Box::pin(async { Ok(false) })
+    }
+
+    /// How long until [`Self::apply_agent_policy`] should be called to deliver what the host
+    /// decided, or `None` when no such answer waits.
+    fn answer_due(&self, session_id: SessionId) -> Option<Duration> {
+        let _ = session_id;
+        None
     }
 
     /// Withdraw one held input unless it is already being sent; returns whether it was.
@@ -401,6 +408,7 @@ pub trait ManagedSessionBackend: Send + Sync {
         Vec::new()
     }
     /// Immediately revoke permission bypass on any live managed tool queue for `session_id`.
+    /// Native approvals that bypass decided and that were not sent yet become the user's.
     fn revoke_tool_queue_bypass(&self, session_id: SessionId) {
         let _ = session_id;
     }
@@ -682,6 +690,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
         Box::pin(self.answer_by_policy(session_id))
     }
 
+    fn answer_due(&self, session_id: SessionId) -> Option<Duration> {
+        self.runtime.native_approvals().due(session_id)
+    }
+
     fn withdraw_queued_input<'a>(
         &'a self,
         session_id: SessionId,
@@ -925,6 +937,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             self.poll_observations(caller, query, 0).await?;
             self.watches
                 .start(self.state.clone(), *client, query.clone());
+            // A watch that already runs may hold its page for long: answer what waits now.
+            deliver_in_background(self.state.clone(), SessionId::from(query.session_id));
             Ok(())
         })
     }
@@ -1303,6 +1317,10 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     }
     fn revoke_tool_queue_bypass(&self, session_id: SessionId) {
         self.tool_queues.revoke_bypass(session_id);
+        self.runtime.revoke_bypass_approvals(session_id);
+        if let Some(state) = self.state.upgrade() {
+            state.activity_changes.for_session(session_id).notify();
+        }
     }
     fn has_live_tool_queue(&self, session_id: SessionId) -> bool {
         self.tool_queues.has_live_queue(session_id)
@@ -1604,48 +1622,116 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
 
     /// Deliver what the host decided about committed native approvals through the ordinary respond
     /// admission, whether or not a client is attached: the decision is recorded already. One that
-    /// was never sent is left to the user.
+    /// was not sent is tried again with the same response id, and the user may answer it
+    /// meanwhile.
     async fn answer_by_policy(&self, session_id: SessionId) -> Result<bool, ManagedHarnessError> {
-        let approvals = self.runtime.take_native_approvals(session_id);
-        if approvals.is_empty() {
-            return Ok(false);
-        }
-        let caller = ManagedCaller::HostDecision { session_id };
+        // Whatever fails below pauses the next attempt.
+        let deliveries = self.runtime.native_approvals().claim(session_id);
         let mut answered = false;
         // Each decision was made, and committed, with the page that raised the approval: deliver
         // exactly that answer and its reason.
-        for (approval, decision) in approvals {
-            let response_id = format!(
-                "{}{}",
-                bcode_session_view::external_projection::HOST_DECISION_RESPONSE_PREFIX,
-                uuid::Uuid::new_v4()
-            );
-            let value = bcode_harness_models::HarnessResponseValue::Approval {
-                approved: decision.approved,
-                reason: decision.reason.clone(),
-            };
-            match self
-                .respond_to_native(&caller, session_id, &approval, response_id, value)
-                .await
-            {
-                Ok(response) => {
-                    answered |= !matches!(
-                        response.kind,
-                        bcode_harness_models::HarnessServiceResponseKind::Failure { .. }
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(target: "bcode_server::harness", category = %error, "the host's decision on a native approval was not delivered");
-                    // No effect on a decision that was sent: that one cannot be given again.
-                    self.runtime
-                        .native_decision_undelivered(session_id, &approval.request_id);
-                }
-            }
+        for delivery in deliveries {
+            answered |= self.deliver_decision(session_id, delivery).await;
             if let Some(state) = self.state.upgrade() {
                 state.activity_changes.for_session(session_id).notify();
             }
         }
         Ok(answered)
+    }
+
+    /// Deliver one decision of the host; whether the native agent took it.
+    async fn deliver_decision(
+        &self,
+        session_id: SessionId,
+        delivery: crate::harness::Delivery<'_>,
+    ) -> bool {
+        let request_id = delivery.approval.request_id.clone();
+        let caller = ManagedCaller::HostDecision { session_id };
+        let value = bcode_harness_models::HarnessResponseValue::Approval {
+            approved: delivery.decision.approved,
+            reason: delivery.decision.reason.clone(),
+        };
+        let respond = || {
+            self.respond_to_native(
+                &caller,
+                session_id,
+                &delivery.approval,
+                delivery.response_id.clone(),
+                value.clone(),
+            )
+        };
+        let mut result = respond().await;
+        if matches!(result, Err(error) if error != ManagedHarnessError::Uncertain)
+            && matches!(self.awaits_answer(session_id, &request_id).await, Ok(false))
+        {
+            // An answer is recorded, and it may be this one if only its claim reported a failure.
+            // The same response id never sends it again, but tells: then its result is uncertain.
+            result = respond().await;
+        }
+        match result {
+            Ok(response) => {
+                delivery.settled();
+                if let bcode_harness_models::HarnessServiceResponseKind::Failure {
+                    response: failure,
+                } = &response.kind
+                {
+                    tracing::warn!(target: "bcode_server::harness", session_id = %session_id, category = ?failure, "the native agent did not take the host's decision on an approval");
+                    return false;
+                }
+                true
+            }
+            // It was sent, perhaps by an earlier attempt, and nobody knows whether it arrived.
+            Err(ManagedHarnessError::Uncertain) => {
+                tracing::warn!(target: "bcode_server::harness", session_id = %session_id, "the host's decision on a native approval has no certain result and is not sent again");
+                delivery.settled();
+                false
+            }
+            // An answer is claimed, which closes the request, before it is sent. A request that is
+            // still open got none, so it is safe to try again.
+            Err(error) => {
+                if matches!(self.awaits_answer(session_id, &request_id).await, Ok(false)) {
+                    tracing::debug!(target: "bcode_server::harness", session_id = %session_id, "a native approval that the host decided is answered already or gone");
+                    delivery.settled();
+                } else if delivery.is_revoked() {
+                    tracing::debug!(target: "bcode_server::harness", session_id = %session_id, "the session left permission bypass; the user answers a native approval");
+                    self.runtime
+                        .native_decision_undelivered(session_id, &request_id);
+                    delivery.settled();
+                } else {
+                    tracing::warn!(target: "bcode_server::harness", session_id = %session_id, category = %error, "the host's decision on a native approval was not delivered; trying again");
+                    self.runtime
+                        .native_decision_undelivered(session_id, &request_id);
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether the session's current native process waits for an answer to `request_id` and none
+    /// is recorded.
+    async fn awaits_answer(
+        &self,
+        session_id: SessionId,
+        request_id: &str,
+    ) -> Result<bool, ManagedHarnessError> {
+        let state = self
+            .state
+            .upgrade()
+            .ok_or(ManagedHarnessError::Unavailable)?;
+        let canonical = state
+            .sessions
+            .session_external_harness_state(session_id)
+            .await
+            .map_err(|_| ManagedHarnessError::Storage)?
+            .ok_or(ManagedHarnessError::StaleOwner)?;
+        let interaction = state
+            .sessions
+            .external_harness_interaction(&canonical.owner, request_id)
+            .await
+            .map_err(|_| ManagedHarnessError::Storage)?;
+        drop(state);
+        Ok(interaction
+            .is_some_and(|interaction| interaction.generation == canonical.owner.generation))
     }
 
     /// Answer `interaction` of the session's current native conversation through the ordinary
@@ -2123,6 +2209,19 @@ fn observed_session(call: &ManagedSessionCall) -> Option<SessionId> {
     }
 }
 
+/// Deliver what the host decided for `session_id`, without keeping a client waiting for a native
+/// agent that is slow to take it. The backend logs a failure and keeps the decision.
+fn deliver_in_background(state: std::sync::Weak<crate::ServerState>, session_id: SessionId) {
+    tokio::spawn(async move {
+        let backend = state
+            .upgrade()
+            .and_then(|state| state.managed_sessions.get().cloned());
+        if let Some(backend) = backend {
+            let _ = backend.apply_agent_policy(session_id).await;
+        }
+    });
+}
+
 /// After an explicit observe, the agent's policy answers the approvals it decides and queued
 /// input goes out once the native agent is idle, so neither waits for an attached client.
 async fn after_observe(
@@ -2261,13 +2360,16 @@ async fn dispatch_attachment_poll(
     query
         .validate()
         .map_err(|_| failure(ManagedHarnessError::Invalid))?;
-    state
+    let backend = state
         .managed_sessions
         .get()
-        .ok_or_else(|| failure(ManagedHarnessError::Unavailable))?
+        .ok_or_else(|| failure(ManagedHarnessError::Unavailable))?;
+    backend
         .poll_observations(caller, query, 0)
         .await
         .map_err(failure)?;
+    // The page may have raised approvals that the host decided.
+    deliver_in_background(Arc::downgrade(state), SessionId::from(query.session_id));
     Ok(())
 }
 

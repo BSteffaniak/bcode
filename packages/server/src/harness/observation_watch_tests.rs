@@ -382,6 +382,28 @@ mod drive {
     }
 
     #[tokio::test]
+    async fn native_work_is_observed_by_the_daemon_while_the_only_client_is_refused() {
+        let (state, backend, query) = fixture(vec![Err(ManagedHarnessError::StaleOwner)]);
+        backend
+            .busy
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let watches = ObservationWatches::default();
+        let attached = ClientId::new();
+        connect(&state, attached, Some(query.session_id.into())).await;
+        watches.start(Arc::downgrade(&state), attached, query);
+        until(|| backend.decisions.load(std::sync::atomic::Ordering::SeqCst) >= 3).await;
+        // The refused client is not asked for every page, and nothing is sent in its name.
+        assert_eq!(backend.waits.lock().unwrap().len(), 1);
+        assert_eq!(backend.inputs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(live(&watches), 1);
+        backend
+            .busy
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        until(|| live(&watches) == 0).await;
+        assert!(backend.released.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_delegated_child_is_observed_for_its_parent_until_its_work_settles() {
         let (state, backend, query) = fixture(Vec::new());
         backend
