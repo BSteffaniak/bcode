@@ -425,7 +425,7 @@ impl Dir {
     /// * Either name is not a single valid component.
     /// * The source is missing or cannot be renamed.
     /// * The destination exists for [`RenameMode::NoReplace`].
-    /// * No-replace renames are unsupported by this platform.
+    /// * No-replace renames are unsupported by this platform or file system.
     pub fn rename(
         &self,
         from: &OsStr,
