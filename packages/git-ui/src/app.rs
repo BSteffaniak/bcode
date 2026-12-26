@@ -820,6 +820,9 @@ impl App {
     }
 
     /// Searchable text and stable key of a row.
+    ///
+    /// # Panics
+    /// * When the index in `row` is out of range, as for a row kept from before a refresh.
     #[must_use]
     pub fn row_text(&self, row: Row) -> String {
         let snapshot = &self.snapshot;

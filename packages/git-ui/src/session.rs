@@ -2,7 +2,7 @@
 //!
 //! The session is saved per launch directory next to the panel layout (see
 //! [`crate::panels`]). Only transient things are not kept: messages, open menus and prompts,
-//! and operations in flight.
+//! files picked for a custom patch, and operations in flight.
 
 use std::collections::BTreeMap;
 

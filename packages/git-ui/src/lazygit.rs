@@ -18,6 +18,8 @@ pub struct Import {
     /// comments.
     pub toml: String,
     /// Settings or bindings that could not be converted faithfully.
+    ///
+    /// Settings without a bcode counterpart are dropped without a note.
     pub notes: Vec<String>,
 }
 
