@@ -574,7 +574,8 @@ impl SessionViewSnapshot {
     /// entire snapshot is replaced after base-revision validation. Otherwise, transcript operations
     /// are applied, `removed_contributions` are removed, keyed collections and permissions are
     /// upserted, and the other replacements the patch carries are applied. Interaction updates
-    /// never overwrite an already resolved interaction.
+    /// never overwrite an already resolved interaction. `patch.session_id` is neither checked nor
+    /// applied.
     ///
     /// # Errors
     ///
@@ -745,6 +746,9 @@ impl SessionViewPatch {
     /// metadata, retained item ordering is unchanged, and newly inserted identities append after
     /// retained items. Otherwise it falls back to a transcript reset carrying the complete next
     /// document.
+    ///
+    /// Applying the patch fails if a changed item does not carry a higher revision, or if a reset
+    /// is needed and `next.revision` differs from `revision`.
     #[must_use]
     pub fn transcript_between(
         base_revision: ViewRevision,
@@ -900,6 +904,9 @@ impl TranscriptViewDocument {
     /// This updates only transcript document state. Renderers must still treat full snapshots as the
     /// correctness baseline and reset from a snapshot whenever patch ordering, revision continuity,
     /// or transport reliability is uncertain.
+    ///
+    /// `patch.reset` and `patch.schema_version` are ignored, so a snapshot reset patch only
+    /// advances the document revision; use [`SessionViewSnapshot::apply_patch`] for it.
     ///
     /// # Errors
     ///
@@ -2053,7 +2060,8 @@ impl SessionCostSummary {
         Ok(())
     }
 
-    /// Whether every observed usage record has a complete fixed estimate.
+    /// Whether every observed usage record has a complete fixed estimate; `false` when none was
+    /// observed.
     #[must_use]
     pub const fn has_complete_coverage(&self) -> bool {
         self.observed_usage_count > 0
@@ -2128,6 +2136,9 @@ pub struct SessionRuntimeViewState {
 
 impl SessionRuntimeViewState {
     /// Session-level recovery presentation, independent of resident history.
+    ///
+    /// `None` when no queued item is known to be blocked, including when
+    /// `submission_queue_unavailable` is set.
     #[allow(clippy::must_use_candidate)] // Option already carries must-use semantics.
     pub fn queue_recovery(&self) -> Option<SubmissionQueueRecoveryView> {
         use bcode_session_models::SubmissionQueueBlocker as Blocker;
@@ -2462,13 +2473,13 @@ pub enum SessionViewAction {
         /// Retained target, generation, text, placement and mutation identities.
         request: Box<ManagedComposerRequest>,
     },
-    /// Submit a prompt for the active or specified session.
+    /// Submit a prompt to the specified session, or to a new one.
     SubmitMessage {
         /// Caller-retained identity for retry-safe acceptance.
         submission_id: bcode_session_models::SubmissionId,
-        /// Target session, when already attached.
+        /// Target session, when already attached; `None` creates one.
         session_id: Option<SessionId>,
-        /// Working directory to use when a draft/new session must be created.
+        /// Working directory of the new session; required when `session_id` is `None`.
         launch_working_directory: Option<PathBuf>,
         /// Prompt text.
         text: String,
@@ -2545,6 +2556,8 @@ pub enum SessionViewAction {
         remember: bool,
         /// Approve and remember the permission policy's proposed remember choice of this
         /// scope ([`PermissionView::remember_options`]); the permission owner stores its rules.
+        /// Nothing is resolved if the scope is not offered, `approved` is false or `remember` is
+        /// true.
         #[serde(default)]
         remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
@@ -2590,9 +2603,9 @@ pub enum SessionViewAction {
     SetReasoning {
         /// Target session.
         session_id: SessionId,
-        /// Reasoning effort selection.
+        /// Reasoning effort selection; `None` clears it.
         effort: Option<String>,
-        /// Reasoning summary selection.
+        /// Reasoning summary selection; `None` clears it.
         summary: Option<String>,
     },
     /// Rename a session.

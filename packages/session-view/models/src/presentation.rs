@@ -3,7 +3,11 @@
 use std::borrow::Cow;
 
 /// Present structured model output as provisional readable fields, never as raw JSON.
-/// Ordinary prose is unchanged. Parsing is bounded and cannot validate or authorize execution.
+///
+/// Text that starts, after whitespace, with `{` or a `json` code fence counts as structured output.
+/// Only its `clarification`, `summary`, `implementation_prompt`, `stop_condition` and `evidence`
+/// (first 16 entries) fields are shown. A placeholder replaces it when there is nothing to show or
+/// it exceeds 64 KiB. Other text is unchanged. Parsing cannot validate or authorize execution.
 #[must_use]
 pub fn model_output_text(text: &str) -> Cow<'_, str> {
     let trimmed = text.trim_start();

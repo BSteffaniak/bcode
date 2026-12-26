@@ -107,9 +107,15 @@ pub struct ExecutionLifecycleView {
 }
 impl ExecutionLifecycleView {
     /// Portable display budget, independent of lifetime execution capacity.
+    ///
+    /// It limits the combined entries of `submissions`, `background`, `continuations` and
+    /// `coverage`.
     pub const MAX_ITEMS: usize = 32;
 
     /// Validate bounded projection shape before rendering or recovery.
+    ///
+    /// Checks [`Self::MAX_ITEMS`] and string lengths: at most 1024 bytes for an item's `id` and
+    /// `label`, and 512 for every other string.
     #[must_use]
     pub fn is_bounded(&self) -> bool {
         self.submissions
