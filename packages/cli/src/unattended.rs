@@ -309,15 +309,21 @@ async fn start_own(
         idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
         ..bcode_session_models::TurnAdmissionMetadata::default()
     };
+    // Also when a later try is refused, an earlier one without an answer may have arrived.
+    let unanswered = std::sync::atomic::AtomicBool::new(false);
     patiently(PATIENCE, || async {
         let admission = client
             .submit_turn(session_id, text.clone(), metadata.clone())
-            .await?;
+            .await
+            .map_err(CliError::from)
+            .inspect_err(|error| {
+                unanswered.fetch_or(may_work_later(error), std::sync::atomic::Ordering::Relaxed);
+            })?;
         crate::turn_admission_failure(&admission).map_or(Ok(()), Err)
     })
     .await
     .map_err(|error| {
-        let perhaps = may_work_later(&error);
+        let perhaps = unanswered.load(std::sync::atomic::Ordering::Relaxed);
         without_the_message(session_id, &NotGiven { error, perhaps })
     })?;
     Ok(session_id)
