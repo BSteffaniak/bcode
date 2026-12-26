@@ -30815,6 +30815,9 @@ struct ServerAuthorizationCoordinator<'a> {
     /// Where approvals surface when the session has no Bcode turn of its own carrying a route:
     /// a managed harness child's bridged tools ask in the delegating parent's view.
     interaction_route: Option<&'a bcode_session_models::ExecutionInteractionRoute>,
+    /// Receives why a call was refused when nobody attends the agent, for a caller that cannot
+    /// pass on the reason of a denial otherwise.
+    unasked_refusal: Option<&'a std::sync::OnceLock<String>>,
 }
 
 impl<'a> ServerAuthorizationCoordinator<'a> {
@@ -30838,7 +30841,17 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             agent_id,
             pre_approved_tools: &[],
             interaction_route: None,
+            unasked_refusal: None,
         }
+    }
+
+    /// Refuse a call of an agent whose permissions say that nobody answers.
+    /// `reason` is the refusal the agent sees.
+    fn refuse_unasked(self, reason: String) -> ToolAuthorizationDecision {
+        if let Some(refusal) = self.unasked_refusal {
+            let _ = refusal.set(reason.clone());
+        }
+        ToolAuthorizationDecision::Deny(reason)
     }
 
     /// Whether a prompt the agent policy asked for, on its own, is answered by the turn's
@@ -30959,8 +30972,15 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         if let SkillToolPolicyOutcome::Deny { reason } = skill_decision {
             return ToolAuthorizationDecision::Deny(reason);
         }
-        let policy_asked_definitely =
-            agent_decision.decision == AgentDecision::Ask && !agent_decision.uncertain;
+        let policy_asked_definitely = agent_decision.would_ask
+            || (agent_decision.decision == AgentDecision::Ask && !agent_decision.uncertain);
+        // A person already answered this question when they launched the work, so that nobody is
+        // there now does not matter.
+        if agent_decision.would_ask
+            && self.pre_approves(&request.call.name, policy_asked_definitely)
+        {
+            agent_decision.decision = AgentDecision::Ask;
+        }
         // A denial that holds only because the policy cannot tell exactly what the command does
         // is the person's call: ask (permission bypass then allows it). Definite denials stand.
         if agent_decision.uncertain {
@@ -30973,11 +30993,14 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             agent_decision.decision = agent_decision.interactive_decision(read_only);
         }
         if agent_decision.decision == AgentDecision::Deny {
-            return ToolAuthorizationDecision::Deny(
-                agent_decision
-                    .reason
-                    .unwrap_or_else(|| "tool denied by active agent policy".to_string()),
-            );
+            let reason = agent_decision
+                .reason
+                .unwrap_or_else(|| "tool denied by active agent policy".to_string());
+            return if agent_decision.never_asks {
+                self.refuse_unasked(reason)
+            } else {
+                ToolAuthorizationDecision::Deny(reason)
+            };
         }
 
         let skill_requests_permission =
@@ -31083,6 +31106,17 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             )
             .await;
             return ToolAuthorizationDecision::Allow;
+        }
+        if agent_decision.never_asks {
+            let why = skill_tool_policy_reason(&skill_decision)
+                .filter(|_| skill_requests_permission)
+                .unwrap_or_else(|| {
+                    "this turn asks before every call that needs permission".to_owned()
+                });
+            return self.refuse_unasked(bcode_agent_profile::refusal_without_asking(
+                &why,
+                bcode_agent_profile::UnaskedCall::Unavailable,
+            ));
         }
         policy_context.batch = batch;
         let reason = policy_context.reason.clone();
@@ -32815,6 +32849,22 @@ fn decode_external_admission(
     Ok(ToolPolicyOperation::Web { url: Some(url) })
 }
 
+/// What a tool is told when its process or page may not run: for an agent that nobody attends,
+/// also why.
+fn process_denial(decision: &EvaluateToolCallResponse, skill: &SkillToolPolicyOutcome) -> String {
+    let reason = match decision.decision {
+        _ if !decision.never_asks => None,
+        AgentDecision::Deny => decision.reason.clone(),
+        AgentDecision::Allow | AgentDecision::Ask => skill_tool_policy_reason(skill).map(|why| {
+            bcode_agent_profile::refusal_without_asking(
+                &why,
+                bcode_agent_profile::UnaskedCall::Unavailable,
+            )
+        }),
+    };
+    reason.unwrap_or_else(|| "literal subprocess admission denied".to_owned())
+}
+
 async fn admit_plugin_process(
     state: &ServerState,
     session_id: SessionId,
@@ -32876,9 +32926,11 @@ async fn admit_plugin_process(
                     metadata.operation.clone(),
                 ))
                 .map_err(|_| "invalid process operation".to_owned())?;
+            let denial = process_denial(&decision, &skill);
             let allowed = match decision.decision {
                 AgentDecision::Allow if !must_ask => true,
                 AgentDecision::Deny => false,
+                AgentDecision::Allow if decision.never_asks => false,
                 AgentDecision::Ask | AgentDecision::Allow => {
                     request_tool_permission(
                         state,
@@ -32907,7 +32959,7 @@ async fn admit_plugin_process(
             } else {
                 ToolInvocationServiceResolution::Failed {
                     code: "process_denied".into(),
-                    message: "literal subprocess admission denied".into(),
+                    message: denial,
                 }
             }
         } else {
@@ -34340,6 +34392,8 @@ async fn evaluate_agent_tool_policy_in(
             uncertain: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            never_asks: false,
+            would_ask: false,
         };
     }
     let request = EvaluateToolCallRequest {
@@ -34357,26 +34411,42 @@ async fn evaluate_agent_tool_policy_in(
             .ok()
             .map(Box::new),
     };
+    let never_asks = config.refuses_instead_of_asking(&request.agent_id);
     call_agent_profile::<bcode_agent_profile::contract::client::EvaluateToolCallEndpoint>(
         state,
         bcode_agent_profile::wire::evaluate_tool_call_request(request),
     )
     .await
-    .ok()
-    .map(EvaluateToolCallResponse::from)
-    .unwrap_or(EvaluateToolCallResponse {
-        decision: if metadata.requires_permission {
-            AgentDecision::Ask
-        } else {
-            AgentDecision::Allow
+    .map_or_else(
+        |_| {
+            let (decision, reason) = match (metadata.requires_permission, never_asks) {
+                (false, _) => (AgentDecision::Allow, None),
+                (true, false) => (AgentDecision::Ask, None),
+                (true, true) => (
+                    AgentDecision::Deny,
+                    Some(bcode_agent_profile::refusal_without_asking(
+                        POLICY_UNAVAILABLE,
+                        bcode_agent_profile::UnaskedCall::Unavailable,
+                    )),
+                ),
+            };
+            EvaluateToolCallResponse {
+                would_ask: decision == AgentDecision::Deny,
+                decision,
+                reason,
+                shell: None,
+                uncertain: false,
+                resources: Vec::new(),
+                remember_options: Vec::new(),
+                never_asks,
+            }
         },
-        reason: None,
-        shell: None,
-        uncertain: false,
-        resources: Vec::new(),
-        remember_options: Vec::new(),
-    })
+        EvaluateToolCallResponse::from,
+    )
 }
+
+/// Why a call is refused when no agent policy could judge it and nobody can be asked.
+pub(crate) const POLICY_UNAVAILABLE: &str = "the agent's permission rules could not be evaluated";
 
 async fn skill_tool_decision_key(
     state: &ServerState,
@@ -77117,6 +77187,105 @@ library = "libbcode_shell_plugin.dylib"
         .await
         .expect("authorization finishes");
         (decision, asked.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn an_agent_nobody_attends_is_refused_at_once_what_would_ask() {
+        use bcode_session_models::TurnPermissionMode::{AlwaysAsk, Enforce};
+        let sessions = SessionManager::default();
+        let session = sessions
+            .create_session(None, test_working_directory())
+            .await
+            .expect("session");
+        let state = test_server_state(sessions);
+        let call = bcode_model::ToolCall {
+            id: "unattended".to_owned(),
+            name: "test.mutate".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        // No policy plugin is loaded, so the host itself asks for a call that requires permission.
+        let mut metadata = policy_metadata(bcode_agent_profile::ToolPolicyOperation::Mutating);
+        metadata.requires_permission = true;
+        let request = ToolAuthorizationRequest {
+            index: 0,
+            tool: RegisteredTool::plugin(
+                bcode_tool::ToolDefinition {
+                    name: call.name.clone(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+                "bcode.test",
+            ),
+            facts: vec![bcode_tool::ToolAuthorizationFact {
+                namespace: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_NAMESPACE.to_owned(),
+                schema_version: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_SCHEMA_VERSION,
+                action: bcode_agent_profile::TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE.to_owned(),
+                resource: Some(call.name.clone()),
+                metadata: serde_json::to_value(
+                    bcode_agent_profile::contract::ToolPolicyAuthorizationMetadata::from(metadata),
+                )
+                .expect("metadata"),
+            }],
+            call,
+            context: bcode_agent_runtime::RuntimePermissionContext {
+                session_id: session.id,
+                agent_id: "build".to_owned(),
+            },
+        };
+        let cancel = TurnCancelState::default();
+        let granted = ["test.mutate".to_owned()];
+        for unattended in [false, true] {
+            let mut config = state.startup_config.clone();
+            config
+                .agent
+                .entry("build".to_owned())
+                .or_default()
+                .permission
+                .refuse_instead_of_asking = Some(unattended);
+            state
+                .session_configs
+                .lock()
+                .await
+                .insert(session.id, config);
+            // `always_ask` is how a delegated child may run; a person's own pre-approval holds.
+            for (mode, pre_approved) in [
+                (Enforce, &[][..]),
+                (AlwaysAsk, &[][..]),
+                (AlwaysAsk, &granted[..]),
+                (Enforce, &granted[..]),
+            ] {
+                let (decision, asked) = Box::pin(authorize_answering_prompts_with_deny(
+                    &state,
+                    ServerAuthorizationCoordinator {
+                        pre_approved_tools: pre_approved,
+                        ..ServerAuthorizationCoordinator::new(
+                            &state,
+                            session.id,
+                            &cancel,
+                            1,
+                            bcode_session_models::TurnToolPolicy::Enabled,
+                            mode,
+                            "build",
+                        )
+                    },
+                    &request,
+                ))
+                .await;
+                let approved = mode == Enforce && !pre_approved.is_empty();
+                assert_eq!(asked, !unattended && !approved, "{mode:?}");
+                if approved {
+                    assert_eq!(decision, ToolAuthorizationDecision::Allow);
+                } else {
+                    assert!(
+                        matches!(&decision, ToolAuthorizationDecision::Deny(reason)
+                            if reason.contains("nobody is there to answer") == unattended
+                                && reason.contains("not available to you") == unattended),
+                        "{decision:?}"
+                    );
+                }
+            }
+        }
+        drop(state);
     }
 
     #[tokio::test]

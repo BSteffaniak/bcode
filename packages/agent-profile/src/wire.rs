@@ -268,6 +268,8 @@ impl From<EvaluateToolCallResponse> for wire::EvaluateToolCallResponse {
             uncertain: value.uncertain,
             resources: value.resources,
             remember_options: into_all(value.remember_options),
+            never_asks: value.never_asks,
+            would_ask: value.would_ask,
         }
     }
 }
@@ -281,6 +283,8 @@ impl From<wire::EvaluateToolCallResponse> for EvaluateToolCallResponse {
             uncertain: value.uncertain,
             resources: value.resources,
             remember_options: into_all(value.remember_options),
+            never_asks: value.never_asks,
+            would_ask: value.would_ask,
         }
     }
 }
@@ -429,6 +433,8 @@ mod tests {
                     rules: Vec::new(),
                 },
             ],
+            never_asks: true,
+            would_ask: true,
         };
         assert_eq!(
             EvaluateToolCallResponse::from(wire::EvaluateToolCallResponse::from(response.clone())),

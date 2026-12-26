@@ -1044,6 +1044,7 @@ impl InvocationRunner {
         catalog.insert(retained.tool.clone());
         let host_context = self.invoke_host_context().await?;
         let outcome = Mutex::new(None);
+        let unasked_refusal = std::sync::OnceLock::new();
         {
             let invoker = PinnedInvoker {
                 state: &self.state,
@@ -1071,6 +1072,7 @@ impl InvocationRunner {
                             &ServerAuthorizationCoordinator {
                                 allow_user_questions: self.grant.ceiling.allow_user_questions,
                                 interaction_route: self.grant.ceiling.interaction_route.as_ref(),
+                                unasked_refusal: Some(&unasked_refusal),
                                 ..ServerAuthorizationCoordinator::new(
                                     &self.state,
                                     self.grant.owner.session_id,
@@ -1112,6 +1114,7 @@ impl InvocationRunner {
             .lock()
             .await
             .take()
+            .or_else(|| unasked_refusal.get().map(|reason| tool_refusal(reason)))
             .unwrap_or(ManagedToolOutcome::Denied))
     }
 }

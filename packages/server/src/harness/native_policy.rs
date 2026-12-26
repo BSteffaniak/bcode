@@ -4,7 +4,9 @@
 //! command, a read or write of paths, a web fetch). For each committed native approval, the
 //! host evaluates that operation under the conversation's agent exactly as for Bcode's own
 //! tools: an allow or deny is answered for the user, anything else is left for the user to
-//! answer. Undeclared tools and unreadable inputs are left to the user. While the session is
+//! answer. Undeclared tools and unreadable inputs are left to the user. For an agent whose
+//! permissions say that nobody answers (`refuse_instead_of_asking`), everything that would be left
+//! to the user is refused with the reason instead. While the session is
 //! in permission bypass the agent's policy is not consulted at all and every native approval is
 //! approved, exactly as bypass skips agent policy for Bcode's own tools (see [`host_decision`]).
 //!
@@ -173,10 +175,9 @@ pub async fn decide_page(
         // Bypass skips agent policy entirely, as it does for Bcode's own tools.
         let decided = if bypass {
             None
-        } else if let Some(input) = whole_input(interaction, approval_inputs) {
-            agent_decision(state, session_id, plugin_id, interaction, &input).await
         } else {
-            None
+            let input = whole_input(interaction, approval_inputs);
+            agent_decision(state, session_id, plugin_id, interaction, input.as_ref()).await
         };
         decisions.extend(host_decision(&interaction.request_id, decided, bypass));
     }
@@ -271,32 +272,66 @@ fn bounded_reason(reason: &str) -> String {
     format!("{}...", &reason[..end])
 }
 
+/// The operation `approval` asks for, or why no rule can judge it.
+fn declared_operation(
+    state: &crate::ServerState,
+    plugin_id: &str,
+    approval: &HarnessInteraction,
+    input: Option<&serde_json::Value>,
+) -> Result<ToolPolicyOperation, String> {
+    let Some(tool_name) = approval.tool_name.as_deref() else {
+        return Err("the native agent did not say which tool it wants to use".to_owned());
+    };
+    let declaration = state
+        .plugins
+        .registry()
+        .manifests()
+        .get(plugin_id)
+        .and_then(|manifest| {
+            manifest
+                .native_tools
+                .iter()
+                .find(|declaration| declaration.tool_name == tool_name)
+        })
+        .ok_or_else(|| {
+            format!("no permission rule covers the native tool `{tool_name}`, so it always asks")
+        })?;
+    input
+        .and_then(|input| policy_operation(declaration, input))
+        .ok_or_else(|| {
+            format!("what the native tool `{tool_name}` was asked to do could not be read")
+        })
+}
+
 async fn agent_decision(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
     plugin_id: &str,
     approval: &HarnessInteraction,
-    input: &serde_json::Value,
+    input: Option<&serde_json::Value>,
 ) -> Option<AgentAnswer> {
-    let tool_name = approval.tool_name.as_deref()?;
-    let declaration = state
-        .plugins
-        .registry()
-        .manifests()
-        .get(plugin_id)?
-        .native_tools
-        .iter()
-        .find(|declaration| declaration.tool_name == tool_name)?
-        .clone();
-    let operation = policy_operation(&declaration, input)?;
-    let agent_id = state
-        .sessions
-        .current_runtime_selection(session_id)
-        .await
-        .ok()?
-        .agent_id
-        .unwrap_or_else(|| "build".to_owned());
+    let tool_name = approval.tool_name.as_deref().unwrap_or("native_tool");
+    let operation = declared_operation(state, plugin_id, approval, input);
+    let unjudged = operation.as_ref().err().cloned();
+    // A call that no rule can judge is only asked about to learn whether anybody answers; what
+    // the policy decides about it is not used.
+    let operation = operation.unwrap_or(ToolPolicyOperation::Mutating);
     let config = state.session_config(session_id).await;
+    let refused = |why: &str| AgentAnswer {
+        approved: false,
+        // None of the refusals made here depends on how the call is written.
+        reason: Some(bcode_agent_profile::refusal_without_asking(
+            why,
+            bcode_agent_profile::UnaskedCall::Unavailable,
+        )),
+    };
+    let Ok(selection) = state.sessions.current_runtime_selection(session_id).await else {
+        // Which agent asks is unknown, so the setting of the default agent decides.
+        return config
+            .refuses_instead_of_asking("build")
+            .then(|| refused(crate::POLICY_UNAVAILABLE));
+    };
+    let agent_id = selection.agent_id.unwrap_or_else(|| "build".to_owned());
     let cwd = state
         .sessions
         .session_summary(session_id)
@@ -318,6 +353,7 @@ async fn agent_decision(
             .ok()
             .map(Box::new),
     };
+    let never_asks = config.refuses_instead_of_asking(&agent_id);
     let response = crate::call_agent_profile::<
         bcode_agent_profile::contract::client::EvaluateToolCallEndpoint,
     >(
@@ -325,8 +361,13 @@ async fn agent_decision(
         bcode_agent_profile::wire::evaluate_tool_call_request(request),
     )
     .await
-    .map(bcode_agent_profile::EvaluateToolCallResponse::from)
-    .ok()?;
+    .map(bcode_agent_profile::EvaluateToolCallResponse::from);
+    let Ok(response) = response else {
+        return never_asks.then(|| refused(crate::POLICY_UNAVAILABLE));
+    };
+    if let Some(why) = unjudged {
+        return response.never_asks.then(|| refused(&why));
+    }
     // A denial that holds only because the policy cannot tell exactly what the command does is
     // the person's call, so permission bypass allows it.
     let read_only = response.uncertain

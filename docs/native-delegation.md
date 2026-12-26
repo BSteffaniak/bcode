@@ -127,6 +127,9 @@ Each child turn is admitted with a permission mode derived from the retained pol
 * `always_ask`: every tool call the tool marks as requiring permission asks the user, even when
   an agent preauthorization or remembered skill decision would allow it. Denials still apply.
 
+A child whose agent has `refuse_instead_of_asking` never asks: what would ask is refused, see
+[agents that nobody attends](permissions.md#agents-that-nobody-attends).
+
 Child permission requests and questions are routed to the parent session's view through the
 existing interaction route, so the user sees them there and can always answer. The daemon
 authorizes the route from the child's retained delegation intent; see

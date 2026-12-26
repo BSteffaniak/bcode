@@ -708,6 +708,7 @@ pub async fn agent_policy_status(state: &ServerState) -> bcode_agent_profile::Po
             using_default: true,
             build_enabled_tools: Vec::new(),
             plan_enabled_tools: Vec::new(),
+            never_asking_agents: Vec::new(),
             diagnostics: vec!["prompt profile provider not loaded".to_string()],
         })
 }

@@ -551,3 +551,250 @@ async fn disabling_one_harness_plugin_preserves_tool_bridging_on_other_harnesses
         drop(state);
     }
 }
+
+/// One native approval, as `plugin_id` reports it.
+fn native_request(
+    session: SessionId,
+    request_id: &str,
+    kind: HarnessInteractionKind,
+    tool: Option<&str>,
+    input: &str,
+) -> HarnessObservation {
+    HarnessObservation {
+        observation_id: format!("obs-{request_id}"),
+        session_id: session.to_string(),
+        generation: 1,
+        native_correlations: Vec::new(),
+        completeness: HarnessCompleteness::Complete,
+        kind: HarnessObservationKind::Interaction {
+            interaction: HarnessInteraction {
+                request_id: request_id.into(),
+                session_id: session.to_string(),
+                generation: 1,
+                kind,
+                prompt: "Allow?".into(),
+                scope: String::new(),
+                choices: Vec::new(),
+                tool_name: tool.map(str::to_owned),
+                input_preview: Some(input.into()),
+            },
+        },
+    }
+}
+
+/// Rules of `build` that allow, ask and deny; `refuse_instead_of_asking` can follow.
+const BUILD_RULES: &str = r#"
+[agent.build.permission]
+command = { "*" = "allow", "curl *" = "ask", "rm *" = "deny" }
+"#;
+
+async fn approvals_fixture() -> (tempfile::TempDir, Arc<ServerState>, SessionId) {
+    let root = tempfile::tempdir().expect("tempdir");
+    let sessions = bcode_session::SessionManager::persistent(root.path()).expect("session manager");
+    let session = sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .expect("create session")
+        .id;
+    let state = bundled_cross_harness_server(sessions, &[]);
+    (root, state, session)
+}
+
+async fn configure_rules(state: &ServerState, session: SessionId, rules: &str) {
+    let config: bcode_config::BcodeConfig = toml::from_str(rules).expect("rules");
+    state.session_configs.lock().await.insert(session, config);
+}
+
+/// The reason of a refusal that stands in for a question.
+fn unasked_reason(decision: &HostApprovalDecision) -> &str {
+    assert!(!decision.approved, "{decision:?}");
+    assert_eq!(decision.decided_by, HostApprovalAuthority::AgentPolicy);
+    let reason = decision.reason.as_deref().expect("a refusal says why");
+    assert!(reason.contains("nobody is there to answer"), "{reason}");
+    reason
+}
+
+#[tokio::test]
+async fn native_requests_that_would_ask_are_refused_when_nobody_attends_the_agent() {
+    use HarnessInteractionKind::{Approval, Question};
+    let (_root, state, session) = approvals_fixture().await;
+    // Codex sends no input that the policy can read; see the test below.
+    for (plugin_id, shell) in [
+        (CLAUDE_PLUGIN_ID, "Bash"),
+        (ANTIGRAVITY_PLUGIN_ID, "run_command"),
+    ] {
+        let field = state.plugins.registry().manifests()[plugin_id]
+            .native_tools
+            .iter()
+            .find(|tool| tool.tool_name == shell)
+            .expect("declared shell tool")
+            .fields[0]
+            .clone();
+        let run = |id: &str, command: &str| {
+            let input = serde_json::json!({ field.as_str(): command }).to_string();
+            native_request(session, id, Approval, Some(shell), &input)
+        };
+        let page = [
+            run("allowed", "ls"),
+            run("denied", "rm x"),
+            run("asks", "curl https://x.test"),
+            run("unjudged", "tail --pid=$(pgrep -o -f x) -f log; $TOOL"),
+            native_request(
+                session,
+                "undeclared",
+                Approval,
+                Some("mcp__other__do"),
+                "{}",
+            ),
+            native_request(session, "unnamed", Approval, None, "{}"),
+            native_request(session, "unreadable", Approval, Some(shell), "touch x"),
+            native_request(session, "question", Question, None, "{}"),
+        ];
+        configure_rules(&state, session, BUILD_RULES).await;
+        let attended = decide_page(&state, session, plugin_id, &page, &[]).await;
+        assert_eq!(
+            attended
+                .iter()
+                .map(|decision| (decision.request_id.as_str(), decision.approved))
+                .collect::<Vec<_>>(),
+            [("allowed", true), ("denied", false)],
+            "{plugin_id}: the user answers everything else"
+        );
+
+        let rules = format!("{BUILD_RULES}refuse_instead_of_asking = true\n");
+        configure_rules(&state, session, &rules).await;
+        let unattended = decide_page(&state, session, plugin_id, &page, &[]).await;
+        assert_eq!(&unattended[..2], &attended, "{plugin_id}");
+        let refused = &unattended[2..];
+        assert_eq!(refused.len(), 5, "{plugin_id}: questions still wait");
+        for (decision, (id, says, next)) in refused.iter().zip([
+            ("asks", "`curl *`", "Another form"),
+            ("unjudged", "known only when it runs", "Another form"),
+            ("undeclared", "`mcp__other__do`", "not available to you"),
+            ("unnamed", "which tool", "not available to you"),
+            ("unreadable", "could not be read", "not available to you"),
+        ]) {
+            assert_eq!(decision.request_id, id, "{plugin_id}");
+            let reason = unasked_reason(decision);
+            assert!(
+                reason.contains(says) && reason.contains(next),
+                "{plugin_id} {id}: {reason}"
+            );
+        }
+    }
+    drop(state);
+}
+
+/// Codex describes what it wants to do as text, so no rule can judge it: not the ones that allow
+/// or deny either.
+#[tokio::test]
+async fn codex_approvals_are_all_asked_or_all_refused() {
+    use HarnessInteractionKind::{Approval, Question};
+    let (_root, state, session) = approvals_fixture().await;
+    let approval = |id: &str, method: &str, params: serde_json::Value, diff: Option<&str>| {
+        let (tool, preview) = bcode_codex_harness_plugin::approval_display(method, &params, diff);
+        native_request(
+            session,
+            id,
+            Approval,
+            Some(&tool),
+            &preview.expect("preview"),
+        )
+    };
+    let run = |id: &str, command: &str| {
+        let params = serde_json::json!({ "command": command, "cwd": "/work" });
+        approval(id, "item/commandExecution/requestApproval", params, None)
+    };
+    let page = [
+        run("allowed", "ls"),
+        run("denied", "rm x"),
+        run("asks", "curl https://x.test"),
+        approval(
+            "patch",
+            "item/fileChange/requestApproval",
+            serde_json::json!({}),
+            Some("src/lib.rs\n+x"),
+        ),
+        native_request(session, "question", Question, None, "{}"),
+    ];
+    configure_rules(&state, session, BUILD_RULES).await;
+    let attended = decide_page(&state, session, CODEX_PLUGIN_ID, &page, &[]).await;
+    assert_eq!(attended, [], "the user answers everything");
+
+    let rules = format!("{BUILD_RULES}refuse_instead_of_asking = true\n");
+    configure_rules(&state, session, &rules).await;
+    let unattended = decide_page(&state, session, CODEX_PLUGIN_ID, &page, &[]).await;
+    assert_eq!(
+        unattended
+            .iter()
+            .map(|decision| decision.request_id.as_str())
+            .collect::<Vec<_>>(),
+        ["allowed", "denied", "asks", "patch"],
+        "questions still wait"
+    );
+    for decision in &unattended {
+        let reason = unasked_reason(decision);
+        assert!(
+            reason.contains("could not be read") && reason.contains("not available to you"),
+            "{reason}"
+        );
+    }
+    drop(state);
+}
+
+#[tokio::test]
+async fn a_session_on_plan_follows_the_setting_of_build() {
+    let (_root, state, session) = approvals_fixture().await;
+    state
+        .sessions
+        .append_agent_changed(session, "plan".to_owned())
+        .await
+        .expect("switch to plan");
+    let page = [native_request(
+        session,
+        "fetch",
+        HarnessInteractionKind::Approval,
+        Some("WebFetch"),
+        r#"{"url":"https://x.test/"}"#,
+    )];
+    let refusing = format!("{BUILD_RULES}refuse_instead_of_asking = true\n");
+    let attended_plan =
+        format!("{refusing}[agent.plan.permission]\nrefuse_instead_of_asking = false\n");
+    for (rules, refused) in [
+        (BUILD_RULES, false),
+        (refusing.as_str(), true),
+        (attended_plan.as_str(), false),
+    ] {
+        configure_rules(&state, session, rules).await;
+        let decisions = decide_page(&state, session, CLAUDE_PLUGIN_ID, &page, &[]).await;
+        assert_eq!(decisions.len(), usize::from(refused), "{rules}");
+        for decision in &decisions {
+            assert!(unasked_reason(decision).contains("plan agent asks"));
+        }
+    }
+    drop(state);
+}
+
+#[tokio::test]
+async fn an_approval_is_refused_when_the_agent_of_the_session_cannot_be_read() {
+    let (_root, state, _) = approvals_fixture().await;
+    let unknown = SessionId::new();
+    let page = [native_request(
+        unknown,
+        "run",
+        HarnessInteractionKind::Approval,
+        Some("Bash"),
+        r#"{"command":"ls"}"#,
+    )];
+    configure_rules(&state, unknown, BUILD_RULES).await;
+    let attended = decide_page(&state, unknown, CLAUDE_PLUGIN_ID, &page, &[]).await;
+    assert_eq!(attended, [], "the user answers");
+
+    let rules = format!("{BUILD_RULES}refuse_instead_of_asking = true\n");
+    configure_rules(&state, unknown, &rules).await;
+    let unattended = decide_page(&state, unknown, CLAUDE_PLUGIN_ID, &page, &[]).await;
+    assert_eq!(unattended.len(), 1);
+    let reason = unasked_reason(&unattended[0]);
+    assert!(reason.contains(crate::POLICY_UNAVAILABLE), "{reason}");
+    drop(state);
+}

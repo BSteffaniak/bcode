@@ -308,7 +308,9 @@ person launching the run chooses them, and only for that run:
   ask for that tool. Denials, uncertain shell analyses, skill prompts, read-only or disabled turn
   tool policies and every structural check still apply, and the run is never put in permission
   bypass. A pre-approval covers every call of the tool: a pre-approved `shell.run` runs any command
-  your rules do not deny. See [Turn pre-approvals](permissions.md#turn-pre-approvals).
+  your rules do not deny. See [Turn pre-approvals](permissions.md#turn-pre-approvals). An agent with
+  `refuse_instead_of_asking` never waits: what it was not pre-approved for is refused
+  ([agents that nobody attends](permissions.md#agents-that-nobody-attends)).
 * **Compatibility.** The field is additive. Runs recorded before it have none, and a build that
   does not know it ignores it, so its agents ask as before.
 #### Which model agent steps use

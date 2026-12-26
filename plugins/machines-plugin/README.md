@@ -214,11 +214,13 @@ agent = { model = "sonnet" }
 
 **Permissions.** An agent that may not do something without asking waits until you open the session.
 Nothing is approved because nobody is there. The machine has the permissions of your `bcode.toml`, so
-allow what is fine on such a machine in a file that only machines get:
+allow what is fine on such a machine in a file that only machines get, and have the rest refused
+instead of asked:
 
 ```toml
 # ~/machines/unattended.toml, named by `config` in a profile
 [agent.build.permission]
+refuse_instead_of_asking = true
 external_directory = "allow"
 command = { "*" = "allow", "git push *--force" = "deny", "git push *--force *" = "deny", "git push -f*" = "deny", "git push * -f*" = "deny" }
 write = { "**" = "allow" }
@@ -226,8 +228,17 @@ edit = { "**" = "allow" }
 ```
 
 This holds for Bcode's own agent and for the tools of a harness that Bcode knows; see
-[permissions](../../docs/permissions.md). A shell command that Bcode cannot analyze still asks. A
-harness also follows its own settings on the machine, and asks nothing that they allow.
+[permissions](../../docs/permissions.md). `refuse_instead_of_asking` allows nothing. It refuses at
+once what would ask, such as a shell command that Bcode cannot analyze, and tells the agent why, so
+it can write the command differently. The `plan` agent follows this setting of `build`. Questions of
+the agent still wait for you. A harness also follows its own settings on the machine, and asks nothing
+that they allow.
+
+Two harnesses have limits here:
+
+* **Codex:** the rules cannot read what it asks to approve, so all of that is refused, even what a rule
+  allows.
+* **Codex and Antigravity:** the agent learns the reason of a refusal only with its next message.
 
 ## Computers you already have
 

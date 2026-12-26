@@ -589,6 +589,13 @@ fn empty_toml_table() -> toml::Value {
 }
 
 impl BcodeConfig {
+    /// Whether this configuration says that nobody answers for `agent_id`, so what would ask is
+    /// refused; see [`bcode_agent_policy_models::refuses_instead_of_asking`].
+    #[must_use]
+    pub fn refuses_instead_of_asking(&self, agent_id: &str) -> bool {
+        bcode_agent_policy_models::refuses_instead_of_asking(&self.agent, agent_id)
+    }
+
     /// Resolve the active model profile to a concrete provider/model selection.
     ///
     /// Environment variables override the configuration; even a credential such as
@@ -11410,6 +11417,7 @@ disabled = ["example.d"]
 
 [agent.build.permission]
 external_directory = "ask"
+refuse_instead_of_asking = true
 command = { "cargo *" = "allow", "git push *" = "deny" }
 read = { "**" = "allow" }
 write = { "target/**" = "allow" }
@@ -11448,6 +11456,17 @@ edit = { "src/**" = "ask" }
             build.permission.external_directory,
             bcode_agent_policy_models::Action::Ask
         );
+        assert_eq!(build.permission.refuse_instead_of_asking, Some(true));
+        assert!(config.refuses_instead_of_asking("build"));
+        assert!(config.refuses_instead_of_asking("plan"));
+        let mut attended_plan = config.clone();
+        attended_plan
+            .agent
+            .entry("plan".to_owned())
+            .or_default()
+            .permission
+            .refuse_instead_of_asking = Some(false);
+        assert!(!attended_plan.refuses_instead_of_asking("plan"));
         assert_eq!(
             build.permission.command.get("cargo *").copied(),
             Some(bcode_agent_policy_models::Action::Allow)

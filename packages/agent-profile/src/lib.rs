@@ -421,6 +421,44 @@ pub struct EvaluateToolCallResponse {
     pub resources: Vec<String>,
     /// Choices that approve an asked operation and remember it as rules of this policy.
     pub remember_options: Vec<bcode_session_models::PermissionRememberOption>,
+    /// The agent's permissions say that nobody is there to answer (`refuse_instead_of_asking`).
+    /// `decision` is then never `ask` and `uncertain` is never set, and a caller with a reason of
+    /// its own to ask refuses the call instead (see [`refusal_without_asking`]).
+    pub never_asks: bool,
+    /// The denial stands in for a question that a rule or default asks for certain, and only
+    /// `never_asks` made it a denial. Not set for a denial that holds through uncertainty.
+    pub would_ask: bool,
+}
+
+/// What a refusal without a question means for the agent's next step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaskedCall {
+    /// The question was about these arguments, so others may be allowed.
+    ThisForm,
+    /// The question does not depend on how the call is written.
+    Unavailable,
+}
+
+/// The refusal the agent sees when its permissions say that nobody is there to answer. `why` says
+/// which rule asks or what could not be judged, and `call` whether another form can help.
+///
+/// It keeps the `permission denied` prefix that result classifiers know.
+#[must_use]
+pub fn refusal_without_asking(why: &str, call: UnaskedCall) -> String {
+    let next = match call {
+        UnaskedCall::ThisForm => {
+            "Another form of this command or call may be allowed; use one instead of waiting for \
+             an approval"
+        }
+        UnaskedCall::Unavailable => {
+            "This call is not available to you in any form; go on without it instead of waiting for \
+             an approval"
+        }
+    };
+    format!(
+        "permission denied without asking, because nobody is there to answer: {}. {next}",
+        why.trim().trim_end_matches('.')
+    )
 }
 
 impl EvaluateToolCallResponse {
@@ -481,6 +519,8 @@ mod tests {
             uncertain,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            never_asks: false,
+            would_ask: false,
         };
         assert_eq!(response(Deny, false).interactive_decision(false), Deny);
         assert_eq!(response(Deny, true).interactive_decision(false), Ask);

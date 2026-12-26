@@ -106,6 +106,7 @@ bcode_bundled_plugins = { workspace = true, features = [
     "static-bundled-web-search-plugin",
 ] }
 bcode_client = { workspace = true }
+bcode_codex_harness_plugin = { workspace = true }
 bcode_compressed_session_search_plugin = { workspace = true }
 bcode_default_agents_plugin = { workspace = true }
 bcode_eval = { workspace = true }

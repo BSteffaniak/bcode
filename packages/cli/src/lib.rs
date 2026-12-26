@@ -2418,6 +2418,12 @@ fn write_permission_preview(
             preview.analysis_valid,
             preview.subjects.len()
         )?;
+        if preview.never_asks {
+            writeln!(
+                output,
+                "This agent refuses instead of asking (refuse_instead_of_asking): what would ask is denied."
+            )?;
+        }
         writeln!(
             output,
             "Not full authorization: resource, tool, skill, and runtime permissions are not granted."
@@ -2447,11 +2453,7 @@ async fn handle_permission_command(command: PermissionCommand) -> Result<(), Cli
                 write_permission_status(
                     &mut std::io::stdout().lock(),
                     &mut std::io::stderr().lock(),
-                    &status.source,
-                    status.using_default,
-                    &status.build_enabled_tools,
-                    &status.plan_enabled_tools,
-                    &status.diagnostics,
+                    &status,
                 )?;
             }
         }
@@ -19028,18 +19030,29 @@ fn write_cancellation_result(
 fn write_permission_status<W: std::io::Write, E: std::io::Write>(
     output: &mut W,
     diagnostics: &mut E,
-    source: &str,
-    using_default: bool,
-    build_tools: &[String],
-    plan_tools: &[String],
-    messages: &[String],
+    status: &bcode_agent_profile::PolicyStatusResponse,
 ) -> Result<(), CliError> {
-    writeln!(output, "source: {source}")?;
-    writeln!(output, "using default policy: {using_default}")?;
-    writeln!(output, "build enabled tools: {}", build_tools.join(", "))?;
-    writeln!(output, "plan enabled tools: {}", plan_tools.join(", "))?;
+    writeln!(output, "source: {}", status.source)?;
+    writeln!(output, "using default policy: {}", status.using_default)?;
+    writeln!(
+        output,
+        "build enabled tools: {}",
+        status.build_enabled_tools.join(", ")
+    )?;
+    writeln!(
+        output,
+        "plan enabled tools: {}",
+        status.plan_enabled_tools.join(", ")
+    )?;
+    if !status.never_asking_agents.is_empty() {
+        writeln!(
+            output,
+            "agents that refuse instead of asking: {}",
+            status.never_asking_agents.join(", ")
+        )?;
+    }
     output.flush()?;
-    for message in messages {
+    for message in &status.diagnostics {
         writeln!(diagnostics, "{message}")?;
     }
     diagnostics.flush()?;
@@ -26612,13 +26625,19 @@ mod permission_cli_tests {
             matches: Vec::new(),
             subjects: Vec::new(),
             analysis_valid: true,
+            never_asks: true,
         };
         let mut output = Vec::new();
         super::write_permission_preview(&mut output, &preview, false).unwrap();
         assert!(
-            String::from_utf8(output)
+            String::from_utf8(output.clone())
                 .unwrap()
                 .contains("Not full authorization")
+        );
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("refuses instead of asking")
         );
         let mut output = Vec::new();
         super::write_permission_preview(&mut output, &preview, true).unwrap();
@@ -28128,21 +28147,18 @@ mod json_stream_output_tests {
 
     #[test]
     fn permission_status_separates_diagnostics_and_propagates_stream_errors() {
-        let build = vec!["filesystem.read".to_owned(), "shell.run".to_owned()];
-        let messages = vec!["policy degraded".to_owned()];
+        let status = bcode_agent_profile::PolicyStatusResponse {
+            source: "fallback".to_owned(),
+            using_default: true,
+            build_enabled_tools: vec!["filesystem.read".to_owned(), "shell.run".to_owned()],
+            plan_enabled_tools: Vec::new(),
+            never_asking_agents: vec!["ci".to_owned()],
+            diagnostics: vec!["policy degraded".to_owned()],
+        };
         let mut output = Output::default();
         let mut diagnostics = Output::default();
-        super::write_permission_status(
-            &mut output,
-            &mut diagnostics,
-            "fallback",
-            true,
-            &build,
-            &[],
-            &messages,
-        )
-        .unwrap();
-        assert_eq!(output.bytes, b"source: fallback\nusing default policy: true\nbuild enabled tools: filesystem.read, shell.run\nplan enabled tools: \n");
+        super::write_permission_status(&mut output, &mut diagnostics, &status).unwrap();
+        assert_eq!(output.bytes, b"source: fallback\nusing default policy: true\nbuild enabled tools: filesystem.read, shell.run\nplan enabled tools: \nagents that refuse instead of asking: ci\n");
         assert_eq!(diagnostics.bytes, b"policy degraded\n");
         assert_eq!((output.flushes, diagnostics.flushes), (1, 1));
         for fail_stderr in [false, true] {
@@ -28157,7 +28173,7 @@ mod json_stream_output_tests {
                 failed.fail_write = fail_write;
                 failed.fail_flush = !fail_write;
                 assert!(
-                    matches!(super::write_permission_status(&mut output, &mut diagnostics, "fallback", true, &build, &[], &messages), Err(CliError::Signal(error)) if error.kind() == std::io::ErrorKind::BrokenPipe)
+                    matches!(super::write_permission_status(&mut output, &mut diagnostics, &status), Err(CliError::Signal(error)) if error.kind() == std::io::ErrorKind::BrokenPipe)
                 );
             }
         }

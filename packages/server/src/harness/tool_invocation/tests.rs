@@ -428,6 +428,45 @@ async fn unregistered_client_and_invocation_parentage_cannot_issue_grants() {
 }
 
 #[tokio::test]
+async fn an_agent_nobody_attends_is_told_why_a_bridged_call_that_would_ask_is_refused() {
+    let (_root, state, caller, call) = fixture().await;
+    let session = call.session_id.expect("session").into();
+    let bridge = ManagedToolBridge::issue(
+        Arc::clone(&state),
+        caller,
+        call,
+        TurnExecutionOptions::default(),
+        Arc::new(TurnCancelState::default()),
+    )
+    .await
+    .unwrap()
+    .1;
+    let mut config = state.session_config(session).await;
+    config
+        .agent
+        .entry(bridge.grant.agent_id.clone())
+        .or_default()
+        .permission
+        .refuse_instead_of_asking = Some(true);
+    state.session_configs.lock().await.insert(session, config);
+    let outcome = InvocationRunner {
+        state: Arc::clone(&state),
+        grant: Arc::clone(&bridge.grant),
+    }
+    .invoke(pinned(&bridge.grant))
+    .await
+    .unwrap();
+    assert!(
+        matches!(&outcome, ManagedToolOutcome::Failed { message }
+            if message.contains("nobody is there to answer")),
+        "{outcome:?}"
+    );
+    assert!(state.pending_permissions.lock().await.is_empty());
+    drop(bridge);
+    drop(state);
+}
+
+#[tokio::test]
 async fn ordinary_approval_denial_never_claims_or_dispatches() {
     let (_root, state, caller, call) = fixture().await;
     let bridge = bridge(Arc::clone(&state), caller, call).await;

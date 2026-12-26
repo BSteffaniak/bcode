@@ -21,6 +21,11 @@ pub enum Action {
     Ask,
 }
 
+/// Built-in implementation-capable agent, whose rules an unknown agent follows.
+pub const BUILD_AGENT: &str = "build";
+/// Built-in read-only planning agent.
+pub const PLAN_AGENT: &str = "plan";
+
 /// Agent mode/profile configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "agent")]
@@ -55,6 +60,8 @@ pub struct AgentConfig {
 /// * `web` — patterns matched against URL arguments for web/network tools.
 /// * `external_directory` — single action governing file read and write paths resolving
 ///   outside the session working directory. It does not check shell commands.
+/// * `refuse_instead_of_asking` — whether what would ask is refused at once, for an agent that
+///   nobody attends.
 ///
 /// The keys of `read`, `write`, `edit` and `web` are globs in which `*` also matches `/`.
 /// Invalid globs are ignored, and of several matching rules the most specific wins. A path
@@ -113,6 +120,32 @@ pub struct PermissionConfig {
     /// `ask` prompts even for a single path that a path rule denies.
     #[serde(default = "default_external_directory_action")]
     pub external_directory: Action,
+    /// Set this for an agent that nobody attends: whatever would ask for a permission is refused
+    /// at once, and the agent is told why. This only makes the policy stricter: it allows nothing,
+    /// and rules that allow or deny keep their effect. Questions the agent asks the user are not
+    /// permissions and still wait. Unset means `false`, but for the `plan` agent it means what the
+    /// `build` agent has; see [`refuses_instead_of_asking`].
+    // Left out of the serialized form when unset, so existing policy identities do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuse_instead_of_asking: Option<bool>,
+}
+
+/// Whether what would ask is refused for `agent_id`, as `agents` configure
+/// [`PermissionConfig::refuse_instead_of_asking`].
+///
+/// The agent's own setting decides. Without one, `plan` follows `build`, because the same session
+/// switches between the two, and so does an agent that has no section, as its rules do.
+#[must_use]
+pub fn refuses_instead_of_asking(agents: &BTreeMap<String, AgentConfig>, agent_id: &str) -> bool {
+    let setting = |id: &str| {
+        agents
+            .get(id)
+            .and_then(|agent| agent.permission.refuse_instead_of_asking)
+    };
+    let follows_build = agent_id == PLAN_AGENT || !agents.contains_key(agent_id);
+    setting(agent_id)
+        .or_else(|| setting(BUILD_AGENT).filter(|_| follows_build))
+        .unwrap_or_default()
 }
 
 /// Ordered command policy.
@@ -180,6 +213,7 @@ impl Default for PermissionConfig {
             edit: BTreeMap::new(),
             web: BTreeMap::new(),
             external_directory: default_external_directory_action(),
+            refuse_instead_of_asking: None,
         }
     }
 }

@@ -17,6 +17,8 @@ mod terminal_auth;
 pub mod tool_bridge;
 pub mod transport;
 
+pub use display::approval_display;
+
 use auth::CodexAuth;
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessAuthStep, HarnessCandidatesRequest, HarnessCandidatesResponse,

@@ -3857,6 +3857,7 @@ dependencies = [
  "bcode_bedrock_provider_plugin",
  "bcode_bundled_plugins",
  "bcode_client",
+ "bcode_codex_harness_plugin",
  "bcode_command",
  "bcode_compressed_session_search_plugin",
  "bcode_config",

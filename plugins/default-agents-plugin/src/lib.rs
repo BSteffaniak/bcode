@@ -428,18 +428,19 @@ fn apply_tool_selection_for_evaluation(
     }
 }
 
-fn evaluate_tool_request(
-    request: &EvaluateToolCallRequest,
-) -> Result<EvaluateToolCallResponse, String> {
-    let cwd =
-        request.cwd.as_deref().map(PathBuf::from).ok_or_else(|| {
-            "tool policy requires an explicit session working directory".to_string()
-        })?;
+fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse {
     let (config, tools_config) = policy_and_tools_from_effective_toml(
         request.effective_config_toml.as_deref().map(String::as_str),
     )
     .unwrap_or_else(|| (load_config().0, load_tools_config()));
     let mut agent = agent_config(&config, &request.agent_id);
+    let never_asks = agent.permission.refuse_instead_of_asking == Some(true);
+    let Some(cwd) = request.cwd.as_deref().map(PathBuf::from) else {
+        return unevaluated(
+            "tool policy requires an explicit session working directory",
+            never_asks,
+        );
+    };
     apply_tool_selection_for_evaluation(&mut agent, &tools_config, &request.tool_name);
     if let Some(profile) = &request.client_profile {
         apply_profile_preauthorization(&mut agent, profile, &request.tool_name);
@@ -457,12 +458,15 @@ fn evaluate_tool_request(
         );
     }
     if let Some(pinned) = &request.policy_profile {
-        let current = policy_profile_identity(
+        let current = match policy_profile_identity(
             &request.agent_id,
             request.effective_config_toml.as_deref().map(String::as_str),
-        )?;
+        ) {
+            Ok(current) => current,
+            Err(error) => return unevaluated(&error, never_asks),
+        };
         if current != *pinned {
-            return Ok(EvaluateToolCallResponse {
+            return EvaluateToolCallResponse {
                 decision: AgentDecision::Deny,
                 reason: Some(
                     "the pinned authorization profile is no longer available exactly".to_string(),
@@ -471,10 +475,12 @@ fn evaluate_tool_request(
                 uncertain: false,
                 resources: Vec::new(),
                 remember_options: Vec::new(),
-            });
+                never_asks,
+                would_ask: false,
+            };
         }
     }
-    Ok(evaluate_profile_tool_call(&agent, request, &cwd))
+    evaluate_profile_tool_call(&agent, request, &cwd)
 }
 
 /// Bundled tools whose calls this policy decides by a rule category, and the category.
@@ -537,7 +543,10 @@ fn tool_approval_preview(
                 .is_none_or(|allowed| allowed.contains(tool))
         })
         .filter_map(|tool| {
-            let (likelihood, reason) = tool_approval_likelihood(&agent, &tool)?;
+            let (likelihood, mut reason) = tool_approval_likelihood(&agent, &tool)?;
+            if agent.permission.refuse_instead_of_asking == Some(true) {
+                reason.push_str("; this agent refuses instead of asking");
+            }
             Some(bcode_agent_profile::ToolApprovalPreview {
                 tool,
                 likelihood,
@@ -687,11 +696,8 @@ fn preview_command_request(
         cwd: Some(request.cwd.clone()),
         effective_config_toml: None,
     };
-    let preview = bcode_agent_policy::preview_tool_call(
-        &agent_config(&config, &request.agent_id),
-        &evaluation,
-        &cwd,
-    );
+    let agent = agent_config(&config, &request.agent_id);
+    let preview = bcode_agent_policy::preview_tool_call(&agent, &evaluation, &cwd);
     Ok(bcode_agent_profile::PreviewCommandResponse {
         agent_id: request.agent_id.clone(),
         scope: "declarative_command_policy".to_owned(),
@@ -701,18 +707,33 @@ fn preview_command_request(
         matches: preview.matches,
         subjects,
         analysis_valid,
+        never_asks: agent.permission.refuse_instead_of_asking == Some(true),
     })
 }
 
-fn evaluate_tool(request: &EvaluateToolCallRequest) -> EvaluateToolCallResponse {
-    evaluate_tool_request(request).unwrap_or_else(|error| EvaluateToolCallResponse {
-        decision: AgentDecision::Ask,
-        reason: Some(error),
+/// The answer to a call the policy could not be applied to: a person decides, or nobody does.
+fn unevaluated(problem: &str, never_asks: bool) -> EvaluateToolCallResponse {
+    EvaluateToolCallResponse {
+        decision: if never_asks {
+            AgentDecision::Deny
+        } else {
+            AgentDecision::Ask
+        },
+        reason: Some(if never_asks {
+            bcode_agent_profile::refusal_without_asking(
+                problem,
+                bcode_agent_profile::UnaskedCall::Unavailable,
+            )
+        } else {
+            problem.to_owned()
+        }),
         shell: None,
         uncertain: false,
         resources: Vec::new(),
         remember_options: Vec::new(),
-    })
+        never_asks,
+        would_ask: false,
+    }
 }
 
 fn policy_profile_identity(
@@ -759,6 +780,12 @@ fn policy_status() -> PolicyStatusResponse {
         source: source.label,
         build_enabled_tools: active_tools_for(&build),
         plan_enabled_tools: active_tools_for(&plan),
+        never_asking_agents: config
+            .agent
+            .keys()
+            .filter(|id| bcode_agent_policy::refuses_instead_of_asking(&config.agent, id))
+            .cloned()
+            .collect(),
         diagnostics: source.diagnostics,
     }
 }
@@ -1039,6 +1066,33 @@ command_policy = { version = 1, layers = [ { command_patterns = { "git /push/i" 
     }
 
     #[test]
+    fn preview_shows_what_an_agent_nobody_attends_is_refused() {
+        let mut request = request("curl x");
+        request.effective_config_toml =
+            "[agent.build.permission]\ncommand = { \"curl *\" = \"ask\" }\n".to_owned();
+        let attended = preview_command_request(&request).unwrap();
+        assert_eq!(
+            (attended.decision, attended.never_asks),
+            (AgentDecision::Ask, false)
+        );
+        request
+            .effective_config_toml
+            .push_str("refuse_instead_of_asking = true\n");
+        let unattended = preview_command_request(&request).unwrap();
+        assert_eq!(
+            (unattended.decision, unattended.never_asks),
+            (AgentDecision::Deny, true)
+        );
+        // `plan` has built-in rules of its own and follows this setting of `build`.
+        request.agent_id = PLAN_AGENT.to_owned();
+        assert!(preview_command_request(&request).unwrap().never_asks);
+        request
+            .effective_config_toml
+            .push_str("[agent.plan.permission]\nrefuse_instead_of_asking = false\n");
+        assert!(!preview_command_request(&request).unwrap().never_asks);
+    }
+
+    #[test]
     fn preview_static_allow_is_only_declarative() {
         let response = preview_command_request(&request("printf ok")).unwrap();
         assert_eq!(response.decision, AgentDecision::Allow);
@@ -1109,15 +1163,11 @@ read = { "**" = "deny" }
             effective_config_toml: Some(Box::new(config.to_string())),
         };
         assert_eq!(
-            evaluate_tool_request(&request(allow_toml))
-                .expect("allow evaluation")
-                .decision,
+            evaluate_tool(&request(allow_toml)).decision,
             AgentDecision::Allow
         );
         assert_eq!(
-            evaluate_tool_request(&request(deny_toml))
-                .expect("deny evaluation")
-                .decision,
+            evaluate_tool(&request(deny_toml)).decision,
             AgentDecision::Deny
         );
     }
@@ -1141,7 +1191,7 @@ read = { "**" = "deny" }
             "[agent.build.permission]\ncommand = { \"*\" = \"deny\" }\n",
         )
         .expect("changed config");
-        let evaluation = evaluate_tool_request(&EvaluateToolCallRequest {
+        let evaluation = evaluate_tool(&EvaluateToolCallRequest {
             client_profile: None,
             claimed: false,
             session_id: SessionId::new(),
@@ -1157,8 +1207,7 @@ read = { "**" = "deny" }
             policy_profile: Some(pinned),
             cwd: Some(root.to_string_lossy().into_owned()),
             effective_config_toml: None,
-        })
-        .expect("evaluation");
+        });
         assert_eq!(evaluation.decision, AgentDecision::Deny);
         assert!(evaluation.reason.expect("reason").contains("pinned"));
         match previous_config {
@@ -1435,9 +1484,7 @@ command = { "python3 *" = "allow" }
             ..request
         };
         assert_eq!(
-            evaluate_tool_request(&plan_request)
-                .expect("plan evaluation")
-                .decision,
+            evaluate_tool(&plan_request).decision,
             AgentDecision::Deny,
             "the plan agent never runs a claimed mutating tool"
         );
@@ -1448,9 +1495,7 @@ command = { "python3 *" = "allow" }
             ..plan_request
         };
         assert_eq!(
-            evaluate_tool_request(&plan_read)
-                .expect("plan evaluation")
-                .decision,
+            evaluate_tool(&plan_read).decision,
             AgentDecision::Allow,
             "a claimed read-only tool runs under the plan agent"
         );
@@ -1865,7 +1910,7 @@ tools = { "filesystem.read" = true }
         let assistant = "bcode.code-review.assistant";
         assert!(defaults.profile_preauthorizations[assistant].contains(&DELEGATE_TOOL.to_owned()));
         let decide = |profile: Option<&str>, tool: &str, config: &str| {
-            evaluate_tool_request(&EvaluateToolCallRequest {
+            evaluate_tool(&EvaluateToolCallRequest {
                 client_profile: profile.map(str::to_owned),
                 claimed: false,
                 session_id: SessionId::new(),
@@ -1878,7 +1923,6 @@ tools = { "filesystem.read" = true }
                 cwd: Some("/tmp/project".into()),
                 effective_config_toml: Some(Box::new(config.to_owned())),
             })
-            .unwrap()
             .decision
         };
         assert_eq!(
@@ -1979,9 +2023,7 @@ read = { "**" = "ask" }
         };
 
         assert_eq!(
-            evaluate_tool_request(&request)
-                .expect("evaluation succeeds")
-                .decision,
+            evaluate_tool(&request).decision,
             AgentDecision::Allow,
             "runtime permissions state must override declarative rules on the effective-config path"
         );

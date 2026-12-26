@@ -96,6 +96,53 @@ after the rules change, even if they would now allow or deny it: it was put to y
 it. The next request follows the new rules. This is the same for Bcode's own sessions and for
 managed external sessions.
 
+### Agents that nobody attends
+
+An agent on a machine, in a workflow or in CI has nobody who answers its questions. Say so, and
+whatever would ask is refused at once instead of waiting:
+
+```toml
+[agent.build.permission]
+refuse_instead_of_asking = true
+command = { "*" = "allow", "git push *--force" = "deny", "git push *--force *" = "deny", "git push -f*" = "deny", "git push * -f*" = "deny" }
+```
+
+This makes the policy **stricter, never looser**. It allows nothing: rules that allow or deny keep
+their effect, and only `ask` changes, to a refusal. To let such an agent do more, allow more.
+
+* **What is refused.** Everything that would wait for a permission: a rule or default that says
+  `ask`, a shell command that [cannot be judged](#shell-command-analysis) for certain, an active
+  skill that asks, an `always_ask` turn, a native tool that no rule covers or whose input cannot be
+  read, and a call that the policy could not be evaluated for.
+* **What the agent is told.** Which rule asks or what could not be judged. When the question was about
+  a command, path or address, it also learns that another form may be allowed. When no other form can
+  help, as for a tool that asks as a whole, it is told to go on without the call.
+* **Where it holds.** For Bcode's own agent, for what the native agents of the harnesses ask to
+  approve, for the Bcode tools that those use, and for delegated agents. Two harnesses have
+  [limits](#limits-of-codex-and-antigravity).
+* **Which agent.** It belongs to the agent whose rules it stands with, and a delegated session follows
+  the setting of its own agent. `plan` follows `build` unless `[agent.plan.permission]` sets it to
+  `true` or `false`, because a session switches between the two. An agent without a section of its own
+  follows `build` too. Any other agent needs the setting in its own section.
+* **What still waits.** Questions that an agent asks the user are not permissions and wait as
+  before. So do requests that were already waiting when you changed the setting.
+* **What a person already decided** stays decided: [turn pre-approvals](#turn-pre-approvals) answer
+  the questions they would have answered, and permission bypass asks nothing, so nothing is refused.
+
+`bcode permission check` decides with the setting and says so, and `bcode permission status` lists the
+agents that it holds for.
+
+#### Limits of Codex and Antigravity
+
+* **Codex: everything it asks to approve is refused.** Codex describes its approvals as text that the
+  rules cannot read. Without the setting they all wait for you, also where a rule allows or denies the
+  command. With it they are all refused, **even what a rule allows**. What Codex does without asking,
+  by its own settings, and the Bcode tools it uses are not affected.
+* **Codex and Antigravity: the reason comes later.** Their protocols carry no reason with a refusal.
+  The agent sees at once only that the call was refused, and the reason at the start of the next
+  message it gets. In a run without further messages it never sees it. Claude Code gets the reason
+  with the refusal.
+
 ## Categories
 
 * `command` — legacy Pi/OpenCode-style text globs matched against each shell command subject.
@@ -222,7 +269,7 @@ For anything broader or lasting, use rules: `bcode permission add`, `approve --r
 ## Actions
 
 * `allow` — run the tool immediately. No prompt.
-* `ask` — prompt the user for approval (the permission modal in the TUI, or the daemon's pending-permission queue over IPC).
+* `ask` — prompt the user for approval (the permission modal in the TUI, or the daemon's pending-permission queue over IPC). Refused for an [agent that nobody attends](#agents-that-nobody-attends).
 * `deny` — refuse without prompting.
 
 ## Rule resolution

@@ -77,7 +77,8 @@ impl AgentPermissionPolicy {
         self
     }
 
-    /// Attach a callback used only when core policy returns [`AgentDecision::Ask`].
+    /// Attach a callback used only when core policy returns [`AgentDecision::Ask`]. It is never
+    /// called for an agent whose permissions set `refuse_instead_of_asking`.
     #[must_use]
     pub fn on_ask<F>(mut self, callback: F) -> Self
     where
@@ -209,6 +210,7 @@ pub fn allow_all_agent_policy() -> AgentPermissionPolicy {
             edit: BTreeMap::from([("*".to_string(), Action::Allow)]),
             web: BTreeMap::from([("*".to_string(), Action::Allow)]),
             external_directory: Action::Allow,
+            refuse_instead_of_asking: None,
         },
         ..AgentConfig::default()
     };

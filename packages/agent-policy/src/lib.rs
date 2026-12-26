@@ -8,14 +8,15 @@ mod compiled_commands;
 mod environment;
 mod execution_views;
 mod legacy_symbolic;
+mod refusal;
 mod shell_subject;
 mod word_patterns;
 
 use compiled_commands::CompiledCommandLayer;
 
 pub use bcode_agent_policy_models::{
-    Action, AgentConfig, AgentPermissionConfig, CommandPolicy, CommandPolicyLayer,
-    PermissionConfig, default_external_directory_action,
+    Action, AgentConfig, AgentPermissionConfig, BUILD_AGENT, CommandPolicy, CommandPolicyLayer,
+    PLAN_AGENT, PermissionConfig, default_external_directory_action, refuses_instead_of_asking,
 };
 
 use bcode_agent_profile::{
@@ -27,11 +28,6 @@ use std::path::{Path, PathBuf};
 
 /// Version of shell matching semantics included in pinned policy identities.
 pub const SHELL_POLICY_SEMANTICS_VERSION: u32 = 6;
-
-/// Built-in build agent ID.
-pub const BUILD_AGENT: &str = "build";
-/// Built-in plan agent ID.
-pub const PLAN_AGENT: &str = "plan";
 
 /// Compiled command permission rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +49,8 @@ pub struct PolicyEvaluation {
     /// The shell command or redirection target that decided a shell evaluation, or the path
     /// for which a path rule asked or denied.
     pub command_part: Option<String>,
+    /// Whether the question is about the tool itself, so no other arguments avoid it.
+    pub asks_for_tool: bool,
     /// Secret-safe command rule locators collected during evaluation.
     pub matches: Vec<bcode_agent_profile::PreviewCommandMatch>,
 }
@@ -132,9 +130,12 @@ pub fn default_config() -> AgentPermissionConfig {
 }
 
 /// Return an agent config from a loaded config, falling back to build/default config.
+///
+/// Its [`PermissionConfig::refuse_instead_of_asking`] is what [`refuses_instead_of_asking`]
+/// resolves for the agent: set when it holds, and unset otherwise.
 #[must_use]
 pub fn agent_config(config: &AgentPermissionConfig, agent_id: &str) -> AgentConfig {
-    config
+    let mut agent = config
         .agent
         .get(agent_id)
         .or_else(|| config.agent.get(BUILD_AGENT))
@@ -144,7 +145,10 @@ pub fn agent_config(config: &AgentPermissionConfig, agent_id: &str) -> AgentConf
                 .agent
                 .remove(BUILD_AGENT)
                 .unwrap_or_default()
-        })
+        });
+    agent.permission.refuse_instead_of_asking =
+        refuses_instead_of_asking(&config.agent, agent_id).then_some(true);
+    agent
 }
 
 /// Return the tool IDs that [`AgentConfig::tools`] explicitly enables.
@@ -173,8 +177,26 @@ pub fn active_tools_for(config: &AgentConfig) -> Vec<String> {
 /// proposes remembering the approval as `web` rules: for exactly those URLs or, when each has
 /// a `scheme://host[:port]` origin without user information, for every URL that starts with
 /// one of those origins followed by `/`.
+///
+/// When [`PermissionConfig::refuse_instead_of_asking`] is set, what would ask is denied, and what
+/// would only be denied through uncertainty is denied for certain. Nothing else changes.
 #[must_use]
 pub fn evaluate_tool_call(
+    config: &AgentConfig,
+    request: &EvaluateToolCallRequest,
+    cwd: &Path,
+) -> PolicyEvaluation {
+    let result = evaluate_attended(config, request, cwd);
+    if config.permission.refuse_instead_of_asking == Some(true) {
+        refusal::instead_of_asking(request, result)
+    } else {
+        result
+    }
+}
+
+/// The evaluation for an agent whose questions somebody answers. The parts of a compound use it
+/// too, so a question about one part never hides a denial of another.
+fn evaluate_attended(
     config: &AgentConfig,
     request: &EvaluateToolCallRequest,
     cwd: &Path,
@@ -296,12 +318,14 @@ fn evaluate_operation(
         for operation in operations {
             let mut child = request.clone();
             child.operation = operation.clone();
-            let result = evaluate_tool_call(config, &child, cwd);
+            let result = evaluate_attended(config, &child, cwd);
             if result.response.decision == AgentDecision::Deny {
                 return result;
             }
             if result.response.decision == AgentDecision::Ask {
+                let asks_for_tool = outcome.asks_for_tool || result.asks_for_tool;
                 outcome = result;
+                outcome.asks_for_tool = asks_for_tool;
             }
         }
         // A remembered choice for one child must never authorize the entire compound.
@@ -429,7 +453,7 @@ fn evaluate_process(
         url: Some(url.clone()),
     }));
     process.operation = ToolPolicyOperation::Compound { operations };
-    evaluate_tool_call(config, &process, cwd)
+    evaluate_attended(config, &process, cwd)
 }
 
 fn evaluate_after_path(
@@ -457,8 +481,15 @@ fn evaluate_after_path(
         ToolPolicyOperation::Read { .. } => {
             evaluate_filesystem_path(config, request, &config.permission.read)
         }
-        ToolPolicyOperation::ReadOnly => evaluate_read_only(config, request),
-        ToolPolicyOperation::Mutating => evaluate_mutating_fallback(config, request),
+        ToolPolicyOperation::ReadOnly | ToolPolicyOperation::Mutating => {
+            let mut result = if matches!(request.operation, ToolPolicyOperation::ReadOnly) {
+                evaluate_read_only(config, request)
+            } else {
+                evaluate_mutating_fallback(config, request)
+            };
+            result.asks_for_tool = result.response.decision == AgentDecision::Ask;
+            result
+        }
     }
 }
 
@@ -1286,9 +1317,12 @@ const fn shell_evaluation(
             uncertain: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            never_asks: false,
+            would_ask: false,
         },
         matched_rule,
         command_part,
+        asks_for_tool: false,
         matches: Vec::new(),
     }
 }
@@ -1307,9 +1341,12 @@ fn evaluation(
             uncertain: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            never_asks: false,
+            would_ask: false,
         },
         matched_rule,
         command_part,
+        asks_for_tool: false,
         matches: Vec::new(),
     }
 }

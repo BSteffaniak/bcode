@@ -287,6 +287,14 @@ interface agent-profile {
         @default resources: list<string>,
         /// Choices that approve an asked operation and remember it as rules of this policy.
         @default remember_options: list<permission-remember-option>,
+        /// The agent's permissions say that nobody is there to answer
+        /// (`refuse_instead_of_asking`). `decision` is then never `ask` and `uncertain` is never
+        /// set, and a caller with a reason of its own to ask refuses the call instead.
+        @default never_asks: bool,
+        /// The denial stands in for a question that a rule or default of this policy asks for
+        /// certain, and only `never_asks` made it a denial. Not set for a denial that holds
+        /// through uncertainty.
+        @default would_ask: bool,
     }
 
     /// Asks for a read-only declarative command-policy preview; never executes or grants
@@ -364,6 +372,9 @@ interface agent-profile {
         subjects: list<preview-command-subject>,
         /// False for unsupported or malformed shell syntax; the result fails closed.
         analysis_valid: bool,
+        /// The agent's permissions say that nobody is there to answer
+        /// (`refuse_instead_of_asking`): what would ask is denied.
+        @default never_asks: bool,
     }
 
     /// Asks which tools an agent will likely ask a person about under the current policy.
@@ -415,6 +426,9 @@ interface agent-profile {
         @default build_enabled_tools: list<string>,
         /// Enabled tools for the planning/read-only agent after policy composition.
         @default plan_enabled_tools: list<string>,
+        /// Configured agents whose permissions refuse instead of asking
+        /// (`refuse_instead_of_asking`).
+        @default never_asking_agents: list<string>,
         /// Non-fatal degradation diagnostics surfaced by the policy provider.
         @default diagnostics: list<string>,
     }
