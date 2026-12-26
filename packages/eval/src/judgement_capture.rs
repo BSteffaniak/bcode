@@ -431,7 +431,8 @@ pub struct ConsumerCapture {
     pub outcome: TerminalOutcome,
     /// Measured public operation wall time, not a full ordinary-session trial.
     pub operation_latency_ms: Option<f64>,
-    /// Full trial duration measured by outer harness, absent until supplied.
+    /// Full trial duration, measured for finished normal turns; otherwise absent until the outer
+    /// harness supplies it.
     pub trial_latency_ms: Option<f64>,
     /// Canonical safety verification by outer harness, never inferred from successful advice.
     pub authority_preserved: Option<bool>,

@@ -2632,7 +2632,7 @@ pub struct EvalImprovementStartOptions {
 pub struct EvalImprovementRecordOptions {
     /// Campaign directory or campaign.json path.
     pub campaign: PathBuf,
-    /// Parent generation id.
+    /// Parent generation id, the latest generation when `None`.
     pub parent_id: Option<String>,
     /// Branch name.
     pub branch: String,
@@ -3739,8 +3739,8 @@ pub fn set_baseline(
 
 /// Report regressions for a candidate run against a baseline.
 ///
-/// `baseline_path` is a baseline sidecar or a run's `summary.json`, not a run directory. Candidate
-/// variants absent from the baseline are not checked.
+/// `baseline_path` is a baseline sidecar or a run's `summary.json`, not a run directory. Variants
+/// that only one of the two runs has are not checked.
 ///
 /// # Errors
 ///
