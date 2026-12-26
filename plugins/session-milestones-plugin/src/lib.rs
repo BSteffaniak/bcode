@@ -38,6 +38,10 @@ impl Plugin for SessionMilestonesPlugin {
 }
 
 impl activation::point::Behavior for SessionMilestonesPlugin {
+    /// Contributes the `/milestones` command.
+    ///
+    /// # Errors
+    /// Fails when the command contribution cannot be encoded.
     fn contributions(
         &self,
         _cx: &Call,
@@ -49,6 +53,10 @@ impl activation::point::Behavior for SessionMilestonesPlugin {
 /// The `/milestones` command: reads, or explicitly generates, through the host's milestone
 /// service.
 impl bcode_command::contract::v1::Commands for SessionMilestonesPlugin {
+    /// Not supported by this plugin; the command is contributed at activation.
+    ///
+    /// # Errors
+    /// Always fails with `unsupported_operation`.
     fn list(&self, _cx: &Call) -> impl Future<Output = author::Result<CommandList>> + Send {
         std::future::ready(Err(author::Error::service(
             "unsupported_operation",
@@ -56,6 +64,11 @@ impl bcode_command::contract::v1::Commands for SessionMilestonesPlugin {
         )))
     }
 
+    /// Forwards the command to the host and appends the host's reply as plain text.
+    ///
+    /// # Errors
+    /// Fails for another command ID, a missing session, arguments other than nothing, `list`
+    /// or `generate`, an unavailable or cancelled host operation, or an invalid host response.
     fn invoke(
         &self,
         cx: &Call,
@@ -67,6 +80,10 @@ impl bcode_command::contract::v1::Commands for SessionMilestonesPlugin {
 
 /// Settled-turn observation: asks the host to evaluate eligible turns.
 impl observer_contract::v1::SettledTurnObserver for SessionMilestonesPlugin {
+    /// Answers with a host evaluation request, or no action for an ineligible turn.
+    ///
+    /// # Errors
+    /// Fails with `observer_unavailable` when the call is already cancelled.
     fn observe(
         &self,
         cx: &Call,
@@ -85,6 +102,10 @@ impl observer_contract::v1::SettledTurnObserver for SessionMilestonesPlugin {
         })
     }
 
+    /// Not supported by this plugin.
+    ///
+    /// # Errors
+    /// Always fails with `unsupported_operation`.
     fn review(
         &self,
         _cx: &Call,
@@ -99,6 +120,10 @@ impl observer_contract::v1::SettledTurnObserver for SessionMilestonesPlugin {
 
 /// The milestone policy: pure queries over their requests.
 impl policy_contract::v1::SessionMilestonesPolicy for SessionMilestonesPlugin {
+    /// Applies [`policy::decide`] to the request.
+    ///
+    /// # Errors
+    /// Never fails; ineligibility is reported in the decision.
     fn decide(
         &self,
         _cx: &Call,
@@ -110,6 +135,10 @@ impl policy_contract::v1::SessionMilestonesPolicy for SessionMilestonesPlugin {
         )))
     }
 
+    /// Applies [`policy::prompt`] to the request.
+    ///
+    /// # Errors
+    /// Fails with `invalid_context` when [`policy::prompt`] does.
     fn prompt(
         &self,
         _cx: &Call,
@@ -122,6 +151,10 @@ impl policy_contract::v1::SessionMilestonesPolicy for SessionMilestonesPlugin {
         )
     }
 
+    /// Applies [`policy::validate`] to the generated text.
+    ///
+    /// # Errors
+    /// Fails with `invalid_output` when [`policy::validate`] rejects the text.
     fn validate(
         &self,
         _cx: &Call,

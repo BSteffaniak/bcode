@@ -65,7 +65,8 @@ pub enum Generated {
 /// Build request-only system and user prompts; context is JSON-encoded untrusted evidence.
 ///
 /// # Errors
-/// Returns an error when the bounded source has not been admitted by the host.
+/// Returns an error when the context text is longer than four bytes per token of
+/// `max_input_tokens`, or when the evidence cannot be encoded as JSON.
 pub fn prompt(context: &Context, max_input_tokens: u32) -> Result<(String, String), String> {
     // A UTF-8 byte bound is a conservative admission guard, not terminal geometry.
     // The host must still apply centralized token accounting to the complete request.
