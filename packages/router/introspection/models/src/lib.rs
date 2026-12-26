@@ -130,7 +130,8 @@ pub struct CatalogModel {
 /// Generic model metadata fields.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelMetadataFields {
-    /// Context window size in tokens.
+    /// Context window size in tokens. Some providers report 0 for a size they do
+    /// not know.
     pub context_window: MetadataField<u32>,
     pub max_output_tokens: MetadataField<u32>,
     /// Price in US dollars per million input tokens.
@@ -301,9 +302,9 @@ pub struct ResourceSelector {
     #[serde(default)]
     pub configured_models: Vec<ModelId>,
     /// Attributes that must all match. When matching against request controls,
-    /// the server compares `reasoning_effort` with the request's value, and
+    /// the server compares `reasoning_effort` with the selected value, and
     /// accepts `latency_class` or `service_tier` if either the model's latency
-    /// class or the request's service tier matches.
+    /// class or the selected service tier matches.
     #[serde(default)]
     pub attributes: BTreeMap<String, String>,
     /// The candidate must have all of these.
@@ -316,7 +317,8 @@ pub struct ResourceSelector {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DynamicPolicyEffect {
     /// Removes matching models from routing. The server also downgrades
-    /// expensive request controls if the selected model matches.
+    /// expensive request controls if a remaining model matches with them, but not
+    /// a reasoning effort that the client asked for.
     Exclude {
         selector: ResourceSelector,
         reason: String,
@@ -330,7 +332,8 @@ pub enum DynamicPolicyEffect {
     },
     /// Removes matching models that have the attribute `key` set to `value`.
     /// The server also downgrades a matching `latency_class` or
-    /// `reasoning_effort` request control.
+    /// `reasoning_effort` request control, but not an effort that the client
+    /// asked for.
     DisableAttribute {
         selector: ResourceSelector,
         key: String,
