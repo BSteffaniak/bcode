@@ -247,7 +247,8 @@ impl ClientToolProvider {
     ///
     /// # Errors
     ///
-    /// Returns the transport error that ended the connection.
+    /// Returns the error that ended serving: the connection closing, or a failure to deliver
+    /// an answer, including the daemon rejecting it.
     pub async fn serve<H>(&mut self, mut handler: H) -> Result<(), ClientError>
     where
         H: FnMut(ClientToolInvocation) -> ClientToolFuture + Send,
@@ -320,6 +321,10 @@ impl ClientToolProvider {
     ///
     /// Must be called from a Tokio runtime: the reader runs as a task until the connection
     /// closes or every handle is dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn into_concurrent(self) -> (ClientToolHandle, ClientToolRequests) {
         let ClientConnection {

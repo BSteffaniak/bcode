@@ -34,7 +34,8 @@ impl BcodeClient {
     }
 
     /// Who runs `session_id`, from its published marker. A marker whose owner process is gone
-    /// (it crashed before giving the session up) is no owner.
+    /// (it crashed before giving the session up) is no owner; this is only checked on Unix.
+    /// A missing or damaged marker also reads as no owner.
     #[must_use]
     pub fn session_owner(&self, session_id: SessionId) -> SessionOwner {
         match bcode_session_feed::read_marker(&self.sessions_root(), session_id) {

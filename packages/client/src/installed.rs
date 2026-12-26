@@ -119,6 +119,8 @@ impl BcodeClient {
     /// * [`InstalledBcodeError::InvalidOverride`] when `BCODE_BIN` is set to something that is
     ///   not an executable file.
     /// * [`InstalledBcodeError::NotInstalled`] when no executable is found.
+    /// * [`InstalledBcodeError::ProtocolMismatch`] when the executable speaks another IPC
+    ///   protocol version than this app.
     /// * [`InstalledBcodeError::NotRunning`] when no daemon is running and `start` is
     ///   [`InstalledDaemonStart::Never`].
     /// * [`InstalledBcodeError::StartFailed`] when the start command fails.

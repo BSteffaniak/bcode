@@ -194,7 +194,8 @@ impl ManagedSessionAuthFlow {
 
     /// Inspect readiness without beginning, refreshing or resuming native login.
     /// # Errors
-    /// Returns existing host auth admission/inspection failures. Use a fresh flow after restart.
+    /// Returns existing host auth admission/inspection failures, and rejects a flow that already
+    /// holds a login handle. Use a fresh flow after restart.
     pub async fn readiness(&mut self) -> Result<ManagedAuthStatus, ClientError> {
         if self.handle.is_some() {
             return Err(invalid());

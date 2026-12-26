@@ -557,7 +557,8 @@ impl ManagedSessionCommandHandle {
 
     /// Deliver only an exact retained submission for this session. Never automatically retries.
     /// # Errors
-    /// Rejects foreign input before effects, then uses existing native delivery admission.
+    /// Rejects foreign input before effects and refuses a detached command channel, then uses
+    /// existing native delivery admission.
     pub async fn submit_managed_composer_request(
         &self,
         retained: ExternalHarnessRequest,

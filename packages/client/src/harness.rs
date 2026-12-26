@@ -918,7 +918,8 @@ impl BcodeClient {
         Ok(text)
     }
 
-    /// Shared composer command for explicit native responses and bounded offline history.
+    /// Run one `/native` composer command (status, send, steer, respond or bounded offline
+    /// history) and return the text to show.
     /// # Errors
     /// Returns invalid command, capability, generation, canonical-history, and transport failures.
     pub async fn managed_session_command(

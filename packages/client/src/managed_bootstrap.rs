@@ -258,8 +258,8 @@ impl ManagedSessionClient {
     /// Start an exact selected managed session through canonical host admission only.
     /// No legacy Open, provider fallback or local native invocation is attempted on failure.
     /// # Errors
-    /// Returns unsupported while selected-launch persistence is unpublished; also rejects
-    /// invalid requests, unavailable readiness and uncorrelated responses.
+    /// Rejects invalid requests, daemon refusal (including unsupported selections), native
+    /// start failures and uncorrelated responses.
     pub async fn start_selected_session(
         &self,
         request: managed::ManagedSelectedStartRequest,
@@ -622,8 +622,8 @@ fn validate_route(interface: &str, operation: &str, payload: &[u8]) -> Result<()
 }
 
 /// Decode and validate one managed-session request frame before it leaves the client. Only the
-/// call, execution catalog, registration, history and recovery operations travel this route;
-/// authentication requires the dedicated sensitive connection.
+/// call, execution catalog, candidate, selected-start, registration, history and recovery
+/// operations travel this route; authentication requires the dedicated sensitive connection.
 fn validate_managed_request(operation: &str, frame: &[u8]) -> Result<(), ()> {
     use bcode_plugin_sdk::managed_session::{contract, decode_request_frame as decode};
     if let Some(operation) = CallOperation::from_operation(operation) {

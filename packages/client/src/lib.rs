@@ -473,26 +473,36 @@ pub enum ClientError {
     Codec(#[from] CodecError),
     #[error("daemon start error: {0}")]
     DaemonStart(#[from] DaemonStartError),
+    /// A failure reported with a stable code, normally by the daemon.
     #[error("server returned error {code}: {message}")]
     Server { code: String, message: String },
+    /// One attempt to connect and complete the handshake exceeded its limit.
     #[error("daemon connection and handshake timed out after {timeout:?}")]
     ConnectTimeout { timeout: Duration },
+    /// The daemon did not become available within the startup limit.
     #[error("daemon startup timed out after {timeout:?}")]
     DaemonStartupTimeout { timeout: Duration },
+    /// A request or wait exceeded its limit. A submitted request may still take effect.
     #[error("client request timed out after {timeout:?}")]
     RequestTimeout { timeout: Duration },
+    /// The daemon, or the executable selected for it, failed a compatibility or identity check.
     #[error("incompatible daemon: {message}")]
     IncompatibleDaemon { message: String },
+    /// A request or reply broke a client or protocol rule, or the client could not be
+    /// configured; the text says which.
     #[error("client protocol error: {0}")]
     Protocol(String),
+    /// The daemon's worktree creation operation failed.
     #[error("worktree creation failed ({code}): {message}")]
     WorktreeCreate {
         code: String,
         message: String,
+        /// The worktree left behind when creation failed after making it.
         created_path: Option<std::path::PathBuf>,
     },
     #[error("unexpected response payload")]
     UnexpectedResponse,
+    /// Not currently returned by this client.
     #[error("unexpected IPC envelope kind")]
     UnexpectedEnvelope,
     /// The daemon stopped (it said so). Nothing was lost: it starts again for real work.
@@ -1949,10 +1959,12 @@ pub struct AttachedSessionHistory {
     /// Bounded current lifecycle records for submissions referenced by this window.
     pub submissions: Vec<bcode_session_models::SubmissionRecord>,
     pub session: SessionSummary,
+    /// Events replayed by the attach: the window it asked for, not necessarily all history.
     pub history: Vec<SessionEvent>,
     pub input_history: Vec<SessionInputHistoryEntry>,
     pub usage_summary: bcode_session_models::SessionUsageSummary,
     pub import_warnings: Vec<SessionImportWarning>,
+    /// Persisted composer draft of the session, if any.
     pub draft: Option<String>,
     pub runtime_selection: bcode_session_models::SessionRuntimeSelection,
     /// Projection-window metadata when the attach used a semantic projection request.
@@ -2652,7 +2664,8 @@ impl SessionCatalogWatcher {
     /// replacement daemon, the change reports `changed: None`.
     ///
     /// # Errors
-    /// Returns a transport error if the subscription closes.
+    /// Returns an error when a lost daemon connection cannot be replaced, or an event cannot
+    /// be decoded.
     pub async fn next_change(&mut self) -> Result<SessionCatalogChange, ClientError> {
         loop {
             let event = self.connection.recv_event().await?;
@@ -2684,7 +2697,8 @@ impl SessionCatalogWatcher {
     /// Wait for invalidation without fetching or accumulating catalog rows.
     ///
     /// # Errors
-    /// Returns a transport error if the subscription closes.
+    /// Returns an error when a lost daemon connection cannot be replaced, or an event cannot
+    /// be decoded.
     pub async fn next_revision(&mut self) -> Result<u64, ClientError> {
         loop {
             if let Event::SessionCatalogUpdated { revision, .. } =
@@ -2759,6 +2773,8 @@ impl SessionWatcher {
     }
 
     /// Observe the terminal outcome of one exact turn, including bounded initial history.
+    ///
+    /// Initial history already removed with [`Self::take_initial`] is not searched.
     ///
     /// Callers should subscribe before submitting new work. Missing historical outcomes are
     /// not inferred from session idleness. Timeout does not cancel or resubmit the turn.
@@ -2854,7 +2870,8 @@ impl SessionWatcher {
     ///
     /// # Errors
     ///
-    /// Returns an error when the daemon connection closes or the event cannot be decoded.
+    /// Returns an error when a lost daemon connection cannot be replaced, or an event cannot
+    /// be decoded.
     pub async fn next_event(&mut self) -> Result<SessionWatchEvent, ClientError> {
         loop {
             match self.connection.recv_event().await? {
@@ -2904,7 +2921,8 @@ impl RuntimeWorkWatcher {
     ///
     /// # Errors
     ///
-    /// Returns an error when the daemon connection closes or the event cannot be decoded.
+    /// Returns an error when a lost daemon connection cannot be replaced, or an event cannot
+    /// be decoded.
     pub async fn next_event(&mut self) -> Result<SessionEvent, ClientError> {
         loop {
             match self.connection.recv_event().await? {
@@ -3028,7 +3046,8 @@ impl BcodeClient {
     ///
     /// # Errors
     /// Rejects non-absolute/nonexistent working directories, a different process authentication
-    /// state/configuration scope, and unverifiable configuration or authentication selections.
+    /// state/configuration scope, an unverifiable daemon executable, and unverifiable
+    /// configuration or authentication selections.
     /// Select `BCODE_STATE_DIR` and `XDG_CONFIG_HOME` before launching this consumer process.
     /// Construction does not admit session work.
     pub fn for_daemon(
@@ -3345,10 +3364,12 @@ impl BcodeClient {
 
     /// Ensure a compatible local daemon is available when auto-start is enabled.
     ///
+    /// Does nothing, successfully, for a client that requires an already-running daemon or is
+    /// bound to an explicit daemon target or state location.
+    ///
     /// # Errors
     ///
-    /// Returns an error when daemon acquisition fails or this client is configured
-    /// to require an already-running daemon.
+    /// Returns an error when daemon acquisition fails or exceeds the startup limit.
     pub async fn ensure_daemon_available(&self) -> Result<(), ClientError> {
         if self.explicit_daemon_target.is_some()
             || self.daemon_availability == DaemonAvailability::RequireRunning
@@ -4097,7 +4118,8 @@ impl BcodeClient {
     ///
     /// # Errors
     ///
-    /// Returns an error when the daemon cannot be reached or the operation is unavailable.
+    /// Returns an error when `timeout_ms` is outside `1..=30000`, the daemon cannot be reached,
+    /// or the operation is unavailable.
     pub async fn wait_session_bulk_migration(
         &self,
         operation_id: String,
@@ -4277,7 +4299,8 @@ impl BcodeClient {
         }
     }
 
-    /// List Git worktrees for the current repository.
+    /// List Git worktrees for the repository at `request.cwd`, or at the caller's working
+    /// directory when unset.
     ///
     /// # Errors
     ///
@@ -5605,7 +5628,7 @@ impl BcodeClient {
         Ok(())
     }
 
-    /// Apply/read account routing bound to this session's effective configuration.
+    /// Read account routing bound to this session's effective configuration.
     /// # Errors
     /// Fails on transport, invalid scope/account, or unavailable durable state.
     pub async fn account_routing(
@@ -5621,7 +5644,8 @@ impl BcodeClient {
         }
     }
 
-    /// Apply/read account routing bound to this session's effective configuration.
+    /// Set or reset account routing for this session's selected model preset, in the scope
+    /// `request` names, and return the resulting routing.
     /// # Errors
     /// Fails on transport, invalid scope/account, or unavailable durable state.
     pub async fn set_account_routing(
@@ -5641,7 +5665,8 @@ impl BcodeClient {
         }
     }
 
-    /// Apply/read account routing bound to this session's effective configuration.
+    /// Pause or resume an account throughout this session's effective configuration, and
+    /// return the resulting routing.
     /// # Errors
     /// Fails on transport, invalid scope/account, or unavailable durable state.
     pub async fn set_account_pause(
@@ -5661,7 +5686,8 @@ impl BcodeClient {
         }
     }
 
-    /// Apply/read account routing bound to this session's effective configuration.
+    /// Set or clear an account's display label under this session's effective configuration,
+    /// and return the resulting routing. Credential and profile identity are not renamed.
     /// # Errors
     /// Fails on transport, invalid scope/account, or unavailable durable state.
     pub async fn rename_account(
@@ -6204,13 +6230,13 @@ impl BcodeClient {
     }
 
     /// Evaluate named questions with a non-conversational model. A named auth profile must be
-    /// owned by the provider; an empty name explicitly selects its declared environment keys.
+    /// owned by the provider and never falls back to ambient keys; an empty name explicitly
+    /// selects its declared environment keys.
     /// This does not create a session or select a chat turn model.
     ///
     /// # Errors
-    /// Returns a client error if the daemon is unavailable or rejects the invocation.
-    /// An empty `auth_profile` explicitly selects provider-declared daemon environment keys;
-    /// a named profile never falls back to ambient keys.
+    /// Returns a client error if the request is invalid or oversized, or the daemon is
+    /// unavailable or rejects the invocation.
     pub async fn judge(
         &self,
         provider_plugin_id: String,
@@ -6864,6 +6890,7 @@ impl BcodeClient {
     ///
     /// `category` must be one of `command`, `read`, `write`, `edit`, or `web`.
     /// `action` must be one of `allow`, `ask`, or `deny`.
+    /// Returns the path of the file the rule was written to.
     ///
     /// # Errors
     ///
@@ -7214,8 +7241,10 @@ impl BcodeClient {
     ///
     /// # Errors
     ///
-    /// Returns an error when the daemon cannot be reached, rejects the handshake, or reports a
-    /// different build fingerprint.
+    /// Returns an error when the daemon cannot be reached or started, does not answer in time,
+    /// rejects the handshake, or fails an identity or compatibility check such as reporting a
+    /// different build fingerprint, and when this client's configuration or authentication
+    /// could not be resolved.
     pub async fn connect(&self, client_name: &str) -> Result<ClientConnection, ClientError> {
         use tracing::Instrument as _;
 
@@ -7290,6 +7319,10 @@ impl BcodeClient {
     ///
     /// Dropping the returned receiver stops only this client observer. The server-owned migration
     /// continues independently.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn observe_session_open(&self, session_id: SessionId) -> SessionOpenProgressObserver {
         let client = self.clone();
@@ -8253,7 +8286,8 @@ impl ClientConnection {
     /// Receive without implicit reconnection, allowing the caller to expose continuity loss.
     ///
     /// # Errors
-    /// Returns transport or decoding errors. Keep the future alive until completion;
+    /// Returns transport or decoding errors, and [`ClientError::DaemonStopped`] when the daemon
+    /// announces that it stopped. Keep the future alive until completion;
     /// cancelling a partial envelope read requires discarding this connection.
     pub async fn recv_event_without_reconnect(&mut self) -> Result<Event, ClientError> {
         loop {
