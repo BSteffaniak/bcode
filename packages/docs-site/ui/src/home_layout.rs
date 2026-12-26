@@ -1,4 +1,4 @@
-//! Styling helpers for the bcode docs site.
+//! Styling helpers and page layouts for the bcode docs site.
 
 use hyperchad::actions::ActionType;
 use hyperchad::actions::logic::if_responsive;
@@ -381,6 +381,10 @@ fn docs_layout(ctx: &ShellContext<'_>) -> Containers {
 }
 
 /// Bcode docs shell used for every page.
+///
+/// The paths `/` and `/home` get a centered layout without a sidebar. Every
+/// other path gets the docs layout, with the section sidebar and the page title
+/// if there is one.
 #[allow(clippy::needless_pass_by_value)]
 #[must_use]
 pub fn shell(ctx: ShellContext<'_>) -> Containers {
