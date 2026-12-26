@@ -38,7 +38,11 @@ See `examples/config.toml` and `examples/hyprland.conf`; `vox shortcuts hyprland
 
 Stopping `serve` with Ctrl-C or a signal leaves its socket behind, and the next `serve` fails until you remove it. After confirming no service is running, delete `$XDG_RUNTIME_DIR/vox/control-v1.sock`.
 
-If `serve` cannot initialize the model, audio or delivery, it keeps running and `vox status` reports `failed`. Fix the configuration, then restart it, removing the socket as above.
+If `serve` cannot initialize the model, audio or delivery, it keeps running and `vox status` reports `failed`. Fix the configuration, then restart it, removing the socket as above. Local recognition also fails to initialize when `vocabulary` is set, as in `examples/config.toml`, and the model does not support it; remove that setting for such a model.
+
+While the model is loading, `vox status` reports `idle` but `vox start` and `vox toggle` fail with `another Vox operation is active`; try again once it has loaded. `vox cancel` during loading leaves the service unable to record until you restart it the same way.
+
+Recording stops and is transcribed automatically after `max_recording_seconds` (default 120, at most 600). `vox transcribe` rejects longer files.
 
 A Vulkan build still uses the CPU unless the config sets `compute = "vulkan"` (or `"auto"`). Cloud recognition requires `backend = "cloud"`, `cloud_url` (the API base, such as `https://host/v1`), `cloud_model`, and an API key in the environment variable named by `cloud_key_env` (default `VOX_API_KEY`).
 
@@ -46,7 +50,7 @@ A Vulkan build still uses the CPU unless the config sets `compute = "vulkan"` (o
 
 Typing targets whichever field is focused when recognition finishes. It never silently switches to clipboard delivery. Wayland support requires a compositor exposing virtual-keyboard-v1; GNOME/KDE coverage must not be assumed. X11 typing can only produce characters that have an unmodified key in the current keymap, so text containing capitals or shifted punctuation such as `?` is normally rejected without typing anything. Clipboard mode is an explicit alternative that changes clipboard contents and pastes with Ctrl+V; clipboard managers may retain them. It needs the `clipboard` Cargo feature, which `linux-desktop` does not include (build with `--features linux-desktop,clipboard`), plus `delivery = "clipboard"`, a Wayland session, and a compositor exposing ext-data-control-v1.
 
-No focus restoration or automatic Enter/submit. External typing defaults to single-line text. Bracketed paste is not a global desktop API: Bcode and cooperating terminal hosts should use semantic insertion instead. A failed delivery may have partially typed text and is never automatically replayed.
+No focus restoration or automatic Enter/submit. External typing defaults to single-line text; with `multiline = true` it rejects text containing line breaks instead of typing them. Bracketed paste is not a global desktop API: Bcode and cooperating terminal hosts should use semantic insertion instead. A failed delivery may have partially typed text and is never automatically replayed.
 
 ## Privacy and lifetime
 
