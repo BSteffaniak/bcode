@@ -29,7 +29,12 @@ pub use bpdl::filesystem_paths::{
 };
 
 impl SearchPathsOutput {
-    /// An empty, explicitly non-successful search outcome.
+    /// An outcome without results, for a search that ends with only a `state` and `reason`.
+    ///
+    /// It has no entries and counts no visited entries. `state` is not checked, so the
+    /// caller must pass a non-complete state for the outcome not to read as success.
+    /// `effective_scope` is always [`SearchPathsScope::Tracked`], whatever scope was
+    /// requested.
     #[must_use]
     pub fn terminal(state: SearchPathsState, reason: &str) -> Self {
         Self {
