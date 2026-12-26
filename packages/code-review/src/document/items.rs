@@ -529,6 +529,12 @@ pub enum AnchorPlacement {
     Line,
     /// After the gap that hides its anchor line.
     HiddenContext,
+    /// The file changed since the anchor was made and the anchor's lines are being looked for;
+    /// shown at the file level meanwhile.
+    Following,
+    /// Where the anchor's lines are is not known, since content could not be read; shown at the
+    /// file level. The anchor is not outdated by that.
+    Unknown,
     /// The anchor no longer exists; shown at the file (or review) level, never moved to another
     /// line.
     Outdated(OutdatedReason),
@@ -549,15 +555,33 @@ pub enum OutdatedReason {
     FileMissing,
     /// The anchored line no longer exists.
     LineMissing,
-    /// The anchored line exists but is no longer the same kind of line (for example a removed
-    /// line that is no longer removed).
+    /// The anchored lines changed, were removed, or are no longer the same kind of line (for
+    /// example a removed line that is no longer removed).
     LineChanged,
-    /// The anchor was made at a different head commit than the one under review, so its line
-    /// numbers may refer to other content (anchors that recorded no blob).
+    /// The anchored lines may be at more than one place (repeated lines), or the file is too
+    /// large to compare. No place is guessed.
+    PlaceUnclear,
+    /// The anchor was made at a different head commit than the one under review and what it
+    /// was made on is not available, so its line numbers may refer to other content.
     RevisionChanged,
-    /// The anchored file side's content changed since the anchor was made (its blob differs),
-    /// so its line numbers may refer to other content.
+    /// The file's content changed since the anchor was made and the content it was made on is
+    /// not available, so its line numbers may refer to other content.
     ContentChanged,
+}
+
+/// Where an annotation was made, for one that is shown elsewhere or has no place any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalPlace {
+    /// The file's path then.
+    pub path: String,
+    /// Whether the annotation is shown in a file of another path now.
+    pub renamed: bool,
+    /// Line range then on the anchor side, for line anchors.
+    pub lines: Option<(ReviewLineSide, u32, u32)>,
+    /// The commented lines as they were; empty when they are not known.
+    pub text: Vec<bcode_code_review_models::ReviewOriginalLine>,
+    /// Commented lines left out of `text`.
+    pub omitted: u32,
 }
 
 /// A draft or imported thread.
@@ -577,8 +601,11 @@ pub struct ThreadItem {
     pub kind: ReviewThreadKind,
     /// Thread severity.
     pub severity: ReviewThreadSeverity,
-    /// Anchored line range on the anchor side, for line anchors.
+    /// Line range on the anchor side, for line anchors: where the lines are now, or the
+    /// original ones when they have no place.
     pub lines: Option<(ReviewLineSide, u32, u32)>,
+    /// The original place, when this one moved from it or is outdated.
+    pub original: Option<std::sync::Arc<OriginalPlace>>,
 }
 
 /// An AI exchange, or AI suggestions without one.
@@ -592,8 +619,11 @@ pub struct AgentThreadItem {
     pub placement: AnchorPlacement,
     /// Suggestions shown with this exchange.
     pub suggestion_ids: Vec<String>,
-    /// Anchored line range on the anchor side, for line anchors.
+    /// Line range on the anchor side, for line anchors: where the lines are now, or the
+    /// original ones when they have no place.
     pub lines: Option<(ReviewLineSide, u32, u32)>,
+    /// The original place, when this one moved from it or is outdated.
+    pub original: Option<std::sync::Arc<OriginalPlace>>,
 }
 
 /// The inline composer.

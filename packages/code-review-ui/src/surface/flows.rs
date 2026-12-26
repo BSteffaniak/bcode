@@ -11,7 +11,7 @@ use super::super::publish::{
 use super::ReviewSurface;
 use crate::action::Action;
 use crate::context::UiContext;
-use bcode_code_review::document::ItemKey;
+use bcode_code_review::document::{AnchorPlace, ItemKey};
 use bcode_code_review::publish_plan::PublishThread;
 use bcode_code_review_models::{
     ResolvedReviewStack, ResolvedSource, ReviewFileSummary, ReviewPullRequestTarget,
@@ -56,11 +56,8 @@ impl ReviewSurface {
         if self.review.is_none() || targets.is_empty() {
             return;
         }
-        if self.notes.pending() > 0 {
-            self.set_status(
-                "comments are still saving; try again in a moment",
-                StatusSeverity::Warning,
-            );
+        if let Some(blocker) = self.publish_blocker() {
+            self.set_status(blocker, StatusSeverity::Warning);
             return;
         }
         let (flow, outcome) = PublishFlow::for_preset(
@@ -81,11 +78,8 @@ impl ReviewSurface {
         if self.review.is_none() {
             return;
         }
-        if self.notes.pending() > 0 {
-            self.set_status(
-                "comments are still saving; try again in a moment",
-                StatusSeverity::Warning,
-            );
+        if let Some(blocker) = self.publish_blocker() {
+            self.set_status(blocker, StatusSeverity::Warning);
             return;
         }
         let flow = PublishFlow::new(
@@ -130,7 +124,7 @@ impl ReviewSurface {
                     readiness
                         .open
                         .0
-                        .push(super::annotate::location_label(&first.anchor));
+                        .push(self.thread_place(&thread.thread_id, &first.anchor));
                 }
                 readiness.open.1 += 1;
             }
@@ -138,8 +132,42 @@ impl ReviewSurface {
         readiness
     }
 
-    /// Persisted draft threads, oldest comment first.
+    /// Why nothing can be published right now, when that is so.
+    fn publish_blocker(&mut self) -> Option<&'static str> {
+        if self.notes.pending() > 0 {
+            return Some("comments are still saving; try again in a moment");
+        }
+        // Published now, a comment would go to the lines it was made on in an older version.
+        let places = self.review.as_ref()?.doc.places();
+        let open: Vec<_> = self
+            .notes
+            .drafts()
+            .iter()
+            .filter(|draft| draft.resolved_at_ms.is_none())
+            .filter_map(|draft| {
+                places.get(&ItemKey::Thread {
+                    thread_id: draft.thread_id.clone(),
+                })
+            })
+            .collect();
+        if open.iter().any(|place| place.unknown) {
+            if let Some(review) = self.review.as_mut() {
+                review.doc.retry_follow();
+            }
+            self.follows_changed();
+            return Some("could not read where some comments are now; trying again");
+        }
+        open.iter()
+            .any(|place| place.following)
+            .then_some("still finding where comments are now; try again in a moment")
+    }
+
+    /// Persisted draft threads, oldest comment first, with where their code is now.
     fn publish_threads(&self) -> Vec<PublishThread> {
+        let mut places = self
+            .review
+            .as_ref()
+            .map_or_default(|review| review.doc.places());
         let mut order = Vec::new();
         let mut seen = BTreeSet::new();
         for draft in self.notes.drafts() {
@@ -148,7 +176,11 @@ impl ReviewSurface {
             {
                 continue;
             }
+            let key = ItemKey::Thread {
+                thread_id: draft.thread_id.clone(),
+            };
             order.push(PublishThread {
+                place: places.remove(&key).map(AnchorPlace::into_current),
                 thread_id: draft.thread_id.clone(),
                 comments: self
                     .notes
@@ -166,7 +198,7 @@ impl ReviewSurface {
             .into_iter()
             .filter_map(|thread| {
                 let first = thread.comments.first()?;
-                let mut label = super::annotate::location_label(&first.anchor);
+                let mut label = self.thread_place(&thread.thread_id, &first.anchor);
                 if first.resolved_at_ms.is_some() {
                     label.push_str(" (resolved)");
                 }

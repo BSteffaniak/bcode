@@ -12,9 +12,10 @@ use bcode_code_review_models::{
     REVIEW_BLOB_LINES_MAX_COUNT, REVIEW_HUNKS_DEFAULT_CONTEXT, ResolvedReviewStack, ResolvedSource,
     ResolvedSourceMode, ReviewBlobLinesRequest, ReviewBlobLinesResponse, ReviewBlobRef,
     ReviewBlobSelector, ReviewCompareMarksRequest, ReviewFileExpansion, ReviewFileHunksRequest,
-    ReviewFileHunksResponse, ReviewGroupKey, ReviewHunksTruncation, ReviewIndexEntry,
-    ReviewLineKind, ReviewLineSide, ReviewStackAttributionRequest, ReviewStackAttributionResponse,
-    ReviewStackLineAttribution, ReviewWorkspace, RevisionRef, ViewedMark,
+    ReviewFileHunksResponse, ReviewFileStatus, ReviewGroupKey, ReviewHunksTruncation,
+    ReviewIndexEntry, ReviewLineKind, ReviewLineSide, ReviewStackAttributionRequest,
+    ReviewStackAttributionResponse, ReviewStackLineAttribution, ReviewWorkspace, RevisionRef,
+    ViewedMark,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -642,6 +643,8 @@ pub struct ReviewDocument {
     pub(super) file_index: BTreeMap<FileKey, usize>,
     /// Files by display path, in document order (anchor matching).
     pub(super) paths: BTreeMap<String, Vec<usize>>,
+    /// Renamed files by the path they had, in document order: an anchor on the old name.
+    pub(super) renamed_paths: BTreeMap<String, Vec<usize>>,
     pub(super) blocks: Vec<Block>,
     /// Gutter mode: the line-anchored cards shown under their lines; the others stand behind
     /// their line's marker. `None`: every card shows under its line.
@@ -669,6 +672,8 @@ pub struct ReviewDocument {
     /// The annotations last given to [`Self::set_annotations`], to place again after a group
     /// changes (see [`Self::upsert_group`]).
     pub(super) annotations_input: Option<Annotations>,
+    /// Where annotations whose file changed are now, asked or answered.
+    pub(super) follows: BTreeMap<ItemKey, super::follow::Follow>,
     pub(super) marks: BTreeMap<String, Vec<ViewedMark>>,
     pub(super) scoped_marks: BTreeMap<String, BTreeMap<String, Vec<ViewedMark>>>,
     pub(super) pending: BTreeMap<Ticket, Pending>,
@@ -763,6 +768,7 @@ impl ReviewDocument {
             files: Vec::new(),
             file_index: BTreeMap::new(),
             paths: BTreeMap::new(),
+            renamed_paths: BTreeMap::new(),
             blocks: vec![Block::new(BlockKind::ReviewNotes)],
             lengths: Fenwick::default(),
             rows: Fenwick::default(),
@@ -774,6 +780,7 @@ impl ReviewDocument {
             composer: None,
             composer_after: None,
             annotations_input: None,
+            follows: BTreeMap::new(),
             gutter: None,
             gutter_lane: false,
             rolled: BTreeSet::new(),
@@ -829,6 +836,14 @@ impl ReviewDocument {
                 .entry(entry.path.clone())
                 .or_default()
                 .push(index);
+            if entry.status == ReviewFileStatus::Renamed
+                && let Some(old_path) = &entry.old_path
+            {
+                self.renamed_paths
+                    .entry(old_path.clone())
+                    .or_default()
+                    .push(index);
+            }
             let mut revealed = IntervalSet::new();
             if browse {
                 let (start, end) = input
@@ -1923,7 +1938,15 @@ impl ReviewDocument {
     /// Replace the persisted annotations shown in the document.
     pub fn set_annotations(&mut self, annotations: &Annotations) {
         self.annotations_input = Some(annotations.clone());
-        let collected = anchors::collect(annotations);
+        self.annotations = anchors::collect(annotations);
+        self.update_follows();
+        self.place_annotations();
+    }
+
+    /// Put every annotation in the block of its file, source, or the review, and rebuild the
+    /// blocks that had or have any.
+    pub(super) fn place_annotations(&mut self) {
+        let collected = std::mem::take(&mut self.annotations);
         let mut affected: std::collections::BTreeSet<usize> = self
             .file_annotations
             .iter()
@@ -1939,7 +1962,7 @@ impl ReviewDocument {
             list.clear();
         }
         for (index, annotation) in collected.iter().enumerate() {
-            match self.match_file(&annotation.anchor) {
+            match self.file_of(annotation) {
                 Some(file) if annotation.target != AnchorTarget::Review => {
                     self.file_annotations[file].push(index);
                     affected.insert(file);
@@ -2116,7 +2139,10 @@ impl ReviewDocument {
 
     /// The group a review-level anchor naming a source belongs to: that source's (first part's)
     /// group.
-    fn source_group(&self, anchor: &bcode_code_review_models::DraftAnchor) -> Option<usize> {
+    pub(super) fn source_group(
+        &self,
+        anchor: &bcode_code_review_models::DraftAnchor,
+    ) -> Option<usize> {
         if let Some(key) = self.anchor_group(anchor) {
             return self.groups.iter().position(|group| group.key == key);
         }
@@ -2131,14 +2157,37 @@ impl ReviewDocument {
         })
     }
 
-    /// The file a persisted anchor refers to: the path in the anchor's group (its own, or the
-    /// one a legacy anchor of a series belongs to), else same source and path, else the first
-    /// file with that path. An anchor of a series never lands in another of its groups.
-    fn match_file(&self, anchor: &bcode_code_review_models::DraftAnchor) -> Option<usize> {
+    /// The file an annotation is shown in: the one its anchor's file was renamed to since, else
+    /// the one its anchor refers to.
+    pub(super) fn file_of(&self, annotation: &Annotation) -> Option<usize> {
+        self.followed_path(&annotation.key)
+            .and_then(|path| self.match_path(&annotation.anchor, self.paths.get(path)?))
+            .or_else(|| self.match_file(&annotation.anchor))
+    }
+
+    /// The file a persisted anchor refers to: the path (or a renamed file's old path) in the
+    /// anchor's group (its own, or the one a legacy anchor of a series belongs to), else same
+    /// source and path, else the first file with that path. An anchor of a series never lands in
+    /// another of its groups.
+    pub(super) fn match_file(
+        &self,
+        anchor: &bcode_code_review_models::DraftAnchor,
+    ) -> Option<usize> {
         if anchor.kind == bcode_code_review_models::ReviewAnchorKind::Review {
             return None;
         }
-        let candidates = self.paths.get(&anchor.file_path)?;
+        let named = |paths: &BTreeMap<String, Vec<usize>>| {
+            self.match_path(anchor, paths.get(&anchor.file_path)?)
+        };
+        named(&self.paths).or_else(|| named(&self.renamed_paths))
+    }
+
+    /// The one of `candidates` (files with one path) `anchor` belongs to.
+    fn match_path(
+        &self,
+        anchor: &bcode_code_review_models::DraftAnchor,
+        candidates: &[usize],
+    ) -> Option<usize> {
         if let Some(key) = self.anchor_group(anchor) {
             return candidates
                 .iter()
@@ -2232,6 +2281,7 @@ impl ReviewDocument {
                 target: AnchorTarget::File,
                 head_oid: self.head_oid(&item.file),
                 blob_oid: None,
+                other_blob_oid: None,
             }),
             item @ (ReviewItem::Line(_) | ReviewItem::LinePair(_)) => {
                 self.range_anchor_between(index, index, item.file()?.clone())
@@ -2315,16 +2365,24 @@ impl ReviewDocument {
             LineKind::Context | LineKind::Expanded => ReviewLineKind::Context,
         };
         let span = |range: Option<(u32, u32)>| range.is_some_and(|(s, e)| s != e);
+        let other_side = match end_side {
+            ReviewLineSide::Old => new.map(|_| ReviewLineSide::New),
+            ReviewLineSide::New => old.map(|_| ReviewLineSide::Old),
+        };
+        let is_range = lines > 1 || span(old) || span(new);
         Some(DocAnchor {
             head_oid: self.head_oid(&file),
             blob_oid: self.blob_oid(&file, end_side),
+            other_blob_oid: other_side
+                .filter(|_| is_range)
+                .and_then(|side| self.blob_oid(&file, side)),
             file: Some(file),
             target: AnchorTarget::Lines(anchors::AnchorLines {
                 old,
                 new,
                 end_side,
                 end_kind,
-                is_range: lines > 1 || span(old) || span(new),
+                is_range,
             }),
         })
     }

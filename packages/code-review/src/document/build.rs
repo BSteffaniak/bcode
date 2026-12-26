@@ -19,6 +19,7 @@ use super::review::{
     AttributionState, Block, BlockKind, Content, DocHunk, DocLine, FileState, Loaded,
     ReviewDocument,
 };
+use crate::placement::LinesNow;
 use bcode_code_review_models::{
     FileSince, RemovedSince, ReviewIndexFlag, ReviewLineKind, ReviewLineSide,
 };
@@ -67,7 +68,8 @@ pub fn estimate_rows(additions: u32, deletions: u32, layout: LayoutMode) -> u32 
 /// What an item emitted at an annotation slot shows.
 #[derive(Debug, Clone, Copy)]
 enum Emit {
-    Annotation(usize, AnchorPlacement),
+    /// An annotation, where it is, and its lines now when they are not the anchor's own.
+    Annotation(usize, AnchorPlacement, Option<AnchorLines>),
     Composer,
 }
 
@@ -121,9 +123,9 @@ impl ReviewDocument {
             let placement = if self.annotations[index].target == AnchorTarget::Review {
                 AnchorPlacement::Review
             } else {
-                AnchorPlacement::Outdated(OutdatedReason::FileMissing)
+                self.fileless_placement(index)
             };
-            self.push_annotation(index, placement, &mut items);
+            self.push_annotation(index, placement, None, &mut items);
         }
         if let Some(anchor) = &self.composer
             && self.composer_after.is_none()
@@ -163,7 +165,12 @@ impl ReviewDocument {
         // whole.
         let mut notes: Vec<ReviewItem> = self.compare_note(index).into_iter().collect();
         for annotation in self.source_annotations.get(&index).into_iter().flatten() {
-            self.push_annotation(*annotation, AnchorPlacement::Review, &mut notes);
+            let placement = if self.annotations[*annotation].target == AnchorTarget::Review {
+                AnchorPlacement::Review
+            } else {
+                self.fileless_placement(*annotation)
+            };
+            self.push_annotation(*annotation, placement, None, &mut notes);
         }
         if !group.show_header {
             let items: Vec<ReviewItem> = intro.into_iter().chain(notes).collect();
@@ -266,9 +273,10 @@ impl ReviewDocument {
         &self,
         index: usize,
         placement: AnchorPlacement,
+        now: Option<AnchorLines>,
         items: &mut Vec<ReviewItem>,
     ) {
-        let item = self.annotation_item(index, placement);
+        let item = self.annotation_item(index, placement, now);
         let after = self.composer_after.as_ref() == Some(&item.key());
         items.push(item);
         if after && let Some(anchor) = &self.composer {
@@ -278,14 +286,34 @@ impl ReviewDocument {
         }
     }
 
-    fn annotation_item(&self, index: usize, placement: AnchorPlacement) -> ReviewItem {
+    fn annotation_item(
+        &self,
+        index: usize,
+        placement: AnchorPlacement,
+        now: Option<AnchorLines>,
+    ) -> ReviewItem {
         let annotation = &self.annotations[index];
-        let lines = match &annotation.target {
-            AnchorTarget::Lines(lines) => {
-                Some((lines.end_side, lines.start_line(), lines.end_line()))
-            }
+        let range = |lines: &AnchorLines| (lines.end_side, lines.start_line(), lines.end_line());
+        let made = match &annotation.target {
+            AnchorTarget::Lines(lines) => Some(range(lines)),
             AnchorTarget::Review | AnchorTarget::File => None,
         };
+        let lines = now
+            .as_ref()
+            .filter(|_| !placement.is_outdated())
+            .map(range)
+            .or(made);
+        let renamed = || {
+            self.file_of(annotation)
+                .is_some_and(|file| self.files[file].entry.path != annotation.anchor.file_path)
+        };
+        let original = (placement.is_outdated()
+            || lines != made
+            || (!matches!(
+                placement,
+                AnchorPlacement::Following | AnchorPlacement::Unknown
+            ) && renamed()))
+        .then(|| self.original_place(index));
         match &annotation.body {
             AnnotationBody::Thread {
                 comment_ids,
@@ -304,6 +332,7 @@ impl ReviewDocument {
                 kind: *kind,
                 severity: *severity,
                 lines,
+                original,
             }),
             AnnotationBody::Agent { exchange_id } => ReviewItem::AgentThread(AgentThreadItem {
                 id: match &annotation.key {
@@ -314,6 +343,7 @@ impl ReviewDocument {
                 placement,
                 suggestion_ids: annotation.suggestion_ids.clone(),
                 lines,
+                original,
             }),
         }
     }
@@ -337,7 +367,9 @@ impl ReviewDocument {
 
     fn emit(&self, emit: Emit, items: &mut Vec<ReviewItem>) {
         match emit {
-            Emit::Annotation(index, placement) => self.push_annotation(index, placement, items),
+            Emit::Annotation(index, placement, now) => {
+                self.push_annotation(index, placement, now, items);
+            }
             Emit::Composer => {
                 if let Some(anchor) = &self.composer {
                     items.push(ReviewItem::Composer(ComposerItem {
@@ -367,7 +399,7 @@ impl ReviewDocument {
         // header, which stands in for their line.
         let mut gutter = BTreeMap::new();
         for emit in &slots.file_level {
-            if let Emit::Annotation(index, _) = *emit {
+            if let Emit::Annotation(index, ..) = *emit {
                 let entry = self.gutter_entry(index, ReviewLineSide::New);
                 let shown = entry.shown;
                 gutter.entry(0).or_insert_with(Vec::new).push(entry);
@@ -526,16 +558,16 @@ impl ReviewDocument {
             if (shows_changes && lines.end_side == ReviewLineSide::Old)
                 || state.content_head.is_some()
             {
-                if let Emit::Annotation(index, _) = emit {
+                if let Emit::Annotation(index, _, now) = emit {
                     slots
                         .file_level
-                        .push(Emit::Annotation(index, AnchorPlacement::File));
+                        .push(Emit::Annotation(index, AnchorPlacement::File, now));
                 }
                 return;
             }
             let (placement, slot) = locate_anchor(state, loaded, regions, lines, exact);
             let emit = match emit {
-                Emit::Annotation(index, _) => Emit::Annotation(index, placement),
+                Emit::Annotation(index, _, now) => Emit::Annotation(index, placement, now),
                 Emit::Composer => Emit::Composer,
             };
             match slot {
@@ -544,49 +576,44 @@ impl ReviewDocument {
                 Slot::Hidden(line) => slots.hidden.entry(line).or_default().push(emit),
             }
         };
-        let head = self.groups[state.group].source.head.commit_oid();
         for &index in &self.file_annotations[file] {
-            let annotation = &self.annotations[index];
-            // A line anchor names lines of the content it was made on. With a recorded blob it
-            // stays exact while the anchored side still has that blob, whatever the head; once
-            // the content changed it is shown as outdated rather than re-attached to whatever
-            // line now has its number. Anchors without a blob fall back to the head commit.
-            if let AnchorTarget::Lines(lines) = &annotation.target {
-                let current_blob = match lines.end_side {
-                    ReviewLineSide::New => state.entry.new_blob.oid(),
-                    ReviewLineSide::Old => state.entry.old_blob.oid(),
-                };
-                let anchor = &annotation.anchor;
-                let outdated = anchor.blob_oid.as_deref().map_or_else(
-                    || {
-                        anchor
-                            .head_oid
-                            .as_deref()
-                            .zip(head)
-                            .is_some_and(|(made, head)| made != head)
-                            .then_some(OutdatedReason::RevisionChanged)
-                    },
-                    |made| (current_blob != Some(made)).then_some(OutdatedReason::ContentChanged),
-                );
-                if let Some(reason) = outdated {
+            let AnchorTarget::Lines(lines) = &self.annotations[index].target else {
+                slots
+                    .file_level
+                    .push(Emit::Annotation(index, AnchorPlacement::File, None));
+                continue;
+            };
+            // A line anchor names lines of the content it was made on. Once the content is
+            // another one it is shown where those lines are now, never at whatever line has its
+            // number.
+            let (now, exact) = match self.lines_now(index, state, lines) {
+                LinesNow::Own { exact } => (None, exact),
+                LinesNow::At(now) => (Some(now), true),
+                LinesNow::Following => {
+                    let placement = AnchorPlacement::Following;
                     slots
                         .file_level
-                        .push(Emit::Annotation(index, AnchorPlacement::Outdated(reason)));
+                        .push(Emit::Annotation(index, placement, None));
                     continue;
                 }
-            }
-            // A new-side anchor whose blob is the file's current one names exactly these lines,
-            // whichever diff shows them (a line added in one is context in another).
-            let exact = match &annotation.target {
-                AnchorTarget::Lines(lines) => {
-                    lines.end_side == ReviewLineSide::New
-                        && annotation.anchor.blob_oid.is_some()
-                        && annotation.anchor.blob_oid.as_deref() == state.entry.new_blob.oid()
+                LinesNow::Unknown => {
+                    let placement = AnchorPlacement::Unknown;
+                    slots
+                        .file_level
+                        .push(Emit::Annotation(index, placement, None));
+                    continue;
                 }
-                _ => false,
+                LinesNow::Outdated(reason) => {
+                    let placement = AnchorPlacement::Outdated(reason);
+                    slots
+                        .file_level
+                        .push(Emit::Annotation(index, placement, None));
+                    continue;
+                }
             };
-            let emit = Emit::Annotation(index, AnchorPlacement::File);
-            place(emit, &annotation.target, exact, &mut slots);
+            let target = AnchorTarget::Lines(now.unwrap_or(*lines));
+            let emit = Emit::Annotation(index, AnchorPlacement::File, now);
+            place(emit, &target, exact, &mut slots);
         }
         if let Some(anchor) = &self.composer
             && self.composer_after.is_none()
@@ -622,10 +649,22 @@ fn locate_anchor(
         ) {
             return outdated(OutdatedReason::LineMissing);
         }
-    } else {
+        // Removed lines that are back are not what was commented on.
+        if !exact
+            && lines.end_kind == ReviewLineKind::Removed
+            && matches!(
+                end_location,
+                Location::Hunk(ReviewLineKind::Context | ReviewLineKind::Added)
+                    | Location::Region { .. }
+            )
+        {
+            return outdated(OutdatedReason::LineChanged);
+        }
+    } else if !exact {
+        // A line known to be the commented one is it whichever diff shows it: a new line is
+        // added in one and context in another, and a view without whitespace changes shows some
+        // removed lines as context.
         let kind_matches = match (&end_location, lines.end_kind) {
-            (Location::Hunk(kind), _) if exact => *kind != ReviewLineKind::Removed,
-            (Location::Region { .. }, _) if exact => true,
             (Location::Hunk(kind), expected) => *kind == expected,
             (Location::Region { .. }, kind) => kind == ReviewLineKind::Context,
             (Location::Truncated | Location::Missing, _) => true,
@@ -860,7 +899,7 @@ impl FileBuilder<'_> {
         let Some(line) = line else { return };
         if let Some(emits) = self.slots.lines.remove(&(side, line)) {
             for emit in emits {
-                if let Emit::Annotation(index, _) = emit {
+                if let Emit::Annotation(index, ..) = emit {
                     let entry = self.doc.gutter_entry(index, side);
                     let shown = entry.shown;
                     self.gutter

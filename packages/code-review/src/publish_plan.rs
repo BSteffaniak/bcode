@@ -10,12 +10,15 @@
 //!   own diff. A range that does not map onto one layer as a whole is narrowed to its last line.
 //!   A comment whose line no layer accounts for (such as a context line) falls back to the top
 //!   pull request's review summary, as do review-level comments.
+//! * A thread is planned where its code is now ([`PublishThread::place`]). An outdated one has no
+//!   line there: it goes into the summary with its lines as they were.
 //! * Every other thread, and every thread for other publishers, goes into one bundle for the
 //!   publisher's default target.
 //!
 //! Nothing here performs I/O: the client gathers attributions and hunks and passes them in.
 
 use crate::document::{AnchorTarget, target_of};
+use crate::places::CurrentPlace;
 use bcode_code_review_models::{
     DraftAnchor, DraftComment, ResolvedReviewStack, ResolvedSource, ReviewAnchorKind,
     ReviewBundleLine, ReviewBundleThread, ReviewFileHunksResponse, ReviewLineKind,
@@ -45,6 +48,8 @@ pub struct PublishThread {
     pub thread_id: String,
     /// Comments, oldest first; the first carries the anchor.
     pub comments: Vec<DraftComment>,
+    /// Where its code is now; `None` when that is not known to differ from the anchor.
+    pub place: Option<CurrentPlace>,
 }
 
 impl PublishThread {
@@ -53,6 +58,18 @@ impl PublishThread {
     pub fn anchor(&self) -> Option<&DraftAnchor> {
         self.comments.first().map(|comment| &comment.anchor)
     }
+
+    /// Its anchor in the version under review, which is what gets published.
+    #[must_use]
+    pub fn current_anchor(&self) -> Option<&DraftAnchor> {
+        self.place
+            .as_ref()
+            .map_or_else(|| self.anchor(), |place| Some(&place.anchor))
+    }
+
+    fn is_outdated(&self) -> bool {
+        self.place.as_ref().is_some_and(|place| place.outdated)
+    }
 }
 
 /// A thread placed in a planned bundle.
@@ -60,8 +77,8 @@ impl PublishThread {
 pub struct PlannedThread {
     /// The thread.
     pub thread: PublishThread,
-    /// Its anchor in the target diff (the persisted anchor unless a whole-stack comment was
-    /// mapped onto its layer).
+    /// Its anchor in the target diff: where its code is now, and for a whole-stack comment
+    /// mapped onto its layer.
     pub anchor: DraftAnchor,
     /// Whether the publisher should put it in its summary instead of anchoring it inline.
     pub summary_only: bool,
@@ -151,7 +168,7 @@ pub fn attribution_needs(
 ) -> Vec<(String, String)> {
     let mut needs = std::collections::BTreeSet::new();
     for thread in threads {
-        let Some(anchor) = thread.anchor() else {
+        let Some(anchor) = thread.current_anchor() else {
             continue;
         };
         if anchor.kind != ReviewAnchorKind::Range {
@@ -250,7 +267,7 @@ fn place(
     attributions: &BTreeMap<(String, String), ReviewStackAttributionResponse>,
     review_target: Option<&(ReviewPullRequestTarget, String)>,
 ) -> Option<Placed> {
-    let anchor = thread.anchor().cloned()?;
+    let anchor = thread.current_anchor().cloned()?;
     let source = source_of(&anchor, sources);
     let summary_only = anchor.kind != ReviewAnchorKind::Range;
     let diff = source.and_then(|source| source.resolved.cloned());
@@ -527,10 +544,13 @@ pub fn bundle_thread(
             }
         }
     }
-    let selected_diff_lines = selected_lines
-        .iter()
-        .map(|line| format!("{}{}", marker(line.kind), line.content))
-        .collect();
+    let selected_diff_lines = match &thread.place {
+        Some(place) if place.outdated => place.original_text(),
+        _ => selected_lines
+            .iter()
+            .map(|line| format!("{}{}", marker(line.kind), line.content))
+            .collect(),
+    };
     ReviewBundleThread {
         thread_id: thread.thread_id.clone(),
         anchor: anchor.clone(),
@@ -555,6 +575,7 @@ pub fn bundle_thread(
         selected_diff_lines,
         hunk_context,
         summary_only: planned.summary_only,
+        outdated: thread.is_outdated(),
     }
 }
 

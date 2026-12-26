@@ -1744,6 +1744,23 @@ impl ReviewSurface {
     fn pump(&mut self, host: &UiContext) {
         if let Some(review) = &mut self.review {
             self.queue.extend(review.doc.take_needs());
+            while let Some((ticket, request)) = review.doc.take_follow() {
+                let services = self.services.clone();
+                let inbox = self.inbox.clone();
+                let generation = self.generation;
+                host.spawn(Box::pin(async move {
+                    let result = services
+                        .call(request.clone())
+                        .await
+                        .map_err(|error| error.message);
+                    inbox.push(Message::Followed(Box::new(loader::Followed {
+                        generation,
+                        ticket,
+                        request,
+                        result,
+                    })));
+                }));
+            }
         }
         while self.in_flight < MAX_IN_FLIGHT {
             let Some(need) = self.queue.pop_front() else {
@@ -2349,23 +2366,13 @@ impl ReviewSurface {
                 self.comparing.layers_moved();
             }
             Message::HistoryPanel(result) => self.apply_history_panel(result),
-            Message::OpenFailed(error) => {
-                self.switching = false;
-                self.pending_member = None;
-                if self.review.is_some() {
-                    self.status = None;
-                    self.toasts
-                        .push(ToastSeverity::Error, "Refresh failed", Some(error));
-                } else {
-                    self.phase = Phase::Failed(error);
-                }
-                self.refreshing = false;
-            }
+            Message::OpenFailed(error) => self.open_failed(error),
             Message::Need {
                 generation,
                 ticket,
                 result,
             } => self.apply_need(generation, ticket, result),
+            Message::Followed(followed) => self.apply_followed(*followed),
             message @ (Message::BlobText { .. } | Message::Highlighted { .. }) => {
                 self.apply_syntax(message, host);
             }
@@ -2405,6 +2412,68 @@ impl ReviewSurface {
                 }
             }
         }
+    }
+
+    fn open_failed(&mut self, error: String) {
+        self.switching = false;
+        self.pending_member = None;
+        if self.review.is_some() {
+            self.status = None;
+            self.toasts
+                .push(ToastSeverity::Error, "Refresh failed", Some(error));
+        } else {
+            self.phase = Phase::Failed(error);
+        }
+        self.refreshing = false;
+    }
+
+    /// Show annotations whose file changed where their lines are now.
+    fn apply_followed(&mut self, followed: loader::Followed) {
+        let loader::Followed {
+            generation,
+            ticket,
+            request,
+            result,
+        } = followed;
+        // Tickets restart with every document.
+        let Some(review) = self
+            .review
+            .as_mut()
+            .filter(|_| generation == self.generation)
+        else {
+            return;
+        };
+        let failures = review.doc.follow_failures();
+        let error = match result {
+            Ok(response) => {
+                review.doc.accept_follow(ticket, &request, response);
+                None
+            }
+            Err(error) => {
+                review.doc.fail_follow(ticket);
+                Some(error)
+            }
+        };
+        // The document asks a few times before it gives up.
+        if review.doc.follow_failures() > failures {
+            self.toasts.push(
+                ToastSeverity::Error,
+                "Could not read where some comments are now",
+                error,
+            );
+        }
+        self.follows_changed();
+    }
+
+    /// Show what the document knows now about where comments are.
+    fn follows_changed(&mut self) {
+        let Some(review) = self.review.as_mut() else {
+            return;
+        };
+        review.note_splices();
+        review.threads.borrow_mut().revision = None;
+        review.marks_revision = None;
+        self.refresh_threads();
     }
 
     /// Apply one service answer to the document that asked for it.

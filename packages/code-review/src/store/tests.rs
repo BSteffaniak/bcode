@@ -298,6 +298,7 @@ fn publish_record_thread_membership_round_trips() {
         source_id: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     };
     let request = SavePublishRecordRequest {
@@ -360,6 +361,7 @@ fn review_bundle_excludes_requested_thread_anchors() {
         source_id: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     };
     save_draft_for_request(
@@ -368,6 +370,7 @@ fn review_bundle_excludes_requested_thread_anchors() {
             target: ReviewTarget::Repository,
             scope: None,
             anchor: anchor.clone(),
+            thread_id: None,
             body: "Overall finding".to_string(),
         },
         &config,
@@ -425,6 +428,7 @@ fn ai_exchange_delete_is_explicit_and_idempotent() {
             source_id: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         },
         thread_id: None,
@@ -639,6 +643,7 @@ fn review_level_exchange(id: &str, question: &str) -> ReviewAiExchange {
             source_id: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         },
         thread_id: None,
@@ -770,6 +775,7 @@ fn ai_exchange_persistence_is_separate_from_publishable_drafts() {
         source_id: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     };
     let exchange = ReviewAiExchange {
@@ -861,6 +867,7 @@ fn suggestion_persistence_round_trips_and_updates_lifecycle() {
         source_id: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     };
     let scope = Some(ReviewScope::Workspace {
@@ -1080,6 +1087,7 @@ fn local_markdown_publisher_preview_is_local_review_report() {
         }],
         threads: vec![ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: "thread-1".to_string(),
             anchor: DraftAnchor {
                 group: None,
@@ -1100,6 +1108,7 @@ fn local_markdown_publisher_preview_is_local_review_report() {
                 source_id: None,
                 head_oid: None,
                 blob_oid: None,
+                other_blob_oid: None,
                 reply_to: None,
             },
             comments: vec![DraftComment {
@@ -1124,6 +1133,7 @@ fn local_markdown_publisher_preview_is_local_review_report() {
                     source_id: None,
                     head_oid: None,
                     blob_oid: None,
+                    other_blob_oid: None,
                     reply_to: None,
                 },
                 body: "Needs local follow-up".to_string(),
@@ -1168,6 +1178,7 @@ fn local_markdown_groups_review_level_threads() {
         files: Vec::new(),
         threads: vec![ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: "thread-review".to_string(),
             anchor: DraftAnchor {
                 group: None,
@@ -1188,6 +1199,7 @@ fn local_markdown_groups_review_level_threads() {
                 source_id: None,
                 head_oid: None,
                 blob_oid: None,
+                other_blob_oid: None,
                 reply_to: None,
             },
             comments: vec![DraftComment {
@@ -1212,6 +1224,7 @@ fn local_markdown_groups_review_level_threads() {
                     source_id: None,
                     head_oid: None,
                     blob_oid: None,
+                    other_blob_oid: None,
                     reply_to: None,
                 },
                 body: "Overall review summary".to_string(),
@@ -1302,6 +1315,7 @@ fn markdown_export_writes_selected_publish_bundle_to_requested_file() {
         files: Vec::new(),
         threads: vec![ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: "thread-1".to_string(),
             anchor: DraftAnchor {
                 group: None,
@@ -1322,6 +1336,7 @@ fn markdown_export_writes_selected_publish_bundle_to_requested_file() {
                 source_id: None,
                 head_oid: None,
                 blob_oid: None,
+                other_blob_oid: None,
                 reply_to: None,
             },
             comments: vec![DraftComment {
@@ -1346,6 +1361,7 @@ fn markdown_export_writes_selected_publish_bundle_to_requested_file() {
                     source_id: None,
                     head_oid: None,
                     blob_oid: None,
+                    other_blob_oid: None,
                     reply_to: None,
                 },
                 body: "Selected actionable comment".to_string(),
@@ -2642,6 +2658,7 @@ fn group_viewed_marks_and_draft_groups_round_trip_through_the_database() {
         source_id: Some("last".to_owned()),
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     };
     save_draft_for_request(
@@ -2650,6 +2667,7 @@ fn group_viewed_marks_and_draft_groups_round_trip_through_the_database() {
             target: ReviewTarget::Repository,
             scope: None,
             anchor: anchor.clone(),
+            thread_id: None,
             body: "In one member".to_string(),
         },
         &config,
@@ -2667,4 +2685,427 @@ fn group_viewed_marks_and_draft_groups_round_trip_through_the_database() {
     .drafts;
     assert_eq!(drafts.len(), 1);
     assert_eq!(drafts[0].anchor, anchor);
+}
+
+fn anchor_on(blob: Option<&str>, other: Option<&str>) -> DraftAnchor {
+    DraftAnchor {
+        kind: ReviewAnchorKind::Range,
+        file_path: "file.txt".to_string(),
+        diff_row: 2,
+        new_start: Some(2),
+        new_end: Some(2),
+        new_line: Some(2),
+        line_kind: ReviewLineKind::Added,
+        blob_oid: blob.map(str::to_owned),
+        other_blob_oid: other.map(str::to_owned),
+        ..crate::document::DocAnchor::review().to_draft_anchor()
+    }
+}
+
+/// The same line number of two versions of a file is not one place.
+#[test]
+fn comments_on_one_line_of_two_contents_are_two_threads() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let config = CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    };
+    let save_in = |anchor: DraftAnchor, thread: Option<&str>, body: &str| {
+        save_draft_for_request(
+            SaveDraftRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::LastCommit,
+                scope: None,
+                anchor,
+                thread_id: thread.map(str::to_owned),
+                body: body.to_string(),
+            },
+            &config,
+        )
+        .map(|saved| saved.draft)
+    };
+    let save = |anchor: DraftAnchor, body: &str| save_in(anchor, None, body).expect("save draft");
+    let (one, two) = ("1".repeat(40), "2".repeat(40));
+    let first = save(anchor_on(Some(&one), Some(&two)), "first");
+    let reply = save(anchor_on(Some(&one), Some(&two)), "reply");
+    let newer = save(anchor_on(Some(&two), None), "newer");
+    let newer_reply = save(anchor_on(Some(&two), None), "newer reply");
+    assert_eq!(first.thread_id, reply.thread_id);
+    // A comment whose content could not be kept may be on any version: it joins no thread that
+    // names one, but the comments after it that do not either.
+    let unkept = save(anchor_on(None, None), "unkept");
+    assert_ne!(unkept.thread_id, first.thread_id);
+    assert_ne!(unkept.thread_id, newer.thread_id);
+    assert_eq!(
+        save(anchor_on(None, None), "unkept too").thread_id,
+        unkept.thread_id
+    );
+    // The other way round: a comment that names its content joins no thread that names none,
+    // which would keep it at that thread's line numbers.
+    let on_next_line = |blob: Option<&str>| DraftAnchor {
+        diff_row: 3,
+        new_start: Some(3),
+        new_end: Some(3),
+        new_line: Some(3),
+        ..anchor_on(blob, None)
+    };
+    let old = save(on_next_line(None), "old");
+    let known = save(on_next_line(Some(&one)), "known");
+    let known_too = save(on_next_line(Some(&one)), "known too");
+    assert_ne!(known.thread_id, old.thread_id);
+    assert_eq!(known.thread_id, known_too.thread_id);
+    assert_eq!(known.anchor, on_next_line(Some(&one)));
+    assert_eq!(save(on_next_line(None), "old too").thread_id, old.thread_id);
+    // A reply says which thread it is for.
+    for thread in [&first, &newer, &unkept, &old] {
+        let reply = save_in(anchor_on(None, None), Some(&thread.thread_id), "reply");
+        assert_eq!(reply.expect("saved").thread_id, thread.thread_id);
+    }
+    let lost = save_in(anchor_on(None, None), Some("thread-none"), "lost");
+    assert!(matches!(lost, Err(StoreError::UnknownThread(id)) if id == "thread-none"));
+    assert_ne!(first.thread_id, newer.thread_id);
+    assert_eq!(newer.thread_id, newer_reply.thread_id);
+
+    let drafts = list_drafts_for_request(
+        &ListDraftsRequest {
+            repo_path: repo.display().to_string(),
+            target: ReviewTarget::LastCommit,
+            scope: None,
+        },
+        &config,
+    )
+    .expect("drafts")
+    .drafts;
+    let anchor = |id: &str| {
+        let draft = drafts.iter().find(|draft| draft.comment_id == id);
+        draft.expect("stored").anchor.clone()
+    };
+    assert_eq!(
+        anchor(&first.comment_id),
+        anchor_on(Some(&one), Some(&two)),
+        "both contents are stored"
+    );
+    assert_eq!(anchor(&newer.comment_id), anchor_on(Some(&two), None));
+}
+
+/// Changes of a thread name it, so they reach it when another one is on the same lines.
+#[test]
+fn a_named_thread_is_the_one_resolved_classified_and_linked() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let store = ReviewStore::new(CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    });
+    let (repo_path, target) = (repo.display().to_string(), ReviewTarget::LastCommit);
+    let save = |anchor: DraftAnchor| {
+        let request = SaveDraftRequest {
+            repo_path: repo_path.clone(),
+            target: target.clone(),
+            scope: None,
+            anchor,
+            thread_id: None,
+            body: "body".to_string(),
+        };
+        store.save_draft(request).expect("saved").draft.thread_id
+    };
+    let first = save(anchor_on(Some(&"1".repeat(40)), None));
+    let second = save(anchor_on(None, None));
+    // The anchor alone would name the second thread.
+    let anchor = anchor_on(None, None);
+    let resolve = |thread_id: Option<String>| {
+        store.resolve_thread(ResolveThreadRequest {
+            repo_path: repo_path.clone(),
+            target: target.clone(),
+            scope: None,
+            anchor: anchor.clone(),
+            thread_id,
+            resolved: true,
+        })
+    };
+    resolve(Some(first.clone())).expect("resolved");
+    assert!(resolve(Some("thread-none".to_owned())).is_err());
+    let link = |thread_id: &str| {
+        let request = LinkThreadSessionRequest {
+            repo_path: repo_path.clone(),
+            target: target.clone(),
+            scope: None,
+            anchor: anchor.clone(),
+            thread_id: Some(thread_id.to_owned()),
+            session_id: "session".to_owned(),
+        };
+        store.link_thread_session(request).expect("linked");
+    };
+    link(&first);
+    link("thread-none");
+    let request = ListDraftsRequest {
+        repo_path: repo_path.clone(),
+        target: target.clone(),
+        scope: None,
+    };
+    let drafts = store.list_drafts(&request).expect("drafts").drafts;
+    assert_eq!(drafts.len(), 2);
+    for draft in drafts {
+        let named = draft.thread_id == first;
+        assert!(named || draft.thread_id == second);
+        assert_eq!(draft.resolved_at_ms.is_some(), named);
+        assert_eq!(draft.session_id.is_some(), named);
+    }
+}
+
+/// Comments on selected commits are placed in the diff of the commit they are on, not in the
+/// first or the combined one that has their file.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_bundle_places_comments_in_the_commit_they_were_made_on() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    };
+    let commit = |file: &str, lines: &[&str]| {
+        std::fs::write(repo.join(file), lines.join("\n") + "\n").expect("write");
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "change"]);
+        run(&["rev-parse", "HEAD"])
+    };
+    commit("a.rs", &["fn one() {}"]);
+    let first = commit("a.rs", &["let first = 1;", "fn one() {}"]);
+    commit("b.rs", &["not selected"]);
+    let second = commit(
+        "a.rs",
+        &[
+            "let top = 1;",
+            "let first = 1;",
+            "fn one() {}",
+            "let second = 1;",
+        ],
+    );
+    let store = ReviewStore::new(CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    });
+    let workspace = store
+        .create_workspace(CreateReviewWorkspaceRequest {
+            repo_path: repo.display().to_string(),
+            title: None,
+            sources: vec![ReviewSource {
+                id: "picked".to_owned(),
+                label: "picked".to_owned(),
+                kind: ReviewSourceKind::Commits {
+                    revs: vec![first.clone(), second.clone()],
+                },
+                included: true,
+            }],
+            presentation: None,
+        })
+        .expect("workspace")
+        .workspace;
+    let scope = ReviewScope::Workspace {
+        workspace_id: workspace.id.clone(),
+        target: ReviewTarget::Repository,
+    };
+    for (member, line) in [(&first, 1), (&second, 4)] {
+        let anchor = DraftAnchor {
+            file_path: "a.rs".to_owned(),
+            new_start: Some(line),
+            new_end: Some(line),
+            new_line: Some(line),
+            source_id: Some("picked".to_owned()),
+            group: Some(bcode_code_review_models::ReviewGroupKey::Member {
+                source_id: "picked".to_owned(),
+                member: member.clone(),
+            }),
+            head_oid: Some(member.clone()),
+            ..anchor_on(Some(&run(&["rev-parse", &format!("{member}:a.rs")])), None)
+        };
+        store
+            .save_draft(SaveDraftRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::Repository,
+                scope: Some(scope.clone()),
+                anchor,
+                thread_id: None,
+                body: format!("on {member}"),
+            })
+            .expect("saved");
+    }
+    let bundle = store
+        .review_bundle(PublishReviewRequest {
+            repo_path: repo.display().to_string(),
+            target: ReviewTarget::Repository,
+            workspace: Some(workspace),
+            excluded_thread_anchors: Vec::new(),
+            publisher_id: "local_markdown".to_owned(),
+            options: serde_json::Value::Null,
+        })
+        .expect("bundle");
+    let lines: std::collections::BTreeSet<_> = bundle
+        .threads
+        .iter()
+        .map(|thread| {
+            assert!(!thread.outdated && !thread.summary_only, "{thread:?}");
+            (thread.anchor.new_line, thread.selected_diff_lines.clone())
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Some(1), vec!["+let first = 1;".to_owned()]),
+            (Some(4), vec!["+let second = 1;".to_owned()]),
+        ]
+        .into()
+    );
+}
+
+/// Comments of a branch or a commit that is gone would be published where they were made in an
+/// older version. Those of a pull request, which the store never resolves, are left there.
+#[test]
+fn a_source_that_does_not_resolve_holds_its_unresolved_comments_back() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let store = ReviewStore::new(CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    });
+    let gone = || "0123456789".repeat(4);
+    let unresolvable = [
+        ReviewSourceKind::BranchCompare {
+            base_branch: "does-not-exist".to_owned(),
+            head_branch: "HEAD".to_owned(),
+            merge_base: true,
+        },
+        ReviewSourceKind::Commits {
+            revs: vec![gone(), "HEAD".to_owned()],
+        },
+        ReviewSourceKind::PullRequest {
+            provider: "github".to_owned(),
+            repository: "o/r".to_owned(),
+            number: 7,
+        },
+    ];
+    for kind in unresolvable {
+        let held_back = !matches!(kind, ReviewSourceKind::PullRequest { .. });
+        let workspace = store
+            .create_workspace(CreateReviewWorkspaceRequest {
+                repo_path: repo.display().to_string(),
+                title: None,
+                sources: vec![
+                    test_source("valid", ReviewSourceKind::LastCommit),
+                    test_source("gone", kind),
+                ],
+                presentation: None,
+            })
+            .expect("workspace")
+            .workspace;
+        let scope = ReviewScope::Workspace {
+            workspace_id: workspace.id.clone(),
+            target: ReviewTarget::Repository,
+        };
+        let anchor = DraftAnchor {
+            source_id: Some("gone".to_owned()),
+            ..anchor_on(None, None)
+        };
+        let bundle = || {
+            store.review_bundle(PublishReviewRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::Repository,
+                workspace: Some(workspace.clone()),
+                excluded_thread_anchors: Vec::new(),
+                publisher_id: "local_markdown".to_owned(),
+                options: serde_json::Value::Null,
+            })
+        };
+        bundle().expect("nothing is commented on");
+        let thread = store
+            .save_draft(SaveDraftRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::Repository,
+                scope: Some(scope.clone()),
+                anchor: anchor.clone(),
+                thread_id: None,
+                body: "body".to_owned(),
+            })
+            .expect("saved")
+            .draft
+            .thread_id;
+        if !held_back {
+            assert_eq!(bundle().expect("as made").threads[0].anchor, anchor);
+            continue;
+        }
+        assert!(
+            matches!(bundle(), Err(StoreError::SourceUnresolved(source)) if source.count == 1),
+            "{workspace:?}"
+        );
+        store
+            .resolve_thread(ResolveThreadRequest {
+                repo_path: repo.display().to_string(),
+                target: ReviewTarget::Repository,
+                scope: Some(scope),
+                anchor,
+                thread_id: Some(thread),
+                resolved: true,
+            })
+            .expect("resolved");
+        bundle().expect("a resolved thread is not published");
+    }
+}
+
+/// A thread saved before the other side's content was recorded loads as it was.
+#[test]
+fn threads_saved_before_the_other_content_column_still_load() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = initialized_test_repository(temp.path());
+    let config = CodeReviewConfig {
+        state_location: CodeReviewStateLocation::User,
+        state_dir: Some(temp.path().join("state")),
+    };
+    let blob = "1".repeat(40);
+    let request = SaveDraftRequest {
+        repo_path: repo.display().to_string(),
+        target: ReviewTarget::LastCommit,
+        scope: None,
+        anchor: anchor_on(Some(&blob), None),
+        thread_id: None,
+        body: "kept".to_string(),
+    };
+    save_draft_for_request(request, &config).expect("save draft");
+    // Back to the schema of the version before.
+    with_database(&repo, &config, |database| {
+        Box::pin(async move {
+            alter_table("draft_threads")
+                .drop_column("other_blob_oid".to_string())
+                .execute(database)
+                .await?;
+            database
+                .delete(MIGRATIONS_TABLE)
+                .filter(Box::new(where_eq("id", "040_thread_other_blob_oid_column")))
+                .execute(database)
+                .await?;
+            run_migrations(database).await
+        })
+    })
+    .expect("migrate");
+    let drafts = list_drafts_for_request(
+        &ListDraftsRequest {
+            repo_path: repo.display().to_string(),
+            target: ReviewTarget::LastCommit,
+            scope: None,
+        },
+        &config,
+    )
+    .expect("drafts")
+    .drafts;
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].anchor, anchor_on(Some(&blob), None));
 }

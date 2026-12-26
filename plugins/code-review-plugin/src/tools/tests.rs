@@ -1906,3 +1906,113 @@ fn every_stack_representation_stays_addressable_whichever_view_is_saved() {
     );
     assert!(layers_view.contains(&(middle, true)), "{layers_view:?}");
 }
+
+/// A comment on uncommitted content keeps it as a Git object; where Git cannot write one, the
+/// comment is saved all the same.
+#[test]
+fn comments_on_uncommitted_lines_keep_their_content_when_it_can_be_written() {
+    let fixture = GitFixture::empty();
+    fixture.run(&["config", "user.name", "t"]);
+    fixture.run(&["config", "user.email", "t@example.com"]);
+    let path = fixture.root().join("a.rs");
+    std::fs::write(&path, "fn one() {}\nfn two() {}\n").expect("write");
+    fixture.run(&["add", "-A"]);
+    fixture.run(&["commit", "-q", "-m", "base"]);
+    let harness = Harness::with_fixture(fixture);
+    let id = created(&harness, &json!({ "sources": [{ "kind": "unstaged" }] }))["id"]
+        .as_str()
+        .expect("review id")
+        .to_owned();
+    let blob_of_comment_on = |line: u32| {
+        let arguments = json!({ "review": id, "path": "a.rs", "line": line, "body": "Why?" });
+        let written = harness.json("code_review.add_comment", &arguments, "s");
+        let threads = harness.json("code_review.list_threads", &json!({ "review": id }), "s");
+        assert!(
+            threads.to_string().contains(&format!("a.rs:{line}")),
+            "{threads}"
+        );
+        let workspace = stored(&harness, harness.fixture.root(), &id);
+        let (target, scope) = bcode_code_review::scope::annotation_scope(&workspace);
+        let drafts = harness
+            .store()
+            .list_drafts(&ListDraftsRequest {
+                repo_path: harness.fixture.root().display().to_string(),
+                target,
+                scope: Some(scope),
+            })
+            .expect("drafts")
+            .drafts;
+        let draft = drafts
+            .into_iter()
+            .find(|draft| written["id"] == draft.comment_id.as_str())
+            .expect("saved");
+        draft.anchor.blob_oid
+    };
+    let write = |text: &str| {
+        std::fs::write(&path, text).expect("write");
+        harness
+            .fixture
+            .git(&["hash-object", "a.rs"])
+            .trim()
+            .to_owned()
+    };
+    // On an added line, and on an unchanged one after it.
+    let kept = write("fn one() {}\nlet a = 1;\nfn two() {}\n");
+    assert_eq!(blob_of_comment_on(2), Some(kept.clone()));
+    assert_eq!(blob_of_comment_on(3), Some(kept));
+
+    // A file where Git would make the object's directory.
+    let objects = harness.fixture.root().join(".git/objects");
+    let blocked = (0..100)
+        .map(|value| {
+            write(&format!(
+                "fn one() {{}}\nlet a = {value}00;\nfn two() {{}}\n"
+            ))
+        })
+        .map(|oid| objects.join(&oid[..2]))
+        .find(|directory| !directory.exists())
+        .expect("an object directory that is not there");
+    std::fs::write(&blocked, "").expect("write");
+    assert_eq!(blob_of_comment_on(2), None);
+}
+
+/// A comment on a branch that is gone is not published at the lines it had there.
+#[test]
+fn publishing_is_held_back_by_a_source_that_does_not_resolve_any_more() {
+    let harness = Harness::new();
+    let git = |args: &[&str]| harness.fixture.git(args);
+    let head = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let _ = git(&["branch", "topic", &head]);
+    let _ = git(&["branch", "topic-base", &format!("{head}~1")]);
+    let review = created(
+        &harness,
+        &json!({ "sources": [
+            { "kind": "last_commit" },
+            { "kind": "range", "base": "topic-base", "head": "topic" },
+        ] }),
+    );
+    let id = review["id"].as_str().expect("review id");
+    let sources = stored(&harness, harness.fixture.root(), id).sources;
+    let path = harness
+        .fixture
+        .git(&["diff", "--name-only", "--diff-filter=AM", "HEAD~1", "HEAD"])
+        .lines()
+        .next()
+        .expect("a changed file")
+        .to_owned();
+    let _ = harness.json(
+        "code_review.add_comment",
+        &json!({ "review": id, "path": path, "source": sources[1].id, "body": "Why?" }),
+        SESSION,
+    );
+    let arguments = json!({ "review": id });
+    let _ = harness.ok("code_review.publish", &arguments, SESSION);
+    let _ = git(&["branch", "-D", "topic"]);
+    let refused = harness.call("code_review.publish", &arguments, SESSION);
+    assert!(refused.is_error, "{}", refused.output);
+    assert!(
+        refused.output.contains("does not resolve"),
+        "{}",
+        refused.output
+    );
+}

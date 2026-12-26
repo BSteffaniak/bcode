@@ -1,9 +1,10 @@
 //! Anchors and annotations.
 //!
 //! Persisted drafts, AI exchanges, and suggestions keep the existing `DraftAnchor` model. The
-//! document maps each one onto its file and anchor line. An anchor whose line no longer exists,
-//! or is no longer the same kind of line, is labeled outdated and shown at the file level; it is
-//! never moved to a different line.
+//! document maps each one onto its file and anchor line. An anchor made on other content than
+//! the file under review is shown where its lines are now, which `follow` finds; the anchor
+//! itself never changes. One whose lines changed, are not found for certain, or are no longer
+//! the same kind of line is labeled outdated and shown at the file level with its old text.
 //!
 //! An AI exchange asked from a thread (`ReviewAiExchange::thread_id`) is shown with that thread
 //! while the thread is among the annotations: at the thread's anchor, whatever moved it there (a
@@ -86,6 +87,9 @@ pub struct DocAnchor {
     /// Blob of the anchored side when a line anchor was made, when that side is a blob object
     /// (recorded on the persisted anchor; see [`DraftAnchor::blob_oid`]).
     pub blob_oid: Option<String>,
+    /// Blob of the other side, for a selection over both (recorded on the persisted anchor; see
+    /// [`DraftAnchor::other_blob_oid`]).
+    pub other_blob_oid: Option<String>,
 }
 
 impl DocAnchor {
@@ -97,6 +101,7 @@ impl DocAnchor {
             target: AnchorTarget::Review,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
         }
     }
 
@@ -129,6 +134,7 @@ impl DocAnchor {
             group: None,
             head_oid: self.head_oid.clone(),
             blob_oid: self.blob_oid.clone(),
+            other_blob_oid: self.other_blob_oid.clone(),
             reply_to: None,
         };
         match &self.target {
@@ -413,6 +419,7 @@ mod tests {
             group: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         }
     }
@@ -461,6 +468,7 @@ mod tests {
             target: AnchorTarget::Lines(lines),
             head_oid: Some("abc".to_owned()),
             blob_oid: Some("def".to_owned()),
+            other_blob_oid: None,
         };
         let draft = doc.to_draft_anchor();
         assert_eq!(draft.source_id.as_deref(), Some("s"));

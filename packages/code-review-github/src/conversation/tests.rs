@@ -302,6 +302,7 @@ fn anchor() -> DraftAnchor {
         group: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     }
 }
@@ -328,6 +329,7 @@ fn thread(id: &str, lines: Vec<ReviewBundleLine>, body: &str) -> ReviewBundleThr
         selected_diff_lines: Vec::new(),
         hunk_context: Vec::new(),
         summary_only: false,
+        outdated: false,
     }
 }
 
@@ -403,17 +405,20 @@ fn drafts_sort_threads_into_inline_comments_and_body_lines() {
     );
     assert_eq!(
         draft.summarized,
-        vec!["`src/a.rs:4`: On the file", "`src/a.rs:4`: Stack"]
+        ["`src/a.rs:4`: On the file", "`src/a.rs:4`: Stack"].map(|text| SummarizedComment {
+            text: text.to_owned(),
+            old_lines: None,
+        })
     );
     assert_eq!(draft.unplaced, vec!["`src/a.rs:4`: No lines"]);
     assert_eq!(draft.skipped_resolved, 1);
 
     assert_eq!(
-        review_body("Summary", &draft, true),
+        review_body("Summary", &draft, true).text,
         "Summary\n\n#### Comments outside the diff\n\n* `src/a.rs:4`: On the file\n\
          * `src/a.rs:4`: Stack\n* `src/a.rs:4`: No lines\n"
     );
-    assert_eq!(review_body("", &ReviewDraft::default(), true), "");
+    assert_eq!(review_body("", &ReviewDraft::default(), true).text, "");
     let threads = draft_threads(&draft);
     assert_eq!(
         threads[0],
@@ -743,4 +748,114 @@ fn a_lost_answer_never_sends_a_review_twice() {
         "{outcome:?}"
     );
     assert_eq!(calls, 5);
+}
+
+#[test]
+fn a_range_stays_within_one_hunk() {
+    // Lines 5 and 6 are in one hunk, 20 and 21 in another: GitHub refuses a range over both.
+    let across = thread(
+        "across",
+        [5, 6, 20, 21]
+            .into_iter()
+            .map(|line| diff_line(ReviewLineKind::Added, None, Some(line)))
+            .collect(),
+        "Both",
+    );
+    let draft = review_draft(&bundle(vec![across]));
+    assert_eq!(draft.inline[0].start_line, Some(20));
+    assert_eq!(draft.inline[0].line, 21);
+}
+
+#[test]
+fn an_outdated_comment_goes_into_the_body_with_its_old_lines() {
+    let mut outdated = thread("old", Vec::new(), "Why?");
+    outdated.anchor.kind = ReviewAnchorKind::File;
+    outdated.anchor.new_line = None;
+    outdated.summary_only = true;
+    outdated.outdated = true;
+    outdated.selected_diff_lines = vec!["+/// ```".into(), "+let a = 1;".into()];
+    let draft = review_draft(&bundle(vec![outdated]));
+    assert_eq!(draft.inline, []);
+    assert_eq!(
+        review_body("", &draft, false).text,
+        "#### Comments outside the diff\n\n* `src/a.rs` (outdated): Why?\n  \n  ````diff\n  \
+         +/// ```\n  +let a = 1;\n  ````\n"
+    );
+}
+
+#[test]
+fn a_range_ending_on_a_removed_line_runs_over_unchanged_lines() {
+    let lines = vec![
+        diff_line(ReviewLineKind::Removed, Some(5), None),
+        diff_line(ReviewLineKind::Context, Some(6), Some(5)),
+        diff_line(ReviewLineKind::Added, None, Some(6)),
+        diff_line(ReviewLineKind::Removed, Some(7), None),
+    ];
+    let draft = review_draft(&bundle(vec![thread("removed", lines, "Why?")]));
+    let comment = &draft.inline[0];
+    assert_eq!((comment.side, comment.line), (DiffSide::Old, 7));
+    assert_eq!(comment.start_line, Some(5));
+    assert_eq!(comment.start_side, Some(DiffSide::Old));
+}
+
+/// A bundle of `count` outdated comments, each saying `text` on `old` characters of old lines.
+fn outdated_bundle(count: usize, text: &str, old: usize) -> ReviewBundle {
+    let threads = (0..count).map(|index| {
+        let mut outdated = thread(
+            &format!("t{index}"),
+            Vec::new(),
+            &format!("{text} #{index}"),
+        );
+        outdated.summary_only = true;
+        outdated.outdated = true;
+        outdated.selected_diff_lines = vec![format!("+{}", "é".repeat(old))];
+        outdated
+    });
+    bundle(threads.collect())
+}
+
+#[test]
+fn a_body_too_long_for_github_loses_old_lines_first_and_never_a_comment() {
+    let long = outdated_bundle(40, "Why?", 2_000);
+    let body = review_body("", &review_draft(&long), false);
+    assert!(body.text.len() <= MAX_REVIEW_BODY, "{}", body.text.len());
+    let kept = body.text.matches("```diff").count();
+    assert!(kept > 10, "{kept}");
+    assert_eq!(kept + body.without_old_lines, 40);
+    for index in 0..40 {
+        assert!(body.text.contains(&format!("Why? #{index}\n")), "{index}");
+    }
+    let said = format!("The old lines of {} outdated", body.without_old_lines);
+    assert!(body.text.contains(&said));
+    let mut request = submit_request(Some(long), false);
+    request.replies = Vec::new();
+    let preview = preview_review(&request).expect("preview").preview;
+    assert!(preview.contains(&said), "{preview}");
+    assert!(!preview.contains("Submitting will fail"));
+
+    // Short ones keep everything and nothing is said.
+    let body = review_body("", &review_draft(&outdated_bundle(3, "Why?", 20)), false);
+    assert_eq!(body.without_old_lines, 0);
+    assert_eq!(body.text.matches("```diff").count(), 3);
+    assert!(!body.text.contains("left out"));
+}
+
+#[test]
+fn comments_too_long_for_github_are_refused_before_anything_is_sent() {
+    let text = "x".repeat(MAX_REVIEW_BODY / 2);
+    let request = submit_request(Some(outdated_bundle(3, &text, 10)), false);
+    let body = review_body(
+        "",
+        &review_draft(request.bundle.as_ref().expect("bundle")),
+        false,
+    );
+    assert_eq!(body.without_old_lines, 3);
+    assert_eq!(body.text.matches(&text).count(), 3, "no comment is cut");
+    let preview = preview_review(&request).expect("preview").preview;
+    assert!(preview.contains("Submitting will fail"), "it says so");
+    let refused = submit_review(&request).expect_err("too long");
+    assert!(
+        matches!(&refused, ReviewSourceError::InvalidRequest(reason) if reason.contains("65536")),
+        "{refused:?}"
+    );
 }

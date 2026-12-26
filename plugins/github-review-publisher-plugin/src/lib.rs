@@ -305,6 +305,7 @@ fn map_anchor(
             group: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         }),
         message: None,
@@ -435,7 +436,13 @@ fn submit_for_request(
     let pull_request = options.resolve_pull_request(&repository)?;
     let draft = review_draft(&request.bundle);
     if !draft.summarized.is_empty() && !options.fallback_file_comments_to_summary {
-        return Err(GitHubPublisherError::UnmappableComments(draft.summarized));
+        return Err(GitHubPublisherError::UnmappableComments(
+            draft
+                .summarized
+                .into_iter()
+                .map(|comment| comment.text)
+                .collect(),
+        ));
     }
     let response = GitHubReviewSource.submit_review(&submit_request(
         &options,
@@ -1497,10 +1504,12 @@ mod tests {
             group: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         };
         ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: "thread".to_string(),
             anchor: anchor.clone(),
             comments: vec![DraftComment {

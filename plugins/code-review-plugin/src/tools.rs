@@ -234,7 +234,7 @@ const SPECS: &[Spec] = &[
         name: "code_review.list_threads",
         access: Access::Read,
         series: false,
-        description: "List the review's comment threads: its own local threads (location, kind, severity, resolved, comments), pending suggested changes, and a page of its pull requests' threads on the forge (origin pull_request: author, comments, resolved, outdated, where each was written and where the review shows it now), as the review app last read them. Pass a thread_id to code_review.get_thread to read one in full.",
+        description: "List the review's comment threads: its own local threads (location now, where it was made when that differs, outdated with the old lines when its code changed, kind, severity, resolved, comments), pending suggested changes, and a page of its pull requests' threads on the forge (origin pull_request: author, comments, resolved, outdated, where each was written and where the review shows it now), as the review app last read them. Pass a thread_id to code_review.get_thread to read one in full.",
         schema: || {
             with_review(
                 json!({

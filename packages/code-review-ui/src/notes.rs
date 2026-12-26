@@ -18,9 +18,10 @@ use bcode_code_review_models::{
     ListExternalReviewImportsRequest, ListExternalReviewImportsResponse, ListPublishRecordsRequest,
     ListPublishRecordsResponse, ListReviewAiExchangesRequest, ListReviewAiExchangesResponse,
     ListReviewSuggestionsRequest, ListReviewSuggestionsResponse, ResolveThreadRequest,
-    ReviewAiExchange, ReviewAiExchangeStatus, ReviewPublishRecord, ReviewScope, ReviewSuggestion,
-    ReviewTarget, ReviewThreadKind, ReviewThreadSeverity, ReviewWorkspace, SaveDraftRequest,
-    SaveDraftResponse, SaveReviewSuggestionRequest, UpdateDraftRequest,
+    ReviewAiExchange, ReviewAiExchangeStatus, ReviewContentPinRequest, ReviewContentPinResponse,
+    ReviewPublishRecord, ReviewScope, ReviewSuggestion, ReviewTarget, ReviewThreadKind,
+    ReviewThreadSeverity, ReviewWorkspace, SaveDraftRequest, SaveDraftResponse,
+    SaveReviewSuggestionRequest, UpdateDraftRequest,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -197,12 +198,16 @@ pub enum Mutation {
     Save {
         /// Local comment id until the save completes.
         local: String,
+        /// The thread a reply joins; none for a new thread.
+        thread: Option<String>,
         /// Anchor.
         anchor: DraftAnchor,
         /// Body.
         body: String,
         /// Kind and severity to give a new thread.
         classify: Option<(ReviewThreadKind, ReviewThreadSeverity)>,
+        /// Working-tree content to keep first, so the comment can be followed.
+        pin: Option<ReviewContentPinRequest>,
     },
     /// Replace a draft's body.
     Update {
@@ -285,7 +290,7 @@ pub struct ReviewNotes {
     /// Pull request threads read from their providers (never persisted).
     remote_drafts: Vec<DraftComment>,
     remote: std::collections::BTreeMap<String, RemoteThreadInfo>,
-    /// Anchors recorded as published (with revision fields cleared).
+    /// Anchors recorded as published, as the comments were made.
     published: Vec<DraftAnchor>,
     exchanges: Vec<ReviewAiExchange>,
     suggestions: Vec<ReviewSuggestion>,
@@ -530,7 +535,7 @@ impl ReviewNotes {
         self.published = records
             .iter()
             .filter(|record| record.submitted)
-            .flat_map(|record| record.published_thread_anchors.iter().map(anchor_identity))
+            .flat_map(|record| record.published_thread_anchors.iter().cloned())
             .collect();
         self.touch();
     }
@@ -543,7 +548,11 @@ impl ReviewNotes {
                 .drafts
                 .iter()
                 .find(|draft| draft.thread_id == thread_id)
-                .is_some_and(|draft| self.published.contains(&anchor_identity(&draft.anchor)))
+                .is_some_and(|draft| {
+                    self.published
+                        .iter()
+                        .any(|published| published.same_place(&draft.anchor))
+                })
     }
 
     /// The annotations as the document shows them (imported threads included).
@@ -862,12 +871,20 @@ impl ReviewNotes {
             })
             .or(classify)
             .unwrap_or_default();
+        self.queue.push_back(Mutation::Save {
+            local: local.clone(),
+            thread: thread_id.clone(),
+            anchor: anchor.clone(),
+            body: body.clone(),
+            classify: classify.filter(|value| *value != Default::default()),
+            pin: None,
+        });
         self.drafts.push(DraftComment {
             comment_id: local.clone(),
             thread_id: thread_id
                 .unwrap_or_else(|| format!("{LOCAL_PREFIX}thread-{}", self.next_local)),
-            anchor: anchor.clone(),
-            body: body.clone(),
+            anchor,
+            body,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             session_id: None,
@@ -875,14 +892,21 @@ impl ReviewNotes {
             thread_kind: kind,
             severity,
         });
-        self.queue.push_back(Mutation::Save {
-            local: local.clone(),
-            anchor,
-            body,
-            classify: classify.filter(|value| *value != Default::default()),
-        });
         self.touch();
         local
+    }
+
+    /// Keep the working-tree content `pin` names before the queued draft `local` is saved, and
+    /// record it on its anchor.
+    pub fn pin_draft(&mut self, local: &str, content: Option<ReviewContentPinRequest>) {
+        for mutation in &mut self.queue {
+            if let Mutation::Save { local: id, pin, .. } = mutation
+                && id == local
+            {
+                *pin = content;
+                return;
+            }
+        }
     }
 
     /// Change a persisted draft's body at once and queue the update.
@@ -1051,7 +1075,7 @@ impl ReviewNotes {
         let mutation = self.running.take()?;
         self.touch();
         match (mutation, result) {
-            (Mutation::Save { local, .. }, MutationResult::Saved(saved)) => {
+            (Mutation::Save { local, anchor, .. }, MutationResult::Saved(saved)) => {
                 let saved = *saved;
                 if self.saved_threads.len() >= MAX_SAVED_THREADS {
                     self.saved_threads.pop_first();
@@ -1073,11 +1097,29 @@ impl ReviewNotes {
                     draft.thread_kind = kind;
                     draft.severity = severity;
                 }
+                // Replies queued meanwhile go to this thread: their anchor learns its content.
+                for queued in &mut self.queue {
+                    if let Mutation::Save { anchor: reply, .. } = queued
+                        && *reply == anchor
+                    {
+                        *reply = saved.anchor.clone();
+                    }
+                }
                 // Queued changes of the thread address it by its persisted id from now on.
                 if let Some(local_thread) = local_thread.filter(|thread| is_local(thread)) {
                     for draft in &mut self.drafts {
                         if draft.thread_id == local_thread {
                             draft.thread_id.clone_from(&saved.thread_id);
+                        }
+                    }
+                    for queued in &mut self.queue {
+                        if let Mutation::Save {
+                            thread: Some(thread),
+                            ..
+                        } = queued
+                            && *thread == local_thread
+                        {
+                            thread.clone_from(&saved.thread_id);
                         }
                     }
                     self.rename_exchange_threads(&local_thread, &saved.thread_id);
@@ -1182,24 +1224,24 @@ fn review_anchor() -> DraftAnchor {
         source_id: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     }
-}
-
-/// An anchor with its revision fields cleared: its identity for comparing anchors across
-/// revisions (published anchors, follow-up questions, duplicate suggestions).
-#[must_use]
-pub fn anchor_identity(anchor: &DraftAnchor) -> DraftAnchor {
-    let mut anchor = anchor.clone();
-    anchor.head_oid = None;
-    anchor.blob_oid = None;
-    anchor
 }
 
 /// Whether `id` is a local (unsaved) comment or thread id.
 #[must_use]
 pub fn is_local(id: &str) -> bool {
     id.starts_with(LOCAL_PREFIX)
+}
+
+/// Whether `thread_id` is a thread of the store: not one that is still being saved, imported, or
+/// of a pull request.
+#[must_use]
+pub fn is_stored_thread(thread_id: &str) -> bool {
+    !is_local(thread_id)
+        && !thread_id.starts_with(REMOTE_PREFIX)
+        && !thread_id.starts_with(EXTERNAL_PREFIX)
 }
 
 /// Load every annotation of the review.
@@ -1270,9 +1312,11 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
     } = scope;
     let done = match mutation {
         Mutation::Save {
+            thread,
             anchor,
             body,
             classify,
+            pin,
             ..
         } => {
             let scope = NoteScope {
@@ -1280,7 +1324,10 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
                 target,
                 scope,
             };
-            return save(&services, scope, anchor, body, classify)
+            let anchor = pinned(&services, anchor, pin).await;
+            // A reply to a thread that could not be saved starts it.
+            let thread = thread.filter(|thread| !is_local(thread));
+            return save(&services, scope, thread, anchor, body, classify)
                 .await
                 .unwrap_or_else(|error| MutationResult::Failed(error.message));
         }
@@ -1305,34 +1352,6 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
             })
             .await
             .map(drop),
-        Mutation::Resolve {
-            anchor, resolved, ..
-        } => services
-            .call(ResolveThreadRequest {
-                repo_path: repo_path.display().to_string(),
-                target,
-                scope,
-                anchor,
-                resolved,
-            })
-            .await
-            .map(drop),
-        Mutation::Classify {
-            anchor,
-            kind,
-            severity,
-            ..
-        } => services
-            .call(ClassifyThreadRequest {
-                repo_path: repo_path.display().to_string(),
-                target,
-                scope,
-                anchor,
-                thread_kind: kind,
-                severity,
-            })
-            .await
-            .map(drop),
         Mutation::SaveSuggestion { suggestion, .. } => services
             .call(SaveReviewSuggestionRequest {
                 repo_path: repo_path.display().to_string(),
@@ -1350,11 +1369,69 @@ pub async fn run(services: ReviewServices, scope: NoteScope, mutation: Mutation)
             };
             run_exchange(&services, scope, mutation).await
         }
+        mutation @ (Mutation::Resolve { .. } | Mutation::Classify { .. }) => {
+            let scope = NoteScope {
+                repo_path,
+                target,
+                scope,
+            };
+            run_thread(&services, scope, mutation).await
+        }
     };
     done.map_or_else(
         |error| MutationResult::Failed(error.message),
         |()| MutationResult::Done,
     )
+}
+
+/// Run a change of a whole thread.
+async fn run_thread(
+    services: &ReviewServices,
+    scope: NoteScope,
+    mutation: Mutation,
+) -> crate::services::ServiceResult<()> {
+    let NoteScope {
+        repo_path,
+        target,
+        scope,
+    } = scope;
+    match mutation {
+        Mutation::Resolve {
+            thread_id,
+            anchor,
+            resolved,
+            ..
+        } => services
+            .call(ResolveThreadRequest {
+                repo_path: repo_path.display().to_string(),
+                target,
+                scope,
+                anchor,
+                thread_id: Some(thread_id),
+                resolved,
+            })
+            .await
+            .map(drop),
+        Mutation::Classify {
+            thread_id,
+            anchor,
+            kind,
+            severity,
+            ..
+        } => services
+            .call(ClassifyThreadRequest {
+                repo_path: repo_path.display().to_string(),
+                target,
+                scope,
+                anchor,
+                thread_id: Some(thread_id),
+                thread_kind: kind,
+                severity,
+            })
+            .await
+            .map(drop),
+        _ => Ok(()),
+    }
 }
 
 /// Run a mutation of an AI exchange.
@@ -1409,27 +1486,31 @@ pub async fn move_drafts(
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
     drafts.retain(|draft| !is_local(&draft.comment_id));
     drafts.sort_by_key(|draft| draft.created_at_ms);
-    let mut threads = std::collections::BTreeSet::new();
-    let mut moved = std::collections::BTreeMap::new();
+    let mut moved: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for draft in drafts {
+        let joined = moved.get(&draft.thread_id).cloned();
+        let first = joined.is_none();
         let saved: SaveDraftResponse = services
             .call(SaveDraftRequest {
                 repo_path: to.repo_path.display().to_string(),
                 target: to.target.clone(),
                 scope: to.scope.clone(),
                 anchor: draft.anchor.clone(),
+                thread_id: joined,
                 body: draft.body.clone(),
             })
             .await
             .map_err(|error| error.message)?;
-        moved.insert(draft.thread_id.clone(), saved.draft.thread_id);
-        if threads.insert(draft.thread_id.clone()) {
+        let thread_id = saved.draft.thread_id;
+        moved.insert(draft.thread_id.clone(), thread_id.clone());
+        if first {
             let _: ClassifyThreadResponse = services
                 .call(ClassifyThreadRequest {
                     repo_path: to.repo_path.display().to_string(),
                     target: to.target.clone(),
                     scope: to.scope.clone(),
                     anchor: draft.anchor.clone(),
+                    thread_id: Some(thread_id.clone()),
                     thread_kind: draft.thread_kind,
                     severity: draft.severity,
                 })
@@ -1442,6 +1523,7 @@ pub async fn move_drafts(
                         target: to.target.clone(),
                         scope: to.scope.clone(),
                         anchor: draft.anchor.clone(),
+                        thread_id: Some(thread_id),
                         resolved: true,
                     })
                     .await
@@ -1530,10 +1612,39 @@ pub async fn move_agent_notes(
     Ok(())
 }
 
+/// `anchor` with the blob of the working-tree content `pin` keeps.
+///
+/// A file that no longer has the commented lines, or content that cannot be kept, leaves the
+/// anchor as it is.
+pub async fn pinned(
+    services: &ReviewServices,
+    mut anchor: DraftAnchor,
+    pin: Option<ReviewContentPinRequest>,
+) -> DraftAnchor {
+    let Some(pin) = pin else { return anchor };
+    let kept: Result<ReviewContentPinResponse, _> = services.call(pin).await;
+    let Some(blob) = kept.ok().and_then(|kept| kept.blob_oid) else {
+        return anchor;
+    };
+    let ends_on_old = match bcode_code_review::document::target_of(&anchor) {
+        bcode_code_review::document::AnchorTarget::Lines(lines) => {
+            lines.end_side == bcode_code_review_models::ReviewLineSide::Old
+        }
+        _ => return anchor,
+    };
+    if ends_on_old {
+        anchor.other_blob_oid.get_or_insert(blob);
+    } else {
+        anchor.blob_oid.get_or_insert(blob);
+    }
+    anchor
+}
+
 /// Save a draft, then give a new thread its kind and severity.
 async fn save(
     services: &ReviewServices,
     scope: NoteScope,
+    thread: Option<String>,
     anchor: DraftAnchor,
     body: String,
     classify: Option<(ReviewThreadKind, ReviewThreadSeverity)>,
@@ -1549,6 +1660,7 @@ async fn save(
             target: target.clone(),
             scope: scope.clone(),
             anchor: anchor.clone(),
+            thread_id: thread,
             body,
         })
         .await?;
@@ -1559,6 +1671,7 @@ async fn save(
                 target,
                 scope,
                 anchor,
+                thread_id: Some(saved.draft.thread_id.clone()),
                 thread_kind: kind,
                 severity,
             })
@@ -1638,6 +1751,7 @@ mod tests {
             source_id: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         }
     }
@@ -1676,6 +1790,38 @@ mod tests {
             notes.comment("c1").map(|draft| draft.body.as_str()),
             Some("edited")
         );
+    }
+
+    #[test]
+    fn a_reply_names_the_thread_it_joins() {
+        let thread_of = |job: Option<Mutation>| match job {
+            Some(Mutation::Save { thread, .. }) => thread,
+            other => panic!("a save: {other:?}"),
+        };
+        let mut notes = ReviewNotes::default();
+        let local = notes.add_draft(anchor(), "first".to_owned(), None, None, 1);
+        let draft = notes.comment(&local).cloned().expect("local draft");
+        // Written before the thread was saved, and after.
+        notes.add_draft(
+            anchor(),
+            "early".to_owned(),
+            Some(draft.thread_id.clone()),
+            None,
+            2,
+        );
+        assert_eq!(thread_of(notes.start_next()), None);
+        notes.finish(MutationResult::Saved(Box::new(persisted(&draft, "c1"))));
+        notes.add_draft(
+            anchor(),
+            "late".to_owned(),
+            Some("thread-1".to_owned()),
+            None,
+            3,
+        );
+        for _ in 0..2 {
+            assert_eq!(thread_of(notes.start_next()).as_deref(), Some("thread-1"));
+            notes.finish(MutationResult::Done);
+        }
     }
 
     fn exchange(

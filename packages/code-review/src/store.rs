@@ -448,6 +448,11 @@ store_operations! {
     review_thread(GetReviewThreadRequest) -> ReviewThreadResponse => review_thread_for_request;
     /// The provider-neutral bundle of a review.
     review_bundle(PublishReviewRequest) -> ReviewBundle => review_bundle_for_request;
+    /// [`Self::review_bundle`] with every thread where it was made, for a caller that knows the
+    /// review's versions better than the store and places the threads itself (see
+    /// [`crate::places::place_bundle`]).
+    unplaced_review_bundle(PublishReviewRequest) -> ReviewBundle
+        => unplaced_review_bundle_for_request;
     /// Preview publishing a review with a built-in publisher.
     publish_preview(PublishReviewRequest) -> PublishReviewPreviewResponse
         => publish_preview_for_request;
@@ -584,6 +589,15 @@ pub enum StoreError {
     /// does not read or write.
     #[error("review guide rejected: {0}")]
     Guide(#[from] crate::guide::document::GuideDocumentError),
+    /// Where some comments are now could not be read, so their review cannot be published.
+    #[error(transparent)]
+    PlacesUnknown(#[from] crate::places::PlacesUnknown),
+    /// A source whose comments would be published does not resolve.
+    #[error(transparent)]
+    SourceUnresolved(#[from] crate::places::SourceUnresolved),
+    /// A request names a thread its review does not have.
+    #[error("the review has no thread {0}")]
+    UnknownThread(String),
 }
 
 fn review_context_for_request(
@@ -720,6 +734,16 @@ fn review_bundle_for_request(
     request: PublishReviewRequest,
     config: &CodeReviewConfig,
 ) -> Result<ReviewBundle, StoreError> {
+    let (repo_path, workspace) = (request.repo_path.clone(), request.workspace.clone());
+    let mut bundle = unplaced_review_bundle_for_request(request, config)?;
+    place_threads(&repo_path, workspace, &mut bundle)?;
+    Ok(bundle)
+}
+
+fn unplaced_review_bundle_for_request(
+    request: PublishReviewRequest,
+    config: &CodeReviewConfig,
+) -> Result<ReviewBundle, StoreError> {
     let workspace = request.workspace.clone();
     let (summary, surfaces) = if let Some(workspace) = workspace.clone() {
         let materialization =
@@ -765,6 +789,7 @@ fn review_bundle_for_request(
         hydrate_bundle_line_anchor_metadata(&mut selected_lines, &thread.anchor);
         ReviewBundleThread {
             summary_only: false,
+            outdated: false,
             thread_id: thread.thread_id,
             anchor: thread.anchor,
             comments: thread.comments,
@@ -798,6 +823,78 @@ fn review_bundle_for_request(
         threads,
         generated_at_ms: now_ms(),
     })
+}
+
+/// Put `bundle`'s threads where their code is now (see [`crate::places::place_bundle`]).
+///
+/// Threads of a pull request source stay as they were made, since its provider is not asked. A
+/// source that Git alone resolves and that fails to is an error while it has unresolved threads.
+fn place_threads(
+    repo_path: &str,
+    workspace: Option<ReviewWorkspace>,
+    bundle: &mut ReviewBundle,
+) -> Result<(), StoreError> {
+    if bundle.threads.is_empty() {
+        return Ok(());
+    }
+    // Without a workspace, every comment is on the one target.
+    let one_target = workspace.is_none();
+    let (sources, presentation) = workspace.map_or_else(
+        || {
+            let source = ReviewSource {
+                id: "target".to_owned(),
+                label: String::new(),
+                kind: source_kind_of_target(&bundle.target),
+                included: true,
+            };
+            (vec![source], None)
+        },
+        |workspace| (workspace.sources, workspace.presentation),
+    );
+    let data = crate::data::ReviewData::default();
+    let (commits, others): (Vec<ReviewSource>, Vec<ReviewSource>) = sources
+        .iter()
+        .filter(|source| source.included)
+        .cloned()
+        .partition(crate::session::may_be_commit_series);
+    let mut resolved = data
+        .resolve_sources(&bcode_code_review_models::ResolveReviewSourcesRequest {
+            repo_path: repo_path.to_owned(),
+            sources: others,
+            provider_resolutions: Vec::new(),
+            browse: bcode_code_review_models::BrowseOptions::default(),
+        })
+        .map_err(|error| StoreError::Git(error.to_string()))?
+        .sources;
+    let mut series = BTreeMap::new();
+    for source in &commits {
+        let saved = presentation
+            .as_ref()
+            .and_then(|presentation| presentation.series_views.get(&source.id));
+        let Ok(commits) = crate::session::resolve_commit_series(
+            &data,
+            std::path::Path::new(repo_path),
+            source,
+            saved,
+        ) else {
+            continue;
+        };
+        resolved.extend(commits.all());
+        if let Some(state) = commits.state {
+            series.insert(source.id.clone(), state);
+        }
+    }
+    crate::places::check_sources(&sources, &resolved, bundle)?;
+    let groups_of = |anchor: &DraftAnchor| {
+        if one_target {
+            (0..resolved.len()).collect()
+        } else {
+            crate::placement::groups_of(anchor, &resolved, &series)
+        }
+    };
+    Ok(crate::places::place_bundle(
+        &data, repo_path, &resolved, groups_of, bundle,
+    )?)
 }
 
 fn review_summary_from_materialization(
@@ -1165,7 +1262,8 @@ fn publish_submit_for_request(
             published_thread_anchors: bundle
                 .threads
                 .iter()
-                .map(|thread| thread.anchor.clone())
+                .filter_map(|thread| thread.comments.first())
+                .map(|comment| comment.anchor.clone())
                 .collect(),
             output: response.output.clone(),
             message: response.message.clone(),
@@ -1355,6 +1453,10 @@ fn publish_local_markdown(bundle: &ReviewBundle) -> String {
     output
 }
 
+/// What the Markdown exports say of a thread whose lines changed; its context is the old text.
+const OUTDATED_NOTE: &str =
+    "* Outdated: the commented lines changed or were not found; they are shown as they were\n";
+
 fn push_local_markdown_thread(output: &mut String, thread: &ReviewBundleThread) {
     let status = if thread.resolved_at_ms.is_some() {
         "resolved"
@@ -1377,6 +1479,9 @@ fn push_local_markdown_thread(output: &mut String, thread: &ReviewBundleThread) 
     }
     if let Some(resolved_at_ms) = thread.resolved_at_ms {
         let _ = writeln!(output, "* Resolved at: `{resolved_at_ms}`");
+    }
+    if thread.outdated {
+        output.push_str(OUTDATED_NOTE);
     }
     output.push('\n');
     for comment in &thread.comments {
@@ -1433,6 +1538,9 @@ fn publish_markdown(bundle: &ReviewBundle) -> String {
         }
         if thread.anchor.is_file_anchor {
             output.push_str("* Anchor kind: `file`\n");
+        }
+        if thread.outdated {
+            output.push_str(OUTDATED_NOTE);
         }
         if let Some(session_id) = &thread.session_id {
             let _ = write!(output, "* Bcode session: `{session_id}`\n\n");
@@ -1902,6 +2010,35 @@ fn review_target_from_source_kind(kind: &ReviewSourceKind) -> Option<ReviewTarge
     }
 }
 
+/// The workspace source that reviews `target`.
+fn source_kind_of_target(target: &ReviewTarget) -> ReviewSourceKind {
+    match target.clone() {
+        ReviewTarget::WorkingTreeUnstaged => ReviewSourceKind::WorkingTreeUnstaged,
+        ReviewTarget::IndexStaged => ReviewSourceKind::IndexStaged,
+        ReviewTarget::WorkingTreeAndIndex => ReviewSourceKind::WorkingTreeAndIndex,
+        ReviewTarget::LastCommit => ReviewSourceKind::LastCommit,
+        ReviewTarget::CommitRange {
+            base,
+            head,
+            merge_base,
+        } => ReviewSourceKind::CommitRange {
+            base,
+            head,
+            merge_base,
+        },
+        ReviewTarget::BranchCompare {
+            base_branch,
+            head_branch,
+            merge_base,
+        } => ReviewSourceKind::BranchCompare {
+            base_branch,
+            head_branch,
+            merge_base,
+        },
+        ReviewTarget::Repository => ReviewSourceKind::Repository,
+    }
+}
+
 fn workspace_legacy_review_key(workspace: &ReviewWorkspace) -> Result<Option<String>, StoreError> {
     let Some(target) = workspace
         .sources
@@ -2157,6 +2294,7 @@ fn save_draft_for_request(
                     &target_kind,
                     &target_json,
                     request.anchor,
+                    request.thread_id.as_deref(),
                     &request.body,
                 )
                 .await
@@ -2213,6 +2351,7 @@ fn link_thread_session_for_request(
                     &target_kind,
                     &target_json,
                     &request.anchor,
+                    request.thread_id.as_deref(),
                     &request.session_id,
                 )
                 .await
@@ -2239,6 +2378,7 @@ fn resolve_thread_for_request(
                     &target_kind,
                     &target_json,
                     &request.anchor,
+                    request.thread_id.as_deref(),
                     request.resolved,
                 )
                 .await
@@ -2265,6 +2405,7 @@ fn classify_thread_for_request(
                     &target_kind,
                     &target_json,
                     &request.anchor,
+                    request.thread_id.as_deref(),
                     request.thread_kind,
                     request.severity,
                 )

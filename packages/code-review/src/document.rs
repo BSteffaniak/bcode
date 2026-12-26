@@ -22,6 +22,7 @@ mod anchors;
 mod build;
 mod compare;
 mod fenwick;
+mod follow;
 mod gaps;
 mod interval;
 mod items;
@@ -37,13 +38,15 @@ pub(crate) mod tests;
 pub use anchors::{AnchorLines, AnchorTarget, Annotations, DocAnchor, target_of};
 pub use build::estimate_rows;
 pub use compare::{ComparisonSummary, GroupComparison, VersionStep};
+pub use follow::AnchorPlace;
 pub use interval::IntervalSet;
 pub use items::{
     AgentThreadItem, AnchorPlacement, CompareNoteItem, CompareView, ComposerItem, FileDetailsItem,
     FileEndItem, FileHeaderItem, FileLoad, FileNoticeItem, FileVersionsItem, GapItem, GapState,
     GutterEntry, GutterEntryKind, HunkHeaderItem, LayerNumber, LayoutMode, LineContent, LineItem,
-    LineKind, LinePairItem, OutdatedReason, PairSide, PlaceholderItem, RemovedSinceItem,
-    ReviewItem, SourceHeaderItem, SourceIntroItem, StackLayerLabel, ThreadItem, Uncommitted,
+    LineKind, LinePairItem, OriginalPlace, OutdatedReason, PairSide, PlaceholderItem,
+    RemovedSinceItem, ReviewItem, SourceHeaderItem, SourceIntroItem, StackLayerLabel, ThreadItem,
+    Uncommitted,
 };
 pub use keys::{FileKey, FileNoticeKind, FileRef, ItemKey};
 pub use navigation::{

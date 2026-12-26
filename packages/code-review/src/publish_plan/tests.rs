@@ -87,6 +87,7 @@ fn anchor(
         group: None,
         head_oid: None,
         blob_oid: None,
+        other_blob_oid: None,
         reply_to: None,
     }
 }
@@ -106,6 +107,7 @@ fn thread(id: &str, anchor: DraftAnchor) -> PublishThread {
             thread_kind: ReviewThreadKind::Note,
             severity: ReviewThreadSeverity::Info,
         }],
+        place: None,
     }
 }
 
@@ -418,4 +420,76 @@ fn bundle_threads_carry_the_selected_lines_of_the_target_diff() {
         bundle_thread(&outside, Some(&hunks)).selected_lines,
         Vec::new()
     );
+}
+
+#[test]
+fn threads_are_planned_where_their_code_is_now() {
+    let sources = [source(
+        "s",
+        ReviewSourceKind::PullRequest {
+            provider: PROVIDER.into(),
+            repository: "o/r".into(),
+            number: 7,
+        },
+    )];
+    let resolved = resolved("s");
+    let plan_sources = [PlanSource {
+        source: &sources[0],
+        resolved: Some(&resolved),
+        stack: None,
+    }];
+    let made = anchor(
+        Some("s"),
+        ReviewAnchorKind::Range,
+        (None, Some((2, 2))),
+        ReviewLineKind::Added,
+    );
+    let mut moved = thread("moved", made.clone());
+    moved.place = Some(CurrentPlace {
+        anchor: anchor(
+            Some("s"),
+            ReviewAnchorKind::Range,
+            (None, Some((9, 9))),
+            ReviewLineKind::Added,
+        ),
+        outdated: false,
+        unknown: false,
+        original: Vec::new(),
+        omitted: 0,
+    });
+    let mut outdated = thread("outdated", made.clone());
+    outdated.place = Some(CurrentPlace::outdated(
+        &made,
+        vec![bcode_code_review_models::ReviewOriginalLine {
+            kind: ReviewLineKind::Added,
+            line: 2,
+            text: "let old = 1;".into(),
+        }],
+        2,
+    ));
+    let bundles = plan(
+        vec![moved, outdated],
+        &plan_sources,
+        Some(PROVIDER),
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        summary(&bundles),
+        vec![(
+            Some(7),
+            vec![("moved".into(), false), ("outdated".into(), true)]
+        )]
+    );
+    let [moved, outdated] = bundles[0].threads.as_slice() else {
+        panic!("two threads");
+    };
+    assert_eq!(moved.anchor.new_line, Some(9));
+    let outdated = bundle_thread(outdated, None);
+    assert!(outdated.outdated && outdated.summary_only);
+    assert_eq!(outdated.anchor.new_line, None);
+    assert_eq!(
+        outdated.selected_diff_lines,
+        ["+let old = 1;", " … 2 more lines"]
+    );
+    assert_eq!(outdated.comments[0].anchor, made);
 }

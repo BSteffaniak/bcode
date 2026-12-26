@@ -584,6 +584,8 @@ pub struct Asked {
     pub title: String,
     /// Start a new session in permission bypass (the asker chose it in the composer).
     pub bypass: bool,
+    /// Working-tree content to keep first, so the question can be followed.
+    pub pin: Option<bcode_code_review_models::ReviewContentPinRequest>,
 }
 
 /// Ask: persist the exchange, create the session and bind it to the review (`binding`, whose
@@ -604,8 +606,7 @@ pub async fn ask(
     now_ms: u64,
 ) -> Result<ReviewAiExchange, Box<(ReviewAiExchange, String)>> {
     let save = |exchange: ReviewAiExchange| {
-        let services = services.clone();
-        let scope = scope.clone();
+        let (services, scope) = (services.clone(), scope.clone());
         async move {
             services
                 .call(SaveReviewAiExchangeRequest {
@@ -619,15 +620,17 @@ pub async fn ask(
                 .map_err(|error| error.message)
         }
     };
-    exchange = match save(exchange.clone()).await {
-        Ok(saved) => saved,
-        Err(error) => return Err(Box::new((exchange, error))),
-    };
     let Asked {
         prompt: text,
         title,
         bypass,
+        pin,
     } = question;
+    exchange.anchor = crate::notes::pinned(&services, exchange.anchor, pin).await;
+    exchange = match save(exchange.clone()).await {
+        Ok(saved) => saved,
+        Err(error) => return Err(Box::new((exchange, error))),
+    };
     let follow_up = exchange.session_id.clone();
     let linked = async {
         if let Some(session) = follow_up {
@@ -670,16 +673,7 @@ pub async fn ask(
             .send_message(session.clone(), text)
             .await
             .map_err(|error| error.message)?;
-        services
-            .call(LinkThreadSessionRequest {
-                repo_path: scope.repo_path.display().to_string(),
-                target: scope.target.clone(),
-                scope: scope.scope.clone(),
-                anchor: exchange.anchor.clone(),
-                session_id: session.clone(),
-            })
-            .await
-            .map_err(|error| error.message)?;
+        link_session(&services, &scope, &exchange, &session).await?;
         Ok::<_, String>(session)
     }
     .await;
@@ -701,6 +695,28 @@ pub async fn ask(
             Err(Box::new((recorded, error)))
         }
     }
+}
+
+/// Link `session` to the thread `exchange` was asked from, or to the one at its anchor.
+async fn link_session(
+    services: &ReviewServices,
+    scope: &NoteScope,
+    exchange: &ReviewAiExchange,
+    session: &str,
+) -> Result<(), String> {
+    services
+        .call(LinkThreadSessionRequest {
+            repo_path: scope.repo_path.display().to_string(),
+            target: scope.target.clone(),
+            scope: scope.scope.clone(),
+            anchor: exchange.anchor.clone(),
+            thread_id: (exchange.thread_id.clone())
+                .filter(|thread| crate::notes::is_stored_thread(thread)),
+            session_id: session.to_owned(),
+        })
+        .await
+        .map(drop)
+        .map_err(|error| error.message)
 }
 
 /// Phase of a linked session's answer.

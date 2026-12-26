@@ -166,6 +166,7 @@ fn draft(thread: &str, path: &str, new_line: u32) -> DraftComment {
             group: None,
             head_oid: None,
             blob_oid: None,
+            other_blob_oid: None,
             reply_to: None,
         },
         body: "body".into(),
