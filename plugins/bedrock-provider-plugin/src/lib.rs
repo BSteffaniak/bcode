@@ -8659,6 +8659,31 @@ mod tests {
         .collect()
     }
 
+    /// The host builds requests beside a turn, such as summaries, without any cache points.
+    #[test]
+    fn a_mantle_request_beside_a_turn_opts_out_when_caching_is_off() {
+        let mut request = test_model_turn_request();
+        request.metadata.clear();
+        request.system_prompt = Some("Summarize.".to_string());
+        bcode_prompt_cache::planning::apply_auxiliary_prompt_cache(
+            &mut request,
+            bcode_model::PromptCacheMode::Off,
+            &bcode_model::ModelCacheInfo {
+                capabilities: bcode_model::sorted_set([
+                    bcode_model::ModelCacheCapability::ExplicitCachePoints,
+                ]),
+                ..bcode_model::ModelCacheInfo::default()
+            },
+        );
+        let body = build_mantle_openai_request(&request, "openai.gpt-5.6-sol")
+            .expect("request should build");
+        assert_eq!(
+            body["prompt_cache_options"],
+            serde_json::json!({"mode": "explicit"})
+        );
+        assert_eq!(cache_marks(&body), [] as [&str; 0], "{body}");
+    }
+
     #[tokio::test]
     async fn a_turn_with_caching_off_sends_no_cache_mark_on_any_route() {
         use bcode_model::ModelApiSurface::{Messages, Responses};

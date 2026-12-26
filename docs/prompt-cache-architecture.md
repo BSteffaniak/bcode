@@ -55,6 +55,18 @@ excluding the mutable tail so the newest point advances each round. Two rules ke
 Automatic-prefix models receive hints (`mode`, `key`, `cache_system_prompt`, `cache_tools`) but no
 message points.
 
+With the mode `off`, the plan is `PromptCacheHints::off()` and no points. Default hints are not off:
+their mode is `auto`. Requests that the host sends beside a turn, such as summaries, carry the
+configured `off` too, through `apply_auxiliary_prompt_cache`. Every provider plugin calls
+`ModelTurnRequest::enforce_prompt_cache_mode` before it builds a request, so leftover points and
+contradictory hints or provider options cannot ask for caching.
+
+Newer OpenAI models cache on their own unless a request selects the `explicit` mode. With caching
+off, the Bedrock Mantle Responses request therefore keeps `prompt_cache_options.mode = "explicit"`
+without any breakpoint for models that declare `explicit_prompt_cache`: that mode without a
+breakpoint neither reads nor writes the cache. The adapter knows them by the metadata
+`model_cache_capabilities`, so the host also adds it to requests beside a turn when caching is off.
+
 ## Verification
 
 `run_prompt_cache_scenarios` works over any `BlockingModelProviderInvoker` and reports a versioned

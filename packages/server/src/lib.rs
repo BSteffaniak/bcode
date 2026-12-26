@@ -375,6 +375,9 @@ struct InvariantSelectorRuntime {
     state_root: PathBuf,
     plugins: bcode_plugin::PluginRuntimeHost,
     config: bcode_config::InvariantsConfig,
+    prompt_cache_mode: bcode_model::PromptCacheMode,
+    /// Cache capabilities of `model`.
+    cache: bcode_model::ModelCacheInfo,
     model: InvariantSelectorModel,
     guidance: Arc<Mutex<BTreeMap<SessionId, invariant_guidance::InvariantGuidance>>>,
     full_fallback: Arc<Mutex<BTreeSet<SessionId>>>,
@@ -3468,11 +3471,28 @@ async fn invariant_selector_runtime(
         state_root: state.state_root.clone(),
         plugins: state.plugins.clone(),
         config: config.invariants.clone(),
+        prompt_cache_mode: config.model.effective_prompt_cache_mode(),
+        cache: target.cache,
         model,
         guidance: Arc::clone(&state.invariant_guidance),
         full_fallback: Arc::clone(&state.invariant_full_fallback),
         generations: Arc::clone(&state.invariant_guidance_generation),
     })
+}
+
+/// Apply the configured cache mode to a request that the host sends beside a session's own turns.
+///
+/// `cache` describes the resolved model that the request goes to.
+fn apply_auxiliary_prompt_cache(
+    request: &mut ModelTurnRequest,
+    config: &bcode_config::BcodeConfig,
+    cache: &bcode_model::ModelCacheInfo,
+) {
+    bcode_prompt_cache::planning::apply_auxiliary_prompt_cache(
+        request,
+        config.model.effective_prompt_cache_mode(),
+        cache,
+    );
 }
 
 async fn prepare_initial_invariant_guidance(
@@ -3712,14 +3732,13 @@ enum InvariantSelectorRun {
     Failed,
 }
 
-async fn run_invariant_selector(
+fn invariant_selector_request(
     runtime: &InvariantSelectorRuntime,
     session_id: SessionId,
     catalog: &invariant_guidance::InvariantCatalog,
     task: &str,
     source_sequence: u64,
-    timeout_ms: Option<std::num::NonZeroU64>,
-) -> InvariantSelectorRun {
+) -> ModelTurnRequest {
     let prompt = format!(
         "Select the repository invariants most relevant to the task. Return JSON only with shape {{\"task_summary\":\"brief summary\",\"selected\":[1,2]}}. Select at most {} entries. Use only the exact numeric references below.\n\nTask/progress:\n{}\n\nInvariant catalog:\n{}",
         runtime.config.max_selected,
@@ -3730,7 +3749,7 @@ async fn run_invariant_selector(
         max_output_tokens: Some(512),
         ..ModelParameters::default()
     };
-    let request = ModelTurnRequest {
+    let mut request = ModelTurnRequest {
         context_lineage: None,
         session_id: session_id.into(),
         turn_id: format!("invariant-selector-{session_id}-{source_sequence}"),
@@ -3757,6 +3776,23 @@ async fn run_invariant_selector(
             "invariant_selector".to_string(),
         )]),
     };
+    bcode_prompt_cache::planning::apply_auxiliary_prompt_cache(
+        &mut request,
+        runtime.prompt_cache_mode,
+        &runtime.cache,
+    );
+    request
+}
+
+async fn run_invariant_selector(
+    runtime: &InvariantSelectorRuntime,
+    session_id: SessionId,
+    catalog: &invariant_guidance::InvariantCatalog,
+    task: &str,
+    source_sequence: u64,
+    timeout_ms: Option<std::num::NonZeroU64>,
+) -> InvariantSelectorRun {
+    let request = invariant_selector_request(runtime, session_id, catalog, task, source_sequence);
     let response = if let Some(timeout_ms) = timeout_ms {
         let task_runtime = runtime.clone();
         let mut selector_task =
@@ -26327,7 +26363,7 @@ async fn assemble_model_turn_request(
         execution_turn_id(trigger_event),
     );
     insert_reasoning_metadata(&mut metadata, &parameters);
-    insert_model_cache_metadata(&mut metadata, &model_cache_info);
+    bcode_prompt_cache::planning::insert_model_cache_metadata(&mut metadata, &model_cache_info);
     if !static_context.prompt_profile_layers.is_empty() {
         metadata.insert(
             "prompt_profile_layers".to_string(),
@@ -27170,32 +27206,6 @@ async fn resolve_model_reasoning_info_from_provider(
     .await
     .ok()?;
     select_model_info(&models.models, selected_model_id).and_then(|model| model.reasoning)
-}
-
-fn insert_model_cache_metadata(
-    metadata: &mut BTreeMap<String, String>,
-    cache_info: &bcode_model::ModelCacheInfo,
-) {
-    let capabilities = cache_info
-        .capabilities
-        .iter()
-        .map(|x| model_cache_capability_name(*x))
-        .collect::<Vec<_>>()
-        .join(",");
-    metadata.insert("model_cache_capabilities".to_string(), capabilities);
-}
-
-const fn model_cache_capability_name(
-    capability: bcode_model::ModelCacheCapability,
-) -> &'static str {
-    match capability {
-        bcode_model::ModelCacheCapability::PromptCacheKey => "prompt_cache_key",
-        bcode_model::ModelCacheCapability::AutomaticPrefixCache => "automatic_prefix_cache",
-        bcode_model::ModelCacheCapability::ExplicitCachePoints => "explicit_cache_points",
-        bcode_model::ModelCacheCapability::CacheUsageReporting => "cache_usage_reporting",
-        bcode_model::ModelCacheCapability::ProviderState => "provider_state",
-        bcode_model::ModelCacheCapability::PreviousResponseId => "previous_response_id",
-    }
 }
 
 async fn append_model_request_trace(
@@ -38884,6 +38894,7 @@ mod tests {
     }
 
     include!("session_operations/submission_tests.rs");
+    mod bedrock_prompt_cache;
     mod bedrock_thinking;
     mod cancellation;
     mod judgement_quality;
@@ -47126,7 +47137,7 @@ library = "test"
         request.system_prompt = Some("stable instructions".to_string());
         request.prompt_cache.mode = bcode_model::PromptCacheMode::Auto;
         request.prompt_cache.cache_system_prompt = true;
-        insert_model_cache_metadata(
+        bcode_prompt_cache::planning::insert_model_cache_metadata(
             &mut request.metadata,
             &bcode_model::ModelCacheInfo {
                 capabilities: bcode_model::sorted_set([
@@ -69711,6 +69722,31 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[tokio::test]
+    async fn an_invariant_selector_request_keeps_caching_off() {
+        let sessions = SessionManager::default();
+        let session_id = sessions
+            .create_session(None, test_working_directory())
+            .await
+            .expect("session should be created")
+            .id;
+        let mut state = test_server_state_with_fake_provider(sessions);
+        let config = &mut state.startup_config;
+        config.invariants.mode = bcode_config::InvariantGuidanceMode::Relevant;
+        config.model.provider_plugin_id = Some("bcode.fake-provider".to_owned());
+        config.model.model_id = Some("fake-cache-explicit".to_owned());
+        config.model.prompt_cache.mode = bcode_model::PromptCacheMode::Off;
+        let runtime = invariant_selector_runtime(&state, session_id)
+            .await
+            .expect("relevant invariants are selected");
+        let catalog = invariant_guidance::parse_catalog("# Rules\n\n* **One.** First rule.\n")
+            .expect("catalog");
+        let request = invariant_selector_request(&runtime, session_id, &catalog, "task", 1);
+        drop(runtime);
+        test_model_provider::assert_caching_is_off(&request);
+        drop(state);
+    }
+
+    #[tokio::test]
     async fn invariant_selector_streams_output_through_push_delivery() {
         let state = test_server_state_with_fake_provider(SessionManager::default());
         let runtime = InvariantSelectorRuntime {
@@ -69720,6 +69756,8 @@ library = "libbcode_shell_plugin.dylib"
                 .to_path_buf(),
             plugins: state.plugins.clone(),
             config: bcode_config::InvariantsConfig::default(),
+            prompt_cache_mode: bcode_model::PromptCacheMode::default(),
+            cache: bcode_model::ModelCacheInfo::default(),
             model: InvariantSelectorModel {
                 provider_plugin_id: Some("bcode.fake-provider".to_owned()),
                 model_id: "fake-echo".to_owned(),

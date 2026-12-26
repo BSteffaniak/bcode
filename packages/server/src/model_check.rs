@@ -192,7 +192,7 @@ fn check_request(
         },
         structured_output: None,
         context_management: bcode_model::ContextManagementRequest::default(),
-        prompt_cache: bcode_model::PromptCacheHints::default(),
+        prompt_cache: bcode_model::PromptCacheHints::off(),
         conversation_reuse: bcode_model::ConversationReuseHints::default(),
         metadata: BTreeMap::new(),
     }

@@ -7,6 +7,22 @@ use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 
+/// Assert that `request` turns caching off, also for a model that caches on its own.
+///
+/// The request must go to a model that declares explicit cache points, and say so: an adapter
+/// opts out of the model's own caching only then.
+pub fn assert_caching_is_off(request: &ModelTurnRequest) {
+    assert_eq!(request.prompt_cache, bcode_model::PromptCacheHints::off());
+    let capabilities = request
+        .metadata
+        .get(bcode_prompt_cache::planning::MODEL_CACHE_CAPABILITIES_METADATA_KEY)
+        .expect("the request names what the model can cache");
+    assert!(
+        capabilities.contains("explicit_cache_points"),
+        "{capabilities}"
+    );
+}
+
 pub type TurnEvents = TypedServiceEventSink<ProviderTurnEvent>;
 
 /// A test's turns, over a fake provider that answers every other operation.

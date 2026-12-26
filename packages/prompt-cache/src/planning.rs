@@ -8,9 +8,9 @@
 use crate::estimated_tokens_from_chars;
 use bcode_model::{
     ContentBlock, MessageRole, ModelCacheCapability, ModelCacheInfo, ModelMessage,
-    PromptCacheHints, PromptCacheMode, PromptCachePoint,
+    ModelTurnRequest, PromptCacheHints, PromptCacheMode, PromptCachePoint,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum rolling conversation breakpoints the host places in one request.
 ///
@@ -30,6 +30,54 @@ pub const MIN_MESSAGES_FOR_CONVERSATION_CACHE: usize = 3;
 
 /// Label the host attaches to conversation-prefix cache points.
 pub const CONVERSATION_PREFIX_LABEL: &str = "conversation_prefix";
+
+/// Request metadata key that names the cache capabilities of the resolved model.
+pub const MODEL_CACHE_CAPABILITIES_METADATA_KEY: &str = "model_cache_capabilities";
+
+/// Record in a request's `metadata` what the resolved model can cache.
+///
+/// Provider adapters learn from it how the model caches; the value is a comma-separated list of
+/// capability names, which can be empty.
+pub fn insert_model_cache_metadata(
+    metadata: &mut BTreeMap<String, String>,
+    cache: &ModelCacheInfo,
+) {
+    let capabilities = cache
+        .capabilities
+        .iter()
+        .map(|capability| match capability {
+            ModelCacheCapability::PromptCacheKey => "prompt_cache_key",
+            ModelCacheCapability::AutomaticPrefixCache => "automatic_prefix_cache",
+            ModelCacheCapability::ExplicitCachePoints => "explicit_cache_points",
+            ModelCacheCapability::CacheUsageReporting => "cache_usage_reporting",
+            ModelCacheCapability::ProviderState => "provider_state",
+            ModelCacheCapability::PreviousResponseId => "previous_response_id",
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    metadata.insert(
+        MODEL_CACHE_CAPABILITIES_METADATA_KEY.to_string(),
+        capabilities,
+    );
+}
+
+/// Apply the configured cache mode to a request that the host sends beside a session's turns.
+///
+/// Such a request plans no cache points: while caching is on, default hints leave it to the
+/// provider. With [`PromptCacheMode::Off`] the request says so, and also names what the model can
+/// cache, because an adapter must opt out for a model that otherwise caches on its own.
+pub fn apply_auxiliary_prompt_cache(
+    request: &mut ModelTurnRequest,
+    mode: PromptCacheMode,
+    cache: &ModelCacheInfo,
+) {
+    if mode.is_enabled() {
+        request.prompt_cache = PromptCacheHints::default();
+    } else {
+        request.prompt_cache = PromptCacheHints::off();
+        insert_model_cache_metadata(&mut request.metadata, cache);
+    }
+}
 
 /// Inputs for [`plan_prompt_cache`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +279,41 @@ mod tests {
             ttl_seconds: bcode_model::sorted_set([30 * 60]),
             min_prefix_tokens,
         }
+    }
+
+    #[test]
+    fn a_request_beside_a_turn_names_what_the_model_caches_only_to_turn_it_off() {
+        let base = bcode_model::ModelTurnRequest {
+            context_lineage: None,
+            session_id: bcode_session_models::SessionId::new().into(),
+            turn_id: "beside".to_owned(),
+            model_id: "model".to_owned(),
+            provider_context: bcode_model::ProviderRequestContext::default(),
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            tool_call_policy: bcode_model::ToolCallRequestPolicy::default(),
+            tool_schema_mode: None,
+            parameters: bcode_model::ModelParameters::default(),
+            structured_output: None,
+            context_management: bcode_model::ContextManagementRequest::default(),
+            prompt_cache: PromptCacheHints::default(),
+            conversation_reuse: bcode_model::ConversationReuseHints::default(),
+            metadata: BTreeMap::new(),
+        };
+        let cache = explicit_cache(None);
+        let mut request = base.clone();
+        apply_auxiliary_prompt_cache(&mut request, PromptCacheMode::Auto, &cache);
+        assert_eq!(request, base);
+        apply_auxiliary_prompt_cache(&mut request, PromptCacheMode::Off, &cache);
+        assert_eq!(request.prompt_cache, PromptCacheHints::off());
+        assert_eq!(
+            request.metadata,
+            BTreeMap::from([(
+                MODEL_CACHE_CAPABILITIES_METADATA_KEY.to_owned(),
+                "prompt_cache_key,explicit_cache_points".to_owned()
+            )])
+        );
     }
 
     fn plan(

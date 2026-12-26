@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 const MODEL: &str = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
 
 /// Answer one Anthropic Messages request per stream and return the received bodies.
-fn simulated_service(
+pub(super) fn simulated_service(
     answers: Vec<Vec<Value>>,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<Value>>) {
     use std::io::{BufRead as _, Read as _, Write as _};
@@ -92,7 +92,7 @@ fn response(blocks: &[Value], stop_reason: &str) -> Vec<Value> {
     events
 }
 
-fn bedrock_state(sessions: SessionManager) -> ServerState {
+pub(super) fn bedrock_state(sessions: SessionManager) -> ServerState {
     let plugins = load_test_plugins(
         &bcode_plugin::PluginSelection {
             mode: bcode_plugin::PluginSelectionMode::Explicit,

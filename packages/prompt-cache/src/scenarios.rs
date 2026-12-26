@@ -7,7 +7,10 @@
 
 use crate::analysis::{analyze_rounds, analyze_warm_repeat};
 use crate::expectations::{PromptCacheExpectationOverrides, expectations_from_claims};
-use crate::planning::{PromptCachePlanInput, estimated_tool_definition_tokens, plan_prompt_cache};
+use crate::planning::{
+    PromptCachePlanInput, estimated_tool_definition_tokens, insert_model_cache_metadata,
+    plan_prompt_cache,
+};
 use bcode_model::contract::client::{
     CapabilitiesEndpoint, CapabilitiesRequest, ModelsEndpoint, ModelsRequest,
 };
@@ -334,30 +337,10 @@ where
         );
         request.prompt_cache = hints;
         if mode.is_enabled() {
-            self.annotate_cache_capabilities(request);
+            // Adapters that key explicit behavior on it (for example Responses-surface adapters)
+            // then behave as in production.
+            insert_model_cache_metadata(&mut request.metadata, &self.model.cache);
         }
-    }
-
-    /// Mirror the host's `model_cache_capabilities` metadata so adapters that key explicit
-    /// behavior on it (for example Responses-surface adapters) behave as in production.
-    fn annotate_cache_capabilities(&self, request: &mut ModelTurnRequest) {
-        let capabilities = self
-            .model
-            .cache
-            .capabilities
-            .iter()
-            .map(|capability| {
-                serde_json::to_value(capability)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_default()
-            })
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>()
-            .join(",");
-        request
-            .metadata
-            .insert("model_cache_capabilities".to_string(), capabilities);
     }
 
     fn cold_and_warm(

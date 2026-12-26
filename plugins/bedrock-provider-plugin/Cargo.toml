@@ -44,6 +44,9 @@ tokio = { workspace = true, features = [
 ] }
 tracing = { workspace = true }
 
+[dev-dependencies]
+bcode_prompt_cache = { workspace = true }
+
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
 # component with one of them; workspace builds never select them.

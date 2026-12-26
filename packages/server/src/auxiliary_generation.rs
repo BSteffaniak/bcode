@@ -284,7 +284,12 @@ async fn run(
     if cancellation.is_cancelled() {
         return Err("auxiliary generation cancelled".into());
     }
-    let request = prepare_request(&input);
+    let mut request = prepare_request(&input);
+    super::apply_auxiliary_prompt_cache(
+        &mut request,
+        &state.session_config(input.session_id).await,
+        &input.target.cache,
+    );
     if local_request_estimate(&request).tokens > input.max_input_tokens {
         return Err("auxiliary request exceeds input allowance".into());
     }

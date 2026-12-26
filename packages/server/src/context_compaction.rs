@@ -3942,6 +3942,11 @@ async fn prepare_synthesis_request(
         prompt_text,
         turn_id.clone(),
     );
+    super::apply_auxiliary_prompt_cache(
+        &mut request,
+        &state.session_config(session_id).await,
+        &target.cache,
+    );
     request.structured_output = Some(contract.request());
     let negotiation = super::resolve_model_feature_negotiation(
         state,
@@ -5239,6 +5244,56 @@ mod coverage_tests {
             event_count: 10,
             estimated_reclaimable_tokens: 10_000,
         }
+    }
+
+    #[tokio::test]
+    async fn a_summary_request_keeps_caching_off() {
+        let sessions = bcode_session::SessionManager::default();
+        let session_id = sessions
+            .create_session(None, std::env::temp_dir())
+            .await
+            .unwrap()
+            .id;
+        let mut state = crate::tests::test_server_state_with_fake_provider(sessions);
+        state.startup_config.model.prompt_cache.mode = bcode_model::PromptCacheMode::Off;
+        let selection = SessionModelSelection {
+            provider_plugin_id: Some("bcode.fake-provider".into()),
+            model_id: Some("fake-cache-explicit".into()),
+            ..SessionModelSelection::default()
+        };
+        let estimate = |tokens| bcode_session_models::LocalContextEstimate {
+            tokens,
+            algorithm_version: crate::context_accounting::LOCAL_CONTEXT_ESTIMATOR_VERSION,
+        };
+        let policy = budget::ResolvedSummaryPolicy::resolve(budget::SummaryBudgetInput {
+            provider_id: "bcode.fake-provider".into(),
+            model_id: "fake-cache-explicit".into(),
+            context_window: 100_000,
+            requested_max_output_tokens: None,
+            retained_requested_max_output_tokens: None,
+            provider_max_output_tokens: None,
+            before: estimate(50_000),
+            retained_without_summary: estimate(1_000),
+            minimum_reclaim_tokens: 1_000,
+            preferred_summary_tokens: 1_500,
+            maximum_summary_bytes: 8_192,
+            maximum_response_bytes: 16_384,
+        })
+        .unwrap();
+        let (request, _) = Box::pin(prepare_synthesis_request(
+            &state,
+            session_id,
+            &selection,
+            &transcript(Vec::new(), None),
+            "Summarize.",
+            response::ResponseContract::Update,
+            &TurnCancelState::default(),
+            &policy,
+        ))
+        .await
+        .unwrap();
+        crate::test_model_provider::assert_caching_is_off(&request);
+        drop(state);
     }
 
     #[test]

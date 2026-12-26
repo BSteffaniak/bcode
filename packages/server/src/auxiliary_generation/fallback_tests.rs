@@ -29,6 +29,8 @@ const PROFILE: &str = "auxiliary-small";
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Model IDs of the auxiliary attempts the fixture received, in order.
 static ATTEMPTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The requests of the same attempts.
+static REQUESTS: Mutex<Vec<ModelTurnRequest>> = Mutex::new(Vec::new());
 
 /// Delegates discovery to the fake provider and scripts auxiliary turns by model ID.
 #[derive(Default)]
@@ -114,6 +116,7 @@ impl TurnFixture for FixtureProvider {
             return fake.run_turn(cx, request, events, cancellation).await;
         }
         ATTEMPTS.lock().unwrap().push(request.model_id.clone());
+        REQUESTS.lock().unwrap().push(request.clone());
         for event in scripted_events(&request.model_id) {
             events.emit(event).await.unwrap();
         }
@@ -130,6 +133,7 @@ struct Fixture {
 /// A session on `session_model` whose configured auxiliary profile selects `profile_model`.
 async fn fixture(profile_model: &str, session_model: &str) -> Fixture {
     ATTEMPTS.lock().unwrap().clear();
+    REQUESTS.lock().unwrap().clear();
     let root = tempfile::tempdir().unwrap();
     let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
     let session_id = sessions
@@ -206,6 +210,31 @@ async fn working_configured_model_wins_over_the_session_binding() {
     assert_eq!(result.model_id, WORKING_MODEL);
     assert_eq!(attempts(), [WORKING_MODEL]);
     drop(fixture);
+    drop(guard);
+}
+
+#[tokio::test]
+async fn auxiliary_requests_carry_the_configured_cache_mode() {
+    let guard = TEST_LOCK.lock().await;
+    for mode in [
+        bcode_model::PromptCacheMode::Auto,
+        bcode_model::PromptCacheMode::Off,
+    ] {
+        // The model declares explicit cache points; the fixture fails its turn after recording it.
+        let mut fixture = fixture(OFFLINE_MODEL, WORKING_MODEL).await;
+        fixture.state.startup_config.model.prompt_cache.mode = mode;
+        generate(&fixture).await.expect_err("transport failure");
+        let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
+        assert_eq!(requests.len(), 1);
+        if mode.is_enabled() {
+            assert_eq!(
+                requests[0].prompt_cache,
+                bcode_model::PromptCacheHints::default()
+            );
+        } else {
+            crate::test_model_provider::assert_caching_is_off(&requests[0]);
+        }
+    }
     drop(guard);
 }
 

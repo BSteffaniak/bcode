@@ -1785,6 +1785,7 @@ dependencies = [
  "bcode_model_schema",
  "bcode_openai_responses",
  "bcode_plugin_sdk",
+ "bcode_prompt_cache",
  "bcode_session_models",
  "bcode_xray",
  "bmux_plugin_sdk",

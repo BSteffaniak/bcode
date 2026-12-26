@@ -752,6 +752,7 @@ impl ModelHostOperations {
             provider_context,
             max_output_tokens,
         );
+        super::apply_auxiliary_prompt_cache(&mut request, &state.startup_config, &target.cache);
         request
             .structured_output
             .clone_from(&turn.structured_output);
@@ -1316,18 +1317,28 @@ mod tests {
         let state = Arc::new(crate::tests::test_server_state_with_fake_provider(
             bcode_session::SessionManager::default(),
         ));
+        let host = host_for_model("fake-echo", settings, external_auth_binding);
+        host.bind_server(&state);
+        (host, state)
+    }
+
+    fn host_for_model(
+        model_id: &str,
+        settings: BTreeMap<String, String>,
+        external_auth_binding: Option<String>,
+    ) -> Arc<ModelHostOperations> {
         let mut config = bcode_config::BcodeConfig::default();
         config.model.external_auth_binding = external_auth_binding;
         config.model.profiles.insert(
             "fixed".into(),
             bcode_config::ModelProfileConfig {
                 provider_plugin_id: "bcode.fake-provider".into(),
-                model_id: Some("fake-echo".into()),
+                model_id: Some(model_id.into()),
                 settings,
                 ..Default::default()
             },
         );
-        let host = Arc::new(ModelHostOperations::new(
+        Arc::new(ModelHostOperations::new(
             config,
             Admission {
                 allowed_plugin_id: "plugin".into(),
@@ -1337,9 +1348,7 @@ mod tests {
                 max_scope_seconds: 900,
                 custody: None,
             },
-        ));
-        host.bind_server(&state);
-        (host, state)
+        ))
     }
 
     async fn call_host(
@@ -1443,6 +1452,20 @@ mod tests {
         );
         assert!(prepared.request.provider_context.env.is_empty());
         assert!(prepared.credential_custody.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hosted_turn_keeps_caching_off() {
+        let mut state = crate::tests::test_server_state_with_fake_provider(
+            bcode_session::SessionManager::default(),
+        );
+        state.startup_config.model.prompt_cache.mode = bcode_model::PromptCacheMode::Off;
+        let prepared = host_for_model("fake-cache-explicit", BTreeMap::new(), None)
+            .prepare_turn(&state, "caching-off", &retained_test_turn())
+            .await
+            .unwrap();
+        crate::test_model_provider::assert_caching_is_off(&prepared.request);
+        drop(state);
     }
 
     #[tokio::test]
