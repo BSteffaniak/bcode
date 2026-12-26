@@ -261,7 +261,8 @@ impl<'a> SessionData<'a> {
             .or_else(|| self.view.get().and_then(|view| view.title.as_deref()))
     }
 
-    /// Direct child count from the best source: glance, probe, then listings.
+    /// Direct child count from the best source: glance, probe, then listings. `None` when
+    /// unknown or zero.
     #[must_use]
     pub fn child_count(&self) -> Option<u64> {
         self.glance
@@ -359,8 +360,9 @@ impl<'a> BandData<'a> {
     /// The revision of what `band` draws from this data: the plane records each band's picture
     /// once per revision and size, and replays it while panning.
     ///
-    /// It does not cover [`SessionData::issue`], nor, below `Outline`, the window (whose title
-    /// a band may fall back to): a change to those alone keeps the revision.
+    /// It does not cover [`SessionData::issue`], a child's spinner frame, nor, below `Outline`,
+    /// the window (whose title a band may fall back to): a change to those alone keeps the
+    /// revision.
     #[must_use]
     pub fn revision(&self, band: DetailBand) -> ComponentRevision {
         let mut hasher = DefaultHasher::new();

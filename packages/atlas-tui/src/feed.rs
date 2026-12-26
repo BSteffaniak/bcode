@@ -7,9 +7,9 @@
 //!
 //! Paging and trimming keep the resident window bounded: [`FeedCommand::LoadOlder`] prepends one
 //! page of complete older turns (falling back to a larger latest window when the page cannot be
-//! spliced on in isolation), and [`FeedCommand::Trim`] evicts whole turns before the newest items
-//! while the reader follows the tail. The tail always stays attached to live delivery, so no
-//! newer page is ever missing.
+//! spliced on in isolation), and [`FeedCommand::Trim`] evicts items before the newest ones, even
+//! partway through a turn, while the reader follows the tail. The tail always stays attached to
+//! live delivery, so no newer page is ever missing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +48,7 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 pub enum FeedCommand {
     /// Prepend one page of older history.
     LoadOlder,
-    /// Evict whole turns so at most about this many items stay resident.
+    /// Evict older items, even partway through a turn, so about this many stay resident.
     Trim {
         /// Items to keep at the tail.
         keep: usize,
@@ -159,7 +159,7 @@ pub const fn older_page(sequence: u64) -> ProjectionWindowRequest {
 
 /// Follow `session_id` until `sink` reports it is gone, `commands` closes or the first
 /// attachment fails. A closed `commands` is not noticed while a resynchronization is still
-/// reattaching.
+/// reattaching. A command that arrives while the feed waits for a dormant daemon is discarded.
 pub async fn run_feed(
     client: BcodeClient,
     session_id: SessionId,
@@ -482,7 +482,7 @@ async fn load_older(
     Ok(())
 }
 
-/// Evict whole turns before the newest `keep` items; returns whether anything was evicted.
+/// Evict items before the newest `keep`; returns whether anything was evicted.
 fn trim(view: &mut SessionView, keep: usize) -> bool {
     let transcript = &view.snapshot().transcript;
     let count = transcript.items.len();

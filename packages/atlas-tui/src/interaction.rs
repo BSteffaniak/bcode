@@ -37,7 +37,7 @@ pub struct Question {
     pub choices: Vec<Choice>,
     /// Whether several choices may be selected.
     pub multiple: bool,
-    /// Whether a typed answer is accepted.
+    /// Whether the question allows a typed answer; neither [`Answer`] nor the panel enforces it.
     pub custom: bool,
 }
 
@@ -154,7 +154,8 @@ impl Answer {
         }
     }
 
-    /// Select choice `index` of the current question (toggling it for multiple choice).
+    /// Select choice `index` of the current question (toggling it for multiple choice). An
+    /// `index` without a choice is ignored.
     ///
     /// # Panics
     /// When the choice exists but this answer has no entry for the current question (it was
@@ -241,7 +242,8 @@ pub fn generic_response(text: &str) -> ToolExchangeResolution {
 }
 
 /// The interaction adapter capability Atlas declares while resolving `interaction`, so the
-/// daemon routes the resolution to a consumer that supports its schema and version.
+/// daemon routes the resolution to a consumer that supports its schema and version. `None` when
+/// it lacks a schema, a schema version or a producer.
 #[must_use]
 pub fn adapter_for(
     interaction: &InteractionViewSummary,

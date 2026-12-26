@@ -14,9 +14,10 @@
 //! 5. Inline child slots are measured from the transcript rows just painted.
 //!
 //! Input: typing goes to the selected session's composer at any zoom (with a floating
-//! composer strip when its band draws none); plane navigation uses modifier chords from the
-//! `atlas.plane` keymap scope; the mouse selects, snaps, drags titles (pinning), resizes
-//! edges, pans the background, scrolls transcripts and zooms elsewhere.
+//! composer strip when its band draws none); plane navigation uses the keys of the
+//! `atlas.plane` keymap scope (modifier chords, Esc, and `/` while the composer is empty); the
+//! mouse selects, snaps, drags titles (pinning), resizes edges, pans the background, scrolls
+//! transcripts and zooms elsewhere.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -74,7 +75,7 @@ use crate::world::{DrawnZone, ROOT, Relayout, World};
 pub trait Host {
     /// Run `dispatch` for `panel`; its settlement comes back as [`AppMessage::Settled`].
     fn dispatch(&self, panel: PanelId, dispatch: Dispatch);
-    /// Send `command` to `panel`'s feed.
+    /// Send `command` to `panel`'s feed. Only a live follow acts on it.
     fn feed(&self, panel: PanelId, command: FeedCommand);
     /// Start following `session` for `panel`: `live` for the selected panel (a pageable
     /// window with its composer state), otherwise a condensed window.
@@ -2044,7 +2045,8 @@ impl<H: Host> Atlas<H> {
     // ---------------------------------------------------------------------------------------
     // Snap and navigation
 
-    /// Fly to `node`, morph it to the viewport and lock there; select it.
+    /// Fly to `node`, morph it to the viewport and lock there; select it. A node the world has
+    /// not numbered ([`crate::world::Ids`]) is ignored.
     pub fn snap_to(&mut self, node: &NodeId) -> Outcome {
         let Some(id) = self.world.ids.get(node) else {
             return Outcome::default();

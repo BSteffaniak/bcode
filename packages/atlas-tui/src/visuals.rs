@@ -95,7 +95,8 @@ impl Visuals {
 
     /// The render `node` needs, if any: it is drawn `width` cells wide and its kind declares
     /// `declaration`. Nothing is asked while the current revision is shown or failed, while
-    /// any render of this node is in flight, or while [`MAX_IN_FLIGHT`] renders run.
+    /// any render of this node is in flight, or while [`MAX_IN_FLIGHT`] renders run. A returned
+    /// request counts as in flight until [`Self::complete`] answers it.
     pub fn want(
         &mut self,
         data: &PluginData<'_>,

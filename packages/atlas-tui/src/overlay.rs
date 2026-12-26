@@ -26,7 +26,7 @@ pub struct SearchHit {
     pub title: String,
     /// Its working directory.
     pub detail: String,
-    /// Its ancestors' titles, outermost first (`…` first while more are being looked up).
+    /// Its ancestors' titles, outermost first (`…` first when some are not known).
     pub ancestry: Vec<String>,
     /// When it last changed (sort key, newest first).
     pub updated: u64,
@@ -55,7 +55,7 @@ impl Search {
         &self.query
     }
 
-    /// Edit the query with a key or paste; returns whether it changed.
+    /// Edit the query with a key or paste (only its first line); returns whether it changed.
     pub fn edit(&mut self, event: &Event) -> bool {
         match event {
             Event::Key(stroke) => match stroke.key {
@@ -345,7 +345,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Read the current values from `world`.
+    /// Read the current values from `world`; until then the popup lists no settings.
     pub fn describe(&mut self, world: &World) {
         self.values = Setting::ALL
             .iter()

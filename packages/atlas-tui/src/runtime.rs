@@ -420,7 +420,8 @@ impl ClientHost {
     }
 
     /// Report to `handle` from now on, and start the data driver and the plugin
-    /// notification subscription.
+    /// notification subscription. [`Host`] requests for daemon work made before this are
+    /// dropped.
     pub fn attach(&self, handle: RuntimeHandle<Message>) {
         let _ = self.inner.handle.set(handle.clone());
         self.subscribe_plugins(handle.clone());
@@ -905,6 +906,9 @@ pub struct Launch {
 }
 
 /// Run Atlas on `writer` (a terminal of `size`) until the user quits.
+///
+/// The caller enters and restores the terminal's mode. Clipboard sequences go to standard
+/// output, not to `writer`.
 ///
 /// # Errors
 /// Terminal, input and presentation failures.

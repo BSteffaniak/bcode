@@ -67,6 +67,7 @@ pub use launch::{AtlasArgs, LaunchError};
 /// The host has already selected state and configuration for this process. Atlas starts the
 /// daemon through `client` when none runs, and again when it went away while Atlas waited.
 /// It builds its own runtimes, so call it from a thread that is not inside an async runtime.
+/// `args.path` becomes the process's working directory.
 ///
 /// # Errors
 /// * Invalid arguments (including a session that is not a session id) or configured Atlas

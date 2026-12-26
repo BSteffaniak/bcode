@@ -13,7 +13,8 @@ pub const PANEL_SCOPE: &str = "atlas.panel";
 /// Scope active while the dock (a pending permission or question) has the keyboard.
 pub const DOCK_SCOPE: &str = "atlas.dock";
 /// Scope of plane navigation chords, checked before the composer's: only keys bound here
-/// leave the composer.
+/// leave the composer. An unmodified character still types into a non-empty composer, and a
+/// focused dock keeps the key for [`Action::Parent`].
 pub const PLANE_SCOPE: &str = "atlas.plane";
 /// Prefix of every Atlas scope.
 pub const SCOPE_PREFIX: &str = "atlas.";
@@ -344,6 +345,10 @@ pub struct AtlasKeymap {
 impl AtlasKeymap {
     /// The defaults with `overrides` (scope → key → action id) applied.
     ///
+    /// Overriding an action replaces all its default keys in that scope, and an empty action id
+    /// unbinds a key. An action the scope does not have, and a sequence of several keys, are
+    /// accepted but never fire.
+    ///
     /// # Errors
     /// * A malformed key or conflicting override.
     pub fn new(overrides: BTreeMap<String, BTreeMap<String, String>>) -> Result<Self, KeymapError> {
@@ -385,7 +390,8 @@ impl Default for AtlasKeymap {
     }
 }
 
-/// `[tui.keybindings.scopes."atlas.*"]` from Bcode's configuration.
+/// `[tui.keybindings.scopes."atlas.*"]` from Bcode's configuration; empty when the
+/// configuration cannot be loaded.
 #[must_use]
 pub fn configured_overrides() -> BTreeMap<String, BTreeMap<String, String>> {
     bcode_config::load_config()

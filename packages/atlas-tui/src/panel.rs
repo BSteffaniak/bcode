@@ -72,8 +72,8 @@ pub struct Dispatch {
     /// What the user asked for, for status and errors.
     pub label: &'static str,
     /// For a send prepared with `PrepareComposerSubmission`: the ordinary submission to run
-    /// when the session has no managed (external-harness) target. A managed target runs the
-    /// prepared `SubmitManagedMessage` instead.
+    /// when the session has no managed (external-harness) target or preparing fails. A managed
+    /// target runs the prepared `SubmitManagedMessage` instead.
     pub native: Option<Box<SessionViewAction>>,
 }
 
@@ -149,7 +149,7 @@ pub struct SessionPanel {
     pub paging_failed: bool,
     /// Resident items when the loading page was asked for.
     pub paging_baseline: usize,
-    /// Text of the last submission, restored when it fails.
+    /// Text of the last submission, restored to an empty composer when it fails.
     pub last_submitted: Option<String>,
     /// The feed could not attach.
     pub failed: Option<String>,
@@ -422,7 +422,8 @@ impl SessionPanel {
     }
 
     /// Send the composer: an answer to the pending question when typing one, else a message
-    /// (steering the running turn when one runs).
+    /// (steering the running turn when one runs). A typed answer sends the whole response at
+    /// once, even with other questions unanswered.
     pub fn submit(&mut self) -> Handled {
         let text = self.composer_text();
         if text.trim().is_empty() {

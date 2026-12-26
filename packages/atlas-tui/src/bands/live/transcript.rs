@@ -98,7 +98,8 @@ impl TranscriptUi {
     }
 
     /// Collection rows item `key` occupies in the last measured layout: its source-mapped
-    /// slot, the geometry a nested child card placed inline at its spawn item derives from.
+    /// slot (its reserved child rows included), the geometry a nested child card placed inline
+    /// at its spawn item derives from.
     #[must_use]
     pub fn item_rows(&self, key: &str) -> Option<Range<u64>> {
         let list = self.list.borrow();

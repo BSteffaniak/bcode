@@ -63,7 +63,8 @@ pub async fn connect(client: &BcodeClient) -> Result<(), LaunchError> {
         .map_err(|error| LaunchError::Daemon(error.to_string()))
 }
 
-/// The session to open: `requested`, else a new one in the current directory.
+/// The session to open: `requested` (parsed, not looked up), else a new one in the current
+/// directory.
 ///
 /// # Errors
 /// * `requested` is not a session id, or creating a session fails.

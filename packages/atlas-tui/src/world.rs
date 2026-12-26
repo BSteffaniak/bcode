@@ -166,7 +166,8 @@ pub struct World {
     pub coordinator: Coordinator,
     /// The last residency plan.
     pub plan: TierPlan,
-    /// Inline child slots measured from parents' transcripts, in parent panel cells.
+    /// Inline child slots measured from parents' transcripts, in parent panel cells, keyed by
+    /// (parent, child).
     pub slots: BTreeMap<(SessionId, SessionId), Rect>,
     /// Plane numbers.
     pub ids: Ids,
@@ -334,7 +335,8 @@ impl World {
     }
 
     /// Lay out again when the graph's structure or the view changed, or place the children
-    /// of parents whose measured slots changed; returns what changed.
+    /// of parents whose measured slots changed; returns what changed. `now_ms` is Unix time in
+    /// milliseconds, for age filters.
     pub fn relayout(&mut self, now_ms: u64) -> Relayout {
         let key = (self.graph.structure_revision(), self.view_revision);
         if self.laid_out == Some(key) {

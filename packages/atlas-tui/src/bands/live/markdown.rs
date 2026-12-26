@@ -38,7 +38,8 @@ pub struct MarkdownCache {
 
 impl MarkdownCache {
     /// The rows of `source` (item `key` at `revision`) at `width` cells, rendering them when
-    /// the cached rows are of another revision or width.
+    /// the cached rows are of another revision or width. Changes to `source`, `streaming` or
+    /// `theme` alone are not noticed.
     pub fn rows(
         &mut self,
         key: &str,
