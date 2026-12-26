@@ -54,6 +54,11 @@ pub struct AgentConfig {
 /// * `web` — patterns matched against URL arguments for web/network tools.
 /// * `external_directory` — single action governing file read and write paths resolving
 ///   outside the session working directory. It does not check shell commands.
+///
+/// The keys of `read`, `write`, `edit` and `web` are globs in which `*` also matches `/`.
+/// Invalid globs are ignored, and of several matching rules the most specific wins. A path
+/// glob must match the whole path as reported, without normalization. The bundled filesystem
+/// tools report absolute paths, so `src/**` does not match their files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "permission")]
 pub struct PermissionConfig {
@@ -63,7 +68,9 @@ pub struct PermissionConfig {
     #[config_doc(map_key = "<tool-id>")]
     #[serde(default)]
     pub tools: BTreeMap<String, Action>,
-    /// Shell command rules.
+    /// Shell command rules: text globs in which only `*` is special. Matching does not
+    /// backtrack, so `a*b` does not match `abxb`. A command that no command rule of either
+    /// kind matches is denied.
     #[config_doc(map_key = "<pattern>")]
     #[serde(default)]
     pub command: BTreeMap<String, Action>,
@@ -71,7 +78,9 @@ pub struct PermissionConfig {
     /// `<arg>` (any one value), `/regex/flags` (whole-value match), `[a | b c]` (optional
     /// alternatives, repeatable with a following `*`), `<options>*` (dash-led options and
     /// their values), and a final `...` (zero or more arguments) are supported.
-    /// An invalid pattern causes shell commands to be denied.
+    /// An invalid pattern causes shell commands to be denied. Among matching patterns, deny
+    /// wins over ask over allow. Without `command_policy`, a matching pattern overrides
+    /// `command` rules, except when the winning one is a deny without `*`.
     #[config_doc(map_key = "<word-pattern>")]
     #[serde(default)]
     pub command_patterns: BTreeMap<String, Action>,
@@ -85,7 +94,7 @@ pub struct PermissionConfig {
     #[serde(default)]
     pub read: BTreeMap<String, Action>,
     /// Rules keyed by path glob for file writes in any category other than `edit`, and for
-    /// shell output redirections.
+    /// shell output redirections, which are denied when no rule matches.
     #[config_doc(map_key = "<path-glob>")]
     #[serde(default)]
     pub write: BTreeMap<String, Action>,
@@ -109,7 +118,8 @@ pub struct PermissionConfig {
 /// Version 1 evaluates the implicit legacy base followed by these layers; the last
 /// matching layer wins independently for each command. However, an `ask` or `deny`
 /// rule that only might match, because words depend on runtime values, is not
-/// relaxed by a later layer.
+/// relaxed by a later layer. The base is resolved like any layer: within it too, deny wins
+/// over ask over allow, not the most specific pattern.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[serde(deny_unknown_fields)]
 pub struct CommandPolicy {
