@@ -78,12 +78,18 @@ pub trait ManagedHarnessStore: Send + Sync {
 
     /// Acquire verified ownership before any native I/O and hold it until the method returns.
     /// Transfers require positive proof of prior release, not a daemon heartbeat timeout alone.
+    ///
+    /// # Errors
+    /// Fails when the owner is stale or foreign, or ownership cannot be verified.
     fn acquire(
         &self,
         owner: &HarnessOwner,
     ) -> impl Future<Output = Result<Self::OwnershipGuard, ManagedHarnessError>> + Send;
 
     /// Lease/namespace and durable generation verification; parentage does not pass this check.
+    ///
+    /// # Errors
+    /// Fails for a stale or foreign owner and for unavailable canonical state.
     fn load(
         &self,
         owner: &HarnessOwner,
@@ -92,6 +98,11 @@ pub trait ManagedHarnessStore: Send + Sync {
     /// Hold explicit parent-assistance consent and both canonical owners through native delivery.
     /// Implementations without such admission must reject supplied grants and assistance responses.
     /// Controls revoke admission before their native side effect, even if the control later fails.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`] for an Open with parent
+    /// assistance or an assistance response. Implementations fail when consent or ownership
+    /// cannot be verified.
     fn assistance_guard(
         &self,
         owner: &HarnessOwner,
@@ -111,6 +122,10 @@ pub trait ManagedHarnessStore: Send + Sync {
 
     /// Claim the exact selected envelope, independently of legacy Open.
     /// Stores without selected-launch persistence must fail before native effects.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// claim cannot be admitted or recorded.
     fn claim_selected(
         &self,
         owner: &HarnessOwner,
@@ -121,6 +136,10 @@ pub trait ManagedHarnessStore: Send + Sync {
     }
 
     /// Commit selected target and requested/effective model evidence under the exact claim.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// evidence cannot be committed under the claim.
     fn commit_selected(
         &self,
         owner: &HarnessOwner,
@@ -132,6 +151,10 @@ pub trait ManagedHarnessStore: Send + Sync {
     }
 
     /// Preserve uncertainty without authorizing another selected delivery.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// marker cannot be committed.
     fn uncertain_selected(
         &self,
         owner: &HarnessOwner,
@@ -145,6 +168,9 @@ pub trait ManagedHarnessStore: Send + Sync {
     /// `New`. Retain canonical request identity/content for conflict detection. If any prior claim
     /// exists, return its committed response or `Uncertain`, never `New`.
     /// Auth requests are forbidden here; sensitive payloads must never enter this store.
+    ///
+    /// # Errors
+    /// Fails for a stale owner, a rejected or conflicting request, and unavailable storage.
     fn claim(
         &self,
         owner: &HarnessOwner,
@@ -153,6 +179,9 @@ pub trait ManagedHarnessStore: Send + Sync {
 
     /// Persist validated native evidence using an exact retained claim identity. Response commit
     /// must atomically update binding/receipt/interaction projections and reject terminal reopening.
+    ///
+    /// # Errors
+    /// Fails when the evidence is rejected for this owner and claim or cannot be committed.
     fn commit(
         &self,
         owner: &HarnessOwner,
@@ -162,6 +191,9 @@ pub trait ManagedHarnessStore: Send + Sync {
 
     /// Preserve delivery uncertainty after a failed native call. Failure to commit this marker
     /// must still leave the earlier delivery-attempt marker non-replayable.
+    ///
+    /// # Errors
+    /// Fails when the marker cannot be committed under this owner.
     fn uncertain(
         &self,
         owner: &HarnessOwner,
@@ -170,6 +202,11 @@ pub trait ManagedHarnessStore: Send + Sync {
 
     /// Resolve exactly one outstanding interaction under the current generation. The native
     /// response claim must consume this interaction atomically; identical retries return evidence.
+    ///
+    /// # Errors
+    /// Returns [`ManagedHarnessError::Conflict`] when the interaction is not outstanding (the
+    /// runtime then looks for an earlier claim of the response), and other errors for a stale
+    /// owner or unavailable storage.
     fn interaction(
         &self,
         owner: &HarnessOwner,
@@ -177,6 +214,9 @@ pub trait ManagedHarnessStore: Send + Sync {
     ) -> impl Future<Output = Result<HarnessInteraction, ManagedHarnessError>> + Send;
 
     /// Exact accepted submission receipt lookup. No history replay.
+    ///
+    /// # Errors
+    /// Fails for a stale owner or unavailable storage; a missing receipt is `None`.
     fn receipt(
         &self,
         owner: &HarnessOwner,
@@ -186,6 +226,9 @@ pub trait ManagedHarnessStore: Send + Sync {
 
     /// Build exact post-commit retention evidence for the current native connection.
     /// Implementations without canonical retention support must not assert acknowledgment.
+    ///
+    /// # Errors
+    /// The default never fails. Implementations fail when retention state cannot be verified.
     fn retention_context(
         &self,
         owner: &HarnessOwner,
@@ -201,6 +244,9 @@ pub trait ManagedHarnessStore: Send + Sync {
     /// Canonical append/dedup by stable observation identity. Conflicting duplicate content is an
     /// error. Persist page and cursor atomically, then broadcast committed observations. Tool and
     /// subagent observations remain inert external evidence. This never marks assignment complete.
+    ///
+    /// # Errors
+    /// Fails for a stale owner, conflicting duplicate content or a page that cannot be committed.
     fn observations(
         &self,
         owner: &HarnessOwner,
@@ -214,6 +260,9 @@ pub trait ManagedHarnessStore: Send + Sync {
     ///
     /// An observation storage refuses on its own evidence is refused on every retry, so it must
     /// not hold every later one back: record a notice in its place and return that page.
+    ///
+    /// # Errors
+    /// Fails when the page cannot be committed; the default fails as `observations` does.
     fn observation_page(
         &self,
         owner: &HarnessOwner,
@@ -240,6 +289,9 @@ pub trait ManagedHarnessStore: Send + Sync {
     }
 
     /// Indexed bounded canonical history remains available when plugins are disabled/offline.
+    ///
+    /// # Errors
+    /// Fails for rejected bounds or cursors and for unavailable canonical storage.
     fn history(
         &self,
         session_id: SessionId,

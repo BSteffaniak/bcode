@@ -239,9 +239,10 @@ impl CanonicalHarnessStore {
         Ok(provenance)
     }
 
-    /// Verify a recorded release from another daemon can be trusted: that daemon holds no live
-    /// or unverifiable lease on the session, and either its plugin proved the native reap (an
-    /// idle release by a daemon that kept running) or its execution lifetime has ended.
+    /// Verify a recorded release can be trusted. This daemon's own release is accepted when its
+    /// artifact matches. Another daemon must hold no live or unverifiable lease on the session,
+    /// and either its plugin proved the native reap (an idle release by a daemon that kept
+    /// running) or its execution lifetime has ended.
     /// This never converts Close acknowledgement, PID absence or a fingerprint into native
     /// release evidence.
     /// # Errors

@@ -370,7 +370,7 @@ fn backfill_continuation_cursor(
 /// # Errors
 ///
 /// Returns a normalized error when selection is invalid, search is disabled, no eligible provider
-/// exists, or catalog discovery fails.
+/// exists or too many do, catalog discovery fails, or the final response fails validation.
 pub fn complete_backfill<'a>(
     state: &'a ServerState,
     request: bcode_session_search::CompleteSessionSearchBackfillRequest,
@@ -2603,6 +2603,9 @@ pub async fn search_federated_with_policy_and_routes(
     ))
 }
 
+/// Add a stale-index failure to `response` for each provider with a hit that did not hydrate.
+///
+/// A response with any failure is also marked as having incomplete query and coverage.
 pub fn report_hydration_outcomes(
     response: &mut FederatedSessionSearchResponse,
     hydrated_hits: &[HydratedSessionSearchHit],
@@ -2651,8 +2654,8 @@ pub fn report_hydration_outcomes(
 ///
 /// Hits are grouped by session and read through bounded inclusive sequence ranges, with gaps split
 /// so sparse locators cannot widen one read into unbounded canonical work. A missing exact sequence
-/// is stale and never substituted with another event. The returned vector preserves grouped hit
-/// order.
+/// is stale and never substituted with another event. The returned vector preserves the order of
+/// `hits`.
 pub async fn hydrate_hits(
     state: &ServerState,
     hits: Vec<bcode_session_search::SessionSearchHit>,

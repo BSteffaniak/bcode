@@ -15,7 +15,8 @@ pub use bcode_harness_models::{HarnessAuthAdmissionEvidence, HarnessNativeLoginS
 ///
 /// # Errors
 ///
-/// Rejects unsupported/constrained capability, active login or wrong custody.
+/// Rejects unsupported/constrained capability, active login, wrong custody or a malformed
+/// method identifier.
 pub fn validate_client_terminal(
     method: &HarnessLoginMethod,
     instance: &HarnessInstance,

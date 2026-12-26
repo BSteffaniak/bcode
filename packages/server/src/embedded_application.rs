@@ -79,6 +79,8 @@ impl<'a> EmbeddedApplication<'a> {
     ///
     /// # Errors
     /// Rejects non-embedded callers, shutdown, and unsupported versions before registration.
+    /// Also fails when a new registration cannot resolve the startup provider context or encode
+    /// the startup configuration.
     pub async fn register_interaction_consumer(
         &self,
         versions: std::collections::BTreeSet<u32>,

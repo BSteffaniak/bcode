@@ -314,7 +314,8 @@ impl SessionCatalog {
         snapshot_locked(&inner, &working_directory, hide_imported)
     }
 
-    /// Return whether more than one readable state location claims this session ID.
+    /// Return the IDs of the readable state locations claiming this session ID when more than
+    /// one does, and an empty list otherwise.
     ///
     /// Ambiguity is reported from already-loaded catalog state only; this never triggers
     /// discovery, opens canonical storage, or takes a lease. Callers must refuse to open an

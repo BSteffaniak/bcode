@@ -1245,7 +1245,8 @@ pub(super) async fn canonical_directory(path: &Path) -> Result<PathBuf, ManagedH
 /// Install the concrete canonical store/admission pair once during daemon startup.
 /// Does not inspect native executables, log in, or spend provider tokens.
 /// # Errors
-/// Rejects repeated installation; optional-domain storage errors remain operation-local.
+/// Rejects repeated installation and installation during shutdown; optional-domain storage
+/// errors remain operation-local.
 pub fn install_canonical_backend(
     state: &Arc<crate::ServerState>,
 ) -> Result<(), ManagedHarnessError> {

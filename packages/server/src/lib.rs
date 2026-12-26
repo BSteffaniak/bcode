@@ -336,7 +336,7 @@ pub enum ServerError {
     Migration(#[from] bcode_session::ownership::SessionStorageRecoveryError),
     #[error("session database error: {0}")]
     SessionDb(#[from] bcode_session::db::SessionDbError),
-    /// Registry I/O error: {0}
+    /// A daemon lifecycle operation failed.
     #[error("daemon lifecycle error: {0}")]
     DaemonLifecycle(#[from] bcode_daemon_lifecycle::DaemonLifecycleError),
     #[error("blocking task join error: {0}")]
@@ -398,6 +398,7 @@ struct WorktreeCreateOperation {
 
 mod context_generation;
 
+/// Shared state of one running server: its sessions, plugins and in-memory runtime bookkeeping.
 #[derive(Debug)]
 pub struct ServerState {
     #[cfg(test)]
@@ -952,6 +953,7 @@ fn diagnostic_advisory_message(
     }
 }
 
+/// Cancellation signal of one turn, with the bookkeeping that lives as long as the turn.
 #[derive(Debug, Default)]
 pub struct TurnCancelState {
     token: CancellationToken,
@@ -1639,18 +1641,23 @@ struct PendingPermission {
     coordinator: delegated_prompts::CoordinatorView,
 }
 
+/// Decision state shared by the permission requests of one batch.
 #[derive(Debug)]
 pub struct PendingPermissionBatch {
     pub session_id: SessionId,
+    /// `None` while undecided; `Some(true)` approves and `Some(false)` denies.
     pub decision: Mutex<Option<bool>>,
     /// A scoped decision cannot be inherited by a late batch member.
     pub scoped_closed: std::sync::atomic::AtomicBool,
 }
 
+/// A tool's request for an interaction that has not been resolved yet.
 #[derive(Clone)]
 pub struct PendingToolExchange {
     pub summary: bcode_session_models::PendingToolExchangeSummary,
+    /// `None` until the exchange is resolved.
     pub resolution: Arc<Mutex<Option<ToolExchangeResolution>>>,
+    /// Wakes whoever waits for `resolution`.
     pub notify: Arc<Notify>,
     /// Present when the session owns the interaction and no invocation waits for it.
     pub background: Option<background_interactions::BackgroundExchange>,
@@ -3779,7 +3786,8 @@ async fn apply_invariant_selector_result(
 ///
 /// # Errors
 ///
-/// Returns an error when the server cannot bind or accept local IPC connections.
+/// Returns configuration, plugin loading, initialization, binding, client handling, or
+/// shutdown failures.
 pub async fn run(endpoint: IpcEndpoint) -> Result<(), ServerError> {
     run_with_static_bundled(endpoint, &[]).await
 }
@@ -3788,7 +3796,8 @@ pub async fn run(endpoint: IpcEndpoint) -> Result<(), ServerError> {
 ///
 /// # Errors
 ///
-/// Returns an error when the server cannot bind or accept local IPC connections.
+/// Returns configuration, plugin loading, initialization, binding, client handling, or
+/// shutdown failures.
 #[allow(clippy::too_many_lines)]
 pub async fn run_with_static_bundled(
     endpoint: IpcEndpoint,
@@ -3823,7 +3832,8 @@ pub async fn run_with_static_bundled(
 ///
 /// # Errors
 ///
-/// Returns an error when server initialization, binding, or client handling fails.
+/// Returns an error when configuration or plugin loading, server initialization, binding,
+/// client handling, or shutdown fails.
 #[doc(hidden)]
 pub async fn run_embedded_with_static_bundled(
     endpoint: IpcEndpoint,
@@ -3884,7 +3894,7 @@ pub struct InProcessServerOptions {
 /// until `shutdown` is cancelled, an IPC stop request arrives, or (when enabled) it idles.
 ///
 /// Configuration, plugins, storage, recovery and IPC are exactly those of `bcode server run`,
-/// with three differences for a host that owns its process:
+/// with four differences for a host that owns its process:
 ///
 /// * Termination and hangup signals are left to the host.
 /// * No daemon lifecycle record is published, so tools that stop daemons by process never
@@ -4186,8 +4196,9 @@ pub fn load_embedded_plugins_with_config(
 
 /// A finite operation invoked after embedded host recovery and before accepting IPC clients.
 ///
-/// The returned future must finish before shutdown can complete. It cannot retain the borrowed
-/// application. Dropping the host future is not graceful shutdown.
+/// The host accepts clients only after the returned future finishes; requesting shutdown first
+/// drops it unfinished. It cannot retain the borrowed application. Dropping the host future is
+/// not graceful shutdown.
 pub type EmbeddedApplicationReady = Box<
     dyn for<'a> FnOnce(
             &'a EmbeddedApplication<'a>,
@@ -4207,7 +4218,9 @@ pub type EmbeddedApplicationReady = Box<
 ///
 /// # Errors
 /// Returns the same initialization, client handling, and shutdown failures as
-/// [`run_embedded_with_services_and_shutdown`]. Operation failures belong to the callback.
+/// [`run_embedded_with_services_and_shutdown`], and
+/// [`ServerError::EmbeddedApplicationCallbackFailed`] when the callback panics. Operation
+/// failures belong to the callback.
 pub async fn run_embedded_with_application(
     endpoint: IpcEndpoint,
     config: bcode_config::BcodeConfig,

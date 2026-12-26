@@ -335,7 +335,8 @@ impl ServerState {
     /// This closes observations and deletes the credential, never cancels session work.
     ///
     /// # Errors
-    /// Returns a fixed authorization failure for unknown/foreign endpoint identities.
+    /// Returns a fixed authorization failure for unverified callers and unknown/foreign endpoint
+    /// identities, and an unavailable failure during shutdown.
     pub async fn close_xray_endpoint(
         &self,
         client_id: ClientId,

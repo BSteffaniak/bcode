@@ -35,8 +35,11 @@ pub async fn with_credential_admission<T>(
 
 /// Selected-plugin semantic transport. Implementations never dispatch Bcode tools or model turns.
 pub trait ManagedHarnessTransport: Send + Sync {
-    /// Deliver one validated envelope. Failure after invocation may have native effects.
     /// Deliver a model-selected Open only after its independent canonical delivery claim.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// envelope cannot be delivered or answered; native effects may still have occurred.
     fn invoke_selected(
         &self,
         request: &bcode_harness_models::HarnessModelsRequest,
@@ -47,6 +50,10 @@ pub trait ManagedHarnessTransport: Send + Sync {
         async { Err(ManagedHarnessError::Unsupported) }
     }
 
+    /// Deliver one validated envelope. Failure after invocation may have native effects.
+    ///
+    /// # Errors
+    /// Fails when the envelope cannot be delivered or no usable response is returned.
     fn invoke(
         &self,
         request: &HarnessRequest,

@@ -72,6 +72,9 @@ pub trait ManagedSessionAdmission: Send + Sync {
     /// Returns only a canonical response or explicit uncertainty; this grants no execution
     /// authority. Conflicting request content and unverifiable canonical storage must fail.
     /// `None` means normal live-owner admission is still required, never permission to replay.
+    ///
+    /// # Errors
+    /// Fails for failed authorization, conflicting request content and unverifiable storage.
     fn retained_result<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -79,6 +82,9 @@ pub trait ManagedSessionAdmission: Send + Sync {
     ) -> Task<'a, Option<HarnessServiceResponse>>;
     /// Authorize an existing operation and resolve its current durable owner. The supplied
     /// instance and any native binding must equal canonical state, not replace it.
+    ///
+    /// # Errors
+    /// Fails when the caller is not authorized or no matching current owner can be verified.
     fn existing<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -86,12 +92,19 @@ pub trait ManagedSessionAdmission: Send + Sync {
     ) -> Task<'a, HarnessOwner>;
     /// Create an ordinary canonical top-level/child session and durable pre-open claim.
     /// Must compare the retained open ID before creating; never replay a lost native open.
+    ///
+    /// # Errors
+    /// Fails when admission is refused, the open conflicts or the claim cannot be stored.
     fn create<'a>(
         &'a self,
         caller: &'a ManagedCaller,
         call: &'a ManagedSessionCall,
     ) -> Task<'a, HarnessOwner>;
     /// Prepare exact selected creation with canonical conflict detection before native I/O.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when
+    /// admission is refused or the creation conflicts.
     fn create_selected<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -102,6 +115,9 @@ pub trait ManagedSessionAdmission: Send + Sync {
     }
 
     /// Resolve current auth scope from canonical bindings, not a client profile or generation.
+    ///
+    /// # Errors
+    /// Fails when the caller is not authorized or the binding cannot be verified.
     fn auth_scope<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -111,6 +127,10 @@ pub trait ManagedSessionAdmission: Send + Sync {
 
     /// Authorize an invocation-scoped read of a delegated child's retained routing evidence
     /// and canonical history. Grants no mutation, replay or transport authority.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// invocation may not read this child.
     fn delegated_read<'a>(&'a self, caller: &'a ManagedCaller, child: SessionId) -> Task<'a, ()> {
         let _ = (caller, child);
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
@@ -120,14 +140,24 @@ pub trait ManagedSessionAdmission: Send + Sync {
 /// Object-safe application adapter. Only typed managed operations cross this boundary.
 pub trait ManagedSessionBackend: Send + Sync {
     /// Close only transports admitted by this daemon, preserving ambiguous delivery evidence.
+    ///
+    /// # Errors
+    /// Fails when the transports cannot all be closed and released.
     fn shutdown(&self) -> Task<'_, ()>;
     /// Dispatch through the canonical runtime, after caller admission.
+    ///
+    /// # Errors
+    /// Fails when admission, ownership, the request contract, storage or native delivery fails.
     fn execute<'a>(
         &'a self,
         caller: &'a ManagedCaller,
         call: ManagedSessionCall,
     ) -> Task<'a, HarnessServiceResponse>;
     /// Deliver a resolved selected creation through canonical admission and selected claim.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when
+    /// admission, the claim or delivery fails.
     fn execute_selected<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -140,6 +170,9 @@ pub trait ManagedSessionBackend: Send + Sync {
 
     /// Send the oldest input queued for `session_id` if its native agent is idle. Returns
     /// whether one was sent (or retired), so the caller can look again promptly.
+    ///
+    /// # Errors
+    /// The default never fails. Implementations fail when the input cannot be read or sent.
     fn release_queued_input<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -151,6 +184,9 @@ pub trait ManagedSessionBackend: Send + Sync {
 
     /// Answer native approvals the conversation's agent policy decides; others stay with the
     /// user. Returns whether any was answered.
+    ///
+    /// # Errors
+    /// The default never fails. Implementations fail when an answer cannot be delivered.
     fn apply_agent_policy<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -161,6 +197,10 @@ pub trait ManagedSessionBackend: Send + Sync {
     }
 
     /// Withdraw one held input unless it is already being sent; returns whether it was.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// held input cannot be read or removed.
     fn withdraw_queued_input<'a>(
         &'a self,
         session_id: SessionId,
@@ -172,6 +212,10 @@ pub trait ManagedSessionBackend: Send + Sync {
 
     /// Retain an explicitly recovered current owner for normal shutdown cleanup.
     /// Implementations without canonical runtime ownership must reject this operation.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// owner cannot be retained.
     fn retain_recovery_owner(&self, owner: HarnessOwner) -> Task<'_, ()> {
         let _ = owner;
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
@@ -179,6 +223,10 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// Close and durably release this daemon's transport for `session_id` so it can be
     /// resumed, as daemon shutdown does for every session. Used when the native process
     /// ended while this daemon kept running.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// transport cannot be closed and released.
     fn release_ended_transport(&self, session_id: SessionId) -> Task<'_, ()> {
         let _ = session_id;
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
@@ -188,11 +236,18 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// `docs/daemon-dormancy.md`). The conversation stays resumable by any daemon. Returns
     /// whether it was released; a conversation its native agent never confirmed is kept,
     /// because it could not be resumed.
+    ///
+    /// # Errors
+    /// The default never fails. Implementations fail when an idle transport cannot be released.
     fn release_idle_transport(&self, session_id: SessionId, generation: u64) -> Task<'_, bool> {
         let _ = (session_id, generation);
         Box::pin(async { Ok(false) })
     }
     /// Deliver an already-CAS-published exact resume under renewed caller admission.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when
+    /// admission or native delivery fails.
     fn resume_recovery<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -204,6 +259,10 @@ pub trait ManagedSessionBackend: Send + Sync {
     }
     /// Read a delegated child's exact retained routing target for its parent's invocation.
     /// Returns `None` only when no canonical session with that identity exists yet.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// read is not authorized or storage cannot be verified.
     fn delegated_binding<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -214,6 +273,10 @@ pub trait ManagedSessionBackend: Send + Sync {
     }
     /// Read one bounded canonical history page of a delegated child for its parent's
     /// invocation, after a best-effort bounded native observation drain.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// read is not authorized or history cannot be read.
     fn delegated_history<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -225,6 +288,10 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// Poll canonical native observations for an admitted interactive attachment, letting the
     /// adapter hold the page for up to `wait_millis`. Returns the committed page's progress,
     /// counting durable observations, hydration requests and transient live updates.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when
+    /// admission, native observation or the page commit fails.
     fn poll_observations<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -238,6 +305,10 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// while native work was still running: one page under the session's canonical owner, with
     /// its pinned configuration and no credentials. Observation only: no input, approvals or
     /// other effects (see `docs/daemon-dormancy.md`).
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// owner, native observation or the page commit fails.
     fn poll_owned_observations<'a>(
         &'a self,
         query: &'a bcode_plugin_sdk::managed_session::ManagedSessionPollRequest,
@@ -254,6 +325,10 @@ pub trait ManagedSessionBackend: Send + Sync {
     /// Admit an interactive attachment, drain once, then keep ingesting native observations in
     /// the daemon for as long as that client stays admitted. Committed pages reach the client
     /// through its ordinary session event subscription.
+    ///
+    /// # Errors
+    /// The default returns [`ManagedHarnessError::Unsupported`]. Implementations fail when the
+    /// attachment is not admitted or the first drain fails.
     fn watch_observations<'a>(
         &'a self,
         caller: &'a ManagedCaller,
@@ -1871,7 +1946,7 @@ impl crate::ServerState {
     /// Install canonical persistence and admission atomically for this daemon. There is no
     /// default/fake store. Must run during startup before admitting managed operations.
     /// # Errors
-    /// Rejects replacing the runtime after installation.
+    /// Rejects installation during shutdown and replacing the runtime after installation.
     pub fn install_managed_sessions<
         S: ManagedHarnessStore + 'static,
         A: ManagedSessionAdmission + 'static,

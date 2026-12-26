@@ -211,8 +211,9 @@ impl ServerState {
     /// does not imply verified remote identity or permission to publish history.
     ///
     /// # Errors
-    /// Returns a normalized error for an unavailable provider, unreadable metadata,
-    /// cancellation, timeout, or exhausted admission capacity. Blocking metadata
+    /// Returns a normalized error for an unavailable or incompatible provider, disabled history
+    /// synchronization, unreadable metadata, cancellation, timeout, or exhausted admission
+    /// capacity. Blocking metadata
     /// work retains its admission permit until it actually finishes.
     pub async fn discover_history_profiles(
         &self,

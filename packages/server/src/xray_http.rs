@@ -1,6 +1,7 @@
 //! Local, read-only HTTP/SSE adaptation of the authorized X-ray application boundary.
 //!
-//! No credential URLs, cookies, control routes, durable cursor, or replay. Browser clients
+//! No credential URLs, cookies, durable cursor, or replay, and no execution control routes (only
+//! finalization and release of this listener's observations). Browser clients
 //! must use authenticated fetch streaming (native `EventSource` cannot supply a bearer).
 //! This is sensitive diagnostics, not the ordinary public frontend event protocol.
 
@@ -233,7 +234,8 @@ pub async fn bind(config: &XrayHttpConfig) -> Result<TcpListener, XrayHttpStartE
         .map_err(|_| XrayHttpStartError::ListenerUnavailable)
 }
 
-/// Serve an already-bound loopback socket until the supplied shutdown future resolves.
+/// Serve an already-bound loopback socket until the supplied shutdown future resolves or the
+/// deadline of `access` passes.
 ///
 /// The caller owns task supervision and the bearer lifecycle. Shutdown finalizes observer
 /// cutoffs and closes streams; it never shuts down execution or the containing daemon.
