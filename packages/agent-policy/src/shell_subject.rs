@@ -21,7 +21,8 @@ impl CommandWords for ShellCommand {
 pub struct Subject<'a> {
     pub has_assignments: bool,
     /// Whether every assignment before the command is reviewed to leave the command what it is;
-    /// see [`crate::environment::is_inert`]. True without assignments.
+    /// see [`crate::environment::is_inert`]. True without assignments. In a restriction view, this
+    /// is about the assignments that the view leaves out.
     pub inert_assignments: bool,
     /// Whether this is a view of the command without its inert assignments and nothing else
     /// changed, so rules decide it exactly as they decide the command written without them.
