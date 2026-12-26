@@ -19,6 +19,8 @@ Precedence, highest first:
 5. `[state] root` — a declared absolute root.
 6. The XDG-derived default: `$XDG_STATE_HOME/bcode`, else `$HOME/.local/state/bcode`.
 
+An empty environment variable counts as not set.
+
 `--state-root` and `--state-profile` are mutually exclusive and are global flags, so they may appear
 before or after a subcommand.
 

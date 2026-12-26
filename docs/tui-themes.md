@@ -735,7 +735,7 @@ indexed colors pass through unchanged.
 
 Bcode merges configuration in this order, with later files overriding earlier fields:
 
-1. `$XDG_CONFIG_HOME/bcode/bcode.toml`, or `~/.config/bcode/bcode.toml` when `XDG_CONFIG_HOME` is unset;
+1. `$XDG_CONFIG_HOME/bcode/bcode.toml`, or `~/.config/bcode/bcode.toml` when `XDG_CONFIG_HOME` is unset or empty;
 2. `<repository>/bcode.toml`;
 3. `<repository>/.bcode/bcode.toml`.
 

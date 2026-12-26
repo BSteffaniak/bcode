@@ -56,6 +56,16 @@ pub trait ConfigEnvironment {
     fn var_os(&self, name: &str) -> Option<OsString>;
     /// Return the current working directory used for default config discovery.
     fn current_dir(&self) -> PathBuf;
+
+    /// Return a UTF-8 environment variable value, treating an empty value as not set.
+    fn non_empty_var(&self, name: &str) -> Option<String> {
+        self.var(name).filter(|value| !value.is_empty())
+    }
+
+    /// Return a native environment variable value, treating an empty value as not set.
+    fn non_empty_var_os(&self, name: &str) -> Option<OsString> {
+        self.var_os(name).filter(|value| !value.is_empty())
+    }
 }
 
 /// Config environment backed by the current process.
@@ -180,7 +190,9 @@ impl ConfigLoadOverrides {
         Self {
             exclusive_config_path: None,
             base_config_path: None,
-            env_config_path: environment.var_os(BCODE_CONFIG_ENV).map(PathBuf::from),
+            env_config_path: environment
+                .non_empty_var_os(BCODE_CONFIG_ENV)
+                .map(PathBuf::from),
             env_config_toml: merge_config_toml_overrides(
                 environment.var(BCODE_CONFIG_TOML_ENV),
                 environment
@@ -278,22 +290,21 @@ pub fn default_config_paths_from(start: &Path) -> Vec<PathBuf> {
 /// The order is the user config (`$XDG_CONFIG_HOME/bcode/bcode.toml`, else
 /// `$HOME/.config/bcode/bcode.toml`), then `<root>/bcode.toml`, then
 /// `<root>/.bcode/bcode.toml`, where `<root>` is the nearest ancestor of
-/// `start` containing `.git` (or `start` itself when there is none). An empty
-/// `XDG_CONFIG_HOME` still counts as set, which makes the user config path
-/// relative.
+/// `start` containing `.git` (or `start` itself when there is none). Empty
+/// variables count as not set.
 #[must_use]
 pub fn default_config_paths_from_with_environment(
     start: &Path,
     environment: &impl ConfigEnvironment,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(config_home) = environment.var("XDG_CONFIG_HOME") {
+    if let Some(config_home) = environment.non_empty_var("XDG_CONFIG_HOME") {
         paths.push(
             PathBuf::from(config_home)
                 .join("bcode")
                 .join(DEFAULT_CONFIG_FILE_NAME),
         );
-    } else if let Some(home) = environment.var("HOME") {
+    } else if let Some(home) = environment.non_empty_var("HOME") {
         paths.push(
             PathBuf::from(home)
                 .join(".config")
@@ -908,6 +919,30 @@ mod tests {
             value = value.get(part)?;
         }
         Some(value)
+    }
+
+    #[test]
+    fn empty_variables_count_as_not_set() {
+        let environment = |home: &str| TestEnvironment {
+            vars: BTreeMap::from([
+                ("XDG_CONFIG_HOME".to_owned(), String::new()),
+                ("HOME".to_owned(), home.to_owned()),
+                (BCODE_CONFIG_ENV.to_owned(), String::new()),
+            ]),
+            current_dir: PathBuf::from("/"),
+        };
+        let start = Path::new("/project");
+        let paths = default_config_paths_from_with_environment(start, &environment("/home/user"));
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0], Path::new("/home/user/.config/bcode/bcode.toml"));
+        let paths = default_config_paths_from_with_environment(start, &environment(""));
+        assert!(
+            paths.iter().all(|path| path.starts_with(start)),
+            "{paths:?}"
+        );
+        let overrides =
+            ConfigLoadOverrides::from_config_environment_with_cli(&environment(""), None, None);
+        assert!(overrides.is_empty());
     }
 
     #[test]

@@ -2112,6 +2112,11 @@ pub fn decode_service_response<R: DeserializeOwned>(
     serde_json::from_slice(&response.payload).map_err(PluginServiceCallError::ResponseDecode)
 }
 
+/// A process environment variable, treating an empty value as not set.
+fn non_empty_var(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// Return default plugin discovery roots.
 #[must_use]
 pub fn default_plugin_roots() -> Vec<PathBuf> {
@@ -2119,9 +2124,9 @@ pub fn default_plugin_roots() -> Vec<PathBuf> {
     if let Ok(current_dir) = env::current_dir() {
         roots.push(current_dir.join(".bcode").join("plugins"));
     }
-    if let Ok(config_home) = env::var("XDG_CONFIG_HOME") {
+    if let Some(config_home) = non_empty_var("XDG_CONFIG_HOME") {
         roots.push(PathBuf::from(config_home).join("bcode").join("plugins"));
-    } else if let Ok(home) = env::var("HOME") {
+    } else if let Some(home) = non_empty_var("HOME") {
         roots.push(
             PathBuf::from(home)
                 .join(".config")

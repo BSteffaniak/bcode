@@ -129,10 +129,10 @@ fn saved_appearance(saved: SavedTuiAppearance) -> SavedAppearance {
 }
 
 fn user_config_home(environment: &impl ConfigEnvironment) -> PathBuf {
-    if let Some(home) = environment.var_os("XDG_CONFIG_HOME") {
+    if let Some(home) = environment.non_empty_var_os("XDG_CONFIG_HOME") {
         return PathBuf::from(home);
     }
-    if let Some(home) = environment.var_os("HOME") {
+    if let Some(home) = environment.non_empty_var_os("HOME") {
         return PathBuf::from(home).join(".config");
     }
     std::env::temp_dir()

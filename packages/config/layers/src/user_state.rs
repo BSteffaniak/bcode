@@ -57,12 +57,12 @@ fn refuse_forbidden_test_state_dir(path: &Path) {
 ///
 /// Resolution precedence:
 ///
-/// * `$BCODE_STATE_DIR` when set and not empty.
+/// * `$BCODE_STATE_DIR`.
 /// * `$XDG_STATE_HOME/bcode`.
 /// * `$HOME/.local/state/bcode`.
 /// * `bcode` in the system temporary directory.
 ///
-/// An empty `XDG_STATE_HOME` or `HOME` still counts as set, which makes the directory relative.
+/// Empty variables count as not set.
 ///
 /// # Panics
 ///
@@ -76,16 +76,13 @@ pub fn default_state_dir_with_environment(environment: &impl ConfigEnvironment) 
 }
 
 fn select_state_dir(environment: &impl ConfigEnvironment) -> PathBuf {
-    if let Some(path) = environment
-        .var(BCODE_STATE_DIR_ENV)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(path) = environment.non_empty_var(BCODE_STATE_DIR_ENV) {
         return PathBuf::from(path);
     }
-    if let Some(state_home) = environment.var("XDG_STATE_HOME") {
+    if let Some(state_home) = environment.non_empty_var("XDG_STATE_HOME") {
         return PathBuf::from(state_home).join("bcode");
     }
-    if let Some(home) = environment.var("HOME") {
+    if let Some(home) = environment.non_empty_var("HOME") {
         return PathBuf::from(home)
             .join(".local")
             .join("state")
@@ -94,12 +91,12 @@ fn select_state_dir(environment: &impl ConfigEnvironment) -> PathBuf {
     std::env::temp_dir().join("bcode")
 }
 
-/// The interactive TUI state file for a state directory: `$BCODE_TUI_STATE` when set (even if
-/// empty), else [`TUI_STATE_FILE_NAME`] inside `state_dir`.
+/// The interactive TUI state file for a state directory: `$BCODE_TUI_STATE` when set and not
+/// empty, else [`TUI_STATE_FILE_NAME`] inside `state_dir`.
 #[must_use]
 pub fn tui_state_path_in(environment: &impl ConfigEnvironment, state_dir: &Path) -> PathBuf {
     environment
-        .var(BCODE_TUI_STATE_ENV)
+        .non_empty_var(BCODE_TUI_STATE_ENV)
         .map_or_else(|| state_dir.join(TUI_STATE_FILE_NAME), PathBuf::from)
 }
 
@@ -715,6 +712,25 @@ mod tests {
         assert_eq!(
             default_tui_state_path_with_environment(&explicit_file),
             PathBuf::from("/elsewhere/ui.toml")
+        );
+    }
+
+    #[test]
+    fn empty_variables_count_as_not_set() {
+        let environment = Environment(BTreeMap::from([
+            ("HOME", "/home/user"),
+            ("XDG_STATE_HOME", ""),
+            (BCODE_STATE_DIR_ENV, ""),
+            (BCODE_TUI_STATE_ENV, ""),
+        ]));
+        assert_eq!(
+            default_tui_state_path_with_environment(&environment),
+            PathBuf::from("/home/user/.local/state/bcode/tui.toml")
+        );
+        let nothing = Environment(BTreeMap::from([("HOME", ""), ("XDG_STATE_HOME", "")]));
+        assert_eq!(
+            default_state_dir_with_environment(&nothing),
+            std::env::temp_dir().join("bcode")
         );
     }
 
