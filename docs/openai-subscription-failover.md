@@ -65,6 +65,8 @@ bcode auth pool reset-cooldown openai
 
 The command fails if the change could not be saved, for example because another process holds the state. A damaged state file is kept next to the new one as `auth-pool-state.damaged-<time>-<n>.json`, and state starts empty.
 
+If a token refresh fails before anything was sent, or the sign-in service refuses it (for example with status 429), the next request tries again. After a server error the refresh is tried again after a wait of 5 seconds, which doubles up to 5 minutes; if the service then refuses it, sign in again. If the outcome is unknown, for example after a lost connection, the account is blocked until you sign in to it again. Other accounts keep working.
+
 List profiles:
 
 ```sh

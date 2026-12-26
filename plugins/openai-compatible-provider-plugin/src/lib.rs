@@ -59,7 +59,7 @@ use bcode_openai_responses::{
     responses_output_item_text, responses_text_delta, stream_decode_failed, stream_line_data,
 };
 use bcode_plugin_sdk::path::display_from_current_dir;
-use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeResponse, activation};
+use bcode_plugin_sdk::{ServiceBridge, ServiceBridgeError, ServiceBridgeResponse, activation};
 use bcode_provider_auth::auth_pool_state;
 use bcode_provider_auth_models::{
     AUTH_FLOW_SCHEMA_VERSION, AUTH_PROVIDER_CONTRIBUTION_SCHEMA_VERSION, AuthCredentialStorage,
@@ -186,6 +186,7 @@ pub struct OpenAiCompatibleProviderPlugin {
     state: Arc<Mutex<OpenAiCompatibleProviderState>>,
     app_sign_ins: Arc<Mutex<chatgpt_app::SignIns>>,
     runtime: RetainedRuntime,
+    refresh_backoff: Arc<refresh::RefreshBackoff>,
 }
 
 #[derive(Debug, Default)]
@@ -1851,6 +1852,7 @@ impl OpenAiCompatibleProviderPlugin {
     /// The exchange runs to its end even if this call is abandoned: once the provider rotated
     /// a credential, the host must store it.
     async fn refresh_credentials(
+        &self,
         runtime: &ProviderRuntime,
         bridge: ServiceBridge,
         settings: Settings,
@@ -1859,6 +1861,7 @@ impl OpenAiCompatibleProviderPlugin {
     ) -> Result<Result<refresh::Refreshed, ProviderError>, ProviderRuntimeError> {
         let provider_context = request.provider_context.clone();
         let invocation_id = request.turn_id.clone();
+        let backoff = Arc::clone(&self.refresh_backoff);
         runtime
             .try_spawn(async move {
                 refresh::refresh(
@@ -1866,17 +1869,24 @@ impl OpenAiCompatibleProviderPlugin {
                     &provider_context,
                     &invocation_id,
                     &cancellation,
+                    &backoff,
                     |request| {
-                        bridge.request(&request).map_err(|_| {
-                            provider_error(
+                        bridge.request(&request).map_err(|error| match error {
+                            ServiceBridgeError::Cancelled => refresh::cancelled_refresh(),
+                            _ => provider_error(
                                 "token_refresh_requires_reconnect",
                                 ProviderErrorCategory::Auth,
                                 "credential refresh custody transport failed; reconnect this auth profile",
-                            )
+                            ),
                         })
                     },
-                    |mut settings| async move {
-                        let rotated = refresh_chatgpt_auth_if_needed(&mut settings).await?;
+                    |mut settings, gate| async move {
+                        let rotated = refresh_chatgpt_auth_if_needed_at(
+                            &mut settings,
+                            &codex_token_url(),
+                            gate,
+                        )
+                        .await?;
                         Ok((settings, rotated))
                     },
                 )
@@ -1907,15 +1917,16 @@ impl OpenAiCompatibleProviderPlugin {
             return Err(startup_error(events, error).await);
         }
         let runtime = self.runtime.get().map_err(|error| runtime_error(&error))?;
-        let refreshed = Self::refresh_credentials(
-            runtime,
-            bridge,
-            settings.clone(),
-            &request,
-            cancellation.clone(),
-        )
-        .await
-        .map_err(|error| runtime_error(&error))?;
+        let refreshed = self
+            .refresh_credentials(
+                runtime,
+                bridge,
+                settings.clone(),
+                &request,
+                cancellation.clone(),
+            )
+            .await
+            .map_err(|error| runtime_error(&error))?;
         match refreshed {
             Ok((refreshed_settings, Some(credentials))) => {
                 settings = refreshed_settings;
@@ -9325,38 +9336,19 @@ async fn wait_cancelled(cancellation: &ServiceCancellation) {
     std::future::poll_fn(|cx| waiter.poll_cancelled(cx)).await;
 }
 
-async fn cancellable_auth_refresh<T>(
-    cancellation: &ServiceCancellation,
-    operation: impl Future<Output = Result<T, ProviderError>>,
-) -> Result<T, ProviderError> {
-    let cancelled = || {
-        provider_error(
-            "token_refresh_cancelled",
-            ProviderErrorCategory::Cancelled,
-            "credential refresh was cancelled",
-        )
-    };
-    if cancellation.is_cancelled() {
-        return Err(cancelled());
+/// Where expired `ChatGPT` credentials are refreshed.
+fn codex_token_url() -> String {
+    #[cfg(test)]
+    if let Some(url) = refresh::tests::token_url() {
+        return url;
     }
-    tokio::select! {
-        // Once rotation completes, the caller must persist its result even
-        // if cancellation arrives concurrently. Never discard rotated tokens.
-        biased;
-        result = operation => result,
-        () = wait_cancelled(cancellation) => Err(cancelled()),
-    }
-}
-
-async fn refresh_chatgpt_auth_if_needed(
-    settings: &mut Settings,
-) -> Result<Option<RefreshedChatGptAuth>, ProviderError> {
-    refresh_chatgpt_auth_if_needed_at(settings, OPENAI_CODEX_TOKEN_URL).await
+    OPENAI_CODEX_TOKEN_URL.to_owned()
 }
 
 async fn refresh_chatgpt_auth_if_needed_at(
     settings: &mut Settings,
     token_url: &str,
+    gate: refresh::DispatchGate,
 ) -> Result<Option<RefreshedChatGptAuth>, ProviderError> {
     let AuthSettings::ChatGpt {
         refresh_token,
@@ -9393,7 +9385,7 @@ async fn refresh_chatgpt_auth_if_needed_at(
             "credential refresh requires an owned auth profile",
         ));
     }
-    let refreshed = refresh_openai_codex_token_at(token_url, refresh_token).await?;
+    let refreshed = refresh_openai_codex_token_at(token_url, refresh_token, gate).await?;
     let next_refresh_token = refreshed
         .refresh_token
         .clone()
@@ -9508,22 +9500,36 @@ const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 async fn refresh_openai_codex_token_at(
     token_url: &str,
     refresh_token: &str,
+    gate: refresh::DispatchGate,
 ) -> Result<OpenAiOauthTokenResponse, ProviderError> {
     let params = [
         ("grant_type", "refresh_token"),
         ("client_id", OPENAI_CODEX_CLIENT_ID),
         ("refresh_token", refresh_token),
     ];
-    let mut response = Client::builder()
+    let failed = |error: reqwest::Error| reqwest_provider_error("token_refresh_failed", &error);
+    let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // Within the host's lease on an attempt that sent nothing yet.
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|error| reqwest_provider_error("token_refresh_failed", &error))?
+        .map_err(failed)?;
+    let mut request = client
         .post(token_url)
         .form(&params)
-        .send()
-        .await
-        .map_err(|error| reqwest_provider_error("token_refresh_failed", &error))?;
+        .build()
+        .map_err(failed)?;
+    let body = request
+        .body()
+        .and_then(reqwest::Body::as_bytes)
+        .map_or_else(Vec::new, <[u8]>::to_vec);
+    // The gated body is a stream, whose length the client cannot know.
+    request
+        .headers_mut()
+        .insert(reqwest::header::CONTENT_LENGTH, body.len().into());
+    *request.body_mut() = Some(gate.body(body));
+    let mut response = client.execute(request).await.map_err(failed)?;
     let status = response.status();
     let headers = response.headers().clone();
     if headers
@@ -9540,33 +9546,59 @@ async fn refresh_openai_codex_token_at(
             "credential refresh returned an incompatible response",
         )
     };
-    if status.is_redirection()
-        || response
-            .content_length()
-            .is_some_and(|length| length > MAX_TOKEN_RESPONSE_BYTES as u64)
-    {
+    if status.is_redirection() {
         return Err(incompatible());
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| reqwest_provider_error("token_refresh_response_failed", &error))?
-    {
-        if chunk.len() > MAX_TOKEN_RESPONSE_BYTES.saturating_sub(bytes.len()) {
-            return Err(incompatible());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let body = String::from_utf8(bytes).map_err(|_| incompatible())?;
     if !status.is_success() {
+        // The status alone settles the outcome, so an unreadable body does not matter.
+        let body = refresh_response_body(&mut response).await.unwrap_or(None);
         return Err(refresh_error_from_response(
             status.as_u16(),
             &headers,
-            &body,
+            &body.unwrap_or_default(),
         ));
     }
+    let body = refresh_response_body(&mut response)
+        .await
+        .map_err(|error| reqwest_provider_error("token_refresh_response_failed", &error))?
+        .ok_or_else(incompatible)?;
     decode_refreshed_token_response(&body)
+}
+
+/// Read a bounded text response; `None` when it is too large or not text.
+async fn refresh_response_body(
+    response: &mut reqwest::Response,
+) -> Result<Option<String>, reqwest::Error> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_TOKEN_RESPONSE_BYTES as u64)
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_TOKEN_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
+/// Whether `error` is an answer of the token endpoint after which a later refresh may use the same
+/// credential. A refusal did not rotate it. After a server error it may be used up, but then the
+/// retry is refused and asks for the sign-in that would be needed anyway. A lost answer and an
+/// unusable success are no such answers.
+fn refresh_was_answered(error: &ProviderError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "token_refresh_requires_reconnect"
+            | "token_refresh_access_challenge"
+            | "token_refresh_access_denied"
+            | "token_refresh_rate_limited"
+            | "token_refresh_rejected"
+            | "token_refresh_transient"
+    )
 }
 
 fn refresh_error_from_response(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
@@ -9599,6 +9631,11 @@ fn refresh_error_from_response(status: u16, headers: &HeaderMap, body: &str) -> 
             "token_refresh_requires_reconnect",
             ProviderErrorCategory::Auth,
             "ChatGPT refresh authentication failed; reconnect this auth profile",
+        ),
+        400 | 404 => (
+            "token_refresh_rejected",
+            ProviderErrorCategory::Auth,
+            "credential refresh was rejected",
         ),
         403 => (
             "token_refresh_access_denied",
@@ -11121,6 +11158,7 @@ mod tests {
         let plugin = OpenAiCompatibleProviderPlugin {
             state: Arc::default(),
             app_sign_ins: Arc::default(),
+            refresh_backoff: Arc::default(),
             runtime: RetainedRuntime::starting_with(|| {
                 if FAILED.swap(true, AtomicOrdering::SeqCst) {
                     ProviderRuntime::new()
@@ -11269,6 +11307,28 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     use std::thread;
 
+    /// Read one request with the body its headers announce, which may arrive separately.
+    pub fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        loop {
+            let text = String::from_utf8_lossy(&request).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(": "))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, value)| value.parse().expect("content length"));
+                if body.len() >= length {
+                    return text;
+                }
+            }
+            let mut chunk = [0_u8; 4096];
+            let size = stream.read(&mut chunk).expect("read auth request");
+            assert!(size > 0, "request ended early");
+            request.extend_from_slice(&chunk[..size]);
+        }
+    }
+
     #[derive(Clone)]
     struct AuthMockServer {
         base_url: String,
@@ -11288,12 +11348,8 @@ mod tests {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .expect("auth read timeout");
-                    let mut request = vec![0_u8; 16 * 1024];
-                    let size = stream.read(&mut request).expect("read auth request");
-                    worker_requests
-                        .lock()
-                        .expect("auth requests")
-                        .push(String::from_utf8_lossy(&request[..size]).into_owned());
+                    let request = read_http_request(&mut stream);
+                    worker_requests.lock().expect("auth requests").push(request);
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -11827,50 +11883,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn auth_refresh_cancellation_prevents_dispatch_and_interrupts_pending_work() {
-        let cancellation = ServiceCancellation::default();
-        cancellation.cancel();
-        let dispatched = std::sync::atomic::AtomicBool::new(false);
-        let result = cancellable_auth_refresh(&cancellation, async {
-            dispatched.store(true, Ordering::SeqCst);
-            Ok::<(), ProviderError>(())
-        })
-        .await
-        .unwrap_err();
-        assert!(!dispatched.load(Ordering::SeqCst));
-        assert_eq!(result.category, ProviderErrorCategory::Cancelled);
-
-        let cancellation = ServiceCancellation::default();
-        let cancel = async {
-            tokio::task::yield_now().await;
-            cancellation.cancel();
-        };
-        let refresh = cancellable_auth_refresh(
-            &cancellation,
-            std::future::pending::<Result<(), ProviderError>>(),
-        );
-        let (result, ()) = tokio::join!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), refresh),
-            cancel
-        );
-        let error = result.expect("bounded cancellation").unwrap_err();
-        assert_eq!(error.category, ProviderErrorCategory::Cancelled);
-        assert!(error.retry.is_none());
-    }
-
-    #[tokio::test]
-    async fn auth_refresh_preserves_completed_rotation_despite_concurrent_cancellation() {
-        let cancellation = ServiceCancellation::default();
-        let result = cancellable_auth_refresh(&cancellation, async {
-            cancellation.cancel();
-            Ok::<_, ProviderError>("rotated credential awaiting custody")
-        })
-        .await
-        .unwrap();
-        assert_eq!(result, "rotated credential awaiting custody");
-    }
-
     #[test]
     fn chatgpt_account_claim_never_substitutes_an_organization_identity() {
         for (claims, expected) in [
@@ -11941,7 +11953,12 @@ mod tests {
             (403, "private-marker", "token_refresh_access_denied"),
             (429, "private-marker", "token_refresh_rate_limited"),
             (503, "private-marker", "token_refresh_transient"),
-            (400, r#"{"error":"private-marker"}"#, "token_refresh_failed"),
+            (
+                400,
+                r#"{"error":"private-marker"}"#,
+                "token_refresh_rejected",
+            ),
+            (418, "private-marker", "token_refresh_failed"),
         ] {
             let error = refresh_error_from_response(status, &headers, body);
             assert_eq!(error.code, code);
@@ -11982,7 +11999,11 @@ mod tests {
             .block_on(async move {
                 tokio::time::timeout(
                     Duration::from_secs(30),
-                    refresh_openai_codex_token_at(&endpoint, "synthetic-refresh"),
+                    refresh_openai_codex_token_at(
+                        &endpoint,
+                        "synthetic-refresh",
+                        refresh::DispatchGate::open(),
+                    ),
                 )
                 .await
             })
@@ -12016,7 +12037,12 @@ mod tests {
             let runtime = ProviderRuntime::new().unwrap();
             let error = runtime
                 .block_on(async move {
-                    refresh_openai_codex_token_at(&endpoint, "synthetic-refresh").await
+                    refresh_openai_codex_token_at(
+                        &endpoint,
+                        "synthetic-refresh",
+                        refresh::DispatchGate::open(),
+                    )
+                    .await
                 })
                 .unwrap()
                 .unwrap_err();
@@ -12042,9 +12068,14 @@ mod tests {
             let endpoint = server.endpoint("/token");
             let runtime = ProviderRuntime::new().expect("runtime");
             let error = runtime
-                .block_on(
-                    async move { refresh_openai_codex_token_at(&endpoint, "refresh-token").await },
-                )
+                .block_on(async move {
+                    refresh_openai_codex_token_at(
+                        &endpoint,
+                        "refresh-token",
+                        refresh::DispatchGate::open(),
+                    )
+                    .await
+                })
                 .expect("runtime")
                 .unwrap_err();
             server.finish();
@@ -12115,7 +12146,12 @@ mod tests {
             };
             let result = runtime
                 .block_on(async move {
-                    refresh_chatgpt_auth_if_needed_at(&mut settings, "not-a-network-url").await
+                    refresh_chatgpt_auth_if_needed_at(
+                        &mut settings,
+                        "not-a-network-url",
+                        refresh::DispatchGate::open(),
+                    )
+                    .await
                 })
                 .expect("runtime");
             let Err(error) = result else {
@@ -12163,8 +12199,12 @@ mod tests {
             };
             let (settings, result) = runtime
                 .block_on(async move {
-                    let result =
-                        refresh_chatgpt_auth_if_needed_at(&mut settings, "not-a-network-url").await;
+                    let result = refresh_chatgpt_auth_if_needed_at(
+                        &mut settings,
+                        "not-a-network-url",
+                        refresh::DispatchGate::open(),
+                    )
+                    .await;
                     (settings, result)
                 })
                 .expect("runtime");
@@ -12228,7 +12268,12 @@ mod tests {
         let (settings, refreshed) = runtime
             .block_on(async move {
                 let mut settings = settings;
-                let refreshed = refresh_chatgpt_auth_if_needed_at(&mut settings, &endpoint).await?;
+                let refreshed = refresh_chatgpt_auth_if_needed_at(
+                    &mut settings,
+                    &endpoint,
+                    refresh::DispatchGate::open(),
+                )
+                .await?;
                 Ok::<_, ProviderError>((settings, refreshed))
             })
             .expect("runtime")

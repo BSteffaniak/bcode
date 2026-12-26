@@ -669,7 +669,7 @@ impl SessionCatalog {
                 .time_result_async(
                     "session.catalog.source_load",
                     labels.clone(),
-                    load_source(&state, &plan),
+                    Box::pin(load_source(&state, &plan)),
                 )
                 .await;
             if let Ok(source) = &result {
