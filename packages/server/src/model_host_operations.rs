@@ -329,15 +329,49 @@ impl ModelHostOperations {
         }
     }
 
+    /// Identify what the admitted profile selects: provider, model, request settings, the
+    /// provider plugin's configuration and the declared accounts. Other configuration does not
+    /// count, so that changing it keeps saved work resumable.
     fn recovery_identity(&self) -> ToolInvocationServiceResolution {
         use sha2::{Digest as _, Sha256};
-        let Ok(configured) = serde_json::to_vec(&self.config) else {
+        let Some(selection) = self
+            .config
+            .resolved_model_profile(&self.admission.model_profile)
+        else {
+            return failed("model_profile_missing");
+        };
+        let auth = &self.config.auth;
+        let pool = selection
+            .auth_pool
+            .as_ref()
+            .and_then(|name| auth.pools.get(name));
+        let accounts = selection
+            .auth_profile
+            .iter()
+            .chain(pool.iter().flat_map(|pool| &pool.profiles))
+            .map(|name| (name, auth.profiles.get(name)))
+            .collect::<BTreeMap<_, _>>();
+        let provider_config = selection
+            .provider_plugin_id
+            .as_ref()
+            .and_then(|provider| self.config.plugins.config.get(provider));
+        let Ok(configured) = serde_json::to_vec(&serde_json::json!({
+            "provider": selection.provider_plugin_id,
+            "model": selection.model_id,
+            "settings": selection.settings,
+            "request": selection.request,
+            "reasoning": selection.reasoning,
+            "provider_config": provider_config,
+            "auth_profile": selection.auth_profile,
+            "auth_pool": selection.auth_pool,
+            "external_auth_binding": selection.external_auth_binding,
+            "accounts": accounts,
+        })) else {
             return failed("model_host_identity_unavailable");
         };
         let mut hash = Sha256::new();
-        hash.update(b"model-host-recovery-v1");
+        hash.update(b"model-host-recovery-v2");
         hash.update(configured);
-        hash.update(self.admission.model_profile.as_bytes());
         let identity = hash
             .finalize()
             .iter()
@@ -1752,6 +1786,78 @@ mod tests {
         assert_eq!(host.turns.lock().await.len(), 2);
         host.shutdown().await;
         drop(host);
+    }
+
+    #[test]
+    fn recovery_identity_depends_only_on_what_the_profile_selects() {
+        let identity = |change: &dyn Fn(&mut bcode_config::BcodeConfig)| {
+            let (host, _state) = fake_host(BTreeMap::new());
+            let mut config = host.config.clone();
+            let profile = config.model.profiles.get_mut("fixed").unwrap();
+            profile.auth_profile = Some("account".into());
+            config
+                .auth
+                .profiles
+                .insert("account".into(), bcode_config::AuthProfileConfig::default());
+            change(&mut config);
+            let host = ModelHostOperations::new(config, host.admission.clone());
+            let ToolInvocationServiceResolution::Responded { payload } = host.recovery_identity()
+            else {
+                panic!("expected an identity");
+            };
+            serde_json::from_value::<wire::RecoveryIdentity>(payload)
+                .unwrap()
+                .identity
+        };
+        let original = identity(&|_| {});
+        let unrelated: [&dyn Fn(&mut bcode_config::BcodeConfig); 3] = [
+            &|config| {
+                config
+                    .model
+                    .profiles
+                    .insert("other".into(), bcode_config::ModelProfileConfig::default());
+            },
+            &|config| {
+                config
+                    .auth
+                    .profiles
+                    .insert("other".into(), bcode_config::AuthProfileConfig::default());
+            },
+            &|config| {
+                config
+                    .plugins
+                    .config
+                    .insert("other".into(), toml::from_str("setting = 1").unwrap());
+            },
+        ];
+        for change in unrelated {
+            assert_eq!(identity(change), original);
+        }
+        let selected: [&dyn Fn(&mut bcode_config::BcodeConfig); 4] = [
+            &|config| {
+                let profile = config.model.profiles.get_mut("fixed").unwrap();
+                profile.model_id = Some("another".into());
+            },
+            &|config| {
+                let profile = config.model.profiles.get_mut("fixed").unwrap();
+                profile
+                    .settings
+                    .insert("base_url".into(), "https://example.org".into());
+            },
+            &|config| {
+                let account = config.auth.profiles.get_mut("account").unwrap();
+                account.scheme = Some("chatgpt".into());
+            },
+            &|config| {
+                config.plugins.config.insert(
+                    "bcode.fake-provider".into(),
+                    toml::from_str("setting = 1").unwrap(),
+                );
+            },
+        ];
+        for change in selected {
+            assert_ne!(identity(change), original);
+        }
     }
 
     #[test]
