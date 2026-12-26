@@ -47,8 +47,8 @@ pub struct ServerConfig {
         deserialize_with = "deserialize_max_request_body_bytes"
     )]
     pub max_request_body_bytes: Option<usize>,
-    /// Origins allowed by CORS; `*` allows any. Without `*`, only the last valid entry takes
-    /// effect. When empty, no CORS layer is added.
+    /// Origins allowed by CORS; `*` allows any. Invalid entries are ignored with a warning.
+    /// When empty, no CORS layer is added.
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
 }
@@ -216,7 +216,8 @@ impl Default for ContextReportingConfig {
 
 /// Client-visible context reporting mode.
 ///
-/// The server may rewrite response `usage` in every mode.
+/// In every mode, the server completes a response `usage` that lacks counts, but keeps the counts
+/// the provider reported.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextReportingMode {
@@ -251,7 +252,7 @@ pub struct StreamingConfig {
     /// sends `stream_options` or the provider omits that field.
     #[serde(default = "default_request_stream_usage")]
     pub request_usage: bool,
-    /// Most unparsed stream data the usage observer buffers before discarding it.
+    /// Longest line of a stream that the usage observer reads. Longer ones are passed on unread.
     #[serde(default = "default_stream_usage_buffer_limit_bytes")]
     pub usage_buffer_limit_bytes: usize,
 }
@@ -776,8 +777,8 @@ pub struct ProviderConfig {
     /// this name in the `sshenv` auth profile. `openai-codex` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    /// HTTP request timeout. For streamed chat responses, except Anthropic ones, it limits only
-    /// the wait for the response to start.
+    /// HTTP request timeout. For streamed chat responses it limits only the wait for the
+    /// response to start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Highest estimated cost allowed for one chat completion attempt on this provider.

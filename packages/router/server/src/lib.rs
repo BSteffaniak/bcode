@@ -49,10 +49,11 @@ use brouter_router_models::{
 };
 use brouter_telemetry::{TelemetryError, TelemetryStore, now_millis};
 use brouter_telemetry_models::{RoutingEvent, RoutingEventKind, SessionSummary, UsageEvent};
+use http_body_util::LengthLimitError;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{debug, warn};
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -351,23 +352,21 @@ fn apply_cors(app: AxumRouter, allowed_origins: &[String]) -> AxumRouter {
     if allowed_origins.is_empty() {
         return app;
     }
-    let layer = if allowed_origins.iter().any(|origin| origin == "*") {
-        CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-            .allow_headers(Any)
+    let origins = if allowed_origins.iter().any(|origin| origin == "*") {
+        AllowOrigin::from(Any)
     } else {
-        let mut layer = CorsLayer::new()
-            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-            .allow_headers(Any);
-        for origin in allowed_origins {
-            if let Ok(origin) = HeaderValue::from_str(origin) {
-                layer = layer.allow_origin(origin);
-            }
-        }
-        layer
+        AllowOrigin::list(allowed_origins.iter().filter_map(|origin| {
+            HeaderValue::from_str(origin)
+                .inspect_err(|error| warn!(%origin, %error, "ignoring invalid CORS origin"))
+                .ok()
+        }))
     };
-    app.layer(layer)
+    app.layer(
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_headers(Any),
+    )
 }
 
 async fn introspection_snapshots(config: &BrouterConfig) -> Vec<IntrospectionSnapshot> {
@@ -1040,8 +1039,7 @@ async fn embeddings(
             insert_route_attribute_headers(&mut headers, &model);
             (status, headers, Json(provider_response.body)).into_response()
         }
-        Err(error) => error_response(StatusCode::BAD_GATEWAY, error.to_string(), "provider_error")
-            .into_response(),
+        Err(error) => provider_error_response(&error).into_response(),
     }
 }
 
@@ -1097,7 +1095,6 @@ async fn forward_streaming_with_fallbacks(
     request_id: &str,
 ) -> Response {
     let mut last_error = None;
-    let mut last_status = None;
 
     for candidate in &decision.candidates {
         let model = match model_by_id(state, &candidate.model_id) {
@@ -1106,8 +1103,11 @@ async fn forward_streaming_with_fallbacks(
         };
 
         if provider_in_cooldown(state, &model.provider) {
-            last_status = Some(StatusCode::SERVICE_UNAVAILABLE);
-            last_error = Some(format!("provider {} is cooling down", model.provider));
+            last_error = Some(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("provider {} is cooling down", model.provider),
+                "provider_error",
+            ));
             continue;
         }
 
@@ -1115,10 +1115,13 @@ async fn forward_streaming_with_fallbacks(
             match reserve_budget(state, headers, request, &model, candidate.estimated_cost).await {
                 Ok(Some(reservation)) => reservation,
                 Ok(None) => {
-                    last_status = Some(StatusCode::TOO_MANY_REQUESTS);
-                    last_error = Some(format!(
-                        "model {} exceeds configured max estimated cost",
-                        candidate.model_id
+                    last_error = Some(error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!(
+                            "model {} exceeds configured max estimated cost",
+                            candidate.model_id
+                        ),
+                        "provider_error",
                     ));
                     continue;
                 }
@@ -1188,9 +1191,15 @@ async fn forward_streaming_with_fallbacks(
                     );
                     response_headers.insert(
                         header::CONTENT_TYPE,
-                        HeaderValue::from_static("text/event-stream"),
+                        HeaderValue::from_static(if status.is_success() {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        }),
                     );
-                    let stream = if state.config.router.streaming.context_usage_observer {
+                    let stream = if status.is_success()
+                        && state.config.router.streaming.context_usage_observer
+                    {
                         observe_usage_stream(
                             StreamObservationContext {
                                 state: state.clone(),
@@ -1212,11 +1221,19 @@ async fn forward_streaming_with_fallbacks(
                     };
                     return (status, response_headers, Body::from_stream(stream)).into_response();
                 }
-                last_status = Some(status);
+                last_error = Some(error_response(
+                    status,
+                    format!("provider {} returned status {status}", model.provider),
+                    "provider_error",
+                ));
             }
-            Err(error) => {
-                mark_provider_failure(state, &model.provider);
-                let error = error.to_string();
+            Err(provider_error) => {
+                let status = provider_status(provider_error.status());
+                if should_try_fallback(status) {
+                    mark_provider_failure(state, &model.provider);
+                    refresh_after_quota_error(state, status);
+                }
+                let error = provider_error.to_string();
                 if let Err(telemetry_error) = record_model_attempt(
                     state,
                     headers,
@@ -1228,7 +1245,7 @@ async fn forward_streaming_with_fallbacks(
                         estimated_cost: candidate.estimated_cost,
                         latency_ms: Some(elapsed_millis(started_at)),
                         status_code: None,
-                        provider_error: Some(error.clone()),
+                        provider_error: Some(error),
                         prompt_tokens: None,
                         completion_tokens: None,
                         total_tokens: None,
@@ -1244,17 +1261,24 @@ async fn forward_streaming_with_fallbacks(
                     return telemetry_error_response(&telemetry_error).into_response();
                 }
                 release_budget_reservation(state, reservation);
-                last_error = Some(error);
+                // An earlier failure says more than that this model could not have
+                // served the request either.
+                if last_error.is_none() || status != StatusCode::BAD_REQUEST {
+                    last_error = Some(provider_error_response(&provider_error));
+                }
             }
         }
     }
 
-    error_response(
-        last_status.unwrap_or(StatusCode::BAD_GATEWAY),
-        last_error.unwrap_or_else(|| "all streaming provider attempts failed".to_string()),
-        "provider_error",
-    )
-    .into_response()
+    last_error
+        .unwrap_or_else(|| {
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "all streaming provider attempts failed",
+                "provider_error",
+            )
+        })
+        .into_response()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1267,7 +1291,6 @@ async fn forward_with_fallbacks(
 ) -> Response {
     let mut last_error = None;
     let mut last_response = None;
-    let mut last_status = StatusCode::BAD_GATEWAY;
 
     for candidate in &decision.candidates {
         let model = match model_by_id(state, &candidate.model_id) {
@@ -1276,7 +1299,11 @@ async fn forward_with_fallbacks(
         };
 
         if provider_in_cooldown(state, &model.provider) {
-            last_error = Some(format!("provider {} is cooling down", model.provider));
+            last_error = Some(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("provider {} is cooling down", model.provider),
+                "provider_error",
+            ));
             continue;
         }
 
@@ -1284,10 +1311,13 @@ async fn forward_with_fallbacks(
             match reserve_budget(state, headers, request, &model, candidate.estimated_cost).await {
                 Ok(Some(reservation)) => reservation,
                 Ok(None) => {
-                    last_status = StatusCode::TOO_MANY_REQUESTS;
-                    last_error = Some(format!(
-                        "model {} exceeds configured max estimated cost",
-                        candidate.model_id
+                    last_error = Some(error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!(
+                            "model {} exceeds configured max estimated cost",
+                            candidate.model_id
+                        ),
+                        "provider_error",
                     ));
                     continue;
                 }
@@ -1307,7 +1337,9 @@ async fn forward_with_fallbacks(
                 let context_tokens = update_session_context_from_usage(
                     state, headers, request, &usage, request_id, false,
                 );
-                ensure_compatible_usage(&mut body, &usage, context_tokens);
+                if status.is_success() {
+                    ensure_compatible_usage(&mut body, &usage);
+                }
                 let attempt_event_id = match record_model_attempt(
                     state,
                     headers,
@@ -1365,9 +1397,13 @@ async fn forward_with_fallbacks(
                 }
                 last_response = Some((status, body));
             }
-            Err(error) => {
-                mark_provider_failure(state, &model.provider);
-                let error = error.to_string();
+            Err(provider_error) => {
+                let status = provider_status(provider_error.status());
+                if should_try_fallback(status) {
+                    mark_provider_failure(state, &model.provider);
+                    refresh_after_quota_error(state, status);
+                }
+                let error = provider_error.to_string();
                 if let Err(telemetry_error) = record_model_attempt(
                     state,
                     headers,
@@ -1379,7 +1415,7 @@ async fn forward_with_fallbacks(
                         estimated_cost: candidate.estimated_cost,
                         latency_ms: Some(elapsed_millis(started_at)),
                         status_code: None,
-                        provider_error: Some(error.clone()),
+                        provider_error: Some(error),
                         prompt_tokens: None,
                         completion_tokens: None,
                         total_tokens: None,
@@ -1395,7 +1431,11 @@ async fn forward_with_fallbacks(
                     return telemetry_error_response(&telemetry_error).into_response();
                 }
                 release_budget_reservation(state, reservation);
-                last_error = Some(error);
+                // An earlier failure says more than that this model could not have
+                // served the request either.
+                if last_error.is_none() || status != StatusCode::BAD_REQUEST {
+                    last_error = Some(provider_error_response(&provider_error));
+                }
             }
         }
     }
@@ -1403,12 +1443,15 @@ async fn forward_with_fallbacks(
     if let Some((status, body)) = last_response {
         return (status, Json(body)).into_response();
     }
-    error_response(
-        last_status,
-        last_error.unwrap_or_else(|| "all provider attempts failed".to_string()),
-        "provider_error",
-    )
-    .into_response()
+    last_error
+        .unwrap_or_else(|| {
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "all provider attempts failed",
+                "provider_error",
+            )
+        })
+        .into_response()
 }
 
 fn model_by_id(
@@ -1422,6 +1465,14 @@ fn model_by_id(
             "internal_error",
         )
     })
+}
+
+fn provider_error_response(error: &ProviderError) -> (StatusCode, Json<ErrorResponse>) {
+    error_response(
+        provider_status(error.status()),
+        error.to_string(),
+        error.error_type(),
+    )
 }
 
 fn should_try_fallback(status: StatusCode) -> bool {
@@ -2496,6 +2547,26 @@ fn server_body_limit_message(limit: usize) -> String {
     )
 }
 
+/// Tells a body over the size limit from one that broke off.
+fn body_read_error(error: &axum::Error, limit: Option<usize>) -> (StatusCode, Json<ErrorResponse>) {
+    let is_too_large = std::error::Error::source(error)
+        .is_some_and(<dyn std::error::Error>::is::<LengthLimitError>);
+    if let Some(limit) = limit
+        && is_too_large
+    {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            server_body_limit_message(limit),
+            "request_body_too_large",
+        );
+    }
+    error_response(
+        StatusCode::BAD_REQUEST,
+        format!("failed to read request body: {error}"),
+        "invalid_request_error",
+    )
+}
+
 struct LimitedJson<T>(T);
 
 impl<S, T> FromRequest<S> for LimitedJson<T>
@@ -2509,23 +2580,11 @@ where
     async fn from_request(req: AxumRequest, state: &S) -> Result<Self, Self::Rejection> {
         let app_state = AppState::from_ref(state);
         let limit = app_state.config.server.max_request_body_bytes;
-        let bytes = match limit {
-            Some(limit) => to_bytes(req.into_body(), limit).await.map_err(|_| {
-                error_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    server_body_limit_message(limit),
-                    "request_body_too_large",
-                )
-            })?,
-            None => to_bytes(req.into_body(), usize::MAX)
-                .await
-                .map_err(|error| {
-                    error_response(
-                        StatusCode::BAD_REQUEST,
-                        format!("failed to read request body: {error}"),
-                        "invalid_request_error",
-                    )
-                })?,
+        let bytes = match to_bytes(req.into_body(), limit.unwrap_or(usize::MAX)).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Err(body_read_error(&error, limit));
+            }
         };
         serde_json::from_slice::<T>(&bytes)
             .map(Self)
@@ -2618,30 +2677,37 @@ fn context_usage_from_body(body: &serde_json::Value, decision: &RoutingDecision)
     }
 }
 
-fn ensure_compatible_usage(
-    body: &mut serde_json::Value,
-    usage: &ContextUsage,
-    session_context_tokens: Option<u64>,
-) {
-    let prompt_tokens = session_context_tokens
-        .or(usage.prompt_tokens)
-        .or(usage.context_tokens)
-        .unwrap_or_default();
-    let completion_tokens = usage.completion_tokens.unwrap_or_default();
-    let total_tokens = usage
-        .total_tokens
-        .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+/// Completes the usage of a response. Counts the provider reported stay as they
+/// are; missing ones are derived from them or, without any, from the estimate.
+fn ensure_compatible_usage(body: &mut serde_json::Value, usage: &ContextUsage) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
-    object.insert(
-        "usage".to_string(),
-        serde_json::json!({
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-        }),
-    );
+    let completion_tokens = usage.completion_tokens.unwrap_or_default();
+    let prompt_tokens = usage.prompt_tokens.unwrap_or_else(|| {
+        usage
+            .context_tokens
+            .unwrap_or_default()
+            .saturating_sub(completion_tokens)
+    });
+    let total_tokens = usage
+        .total_tokens
+        .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+    let reported = object
+        .entry("usage")
+        .or_insert_with(|| serde_json::json!({}));
+    if !reported.is_object() {
+        *reported = serde_json::json!({});
+    }
+    for (name, tokens) in [
+        ("prompt_tokens", prompt_tokens),
+        ("completion_tokens", completion_tokens),
+        ("total_tokens", total_tokens),
+    ] {
+        if reported[name].as_u64().is_none() {
+            reported[name] = serde_json::json!(tokens);
+        }
+    }
 }
 
 fn token_usage_field(body: &serde_json::Value, path: &[&str]) -> Option<u64> {
@@ -2712,133 +2778,153 @@ fn observe_usage_stream(
 ) -> std::pin::Pin<
     Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, ProviderError>> + Send>,
 > {
-    let observer = Arc::new(std::sync::Mutex::new(StreamingUsageObserver::new(
-        context.buffer_limit_bytes,
-        context.upstream_model.clone(),
-    )));
-    Box::pin(stream::unfold(upstream, move |mut upstream| {
-        let context = context.clone();
-        let observer = Arc::clone(&observer);
-        async move {
+    let observer =
+        StreamingUsageObserver::new(context.buffer_limit_bytes, context.upstream_model.clone());
+    Box::pin(stream::unfold(
+        Some((upstream, observer, context)),
+        |state| async move {
+            let (mut upstream, mut observer, context) = state?;
             match upstream.next().await {
                 Some(Ok(bytes)) => {
-                    let output = observer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .observe(bytes, &context.decision);
-                    Some((Ok(output), upstream))
+                    let output = observer.observe(&bytes, &context.decision);
+                    Some((Ok(output), Some((upstream, observer, context))))
                 }
-                Some(Err(error)) => Some((Err(error), upstream)),
-                None => {
-                    let usage = observer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .finish(&context.decision);
-                    if let Some(usage) = usage {
-                        update_session_context_from_usage(
-                            &context.state,
-                            &context.headers,
-                            &context.request,
-                            &usage,
-                            "stream-context-usage",
-                            true,
-                        );
-                        if let Err(error) = record_stream_context_usage(
-                            &context.state,
-                            &context.headers,
-                            &context.request,
-                            &context.decision,
-                            context.context_window,
-                            &usage,
-                        )
-                        .await
-                        {
-                            tracing::warn!(%error, "failed to record streaming context usage");
-                        }
+                end => {
+                    let rest = observer.finish(&context.decision);
+                    // A stream that broke may have reported its usage before.
+                    if let Some(usage) = observer.usage {
+                        record_stream_usage(&context, &usage).await;
                     }
-                    None
+                    match end {
+                        Some(Err(error)) => Some((Err(error), None)),
+                        _ => (!rest.is_empty()).then_some((Ok(rest), None)),
+                    }
                 }
             }
-        }
-    }))
+        },
+    ))
 }
 
+async fn record_stream_usage(context: &StreamObservationContext, usage: &ContextUsage) {
+    update_session_context_from_usage(
+        &context.state,
+        &context.headers,
+        &context.request,
+        usage,
+        "stream-context-usage",
+        true,
+    );
+    if let Err(error) = record_stream_context_usage(
+        &context.state,
+        &context.headers,
+        &context.request,
+        &context.decision,
+        context.context_window,
+        usage,
+    )
+    .await
+    {
+        tracing::warn!(%error, "failed to record streaming context usage");
+    }
+}
+
+/// Watches a stream for usage and adds an estimate before `[DONE]` if there was
+/// none.
+///
+/// All other bytes pass unchanged and at once. Only the start of a line that
+/// may still become `data: [DONE]` is held back.
 struct StreamingUsageObserver {
-    buffer: String,
+    /// Current line so far, without its line ending.
+    line: Vec<u8>,
+    /// How much of `line` was already passed on.
+    passed: usize,
+    /// The current line is longer than the limit and is not read.
+    skips_line: bool,
     buffer_limit_bytes: usize,
     upstream_model: String,
     usage: Option<ContextUsage>,
-    saw_done: bool,
-    emitted_synthetic_usage: bool,
 }
 
 impl StreamingUsageObserver {
     const fn new(buffer_limit_bytes: usize, upstream_model: String) -> Self {
         Self {
-            buffer: String::new(),
+            line: Vec::new(),
+            passed: 0,
+            skips_line: false,
             buffer_limit_bytes,
             upstream_model,
             usage: None,
-            saw_done: false,
-            emitted_synthetic_usage: false,
         }
     }
 
-    fn observe(
-        &mut self,
-        bytes: axum::body::Bytes,
-        decision: &RoutingDecision,
-    ) -> axum::body::Bytes {
-        let chunk = String::from_utf8_lossy(&bytes);
-        self.buffer.push_str(&chunk);
-        if self.buffer.len() > self.buffer_limit_bytes {
-            self.buffer.clear();
-            return bytes;
+    fn observe(&mut self, bytes: &[u8], decision: &RoutingDecision) -> axum::body::Bytes {
+        let mut output = Vec::with_capacity(bytes.len());
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let (text, ends_line) = part
+                .strip_suffix(b"\n")
+                .map_or((part, false), |text| (text, true));
+            if !self.skips_line && self.line.len() + text.len() > self.buffer_limit_bytes {
+                self.pass_line(&mut output);
+                self.skips_line = true;
+            }
+            if self.skips_line {
+                output.extend_from_slice(text);
+            } else {
+                self.line.extend_from_slice(text);
+            }
+            if ends_line {
+                self.end_line(&mut output, decision);
+                output.push(b'\n');
+                self.line.clear();
+                self.passed = 0;
+                self.skips_line = false;
+            }
         }
-        while let Some(index) = self.buffer.find("\n\n") {
-            let event = self.buffer[..index].to_string();
-            self.buffer.drain(..index + 2);
-            self.observe_event(&event, decision);
+        if !self.skips_line && !may_become_done(&self.line) {
+            self.pass_line(&mut output);
         }
-        if self.saw_done && self.usage.is_none() && !self.emitted_synthetic_usage {
-            self.emitted_synthetic_usage = true;
-            let synthetic = synthetic_usage_sse_chunk(&self.upstream_model, decision);
-            let without_done = strip_done_event(&bytes);
-            return axum::body::Bytes::from(format!("{without_done}{synthetic}data: [DONE]\n\n"));
-        }
-        bytes
+        output.into()
     }
 
-    fn observe_event(&mut self, event: &str, decision: &RoutingDecision) {
-        for line in event.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() {
-                continue;
-            }
-            if data == "[DONE]" {
-                self.saw_done = true;
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
-                continue;
-            };
-            let usage = context_usage_from_body(&value, decision);
-            if usage.source == ContextUsageSource::ProviderUsage {
-                self.usage = Some(usage);
-            }
-        }
+    /// Reads a last line that has no line ending, and returns what was held.
+    fn finish(&mut self, decision: &RoutingDecision) -> axum::body::Bytes {
+        let mut output = Vec::new();
+        self.end_line(&mut output, decision);
+        output.into()
     }
 
-    fn finish(&mut self, decision: &RoutingDecision) -> Option<ContextUsage> {
-        if !self.buffer.is_empty() {
-            let event = std::mem::take(&mut self.buffer);
-            self.observe_event(&event, decision);
-        }
-        self.usage
+    fn pass_line(&mut self, output: &mut Vec<u8>) {
+        output.extend_from_slice(&self.line[self.passed..]);
+        self.passed = self.line.len();
     }
+
+    fn end_line(&mut self, output: &mut Vec<u8>, decision: &RoutingDecision) {
+        if !self.skips_line
+            && let Some(data) = self.line.strip_prefix(b"data:")
+        {
+            let data = data.trim_ascii();
+            if data == b"[DONE]" {
+                if self.usage.is_none() && self.passed == 0 {
+                    let chunk = synthetic_usage_sse_chunk(&self.upstream_model, decision);
+                    output.extend_from_slice(chunk.as_bytes());
+                }
+            } else if let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) {
+                let usage = context_usage_from_body(&value, decision);
+                if usage.source == ContextUsageSource::ProviderUsage {
+                    self.usage = Some(usage);
+                }
+            }
+        }
+        if !self.skips_line {
+            self.pass_line(output);
+        }
+    }
+}
+
+fn may_become_done(line: &[u8]) -> bool {
+    [b"data: [DONE]\r".as_slice(), b"data:[DONE]\r"]
+        .iter()
+        .any(|done| done.starts_with(line))
 }
 
 fn synthetic_usage_sse_chunk(upstream_model: &str, decision: &RoutingDecision) -> String {
@@ -2856,12 +2942,6 @@ fn synthetic_usage_sse_chunk(upstream_model: &str, decision: &RoutingDecision) -
         },
     });
     format!("data: {usage}\n\n")
-}
-
-fn strip_done_event(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .replace("data: [DONE]\n\n", "")
-        .replace("data: [DONE]\r\n\r\n", "")
 }
 
 async fn record_stream_context_usage(
@@ -3330,6 +3410,7 @@ mod tests {
     use brouter_config_models::{ModelConfig, ProviderConfig, ProviderKind};
     use futures_util::stream as futures_stream;
     use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
     use super::*;
@@ -3624,6 +3705,295 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn cors_allows_every_configured_origin() {
+        let mut config = single_provider_config(spawn_echo_upstream().await);
+        config.server.cors_allowed_origins =
+            vec!["http://one.test".to_string(), "http://two.test".to_string()];
+        let app = build_app(&config, TelemetryStore::memory());
+        for (origin, allowed) in [
+            ("http://one.test", true),
+            ("http://two.test", true),
+            ("http://three.test", false),
+        ] {
+            let request = Request::builder()
+                .uri("/health")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .expect("request should build");
+            let response = app.clone().oneshot(request).await.expect("response");
+            let header = response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+            assert_eq!(
+                header.and_then(|value| value.to_str().ok()),
+                allowed.then_some(origin)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_keep_the_usage_of_the_provider() {
+        async fn answer(Json(body): Json<Value>) -> Json<Value> {
+            // The first request of the session is the larger one.
+            let is_long = body["messages"][0]["content"] == "long";
+            let prompt = if is_long { 900 } else { 10 };
+            Json(json!({
+                "object": "chat.completion",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt, "completion_tokens": 5, "total_tokens": prompt + 5,
+                    "prompt_tokens_details": {"cached_tokens": 3},
+                },
+            }))
+        }
+        let upstream =
+            spawn_upstream(AxumRouter::new().route("/v1/chat/completions", post(answer))).await;
+        let app = build_app(&single_provider_config(upstream), TelemetryStore::memory());
+        for (prompt, tokens) in [("long", 900), ("short", 10)] {
+            let response = app
+                .clone()
+                .oneshot(chat_request(prompt, false))
+                .await
+                .expect("response");
+            assert_eq!(
+                response_json(response).await["usage"],
+                json!({
+                    "prompt_tokens": tokens, "completion_tokens": 5, "total_tokens": tokens + 5,
+                    "prompt_tokens_details": {"cached_tokens": 3},
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_request_body_is_not_too_large() {
+        let app = build_app(
+            &single_provider_config(spawn_echo_upstream().await),
+            TelemetryStore::memory(),
+        );
+        let body = futures_stream::iter([
+            Ok(Bytes::from_static(b"{\"model\"")),
+            Err(std::io::Error::other("broken")),
+        ]);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .body(Body::from_stream(body))
+            .expect("request should build");
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn untranslatable_requests_get_a_clear_400_unless_another_model_can() {
+        let mut config = fallback_config(
+            "http://127.0.0.1:9/v1".to_string(),
+            spawn_echo_upstream().await,
+        );
+        let request = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .body(Body::from(
+                    json!({
+                        "model": "brouter/auto",
+                        "messages": [{"role": "user", "content": "debug this Rust error"}],
+                        "n": 2,
+                    })
+                    .to_string(),
+                ))
+                .expect("request should build")
+        };
+        let set_kind = |config: &mut BrouterConfig, provider: &str| {
+            config
+                .providers
+                .get_mut(provider)
+                .expect("provider should exist")
+                .kind = ProviderKind::Anthropic;
+        };
+        set_kind(&mut config, "failing");
+        let app = build_app(&config, TelemetryStore::memory());
+        // A refused translation is no failure of the provider, so it never
+        // cools down and both requests take the same way.
+        for _ in 0..2 {
+            let response = app.clone().oneshot(request()).await.expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        set_kind(&mut config, "healthy");
+        let app = build_app(&config, TelemetryStore::memory());
+        for _ in 0..2 {
+            let response = app.clone().oneshot(request()).await.expect("response");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response_json(response).await;
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert!(body["error"]["message"].as_str().unwrap().contains("`n`"));
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_providers_give_a_gateway_timeout() {
+        let mut config = single_provider_config(spawn_slow_echo_upstream().await);
+        config.router.provider_failure_threshold = 100;
+        config
+            .providers
+            .get_mut("healthy")
+            .expect("provider should exist")
+            .timeout_ms = Some(10);
+        let app = build_app(&config, TelemetryStore::memory());
+        for stream in [false, true] {
+            let response = app
+                .clone()
+                .oneshot(chat_request("hello", stream))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            assert!(response_json(response).await["error"]["message"].is_string());
+        }
+    }
+
+    /// Runs over a real connection, where a failed body could lose the message.
+    #[tokio::test]
+    async fn an_answer_that_breaks_off_ends_as_an_error_for_the_client() {
+        async fn messages() -> (HeaderMap, Body) {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            let text = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}}\n\n\
+                data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":\
+                {\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n";
+            (headers, Body::from(text))
+        }
+        let upstream =
+            spawn_upstream(AxumRouter::new().route("/v1/messages", post(messages))).await;
+        let mut config = single_provider_config(upstream);
+        config
+            .providers
+            .get_mut("healthy")
+            .expect("provider should exist")
+            .kind = ProviderKind::Anthropic;
+        let url = spawn_upstream(build_app(&config, TelemetryStore::memory())).await;
+        let address = url
+            .trim_start_matches("http://")
+            .trim_end_matches("/v1")
+            .to_string();
+
+        let body = json!({
+            "model": "brouter/auto",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+        .to_string();
+        let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        connection.write_all(head.as_bytes()).await.unwrap();
+        connection.write_all(body.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        // The server closes the connection, as it cannot end the body properly.
+        let _ = connection.read_to_end(&mut received).await;
+        let received = String::from_utf8(received).unwrap();
+        assert!(received.contains("partial"), "{received}");
+        assert!(received.contains("data: {\"error\":"), "{received}");
+        assert!(!received.contains("[DONE]"), "{received}");
+        assert!(!received.ends_with("0\r\n\r\n"), "{received}");
+    }
+
+    #[tokio::test]
+    async fn usage_reported_before_a_stream_breaks_is_recorded() {
+        async fn compatible() -> Body {
+            let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\
+                \"completion_tokens\":2,\"total_tokens\":13}}\n\n";
+            let parts = [Ok(usage), Err(std::io::Error::other("broken"))];
+            Body::from_stream(futures_stream::iter(parts).then(|part| async move {
+                // Lets the server send what came before the break.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                part
+            }))
+        }
+        async fn anthropic() -> &'static str {
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\
+                \"usage\":{\"input_tokens\":11,\"output_tokens\":2}}}\n\n"
+        }
+        for kind in [ProviderKind::OpenAiCompatible, ProviderKind::Anthropic] {
+            let upstream = AxumRouter::new()
+                .route("/v1/chat/completions", post(compatible))
+                .route("/v1/messages", post(anthropic));
+            let mut config = single_provider_config(spawn_upstream(upstream).await);
+            config
+                .providers
+                .get_mut("healthy")
+                .expect("provider should exist")
+                .kind = kind;
+            let telemetry = TelemetryStore::memory();
+            let response = build_app(&config, telemetry.clone())
+                .oneshot(chat_request("hello", true))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{kind:?}");
+            assert!(to_bytes(response.into_body(), 4096).await.is_err());
+            let events = telemetry.routing_events().await.expect("events");
+            let recorded = events
+                .iter()
+                .find(|event| event.payload["streaming"] == true)
+                .expect("usage should be recorded");
+            assert_eq!(recorded.payload["total_tokens"], 13, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_observer_passes_every_byte_however_a_stream_is_cut() {
+        let app_decision = decision().await;
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"é漢🙂\"}}]}\r\n\r\n";
+        let usage =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n";
+        let synthetic = synthetic_usage_sse_chunk("model", &app_decision);
+        for done in ["data: [DONE]\n\n", "data: [DONE]\r\n\r\n", "data:[DONE]"] {
+            for (stream, expected) in [
+                (format!("{text}{done}"), format!("{text}{synthetic}{done}")),
+                (
+                    format!("{text}{usage}{done}"),
+                    format!("{text}{usage}{done}"),
+                ),
+            ] {
+                for cut in 0..=stream.len() {
+                    let mut observer = StreamingUsageObserver::new(1024, "model".to_string());
+                    let mut output = Vec::new();
+                    for part in [&stream.as_bytes()[..cut], &stream.as_bytes()[cut..]] {
+                        output.extend_from_slice(&observer.observe(part, &app_decision));
+                    }
+                    output.extend_from_slice(&observer.finish(&app_decision));
+                    assert_eq!(String::from_utf8(output).unwrap(), expected, "cut {cut}");
+                    assert_eq!(observer.usage.is_some(), stream.contains("usage"));
+                }
+            }
+        }
+        // A line over the limit is passed on unread, and the next one is read.
+        let stream = format!("{text}{usage}");
+        let mut observer = StreamingUsageObserver::new(10, "model".to_string());
+        assert_eq!(
+            observer.observe(stream.as_bytes(), &app_decision),
+            stream.as_bytes()
+        );
+        assert!(observer.usage.is_none());
+    }
+
+    async fn decision() -> RoutingDecision {
+        let config = single_provider_config(spawn_echo_upstream().await);
+        let request = serde_json::from_value(json!({
+            "model": "brouter/auto",
+            "messages": [{"role": "user", "content": "hello"}],
+        }))
+        .expect("request should be valid");
+        build_runtime_routing_state(&config, Vec::new(), None)
+            .router
+            .route_chat(&request, true)
+            .expect("request should route")
     }
 
     async fn spawn_echo_upstream() -> String {

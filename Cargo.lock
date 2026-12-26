@@ -6178,6 +6178,7 @@ dependencies = [
  "brouter_telemetry",
  "brouter_telemetry_models",
  "futures-util",
+ "http-body-util",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
