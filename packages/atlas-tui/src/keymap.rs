@@ -59,6 +59,8 @@ pub enum Action {
     Dismiss,
     /// Type an answer in the composer.
     TypeAnswer,
+    /// Leave the optional question blank.
+    Skip,
     /// Select the nearest panel toward a heading.
     Navigate(Heading),
     /// Zoom in around the selection.
@@ -222,6 +224,13 @@ const ACTIONS: &[(&str, &str, Action, &str, &[&str])] = &[
         Action::TypeAnswer,
         "Type an answer",
         &["c"],
+    ),
+    (
+        "atlas.dock.skip",
+        DOCK_SCOPE,
+        Action::Skip,
+        "Leave an optional question blank",
+        &["s"],
     ),
     (
         "atlas.transcript.pageUp",

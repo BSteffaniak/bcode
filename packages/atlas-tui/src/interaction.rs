@@ -37,8 +37,10 @@ pub struct Question {
     pub choices: Vec<Choice>,
     /// Whether several choices may be selected.
     pub multiple: bool,
-    /// Whether the question allows a typed answer; neither [`Answer`] nor the panel enforces it.
+    /// Whether the question allows a typed answer. The panel enforces it, not [`Answer`].
     pub custom: bool,
+    /// Whether the response needs an answer to this question.
+    pub required: bool,
 }
 
 /// A pending interaction as the dock presents it.
@@ -122,6 +124,11 @@ fn parse_questions(payload: &Value) -> Option<Vec<Question>> {
                         .get("custom")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
+                    // The question plugin's own default.
+                    required: question
+                        .get("required")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
             })
             .collect(),
@@ -135,10 +142,14 @@ pub struct Answer {
     pub question: usize,
     /// The highlighted choice.
     pub cursor: usize,
+    /// The highlight was moved since a choice was last selected.
+    aimed: bool,
     /// Selected choices, per question.
     pub selected: Vec<BTreeSet<usize>>,
     /// Typed answers, per question.
     pub custom: Vec<Option<String>>,
+    /// Optional questions left blank on purpose.
+    pub skipped: BTreeSet<usize>,
 }
 
 impl Answer {
@@ -148,8 +159,10 @@ impl Answer {
         Self {
             question: 0,
             cursor: 0,
+            aimed: false,
             selected: vec![BTreeSet::new(); questions.len()],
             custom: vec![None; questions.len()],
+            skipped: BTreeSet::new(),
         }
     }
 
@@ -167,6 +180,7 @@ impl Answer {
             return;
         }
         self.cursor = index;
+        self.aimed = false;
         let selected = &mut self.selected[self.question];
         if question.multiple {
             if !selected.remove(&index) {
@@ -178,16 +192,71 @@ impl Answer {
         }
     }
 
-    /// Whether every question has a choice or a typed answer.
-    #[must_use]
-    pub fn complete(&self) -> bool {
-        self.selected
-            .iter()
-            .zip(&self.custom)
-            .all(|(selected, custom)| !selected.is_empty() || custom.is_some())
+    /// Highlight choice `index` of the current question.
+    pub const fn highlight(&mut self, index: usize) {
+        self.cursor = index;
+        self.aimed = true;
     }
 
-    /// The question plugin's response payload for this answer.
+    /// Select the highlighted choice of the current question, where it is what the user means:
+    /// they moved to it, or the question has no answer yet. It never unselects one.
+    ///
+    /// # Panics
+    /// As [`Self::choose`].
+    pub fn take_highlighted(&mut self, questions: &[Question]) {
+        let current = self.question;
+        if (self.aimed || !self.answers(current)) && !self.selected[current].contains(&self.cursor)
+        {
+            self.choose(questions, self.cursor);
+        }
+    }
+
+    /// Leave the current question blank on purpose.
+    ///
+    /// # Panics
+    /// When this answer has no entry for the current question.
+    pub fn skip(&mut self) {
+        self.selected[self.question].clear();
+        self.custom[self.question] = None;
+        self.skipped.insert(self.question);
+    }
+
+    /// Whether question `index` has a choice or a typed answer.
+    #[must_use]
+    pub fn answers(&self, index: usize) -> bool {
+        self.selected
+            .get(index)
+            .is_some_and(|selected| !selected.is_empty())
+            || self.custom.get(index).is_some_and(Option::is_some)
+    }
+
+    /// Whether the response can be sent: every required question has an answer, and every
+    /// optional one an answer or was skipped.
+    #[must_use]
+    pub fn complete(&self, questions: &[Question]) -> bool {
+        (0..questions.len()).all(|index| self.settled(questions, index))
+    }
+
+    fn settled(&self, questions: &[Question], index: usize) -> bool {
+        self.answers(index) || (!questions[index].required && self.skipped.contains(&index))
+    }
+
+    /// Move to the next question neither answered nor skipped, starting over after the last
+    /// one. Stays when there is none.
+    pub fn next_open(&mut self, questions: &[Question]) {
+        let count = questions.len();
+        let next = (1..=count)
+            .map(|step| (self.question + step) % count)
+            .find(|index| !self.settled(questions, *index));
+        if let Some(next) = next {
+            self.question = next;
+            self.cursor = 0;
+            self.aimed = false;
+        }
+    }
+
+    /// The question plugin's response payload for this answer. A question left blank has no
+    /// entry, as in the plugin's own form.
     ///
     /// # Panics
     /// When this answer has fewer entries than there are `questions`.
@@ -196,6 +265,7 @@ impl Answer {
         let answers: Vec<Value> = questions
             .iter()
             .enumerate()
+            .filter(|(index, _)| self.answers(*index))
             .map(|(index, question)| {
                 let selected: Vec<&str> = self.selected[index]
                     .iter()
@@ -288,10 +358,10 @@ mod tests {
         let questions = questions();
         assert_eq!(questions[0].choices[1].value, "Blue");
         let mut answer = Answer::new(&questions);
-        assert!(!answer.complete());
+        assert!(!answer.complete(&questions));
         answer.choose(&questions, 0);
         answer.choose(&questions, 1);
-        assert!(answer.complete());
+        assert!(answer.complete(&questions));
         assert_eq!(
             answer.payload(&questions),
             json!({"status": "answered", "questions": [
@@ -305,7 +375,7 @@ mod tests {
         let questions = questions();
         let mut answer = Answer::new(&questions);
         answer.custom[0] = Some("green".to_owned());
-        assert!(answer.complete());
+        assert!(answer.complete(&questions));
         assert_eq!(
             answer.payload(&questions)["questions"][0]["custom"],
             "green"

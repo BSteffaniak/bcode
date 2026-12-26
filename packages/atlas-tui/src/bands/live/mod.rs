@@ -314,11 +314,15 @@ impl LiveBand<'_> {
                 head.push(Span::styled(format!("{header}: "), theme.attention));
             }
             head.push(Span::styled(question.text.clone(), theme.attention));
+            if !question.required {
+                head.push(Span::styled(" (optional)", theme.muted));
+            }
             rows.push(self.dock_line(Line::from_spans(head), DOCK_PRESS));
             for (index, choice) in question.choices.iter().enumerate() {
                 let selected =
                     answer.is_some_and(|answer| answer.selected[current].contains(&index));
-                let cursor = focused && answer.is_some_and(|answer| answer.cursor == index);
+                // Shown before the first key too: Enter takes it.
+                let cursor = focused && answer.map_or(0, |answer| answer.cursor) == index;
                 let style = if cursor {
                     theme.choice_selected
                 } else {
@@ -349,12 +353,24 @@ impl LiveBand<'_> {
             }
         }
         rows.push(if focused {
-            self.buttons(&[
+            let mut buttons = vec![
                 (DOCK_SCOPE, "atlas.dock.toggle", "select", DOCK_PRESS),
                 (DOCK_SCOPE, "atlas.dock.submit", "send", SUBMIT_PRESS),
-                (DOCK_SCOPE, "atlas.dock.type", "type an answer", TYPE_PRESS),
-                (DOCK_SCOPE, "atlas.dock.dismiss", "dismiss", DISMISS_PRESS),
-            ])
+            ];
+            if questions
+                .get(current)
+                .is_some_and(|question| question.custom)
+            {
+                buttons.push((DOCK_SCOPE, "atlas.dock.type", "type an answer", TYPE_PRESS));
+            }
+            if questions
+                .get(current)
+                .is_some_and(|question| !question.required)
+            {
+                buttons.push((DOCK_SCOPE, "atlas.dock.skip", "skip", SKIP_PRESS));
+            }
+            buttons.push((DOCK_SCOPE, "atlas.dock.dismiss", "dismiss", DISMISS_PRESS));
+            self.buttons(&buttons)
         } else if self.panel.typing_answer {
             self.dock_line(
                 self.hint(&[(PANEL_SCOPE, "atlas.dock.focus", "choices")]),
@@ -471,6 +487,8 @@ pub const DENY_PRESS: &str = "deny";
 pub const SUBMIT_PRESS: &str = "submit";
 /// A press on the type-an-answer button.
 pub const TYPE_PRESS: &str = "type";
+/// A press on the skip button.
+pub const SKIP_PRESS: &str = "skip";
 /// A press on the dismiss button.
 pub const DISMISS_PRESS: &str = "dismiss";
 

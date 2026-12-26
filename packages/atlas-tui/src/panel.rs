@@ -345,7 +345,7 @@ impl SessionPanel {
     pub fn drain_dock(&mut self, viewport_rows: u64) -> Handled {
         use crate::bands::live::{
             ALWAYS_PRESS, APPROVE_PRESS, CHOICE_PRESS, COMPOSER_PRESS, DENY_PRESS, DISMISS_PRESS,
-            DOCK_PRESS, SUBMIT_PRESS, TYPE_PRESS,
+            DOCK_PRESS, SKIP_PRESS, SUBMIT_PRESS, TYPE_PRESS,
         };
         let presses = std::mem::take(self.dock_pressed.get_mut());
         let mut handled = Handled::default();
@@ -369,6 +369,7 @@ impl SessionPanel {
                 DENY_PRESS => self.run(Action::Deny, viewport_rows),
                 SUBMIT_PRESS => self.run(Action::Submit, viewport_rows),
                 TYPE_PRESS => self.run(Action::TypeAnswer, viewport_rows),
+                SKIP_PRESS => self.run(Action::Skip, viewport_rows),
                 DISMISS_PRESS => self.run(Action::Dismiss, viewport_rows),
                 choice => {
                     let Some(index) = choice
@@ -425,8 +426,8 @@ impl SessionPanel {
     }
 
     /// Send the composer: an answer to the pending question when typing one, else a message
-    /// (steering the running turn when one runs). A typed answer sends the whole response at
-    /// once, even with other questions unanswered.
+    /// (steering the running turn when one runs). A typed answer moves on to the next
+    /// open question; the response is sent once none is left.
     pub fn submit(&mut self) -> Handled {
         let text = self.composer_text();
         if text.trim().is_empty() {
@@ -437,17 +438,23 @@ impl SessionPanel {
                 self.typing_answer = false;
                 return Handled::redraw();
             };
-            let resolution = match &prompt {
+            return match prompt {
                 Prompt::Questions(questions) => {
-                    let question = answer.question;
-                    answer.custom[question] = Some(text);
-                    interaction::answered(questions, answer)
+                    let current = answer.question;
+                    if !questions[current].custom {
+                        return self.refuse_typing();
+                    }
+                    answer.custom[current] = Some(text);
+                    self.set_composer_text("");
+                    self.typing_answer = false;
+                    self.advance_answer(id, &questions)
                 }
-                Prompt::Generic { .. } => interaction::generic_response(&text),
+                Prompt::Generic { .. } => {
+                    self.set_composer_text("");
+                    self.typing_answer = false;
+                    self.resolve_interaction(id, interaction::generic_response(&text))
+                }
             };
-            self.set_composer_text("");
-            self.typing_answer = false;
-            return self.resolve_interaction(id, resolution);
         }
         let placement = if self.turn_running() {
             PromptPlacementView::Steering
@@ -490,6 +497,28 @@ impl SessionPanel {
         })))
     }
 
+    /// Send the response when every question is answered or, if optional, skipped; else go to
+    /// the next one that is not.
+    fn advance_answer(&mut self, id: String, questions: &[interaction::Question]) -> Handled {
+        let Some((_, _, answer)) = self.question() else {
+            return Handled::default();
+        };
+        if answer.complete(questions) {
+            let resolution = interaction::answered(questions, answer);
+            return self.resolve_interaction(id, resolution);
+        }
+        answer.next_open(questions);
+        self.focus = Focus::Dock;
+        Handled::redraw()
+    }
+
+    fn refuse_typing(&mut self) -> Handled {
+        self.notice = Some("this question takes one of its choices, not a typed answer".to_owned());
+        Handled::redraw()
+    }
+
+    /// Send `resolution`. The answer stays until the snapshot shows the request settled, so a
+    /// refused one can be sent again.
     fn resolve_interaction(
         &mut self,
         interaction_id: String,
@@ -499,8 +528,8 @@ impl SessionPanel {
             Some(Pending::Interaction(interaction)) => interaction::adapter_for(interaction),
             _ => None,
         };
-        self.answer = None;
         self.focus = Focus::Composer;
+        self.notice = None;
         Handled::effect(Effect::Dispatch(Box::new(Dispatch {
             action: SessionViewAction::ResolveExchange {
                 interaction_id,
@@ -627,9 +656,11 @@ impl SessionPanel {
                         .get(answer.question)
                         .map_or(0, |question| question.choices.len());
                     match action {
-                        Action::ChoicePrevious => answer.cursor = answer.cursor.saturating_sub(1),
+                        Action::ChoicePrevious => {
+                            answer.highlight(answer.cursor.saturating_sub(1));
+                        }
                         Action::ChoiceNext => {
-                            answer.cursor = (answer.cursor + 1).min(count.saturating_sub(1));
+                            answer.highlight((answer.cursor + 1).min(count.saturating_sub(1)));
                         }
                         _ => {
                             let cursor = answer.cursor;
@@ -663,44 +694,56 @@ impl SessionPanel {
             | Action::Settings
             | Action::Copy
             | Action::CopyItem => Handled::default(),
-            Action::TypeAnswer => {
-                if matches!(self.pending(), Some(Pending::Interaction(_))) {
-                    self.typing_answer = true;
-                    self.focus = Focus::Composer;
-                    return Handled::redraw();
-                }
-                Handled::default()
-            }
+            Action::TypeAnswer => self.type_answer(),
+            Action::Skip => self.skip_question(),
         }
     }
 
+    /// Type an answer to the current question, when it takes one.
+    fn type_answer(&mut self) -> Handled {
+        let Some((_, prompt, answer)) = self.question() else {
+            return Handled::default();
+        };
+        if let Prompt::Questions(questions) = prompt
+            && !questions[answer.question].custom
+        {
+            return self.refuse_typing();
+        }
+        self.typing_answer = true;
+        self.focus = Focus::Composer;
+        self.notice = None;
+        Handled::redraw()
+    }
+
+    /// Leave the current question blank, when it is optional. Nothing else does.
+    fn skip_question(&mut self) -> Handled {
+        let Some((id, Prompt::Questions(questions), answer)) = self.question() else {
+            return Handled::default();
+        };
+        if questions[answer.question].required {
+            self.notice = Some("this question needs an answer".to_owned());
+            return Handled::redraw();
+        }
+        answer.skip();
+        self.notice = None;
+        self.advance_answer(id, &questions)
+    }
+
+    /// Take the highlighted choice and go on.
     fn submit_answer(&mut self) -> Handled {
         let Some((id, prompt, answer)) = self.question() else {
             return Handled::default();
         };
         match prompt {
             Prompt::Questions(questions) => {
-                let current = answer.question;
-                if answer.selected[current].is_empty() && answer.custom[current].is_none() {
-                    let cursor = answer.cursor;
-                    answer.choose(&questions, cursor);
+                answer.take_highlighted(&questions);
+                if !answer.answers(answer.question) {
+                    // A question without choices.
+                    return self.type_answer();
                 }
-                if current + 1 < questions.len() {
-                    answer.question += 1;
-                    answer.cursor = 0;
-                    return Handled::redraw();
-                }
-                if !answer.complete() {
-                    return Handled::redraw();
-                }
-                let resolution = interaction::answered(&questions, answer);
-                self.resolve_interaction(id, resolution)
+                self.advance_answer(id, &questions)
             }
-            Prompt::Generic { .. } => {
-                self.typing_answer = true;
-                self.focus = Focus::Composer;
-                Handled::redraw()
-            }
+            Prompt::Generic { .. } => self.type_answer(),
         }
     }
 

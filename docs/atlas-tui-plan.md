@@ -848,8 +848,11 @@ bcode --state-profile work atlas
   session's panel.
   * Permissions: `y` approves once, `a` approves and remembers, `n` denies;
     the buttons in the dock do the same on a click.
-  * Questions: `1`–`9`, Space or a click select a choice, and Enter sends. `c`
-    types an answer in the composer, and `d` dismisses.
+  * Questions: `1`–`9`, Space or a click select a choice, and Enter takes the
+    highlighted one and goes on to the next question. `s` leaves an optional
+    question blank. `c` types an answer in the composer, when the question takes
+    one, and `d` dismisses. The response is sent once every question is answered
+    or skipped.
 * **Plane.** Atlas opens the session snapped. Esc zooms out to its parent, its
   zone and then every session; Alt+arrows, Alt+=/Alt+-, Alt+0, `/` and Alt+V
   navigate (see [Input](#input)).

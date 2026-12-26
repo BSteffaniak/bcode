@@ -574,10 +574,186 @@ fn a_pending_permission_takes_the_keyboard_and_is_approved_with_y() {
     assert_eq!(atlas.panel(panel).expect("panel").composer_text(), "x");
 }
 
-#[test]
-fn a_question_is_answered_from_the_dock() {
+/// A prompt of required `(question, choices, custom)`.
+fn asking(questions: &[(&str, &[&str], bool)]) -> SessionViewSnapshot {
+    let questions: Vec<_> = questions
+        .iter()
+        .map(|(question, choices, custom)| {
+            let options: Vec<_> = choices
+                .iter()
+                .map(|label| json!({ "label": label }))
+                .collect();
+            json!({"question": question, "options": options, "custom": custom, "required": true})
+        })
+        .collect();
     let mut pending = conversation();
-    pending.interactions.push(InteractionViewSummary {
+    pending
+        .interactions
+        .push(question_prompt(json!({ "questions": questions })));
+    pending
+}
+
+/// The answers of the only response sent.
+fn sent_answers(atlas: &Atlas<RecordingHost>) -> serde_json::Value {
+    let dispatched = atlas.host().dispatched.borrow();
+    assert_eq!(dispatched.len(), 1);
+    match &dispatched[0].action {
+        SessionViewAction::ResolveExchange {
+            resolution: ToolExchangeResolution::Responded { payload },
+            ..
+        } => payload["questions"].clone(),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn a_typed_answer_is_sent_once_every_question_has_one() {
+    let (mut atlas, panel) = atlas_with(asking(&[
+        ("Name?", &[], true),
+        ("Color?", &["Red", "Blue"], true),
+        ("Size?", &["Small"], true),
+    ]));
+    // Enter on a question without choices starts typing.
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+    type_text(&mut atlas, "atlas");
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+    assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+    let state = atlas.panel(panel).expect("panel");
+    assert_eq!(
+        (state.focus, state.composer_text().as_str()),
+        (Focus::Dock, "")
+    );
+    let text = paint(&mut atlas, 60, 20).rows.join("\n");
+    assert!(text.contains("(2/3) Color?"), "{text}");
+    let _ = atlas.handle_event(&key(KeyCode::Char('2')), now());
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+    let _ = atlas.handle_event(&key(KeyCode::Char('c')), now());
+    type_text(&mut atlas, "tiny");
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+    assert_eq!(
+        sent_answers(&atlas),
+        json!([
+            {"question_index": 0, "selected": [], "custom": "atlas"},
+            {"question_index": 1, "selected": ["Blue"], "custom": null},
+            {"question_index": 2, "selected": [], "custom": "tiny"},
+        ])
+    );
+    // Refused: the answers are still there, and Enter sends them again.
+    let _ = atlas.handle_message(AppMessage::Settled {
+        panel,
+        label: "answer",
+        error: Some("unavailable".to_owned()),
+    });
+    let _ = atlas.handle_event(&key(KeyCode::Tab), now());
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+    assert_eq!(atlas.host().dispatched.borrow().len(), 2);
+}
+
+/// [`asking`], with every question optional, long enough on the screen to answer.
+fn asked_optional(questions: &[(&str, &[&str], bool)], multiple: bool) -> Atlas<RecordingHost> {
+    let mut pending = asking(questions);
+    let payload = pending.interactions[0].snapshot.as_mut().expect("payload");
+    for question in payload["questions"].as_array_mut().expect("questions") {
+        question["required"] = json!(false);
+        if multiple {
+            question["selection_mode"] = json!("multiple");
+        }
+    }
+    atlas_with(pending).0
+}
+
+#[test]
+fn enter_takes_the_highlighted_choice_of_an_optional_question() {
+    let (enter, down, space) = (KeyCode::Enter, KeyCode::Down, KeyCode::Space);
+    let digit = KeyCode::Char;
+    for (multiple, keys, selected) in [
+        (false, vec![enter], vec!["Red"]),
+        (false, vec![down, enter], vec!["Blue"]),
+        // Moved on from the one selected before.
+        (false, vec![digit('1'), down, enter], vec!["Blue"]),
+        (true, vec![enter], vec!["Red"]),
+        (true, vec![space, down, enter], vec!["Red", "Blue"]),
+        // Enter does not bring back what was just unselected, nor unselect anything.
+        (
+            true,
+            vec![digit('1'), digit('2'), digit('2'), enter],
+            vec!["Red"],
+        ),
+        (true, vec![space, down, KeyCode::Up, enter], vec!["Red"]),
+        (true, vec![space, space, enter], vec!["Red"]),
+    ] {
+        let mut atlas = asked_optional(&[("Color?", &["Red", "Blue"], true)], multiple);
+        for code in &keys {
+            let _ = atlas.handle_event(&key(*code), now());
+        }
+        assert_eq!(
+            sent_answers(&atlas),
+            json!([{"question_index": 0, "selected": selected, "custom": null}]),
+            "{multiple} {keys:?}"
+        );
+    }
+}
+
+#[test]
+fn only_the_skip_control_leaves_an_optional_question_blank() {
+    let questions: &[(&str, &[&str], bool)] =
+        &[("Color?", &["Red", "Blue"], true), ("Notes?", &[], true)];
+    // Enter on a question without choices starts typing, and sends no empty text.
+    let mut atlas = asked_optional(questions, false);
+    for _ in 0..4 {
+        let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+    }
+    assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+    type_text(&mut atlas, "none");
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+    assert_eq!(
+        sent_answers(&atlas),
+        json!([
+            {"question_index": 0, "selected": ["Red"], "custom": null},
+            {"question_index": 1, "selected": [], "custom": "none"},
+        ])
+    );
+    // By its key, also after a choice was selected; then by its button.
+    let mut atlas = asked_optional(questions, false);
+    let text = paint(&mut atlas, 80, 20).rows.join("\n");
+    assert!(text.contains("Color? (optional)"), "{text}");
+    let _ = atlas.handle_event(&key(KeyCode::Char('2')), now());
+    let _ = atlas.handle_event(&key(KeyCode::Char('s')), now());
+    assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+    let rows = paint(&mut atlas, 80, 20).rows;
+    assert!(rows.join("\n").contains("(2/2) Notes?"), "{rows:?}");
+    press(&mut atlas, find_cell(&rows, "s skip"));
+    assert_eq!(sent_answers(&atlas), json!([]));
+}
+
+#[test]
+fn a_required_question_cannot_be_skipped() {
+    let (mut atlas, panel) = atlas_with(asking(&[("Color?", &["Red"], true)]));
+    let text = paint(&mut atlas, 80, 20).rows.join("\n");
+    assert!(!text.contains("skip"), "{text}");
+    let _ = atlas.handle_event(&key(KeyCode::Char('s')), now());
+    assert_eq!(atlas.host().dispatched.borrow().len(), 0);
+    let notice = &atlas.panel(panel).expect("panel").notice;
+    assert!(notice.is_some(), "the user sees why");
+}
+
+#[test]
+fn a_question_that_takes_only_choices_takes_no_typed_answer() {
+    let (mut atlas, panel) = atlas_with(asking(&[("Color?", &["Red", "Blue"], false)]));
+    let text = paint(&mut atlas, 60, 20).rows.join("\n");
+    assert!(!text.contains("type an answer"), "{text}");
+    let _ = atlas.handle_event(&key(KeyCode::Char('c')), now());
+    let state = atlas.panel(panel).expect("panel");
+    assert!(!state.typing_answer);
+    assert_eq!(state.focus, Focus::Dock);
+    assert!(state.notice.is_some(), "the user sees why");
+    let _ = atlas.handle_event(&key(KeyCode::Char('1')), now());
+    let _ = atlas.handle_event(&key(KeyCode::Enter), now());
+    assert_eq!(sent_answers(&atlas)[0]["selected"], json!(["Red"]));
+}
+
+fn question_prompt(payload: serde_json::Value) -> InteractionViewSummary {
+    InteractionViewSummary {
         interaction_id: "q1".to_owned(),
         producer_id: Some("bcode.question".to_owned()),
         exchange_schema: Some(crate::interaction::QUESTION_SCHEMA.to_owned()),
@@ -586,27 +762,33 @@ fn a_question_is_answered_from_the_dock() {
         tool_call_id: Some("t10".to_owned()),
         title: Some("Question".to_owned()),
         required: true,
-        snapshot: Some(json!({
-            "questions": [{
-                "header": null,
-                "question": "Deploy where?",
-                "options": [
-                    {"label": "Staging", "value": "staging"},
-                    {"label": "Production", "value": "prod"}
-                ],
-                "control": "radio",
-                "selection_mode": "single",
-                "custom": true,
-                "custom_mode": "exclusive",
-                "required": true
-            }],
-            "submit_on_choice": false
-        })),
+        snapshot: Some(payload),
         state: InteractionViewState::Pending,
         status_detail: None,
         resolved: false,
         resolution: None,
-    });
+    }
+}
+
+#[test]
+fn a_question_is_answered_from_the_dock() {
+    let mut pending = conversation();
+    pending.interactions.push(question_prompt(json!({
+        "questions": [{
+            "header": null,
+            "question": "Deploy where?",
+            "options": [
+                {"label": "Staging", "value": "staging"},
+                {"label": "Production", "value": "prod"}
+            ],
+            "control": "radio",
+            "selection_mode": "single",
+            "custom": true,
+            "custom_mode": "exclusive",
+            "required": true
+        }],
+        "submit_on_choice": false
+    })));
     let (mut atlas, _) = atlas_with(pending);
     let text = paint(&mut atlas, 60, 20).rows.join("\n");
     assert!(text.contains("Deploy where?"), "{text}");
