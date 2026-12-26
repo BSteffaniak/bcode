@@ -140,9 +140,10 @@ pub fn validate_registered_worktree(
 /// main worktree. This function does not act on `request.cwd`, `request.attach_session_id` or
 /// `request.new_session`; the response's `session` is always `None`.
 ///
-/// Unless `request.no_setup` is set, the configured setup runs after creation (setup config
-/// files that fail to load are skipped), and when `direnv_allow` is on the nearest `.envrc` in
-/// the new worktree or a directory above it is trusted.
+/// Unless `request.no_setup` is set, the configured setup runs after creation, including shell
+/// commands from the repository's setup config files (files that fail to load are skipped), and
+/// when `direnv_allow` is on the nearest `.envrc` in the new worktree or a directory above it is
+/// trusted.
 ///
 /// # Errors
 ///
