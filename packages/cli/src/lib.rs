@@ -28927,6 +28927,7 @@ mod latency_diagnosis_tests {
             metrics_report: Box::default(),
             active_runtime_work: Vec::new(),
             idle_shutdown_blocker: None,
+            idle_shutdown_blocking_sessions: Vec::new(),
         }
     }
 

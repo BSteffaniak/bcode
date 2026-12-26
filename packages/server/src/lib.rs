@@ -1735,9 +1735,9 @@ impl Drop for ServerState {
 
 /// Sessions whose oldest pending input can run now, and sessions whose oldest pending input is
 /// blocked until someone acts on it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PendingInput {
-    executable: usize,
+    executable: Vec<SessionId>,
     blocked: usize,
 }
 
@@ -2653,7 +2653,7 @@ impl ServerState {
                 .await
                 .is_ok_and(|records| records.iter().any(submission_recovery::is_dispatchable));
             if status.blocker.is_none() || runs_later_input {
-                pending.executable += 1;
+                pending.executable.push(session_id);
             } else {
                 pending.blocked += 1;
             }
@@ -2693,10 +2693,10 @@ impl ServerState {
             ));
         }
         let pending_input = self.pending_input().await;
-        if pending_input.executable > 0 {
+        if !pending_input.executable.is_empty() {
             return Some(format!(
                 "daemon has {} session(s) with pending input it can run; refusing idle-only stop",
-                pending_input.executable
+                pending_input.executable.len()
             ));
         }
         let queued_delegations = self.delegation_queues.dispatchable_count();
@@ -2743,6 +2743,48 @@ impl ServerState {
         None
     }
 
+    /// The sessions whose work [`Self::idle_shutdown_blocker`] counts, for people who wait for it.
+    async fn idle_shutdown_blocking_sessions(&self) -> BTreeSet<SessionId> {
+        let mut sessions = self
+            .recovered_interaction_owners
+            .lock()
+            .await
+            .keys()
+            .map(|(session_id, _)| *session_id)
+            .collect::<BTreeSet<_>>();
+        let runtimes = self
+            .session_runtimes
+            .lock()
+            .await
+            .iter()
+            .map(|(session_id, handle)| (*session_id, handle.clone()))
+            .collect::<Vec<_>>();
+        for (session_id, handle) in runtimes {
+            if handle.queued_followups.load(Ordering::Acquire) > 0
+                || handle.current_turn.lock().await.is_some()
+            {
+                sessions.insert(session_id);
+            }
+        }
+        sessions.extend(self.pending_input().await.executable);
+        sessions.extend(self.delegation_queues.dispatchable_sessions());
+        sessions.extend(
+            self.runtime_work
+                .active_all()
+                .await
+                .into_iter()
+                .map(|(session_id, _)| session_id),
+        );
+        sessions.extend(self.background_jobs.sessions());
+        if let Some(backend) = self.managed_sessions.get() {
+            sessions.extend(backend.busy_native_session_ids());
+        }
+        if let Ok(invocations) = self.active_plugin_invocations.lock() {
+            sessions.extend(invocations.keys().map(|(session_id, _)| *session_id));
+        }
+        sessions
+    }
+
     async fn status(&self, working_directory: Option<&Path>) -> ServerStatus {
         let sessions = if let Some(working_directory) = working_directory {
             self.sessions.cached_sessions(working_directory).await
@@ -2761,6 +2803,14 @@ impl ServerState {
             .map(|(session_id, work)| bcode_ipc::SessionRuntimeWork { session_id, work })
             .collect();
         let idle_shutdown_blocker = self.idle_shutdown_blocker().await;
+        let idle_shutdown_blocking_sessions = if idle_shutdown_blocker.is_some() {
+            self.idle_shutdown_blocking_sessions()
+                .await
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
         ServerStatus {
             connected_client_count,
             connected_clients: self.connected_clients(),
@@ -2782,6 +2832,7 @@ impl ServerState {
             metrics_report: Box::new(self.metrics.report()),
             active_runtime_work,
             idle_shutdown_blocker,
+            idle_shutdown_blocking_sessions,
         }
     }
 
@@ -41978,6 +42029,10 @@ abi_version = 5
                 .await
                 .is_some_and(|blocker| blocker.contains("1 active runtime work item"))
         );
+        assert_eq!(
+            state.status(None).await.idle_shutdown_blocking_sessions,
+            [session.id]
+        );
         finish_registered_runtime_work(
             &state,
             session.id,
@@ -42065,7 +42120,7 @@ abi_version = 5
         assert_eq!(
             state.pending_input().await,
             PendingInput {
-                executable: 0,
+                executable: Vec::new(),
                 blocked: 1
             }
         );
@@ -42092,6 +42147,10 @@ abi_version = 5
                 .idle_shutdown_blocker()
                 .await
                 .is_some_and(|blocker| blocker.contains("1 session(s) with pending input"))
+        );
+        assert_eq!(
+            state.status(None).await.idle_shutdown_blocking_sessions,
+            [session_ids[1]]
         );
 
         // Once its recovery finds the context gone, it is blocked too.

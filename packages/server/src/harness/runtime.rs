@@ -75,6 +75,12 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.busy_sessions()
     }
 
+    /// The sessions that [`Self::busy_native_sessions`] counts, as far as they are known.
+    #[must_use]
+    pub fn busy_native_session_ids(&self) -> Vec<SessionId> {
+        self.activity.busy_session_ids()
+    }
+
     /// Whether `session` has live native work by its committed evidence.
     #[must_use]
     pub fn native_session_busy(&self, session: SessionId) -> bool {
