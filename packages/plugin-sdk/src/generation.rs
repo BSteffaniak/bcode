@@ -11,11 +11,17 @@ pub struct PluginStructuredGenerationRequest {
     /// Optional source whose model-visible context is captured at submission.
     #[serde(default)]
     pub source_session_id: Option<SessionId>,
+    /// Name for the generation session.
     pub session_name: String,
+    /// System instructions for the model.
     pub system_prompt: String,
+    /// User input for the model.
     pub prompt: String,
+    /// Name under which the model is asked for the structured output.
     pub output_name: String,
+    /// JSON Schema the output must satisfy.
     pub output_schema: serde_json::Value,
+    /// Time allowed for the generation, in milliseconds.
     pub timeout_ms: u64,
 }
 

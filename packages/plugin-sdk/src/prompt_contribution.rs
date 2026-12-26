@@ -22,7 +22,7 @@
 //! * The interface identifier carries the contract version. Additive changes keep it.
 //! * Contributors tolerate unrecognized request fields and the host ignores unrecognized
 //!   response fields (the generated records are lenient). A request a contributor cannot read
-//!   (an audience it does not know, say) contributes nothing ([`respond`]).
+//!   (an audience it does not know, say) contributes nothing.
 //! * The host drops a section that exceeds a bound rather than truncating it, and drops a
 //!   contributor's whole response when it fails, times out, or returns more than
 //!   [`MAX_SECTIONS`] sections. A turn never fails because of a contributor.

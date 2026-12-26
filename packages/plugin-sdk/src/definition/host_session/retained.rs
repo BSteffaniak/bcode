@@ -120,11 +120,14 @@ impl ProductAuthorContext {
     pub const fn scope(&self) -> &PluginCreateContext {
         &self.scope
     }
-    /// Negotiate over the independent capability, never the expired invocation.
+    /// Return the shared adapter over the independent capability, creating it on first use.
+    ///
+    /// This does not negotiate; call [`RetainedProductHostSession::negotiate`]. Later calls
+    /// return the same adapter and ignore `wait`. Keep it on negotiation failure to
+    /// observe/recover its transport ID.
     ///
     /// # Errors
-    /// Returns unsupported, local bound failures or retained uncertainty. Keep the
-    /// returned adapter on negotiation failure to observe/recover its transport ID.
+    /// Returns uncertainty when the adapter slot's lock is poisoned.
     pub fn retained_session(
         &self,
         wait: Arc<dyn RetainedSessionWait>,
@@ -553,8 +556,10 @@ impl RetainedProductHostSession {
     }
     /// Explicit generic control (CANCEL/CLOSE/JOIN), never implicit on Drop.
     ///
+    /// Returns `false` while pending/busy, retaining all ownership.
+    ///
     /// # Errors
-    /// False is pending/busy and retains all ownership.
+    /// Returns uncertainty when the port's control call fails or local state is unavailable.
     pub fn control_transport(&self, control: u32) -> Result<bool, HostSessionClientError> {
         let completed = self.port.control(control).map_err(|_| uncertain())?;
         if completed && control == bmux_plugin_sdk::abi::retained::RETAINED_HOST_CONTROL_CLOSE {
@@ -567,8 +572,10 @@ impl RetainedProductHostSession {
     }
     /// Release the generic owner only after host-verified closure/join/ack.
     ///
+    /// Returns `false` while busy, preserving authority and recovery records.
+    ///
     /// # Errors
-    /// Busy/uncertain release preserves authority and recovery records.
+    /// Returns uncertainty when the port's release fails or local state is unavailable.
     pub fn release_transport(&self) -> Result<bool, HostSessionClientError> {
         let released = self.port.release().map_err(|_| uncertain())?;
         if released {

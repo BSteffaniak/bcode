@@ -37,7 +37,7 @@ pub fn invocation_context(
     )
 }
 
-/// The product invocation for one tool-contract operation.
+/// The product invocation listing a tool plugin's tools.
 ///
 /// # Errors
 ///

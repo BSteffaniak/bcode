@@ -68,10 +68,13 @@ use std::time::{Duration, Instant};
 /// Missing collections decode as empty for compatibility with existing senders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginContributions {
+    /// Commands, each attributed to its owning plugin.
     #[serde(default)]
     pub commands: Vec<bcode_plugin_models::PluginOwnedCommandContribution>,
+    /// Renderer-neutral command contributions.
     #[serde(default)]
     pub command_contributions: Vec<bcode_command::CommandContribution>,
+    /// Plugin extensions to the configuration.
     #[serde(default)]
     pub config_extensions: Vec<bcode_plugin_models::PluginConfigExtension>,
     /// Enabled plugins' renderer-neutral composer declarations.
@@ -222,6 +225,9 @@ impl ServiceCancellation {
     }
 
     /// Request cancellation and wake threads blocked on this state.
+    ///
+    /// A thread blocked in [`Self::wait_cancelled`] on a handle backed by an ABI wait callback
+    /// waits in that callback and is not woken by this.
     pub fn cancel(&self) {
         if let Some(shared) = &self.shared {
             shared.cancel();
@@ -300,7 +306,13 @@ impl ServiceCancellation {
 
     /// Block until cancellation is requested or `timeout` elapses.
     ///
-    /// Returns `true` when cancellation was requested.
+    /// Returns `true` when cancellation was requested. With an ABI wait callback, the wait and
+    /// its result are the callback's alone.
+    ///
+    /// # Panics
+    ///
+    /// Without a wait callback, panics if cancellation is not yet requested and `timeout` is too
+    /// large to add to the current [`Instant`].
     #[must_use]
     pub fn wait_cancelled(&self, timeout: Duration) -> bool {
         if let Some(callback) = self.wait_callback {
@@ -501,8 +513,8 @@ impl ServiceEventEmitter {
     /// Emit once the consumer holds credit, surfacing rejection by the invocation sink.
     ///
     /// # Errors
-    /// Returns an error when unavailable, when the stream ended while waiting, or when the
-    /// shared host rejects the event.
+    /// Returns an error when unavailable, when the stream ended while waiting, when a tool event
+    /// sink is given a payload that is not a tool event frame, or when the sink rejects the event.
     pub fn try_emit(&self, payload: &[u8]) -> Result<(), String> {
         if !self.is_available() {
             return Err("invocation event sink is unavailable".to_owned());
@@ -515,7 +527,8 @@ impl ServiceEventEmitter {
     /// already waited (see [`Self::poll_ready`]).
     ///
     /// # Errors
-    /// Returns an error when unavailable or when the shared host rejects the event.
+    /// Returns an error when unavailable, when a tool event sink is given a payload that is not a
+    /// tool event frame, or when the sink rejects the event.
     pub fn emit_now(&self, payload: &[u8]) -> Result<(), String> {
         if let Some(sink) = &self.tool_events {
             let event = bmux_plugin_sdk::decode_service_message::<
@@ -698,8 +711,8 @@ impl PrimaryPresentationPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
+    /// the host, or cannot be encoded.
     pub fn replace_as<T: Serialize + ?Sized>(
         &mut self,
         schema: impl Into<String>,
@@ -718,8 +731,8 @@ impl PrimaryPresentationPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
+    /// the host, or cannot be encoded.
     pub fn replace_with_artifact_as<T: Serialize + ?Sized>(
         &mut self,
         schema: impl Into<String>,
@@ -740,8 +753,8 @@ impl PrimaryPresentationPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
+    /// the host, or cannot be encoded.
     pub fn replace_with_artifact_as_if_ready<T: Serialize + ?Sized>(
         &mut self,
         schema: impl Into<String>,
@@ -772,8 +785,8 @@ impl PrimaryPresentationPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
+    /// the host, or cannot be encoded.
     pub fn replace<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -785,8 +798,8 @@ impl PrimaryPresentationPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
+    /// the host, or cannot be encoded.
     pub fn replace_with_artifact<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -801,8 +814,8 @@ impl PrimaryPresentationPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
+    /// the host, or cannot be encoded.
     pub fn replace_if_ready<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -826,8 +839,8 @@ impl PrimaryPresentationPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when updates are unavailable, cancelled, oversized, exhausted, rejected by
+    /// the host, or cannot be encoded.
     pub fn replace_with_artifact_if_ready<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -971,9 +984,10 @@ impl From<serde_json::Error> for TransientProgressError {
 ///
 /// The publisher fixes progress placement and transient persistence so plugin authors cannot
 /// accidentally make intermediate state durable. Each successful mutation receives the next
-/// monotonic sequence number. Host-advertised byte and cadence limits are enforced before the
-/// payload crosses the plugin ABI. Call [`Self::finish`] at every terminal boundary; the host also
-/// clears remaining transient state when the invocation terminates unexpectedly.
+/// monotonic sequence number. The host-advertised byte limit is enforced before the payload
+/// crosses the plugin ABI; the cadence limit applies only through the `*_if_ready` methods and
+/// [`Self::is_ready`]. Call [`Self::finish`] at every terminal boundary; the host also clears
+/// remaining transient state when the invocation terminates unexpectedly.
 #[derive(Debug, Clone)]
 pub struct TransientProgressPublisher {
     events: ServiceEventEmitter,
@@ -1087,8 +1101,8 @@ impl TransientProgressPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when progress is unavailable, finished, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
+    /// rejected by the host, or cannot be encoded.
     pub fn upsert<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -1101,8 +1115,8 @@ impl TransientProgressPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when progress is unavailable, finished, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
+    /// rejected by the host, or cannot be encoded.
     pub fn upsert_with_artifact<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -1123,8 +1137,8 @@ impl TransientProgressPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when progress is unavailable, finished, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
+    /// rejected by the host, or cannot be encoded.
     pub fn append<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -1139,8 +1153,8 @@ impl TransientProgressPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when progress is unavailable, finished, oversized, exhausted, or cannot
-    /// be encoded.
+    /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
+    /// rejected by the host, or cannot be encoded.
     pub fn upsert_if_ready<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -1162,12 +1176,14 @@ impl TransientProgressPublisher {
 
     /// Publish a live artifact snapshot only when the configured producer cadence permits it.
     ///
+    /// Finalized artifacts bypass cadence.
+    ///
     /// Returns `Ok(None)` when an update is intentionally skipped before serialization.
     ///
     /// # Errors
     ///
     /// Returns an error when progress is unavailable, cancelled, finished, oversized, exhausted,
-    /// or cannot be encoded.
+    /// rejected by the host, or cannot be encoded.
     pub fn upsert_with_artifact_if_ready<T: Serialize + ?Sized>(
         &mut self,
         payload: &T,
@@ -1197,8 +1213,8 @@ impl TransientProgressPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when progress is unavailable, oversized, exhausted, or the removal
-    /// envelope cannot be encoded.
+    /// Returns an error when progress is unavailable, oversized, exhausted, rejected by the host,
+    /// or the removal envelope cannot be encoded.
     pub fn finish(&mut self) -> Result<u64, TransientProgressError> {
         if self.finished {
             return Ok(self.sequence);
@@ -1373,7 +1389,7 @@ type AsyncBridgeFuture = std::pin::Pin<
 
 /// Owned, in-process asynchronous request/reply bridge.
 ///
-/// This Rust contract requires a matching SDK build; it is not a native ABI v4 extension.
+/// This Rust contract requires a matching SDK build; it is not part of the native ABI.
 /// Each request owns its correlation scope. Handlers must cooperate with cancellation and
 /// retain any separately spawned work until cleanup is acknowledged. No executor is selected.
 #[derive(Clone)]
@@ -1591,13 +1607,17 @@ impl ServiceBridge {
     /// Execute one bounded request/reply bridge operation.
     ///
     /// Each call is its own correlation scope: the callback must return exactly one matching
-    /// response synchronously. Encoded requests and responses are each limited to one MiB, and a
-    /// response from a different operation family is rejected.
+    /// response synchronously. Encoded requests are limited to
+    /// [`SERVICE_BRIDGE_MAX_REQUEST_BYTES`] (artifact writes to
+    /// [`SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES`]) and responses to
+    /// [`SERVICE_BRIDGE_MAX_RESPONSE_BYTES`]. A response from a different operation family is
+    /// rejected.
     ///
     /// # Errors
     ///
     /// Returns an error when no bridge exists, cancellation wins, encoding/decoding fails, the
-    /// host reports failure, or the response exceeds the fixed ABI bound.
+    /// host reports failure, the request or response exceeds its bound, or the response is from
+    /// a different operation family.
     pub fn request(
         &self,
         request: &ServiceBridgeRequest,
@@ -1833,7 +1853,10 @@ impl<'a> PluginCredentials<'a> {
 /// Secret-safe semantic credential lookup failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginCredentialError {
+    /// An identifier is empty, longer than 128 bytes, or has characters other than ASCII
+    /// alphanumerics, `.`, `-` and `_`.
     InvalidIdentifier { field: &'static str },
+    /// No such credential is available to this invocation.
     Unavailable,
 }
 
@@ -1868,10 +1891,13 @@ fn semantic_credential_id(value: &str, field: &'static str) -> Result<(), Plugin
 /// Resolved plugin configuration delivered by the host.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginConfigContext {
+    /// Resolved plugin config; null when the host provided none.
     #[serde(default)]
     pub config: serde_json::Value,
+    /// Counterpart of `config` with sensitive values redacted.
     #[serde(default)]
     pub redacted_config: serde_json::Value,
+    /// Secret values keyed by `plugin_id/provider_id/credential_id`.
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
     /// Host-authorized root for disposable plugin-owned state.
@@ -1909,7 +1935,7 @@ impl PluginConfigContext {
     ///
     /// # Errors
     ///
-    /// Returns an error when non-empty config cannot deserialize into `T`.
+    /// Returns an error when non-null config cannot deserialize into `T`.
     pub fn typed_or_default<T>(&self) -> Result<T, serde_json::Error>
     where
         T: Default + DeserializeOwned,
@@ -2059,7 +2085,7 @@ impl NativeServiceContext {
     ///
     /// # Errors
     ///
-    /// Returns an error when non-empty config cannot deserialize into `T`.
+    /// Returns an error when non-null config cannot deserialize into `T`.
     pub fn config_or_default<T>(&self) -> Result<T, serde_json::Error>
     where
         T: Default + DeserializeOwned,

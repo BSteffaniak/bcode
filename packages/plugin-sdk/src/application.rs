@@ -68,14 +68,24 @@ pub struct PluginServiceResponse {
 /// cancellation selects only that caller's invocation identity, never another caller's work.
 pub trait PluginApplication: Sync {
     /// Discover services without executing them.
+    ///
+    /// # Errors
+    /// Fails when the application cannot complete discovery.
     fn list_plugin_services(
         &self,
     ) -> impl Future<Output = Result<Vec<PluginServiceSummary>, PluginApplicationFailure>> + Send;
     /// Read renderer-neutral contributions without executing commands.
+    ///
+    /// # Errors
+    /// Fails when the application cannot read the contributions.
     fn list_plugin_contributions(
         &self,
     ) -> impl Future<Output = Result<crate::PluginContributions, PluginApplicationFailure>> + Send;
     /// Invoke an explicitly selected producer through existing host routing.
+    ///
+    /// # Errors
+    /// Fails when the host cannot route or complete the invocation. Service-level failures
+    /// arrive in [`PluginServiceResponse::error`].
     fn invoke_plugin_service(
         &self,
         plugin_id: String,
@@ -84,6 +94,9 @@ pub trait PluginApplication: Sync {
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<PluginServiceResponse, PluginApplicationFailure>> + Send;
     /// Resolve a unique producer, rejecting ambiguous service ownership.
+    ///
+    /// # Errors
+    /// Fails when ownership is ambiguous or the host cannot route or complete the invocation.
     fn call_plugin_service(
         &self,
         interface_id: String,
@@ -91,6 +104,9 @@ pub trait PluginApplication: Sync {
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<PluginServiceResponse, PluginApplicationFailure>> + Send;
     /// Invoke with checked workspace, permission, agent, and lifetime context.
+    ///
+    /// # Errors
+    /// Fails when the context is rejected or the host cannot route or complete the invocation.
     fn invoke_plugin_service_contextual(
         &self,
         context: PluginServiceContext,
@@ -100,17 +116,26 @@ pub trait PluginApplication: Sync {
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<PluginServiceResponse, PluginApplicationFailure>> + Send;
     /// Request cancellation of this caller's invocation. Acceptance is not terminal proof.
+    ///
+    /// # Errors
+    /// Fails when the application cannot process the cancellation request.
     fn cancel_plugin_service_invocation(
         &self,
         invocation_id: String,
     ) -> impl Future<Output = Result<bool, PluginApplicationFailure>> + Send;
     /// Publish through existing host event routing and return the delivered subscriber count.
+    ///
+    /// # Errors
+    /// Fails when the host cannot publish the event.
     fn publish_plugin_event(
         &self,
         topic: String,
         payload: Vec<u8>,
     ) -> impl Future<Output = Result<usize, PluginApplicationFailure>> + Send;
     /// Route bounded producer-owned input, claiming control only on successful enqueue.
+    ///
+    /// # Errors
+    /// Fails when the input cannot be enqueued.
     fn send_plugin_invocation_input(
         &self,
         session_id: SessionId,

@@ -413,6 +413,7 @@ pub type PluginTuiSurfaceUpdateSender = mpsc::Sender<PluginTuiSurfaceUpdate>;
 /// Receiver owned by one plugin surface.
 pub type PluginTuiSurfaceUpdateReceiver = mpsc::Receiver<PluginTuiSurfaceUpdate>;
 
+/// Host effect a surface asks for in response to input or polling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginTuiAction {
     /// No host action is needed.
@@ -1326,14 +1327,19 @@ impl PluginTuiVisualRenderContext {
 pub struct PluginTuiArtifactChunk {
     pub tool_call_id: String,
     pub artifact_id: String,
+    /// Key of the artifact reference these bytes belong to.
     pub reference_key: String,
     pub producer_plugin_id: String,
     pub schema: String,
     pub schema_version: u32,
     pub content_type: Option<String>,
+    /// Byte position of `bytes` within the artifact.
     pub offset: u64,
+    /// Size of the whole artifact, in bytes.
     pub total_bytes: u64,
+    /// Artifact revision these bytes belong to.
     pub revision: u64,
+    /// Whether the artifact is complete and will not change further.
     pub finalized: bool,
     pub bytes: Vec<u8>,
 }
@@ -3644,8 +3650,6 @@ impl StaticPluginTuiExtension {
     }
 }
 
-/// A frontend-local, explicitly user-invoked command contribution.
-///
 /// Final literal text plus move-only optional ownership from the original response.
 /// Ordinary frontend-v2 commands carry no responsibility.
 #[derive(Debug)]
@@ -3656,8 +3660,9 @@ pub struct PluginFrontendTextCompletion {
     pub responsibility: Option<Box<dyn portable::settlement::FrontendCompletionResponsibility>>,
 }
 
-/// Implementations own their domain behavior.
+/// A frontend-local, explicitly user-invoked command contribution.
 ///
+/// Implementations own their domain behavior.
 /// The host only invokes actions and applies final literal text to its currently
 /// focused editor. Never route these callbacks through a remote daemon or model-tool dispatch.
 pub trait PluginFrontendCommand: Send + Sync {
@@ -3814,7 +3819,7 @@ impl PluginTuiRegistry {
     pub fn keymap_actions(&self) -> &[keymap::KeymapAction] {
         &self.keymap_actions
     }
-    /// Register a native TUI surface factory.
+    /// Register a native TUI surface factory, replacing any with the same surface kind.
     pub fn register_factory(&mut self, factory: Box<dyn PluginTuiSurfaceFactory>) {
         self.factories
             .insert(factory.surface_kind().to_string(), factory);
@@ -4069,6 +4074,8 @@ impl PluginTuiRegistry {
 
     /// Deliver opaque artifact bytes through the adapter that owns the artifact schema.
     ///
+    /// Returns `Ok(false)` when `adapter_id` names no adapter supporting the chunk's schema.
+    ///
     /// # Errors
     ///
     /// Returns an error when the owning adapter rejects malformed or non-contiguous bytes.
@@ -4190,6 +4197,9 @@ impl PluginTuiRegistry {
     }
 }
 
+/// [`PluginTuiHost`] that runs tasks on a Tokio runtime and signals redraws over a channel.
+///
+/// Session, generation, usage and clipboard requests are unsupported without a frontend host port.
 #[derive(Clone)]
 pub struct TokioPluginTuiHost {
     handle: tokio::runtime::Handle,

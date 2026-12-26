@@ -972,7 +972,8 @@ fn metadata_from_manifest(
 /// component serves its contracts alone: no frontend registries.
 ///
 /// # Errors
-/// Returns an error for a malformed manifest or an undeclared provided interface.
+/// Returns an error for a malformed manifest, an undeclared provided interface, `services` and
+/// `packages` of different lengths, or an invalid declaration.
 pub fn declared_plugin_definition<P>(
     manifest: &str,
     services: &'static [bmux_plugin_sdk::ServiceInterfaceDescriptor],

@@ -33,7 +33,7 @@ pub use bpdl::product_host_session as contract;
 /// Capability a retained transport call of this contract names.
 pub const CAPABILITY: &str = "bcode.product.host-session";
 
-/// Bound a real independent retained capability while `call` is valid.
+/// Bind a real independent retained capability while `call` is valid.
 ///
 /// Returns the recovery-owning adapter before negotiation is awaited, so a
 /// cancelled/failed negotiation observer cannot lose its transport identity.

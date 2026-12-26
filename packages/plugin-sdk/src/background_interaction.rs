@@ -23,6 +23,7 @@ pub mod bpdl {
     include!(concat!(env!("OUT_DIR"), "/background_interaction.rs"));
 }
 
+/// The generated host-side contract for background interactions.
 pub use bpdl::background_interaction_host as host_contract;
 pub use bpdl::background_interaction_host::{
     Interaction, OpenInteractions, OpenRequest, Withdrawal,

@@ -515,8 +515,9 @@ impl ManagedSelectedStartRequest {
     ///
     /// # Errors
     ///
-    /// Rejects resume, a caller-supplied context, a malformed selection, a foreign route or
-    /// account and an invalid open identity.
+    /// Rejects resume, a caller-supplied context, a generation other than 1, parent assistance,
+    /// a malformed selection or harness contract, a foreign route or account, and an invalid
+    /// open, session or parent identity.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.open.open_id.is_empty() || self.open.open_id.len() > MAX_HARNESS_ID_BYTES {
             return Err("invalid selected start open identity");

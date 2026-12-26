@@ -38,7 +38,7 @@ pub fn artifact_resource_root() -> Option<PathBuf> {
 
 /// Returns `relative` inside this process's artifact resource root.
 ///
-/// The path is not checked for existence.
+/// The path is not checked for existence. Returns `None` when no resource root can be determined.
 #[must_use]
 pub fn artifact_resource_path(relative: impl AsRef<Path>) -> Option<PathBuf> {
     artifact_resource_root().map(|root| root.join(relative))
