@@ -73,8 +73,9 @@ struct JudgeResponse {
 
 /// Returns the candidates that the judge is shown, best first.
 ///
-/// Of candidates that differ only in their ID, such as a model and its alias,
-/// only the best is kept, as there is nothing to decide between them.
+/// Of candidates with the same provider, upstream model and attributes, such as a
+/// model and its alias, only the best is kept, as there is nothing to decide
+/// between them.
 #[must_use]
 pub fn judge_shortlist(
     candidates: &[ScoredCandidate],
@@ -186,8 +187,8 @@ pub fn build_judge_prompt(question: &JudgeQuestion<'_>) -> String {
 /// Reads the judge's answer from a chat completion body.
 ///
 /// The JSON object may be surrounded by other text or a code fence. If the
-/// content holds none, the reasoning text is searched too, as some models put
-/// the answer there.
+/// content holds none that names a model of the `shortlist`, the reasoning text
+/// is searched too, as some models put the answer there.
 ///
 /// # Errors
 ///
@@ -315,6 +316,8 @@ pub fn judge_request(config: &JudgeConfig, question: &JudgeQuestion<'_>) -> Chat
 
 /// Estimates what sending a judge request to a model costs at most, or returns
 /// `None` if the request does not fit into the context window of the model.
+///
+/// An unknown price counts as zero, so the estimate is then too low.
 #[must_use]
 pub fn estimated_judge_cost(
     model: &RouteableModel,

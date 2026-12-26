@@ -264,8 +264,8 @@ impl Router {
     /// chosen for another purpose, such as judging.
     ///
     /// This covers the profile, the account state and a local-only route. The model
-    /// group and the attributes that a request asks for only say which model shall
-    /// answer it, so they do not count.
+    /// group that a request asks for and the attributes that a rule requires only say
+    /// which model shall answer it, so they do not count.
     #[must_use]
     pub fn prompt_exclusion(
         &self,
