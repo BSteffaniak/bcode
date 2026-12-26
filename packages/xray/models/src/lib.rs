@@ -18,6 +18,9 @@ pub use capture::{
 pub const XRAY_SCHEMA_VERSION: u16 = 1;
 
 /// Origin identities supplied by the instrumented domain, never inferred from payloads.
+///
+/// The engine requires each identity present to be 1 to 256 bytes without control
+/// characters. Leave unknown optional identities `None`, not empty.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct XrayCorrelation {
     /// Canonical origin session identity, supplied by the host.
@@ -39,6 +42,12 @@ pub struct XrayCorrelation {
 /// A domain-owned observation, not an authorization fact or public frontend event.
 ///
 /// Sensitive content must exclude credentials, auth headers and configuration secrets.
+///
+/// The engine delivers `xray.event_omitted` instead of an event with an invalid
+/// `domain`, `name` or optional correlation identity (same limits as
+/// [`XrayCorrelation`]), capture metadata that fails [`Self::payload_references`],
+/// more than [`XrayCapabilities::max_event_bytes`] when serialized, or `data` nested
+/// deeper than 64 levels.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct XrayEvent {
     /// Fixed instrumenting domain name; `xray` is reserved for engine controls.
