@@ -638,14 +638,48 @@ pub struct InlineComment {
     pub start_side: Option<DiffSide>,
 }
 
+/// Most characters GitHub takes in the body of a review.
+const MAX_REVIEW_BODY: usize = 65_536;
+
+/// A comment for the review's body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SummarizedComment {
+    /// Its place and its text, one line.
+    pub text: String,
+    /// The lines an outdated one was made on, as a fenced block: nothing in the diff shows them.
+    pub old_lines: Option<String>,
+}
+
+/// The body of a review with the comments that go into it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewBody {
+    /// The body.
+    pub text: String,
+    /// Outdated comments whose old lines are left out, because the body would be too long.
+    pub without_old_lines: usize,
+}
+
+impl ReviewBody {
+    /// Why GitHub does not take the body, when that is so.
+    fn too_long(&self) -> Option<String> {
+        let length = self.text.chars().count();
+        (length > MAX_REVIEW_BODY).then(|| {
+            format!(
+                "the review's body has {length} characters and GitHub takes {MAX_REVIEW_BODY}; \
+                 shorten it, or publish fewer of the comments outside the diff at once"
+            )
+        })
+    }
+}
+
 /// A bundle's threads sorted into what goes inline and what goes into the review's body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewDraft {
     /// Comments placed on diff lines.
     pub inline: Vec<InlineComment>,
     /// Comments that belong in the body by nature (on a file, on the whole stack, on context
-    /// outside the diff), one line each.
-    pub summarized: Vec<String>,
+    /// outside the diff, on lines that changed).
+    pub summarized: Vec<SummarizedComment>,
     /// Comments whose lines are not on the diff, one line each.
     pub unplaced: Vec<String>,
     /// Resolved threads, which are not published.
@@ -660,7 +694,10 @@ pub fn review_draft(bundle: &ReviewBundle) -> ReviewDraft {
         if thread.resolved_at_ms.is_some() {
             draft.skipped_resolved += 1;
         } else if summarizes(thread) {
-            draft.summarized.push(summary_line(thread));
+            draft.summarized.push(SummarizedComment {
+                text: summary_line(thread),
+                old_lines: old_lines(thread),
+            });
         } else if let Some(comment) = inline_comment(thread) {
             draft.inline.push(comment);
         } else {
@@ -671,23 +708,83 @@ pub fn review_draft(bundle: &ReviewBundle) -> ReviewDraft {
 }
 
 /// The review's body: `body`, then the comments that go into it.
+///
+/// When that is more than GitHub takes, old lines of outdated comments are left out, the last
+/// ones first, and the body says so. The text of comments is never cut.
 #[must_use]
-pub fn review_body(body: &str, draft: &ReviewDraft, unplaced_into_body: bool) -> String {
-    let mut lines: Vec<&String> = draft.summarized.iter().collect();
-    if unplaced_into_body {
-        lines.extend(&draft.unplaced);
-    }
+pub fn review_body(body: &str, draft: &ReviewDraft, unplaced_into_body: bool) -> ReviewBody {
+    let unplaced = draft.unplaced.iter().filter(|_| unplaced_into_body);
+    let comments: Vec<(&str, Option<String>)> = draft
+        .summarized
+        .iter()
+        .map(|comment| {
+            // The old lines belong to the comment's list item.
+            let old_lines = comment
+                .old_lines
+                .as_ref()
+                .map(|code| format!("\n\n{code}").replace('\n', "\n  "));
+            (comment.text.as_str(), old_lines)
+        })
+        .chain(unplaced.map(|text| (text.as_str(), None)))
+        .collect();
     let mut out = body.trim().to_owned();
-    if !lines.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
+    if comments.is_empty() {
+        return ReviewBody {
+            text: out,
+            without_old_lines: 0,
+        };
+    }
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str("#### Comments outside the diff\n\n");
+    let note = |count: usize| {
+        format!(
+            "\n_The old lines of {count} outdated comment{} are left out: with them, the review \
+             would be longer than GitHub takes._\n",
+            if count == 1 { "" } else { "s" }
+        )
+    };
+    // Bytes, never fewer than the characters GitHub counts. `* ` and a line break per comment.
+    let texts: usize = out.len()
+        + comments
+            .iter()
+            .map(|(text, _)| text.len() + 3)
+            .sum::<usize>();
+    let sizes = || {
+        comments
+            .iter()
+            .filter_map(|(_, old)| Some(old.as_ref()?.len()))
+    };
+    let mut left = MAX_REVIEW_BODY.saturating_sub(texts);
+    if sizes().sum::<usize>() > left {
+        left = left.saturating_sub(note(comments.len()).len());
+    }
+    let mut without_old_lines = 0;
+    for (text, old_lines) in &comments {
+        let _ = write!(out, "* {text}");
+        if let Some(old_lines) = old_lines {
+            // Once one is left out, so are the ones after it.
+            if without_old_lines == 0 && old_lines.len() <= left {
+                left -= old_lines.len();
+                out.push_str(old_lines);
+            } else {
+                without_old_lines += 1;
+            }
         }
-        out.push_str("#### Comments outside the diff\n\n");
-        for line in lines {
-            let _ = writeln!(out, "* {line}");
+        out.push('\n');
+    }
+    if without_old_lines > 0 {
+        let note = note(without_old_lines);
+        // Next to comments that need all the room, only the preview can say it.
+        if out.len() + note.len() <= MAX_REVIEW_BODY {
+            out.push_str(&note);
         }
     }
-    out
+    ReviewBody {
+        text: out,
+        without_old_lines,
+    }
 }
 
 /// Whether `thread` goes into the body rather than inline.
@@ -700,7 +797,12 @@ fn summarizes(thread: &ReviewBundleThread) -> bool {
             .any(|line| line.surface_id.is_some() && line.kind == ReviewLineKind::Context)
 }
 
+/// Where `thread` is and what it says, on one line.
 fn summary_line(thread: &ReviewBundleThread) -> String {
+    let text = thread_body(thread).replace('\n', " ");
+    if thread.outdated {
+        return format!("`{}` (outdated): {text}", thread.anchor.file_path);
+    }
     let line = thread
         .anchor
         .new_line
@@ -708,12 +810,23 @@ fn summary_line(thread: &ReviewBundleThread) -> String {
         .or(thread.anchor.old_line)
         .or(thread.anchor.old_start)
         .map_or_else(String::new, |line| format!(":{line}"));
-    format!(
-        "`{}{}`: {}",
-        thread.anchor.file_path,
-        line,
-        thread_body(thread).replace('\n', " ")
-    )
+    format!("`{}{line}`: {text}", thread.anchor.file_path)
+}
+
+/// The lines an outdated `thread` was made on, as a diff shows them.
+fn old_lines(thread: &ReviewBundleThread) -> Option<String> {
+    if !thread.outdated || thread.selected_diff_lines.is_empty() {
+        return None;
+    }
+    let code = thread.selected_diff_lines.join("\n");
+    // A fence longer than any run of backticks in the code cannot end inside it.
+    let longest = code
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(longest.max(2) + 1);
+    Some(format!("{fence}diff\n{code}\n{fence}"))
 }
 
 /// The side and number of a diff line.
@@ -737,14 +850,23 @@ fn inline_comment(thread: &ReviewBundleThread) -> Option<InlineComment> {
         .rev()
         .find(|line| line.new_line.is_some() || line.old_line.is_some())?;
     let (side, number) = placed(last)?;
-    // A range runs from the first selected line on the same side as its last line.
-    let first = thread
+    // A range runs back from its last line over the lines right before it on the same side.
+    // GitHub takes a range only within one hunk, and between hunks there are lines the diff
+    // does not show. An unchanged line is on both sides.
+    let on_side: std::collections::BTreeSet<u32> = thread
         .selected_lines
         .iter()
-        .filter_map(placed)
-        .find(|(first_side, _)| *first_side == side)
-        .map(|(_, first)| first)
-        .filter(|first| *first != number);
+        .filter_map(|line| match side {
+            DiffSide::Old if line.kind != ReviewLineKind::Added => line.old_line,
+            DiffSide::New if line.kind != ReviewLineKind::Removed => line.new_line,
+            DiffSide::Old | DiffSide::New => None,
+        })
+        .collect();
+    let mut start = number;
+    while start > 1 && on_side.contains(&(start - 1)) {
+        start -= 1;
+    }
+    let first = (start != number).then_some(start);
     Some(InlineComment {
         path: last.file_path.clone(),
         body: thread_body(thread),
@@ -843,8 +965,18 @@ pub fn preview_review(
             }
         );
     }
-    if !body.is_empty() {
-        let _ = write!(out, "\n## Body\n\n{body}\n");
+    if body.without_old_lines > 0 {
+        let _ = writeln!(
+            out,
+            "* Outdated comments without their old lines, for the body to fit: {}",
+            body.without_old_lines
+        );
+    }
+    if let Some(reason) = body.too_long() {
+        let _ = writeln!(out, "* Submitting will fail: {reason}");
+    }
+    if !body.text.is_empty() {
+        let _ = write!(out, "\n## Body\n\n{}\n", body.text);
     }
     if !draft.inline.is_empty() {
         out.push_str("\n## Inline comments\n\n");
@@ -909,6 +1041,9 @@ pub fn submit_review(
     )?;
     let draft = checked_draft(request)?;
     let body = review_body(&request.body, &draft, request.unplaced_into_body);
+    if let Some(reason) = body.too_long() {
+        return Err(ReviewSourceError::InvalidRequest(reason));
+    }
     let (pull_id, head) = pull_node(&repository, &request.pull)?;
     let moved = request
         .head_oid
@@ -931,7 +1066,7 @@ pub fn submit_review(
     }
     let review = if request.replies.is_empty() {
         input["event"] = json!(event(request.verdict));
-        input["body"] = json!(body);
+        input["body"] = json!(body.text);
         add_review(&repository, &request.pull, &input).map_err(stale)?
     } else {
         // Replies join a pending review, which is then submitted; a failure on the way deletes
@@ -945,7 +1080,7 @@ pub fn submit_review(
                     &request.pull,
                     &pending.0,
                     request.verdict,
-                    &body,
+                    &body.text,
                 )
             });
         if let Err(error) = finished {

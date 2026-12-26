@@ -144,6 +144,9 @@ interface review-model {
         /// on a line no single layer introduced), so a publisher should include it in its summary
         /// rather than anchor it inline.
         @default summary_only: bool,
+        /// The commented lines changed or could not be found for certain: `anchor` names the file
+        /// only, and `selected_diff_lines` holds the lines as they were.
+        @default outdated: bool,
     }
 
     /// A provider-neutral selected review line reference.
