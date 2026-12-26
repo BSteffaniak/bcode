@@ -41,7 +41,7 @@ contract, not a model provider. Verified against the installed Codex CLI `0.164.
 # Optional; defaults to the instance's CODEX_HOME.
 auth_working_directory = "/absolute/dir"
 
-[plugins.config."bcode.codex-harness".instances.codex]  # written by setup discovery
+[plugins.config."bcode.codex-harness".instances.codex]  # optional
 executable    = "/etc/profiles/per-user/me/bin/codex"   # PATH spelling, not the store path
 codex_home    = "/home/me/.codex"
 exact_version = "0.164.0"
@@ -52,11 +52,14 @@ A present instance entry must match the generic instance exactly (executable, na
 Absent entries keep the legacy behavior of using the generic instance alone.
 
 Update `exact_version` after upgrading Codex: sessions still open with a stale value, but the
-client refuses the `codex login` handoff.
+client refuses the `codex login` handoff. Setup saves this value too, but running it again does
+not update it; instead, declare the instance in `bcode.toml` under the same ID (`codex-harness`,
+unless that was taken), in both this table and the generic one below.
 
-The generic instance is not declared here. Add it through Setup, or declare it under
+An instance added through Setup needs neither table. For one configured by hand, also declare the
+generic instance under
 [`plugins.config."bcode.harness"`](../harness-plugin/README.md#external-instance-configuration),
-using the same instance ID:
+using the same instance ID; an entry above without it hides a Setup instance of that ID:
 
 ```toml
 [plugins.config."bcode.harness"]
