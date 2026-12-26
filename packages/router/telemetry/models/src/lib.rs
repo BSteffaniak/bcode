@@ -23,8 +23,12 @@ pub struct UsageEvent {
     /// Model name sent to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_model: Option<String>,
+    /// Service tier from the routing decision's request controls. A tier set
+    /// only by the request itself is sent but not recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Reasoning effort from the routing decision's request controls. A request
+    /// that sets its own effort is sent with that one, even if this differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Resource pools listed in the routing decision's request controls.
@@ -45,7 +49,8 @@ pub struct UsageEvent {
     /// selected model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_used: Option<bool>,
-    /// Router's cost estimate for the attempted model, not the billed cost.
+    /// Router's cost estimate in US dollars for the attempted model, not the
+    /// billed cost.
     pub estimated_cost: f64,
     /// Time taken by the provider call. For streaming requests, this does not
     /// include consuming the stream.
