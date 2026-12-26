@@ -8,8 +8,7 @@
 //! bounded ledger, so the current ledger is the latest such event and is read without replaying
 //! history. The event uses the [`crate::OUTCOME_LEDGER`] storage feature.
 //!
-//! A bounded [`LedgerSummary`] of the ledger is offered to settled-turn reviewers and to
-//! `harness.context`.
+//! A bounded [`LedgerSummary`] of the ledger is offered to settled-turn reviewers.
 
 use serde::{Deserialize, Serialize};
 
