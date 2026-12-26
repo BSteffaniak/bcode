@@ -3279,6 +3279,22 @@ impl BcodeClient {
         self
     }
 
+    /// Work in `directory` on future connections, with the configuration and accounts this
+    /// client already has.
+    ///
+    /// A client without a runtime context, or whose context could not be resolved, stays as it
+    /// is.
+    #[must_use]
+    pub fn with_working_directory(mut self, directory: PathBuf) -> Self {
+        if let Some(context) = &mut self.runtime_context
+            && context.working_directory.as_ref() != Some(&directory)
+        {
+            context.working_directory = Some(directory);
+            self.reset_request_lanes();
+        }
+        self
+    }
+
     /// Opt in to renderer-neutral controller contracts on future connections.
     ///
     /// An empty set is the default. Unknown versions do not establish support, and these

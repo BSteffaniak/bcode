@@ -57,7 +57,7 @@ For headless user commands, use `bcode plugin command ... --deadline-ms 180000` 
 bcode plugin command bcode.recap recap.create --request request.json --deadline-ms 180000
 ```
 
-Run it from the workspace directory: the command uses the directory it is started in, and `working_directory` currently does not select another one. Here `request.json` names the same command and passes every argument as a string:
+The command runs in `working_directory`, wherever it is started, with the Bcode configuration of that directory; if the directory cannot be used, the command is refused. Here `request.json` names the same command and passes every argument as a string:
 
 ```json
 {

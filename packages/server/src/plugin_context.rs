@@ -229,6 +229,55 @@ pub enum InvocationRootUnavailable {
         /// Why it cannot be used.
         problem: DirectoryProblem,
     },
+    /// The directory the invocation asks for cannot be used.
+    RequestedDirectory {
+        /// The directory the invocation asks for.
+        path: PathBuf,
+        /// Why it cannot be used.
+        problem: DirectoryProblem,
+    },
+    /// The invocation asks for a directory that is not the client's own.
+    RequestedDirectoryNotAllowed {
+        /// The directory the invocation asks for.
+        path: PathBuf,
+        /// The directory the client reported.
+        client: PathBuf,
+    },
+}
+
+/// Check that `requested`, the directory an invocation without a session asks for, is the
+/// client's own. It selects nothing: [`resolve_invocation_root`] still takes the directory
+/// from the host's record of the client.
+///
+/// # Errors
+///
+/// * [`InvocationRootUnavailable::NoClientDirectory`] when the client reported none.
+/// * `RequestedDirectory` when `requested` does not resolve to a directory.
+/// * `RequestedDirectoryNotAllowed` when it is another directory than the client's.
+pub async fn check_requested_directory(
+    client_directory: Option<&Path>,
+    requested: &Path,
+) -> Result<(), InvocationRootUnavailable> {
+    let client = client_directory.ok_or(InvocationRootUnavailable::NoClientDirectory)?;
+    // Whether the client's own directory exists is for the caller to judge: a command that
+    // needs no workspace runs without it.
+    if requested == client {
+        return Ok(());
+    }
+    let resolved = resolve_directory(requested).await.map_err(|problem| {
+        InvocationRootUnavailable::RequestedDirectory {
+            path: requested.to_path_buf(),
+            problem,
+        }
+    })?;
+    if resolve_directory(client).await.ok().as_ref() == Some(&resolved) {
+        Ok(())
+    } else {
+        Err(InvocationRootUnavailable::RequestedDirectoryNotAllowed {
+            path: requested.to_path_buf(),
+            client: client.to_path_buf(),
+        })
+    }
 }
 
 /// Resolve the directory a command, or any other contextual invocation, acts in.
@@ -1941,11 +1990,13 @@ library = "libtest_command_context.dylib"
                 command: bcode_command::InvokeCommandRequest {
                     command_id: command_id.to_owned(),
                     args: BTreeMap::new(),
-                    // The payload's directory is never believed.
-                    context: Some(bcode_command::CommandInvocationContext::new(
-                        session,
-                        Path::new("/untrusted"),
-                    )),
+                    // With a session the payload's directory is never believed.
+                    context: session.map(|session| {
+                        bcode_command::CommandInvocationContext::new(
+                            Some(session),
+                            Path::new("/untrusted"),
+                        )
+                    }),
                 },
             })
             .await

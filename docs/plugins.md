@@ -227,7 +227,16 @@ request of `bcode plugin command`, holds either the arguments by name or the typ
 ### Command working directory
 
 A command runs in the invoking session's working directory, or without a session in the
-client's launch directory. By default a contribution requires that directory to resolve: when
+client's working directory. An invocation without a session can name its directory, in
+`launch_root` or in its context's `working_directory`. It must be the client's own: otherwise the
+command is refused with the reason (`command_requested_directory_not_allowed`,
+`command_requested_directory_missing`, `command_requested_directory_unavailable`), and never runs
+in another directory instead. `bcode plugin command` first goes to the `working_directory` of its
+request, so it runs there with that workspace's configuration, as if started there. When that
+configuration selects other plugins than the daemon runs, see
+[Changed plugin settings](daemon-lifecycle-architecture.md#changed-plugin-settings).
+
+By default a contribution requires that directory to resolve: when
 it is missing the host refuses the invocation before dispatch with an error that names the
 directory (`command_working_directory_missing`, `command_working_directory_unavailable`,
 `command_launch_directory_missing`, `command_launch_directory_unavailable`), and reports

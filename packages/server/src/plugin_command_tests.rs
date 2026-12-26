@@ -250,6 +250,48 @@ async fn mismatched_recap_arguments_answer_with_the_usage_and_run_nothing() {
 }
 
 #[tokio::test]
+async fn a_command_runs_in_the_given_workspace_or_not_at_all() {
+    let temp = crate::tests::test_socket_dir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first = recap_workspace(&root, "first");
+    let second = recap_workspace(&root, "second");
+    let state = state(&root);
+    let first_client = client_in(&state, &first).await;
+    let export = "/recap-export lesson";
+
+    let missing = root.join("missing");
+    let file = first.join(".recap/lesson.json");
+    for (directory, code) in [
+        (second.as_path(), "command_requested_directory_not_allowed"),
+        (missing.as_path(), "command_requested_directory_missing"),
+        (file.as_path(), "command_requested_directory_unavailable"),
+        (
+            Path::new("second"),
+            "command_requested_directory_unavailable",
+        ),
+    ] {
+        let failure = run(&state, first_client, None, directory, export)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, code, "{failure:?}");
+        assert!(
+            failure.message.contains(&directory.display().to_string()),
+            "{failure:?}"
+        );
+    }
+    let html = |workspace: &Path| workspace.join(".recap/lesson.html").exists();
+    assert!(!html(&first) && !html(&second));
+
+    let second_client = client_in(&state, &second).await;
+    let response = run(&state, second_client, None, &second, export)
+        .await
+        .unwrap();
+    assert!(response.success, "{response:?}");
+    assert!(!html(&first) && html(&second));
+    drop(state);
+}
+
+#[tokio::test]
 async fn commands_that_take_the_raw_text_still_get_it() {
     let temp = crate::tests::test_socket_dir().unwrap();
     let root = temp.path().canonicalize().unwrap();

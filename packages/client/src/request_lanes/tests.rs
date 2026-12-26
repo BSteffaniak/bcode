@@ -512,7 +512,7 @@ async fn simultaneous_requests_are_bounded_and_background_cannot_take_interactiv
 #[tokio::test]
 async fn context_builders_do_not_contaminate_siblings() {
     let server = Server::new(Reply::Pong);
-    server.replies.add_permits(3);
+    server.replies.add_permits(4);
     server.client.send_request(Request::Ping).await.unwrap();
     let context = ClientRuntimeContext {
         selected_model_id: Some("lane-test-model".into()),
@@ -534,8 +534,14 @@ async fn context_builders_do_not_contaminate_siblings() {
     ));
     assert!(server.client.runtime_context.is_none());
     assert!(changed.runtime_context.is_some());
+    let elsewhere = changed.clone().with_working_directory("/elsewhere".into());
+    elsewhere.send_request(Request::Ping).await.unwrap();
     let contexts = server.contexts.lock().unwrap().clone();
-    assert_eq!(contexts, vec![None, Some(context)]);
+    let moved = ClientRuntimeContext {
+        working_directory: Some("/elsewhere".into()),
+        ..context.clone()
+    };
+    assert_eq!(contexts, vec![None, Some(context), Some(moved)]);
     for changed in [
         server
             .client

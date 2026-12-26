@@ -4079,6 +4079,13 @@ impl TuiEffect {
                         arguments,
                     );
                 }
+                // Without a session the command acts in the draft's directory, which can
+                // differ from the one Bcode was started in.
+                let client = if session_id.is_none() {
+                    client.with_working_directory(working_directory.clone())
+                } else {
+                    client
+                };
                 let result = invoke_plugin_command(
                     &client,
                     plugin_id.clone(),
