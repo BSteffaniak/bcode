@@ -266,6 +266,12 @@ impl Settings {
             .map_err(|error| format!("invalid [plugins.config.\"{PLUGIN_ID}\"]: {error}"))
     }
 
+    /// Settings for a test, as the user would write them.
+    #[cfg(test)]
+    pub fn of(text: &str) -> Self {
+        Self::parse(Value::Table(toml::from_str(text).expect("settings"))).expect("settings")
+    }
+
     fn parse(settings: Value) -> Result<Self, String> {
         let mut general: Table = settings.try_into().map_err(|error| message(&error))?;
         let layers = take(&mut general, "layers")?;

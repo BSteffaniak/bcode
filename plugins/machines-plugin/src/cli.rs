@@ -1,5 +1,6 @@
 //! The `bcode machine` commands.
 use crate::{
+    care,
     carry::{self, ended, forget_work, keep_work},
     choose::{AT_ONCE, Chosen, One, Which, at_once, choose, is_pattern},
     claude::{self, ClaudeSignIn, SignIn},
@@ -12,7 +13,7 @@ use crate::{
     packs::Packs,
     providers::{self, Provider, Providers},
     record::{self, Named, Record},
-    run, setup,
+    run, service, setup,
     share::{self, Share},
     stores, talk,
     task::{self, NotGiven},
@@ -20,7 +21,9 @@ use crate::{
     work::{self, Doing, Work},
 };
 use bcode_client::BcodeClient;
-use bcode_machine_models::{Ending, Losses, Machine, MachineCreateRequest, MachineState};
+use bcode_machine_models::{
+    Ability, Ending, Losses, Machine, MachineCreateRequest, MachineState, SnapshotState,
+};
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bcode_session_models::{SessionId, SessionSummary};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -123,6 +126,9 @@ enum Operation {
         /// Hours until it stops by itself.
         #[arg(long)]
         hours: Option<f64>,
+        /// Do not ask, should the provider say that something is lost with it.
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Set how long machines stay on from now.
     Extend {
@@ -130,6 +136,9 @@ enum Operation {
         which: Which,
         #[arg(long)]
         hours: f64,
+        /// Do not ask, should the provider say that something is lost with it.
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Stop machines. Their disks are kept.
     ///
@@ -141,6 +150,64 @@ enum Operation {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Bring back machines that do not answer.
+    ///
+    /// Asks first, because programs there end and what was written last may be lost. `--all` and
+    /// patterns mean only those that failed or do not answer now.
+    Recover {
+        #[command(flatten)]
+        which: Which,
+        /// Do not ask, whatever is lost.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Give a machine another name.
+    Rename {
+        name: String,
+        /// Its new name.
+        new: String,
+        /// Do not ask, should the provider say that something is lost with it.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Keep copies of machines' disks apart from them, show them and delete them.
+    #[command(subcommand)]
+    Snapshot(care::Snapshots),
+    /// Show what machines used up since they were created.
+    Usage {
+        #[command(flatten)]
+        which: Which,
+    },
+    /// Show what its service wrote down about a machine, such as why it ended.
+    ///
+    /// Also of one that ended, when it was set up from this computer.
+    Logs {
+        name: String,
+        /// At most so many of the last lines.
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=5000))]
+        lines: u32,
+    },
+    /// Show the providers of machines: whether each is ready, what it can do and what not, its sizes
+    /// and places.
+    Providers(service::Shown),
+    /// Sign in to a provider, in this terminal or with a token from standard input.
+    Login {
+        /// The provider, as `providers` shows it.
+        provider: String,
+        /// Do not ask, should the provider say that something is lost with it.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// End this computer's sign-in to a provider. Asks first.
+    Logout {
+        /// The provider, as `providers` shows it.
+        provider: String,
+        /// Do not ask.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Do something that only one provider can, or show what there is.
+    Action(service::Act),
     /// Set a machine up again, giving it a new identity at the broker.
     ///
     /// Use it after a failure, or to change what kind of machine it is. It adds no layers; `apply`
@@ -256,6 +323,9 @@ struct Prepare {
     /// Hours it may take before the machine stops by itself [default: as configured, else 2].
     #[arg(long)]
     hours: Option<f64>,
+    /// Do not ask, should the provider say that something is lost with it.
+    #[arg(long, short)]
+    yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -270,17 +340,20 @@ pub(crate) struct Create {
     /// Machine whose disk to copy.
     #[arg(long, value_name = "NAME")]
     pub copy_of: Option<String>,
+    /// Snapshot whose disk to copy, as `snapshot list` shows it.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["copy_of", "plain"])]
+    pub snapshot: Option<String>,
     /// Copy no machine, whatever the configuration says. Packed layers are still unpacked.
     #[arg(long, conflicts_with = "copy_of")]
     pub plain: bool,
     /// Provider to create it with.
     #[arg(long)]
     pub provider: Option<String>,
-    /// The provider's name for a size.
+    /// The provider's name for a size, as `providers` shows them.
     #[arg(long)]
     pub size: Option<String>,
-    /// The provider's name for what it is part of, such as the repository whose runners to use.
-    #[arg(long)]
+    /// Where to make it, or what it is part of, as `providers` shows the places.
+    #[arg(long, visible_alias = "place")]
     pub project: Option<String>,
     /// Hours until it stops by itself [default: as configured, else 2].
     #[arg(long)]
@@ -307,6 +380,9 @@ pub(crate) struct Create {
     /// Leave the machine as the provider made it.
     #[arg(long)]
     pub no_setup: bool,
+    /// Do not ask, should the provider say that something is lost with it.
+    #[arg(long, short)]
+    pub yes: bool,
     /// Address of the Git remote it is for [default: that of the current checkout].
     #[arg(skip)]
     pub origin: Option<String>,
@@ -346,6 +422,9 @@ pub(crate) struct Continue {
     /// Hours until it stops by itself [default: as before, else as configured, else 2].
     #[arg(long)]
     pub hours: Option<f64>,
+    /// Do not ask, should the provider say that something is lost with it.
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -382,7 +461,10 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let cli = Cli::from_arg_matches(&matches).map_err(|error| error.to_string())?;
-        let exit_code = Box::pin(run(cli.command)).await?;
+        // Much of what goes wrong is told in the words of a machine or a service.
+        let exit_code = Box::pin(run(cli.command))
+            .await
+            .map_err(|error| printable_lines(&error))?;
         Ok(StaticCliOutcome {
             exit_code,
             ..StaticCliOutcome::default()
@@ -463,24 +545,24 @@ async fn run_with(
             timeout,
             command,
         } => run_on(providers, all, name, timeout, command).await,
-        Operation::Start { which, hours } => start(client, providers, settings, which, hours).await,
-        Operation::Extend { which, hours } => {
-            let lifetime = lifetime(Some(hours))?;
-            choose(providers, &which)
-                .await
-                .found()?
-                .rented()
-                .in_state(&which, &[MachineState::Running])
-                .each(|provider, machine| {
-                    Box::pin(async move {
-                        let machine = provider.extend(&machine.id, lifetime).await?;
-                        keep_work(client, settings, provider, &machine).await;
-                        Ok(status(&machine))
-                    })
-                })
-                .await
+        Operation::Start { which, hours, yes } => {
+            start(client, providers, settings, which, hours, yes).await
+        }
+        Operation::Extend { which, hours, yes } => {
+            extend(client, providers, settings, &which, hours, yes).await
         }
         Operation::Stop { which, yes } => stop(providers, &which, yes).await,
+        Operation::Recover { which, yes } => care::recover(providers, &which, yes).await,
+        Operation::Rename { name, new, yes } => {
+            care::rename(providers, settings, &name, &new, yes).await
+        }
+        Operation::Snapshot(command) => care::snapshots(providers, command).await,
+        Operation::Usage { which } => care::usage(providers, &which).await,
+        Operation::Logs { name, lines } => care::logs(providers, &name, lines).await,
+        Operation::Providers(options) => service::show(providers, options).await,
+        Operation::Login { provider, yes } => service::sign_in(providers, &provider, yes).await,
+        Operation::Logout { provider, yes } => service::sign_out(providers, &provider, yes).await,
+        Operation::Action(options) => service::act(client, providers, settings, options).await,
         Operation::Setup {
             name,
             profile,
@@ -510,6 +592,33 @@ async fn run_with(
     }
 }
 
+async fn extend(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    which: &Which,
+    hours: f64,
+    yes: bool,
+) -> Result<(), String> {
+    let lifetime = lifetime(Some(hours))?;
+    let chosen = choose(providers, which)
+        .await
+        .found()?
+        .rented()
+        .in_state(which, &[MachineState::Running]);
+    let words = ("Set the time of", "extended");
+    ending::agree_told(&[Ability::Extend], words, &chosen.names(), yes)?;
+    chosen
+        .each(|provider, machine| {
+            Box::pin(async move {
+                let machine = provider.extend(&machine.id, lifetime).await?;
+                keep_work(client, settings, provider, &machine).await;
+                Ok(status(&machine))
+            })
+        })
+        .await
+}
+
 /// Stop machines, after a question where something would be lost.
 async fn stop(providers: &Providers<'_>, which: &Which, yes: bool) -> Result<(), String> {
     let chosen = choose(providers, which)
@@ -517,10 +626,7 @@ async fn stop(providers: &Providers<'_>, which: &Which, yes: bool) -> Result<(),
         .found()?
         .rented()
         .in_state(which, &[MachineState::Running, MachineState::Starting]);
-    if !yes {
-        let lost = ending::losses(Ending::Stop, &chosen.machines).await;
-        ending::agree(Ending::Stop, &lost, yes)?;
-    }
+    ending::agree_ending(Ending::Stop, &chosen.machines, yes).await?;
     chosen
         .each(|provider, machine| {
             Box::pin(async move {
@@ -538,25 +644,54 @@ async fn start(
     settings: &Settings,
     which: Which,
     hours: Option<f64>,
+    yes: bool,
 ) -> Result<(), String> {
-    choose(providers, &which)
+    let chosen = choose(providers, &which)
         .await
         .found()?
         .rented()
-        .in_state(&which, &[MachineState::Stopped])
+        .in_state(&which, &[MachineState::Stopped]);
+    ending::agree_told(
+        &[Ability::Start],
+        ("Start", "started"),
+        &chosen.names(),
+        yes,
+    )?;
+    chosen
         .each(|provider, machine| {
             Box::pin(async move {
-                let config = settings_of(settings, provider, &machine)?.1;
-                let lifetime = lifetime(hours.or(config.hours))?;
+                let lifetime = usual_lifetime(settings, provider, &machine, hours)?;
                 let machine = provider.start(&machine.id, lifetime).await?;
-                let machine = wait(provider, machine).await?;
-                refresh_one(client, settings, provider, &machine).await;
-                // It ended with the machine.
-                keep_work(client, settings, provider, &machine).await;
+                let machine = started(client, settings, provider, machine).await?;
                 Ok(status(&machine))
             })
         })
         .await
+}
+
+/// How many seconds a machine runs, unless `hours` says it.
+pub(crate) fn usual_lifetime(
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: &Machine,
+    hours: Option<f64>,
+) -> Result<u64, String> {
+    let config = settings_of(settings, provider, machine)?.1;
+    lifetime(hours.or(config.hours))
+}
+
+/// Wait for a machine that was just turned on, and give it what it needs to be used again.
+pub(crate) async fn started(
+    client: &BcodeClient,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    machine: Machine,
+) -> Result<Machine, String> {
+    let machine = wait(provider, machine).await?;
+    refresh_one(client, settings, provider, &machine).await;
+    // It ended with the machine.
+    keep_work(client, settings, provider, &machine).await;
+    Ok(machine)
 }
 
 /// Run a command on several machines, each over a connection of its own.
@@ -596,6 +731,9 @@ async fn forget(
     yes: bool,
 ) -> Result<(), String> {
     let found = record::all_named(Named::new(name))?;
+    if found.is_empty() {
+        return Err(format!("this computer remembers no machine called {name}"));
+    }
     if found.iter().any(|(_, record)| record.work.is_some()) {
         let lost = Lost {
             name: name.to_owned(),
@@ -740,7 +878,7 @@ async fn delete_one(
 ) -> Result<(), String> {
     let (record, config) = settings_of(settings, provider, machine)?;
     // Access ends first, so that a failed deletion cannot leave a machine signed in.
-    setup::disconnect(machine, &config).await?;
+    setup::disconnect(provider, machine, &config).await?;
     provider.delete(&machine.id).await?;
     match record.and_then(|record| record.work) {
         Some(work) => forget_work(client, settings, &work).await,
@@ -797,6 +935,17 @@ impl Wares {
     async fn set_up(mut self, provider: &Provider<'_>, machine: &Machine) -> Result<(), String> {
         self.share.complete().await?;
         install::ensure(provider, machine, self.config.bcode.as_deref()).await?;
+        if self.config.broker.is_some() {
+            let name = record::new_broker_name(provider, machine);
+            // Later nobody could tell this name from the identifier, also when what follows fails.
+            if name != machine.id && self.record.broker.as_ref() != Some(&name) {
+                let known = record::load(&provider.info.provider_id, machine);
+                let mut known = known.unwrap_or_default();
+                known.broker = Some(name.clone());
+                record::save(provider, machine, &known)?;
+            }
+            self.record.broker = Some(name);
+        }
         setup::prepare(
             provider,
             machine,
@@ -980,6 +1129,27 @@ const fn runs(again: bool) -> layers::Run {
     }
 }
 
+/// What preparing a machine asks of its provider. Fails when it cannot do all of that: otherwise
+/// it would show after an hour of work that a machine cannot be turned off.
+fn preparing(
+    owner: &Provider<'_>,
+    known: Option<&Machine>,
+    lifetime_seconds: u64,
+) -> Result<Vec<Ability>, String> {
+    let first = match known {
+        Some(machine) if machine.state == MachineState::Running => Ability::Extend,
+        Some(_) => Ability::Start,
+        None => Ability::Create,
+    };
+    owner.able(first, Some(lifetime_seconds))?;
+    // One that keeps nothing is deleted in the end.
+    if owner.info.disposable {
+        return Ok(vec![first]);
+    }
+    owner.able(Ability::Stop, None)?;
+    Ok(vec![first, Ability::Stop])
+}
+
 async fn prepare(
     client: &BcodeClient,
     providers: &Providers<'_>,
@@ -993,6 +1163,7 @@ async fn prepare(
         again,
         provider,
         hours,
+        yes,
     } = arguments;
     let on = Named::new(&called);
     let name = on.name.to_owned();
@@ -1025,6 +1196,8 @@ async fn prepare(
     let mut wares = Wares::read(settings, owner, record, provider.is_some()).await?;
     wares.share.complete().await?;
     let lifetime_seconds = lifetime(hours.or(wares.config.hours))?;
+    let does = preparing(owner, known.as_ref().map(|it| &it.1), lifetime_seconds)?;
+    ending::agree_told(&does, ("Prepare", "prepared"), &[(owner, &name)], yes)?;
     let machine = match known {
         Some((_, machine)) if machine.state == MachineState::Running => {
             owner.extend(&machine.id, lifetime_seconds).await?
@@ -1049,8 +1222,7 @@ async fn prepare(
     let machine = wait(owner, machine).await?;
     // While it is signed in it is no machine to copy, so it gets no record that keeps it so.
     record::forget(&owner.info.provider_id, &machine.id)?;
-    let program = wares.config.bcode.as_deref();
-    let installed = install::ensure(owner, &machine, program).await;
+    let installed = install::ensure(owner, &machine, wares.config.bcode.as_deref()).await;
     if let Err(error) = &installed {
         eprintln!("{name} has no Bcode yet, unless a layer brings it: {error}");
     }
@@ -1066,7 +1238,7 @@ async fn prepare(
         result = layers::apply(owner, &machine, &layers, runs(again)).await;
     }
     if result.is_ok() && installed.is_err() {
-        result = install::ensure(owner, &machine, program).await;
+        result = install::ensure(owner, &machine, wares.config.bcode.as_deref()).await;
     }
     // Also after a failure: the machine stops by itself later, and could then be copied.
     let signed_out = setup::sign_out(owner, &machine, &wares.config).await;
@@ -1223,6 +1395,81 @@ pub(crate) async fn create(
     Ok(())
 }
 
+/// The name of the snapshot to create a machine from, and the provider, which is that of the
+/// snapshot.
+async fn from_snapshot(
+    providers: &Providers<'_>,
+    snapshot: Option<String>,
+    chosen: Option<String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let Some(name) = snapshot else {
+        return Ok((None, chosen));
+    };
+    let (owner, snapshot) = care::snapshot(providers, &name).await?;
+    let owner = owner.info.provider_id.clone();
+    if snapshot.state != SnapshotState::Ready {
+        return Err(format!("the snapshot {name} is not ready"));
+    }
+    if chosen.is_some_and(|chosen| chosen != owner) {
+        return Err(format!("the snapshot {name} is one of {owner}"));
+    }
+    Ok((Some(snapshot.name), Some(owner)))
+}
+
+/// The identity of the machine to copy, if any, once its disk is complete.
+async fn to_copy(
+    providers: &Providers<'_>,
+    provider: &Provider<'_>,
+    source: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let (_, machine) = find(providers, source).await?;
+    // Until it has stopped, a copy would have its disk as it was some time before.
+    Ok(Some(stopped(provider, machine).await?.id))
+}
+
+/// What making a machine asks of its provider.
+fn making(copy: bool, snapshot: bool) -> Vec<Ability> {
+    let from = [
+        (copy, Ability::Copy),
+        (snapshot, Ability::Snapshots),
+        (true, Ability::Create),
+    ];
+    from.into_iter()
+        .filter_map(|(does, ability)| does.then_some(ability))
+        .collect()
+}
+
+/// Fail when the provider would refuse a machine like the one that was recorded, on which the work
+/// of that one is to go on. Then that one must not be deleted for it.
+pub(crate) async fn able_to_replace(
+    client: &BcodeClient,
+    providers: &Providers<'_>,
+    settings: &Settings,
+    provider: &Provider<'_>,
+    record: &Record,
+) -> Result<(), String> {
+    let provider_id = &*provider.info.provider_id;
+    let profile = settings.profile(record.profile.as_deref())?;
+    let config = settings.placed(profile.as_deref(), provider_id, false, true)?;
+    let seconds = lifetime(record.hours.or(config.hours))?;
+    provider.able(Ability::Create, Some(seconds))?;
+    let Err(refused) = provider.able(Ability::Copy, None) else {
+        return Ok(());
+    };
+    let Some(source) = config.copy_of.filter(|_| !record.plain) else {
+        return Ok(());
+    };
+    // It is only copied where nothing is packed for it.
+    let (_, layers) = wanted_layers(settings, profile.as_deref(), record.with.clone())?;
+    let packs = packed(client, settings, &layers).await;
+    let copies = !packs.is_some_and(|packs| packs.made_on(provider_id))
+        && (usual_source(providers, &source, Some(provider_id)).await?).is_some();
+    if copies { Err(refused) } else { Ok(()) }
+}
+
 /// Create a machine and set it up.
 async fn make<'a, 'b>(
     client: &BcodeClient,
@@ -1235,6 +1482,7 @@ async fn make<'a, 'b>(
         profile,
         with,
         copy_of,
+        snapshot,
         plain,
         provider: chosen,
         size,
@@ -1244,15 +1492,18 @@ async fn make<'a, 'b>(
         told,
         agent,
         no_setup,
+        yes,
         origin,
         ..
     } = arguments;
     check_name(&name)?;
+    let (snapshot, chosen) = from_snapshot(providers, snapshot, chosen).await?;
+    let plain = plain || snapshot.is_some();
     let profile = settings.profile(profile.as_deref())?;
     let (wanted, layers) = wanted_layers(settings, profile.as_deref(), with.clone())?;
     let usual = settings.unplaced(profile.as_deref())?;
     let named = chosen.as_deref().or(usual.provider.as_deref());
-    let packs = if copy_of.is_some() || no_setup {
+    let packs = if copy_of.is_some() || snapshot.is_some() || no_setup {
         None
     } else {
         packed(client, settings, &layers).await
@@ -1302,14 +1553,9 @@ async fn make<'a, 'b>(
         Some(wares)
     };
     let packs = packs.filter(|_| source.is_none());
-    let copy_of = match source {
-        Some(source) => {
-            let (_, machine) = find(providers, &source).await?;
-            // Until it has stopped, a copy would have its disk as it was some time before.
-            Some(stopped(provider, machine).await?.id)
-        }
-        None => None,
-    };
+    let does = making(source.is_some(), snapshot.is_some());
+    ending::agree_told(&does, ("Create", "created"), &[(provider, &name)], yes)?;
+    let copy_of = to_copy(providers, provider, source.as_deref()).await?;
     let request = MachineCreateRequest {
         name,
         copy_of,
@@ -1319,7 +1565,10 @@ async fn make<'a, 'b>(
         origin,
         lifetime_seconds,
     };
-    let machine = provider.create(request).await?;
+    let machine = match snapshot {
+        Some(snapshot) => provider.create_from_snapshot(snapshot, request).await?,
+        None => provider.create(request).await?,
+    };
     let machine = wait(provider, machine).await?;
     if let Some(packs) = packs {
         unpack(&packs, provider, &machine).await;
@@ -1540,7 +1789,7 @@ fn host_name(address: &str) -> &str {
     host.split([':', '/']).next().unwrap_or(host)
 }
 
-async fn unused(provider: &Provider<'_>, name: &str) -> Result<(), String> {
+pub(crate) async fn unused(provider: &Provider<'_>, name: &str) -> Result<(), String> {
     let list = provider.machines().await?;
     for problem in &list.problems {
         eprintln!("{}", provider.says(problem));
@@ -1638,6 +1887,18 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
         .collect();
     let whole = answers.check_whole();
     let machines = answers.machines;
+    let ones: Vec<_> = (machines.iter())
+        .map(|(provider, machine)| One {
+            provider,
+            machine: machine.clone(),
+            named: false,
+        })
+        .collect();
+    let kept = overview::kept_until(&ones).await;
+    let kept = |provider: &Provider<'_>, machine: &Machine| {
+        let key = (provider.info.provider_id.clone(), machine.id.clone());
+        kept.get(&key).copied()
+    };
     if json {
         let machines: Vec<_> = machines
             .iter()
@@ -1646,6 +1907,7 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
                     "provider": provider.info.provider_id,
                     "machine": machine,
                     "asleep": provider.is_asleep(machine),
+                    "kept_until": kept(provider, machine),
                 })
             })
             .collect();
@@ -1655,8 +1917,10 @@ async fn list(providers: &Providers<'_>, json: bool) -> Result<(), String> {
         );
     } else {
         for (provider, machine) in machines {
+            let days = kept(provider, &machine).map(|until| until.saturating_sub(now()) / 86_400);
+            let days = days.map_or_else(String::new, |days| format!(", kept for {days} more days"));
             println!(
-                "{}\t{}\t{}",
+                "{}\t{}\t{}{days}",
                 machine.name,
                 provider.info.provider_id,
                 provider.status(&machine)
@@ -1869,6 +2133,12 @@ pub(crate) fn summaries(output: &str) -> impl Iterator<Item = SessionSummary> {
 /// Text from a machine must not control this terminal.
 pub(crate) fn printable(text: &str) -> String {
     text.replace(char::is_control, " ")
+}
+
+/// The same for text of several lines, which it keeps apart.
+pub(crate) fn printable_lines(text: &str) -> String {
+    let lines: Vec<_> = text.split('\n').map(printable).collect();
+    lines.join("\n")
 }
 
 /// One argument is a command line already; several are words, which keep their boundaries.
@@ -2153,6 +2423,10 @@ mod tests {
 #[cfg(test)]
 #[path = "cli_list_tests.rs"]
 mod list_tests;
+
+#[cfg(test)]
+#[path = "life_tests.rs"]
+mod life_tests;
 
 #[cfg(test)]
 #[path = "several_tests.rs"]

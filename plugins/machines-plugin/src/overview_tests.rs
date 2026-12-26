@@ -53,7 +53,7 @@ async fn those_that_need_somebody_come_first_and_nobody_holds_up_the_others() {
     let providers = fakes.providers();
     // The slow machine needs 20 seconds.
     let began = Instant::now();
-    let found = gather(&providers, &all(), look::LIMIT).await;
+    let found = gather(&providers, &all(), look::LIMIT, None).await;
     assert!(began.elapsed() < Duration::from_secs(19));
     assert_eq!(found.machines.len(), 42);
     assert_eq!(found.problems, Vec::<String>::new());
@@ -119,7 +119,7 @@ async fn an_old_look_is_shown_with_its_age() {
     fleet.agents("seen-before", &[working("Tabs")]);
     let look = async |fleet: &Fleet| {
         let fakes = fleet.fakes();
-        gather(&fakes.providers(), &all(), look::LIMIT).await
+        gather(&fakes.providers(), &all(), look::LIMIT, None).await
     };
     assert_eq!(look(&fleet).await.machines[0].problem, None);
     fleet.write("seen-before", "unreachable", "");
@@ -362,17 +362,17 @@ async fn a_provider_that_failed_is_asked_again_for_the_next_look() {
     fleet.fake.fails_at_first = 1;
     let fakes = fleet.fakes();
     let mut providers = fakes.providers().afresh();
-    let found = gather(&providers, &all(), look::LIMIT).await;
+    let found = gather(&providers, &all(), look::LIMIT, None).await;
     assert_eq!(found.machines.len(), 0);
     let problems = &found.problems;
     assert!(problems[0].ends_with("plugin.one: not yet"), "{problems:?}");
     providers.ask_again();
-    let found = gather(&providers, &all(), look::LIMIT).await;
+    let found = gather(&providers, &all(), look::LIMIT, None).await;
     assert_eq!((found.machines.len(), found.problems.len()), (1, 0));
     // One without a problem is not.
     fakes.asked();
     providers.ask_again();
-    gather(&providers, &all(), look::LIMIT).await;
+    gather(&providers, &all(), look::LIMIT, None).await;
     assert!(!fakes.asked().contains(&"plugin.one describe".to_owned()));
 }
 
@@ -384,7 +384,7 @@ async fn nobody_looks_at_a_machine_that_sleeps() {
     fleet.agents("naps", &[asking("Tabs", "p1", "Run ls")]);
     let fakes = fleet.fakes();
     let providers = fakes.providers();
-    let found = gather(&providers, &all(), look::LIMIT).await;
+    let found = gather(&providers, &all(), look::LIMIT, None).await;
     let naps = found.machines.iter().find(|one| one.machine.name == "naps");
     let naps = naps.expect("naps");
     assert!(naps.asleep && naps.look.is_none());
@@ -405,7 +405,7 @@ async fn look_beside_a_damaged_session(agents: &[SessionStatus]) -> MachineLook 
     let damaged = status.replace("\"issues\":[]", "\"issues\":[\"an old one is damaged\"]");
     assert_ne!(damaged, status);
     fleet.write("web", "status", &damaged);
-    let found = gather(&fleet.fakes().providers(), &all(), look::LIMIT).await;
+    let found = gather(&fleet.fakes().providers(), &all(), look::LIMIT, None).await;
     let text = shown(&found);
     let lines: Vec<_> = text.lines().skip(1).collect();
     // The line of what is not known tells why, and hides none of the others.
@@ -448,11 +448,11 @@ async fn a_machine_that_does_not_tell_of_its_agents_is_not_shown_as_one_without(
     fleet.agents("web", &[asking("Tabs", "p1", "Run rm -r build")]);
     let fakes = fleet.fakes();
     let providers = fakes.providers();
-    gather(&providers, &all(), look::LIMIT).await;
+    gather(&providers, &all(), look::LIMIT, None).await;
     fleet.program("web", "bcode", "#!/bin/sh\nexit 2\n");
     // Also the second time, what was asked is still known.
     for _ in 0..2 {
-        let found = gather(&providers, &all(), look::LIMIT).await;
+        let found = gather(&providers, &all(), look::LIMIT, None).await;
         assert_eq!(found.machines[0].machine.name, "web");
         let text = shown(&found);
         let line = text.lines().nth(1).expect("line");
@@ -468,10 +468,61 @@ async fn a_machine_that_does_not_tell_of_its_agents_is_not_shown_as_one_without(
     // Once it tells again, that counts.
     fleet.program("web", "bcode", "#!/bin/sh\ncat \"$HOME/status\"\n");
     fleet.agents("web", &[]);
-    let text = shown(&gather(&providers, &all(), look::LIMIT).await);
+    let text = shown(&gather(&providers, &all(), look::LIMIT, None).await);
     assert!(
         text.contains("no agent") && !text.contains("unknown"),
         "{text}"
     );
     assert_eq!(look::kept(provider, one).expect("kept").agents.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_watches_does_not_keep_a_machine_awake() {
+    let mut fleet = Fleet::new(["quiet", "busy", "naps"]);
+    fleet.agents("quiet", &[finished("Tabs")]);
+    fleet.agents("busy", &[working("Docs")]);
+    fleet.fake.machines[2].state = MachineState::Stopped;
+    fleet.fake.asleep = vec!["naps"];
+    let fakes = fleet.fakes();
+    let providers = fakes.providers();
+    let first = gather(&providers, &all(), look::LIMIT, None).await;
+    let reached = || {
+        let asked = fakes.asked().into_iter();
+        asked.filter(|it| it.ends_with(" reach")).count()
+    };
+    assert_eq!(reached(), 2);
+    let mut second = gather(&providers, &all(), look::LIMIT, Some(&first)).await;
+    // Only the one where somebody works anyway.
+    assert_eq!(reached(), 1);
+    let quiet = |found: &MachinesStatus| {
+        let mut machines = found.machines.iter();
+        let quiet = machines.find(|one| one.machine.name == "quiet");
+        quiet.expect("quiet").look.clone().expect("look")
+    };
+    assert_eq!(quiet(&second), quiet(&first));
+    second.observed_at_ms += 5 * MINUTE;
+    assert!(shown(&second).contains("as of 5m ago"));
+    // After a long time somebody looks again.
+    let mut old = first;
+    for machine in &mut old.machines {
+        if let Some(look) = &mut machine.look {
+            look.observed_at_ms -= 61 * MINUTE;
+        }
+    }
+    gather(&providers, &all(), look::LIMIT, Some(&old)).await;
+    assert_eq!(reached(), 2);
+
+    // The same goes for waiting, which only the busy one is worth.
+    let bcode = "#!/bin/sh\necho x >>\"$HOME/looked\"\ncat \"$HOME/status\"\n";
+    fleet.program("quiet", "bcode", bcode);
+    fleet.program("busy", "bcode", bcode);
+    let ends = Some(Instant::now() + Duration::from_secs(3));
+    let waited = wait_for(&providers, &all(), ends, SOON).await;
+    assert_eq!(waited.expect("waited").outcome, WaitOutcome::TimeIsUp);
+    let looks = |name: &str| {
+        let looks = std::fs::read_to_string(fleet.home(name).join("looked"));
+        looks.expect("looks").lines().count()
+    };
+    assert_eq!(looks("quiet"), 1);
+    assert!(looks("busy") > 1);
 }

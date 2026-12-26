@@ -5,6 +5,7 @@ use crate::{
     config::{self, MachinesConfig},
     github,
     providers::{Provider, seconds},
+    record,
     share::{self, Share},
 };
 use bcode_machine_models::Machine;
@@ -136,20 +137,29 @@ async fn remote_alone(
     String::from_utf8(output.stdout).map_err(|_| "unexpected output from the machine".to_owned())
 }
 
+/// This Bcode. Tests put a program beside the device's file instead.
+fn own_program(device: &Path) -> std::io::Result<std::path::PathBuf> {
+    if cfg!(test) {
+        Ok(device.with_extension("sh"))
+    } else {
+        std::env::current_exe()
+    }
+}
+
 /// Run this Bcode's own broker commands as the owner.
 async fn broker(config: &MachinesConfig, arguments: &[&str]) -> Result<(), String> {
     let Some(broker) = &config.broker else {
         return Ok(());
     };
-    let program = std::env::current_exe().map_err(|error| error.to_string())?;
-    let output = Command::new(program)
-        .args(["auth-broker", "machines", "--device"])
-        .arg(config::local_path(&broker.owner_device)?)
-        .args(arguments)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|error| error.to_string())?;
+    let output =
+        Command::new(own_program(&broker.owner_device).map_err(|error| error.to_string())?)
+            .args(["auth-broker", "machines", "--device"])
+            .arg(config::local_path(&broker.owner_device)?)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|error| error.to_string())?;
     if output.status.success() {
         return Ok(());
     }
@@ -206,16 +216,17 @@ pub async fn prepare(
     credentials.sort();
     credentials.dedup();
     if let Some(settings) = broker_settings.filter(|_| !credentials.is_empty()) {
+        let name = record::new_broker_name(provider, machine);
         let output = remote(
             provider,
             machine,
-            &login(&init_command(&settings.url, &machine.id)),
+            &login(&init_command(&settings.url, &name)),
             &[],
         )
         .await?;
         // A login shell may print greetings first.
         let key = output.lines().next_back().unwrap_or_default();
-        let mut arguments = vec!["add", &*machine.id, "--public-key", key];
+        let mut arguments = vec!["add", &*name, "--public-key", key];
         for credential in &credentials {
             arguments.extend(["--allow", credential.as_str()]);
         }
@@ -282,14 +293,27 @@ pub async fn sign_out(
     remote(provider, machine, &stop, &[]).await?;
     share::remove(provider, machine).await?;
     claude::apply(provider, machine, &SignIn::None).await?;
-    disconnect(machine, config).await?;
+    disconnect(provider, machine, config).await?;
     let forget = login(&format!("rm -f {IDENTITY}"));
     remote(provider, machine, &forget, &[]).await.map(drop)
 }
 
 /// End the machine's broker access. Without a broker there is none to end.
-pub async fn disconnect(machine: &Machine, config: &MachinesConfig) -> Result<(), String> {
-    match broker(config, &["remove", &machine.id]).await {
+pub async fn disconnect(
+    provider: &Provider<'_>,
+    machine: &Machine,
+    config: &MachinesConfig,
+) -> Result<(), String> {
+    match record::broker_name(&provider.info.provider_id, machine) {
+        Some(name) => end_access(&name, config).await,
+        // That name is another machine's.
+        None => Ok(()),
+    }
+}
+
+/// End the access that a machine got under this name.
+pub async fn end_access(name: &str, config: &MachinesConfig) -> Result<(), String> {
+    match broker(config, &["remove", name]).await {
         // Never registered, or already removed.
         Err(error) if error.contains("broker_name_unknown") => Ok(()),
         result => result,

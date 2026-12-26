@@ -215,6 +215,14 @@ impl<'b, 'a> Chosen<'b, 'a> {
         self
     }
 
+    /// Their providers and names, for a question about all of them.
+    pub fn names(&self) -> Vec<(&'b Provider<'a>, &str)> {
+        let machines = self.machines.iter();
+        machines
+            .map(|one| (one.provider, &*one.machine.name))
+            .collect()
+    }
+
     /// Leave the user's own computers out, unless they were named: their provider cannot turn them
     /// on and off.
     pub fn rented(mut self) -> Self {

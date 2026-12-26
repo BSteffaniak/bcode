@@ -4,7 +4,7 @@
 //! computer: a process in the background waits until a machine is about to end. When this computer
 //! was off then, it goes on with what the machine saved last.
 use crate::{
-    cli::{Continue, Create, create, now, settings_of},
+    cli::{Continue, Create, able_to_replace, create, now, settings_of},
     config::Settings,
     find::{Answers, Looked, Purpose, find, look_up},
     providers::{Provider, Providers},
@@ -298,6 +298,7 @@ fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
         profile: record.profile.clone(),
         with: record.with.clone(),
         copy_of: None,
+        snapshot: None,
         plain: record.plain,
         // A size or project of one provider is not for another.
         size: asked.size,
@@ -313,6 +314,7 @@ fn like(record: &Record, work: &Work, asked: Continue, name: String) -> Create {
         task: None,
         task_file: None,
         no_setup: false,
+        yes: asked.yes,
         origin: record.origin.clone(),
     }
 }
@@ -445,6 +447,8 @@ pub async fn hand_over(
             // Someone may still begin before it ends.
             return Ok(());
         }
+        // Until it ends, its work is better there than nowhere.
+        able_to_replace(client, providers, settings, owner, &record).await?;
         eprintln!("{}: moving on to a new machine", work.name);
         // Noted before anything changes, so that another attempt goes on from here.
         record.moving = Some(in_use);
@@ -452,7 +456,7 @@ pub async fn hand_over(
         work::pause(owner, &machine).await?;
         work::save_now(owner, &machine).await?;
         let (_, config) = settings_of(settings, owner, &machine)?;
-        setup::disconnect(&machine, &config).await?;
+        setup::disconnect(owner, &machine, &config).await?;
         owner.delete(id).await?;
     } else if record.moving.is_none() {
         // It ended while this computer was off.
@@ -470,6 +474,8 @@ pub async fn hand_over(
     }
     let arguments = Continue {
         name: format!("{}/{}", work.provider, work.name),
+        // Whoever has work saved wants it to go on, and nobody is there to ask.
+        yes: true,
         ..Continue::default()
     };
     go_on(client, providers, settings, arguments).await

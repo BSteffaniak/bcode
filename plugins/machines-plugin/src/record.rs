@@ -24,6 +24,9 @@ pub struct Record {
     pub plugin: Option<String>,
     /// UNIX-seconds time after which it is gone, for one that keeps nothing.
     pub gone: Option<u64>,
+    /// What it is called at the broker, where it was given access. It stays when the machine is
+    /// renamed, and with that its identifier may change. The identifier, when this is not told.
+    pub broker: Option<String>,
     /// Kind of machine.
     pub profile: Option<String>,
     /// What was chosen for Claude Code on this machine alone.
@@ -177,7 +180,10 @@ fn known(directory: &Path, named: Named<'_>) -> impl Iterator<Item = (Known, Rec
     })
 }
 
-/// Every record of a machine, also of one that must have ended, for dropping them.
+/// Every record of a machine, also of one that must have ended.
+///
+/// # Errors
+/// When machines of several providers are meant.
 pub fn all_named(named: Named<'_>) -> Result<Vec<(Known, Record)>, String> {
     all_named_in(&directory(), named)
 }
@@ -188,9 +194,6 @@ fn all_named_in(directory: &Path, named: Named<'_>) -> Result<Vec<(Known, Record
         .filter(|(_, record)| record.its_name().is_some())
         .collect();
     let providers: BTreeSet<_> = found.iter().map(|(known, _)| &*known.provider).collect();
-    if providers.is_empty() {
-        return Err(format!("this computer remembers no machine called {name}"));
-    }
     if providers.len() > 1 {
         let each: Vec<_> = providers.iter().map(|on| format!("{on}/{name}")).collect();
         return Err(format!(
@@ -219,15 +222,95 @@ pub fn load(provider: &str, machine: &Machine) -> Option<Record> {
 }
 
 pub fn save(provider: &Provider<'_>, machine: &Machine, record: &Record) -> Result<(), String> {
-    let info = &provider.info;
-    let gone = machine.stops_at.filter(|_| info.disposable);
-    let record = Record {
+    let record = noted(provider, machine, record);
+    write(&provider.info.provider_id, &machine.id, &record)
+}
+
+/// A record with what is known of the machine now.
+fn noted(provider: &Provider<'_>, machine: &Machine, record: &Record) -> Record {
+    let gone = machine.stops_at.filter(|_| provider.info.disposable);
+    Record {
         name: Some(machine.name.clone()),
         plugin: Some(provider.plugin_id().to_owned()),
         gone: gone.or(record.gone),
         ..record.clone()
+    }
+}
+
+/// What a machine is called at the broker, unless that name is another's: one that was renamed keeps
+/// the name that it had, and its identifier may have become free since.
+pub fn broker_name(provider: &str, machine: &Machine) -> Option<String> {
+    broker_name_in(&directory(), provider, &machine.id)
+}
+
+fn broker_name_in(directory: &Path, provider: &str, id: &str) -> Option<String> {
+    let own = file_in(directory, provider, id);
+    let known = std::fs::read(&own).ok();
+    let known = known.and_then(|text| serde_json::from_slice::<Record>(&text).ok());
+    if let Some(name) = known.and_then(|record| record.broker) {
+        return Some(name);
+    }
+    let is_free = !records(directory)
+        .any(|(path, record)| path != own && record.broker.as_deref() == Some(id));
+    is_free.then(|| id.to_owned())
+}
+
+/// The same for one that is about to be given access. It gets another name when its own is taken.
+pub fn new_broker_name(provider: &Provider<'_>, machine: &Machine) -> String {
+    new_broker_name_in(&directory(), &provider.info.provider_id, &machine.id)
+}
+
+fn new_broker_name_in(directory: &Path, provider: &str, id: &str) -> String {
+    if let Some(name) = broker_name_in(directory, provider, id) {
+        return name;
+    }
+    // One without a name there goes by its identifier.
+    let taken: BTreeSet<_> = records(directory)
+        .filter_map(|(path, record)| {
+            let id = || Some(path.file_stem()?.to_str()?.split_once('-')?.1.to_owned());
+            record.broker.or_else(id)
+        })
+        .collect();
+    let names = (2..).map(|number| format!("{id}-{number}"));
+    names
+        .into_iter()
+        .find(|name| !taken.contains(name))
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// Have a machine's record go with it when its identifier or name changed. Whatever another process
+/// noted meanwhile is kept.
+pub fn rename(provider: &Provider<'_>, old: &Machine, new: &Machine) -> Result<bool, String> {
+    let id = &provider.info.provider_id;
+    let _alone = alone()?;
+    let broker = broker_name(id, old);
+    let Some(mut record) = load(id, old) else {
+        return Ok(false);
     };
-    write(&info.provider_id, &machine.id, &record)
+    if new.id != old.id {
+        record.broker = record.broker.or(broker);
+    }
+    if let Some(work) = &mut record.work {
+        new.name.clone_into(&mut work.name);
+        new.id.clone_into(&mut work.machine);
+    }
+    write_alone(id, &new.id, &noted(provider, new, &record))?;
+    if new.id != old.id {
+        forget(id, &old.id)?;
+    }
+    Ok(true)
+}
+
+/// Nobody else on this computer changes a record until the file is dropped.
+fn alone() -> Result<std::fs::File, String> {
+    let path = directory().join("records.lock");
+    let lock = || {
+        std::fs::create_dir_all(directory())?;
+        let file = std::fs::File::create(&path)?;
+        file.lock()?;
+        Ok(file)
+    };
+    lock().map_err(|error: std::io::Error| format!("could not lock {}: {error}", path.display()))
 }
 
 /// As `save`, for a machine that may be gone.
@@ -236,6 +319,11 @@ pub fn save_for(work: &Work, record: &Record) -> Result<(), String> {
 }
 
 fn write(provider: &str, id: &str, record: &Record) -> Result<(), String> {
+    let _alone = alone()?;
+    write_alone(provider, id, record)
+}
+
+fn write_alone(provider: &str, id: &str, record: &Record) -> Result<(), String> {
     let path = file(provider, id);
     let text = serde_json::to_string(record).map_err(|error| error.to_string())?;
     crate::claude::write_private(&path, &text)
@@ -316,6 +404,6 @@ mod tests {
         assert!(error.ends_with("name one of one/web, two/web"));
         assert_eq!(all("two/web").expect("records").len(), 2);
         assert_eq!(all("api").expect("record").len(), 1);
-        assert!(all("two/api").is_err());
+        assert_eq!(all("two/api"), Ok(Vec::new()));
     }
 }

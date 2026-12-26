@@ -5,11 +5,19 @@ use crate::{
     fleet::{Fleet, finished, git, limited, session, working},
 };
 
-async fn does(fakes: &Fakes, words: &[&str]) -> Result<(), String> {
+pub(super) async fn does(fakes: &Fakes, words: &[&str]) -> Result<(), String> {
+    does_with(&Settings::default(), fakes, words).await
+}
+
+pub(super) async fn does_with(
+    settings: &Settings,
+    fakes: &Fakes,
+    words: &[&str],
+) -> Result<(), String> {
     let words = std::iter::once("machine").chain(words.iter().copied());
     let command = Cli::try_parse_from(words).expect("command").command;
     let client = BcodeClient::default_endpoint_without_runtime_context();
-    run_with(&client, &fakes.providers(), &Settings::default(), command).await
+    run_with(&client, &fakes.providers(), settings, command).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

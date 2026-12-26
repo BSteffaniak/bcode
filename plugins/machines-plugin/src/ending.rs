@@ -1,8 +1,10 @@
 //! Asking before something is lost that cannot be brought back.
 use crate::{
     choose::{LOOKS_AT_ONCE, One, at_once},
+    cli::printable,
     look,
     overview::look_at,
+    providers::Provider,
 };
 use bcode_machine_models::{Ability, Ending, Losses};
 use futures_util::future::BoxFuture;
@@ -20,20 +22,74 @@ pub async fn losses(ending: Ending, machines: &[One<'_, '_>]) -> Vec<Lost> {
     for one in machines {
         looks.push(Box::pin(async move {
             let status = look_at(one.clone(), look::LIMIT).await;
-            let ability = match ending {
-                Ending::Stop => Some(Ability::Stop),
-                Ending::Recover => Some(Ability::Recover),
-                Ending::Delete => None,
-            };
-            let told = ability.and_then(|ability| one.provider.offered().told(ability));
-            let more = told.and_then(|told| told.loses.as_deref());
+            let more = ability(ending).and_then(|ability| one.provider.loses(ability));
             Lost {
-                losses: Losses::of(ending, &status, &one.provider.info).and(more),
+                losses: Losses::of(ending, &status, &one.provider.info).and(more.as_deref()),
                 name: one.machine.name.clone(),
             }
         }));
     }
     at_once(LOOKS_AT_ONCE, looks).await
+}
+
+/// What a provider declares of an ending. Deleting is lost in any case.
+const fn ability(ending: Ending) -> Option<Ability> {
+    match ending {
+        Ending::Stop => Some(Ability::Stop),
+        Ending::Recover => Some(Ability::Recover),
+        Ending::Delete => None,
+    }
+}
+
+/// Ask before machines end, with what each of them would lose. `yes` tells that the user agreed to
+/// all of it.
+///
+/// # Errors
+/// When the user does not agree, or when there is nobody to ask.
+pub async fn agree_ending(
+    ending: Ending,
+    machines: &[One<'_, '_>],
+    yes: bool,
+) -> Result<(), String> {
+    if !yes {
+        agree(ending, &losses(ending, machines).await, yes)?;
+    }
+    if let Some(ability) = ability(ending) {
+        for one in machines {
+            one.provider.agree(ability);
+        }
+    }
+    Ok(())
+}
+
+/// Ask before something else for which a provider declared that it may lose something, with that.
+/// Every command that changes something passes here. `machines` are those that it is done to, by
+/// name, and `words` as in [`agree_to`].
+///
+/// # Errors
+/// When the user does not agree, or when there is nobody to ask.
+pub fn agree_told(
+    abilities: &[Ability],
+    words: (&str, &str),
+    machines: &[(&Provider<'_>, &str)],
+    yes: bool,
+) -> Result<(), String> {
+    let lost: Vec<_> = (machines.iter())
+        .map(|(provider, name)| {
+            let told = abilities.iter().filter_map(|it| provider.loses(*it));
+            Lost {
+                name: (*name).to_owned(),
+                losses: told.fold(Losses::default(), |losses, loses| losses.and(Some(&loses))),
+            }
+        })
+        .collect();
+    agree_to(words, &lost, yes)?;
+    for (provider, _) in machines {
+        for ability in abilities {
+            provider.agree(*ability);
+        }
+    }
+    Ok(())
 }
 
 /// Return only when nothing is lost, or when the user agrees. `lost` has every machine that ends, so
@@ -75,7 +131,7 @@ fn ask(
     }
     let mut question = String::new();
     for Lost { name, losses } in losing {
-        question.push_str(name);
+        question.push_str(&printable(name));
         question.push_str(" loses:\n");
         for line in losses.lines() {
             question.push_str("  ");
@@ -84,7 +140,7 @@ fn ask(
         }
     }
     if !safe.is_empty() {
-        let names: Vec<_> = safe.iter().map(|lost| &*lost.name).collect();
+        let names: Vec<_> = safe.iter().map(|lost| printable(&lost.name)).collect();
         question.push_str("Nothing is lost on ");
         question.push_str(&names.join(", "));
         question.push_str(".\n");
@@ -96,7 +152,7 @@ fn ask(
         ));
     };
     let which = match lost {
-        [one] => one.name.clone(),
+        [one] => printable(&one.name),
         several => format!("all {} machines", several.len()),
     };
     let mut line = String::new();

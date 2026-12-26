@@ -37,6 +37,9 @@ const LEAST_PATIENCE: Duration = Duration::from_secs(10);
 const WATCH_EVERY: Duration = Duration::from_secs(15);
 /// Between two looks of `wait`.
 const WAIT_EVERY: Duration = Duration::from_secs(10);
+/// How long `--watch` and `wait` leave a machine alone that may fall asleep and where no agent does
+/// anything. Each look counts as use, so that it would stay awake for as long as somebody watches.
+const LEFT_ALONE: Duration = Duration::from_hours(1);
 /// How many looks of `wait` at a machine that does not answer pass before its provider is asked
 /// about it again.
 const LOOKS_PER_QUESTION: u32 = 6;
@@ -110,8 +113,9 @@ fn which(names: &[String]) -> Which {
 pub async fn show(providers: &Providers<'_>, options: Status) -> Result<(), String> {
     let which = which(&options.names);
     let mut providers = providers.afresh();
+    let mut before = None;
     loop {
-        let found = gather(&providers, &which, look::LIMIT).await;
+        let found = gather(&providers, &which, look::LIMIT, before.as_ref()).await;
         let problems = found.problems.clone();
         let text = if options.watch && options.json {
             serde_json::to_string(&found).map_err(|error| error.to_string())? + "\n"
@@ -137,26 +141,66 @@ pub async fn show(providers: &Providers<'_>, options: Status) -> Result<(), Stri
         for problem in problems {
             eprintln!("{problem}");
         }
+        before = Some(found);
         tokio::time::sleep(WATCH_EVERY).await;
         providers.ask_again();
     }
 }
 
-/// Look at all of these machines at once.
-async fn gather(providers: &Providers<'_>, which: &Which, limit: Duration) -> MachinesStatus {
+/// Whether nobody needs to look at a machine now: it may fall asleep, and nothing was going on there
+/// at a look that is not old.
+fn may_doze(provider: &Provider<'_>, look: &MachineLook) -> bool {
+    let age = current_unix_timestamp_ms().saturating_sub(look.observed_at_ms);
+    provider.lets_sleep()
+        && !look.agents_unknown
+        && u128::from(age) < LEFT_ALONE.as_millis()
+        && !(look.agents.iter())
+            .any(|agent| agent.state.is_busy() || agent.state == AgentState::Unknown)
+}
+
+/// What was found before of machines that are left alone now, with the machines as they are now.
+fn left_alone(machines: &mut Vec<One<'_, '_>>, before: &MachinesStatus) -> Vec<MachineStatus> {
+    let mut kept = Vec::new();
+    machines.retain(|one| {
+        let earlier = before.machines.iter().find(|status| {
+            status.machine.id == one.machine.id
+                && status.provider == one.provider.info.provider_id
+                && status.problem.is_none()
+        });
+        let look = earlier.and_then(|status| status.look.as_ref());
+        let look = look.filter(|look| may_doze(one.provider, look));
+        let Some(look) = look.filter(|_| one.machine.state == MachineState::Running) else {
+            return true;
+        };
+        kept.push(status_of(one, Some(look.clone()), None));
+        false
+    });
+    kept
+}
+
+/// Look at all of these machines at once. `before` is what the last look came to.
+async fn gather(
+    providers: &Providers<'_>,
+    which: &Which,
+    limit: Duration,
+    before: Option<&MachinesStatus>,
+) -> MachinesStatus {
     let Chosen {
-        machines,
+        mut machines,
         mut missing,
         problems,
     } = choose(providers, which).await;
     missing.extend(problems);
-    let kept = kept_until(&machines);
+    let all = machines.clone();
+    let kept = kept_until(&all);
+    let alone = before.map_or_else(Vec::new, |before| left_alone(&mut machines, before));
     let (mut machines, allowances, kept) = join3(
         look_at_all(machines.clone(), limit),
         allowances(providers),
         kept,
     )
     .await;
+    machines.extend(alone);
     for status in &mut machines {
         let key = (status.provider.clone(), status.machine.id.clone());
         status.kept_until = kept.get(&key).copied();
@@ -259,13 +303,20 @@ pub async fn look_at(one: One<'_, '_>, limit: Duration) -> MachineStatus {
 
 /// A machine with what a look at it came to.
 fn told_of(one: &One<'_, '_>, fresh: Result<MachineLook, String>) -> MachineStatus {
-    let One {
-        provider, machine, ..
-    } = one;
+    let (provider, machine) = (one.provider, &one.machine);
     let (look, problem) = match fresh {
         Ok(look) => (Some(remember(provider, machine, look)), None),
         Err(problem) => (look::kept(provider, machine), Some(problem)),
     };
+    status_of(one, look, problem)
+}
+
+fn status_of(
+    one: &One<'_, '_>,
+    look: Option<MachineLook>,
+    problem: Option<String>,
+) -> MachineStatus {
+    let (provider, machine) = (one.provider, &one.machine);
     MachineStatus {
         provider: provider.info.provider_id.clone(),
         profile: record::load(&provider.info.provider_id, machine)
@@ -703,6 +754,13 @@ fn row(
         let age = age.map_or_default(|age| format!("; as of {age} ago"));
         let colon = if what.is_empty() { "" } else { ": " };
         what = format!("{}{age}{colon}{what}", clipped(problem));
+    } else if let Some(look) = look
+        && let age = now.saturating_sub(look.observed_at_ms)
+        && age >= 2 * MINUTE
+    {
+        // Nobody looks at one all the time that may fall asleep.
+        let point = if what.is_empty() { "" } else { " · " };
+        what = format!("{what}{point}as of {} ago", span(age));
     }
     let [stops, disk, memory, load] = facts;
     [
@@ -1005,7 +1063,11 @@ async fn wait_for(
                     WaitOutcome::NothingWorks
                 };
             }
-            looks.push(Box::pin(round.look(at, one, seen, every)));
+            let dozes = one.provider.lets_sleep()
+                && seen.looked
+                && seen.prospect(one.machine.state) == Prospect::Nothing;
+            let pause = if dozes { LEFT_ALONE } else { every };
+            looks.push(Box::pin(round.look(at, one, seen, pause)));
         } else if together.is_none() {
             together = Some(Instant::now() + TOGETHER);
             round.hurry.notify_waiters();

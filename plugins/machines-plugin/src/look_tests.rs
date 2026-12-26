@@ -133,7 +133,7 @@ async fn the_pull_request_of_a_branch_is_told_with_its_checkout() {
 #[tokio::test]
 async fn a_machine_whose_bcode_cannot_tell_is_no_machine_without_agents() {
     let fleet = Fleet::new(["web"]);
-    fleet.write("web", "bin/bcode", "#!/bin/sh\nexit 2\n");
+    fleet.program("web", "bcode", "#!/bin/sh\nexit 2\n");
     let look = seen(&fleet, At::Agents).await;
     assert!(look.agents_unknown && look.agents.is_empty());
     assert_eq!(look.problems.len(), 2, "{:?}", look.problems);

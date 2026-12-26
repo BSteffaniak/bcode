@@ -1,12 +1,12 @@
 use super::*;
 use crate::providers::Host;
 use bcode_machine_models::{
-    AccountCheck, ActionRequest, ActionResult, KeptMachine, KeptMachines, MachineAllowance,
-    MachineAmount, MachineCommand, MachineCreateRequest, MachineDeleted, MachineList, MachineLog,
-    MachineProviderInfo, MachineState, MachineUsage, Offers, RenameRequest, SignedOut,
-    SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList, SnapshotSaveRequest,
-    SnapshotState, account, actions, allowances, care, contract, contract::client as api, offers,
-    sleep, snapshots,
+    Ability, AccountCheck, ActionRequest, ActionResult, KeptMachine, KeptMachines, MachineAbility,
+    MachineAllowance, MachineAmount, MachineCommand, MachineCreateRequest, MachineDeleted,
+    MachineList, MachineLog, MachineProviderInfo, MachineState, MachineUsage, Offers,
+    RenameRequest, SignedOut, SleepingMachines, Snapshot, SnapshotCreateRequest, SnapshotList,
+    SnapshotSaveRequest, SnapshotState, account, actions, allowances, care, contract,
+    contract::client as api, offers, sleep, snapshots,
 };
 use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::{decode_service_message, encode_service_message, service_contract};
@@ -38,8 +38,36 @@ pub struct Fake {
     pub fails_at_first: usize,
     /// What it declares, when it serves more than the first interface.
     pub offers: Option<Offers>,
+    /// What happens on this computer while it renames a machine.
+    pub meanwhile: Option<fn()>,
     /// It fails to declare anything.
     pub undeclared: bool,
+}
+
+impl Fake {
+    /// It serves every interface and declares that it can do these.
+    pub fn offering(mut self, abilities: &[Ability]) -> Self {
+        let told = MachineAbility {
+            missing: None,
+            limit: None,
+            longest_seconds: None,
+            loses: None,
+        };
+        let each = abilities.iter();
+        self.offers = Some(Offers {
+            abilities: (each.map(|ability| (ability.id().to_owned(), told.clone()))).collect(),
+            sizes: Vec::new(),
+            places: Vec::new(),
+            actions: Vec::new(),
+        });
+        self
+    }
+
+    /// What it says about one of its abilities.
+    pub fn told(&mut self, ability: Ability) -> &mut MachineAbility {
+        let offers = self.offers.as_mut().expect("offers");
+        offers.abilities.get_mut(ability.id()).expect("ability")
+    }
 }
 
 /// The interfaces beside the first, with their identities.
@@ -62,6 +90,8 @@ pub struct Fakes {
     changes: Mutex<Vec<String>>,
     /// The states of machines that are not as they were at first.
     states: Mutex<BTreeMap<String, Option<MachineState>>>,
+    /// The names of those that were renamed, by their identifiers before.
+    renamed: Mutex<BTreeMap<String, String>>,
     /// How often each was asked about itself.
     described: Mutex<BTreeMap<String, usize>>,
 }
@@ -83,6 +113,7 @@ impl Fakes {
             asked: Mutex::default(),
             changes: Mutex::default(),
             states: Mutex::default(),
+            renamed: Mutex::default(),
             described: Mutex::default(),
         }
     }
@@ -100,7 +131,17 @@ impl Fakes {
     /// Its machines as they are now.
     fn machines(&self, fake: &Fake) -> Vec<Machine> {
         let states = self.states.lock().expect("states");
+        let renamed = self.renamed.lock().expect("renamed");
         let mut machines = fake.machines.clone();
+        for machine in &mut machines {
+            if let Some(name) = renamed.get(&machine.id) {
+                *machine = Machine {
+                    id: format!("{}-as-{name}", machine.id),
+                    name: name.clone(),
+                    ..machine.clone()
+                };
+            }
+        }
         machines.retain_mut(|machine| match states.get(&machine.id) {
             Some(None) => false,
             Some(Some(state)) => {
@@ -199,6 +240,14 @@ impl Fakes {
                     program: "sh".to_owned(),
                     args: args.collect(),
                 })
+            }
+            "create" => {
+                let wanted: api::CreateRequest = decode_service_message(body).expect("create");
+                let name = &wanted.request.name;
+                let mut changes = self.changes.lock().expect("changes");
+                changes.push(format!("create {name}"));
+                drop(changes);
+                encode_service_message(&machine(name, name))
             }
             "extend" => {
                 let wanted: api::ExtendRequest = decode_service_message(body).expect("extend");
@@ -316,6 +365,10 @@ impl Fakes {
                     decode_service_message(body).expect("rename");
                 let RenameRequest { id, name } = wanted.request;
                 change(format!("rename {id} {name}"));
+                if let Some(meanwhile) = fake.meanwhile {
+                    meanwhile();
+                }
+                (self.renamed.lock().expect("renamed")).insert(id.clone(), name.clone());
                 said(&machine(&format!("{id}-as-{name}"), &name))
             }
             "recover" => {
@@ -362,6 +415,9 @@ impl Fakes {
                     arguments,
                 } = wanted.request;
                 change(format!("{action} {id:?} {arguments:?}"));
+                if let Some(id) = id.filter(|_| action == "wake") {
+                    self.set(&id, MachineState::Running);
+                }
                 said(&ActionResult {
                     message: "done".to_owned(),
                 })

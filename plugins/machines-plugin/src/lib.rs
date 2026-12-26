@@ -6,6 +6,7 @@
 //! This plugin knows no service. Every enabled plugin that serves `machine-provider/v1` offers its
 //! machines here.
 
+mod care;
 mod carry;
 mod channel;
 mod choose;
@@ -26,6 +27,7 @@ mod packs;
 mod providers;
 mod record;
 mod run;
+mod service;
 mod setup;
 mod share;
 mod stores;

@@ -1,11 +1,18 @@
 //! The enabled providers and their machines.
-use crate::{channel::Channels, cli::status};
+use crate::{
+    channel::Channels,
+    cli::{printable, printable_lines, status},
+};
 use bcode_client::BcodeClient;
 use bcode_machine_models::{
-    Ability, KeptMachine, Machine, MachineAllowance, MachineCommand, MachineCommandRequest,
-    MachineCreateRequest, MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest,
-    MachineState, Offered, Offers, allowances, care::client as care_api, contract,
+    Ability, AccountCheck, ActionRequest, ActionResult, KeptMachine, LogRequest, Machine,
+    MachineAllowance, MachineCommand, MachineCommandRequest, MachineCreateRequest,
+    MachineExtendRequest, MachineList, MachineProviderInfo, MachineRequest, MachineState,
+    MachineUsage, Offered, Offers, RenameRequest, SignInRequest, Snapshot, SnapshotCreateRequest,
+    SnapshotRequest, SnapshotSaveRequest, account::client as account_api,
+    actions::client as actions_api, allowances, care::client as care_api, contract,
     contract::client as api, offers, offers::client as offers_api, sleep,
+    snapshots::client as snapshots_api,
 };
 use bcode_plugin_sdk::{ServiceError, ServiceRequest, ServiceResponse};
 use bmux_plugin_sdk::TypedServiceEndpoint;
@@ -160,17 +167,26 @@ impl<'a> Providers<'a> {
                 host: self.host,
                 plugin_id: plugin_id.to_owned(),
                 // One that cannot even say this must not stop the others.
-                info: info.unwrap_or_else(|error| MachineProviderInfo {
-                    provider_id: plugin_id.to_owned(),
-                    display_name: plugin_id.to_owned(),
-                    problem: Some(error.message),
-                    not_set_up: false,
-                    existing: false,
-                    no_copies: false,
-                    disposable: false,
-                }),
+                info: info.map_or_else(
+                    |error| MachineProviderInfo {
+                        provider_id: plugin_id.to_owned(),
+                        display_name: plugin_id.to_owned(),
+                        problem: Some(printable_lines(&error.message)),
+                        not_set_up: false,
+                        existing: false,
+                        no_copies: false,
+                        disposable: false,
+                    },
+                    |info| MachineProviderInfo {
+                        provider_id: printable(&info.provider_id),
+                        display_name: printable(&info.display_name),
+                        problem: info.problem.as_deref().map(printable_lines),
+                        ..info
+                    },
+                ),
                 channels: Channels::default(),
                 asleep: Mutex::default(),
+                agreed: Mutex::default(),
             }
         };
         provider.get_or_init(describe).await
@@ -212,6 +228,16 @@ pub struct Provider<'a> {
     pub channels: Channels,
     /// Those of its machines that slept when it was last asked about any.
     asleep: Mutex<BTreeSet<String>>,
+    /// What may lose something, and the user agreed to.
+    agreed: Mutex<BTreeSet<Ability>>,
+}
+
+/// A machine as a provider told of it, without anything in its texts that controls a terminal.
+fn told(mut machine: Machine) -> Machine {
+    machine.name = printable(&machine.name);
+    machine.detail = machine.detail.as_deref().map(printable);
+    machine.size = machine.size.as_deref().map(printable);
+    machine
 }
 
 /// A time limit for people.
@@ -224,9 +250,9 @@ impl Provider<'_> {
         &self.plugin_id
     }
 
-    /// A message with the provider's name.
+    /// A message with the provider's name, as it may be shown in a terminal.
     pub fn says(&self, message: &str) -> String {
-        format!("{}: {message}", self.info.display_name)
+        format!("{}: {}", self.info.display_name, printable_lines(message))
     }
 
     /// Why it cannot be used now, if it cannot.
@@ -238,7 +264,7 @@ impl Provider<'_> {
     }
 
     /// Whether its machines may sleep.
-    fn lets_sleep(&self) -> bool {
+    pub fn lets_sleep(&self) -> bool {
         self.serves.contains(sleep::INTERFACE_ID_STR)
     }
 
@@ -263,18 +289,55 @@ impl Provider<'_> {
 
     /// Fails with the reason when it cannot do something, or not for so many seconds. When it did
     /// not tell what it can do, nothing is known of its limits and of what it would lose, so it
-    /// can do nothing.
+    /// can do nothing but stop a machine, which would cost money otherwise. [`Self::loses`] tells
+    /// that its losses are not known.
     pub fn able(&self, ability: Ability, seconds: Option<u64>) -> Result<(), String> {
-        if let Some(reason) = &self.undeclared {
-            let reason = format!("it did not tell what it can do ({reason})");
-            return Err(self.says(&reason));
+        if ability != Ability::Stop
+            && let Some(silent) = self.silent()
+        {
+            return Err(self.says(&silent));
         }
         let able = self.offered().check(ability, seconds);
         able.map_err(|reason| self.says(&reason))
     }
 
+    /// That it could not say what it offers, when it could not.
+    fn silent(&self) -> Option<String> {
+        let reason = self.undeclared.as_ref()?;
+        Some(format!("it did not tell what it can do ({reason})"))
+    }
+
+    /// What it says that something may lose, whichever machine it is done to, or that this is not
+    /// known.
+    pub fn loses(&self, ability: Ability) -> Option<String> {
+        match self.silent() {
+            Some(silent) => Some(format!("maybe more, which nobody knows: {silent}")),
+            None => self.offered().told(ability)?.loses.clone(),
+        }
+    }
+
+    /// Note that the user agreed to what something may lose, as far as this command goes.
+    pub fn agree(&self, ability: Ability) {
+        let mut agreed = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
+        agreed.insert(ability);
+    }
+
+    /// As [`Self::able`], right before it is done. Whatever may lose something has to be agreed to,
+    /// which [`crate::ending::agree_told`] asks for. This only stops a command that forgot to.
+    fn may(&self, ability: Ability, seconds: Option<u64>) -> Result<(), String> {
+        self.able(ability, seconds)?;
+        let agreed = self.agreed.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.loses(ability) {
+            Some(loses) if !agreed.contains(&ability) => {
+                Err(self.says(&format!("nobody was asked about what it may lose: {loses}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub async fn machines(&self) -> Result<MachineList, String> {
-        let list = self.call::<api::ListMachinesEndpoint>(&()).await?;
+        let mut list = self.call::<api::ListMachinesEndpoint>(&()).await?;
+        list.machines = list.machines.into_iter().map(told).collect();
         self.see_asleep(&list.machines).await;
         Ok(list)
     }
@@ -335,7 +398,7 @@ impl Provider<'_> {
             }
             Ok(machine) => {
                 self.see_asleep(std::slice::from_ref(&machine)).await;
-                Ok(Some(machine))
+                Ok(Some(told(machine)))
             }
             Err(error) if error.code == "machine_not_found" => Ok(None),
             Err(error) => Err(self.says(&error.message)),
@@ -347,47 +410,51 @@ impl Provider<'_> {
         let get = api::GetRequest { request };
         let machine = self.call::<api::GetEndpoint>(&get).await?;
         self.see_asleep(std::slice::from_ref(&machine)).await;
-        Ok(machine)
+        Ok(told(machine))
     }
 
     pub async fn create(&self, request: MachineCreateRequest) -> Result<Machine, String> {
         // Computers that exist are added in the same way.
         if !self.info.existing {
-            self.able(Ability::Create, Some(request.lifetime_seconds))?;
+            self.may(Ability::Create, Some(request.lifetime_seconds))?;
         }
         if request.copy_of.is_some() {
-            self.able(Ability::Copy, None)?;
+            self.may(Ability::Copy, None)?;
         }
         self.call::<api::CreateEndpoint>(&api::CreateRequest { request })
             .await
+            .map(told)
     }
 
     pub async fn extend(&self, id: &str, lifetime_seconds: u64) -> Result<Machine, String> {
-        self.able(Ability::Extend, Some(lifetime_seconds))?;
+        self.may(Ability::Extend, Some(lifetime_seconds))?;
         let request = MachineExtendRequest {
             id: id.to_owned(),
             lifetime_seconds,
         };
         self.call::<api::ExtendEndpoint>(&api::ExtendRequest { request })
             .await
+            .map(told)
     }
 
     pub async fn start(&self, id: &str, lifetime_seconds: u64) -> Result<Machine, String> {
-        self.able(Ability::Start, Some(lifetime_seconds))?;
+        self.may(Ability::Start, Some(lifetime_seconds))?;
         let request = MachineExtendRequest {
             id: id.to_owned(),
             lifetime_seconds,
         };
         self.call::<api::StartEndpoint>(&api::StartRequest { request })
             .await
+            .map(told)
     }
 
     pub async fn stop(&self, id: &str) -> Result<Machine, String> {
-        self.able(Ability::Stop, None)?;
+        self.may(Ability::Stop, None)?;
         drop(self.channels.take(id));
         let request = MachineRequest { id: id.to_owned() };
         self.call::<api::StopEndpoint>(&api::StopRequest { request })
             .await
+            .map(told)
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), String> {
@@ -407,10 +474,69 @@ impl Provider<'_> {
             .await
     }
 
+    /// Ask the service whether everything works.
+    pub async fn check(&self) -> Result<AccountCheck, String> {
+        self.able(Ability::Check, None)?;
+        self.call::<account_api::CheckEndpoint>(&()).await
+    }
+
     /// What is left to use there. Only one that [tells it](Self::tells_allowance) can.
     pub async fn allowance(&self) -> Result<MachineAllowance, String> {
         self.call::<allowances::client::AllowanceEndpoint>(&())
             .await
+    }
+
+    /// The program that signs in, with a token from its standard input or in a terminal.
+    pub async fn sign_in(&self, token: bool) -> Result<MachineCommand, String> {
+        self.may(Ability::SignIn, None)?;
+        let request = SignInRequest { token };
+        self.call::<account_api::SignInEndpoint>(&account_api::SignInRequest { request })
+            .await
+    }
+
+    /// Returns what is no longer possible, where that is told.
+    pub async fn sign_out(&self) -> Result<Option<String>, String> {
+        self.may(Ability::SignOut, None)?;
+        let out = self.call::<account_api::SignOutEndpoint>(&()).await;
+        out.map(|out| out.note)
+    }
+
+    /// The machine may have another identifier then.
+    pub async fn rename(&self, id: &str, name: &str) -> Result<Machine, String> {
+        self.may(Ability::Rename, None)?;
+        drop(self.channels.take(id));
+        let request = RenameRequest {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        self.call::<care_api::RenameEndpoint>(&care_api::RenameRequest { request })
+            .await
+            .map(told)
+    }
+
+    pub async fn recover(&self, id: &str) -> Result<Machine, String> {
+        self.may(Ability::Recover, None)?;
+        drop(self.channels.take(id));
+        let request = MachineRequest { id: id.to_owned() };
+        self.call::<care_api::RecoverEndpoint>(&care_api::RecoverRequest { request })
+            .await
+            .map(told)
+    }
+
+    pub async fn usage(&self, id: &str) -> Result<MachineUsage, String> {
+        self.able(Ability::Usage, None)?;
+        let request = MachineRequest { id: id.to_owned() };
+        self.call::<care_api::UsageEndpoint>(&care_api::UsageRequest { request })
+            .await
+    }
+
+    pub async fn logs(&self, id: &str, lines: u32) -> Result<Vec<String>, String> {
+        self.able(Ability::Logs, None)?;
+        let id = id.to_owned();
+        let request = LogRequest { id, lines };
+        self.call::<care_api::LogsEndpoint>(&care_api::LogsRequest { request })
+            .await
+            .map(|log| log.lines)
     }
 
     /// Until when the disks of its stopped machines are kept.
@@ -418,6 +544,57 @@ impl Provider<'_> {
         self.able(Ability::Kept, None)?;
         let kept = self.call::<care_api::KeptEndpoint>(&()).await;
         kept.map(|kept| kept.machines)
+    }
+
+    pub async fn snapshots(&self) -> Result<Vec<Snapshot>, String> {
+        self.able(Ability::Snapshots, None)?;
+        self.call::<snapshots_api::ListSnapshotsEndpoint>(&())
+            .await
+            .map(|list| list.snapshots)
+    }
+
+    pub async fn save_snapshot(&self, id: &str, name: &str) -> Result<Snapshot, String> {
+        self.may(Ability::Snapshots, None)?;
+        let request = SnapshotSaveRequest {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        self.call::<snapshots_api::SaveSnapshotEndpoint>(&snapshots_api::SaveSnapshotRequest {
+            request,
+        })
+        .await
+    }
+
+    pub async fn delete_snapshot(&self, name: &str) -> Result<(), String> {
+        self.may(Ability::Snapshots, None)?;
+        let name = name.to_owned();
+        self.call::<snapshots_api::DeleteSnapshotEndpoint>(&snapshots_api::DeleteSnapshotRequest {
+            request: SnapshotRequest { name },
+        })
+        .await
+        .map(drop)
+    }
+
+    pub async fn create_from_snapshot(
+        &self,
+        name: String,
+        machine: MachineCreateRequest,
+    ) -> Result<Machine, String> {
+        self.may(Ability::Snapshots, None)?;
+        self.may(Ability::Create, Some(machine.lifetime_seconds))?;
+        self.call::<snapshots_api::CreateFromSnapshotEndpoint>(
+            &snapshots_api::CreateFromSnapshotRequest {
+                request: SnapshotCreateRequest { name, machine },
+            },
+        )
+        .await
+        .map(told)
+    }
+
+    /// Run an action that it declared.
+    pub async fn act(&self, request: ActionRequest) -> Result<ActionResult, String> {
+        self.call::<actions_api::ActEndpoint>(&actions_api::ActRequest { request })
+            .await
     }
 
     async fn call<E: TypedServiceEndpoint>(

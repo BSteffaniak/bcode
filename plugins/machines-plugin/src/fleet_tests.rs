@@ -70,7 +70,11 @@ impl Fleet {
     }
 
     pub fn write(&self, name: &str, file: &str, text: &str) {
-        std::fs::write(self.home(name).join(file), text).expect("written");
+        // A look at the same time must not see half of it.
+        let path = self.home(name).join(file);
+        let new = self.home(name).join(format!("{file}.new"));
+        std::fs::write(&new, text).expect("written");
+        std::fs::rename(new, path).expect("written");
     }
 
     /// Put a program on a machine.
@@ -106,10 +110,7 @@ impl Fleet {
         });
         self.write(name, "sessions", &sessions.collect::<String>());
         let report = serde_json::to_string(&report).expect("report");
-        // A look at the same time must not see half of it.
-        let home = self.home(name);
-        std::fs::write(home.join("status.new"), report).expect("written");
-        std::fs::rename(home.join("status.new"), home.join("status")).expect("status");
+        self.write(name, "status", &report);
     }
 
     pub fn fakes(&self) -> Fakes {
