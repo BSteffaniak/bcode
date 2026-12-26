@@ -1314,7 +1314,9 @@ pub struct ReasoningActivityView {
     pub activity_id: String,
     /// Provider order within the turn.
     pub order: u32,
-    /// Current activity lifecycle.
+    /// Outcome of the activity, once `finished`.
+    ///
+    /// An activity still in progress reports `Interrupted`.
     pub status: bcode_session_models::ReasoningActivityStatus,
     /// Readable parts selected by local presentation policy.
     pub parts: Vec<bcode_session_models::ReasoningPart>,
@@ -1473,7 +1475,10 @@ pub struct ChatMessageView {
     /// Optional renderer-neutral role/display label suffix.
     pub display_label: Option<String>,
     /// Producer a user-role message is attributed to when a host or plugin producer, not the
-    /// user, submitted it; absent for the user's own messages and other roles.
+    /// user, submitted it.
+    ///
+    /// Absent for the user's own messages, other roles and messages with `activity`, whose
+    /// presentation names the producer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributed_producer: Option<String>,
     /// Message format hint.
@@ -2284,7 +2289,10 @@ pub struct ThinkingViewState {
     /// Renderer-selected readable reasoning representation.
     #[serde(default)]
     pub mode: ReasoningDisplayMode,
-    /// Current in-flight reasoning text.
+    /// Latest reasoning delta while `streaming`, else the last finished reasoning message.
+    ///
+    /// The transcript holds the accumulated text. [`TranscriptViewItemKind::ReasoningActivity`]
+    /// content never appears here.
     pub active_text: Option<String>,
     /// Whether the current reasoning text is streaming.
     pub streaming: bool,
@@ -2312,7 +2320,9 @@ pub enum InteractionViewState {
     Submitting,
     /// Controller validation rejected the latest input.
     ValidationError,
-    /// Host or daemon action failed while preserving the pending request.
+    /// Host or daemon action failed.
+    ///
+    /// The request is still pending unless [`InteractionViewSummary::resolved`] is set.
     ActionError,
     /// The request was resolved successfully.
     Resolved,
@@ -2477,7 +2487,9 @@ pub enum SessionViewAction {
     },
     /// Submit a prompt to the specified session, or to a new one.
     SubmitMessage {
-        /// Caller-retained identity for retry-safe acceptance.
+        /// Caller-retained identity for retry-safe acceptance within one session.
+        ///
+        /// A retry without `session_id` creates another session and submits the prompt again.
         submission_id: bcode_session_models::SubmissionId,
         /// Target session, when already attached; `None` creates one.
         session_id: Option<SessionId>,
@@ -2582,7 +2594,7 @@ pub enum SessionViewAction {
         /// Target session.
         session_id: SessionId,
     },
-    /// Update the local composer draft.
+    /// Update the composer draft persisted by the daemon.
     UpdateDraft {
         /// Draft scope to update.
         scope: ComposerDraftViewScope,
