@@ -71,7 +71,7 @@ use bcode_provider_auth_models::{
 use bmux_plugin_sdk::ServiceCancellation;
 use bmux_plugin_sdk::author::{self, Call, Deactivation, Declarations, Plugin};
 use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
-use chat_reasoning::ReasoningStream;
+use chat_reasoning::{ReasoningReplay, ReasoningStream, ReplayRecorder};
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 use reqwest::Client;
@@ -2002,6 +2002,8 @@ struct Settings {
     /// When true, live model discovery is disabled even for discoverable providers.
     /// Sourced from declarative provider config via context.settings.
     live_discovery_disabled: bool,
+    /// How reasoning goes back to a Chat Completions server.
+    reasoning_replay: ReasoningReplay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2322,6 +2324,12 @@ struct ChatMessage {
     tool_calls: Vec<ChatMessageToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
+    /// Reasoning of an assistant message, in the form of vLLM and `OpenRouter`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
+    /// Reasoning of an assistant message, in the form of `DeepSeek` and most others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4446,7 +4454,7 @@ async fn verify_stream_completion(
     let turn = TurnState::default();
     let outcome = match settings.dialect {
         OpenAiCompatibleDialect::ChatCompletions => {
-            read_stream_events(response, &turn, request).await?
+            read_stream_events(response, &turn, request, ReplayRecorder::default()).await?
         }
         _ => read_responses_stream_events(response, &turn, request, settings).await?,
     };
@@ -4655,13 +4663,33 @@ fn validate_openai_request_inner(
             "parallel tool-call policy is not supported by the selected OpenAI dialect",
         ));
     }
+    validate_conversation_reuse(settings, request)?;
+    validate_openai_request_extensions(settings, request)?;
+    if settings.dialect.uses_codex_request_shape()
+        && (request.parameters.temperature.is_some() || request.parameters.top_p.is_some())
+    {
+        return Err(provider_error(
+            "codex_sampling_parameters_unsupported",
+            ProviderErrorCategory::UnsupportedFeature,
+            "ChatGPT Codex does not support temperature or top_p",
+        ));
+    }
+    validate_declared_openai_features(settings, request)
+}
+
+fn validate_conversation_reuse(
+    settings: &Settings,
+    request: &ModelTurnRequest,
+) -> Result<(), ProviderError> {
+    settings.reasoning_replay.validate()?;
     if request.conversation_reuse.mode.is_enabled()
         && !settings.dialect.supports_native_conversation_reuse()
+        && settings.reasoning_replay.field().is_none()
     {
         return Err(provider_error(
             "conversation_reuse_unsupported",
             ProviderErrorCategory::UnsupportedFeature,
-            "provider-native conversation reuse requires the Responses API",
+            "provider-native conversation reuse requires the Responses API or reasoning_replay",
         ));
     }
     let has_reuse_payload = request
@@ -4695,17 +4723,7 @@ fn validate_openai_request_inner(
             "new_messages_start_index requires previous_provider_response_id",
         ));
     }
-    validate_openai_request_extensions(settings, request)?;
-    if settings.dialect.uses_codex_request_shape()
-        && (request.parameters.temperature.is_some() || request.parameters.top_p.is_some())
-    {
-        return Err(provider_error(
-            "codex_sampling_parameters_unsupported",
-            ProviderErrorCategory::UnsupportedFeature,
-            "ChatGPT Codex does not support temperature or top_p",
-        ));
-    }
-    validate_declared_openai_features(settings, request)
+    Ok(())
 }
 
 fn validate_declared_openai_features(
@@ -4854,7 +4872,7 @@ async fn stream_chat_completion_attempt(
     request: &ModelTurnRequest,
     turn: &TurnState,
 ) -> Result<StreamOutcome, ProviderError> {
-    let settings = settings_for_context(&request.provider_context);
+    let mut settings = settings_for_context(&request.provider_context);
     lock(&turn.timing).auth_ready();
     // Trace auth resolution before validation so a dialect/auth-gated rejection still leaves a
     // record of how this request resolved.
@@ -4882,6 +4900,11 @@ async fn stream_chat_completion_attempt(
         )));
         return Err(annotate_request_resolution(error, &settings, request));
     }
+    settings.reasoning_replay = chat_reasoning::resolve(
+        &settings,
+        chat_reasoning::catalog_for(&settings).as_ref(),
+        &request.model_id,
+    );
     validate_openai_request(&settings, request)?;
     OpenAiCompatibleProviderPlugin::validate_chatgpt_refresh(&settings)?;
     let client = model_stream_client(settings.request_timeout).map_err(|error| {
@@ -4904,7 +4927,8 @@ async fn stream_chat_completion_attempt(
                 Some(turn),
             )
             .await?;
-            read_stream_events(response, turn, request).await
+            let recorder = ReplayRecorder::new(&settings, request, &model_id);
+            read_stream_events(response, turn, request, recorder).await
         }
         (AuthSettings::ApiKey(api_key), OpenAiCompatibleDialect::ResponsesApi) => {
             let response =
@@ -4984,6 +5008,7 @@ fn build_chat_completion_request(
 ) -> Result<ChatCompletionRequest, ProviderError> {
     validate_context_lineage(request)?;
     let (messages, mut context_representation) = chat_messages_with_representation(request);
+    let messages = chat_reasoning::attach(settings, request, model_id, messages);
     if settings.dialect != OpenAiCompatibleDialect::ChatCompletions {
         context_representation = unknown_context_representation(request);
     }
@@ -5452,10 +5477,11 @@ async fn read_stream_events(
     mut response: reqwest::Response,
     turn: &TurnState,
     request: &ModelTurnRequest,
+    recorder: ReplayRecorder,
 ) -> Result<StreamOutcome, ProviderError> {
     let name_map = projected_tool_name_map(request, OpenAiCompatibleDialect::ChatCompletions)?;
     let mut lines = StreamLineDecoder::default();
-    let mut stream = ChatStream::new(turn, &name_map);
+    let mut stream = ChatStream::new(turn, &name_map).recording(recorder);
     loop {
         if turn.is_cancelled() {
             return Ok(StreamOutcome::Cancelled);
@@ -6004,6 +6030,7 @@ struct ChatStream<'a> {
     finish_reason: Option<String>,
     saw_refusal: bool,
     reasoning: ReasoningStream,
+    recorder: ReplayRecorder,
 }
 
 impl<'a> ChatStream<'a> {
@@ -6015,7 +6042,14 @@ impl<'a> ChatStream<'a> {
             finish_reason: None,
             saw_refusal: false,
             reasoning: ReasoningStream::default(),
+            recorder: ReplayRecorder::default(),
         }
+    }
+
+    /// Record the response's reasoning for the next request.
+    fn recording(mut self, recorder: ReplayRecorder) -> Self {
+        self.recorder = recorder;
+        self
     }
 
     fn process_lines(
@@ -6070,11 +6104,13 @@ impl<'a> ChatStream<'a> {
         let refusal = delta.refusal.take().filter(|refusal| !refusal.is_empty());
         self.saw_refusal |= refusal.is_some();
         if let Some(text) = delta.take_reasoning() {
+            self.recorder.reasoning(&text);
             self.reasoning.delta(self.turn, text);
         }
         for text in delta.content.into_iter().chain(refusal) {
             if !text.is_empty() {
                 self.reasoning.finish(self.turn);
+                self.recorder.text(&text);
                 self.turn.push(ProviderTurnEvent::TextDelta { text });
             }
         }
@@ -6093,7 +6129,13 @@ impl<'a> ChatStream<'a> {
     fn finish(&mut self) -> Result<StreamOutcome, ProviderError> {
         self.reasoning.finish(self.turn);
         match self.finish_reason.as_deref() {
-            Some("length" | "max_tokens" | "model_length") => return Ok(StreamOutcome::MaxTokens),
+            Some("length" | "max_tokens" | "model_length") => {
+                // The transcript keeps cut-off text, but no call that was cut off.
+                if self.tool_calls.calls.is_empty() {
+                    self.recorder.finish(self.turn, &self.tool_calls.calls);
+                }
+                return Ok(StreamOutcome::MaxTokens);
+            }
             Some("content_filter") => {
                 push_content_filter_warning(self.turn);
                 return Ok(StreamOutcome::Refusal);
@@ -6126,8 +6168,10 @@ impl<'a> ChatStream<'a> {
                 self.name_map,
                 OpenAiCompatibleDialect::ChatCompletions,
             )?;
+            self.recorder.finish(self.turn, tool_calls);
             return Ok(StreamOutcome::ToolCall);
         }
+        self.recorder.finish(self.turn, tool_calls);
         Ok(if self.finish_reason.as_deref() == Some("tool_calls") {
             StreamOutcome::ToolCall
         } else if self.saw_refusal {
@@ -7339,6 +7383,8 @@ fn chat_messages_with_representation(
             content: Some(ChatMessageContent::Text(system_prompt.clone())),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning: None,
+            reasoning_content: None,
         });
     }
     for (message_index, message) in request.messages.iter().enumerate() {
@@ -7476,6 +7522,8 @@ fn append_missing_chat_tool_outputs(
                 )),
                 tool_calls: Vec::new(),
                 tool_call_id: Some(call_id),
+                reasoning: None,
+                reasoning_content: None,
             }),
     );
 }
@@ -7486,6 +7534,8 @@ const fn chat_plain_user_message(text: String) -> ChatMessage {
         content: Some(ChatMessageContent::Text(text)),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        reasoning: None,
+        reasoning_content: None,
     }
 }
 
@@ -7561,6 +7611,8 @@ fn chat_message_with_content(
         content,
         tool_calls,
         tool_call_id: None,
+        reasoning: None,
+        reasoning_content: None,
     })
 }
 
@@ -7589,6 +7641,8 @@ fn assistant_chat_message(message: &ModelMessage) -> Option<ChatMessage> {
             content: (!content.is_empty()).then_some(ChatMessageContent::Text(content)),
             tool_calls,
             tool_call_id: None,
+            reasoning: None,
+            reasoning_content: None,
         })
     }
 }
@@ -7604,6 +7658,8 @@ fn tool_chat_messages(message: &ModelMessage) -> Vec<ChatMessage> {
                 content: Some(ChatMessageContent::Text(result.output.clone())),
                 tool_calls: Vec::new(),
                 tool_call_id: Some(result.call_id.clone()),
+                reasoning: None,
+                reasoning_content: None,
             }),
             _ => None,
         })
@@ -8011,11 +8067,22 @@ fn catalog_hints(settings: &Settings) -> ModelCatalogHints {
 
 fn apply_provider_static_metadata(settings: &Settings, models: Vec<ModelInfo>) -> Vec<ModelInfo> {
     let provider_id = catalog_provider_id(settings);
+    let replay_catalog = chat_reasoning::catalog_for(settings);
     models
         .into_iter()
         .map(|mut model| {
             if !matches!(provider_id, Some("xai" | "opencode-go")) {
                 model.cache = openai_model_cache_info(settings.dialect);
+            }
+            // The host keeps opaque state only for models that declare it.
+            if chat_reasoning::resolve(settings, replay_catalog.as_ref(), &model.model_id)
+                .field()
+                .is_some()
+            {
+                bcode_model::insert_sorted_unique(
+                    &mut model.cache.capabilities,
+                    bcode_model::ModelCacheCapability::ProviderState,
+                );
             }
             if provider_id == Some("openai") {
                 for capability in [
@@ -8876,6 +8943,15 @@ fn settings_for_context(context: &ProviderRequestContext) -> Settings {
             .settings
             .get("live_discovery")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false") || v.trim() == "0"),
+        reasoning_replay: ReasoningReplay::from_setting(
+            first_context_or_env(
+                context,
+                chat_reasoning::REPLAY_SETTING,
+                "openai.reasoning_replay",
+                ["BCODE_OPENAI_REASONING_REPLAY", "OPENAI_REASONING_REPLAY"],
+            )
+            .as_deref(),
+        ),
     }
 }
 
@@ -14521,6 +14597,7 @@ mod tests {
             catalog_provider_id: None,
             request_timeout: None,
             live_discovery_disabled: false,
+            reasoning_replay: ReasoningReplay::Catalog,
         }
     }
 

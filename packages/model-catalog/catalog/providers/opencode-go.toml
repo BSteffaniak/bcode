@@ -27,6 +27,7 @@ provider = "opencode-go"
 auth_mode = "api_key"
 api_surface = "chat_completions"
 integration = "bcode"
+reasoning_replay = "reasoning_content"
 
 [models."glm-5.3-flash".source]
 metadata = "https://opencode.ai/inference/go/v1/models"
@@ -52,6 +53,7 @@ provider = "opencode-go"
 auth_mode = "api_key"
 api_surface = "chat_completions"
 integration = "bcode"
+reasoning_replay = "reasoning_content"
 
 [models."glm-5.3".source]
 metadata = "https://opencode.ai/inference/go/v1/models"
@@ -77,6 +79,7 @@ provider = "opencode-go"
 auth_mode = "api_key"
 api_surface = "chat_completions"
 integration = "bcode"
+reasoning_replay = "reasoning_content"
 
 [models."kimi-k2.7-code".source]
 metadata = "https://opencode.ai/inference/go/v1/models"
@@ -129,6 +132,7 @@ provider = "opencode-go"
 auth_mode = "api_key"
 api_surface = "chat_completions"
 integration = "bcode"
+reasoning_replay = "reasoning_content"
 
 [models."kimi-k3.1-pro".source]
 metadata = "https://opencode.ai/inference/go/v1/models"

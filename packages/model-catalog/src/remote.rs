@@ -757,6 +757,8 @@ fn overlay_deployment(local: &mut ModelDeployment, remote: &ModelDeployment) {
         max_output_tokens,
         capabilities,
         reasoning,
+        // Local on purpose: a downloaded catalog must not make Bcode send reasoning anywhere.
+        reasoning_replay: _,
         pricing,
     } = remote;
     overlay_option(&mut local.context_window, context_window.as_ref());

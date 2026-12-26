@@ -320,6 +320,21 @@ pub struct ModelDeployment {
     /// Deployment-specific pricing metadata.
     #[serde(default)]
     pub pricing: Option<CatalogPricing>,
+    /// Field of assistant messages in which this deployment takes its own reasoning back.
+    ///
+    /// Absent means that reasoning must not be sent back. It applies to Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_replay: Option<CatalogReasoningField>,
+}
+
+/// Field of a Chat Completions assistant message that carries reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogReasoningField {
+    /// `reasoning_content`, as `DeepSeek` and most compatible servers name it.
+    ReasoningContent,
+    /// `reasoning`, as vLLM and `OpenRouter` name it.
+    Reasoning,
 }
 
 /// Objective compatibility target for a model.
@@ -635,6 +650,7 @@ mod tests {
             capabilities: CatalogCapabilities::default(),
             reasoning: None,
             pricing: None,
+            reasoning_replay: None,
         };
 
         let value = serde_json::to_value(&deployment).expect("serialize deployment");

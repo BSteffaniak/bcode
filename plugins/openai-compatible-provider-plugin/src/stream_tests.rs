@@ -22,7 +22,7 @@ pub fn decode_chat_chunks(
     Ok(StreamOutcome::Cancelled)
 }
 
-fn event_stream(payloads: &[serde_json::Value]) -> String {
+pub fn event_stream(payloads: &[serde_json::Value]) -> String {
     payloads.iter().fold(String::new(), |mut body, payload| {
         write!(body, "data: {payload}\n\n").expect("writing to a string succeeds");
         body

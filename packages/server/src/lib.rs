@@ -39102,6 +39102,7 @@ mod tests {
     mod bedrock_prompt_cache;
     mod bedrock_thinking;
     mod cancellation;
+    mod chat_reasoning;
     mod judgement_quality;
     mod provider_retry;
     mod response_continuation;

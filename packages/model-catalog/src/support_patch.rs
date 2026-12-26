@@ -127,6 +127,7 @@ pub fn apply_support_patch(
                     capabilities: bcode_model_catalog_models::CatalogCapabilities::default(),
                     reasoning: None,
                     pricing: None,
+                    reasoning_replay: None,
                 });
             }
         } else {
