@@ -53,6 +53,8 @@
             markdownlint-cli
             pkg-config
             openssl
+            # Scripts and tests of the repository run `python3` and need its `tomllib`.
+            python3
             fish
             ripgrep
           ])

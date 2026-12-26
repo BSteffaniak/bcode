@@ -7,9 +7,26 @@ if [[ $# -ne 1 ]]; then
   echo 'usage: bash scripts/build-tui-web.sh NEW_OUTPUT_DIRECTORY' >&2
   exit 2
 fi
-# Check the named destination before canonicalizing: realpath otherwise follows
-# a dangling final symlink and accidentally publishes at its target.
-OUTPUT=$(realpath -ms "$1")
+# Print an absolute path without `.`, `..` or repeated slashes. It resolves no
+# symlink, or a dangling final one would publish at its target. This runs before
+# the Nix shell supplies GNU tools, so it must work with the bash 3.2 and BSD
+# userland of macOS, which have no `realpath -ms`.
+absolute_path() {
+  local rest=$1 result='' part
+  [[ $rest == /* ]] || rest=$PWD/$rest
+  while [[ -n $rest ]]; do
+    part=${rest%%/*}
+    if [[ $rest == */* ]]; then rest=${rest#*/}; else rest=''; fi
+    case $part in
+      '' | .) ;;
+      ..) result=${result%/*} ;;
+      *) result=$result/$part ;;
+    esac
+  done
+  printf '%s\n' "${result:-/}"
+}
+[[ -n $1 ]] || { echo 'output directory must not be empty' >&2; exit 2; }
+OUTPUT=$(absolute_path "$1")
 if [[ -e "$OUTPUT" || -L "$OUTPUT" ]]; then
   echo 'output directory must not exist (immutable artifacts)' >&2
   exit 2

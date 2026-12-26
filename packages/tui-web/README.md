@@ -21,7 +21,6 @@ the lockfile's exact wasm-bindgen CLI version. When the Bcode toolchain lacks
 WASM std, it enters the resolved BMUX flake. It does not change Cargo's target
 directory or use a sibling checkout. Generation occurs in a private sibling
 staging directory; publication refuses to replace an existing output.
-The flake does not provide Python: `python3` 3.11 or newer must be on `PATH`.
 
 Manifest schema 2 identifies the bytes of six assets using SHA-256 and lengths,
 and records the remote BMUX source, wasm-bindgen version and CLI executable hash.

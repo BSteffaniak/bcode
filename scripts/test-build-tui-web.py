@@ -113,6 +113,38 @@ print(os.environ['FIXTURE_LLVM'])
         self.assertEqual(env["CC_wasm32_unknown_unknown"], str(self.clang / "bin/clang"))
         self.assertEqual(env["AR_wasm32_unknown_unknown"], str(self.llvm / "bin/llvm-ar"))
 
+    def outer_output(self, argument):
+        """The output that the shell outside Nix hands to the one inside, without GNU tools."""
+        self.executable(self.bin / "nix", "#!/bin/sh\nfor last; do :; done\nprintf 'output=%s\\n' \"$last\"\n")
+        for name in ("realpath", "readlink"):
+            self.executable(self.bin / name, "#!/bin/sh\necho 'not on macOS' >&2\nexit 64\n")
+        env = {key: value for key, value in self.env.items() if key != "BCODE_TUI_WEB_IN_NIX"}
+        return subprocess.run(["bash", str(self.root / "scripts/build-tui-web.sh"), argument], env=env, capture_output=True, text=True)
+
+    def test_output_is_made_absolute_without_gnu_tools(self):
+        root = os.path.realpath(self.root)
+        for argument, expected in (
+            ("new", f"{root}/new"),
+            ("./a//b/../new dir/", f"{root}/a/new dir"),
+            ("../new", f"{os.path.dirname(root)}/new"),
+            (f"{root}/x/./*", f"{root}/x/*"),
+            ("/../missing-output/x", "/missing-output/x"),
+        ):
+            with self.subTest(argument):
+                result = self.outer_output(argument)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"output={expected}\n")
+
+    def test_existing_output_is_refused(self):
+        (self.root / "existing").mkdir()
+        (self.root / "dangling").symlink_to(self.root / "nowhere")
+        for argument in ("existing", "existing/", "dangling", "dangling/", "/", "."):
+            with self.subTest(argument):
+                result = self.outer_output(argument)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("must not exist", result.stderr)
+        self.assertEqual(self.outer_output("").returncode, 2)
+
     def test_missing_header_package(self):
         self.metadata["packages"].remove(self.package)
         self.assert_rejected("exactly one")
