@@ -18,9 +18,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::{RecursiveMode, Watcher};
 
@@ -68,8 +68,13 @@ pub enum SourceEvent {
     Changed(Vec<PathBuf>),
     /// Events were lost under this path (everywhere when `None`); check it all again.
     Rescan(Option<PathBuf>),
-    /// Watching is incomplete (for example a system watch limit was reached).
+    /// Watching is incomplete (for example a system watch limit was reached), until
+    /// [`ChangeSource::restore`] succeeds.
     Degraded(String),
+    /// The watch of this location is gone (the location was removed or moved away, say) or
+    /// misses some of it, until [`ChangeSource::restore`] succeeds. Common when a worktree is
+    /// removed, and no failure unless the location is still wanted.
+    Lost(PathBuf),
     /// Whether native events are being delivered changed.
     Health(WatchHealth),
 }
@@ -129,6 +134,9 @@ impl From<notify::Error> for SourceError {
 }
 
 /// Reports changes under watched locations.
+///
+/// A source remembers what it was asked to watch and cannot, and says so: with an error, or
+/// with [`SourceEvent::Degraded`] or [`SourceEvent::Lost`] when that happens later. [`Self::restore`] tries again.
 pub trait ChangeSource: Send {
     /// Short name for diagnostics.
     fn name(&self) -> &'static str;
@@ -136,11 +144,22 @@ pub trait ChangeSource: Send {
     /// Start watching `target`.
     ///
     /// # Errors
-    /// * [`SourceError`] when the location cannot be watched at all.
+    /// * [`SourceError`] when the location cannot be watched. It is missing until
+    ///   [`Self::restore`] succeeds or it is unwatched.
     fn watch(&mut self, target: &WatchTarget) -> Result<(), SourceError>;
 
     /// Stop watching a location given to [`Self::watch`].
-    fn unwatch(&mut self, path: &Path);
+    ///
+    /// # Errors
+    /// * [`SourceError`] when another location was watched through this one's watch and cannot
+    ///   get its own. The other one is missing then, as in [`Self::watch`].
+    fn unwatch(&mut self, path: &Path) -> Result<(), SourceError>;
+
+    /// Start the watches that are missing, if any. What changed while they were went unseen.
+    ///
+    /// # Errors
+    /// * [`SourceError`] when something still cannot be watched.
+    fn restore(&mut self) -> Result<(), SourceError>;
 
     /// Watch what git follows in the watched worktree at `root` even where it is ignored.
     /// Replaces what was given before. Directories watched anew are reported as changed, since what happened in them
@@ -244,6 +263,10 @@ fn forward(result: notify::Result<notify::Event>, sink: &EventSink, counters: &C
     }
 }
 
+/// Whether a native recursive watch is one watch per directory underneath (inotify): when
+/// events are lost, so are the directories they told of.
+const RECURSIVE_BY_DIRECTORY: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 /// Longest wait for the operating system to take back a native watcher.
 const RELEASE_WAIT: Duration = Duration::from_secs(1);
 
@@ -252,6 +275,18 @@ struct Native {
     watcher: notify::RecommendedWatcher,
     /// Disconnected once the watcher's event handler is gone, the last thing it lets go.
     released: mpsc::Receiver<()>,
+    /// The watcher reported an error: it may miss changes from then on.
+    failing: Arc<AtomicBool>,
+}
+
+/// How a [`RecursiveSource`] watches one location.
+enum Watch {
+    /// With a native watcher of its own.
+    Own(Native),
+    /// Through the watcher of a location containing it.
+    Covered,
+    /// Not at all: its watcher could not start.
+    Missing,
 }
 
 impl Native {
@@ -277,7 +312,7 @@ pub struct RecursiveSource {
     sink: EventSink,
     /// Locations asked for, each with its own native watcher unless another location's
     /// covered it when it was asked for.
-    targets: BTreeMap<PathBuf, Option<Native>>,
+    targets: BTreeMap<PathBuf, Watch>,
     counters: Arc<Counters>,
 }
 
@@ -295,9 +330,42 @@ impl RecursiveSource {
     }
 
     fn covered(&self, path: &Path) -> bool {
-        self.targets.iter().any(|(target, watcher)| {
-            watcher.is_some() && target != path && path.starts_with(target)
+        self.targets.iter().any(|(target, watch)| {
+            matches!(watch, Watch::Own(_)) && target != path && path.starts_with(target)
         })
+    }
+
+    /// Watch `path`, or remember that it is missing.
+    fn start(&mut self, path: &Path) -> Result<(), SourceError> {
+        let (watch, result) = if self.covered(path) {
+            (Watch::Covered, Ok(()))
+        } else {
+            match self.native(path) {
+                Ok(native) => (Watch::Own(native), Ok(())),
+                Err(error) => (Watch::Missing, Err(error)),
+            }
+        };
+        self.targets.insert(path.to_owned(), watch);
+        result
+    }
+
+    /// [`Self::start`] each of `paths`; the first failure.
+    fn start_all(&mut self, paths: &[PathBuf]) -> Result<(), SourceError> {
+        let mut result = Ok(());
+        for path in paths {
+            let started = self.start(path);
+            result = result.and(started);
+        }
+        result
+    }
+
+    /// Locations watched as `wanted` says.
+    fn targets_where(&self, wanted: impl Fn(&Path, &Watch) -> bool) -> Vec<PathBuf> {
+        self.targets
+            .iter()
+            .filter(|(target, watch)| wanted(target, watch))
+            .map(|(target, _)| target.clone())
+            .collect()
     }
 
     /// A native watcher of `path` and everything beneath it.
@@ -305,12 +373,30 @@ impl RecursiveSource {
         let sink = self.sink.clone();
         let counting = self.counters.clone();
         let (held, released) = mpsc::channel::<()>();
-        let mut watcher = notify::recommended_watcher(move |result| {
-            let _held = &held;
-            forward(result, &sink, &counting);
-        })?;
+        let failing = Arc::new(AtomicBool::new(false));
+        let failed = failing.clone();
+        let root = path.to_owned();
+        let mut watcher =
+            notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+                let _held = &held;
+                let lost = result.as_ref().is_ok_and(|event| {
+                    (RECURSIVE_BY_DIRECTORY && event.need_rescan())
+                        || (names_departed(event.kind) && event.paths.contains(&root))
+                });
+                if lost || result.is_err() {
+                    failed.store(true, Ordering::Release);
+                }
+                forward(result, &sink, &counting);
+                if lost {
+                    sink(SourceEvent::Lost(root.clone()));
+                }
+            })?;
         watcher.watch(path, RecursiveMode::Recursive)?;
-        Ok(Native { watcher, released })
+        Ok(Native {
+            watcher,
+            released,
+            failing,
+        })
     }
 }
 
@@ -324,38 +410,42 @@ impl ChangeSource for RecursiveSource {
     }
 
     fn watch(&mut self, target: &WatchTarget) -> Result<(), SourceError> {
-        if self.targets.contains_key(&target.path) {
-            return Ok(());
+        match self.targets.get(&target.path) {
+            Some(Watch::Own(_) | Watch::Covered) => Ok(()),
+            Some(Watch::Missing) | None => self.start(&target.path),
         }
-        let watcher = if self.covered(&target.path) {
-            None
-        } else {
-            Some(self.native(&target.path)?)
-        };
-        self.targets.insert(target.path.clone(), watcher);
-        Ok(())
     }
 
-    fn unwatch(&mut self, path: &Path) {
-        let Some(Some(removed)) = self.targets.remove(path) else {
-            return;
+    fn unwatch(&mut self, path: &Path) -> Result<(), SourceError> {
+        let removed = match self.targets.remove(path) {
+            None | Some(Watch::Covered) => return Ok(()),
+            Some(Watch::Own(removed)) => Some(removed),
+            Some(Watch::Missing) => None,
         };
         // Trees it covered need their own watch now, started before its watch stops so none
         // of their changes falls between.
-        let uncovered: Vec<PathBuf> = self
-            .targets
-            .iter()
-            .filter(|(target, watcher)| watcher.is_none() && target.starts_with(path))
-            .map(|(target, _)| target.clone())
-            .collect();
-        for target in uncovered {
-            if !self.covered(&target)
-                && let Ok(watcher) = self.native(&target)
-            {
-                self.targets.insert(target, Some(watcher));
+        let uncovered = self.targets_where(|target, watch| {
+            matches!(watch, Watch::Covered) && target.starts_with(path)
+        });
+        let result = self.start_all(&uncovered);
+        if let Some(removed) = removed {
+            removed.release();
+        }
+        result
+    }
+
+    fn restore(&mut self) -> Result<(), SourceError> {
+        let missing = self.targets_where(|_, watch| match watch {
+            Watch::Own(native) => native.failing.load(Ordering::Acquire),
+            Watch::Covered => false,
+            Watch::Missing => true,
+        });
+        for path in &missing {
+            if let Some(Watch::Own(failing)) = self.targets.insert(path.clone(), Watch::Missing) {
+                failing.release();
             }
         }
-        removed.release();
+        self.start_all(&missing)
     }
 }
 
@@ -397,6 +487,20 @@ fn wants_nested_git_dir(base: &Path, relative: &Path) -> bool {
     })
 }
 
+/// Whether watching failed because the directory may not be read.
+fn is_denied(error: &notify::Error) -> bool {
+    matches!(&error.kind, notify::ErrorKind::Io(error)
+        if error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Whether `result` says that events were lost without saying where.
+fn lost_everywhere(result: &notify::Result<notify::Event>) -> bool {
+    match result {
+        Ok(event) => event.need_rescan() && event.paths.is_empty(),
+        Err(error) => error.paths.is_empty(),
+    }
+}
+
 /// Whether an event of `kind` names something that was removed or moved away.
 const fn names_departed(kind: notify::EventKind) -> bool {
     use notify::event::{ModifyKind, RenameMode};
@@ -411,6 +515,7 @@ enum Command {
     Watch(WatchTarget, mpsc::Sender<Result<(), SourceError>>),
     Unwatch(PathBuf),
     Track(PathBuf, Tracked),
+    Restore(mpsc::Sender<Result<(), SourceError>>),
     Native(notify::Result<notify::Event>),
     Stop,
 }
@@ -475,13 +580,27 @@ impl PrunedSource {
                     targets: Vec::new(),
                     tracked: BTreeMap::new(),
                     watched: BTreeSet::new(),
-                    degraded: false,
+                    missing: None,
+                    restoring: false,
                     counters: counting,
                 }
                 .run(&receiver);
             })
             .map_err(|error| SourceError(error.to_string()))?;
         Ok(Self { commands, counters })
+    }
+}
+
+impl PrunedSource {
+    /// Have the worker thread carry out a command and wait for its answer.
+    fn ask(
+        &self,
+        command: impl FnOnce(mpsc::Sender<Result<(), SourceError>>) -> Command,
+    ) -> Result<(), SourceError> {
+        let stopped = || SourceError("the watcher stopped".into());
+        let (reply, answer) = mpsc::channel();
+        self.commands.send(command(reply)).map_err(|_| stopped())?;
+        answer.recv().map_err(|_| stopped())?
     }
 }
 
@@ -502,17 +621,18 @@ impl ChangeSource for PrunedSource {
     }
 
     fn watch(&mut self, target: &WatchTarget) -> Result<(), SourceError> {
-        let (reply, answer) = mpsc::channel();
-        self.commands
-            .send(Command::Watch(target.clone(), reply))
-            .map_err(|_| SourceError("the watcher stopped".into()))?;
-        answer
-            .recv()
-            .map_err(|_| SourceError("the watcher stopped".into()))?
+        self.ask(|reply| Command::Watch(target.clone(), reply))
     }
 
-    fn unwatch(&mut self, path: &Path) {
-        let _ = self.commands.send(Command::Unwatch(path.to_owned()));
+    fn unwatch(&mut self, path: &Path) -> Result<(), SourceError> {
+        // No other target loses a watch by it: `Pruner::unwatch` keeps those still wanted.
+        self.commands
+            .send(Command::Unwatch(path.to_owned()))
+            .map_err(|_| SourceError("the watcher stopped".into()))
+    }
+
+    fn restore(&mut self) -> Result<(), SourceError> {
+        self.ask(Command::Restore)
     }
 
     fn track(&mut self, root: &Path, tracked: &Tracked) {
@@ -526,6 +646,9 @@ impl ChangeSource for PrunedSource {
     }
 }
 
+/// Longest time queued events are passed on before the watches they may be about start anew.
+const DRAIN: Duration = Duration::from_secs(1);
+
 struct Pruner {
     watcher: AnyWatcher,
     sink: EventSink,
@@ -533,13 +656,17 @@ struct Pruner {
     /// What [`ChangeSource::track`] was last given, by target.
     tracked: BTreeMap<PathBuf, Tracked>,
     watched: BTreeSet<PathBuf>,
-    degraded: bool,
+    /// Why not every directory wanted is watched, when that is so.
+    missing: Option<String>,
+    /// Missing watches are being tried again: whoever asked is told, nobody else.
+    restoring: bool,
     counters: Arc<Counters>,
 }
 
 impl Pruner {
     fn run(mut self, commands: &mpsc::Receiver<Command>) {
-        while let Ok(command) = commands.recv() {
+        let mut next = None;
+        while let Some(command) = next.take().or_else(|| commands.recv().ok()) {
             match command {
                 Command::Stop => return,
                 Command::Watch(target, reply) => {
@@ -548,9 +675,55 @@ impl Pruner {
                 }
                 Command::Unwatch(path) => self.unwatch(&path),
                 Command::Track(root, tracked) => self.track(&root, &tracked),
+                Command::Restore(reply) => {
+                    let result = self.restore();
+                    let _ = reply.send(result);
+                }
+                Command::Native(result) if lost_everywhere(&result) => {
+                    next = self.overflowed(result, commands);
+                }
                 Command::Native(result) => self.native(result),
             }
         }
+    }
+
+    /// Events everywhere were lost, as `first` says. Every watch starts anew, once for all
+    /// such reports queued by now, since each time takes a walk through every directory.
+    /// Returns the command that ended the queue of events, if one did.
+    fn overflowed(
+        &mut self,
+        first: notify::Result<notify::Event>,
+        commands: &mpsc::Receiver<Command>,
+    ) -> Option<Command> {
+        let mut losses = vec![first];
+        let mut next = None;
+        let deadline = Instant::now() + DRAIN;
+        while Instant::now() < deadline {
+            match commands.try_recv() {
+                Ok(Command::Native(result)) => {
+                    if result.as_ref().map_or(true, notify::Event::need_rescan) {
+                        losses.push(result);
+                    } else {
+                        // What it means for watches shows when they start.
+                        forward(result, &self.sink, &self.counters);
+                    }
+                }
+                Ok(command) => {
+                    next = Some(command);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(error) = losses.iter().find_map(|loss| loss.as_ref().err()) {
+            self.missing.get_or_insert_with(|| error.to_string());
+        }
+        // Watched first, so what changes after the rescan is seen.
+        self.watch_again(None);
+        for loss in losses {
+            forward(loss, &self.sink, &self.counters);
+        }
+        next
     }
 
     fn watch(&mut self, target: WatchTarget) -> Result<(), SourceError> {
@@ -567,11 +740,38 @@ impl Pruner {
             WatchKind::GitDir => None,
         };
         self.targets.push((target, filter));
-        if let Err(error) = self.add_tree(self.targets.len() - 1, &path) {
-            self.unwatch(&path);
-            return Err(error.into());
+        self.add_tree(self.targets.len() - 1, &path)
+            .map_err(|error| {
+                // Kept as a target, for `restore` to try again.
+                self.missing.get_or_insert_with(|| error.to_string());
+                error.into()
+            })
+    }
+
+    /// Watch every directory wanted that is not watched yet.
+    fn restore(&mut self) -> Result<(), SourceError> {
+        let complete = self
+            .targets
+            .iter()
+            .all(|(target, _)| self.watched.contains(&target.path));
+        if self.missing.take().is_none() && complete {
+            return Ok(());
         }
-        Ok(())
+        self.restoring = true;
+        // Starts a stream again that did not start with its latest paths.
+        if let Err(error) = self.watcher.paths_mut().commit() {
+            self.degrade(&error);
+        }
+        for index in 0..self.targets.len() {
+            let path = self.targets[index].0.path.clone();
+            if let Err(error) = self.add_tree(index, &path) {
+                self.degrade(&error);
+            }
+        }
+        self.restoring = false;
+        self.missing
+            .clone()
+            .map_or(Ok(()), |reason| Err(SourceError(reason)))
     }
 
     fn unwatch(&mut self, path: &Path) {
@@ -685,13 +885,14 @@ impl Pruner {
         }
     }
 
-    /// Report once that watching is incomplete.
+    /// Report that watching is incomplete, once until it is restored.
     fn degrade(&mut self, error: &notify::Error) {
-        if !self.degraded {
-            self.degraded = true;
-            (self.sink)(SourceEvent::Degraded(format!(
-                "not every directory can be watched: {error}"
-            )));
+        if self.missing.is_none() {
+            let reason = format!("not every directory can be watched: {error}");
+            self.missing = Some(reason.clone());
+            if !self.restoring {
+                (self.sink)(SourceEvent::Degraded(reason));
+            }
         }
     }
 
@@ -743,8 +944,9 @@ impl Pruner {
     /// fresh repository take seconds whenever the machine was busy.
     ///
     /// # Errors
-    /// * When `directory` itself cannot be watched (nothing beneath it is then watched), or
-    ///   the watcher cannot start again with the new paths.
+    /// * When `directory` itself cannot be watched (nothing beneath it is then watched) or
+    ///   the watcher cannot start again with the new paths. A directory that is no target may
+    ///   be gone or unreadable: that is no error.
     fn add_tree(&mut self, index: usize, directory: &Path) -> Result<(), notify::Error> {
         self.counters.walks.fetch_add(1, Ordering::Relaxed);
         let mut unwatched = Vec::new();
@@ -772,10 +974,18 @@ impl Pruner {
         let mut failed = None;
         let mut root = Ok(());
         for current in unwatched {
+            let is_target = self
+                .targets
+                .iter()
+                .any(|(target, _)| target.path == current);
             match paths.add(&current, RecursiveMode::NonRecursive) {
                 Ok(()) => {
                     self.watched.insert(current);
                 }
+                // A directory gone again needs no watch. One that may not be read has nothing
+                // git could tell of either, and trying again would not change that; allowing
+                // it is a change seen from above.
+                Err(error) if !is_target && (is_denied(&error) || !current.is_dir()) => {}
                 Err(error) if current == directory => {
                     root = Err(error);
                     break;
@@ -800,8 +1010,18 @@ impl Pruner {
         // or git's own reads) read them again.
         let (paths, left) = match &result {
             Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => return,
+            Ok(event) if event.need_rescan() => {
+                // Watched first, so what changes after the rescan is seen.
+                self.watch_again(event.paths.first().map(PathBuf::as_path));
+                forward(result, &self.sink, &self.counters);
+                return;
+            }
             Ok(event) => (event.paths.clone(), names_departed(event.kind)),
-            Err(_) => (Vec::new(), false),
+            Err(error) => {
+                self.missing.get_or_insert_with(|| error.to_string());
+                self.watch_again(error.paths.first().map(PathBuf::as_path));
+                (Vec::new(), false)
+            }
         };
         forward(result, &self.sink, &self.counters);
         for path in paths {
@@ -820,17 +1040,83 @@ impl Pruner {
         }
     }
 
+    /// Events under `path` (everywhere when `None`) were lost, and directories may have come,
+    /// gone or been replaced without a word: start every watch there anew.
+    fn watch_again(&mut self, path: Option<&Path>) {
+        self.forget(path);
+        for (target, filter) in &mut self.targets {
+            if let Some(filter) = filter
+                && path.is_none_or(|path| {
+                    path.starts_with(&target.path) || target.path.starts_with(path)
+                })
+            {
+                filter.reset();
+            }
+        }
+        if let Some(path) = path
+            && path.is_dir()
+            && let Some(index) = self.target_of(path)
+            && self.targets[index].0.path != path
+            && self.wants(index, path)
+            && let Err(error) = self.add_tree(index, path)
+        {
+            self.degrade(&error);
+        }
+        for target in self.targets_at(path) {
+            self.watch_target_again(&target);
+        }
+    }
+
     /// `path` is gone: forget the watches of the directories that were there, if any.
     fn departed(&mut self, path: &Path) {
-        if self.watched.contains(path) {
-            let gone: Vec<PathBuf> = self
-                .watched
-                .iter()
-                .filter(|watched| watched.starts_with(path))
-                .cloned()
-                .collect();
-            self.remove_watches(&gone);
+        if !self.watched.contains(path) {
+            return;
         }
+        self.forget(Some(path));
+        for target in self.targets_at(Some(path)) {
+            // Another may have taken its place already.
+            if self.watch_target_again(&target) {
+                (self.sink)(SourceEvent::Rescan(Some(target)));
+            }
+        }
+    }
+
+    /// Stop watching everything at and beneath `path` (everywhere when `None`).
+    fn forget(&mut self, path: Option<&Path>) {
+        let gone: Vec<PathBuf> = self
+            .watched
+            .iter()
+            .filter(|watched| path.is_none_or(|path| watched.starts_with(path)))
+            .cloned()
+            .collect();
+        self.remove_watches(&gone);
+    }
+
+    /// The targets at and beneath `path` (all when `None`).
+    fn targets_at(&self, path: Option<&Path>) -> Vec<PathBuf> {
+        self.targets
+            .iter()
+            .map(|(target, _)| &target.path)
+            .filter(|target| path.is_none_or(|path| target.starts_with(path)))
+            .cloned()
+            .collect()
+    }
+
+    /// Watch the target at `path` after its watches ended; when that fails, it is reported as
+    /// lost. Whether it is watched.
+    fn watch_target_again(&mut self, path: &Path) -> bool {
+        let Some(index) = self
+            .targets
+            .iter()
+            .position(|(target, _)| target.path == path)
+        else {
+            return false;
+        };
+        let started = self.add_tree(index, path).is_ok();
+        if !started {
+            (self.sink)(SourceEvent::Lost(path.to_owned()));
+        }
+        started
     }
 
     /// A directory was created or moved in: watch it, then report it again so files made
@@ -880,6 +1166,10 @@ mod tests {
         /// Times its native stream would have restarted.
         count: usize,
         watched: BTreeSet<PathBuf>,
+        /// Every watch started, in order.
+        started: Vec<PathBuf>,
+        /// Refused, as when the system's watch limit is reached.
+        refused: BTreeSet<PathBuf>,
     }
 
     /// A watcher that, like notify's `FSEvents` backend, restarts its native stream on every
@@ -890,7 +1180,13 @@ mod tests {
 
     impl notify::PathsMut for RestartingPaths<'_> {
         fn add(&mut self, path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
-            self.0.0.lock().unwrap().watched.insert(path.to_owned());
+            let mut restarts = self.0.0.lock().unwrap();
+            if restarts.refused.contains(path) {
+                return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
+            }
+            restarts.watched.insert(path.to_owned());
+            restarts.started.push(path.to_owned());
+            drop(restarts);
             Ok(())
         }
 
@@ -968,7 +1264,7 @@ mod tests {
             assert_eq!(restarts.count, 1);
         }
 
-        source.unwatch(&root);
+        source.unwatch(&root).unwrap();
         // Commands run in order, so the reply to this watch means the unwatch is done.
         let other = tempfile::tempdir().unwrap();
         source
@@ -980,5 +1276,163 @@ mod tests {
         let restarts = restarts.lock().unwrap();
         assert_eq!(restarts.watched.len(), 1);
         assert_eq!(restarts.count, 3);
+    }
+
+    /// Directories refused a watch are reported once, and watched when tried again later.
+    #[test]
+    fn refused_directories_are_watched_once_that_works() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let (inner, late) = (root.join("refs/inner"), root.join("refs/late"));
+        std::fs::create_dir_all(&inner).unwrap();
+        let restarts = Arc::new(Mutex::new(Restarts::default()));
+        restarts.lock().unwrap().refused.insert(inner.clone());
+        let shared = restarts.clone();
+        let (sender, events) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |event| {
+            let _ = sender.send(event);
+        });
+        let mut source =
+            PrunedSource::start(
+                sink,
+                move |_| Ok(Box::new(Restarting(shared)) as AnyWatcher),
+            )
+            .unwrap();
+        let target = |path: &Path| WatchTarget {
+            path: path.to_owned(),
+            kind: WatchKind::GitDir,
+        };
+
+        source.watch(&target(&root)).unwrap();
+        assert!(matches!(events.try_recv(), Ok(SourceEvent::Degraded(_))));
+        assert!(source.restore().is_err());
+        assert!(source.restore().is_err());
+        assert!(events.try_recv().is_err(), "reported again");
+
+        // Another one made while something was missing is found by the same walk.
+        std::fs::create_dir(&late).unwrap();
+        restarts.lock().unwrap().refused.clear();
+        source.restore().unwrap();
+        let watched = restarts.lock().unwrap().watched.clone();
+        assert!(watched.contains(&inner) && watched.contains(&late));
+
+        // A target refused altogether is remembered too.
+        let other = tempfile::tempdir().unwrap();
+        let other = std::fs::canonicalize(other.path()).unwrap();
+        restarts.lock().unwrap().refused.insert(other.clone());
+        assert!(source.watch(&target(&other)).is_err());
+        assert!(source.restore().is_err());
+        restarts.lock().unwrap().refused.clear();
+        source.restore().unwrap();
+        assert!(restarts.lock().unwrap().watched.contains(&other));
+    }
+
+    /// A burst of overflows takes one walk through the directories, not one each, and commands
+    /// queued behind it are still carried out.
+    #[test]
+    fn queued_losses_start_watches_anew_once() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let other = std::fs::canonicalize(other.path()).unwrap();
+        let restarts = Arc::new(Mutex::new(Restarts::default()));
+        let shared = restarts.clone();
+        let (sender, events) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |event| {
+            let _ = sender.send(event);
+        });
+        let (hand_over, handlers) = mpsc::channel();
+        let mut source = PrunedSource::start(sink, move |handler| {
+            let _ = hand_over.send(handler);
+            Ok(Box::new(Restarting(shared)) as AnyWatcher)
+        })
+        .unwrap();
+        let mut native = handlers.recv().unwrap();
+        let target = |path: &Path| WatchTarget {
+            path: path.to_owned(),
+            kind: WatchKind::GitDir,
+        };
+        source.watch(&target(&root)).unwrap();
+
+        // The first may be under way already; the others queue up while it cannot go on.
+        let mut held = restarts.lock().unwrap();
+        held.started.clear();
+        let changed = root.join("changed");
+        for _ in 0..20 {
+            let event = notify::Event::new(notify::EventKind::Other);
+            native(Ok(event.set_flag(notify::event::Flag::Rescan)));
+            let event = notify::Event::new(notify::EventKind::Any);
+            native(Ok(event.add_path(changed.clone())));
+        }
+        drop(held);
+        source.watch(&target(&other)).unwrap();
+
+        let restarts = restarts.lock().unwrap();
+        let walks = restarts.started.iter().filter(|path| **path == root);
+        assert!((1..=2).contains(&walks.count()), "{:?}", restarts.started);
+        assert_eq!(restarts.watched, BTreeSet::from([root, other]));
+        drop(restarts);
+        let events: Vec<_> = events.try_iter().collect();
+        let count = |wanted: &SourceEvent| events.iter().filter(|event| *event == wanted).count();
+        assert_eq!(count(&SourceEvent::Rescan(None)), 20);
+        assert_eq!(count(&SourceEvent::Changed(vec![changed])), 20);
+    }
+
+    /// When the system lost events, directories came, went and were replaced without a word.
+    /// All are watched as they are now before the loss is passed on.
+    #[test]
+    fn lost_events_start_every_watch_anew() {
+        for error in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(root.path()).unwrap();
+            let [created, replaced, removed] =
+                ["created", "replaced", "removed"].map(|name| root.join("refs").join(name));
+            std::fs::create_dir_all(&replaced).unwrap();
+            std::fs::create_dir_all(&removed).unwrap();
+            let restarts = Arc::new(Mutex::new(Restarts::default()));
+            let shared = restarts.clone();
+            let (sender, events) = mpsc::channel();
+            // With each event, what was watched when it came.
+            let at_event = restarts.clone();
+            let sink: EventSink = Arc::new(move |event| {
+                let watched = at_event.lock().unwrap().watched.clone();
+                let _ = sender.send((event, watched));
+            });
+            let (hand_over, handlers) = mpsc::channel();
+            let mut source = PrunedSource::start(sink, move |handler| {
+                let _ = hand_over.send(handler);
+                Ok(Box::new(Restarting(shared)) as AnyWatcher)
+            })
+            .unwrap();
+            let mut native = handlers.recv().unwrap();
+            source
+                .watch(&WatchTarget {
+                    path: root.clone(),
+                    kind: WatchKind::GitDir,
+                })
+                .unwrap();
+
+            std::fs::create_dir(&created).unwrap();
+            std::fs::remove_dir(&replaced).unwrap();
+            std::fs::create_dir(&replaced).unwrap();
+            std::fs::remove_dir(&removed).unwrap();
+            restarts.lock().unwrap().started.clear();
+            native(if error {
+                Err(notify::Error::generic("lost"))
+            } else {
+                let event = notify::Event::new(notify::EventKind::Other);
+                Ok(event.set_flag(notify::event::Flag::Rescan))
+            });
+            let watched = loop {
+                let (event, watched) = events.recv_timeout(Duration::from_secs(10)).unwrap();
+                if event == SourceEvent::Rescan(None) {
+                    break watched;
+                }
+            };
+            let expected = [root.clone(), root.join("refs"), created, replaced.clone()];
+            assert_eq!(watched, BTreeSet::from(expected));
+            // The new directory at a known path got a watch of its own.
+            assert!(restarts.lock().unwrap().started.contains(&replaced));
+        }
     }
 }

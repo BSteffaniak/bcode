@@ -71,6 +71,12 @@ return. While polling, a fresh native watcher is tried every 10 seconds. Once on
 (for example after `sudo killall fseventsd`), watching goes native again. Each switch is followed
 by a full scan, since changes made during the switch may have been missed.
 
+A watch that cannot start, or is lost (at a system limit, or because its worktree was moved away),
+is reported and tried again after a second, then at growing intervals of up to a minute. Until it
+is back the UI also scans every `refresh.poll_seconds`, as it does without watching; then
+everything is scanned once, since changes may have been missed. A directory that may not be read
+is no lost watch: git cannot look into it either.
+
 The repository's other worktrees are watched the same way when branch flashes or branch line
 counts need them (at most 16).
 
@@ -404,7 +410,7 @@ watch = true                    # filesystem watching; falls back to polling
 daemon = true                   # share watching and git work through the bcode-git daemon
 watcher = "auto"                # auto | recursive | pruned (see Live updates)
 scanner = "plain"               # plain | fsmonitor: how full scans run
-poll_seconds = 10               # only while watching is off or unavailable
+poll_seconds = 10               # only while watching is off, unavailable or incomplete
 auto_fetch_seconds = 0          # 0 disables background fetch
 
 [confirm]

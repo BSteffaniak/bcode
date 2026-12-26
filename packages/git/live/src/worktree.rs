@@ -212,6 +212,8 @@ impl WorktreeState {
     }
 
     fn scan(&mut self, scanner: &mut dyn StatusScanner) -> Result<(), GitError> {
+        // Changed rules may be among what made this scan necessary.
+        self.ignore_rules_changed();
         let repo = &self.repo;
         let modes = self.modes;
         // Readings that tell what changed later are taken before the status they stand for,
@@ -219,7 +221,6 @@ impl WorktreeState {
         // Each step's independent queries run at once. Whether another command replaced the
         // index meanwhile is checked afterwards: the status may then show either index, and
         // only knowing that keeps a later index matching the earlier reading from hiding it.
-        self.tracking_changed = true;
         let stamp = self.index_stamp();
         let (index, head) = std::thread::scope(|scope| {
             let head = scope.spawn(|| repo.rev_parse("HEAD").ok());
@@ -265,7 +266,6 @@ impl WorktreeState {
         };
         self.loaded = true;
         self.index = index;
-        self.submodule_ignored.clear();
         self.find_submodules();
         self.index_unsettled.clear();
         // The status names the `HEAD` it measured against; another than the one read

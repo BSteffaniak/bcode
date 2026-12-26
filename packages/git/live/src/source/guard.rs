@@ -77,6 +77,8 @@ struct State {
     backend: Option<Backend>,
     /// Work done by backends no longer in use.
     retired: WatchCounters,
+    /// Native events stopped and polling could not start: nothing is watched.
+    stalled: bool,
 }
 
 enum Backend {
@@ -133,6 +135,7 @@ impl GuardedSource {
             targets: Vec::new(),
             backend: Some(Backend::Native(source, forwarding)),
             retired: WatchCounters::default(),
+            stalled: false,
         }));
         let stopper = Arc::new(Stopper::default());
         let supervisor = Supervisor {
@@ -197,20 +200,33 @@ impl ChangeSource for GuardedSource {
         {
             return Ok(());
         }
-        if let Some(backend) = state.backend.as_mut() {
-            backend.source_mut().watch(target)?;
-        }
+        // Also when watching it fails now: the backend tries again, and the next one watches
+        // every target from the start.
         state.targets.push(target.clone());
-        drop(state);
-        Ok(())
+        state
+            .backend
+            .as_mut()
+            .map_or(Ok(()), |backend| backend.source_mut().watch(target))
     }
 
-    fn unwatch(&mut self, path: &Path) {
+    fn unwatch(&mut self, path: &Path) -> Result<(), SourceError> {
         let mut state = lock(&self.state);
         state.targets.retain(|target| target.path != path);
-        if let Some(backend) = state.backend.as_mut() {
-            backend.source_mut().unwatch(path);
+        state
+            .backend
+            .as_mut()
+            .map_or(Ok(()), |backend| backend.source_mut().unwatch(path))
+    }
+
+    fn restore(&mut self) -> Result<(), SourceError> {
+        let mut state = lock(&self.state);
+        if state.stalled {
+            return Err(SourceError("no file events are delivered".into()));
         }
+        state
+            .backend
+            .as_mut()
+            .map_or(Ok(()), |backend| backend.source_mut().restore())
     }
 
     // Neither is kept for the next backend: the rescan after a switch has it asked for anew.
@@ -262,7 +278,9 @@ impl Supervisor {
                 self.try_native();
                 wait = self.timing.retry;
             } else {
-                if !self.alive() {
+                if self.alive() {
+                    lock(&self.state).stalled = false;
+                } else {
                     self.fall_back();
                 }
                 wait = self.timing.idle;
@@ -300,6 +318,7 @@ impl Supervisor {
         let mut polling = match PrunedSource::polling(self.sink.clone(), self.timing.poll) {
             Ok(polling) => polling,
             Err(error) => {
+                lock(&self.state).stalled = true;
                 (self.sink)(SourceEvent::Degraded(format!(
                     "{} is not delivering file events, and polling could not start: {error}",
                     self.native
@@ -317,6 +336,7 @@ impl Supervisor {
                     (self.sink)(SourceEvent::Degraded(error.to_string()));
                 }
             }
+            state.stalled = false;
             let old = state.backend.replace(Backend::Polling(polling));
             if let Some(old) = &old {
                 state.retired = add(state.retired, old.source().counters());
@@ -407,6 +427,7 @@ fn native_sink(
                 pulse.note(true);
                 return;
             }
+            SourceEvent::Lost(path) if path.starts_with(&probe_dir) => return,
             SourceEvent::Rescan(path) => {
                 pulse.note(false);
                 SourceEvent::Rescan(path)

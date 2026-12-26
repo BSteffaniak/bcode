@@ -122,6 +122,7 @@ mod unix {
     use std::io::BufReader;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -145,10 +146,11 @@ mod unix {
     /// client never stops updating.
     ///
     /// It then serves what [`Self::connect`] was asked for: a later [`Request::Counts`] is
-    /// forgotten. [`LiveSession::watching`] keeps giving the daemon's answer.
+    /// forgotten.
     pub struct DaemonSession {
         link: Arc<Mutex<Link>>,
-        watching: bool,
+        /// As the latest update said, whoever sent it.
+        watching: Arc<AtomicBool>,
         pid: u32,
     }
 
@@ -206,6 +208,14 @@ mod unix {
                 }
             };
             stream.set_read_timeout(None)?;
+            let watching = Arc::new(AtomicBool::new(watching));
+            let sink: UpdateSink = {
+                let watching = watching.clone();
+                Arc::new(move |update| {
+                    watching.store(update.watching, Ordering::Release);
+                    sink(update);
+                })
+            };
             let link = Arc::new(Mutex::new(Link::Daemon(writer)));
             let fallback = Fallback {
                 link: link.clone(),
@@ -259,7 +269,7 @@ mod unix {
         }
 
         fn watching(&self) -> bool {
-            self.watching
+            self.watching.load(Ordering::Acquire)
         }
     }
 

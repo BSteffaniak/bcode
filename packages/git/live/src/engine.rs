@@ -111,12 +111,16 @@ pub struct LiveUpdate {
     /// How changes are watched, when that changed (a new client is told unless native).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<WatchHealth>,
+    /// Whether every change is seen from now on, by native events or by polling them.
+    /// Otherwise something cannot be watched, and only requests are sure to find changes.
+    #[serde(default)]
+    pub watching: bool,
     /// Work done so far by the engine serving the client.
     pub stats: EngineStats,
 }
 
 impl LiveUpdate {
-    /// Whether nothing changed.
+    /// Whether nothing changed ([`Self::watching`] and the work done aside).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.primary.is_none()
@@ -556,6 +560,19 @@ impl Engine {
             }
             None => pending.full = true,
         }
+    }
+
+    /// Record that the watch of a location is lost: it may be a worktree that was removed.
+    pub const fn lost(pending: &mut Pending) {
+        pending.worktree_list = true;
+        pending.metadata = true;
+    }
+
+    /// Whether `path` is still to be watched, once [`Self::prepare`] has brought the kept
+    /// worktrees up to date.
+    #[must_use]
+    pub fn watches(&self, path: &Path) -> bool {
+        path == self.common_dir || self.worktrees.contains_key(path)
     }
 
     /// Bring the set of kept worktrees up to date before `pending` is applied, so their

@@ -44,7 +44,7 @@ fn repository() -> TempDir {
 
 /// A running session and everything it has reported.
 struct Live {
-    _session: LocalSession,
+    session: LocalSession,
     updates: mpsc::Receiver<LiveUpdate>,
     primary: Option<WorktreeSnapshot>,
     totals: BTreeMap<PathBuf, (Option<String>, LineStats)>,
@@ -71,7 +71,7 @@ impl Live {
             }),
         );
         let mut live = Self {
-            _session: session,
+            session,
             updates,
             primary: None,
             totals: BTreeMap::new(),
@@ -1122,4 +1122,205 @@ fn a_lasting_failure_of_git_is_retried_at_intervals() {
             live.take(update);
         }
     }
+}
+
+/// A worktree moved away while the worktree around it is let go cannot be watched, whether it
+/// was watched through the other's watch or by itself. Clients are told, and told again once
+/// it is watched.
+#[test]
+fn a_lost_watch_is_told_and_comes_back() {
+    for source in SOURCES {
+        lose_a_watch(source);
+    }
+}
+
+fn lose_a_watch(source: SourceKind) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = canonical(dir.path());
+    let main = root.join("main");
+    std::fs::rename(repository().keep(), &main).unwrap();
+    let nested = main.join("nested");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "nested",
+            nested.to_str().unwrap(),
+        ],
+    );
+    let config = counting();
+    let main_repo = Repository::discover(&main, CommandLog::default()).unwrap();
+    let nested_repo = Repository::discover(&nested, CommandLog::default()).unwrap();
+    let hub = bcode_git_live::Hub::start(&main_repo, config.scanner, Some(source));
+    let subscribe = |repo: &Repository| {
+        let (sender, updates) = mpsc::channel();
+        let id = hub.subscribe(
+            repo,
+            config,
+            std::sync::Arc::new(move |update| {
+                let _ = sender.send(update);
+            }),
+        );
+        (id, updates)
+    };
+    let until =
+        |updates: &mpsc::Receiver<LiveUpdate>, what: &str, done: &dyn Fn(&LiveUpdate) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let update = updates
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+                if done(&update) {
+                    return update;
+                }
+            }
+        };
+    let (main_id, main_updates) = subscribe(&main_repo);
+    until(&main_updates, "main's scan", &|update| {
+        update.primary.is_some()
+    });
+    let (_, updates) = subscribe(&nested_repo);
+    let first = until(&updates, "the nested scan", &|update| {
+        update.primary.is_some()
+    });
+    assert!(first.watching && hub.watching());
+
+    // Nothing can be watched where the nested worktree was when the outer watch goes.
+    let away = root.join("away");
+    std::fs::rename(&nested, &away).unwrap();
+    hub.unsubscribe(main_id);
+    let lost = until(&updates, "the loss", &|update| !update.watching);
+    if lost.errors.is_empty() {
+        until(&updates, "the reason", &|update| !update.errors.is_empty());
+    }
+    assert!(!hub.watching());
+
+    // Changed while nothing watched: found once the watch is back.
+    std::fs::write(away.join("a.txt"), "1\n2\n").unwrap();
+    std::fs::rename(&away, &nested).unwrap();
+    let edited = |update: &LiveUpdate, lines| {
+        update.watching
+            && update.primary.as_ref().is_some_and(|primary| {
+                matches!(&primary.counts, LineCounts::Total(total)
+                    if total.get("a.txt") == Some(&LineStats::text(lines, 0)))
+            })
+    };
+    until(&updates, "the watch and the edit", &|update| {
+        edited(update, 1)
+    });
+    assert!(hub.watching());
+    std::fs::write(nested.join("a.txt"), "1\n2\n3\n").unwrap();
+    until(&updates, "the next edit", &|update| edited(update, 2));
+}
+
+/// Another directory may take the place of a worktree's own before anybody can look: the same
+/// one moved away and back, or a worktree removed and added again.
+#[test]
+fn a_replaced_worktree_is_watched_again() {
+    for source in SOURCES {
+        let repo = repository();
+        let others = tempfile::tempdir().unwrap();
+        let linked = canonical(others.path()).join("linked");
+        let add = || {
+            let to = linked.to_str().unwrap();
+            git(repo.path(), &["worktree", "add", "--quiet", "--detach", to]);
+        };
+        add();
+        let repository = Repository::discover(&linked, CommandLog::default()).unwrap();
+        let hub = bcode_git_live::Hub::start(&repository, counting().scanner, Some(source));
+        let (sender, updates) = mpsc::channel();
+        hub.subscribe(
+            &repository,
+            counting(),
+            std::sync::Arc::new(move |update: LiveUpdate| {
+                let _ = sender.send(update);
+            }),
+        );
+        let wait_for = |what: &str, done: &dyn Fn(&LiveUpdate) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match updates.recv_timeout(left) {
+                    Ok(update) if done(&update) => return,
+                    Ok(_) => {}
+                    Err(_) => panic!("timed out waiting for {what} ({source:?})"),
+                }
+            }
+        };
+        let shows = |update: &LiveUpdate, name: &str| {
+            let entries = |primary: &WorktreeSnapshot| {
+                let mut entries = primary.status.entries.iter();
+                entries.any(|entry| entry.path == name)
+            };
+            update.primary.as_ref().is_some_and(entries)
+        };
+        wait_for("the first scan", &|update| update.primary.is_some());
+
+        let away = others.path().join("away");
+        std::fs::rename(&linked, &away).unwrap();
+        std::fs::rename(&away, &linked).unwrap();
+        std::fs::write(linked.join("moved.txt"), "").unwrap();
+        wait_for("the file after the move", &|update| {
+            shows(update, "moved.txt")
+        });
+        // Long enough for a watch that was lost to be back.
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(linked.join("later.txt"), "").unwrap();
+        wait_for("the file later on", &|update| shows(update, "later.txt"));
+
+        let to = linked.to_str().unwrap();
+        git(repo.path(), &["worktree", "remove", "--force", to]);
+        add();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(hub.watching(), "{source:?}");
+        std::fs::write(linked.join("again.txt"), "").unwrap();
+        wait_for("the file in the new worktree", &|update| {
+            shows(update, "again.txt")
+        });
+    }
+}
+
+/// Git cannot look into a directory that may not be read either. It is no lost watch, for
+/// which clients would scan everything again and again.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_is_no_lost_watch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = repository();
+    let closed = repo.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    let allow = |mode| {
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o000);
+    if std::fs::read_dir(&closed).is_ok() {
+        // Root may read everything.
+        return;
+    }
+    let mut live = Live::start(repo.path(), counting(), SourceKind::Pruned);
+    // One that comes later is no different.
+    let late = repo.path().join("late");
+    std::fs::create_dir(repo.path().join(".git/late")).unwrap();
+    std::fs::set_permissions(
+        repo.path().join(".git/late"),
+        std::fs::Permissions::from_mode(0o300),
+    )
+    .unwrap();
+    std::fs::rename(repo.path().join(".git/late"), &late).unwrap();
+    live.quiet(Duration::from_millis(1500));
+    assert!(bcode_git_live::LiveSession::watching(&live.session));
+    assert_eq!(live.stats.full_scans, 1);
+
+    // Once it may be read, it is watched.
+    allow(0o755);
+    live.quiet(Duration::from_millis(300));
+    std::fs::write(closed.join("seen.txt"), "").unwrap();
+    live.wait("the file inside", |live| {
+        live.entry("closed/seen.txt").is_some()
+    });
 }
