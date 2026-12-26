@@ -156,7 +156,8 @@ pub struct RouterConfig {
     /// Highest estimated cost allowed for one chat completion attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_estimated_cost: Option<f64>,
-    /// Highest cumulative estimated cost for a session; not applied to requests without one.
+    /// Highest cumulative estimated cost for the chat completions of a session; not applied to
+    /// requests without a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_session_estimated_cost: Option<f64>,
 }
@@ -603,8 +604,9 @@ pub struct LlmJudgeConfig {
     /// the profile, the account state or a local-only route keep the prompt from it. It need not
     /// be in the model group of the request.
     pub model: String,
-    /// Provider whose other models are tried first if the judge model fails. Also used to call
-    /// `model` when it is not a routeable model id.
+    /// Provider whose other models are tried first if the judge model gives no usable answer. They
+    /// are skipped if a request to this provider fails or times out. Also used to call `model`
+    /// when it is not a routeable model id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Replaces the built-in judge system prompt.
