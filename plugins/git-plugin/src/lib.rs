@@ -8,12 +8,14 @@
 
 #[cfg(feature = "git-ui")]
 mod cli;
+mod clone;
 #[cfg(feature = "tui")]
 mod git_tui;
 mod hook_disclosure;
 mod triggers;
 
 use bcode_forge_models::RepositoryRef;
+use bcode_model_provider_runtime::RetainedRuntime;
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::prompt_contribution;
 use bcode_tool::{
@@ -26,8 +28,10 @@ use bcode_workflow_models::contract::{
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 use thiserror::Error;
 
 const GIT_PLUGIN_ID: &str = "bcode.git";
@@ -41,6 +45,8 @@ const GIT_CLONE_RESULT_SCHEMA: &str = "bcode.git.clone_result";
 #[derive(Debug, Default)]
 pub struct GitPlugin {
     watchers: triggers::Watchers,
+    /// Runs clones, so that the host's executor never waits for them.
+    runtime: RetainedRuntime,
 }
 
 impl Plugin for GitPlugin {
@@ -48,6 +54,13 @@ impl Plugin for GitPlugin {
         d.provide::<dyn bcode_tool::contract::v2::Tool>()
             .provide::<dyn trigger::v1::WorkflowTrigger>()
             .provide::<dyn prompt_contribution::contract::v1::PromptContribution>();
+    }
+
+    async fn deactivate(&self, _cx: &mut author::Deactivation) -> author::Result<()> {
+        self.runtime
+            .release(Duration::from_secs(5))
+            .await
+            .map_err(|error| author::Error::failed(error.to_string()))
     }
 }
 
@@ -72,21 +85,19 @@ impl bcode_tool::contract::v2::Tool for GitPlugin {
         )
     }
 
-    fn invoke_tool(
+    async fn invoke_tool(
         &self,
         cx: &Call,
         request: ToolInvocationRequest,
         events: bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink<bcode_tool::ToolEvent>,
         _cancellation: bmux_plugin_sdk::ServiceCancellation,
-    ) -> impl Future<Output = author::Result<ToolInvocationResponse>> + Send {
-        std::future::ready(
-            tool_service::invocation_context(
-                cx,
-                GIT_PLUGIN_ID,
-                ServiceEventEmitter::from_tool_events(events),
-            )
-            .map(|context| invoke_tool(&context, &request)),
-        )
+    ) -> author::Result<ToolInvocationResponse> {
+        let context = tool_service::invocation_context(
+            cx,
+            GIT_PLUGIN_ID,
+            ServiceEventEmitter::from_tool_events(events),
+        )?;
+        Ok(invoke_tool(&self.runtime, &context, &request).await)
     }
 }
 
@@ -150,7 +161,8 @@ fn list_tools() -> ToolList {
     )
 }
 
-fn invoke_tool(
+async fn invoke_tool(
+    runtime: &RetainedRuntime,
     context: &NativeServiceContext,
     invocation: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
@@ -158,7 +170,7 @@ fn invoke_tool(
         return tool_error("git tool cancelled".to_string());
     }
     match invocation.name.as_str() {
-        "git.clone" | "github.clone" => invoke_clone(context, invocation),
+        "git.clone" | "github.clone" => invoke_clone(runtime, context, invocation).await,
         _ => ToolInvocationResponse {
             output: format!("unsupported Git tool: {}", invocation.name),
             is_error: true,
@@ -169,7 +181,8 @@ fn invoke_tool(
     }
 }
 
-fn invoke_clone(
+async fn invoke_clone(
+    runtime: &RetainedRuntime,
     context: &NativeServiceContext,
     invocation: &ToolInvocationRequest,
 ) -> ToolInvocationResponse {
@@ -194,7 +207,20 @@ fn invoke_clone(
         Ok(descriptor) => descriptor,
         Err(error) => return tool_error(format!("invalid Git preparation descriptor: {error}")),
     };
-    match clone_repository(&request, &descriptor) {
+    let runtime = match runtime.get() {
+        Ok(runtime) => runtime,
+        Err(error) => return tool_error(format!("Git runtime unavailable: {error}")),
+    };
+    let git = clone::Git::new(context.cancellation.clone());
+    // The clone ends by itself on cancellation, and cleans up.
+    let cloned = runtime
+        .execute(async move { clone_repository(git, &request, &descriptor).await })
+        .await;
+    let cloned = match cloned {
+        Ok(cloned) => cloned,
+        Err(error) => return tool_error(format!("Git runtime unavailable: {error}")),
+    };
+    match cloned {
         Ok(response) => json_tool_response_with_artifact(
             &response,
             &invocation.tool_call_id,
@@ -250,7 +276,13 @@ fn git_preparation_descriptor(
     let artifact_root = resolve_artifact_root(&artifact_root)?;
     let remote = parse_git_remote(&clone.url).map_err(|error| error.to_string())?;
     let relative_destination = clone.destination.as_ref().map_or_else(
-        || Ok(default_destination(Path::new(""), &remote)),
+        || {
+            Ok(default_destination(
+                Path::new(""),
+                &remote,
+                clone.requested_ref(),
+            ))
+        },
         |destination| {
             validate_clone_destination(destination).map(|path| Path::new("git").join(path))
         },
@@ -371,14 +403,32 @@ struct CloneRequest {
     destination: Option<PathBuf>,
 }
 
+impl CloneRequest {
+    /// The ref to clone; `None` is the remote's default branch.
+    fn requested_ref(&self) -> Option<&str> {
+        self.git_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|git_ref| !git_ref.is_empty())
+    }
+}
+
+/// What the tool returns. All but the request's `url` and the names in it is what Git reports of
+/// the clone at `path`.
 #[derive(Debug, Clone, Serialize)]
 struct CloneResponse {
     url: String,
+    /// The URL of the clone's `origin`.
     clone_url: String,
     host: String,
     owner: Option<String>,
     repo: String,
-    git_ref: Option<String>,
+    /// The branch or tag that is checked out, or the commit's ID.
+    git_ref: String,
+    ref_kind: clone::RefKind,
+    /// The ID of the commit that is checked out.
+    commit: String,
+    local_changes: clone::LocalChanges,
     artifact_kind: String,
     artifact_scope: String,
     path: PathBuf,
@@ -389,13 +439,36 @@ struct CloneResponse {
 enum GitError {
     #[error("{0}")]
     InvalidRequest(String),
-    #[error("git clone failed with status {status}: {stderr}")]
+    #[error("git clone failed with {status}: {stderr}")]
     CloneFailed { status: String, stderr: String },
+    #[error("git clone was cancelled")]
+    Cancelled,
+    #[error("git clone was stopped because it took longer than {} seconds", .0.as_secs())]
+    TimedOut(Duration),
+    #[error("the remote gave out something else than requested: {0}")]
+    Unexpected(String),
+    #[error("the remote {0} has no commits, so there is nothing to clone")]
+    NoCommits(String),
+    #[error("the default branch of the remote {0} does not exist; request a ref")]
+    NoDefaultBranch(String),
+    #[error("not a complete clone: {0}")]
+    NoCheckout(String),
+    #[error(
+        "{} already holds {found}; {wanted} was requested. Nothing was changed there. \
+         Request another destination",
+        path.display()
+    )]
+    Occupied {
+        path: PathBuf,
+        found: String,
+        wanted: String,
+    },
     #[error("failed to run git: {0}")]
     GitIo(#[from] std::io::Error),
 }
 
-fn clone_repository(
+async fn clone_repository(
+    git: clone::Git,
     request: &CloneRequest,
     descriptor: &GitPreparationDescriptor,
 ) -> Result<CloneResponse, GitError> {
@@ -414,69 +487,24 @@ fn clone_repository(
             "prepared Git clone destination does not match its artifact root".to_owned(),
         ));
     }
-    if base.exists() {
-        if !base.is_dir() {
-            return Err(GitError::InvalidRequest(format!(
-                "Git clone destination {} is not a directory",
-                base.display()
-            )));
-        }
-        return Ok(clone_response(
-            request,
-            remote,
-            base,
-            true,
-            &descriptor.artifact_scope,
-        ));
-    }
-    if let Some(parent) = base.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut command = Command::new("git");
-    command.arg("clone").arg("--depth").arg("1");
-    if let Some(git_ref) = request
-        .git_ref
-        .as_deref()
-        .filter(|git_ref| !git_ref.trim().is_empty())
-    {
-        command.arg("--branch").arg(git_ref);
-    }
-    command.arg(&remote.clone_url).arg(&base);
-    let output = command.output()?;
-    if !output.status.success() {
-        return Err(GitError::CloneFailed {
-            status: output.status.to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        });
-    }
-    Ok(clone_response(
-        request,
-        remote,
-        base,
-        false,
-        &descriptor.artifact_scope,
-    ))
-}
-
-fn clone_response(
-    request: &CloneRequest,
-    remote: GitRemote,
-    path: PathBuf,
-    already_exists: bool,
-    artifact_scope: &str,
-) -> CloneResponse {
-    CloneResponse {
+    let requested = request.requested_ref();
+    let (checkout, already_exists) = git.clone_to(&remote.clone_url, requested, &base).await?;
+    let (git_ref, ref_kind) = checkout.checked_out_ref(requested);
+    Ok(CloneResponse {
         url: request.url.clone(),
-        clone_url: remote.clone_url,
+        clone_url: clone::without_credentials(&checkout.remote),
         host: remote.host,
         owner: remote.owner,
         repo: remote.repo,
-        git_ref: request.git_ref.clone(),
+        git_ref,
+        ref_kind,
+        commit: checkout.commit,
+        local_changes: checkout.local_changes,
         artifact_kind: "git_repo_clone".to_string(),
-        artifact_scope: artifact_scope.to_owned(),
-        path,
+        artifact_scope: descriptor.artifact_scope.clone(),
+        path: base,
         already_exists,
-    }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,13 +597,30 @@ fn is_known_non_repo_path(segment: &str) -> bool {
     )
 }
 
-fn default_destination(root: &Path, remote: &GitRemote) -> PathBuf {
+/// The directory for `git_ref` of `remote`. Each remote and ref has its own: the names are there to
+/// be read and can be the same for two of them, the hash at the end cannot.
+fn default_destination(root: &Path, remote: &GitRemote, git_ref: Option<&str>) -> PathBuf {
+    /// Enough for a commit ID, and short enough for any file system.
+    const REF_LENGTH: usize = 40;
     let mut path = root.join("git").join(sanitize_path_component(&remote.host));
     // A directory per group: `group/sub` and `group_sub` are different owners.
     for group in remote.owner.iter().flat_map(|owner| owner.split('/')) {
         path = path.join(sanitize_path_component(group));
     }
-    path.join(sanitize_path_component(&remote.repo))
+    let mut name = sanitize_path_component(&remote.repo);
+    if let Some(git_ref) = git_ref {
+        name.push('@');
+        name.extend(sanitize_path_component(git_ref).chars().take(REF_LENGTH));
+    }
+    let mut hash = Sha256::new();
+    hash.update(clone::remote_identity(&remote.clone_url));
+    hash.update([0]);
+    hash.update(git_ref.unwrap_or_default());
+    name.push('-');
+    for byte in &hash.finalize()[..6] {
+        let _ = write!(name, "{byte:02x}");
+    }
+    path.join(name)
 }
 
 fn sanitize_path_component(component: &str) -> String {
@@ -595,15 +640,15 @@ fn default_global_artifact_dir() -> PathBuf {
 fn clone_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "git.clone".to_string(),
-        description: "Shallow-clone a Git repository into Bcode-managed artifact state so agents can inspect real files instead of rendered HTML.".to_string(),
+        description: "Clone one version of a Git repository, without its history where possible, into Bcode-managed artifact state so agents can inspect real files instead of rendered HTML. The result names the remote, ref and commit that are there. A directory that already holds the requested remote and ref is used again as it is, without an update.".to_string(),
         input_schema: json!({
             "type": "object",
             "required": ["url"],
             "properties": {
                 "url": { "type": "string" },
-                "ref": { "type": "string", "description": "Optional branch or tag to clone" },
+                "ref": { "type": "string", "description": "Optional branch, tag or commit ID to clone; the default branch without it. Each ref gets its own directory. An abbreviated commit ID needs the whole history, so prefer a complete one" },
                 "branch": { "type": "string", "description": "Deprecated alias for ref" },
-                "destination": { "type": "string", "description": "Optional path relative to Bcode-managed artifact storage; absolute paths and parent traversal are rejected" }
+                "destination": { "type": "string", "description": "Optional path relative to Bcode-managed artifact storage; absolute paths and parent traversal are rejected, and so is a directory that holds something else than the requested remote and ref" }
             }
         }),
     }
@@ -836,16 +881,14 @@ mod tests {
     #[test]
     fn nested_groups_and_flat_ones_get_their_own_directories() {
         let destination = |url: &str| {
-            default_destination(Path::new(""), &parse_git_remote(url).expect("repository"))
+            let remote = parse_git_remote(url).expect("repository");
+            default_destination(Path::new(""), &remote, None)
         };
-        assert_eq!(
-            destination("https://gitlab.com/group/sub/tool"),
-            PathBuf::from("git/gitlab.com/group/sub/tool")
-        );
-        assert_eq!(
-            destination("https://gitlab.com/group_sub/tool"),
-            PathBuf::from("git/gitlab.com/group_sub/tool")
-        );
+        let nested = destination("https://gitlab.com/group/sub/tool");
+        let flat = destination("https://gitlab.com/group_sub/tool");
+        assert_eq!(nested.parent(), Some(Path::new("git/gitlab.com/group/sub")));
+        assert_eq!(flat.parent(), Some(Path::new("git/gitlab.com/group_sub")));
+        assert_ne!(nested, flat);
     }
 
     #[test]
@@ -868,15 +911,50 @@ mod tests {
         let descriptor = git_preparation_descriptor(&request).expect("Git descriptor");
         let artifact_root = resolve_artifact_root(&artifact_root).expect("artifact root");
 
+        let remote = parse_git_remote("https://gitlab.com/group/project").expect("remote");
+        let relative_destination = default_destination(Path::new(""), &remote, None);
+        assert!(relative_destination.starts_with("git/gitlab.com/group"));
         assert_eq!(
             descriptor,
             GitPreparationDescriptor {
-                destination: artifact_root.join("git/gitlab.com/group/project"),
-                relative_destination: PathBuf::from("git/gitlab.com/group/project"),
+                destination: artifact_root.join(&relative_destination),
+                relative_destination,
                 artifact_root,
                 artifact_scope: "session".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn each_remote_and_ref_has_its_own_default_destination() {
+        let long = ["1", "2"].map(|end| format!("{}{end}", "x".repeat(80)));
+        let destination = |url: &str, git_ref: Option<&str>| {
+            default_destination(
+                Path::new(""),
+                &parse_git_remote(url).expect("remote"),
+                git_ref,
+            )
+        };
+        let url = "https://gitlab.com/group/project";
+        let destinations = [
+            destination(url, None),
+            destination(url, Some("v1")),
+            destination(url, Some("V1")),
+            destination(url, Some("feature/a")),
+            destination(url, Some("feature_a")),
+            destination(url, Some(&long[0])),
+            destination(url, Some(&long[1])),
+            destination("https://gitlab.com:8443/group/project.git", None),
+            destination("https://gitlab.com/group/project/nested.git", None),
+        ];
+        let distinct: std::collections::BTreeSet<_> = destinations.iter().collect();
+        assert_eq!(distinct.len(), destinations.len(), "{destinations:?}");
+        assert_eq!(
+            destination(url, Some("v1")),
+            destination("https://gitlab.com/group/project.git", Some("v1"))
+        );
+        let name = destinations[1].file_name().and_then(|name| name.to_str());
+        assert!(name.is_some_and(|name| name.starts_with("project@v1-")));
     }
 
     #[test]
@@ -957,6 +1035,62 @@ mod tests {
 
         let error = git_preparation_descriptor(&request).expect_err("symlink escape");
         assert!(error.contains("symbolic link"));
+    }
+
+    /// The host polls a call without a Tokio runtime, and Git gets one all the same.
+    #[test]
+    fn a_failed_clone_is_reported_through_the_host_executor() {
+        let root = tempfile::tempdir().expect("root");
+        let arguments = serde_json::json!({
+            // Nothing listens there.
+            "url": "https://127.0.0.1:1/group/project.git",
+            "ref": "v1"
+        });
+        let definition = clone_tool_definition();
+        let preparation = bcode_tool::ToolPreparationRequest {
+            invocation: bcode_tool::ToolInvocationDescriptor {
+                invocation_id: "call".to_owned(),
+                tool_name: definition.name.clone(),
+                arguments: arguments.clone(),
+            },
+            host_context: host_context(root.path(), Some(&root.path().join("artifacts"))),
+        };
+        let descriptor = git_preparation_descriptor(&preparation).expect("Git descriptor");
+        let context = NativeServiceContext {
+            plugin_id: GIT_PLUGIN_ID.to_owned(),
+            request: ServiceRequest {
+                interface_id: bcode_tool::contract::INTERFACE_ID_STR.to_owned(),
+                operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
+                payload: Vec::new(),
+            },
+            config: bcode_plugin_sdk::PluginConfigContext::default(),
+            events: ServiceEventEmitter::default(),
+            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+            bridge: ServiceBridge::default(),
+            host: bcode_plugin_sdk::InvocationHostPort::default(),
+            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        };
+        let invocation: ToolInvocationRequest = serde_json::from_value(serde_json::json!({
+            "tool_call_id": "call",
+            "name": definition.name,
+            "arguments": arguments,
+            "preparation_descriptor": descriptor,
+        }))
+        .expect("invocation");
+        let response = futures::executor::block_on(invoke_tool(
+            &RetainedRuntime::default(),
+            &context,
+            &invocation,
+        ));
+        assert!(response.is_error);
+        assert!(
+            response
+                .output
+                .starts_with("git clone failed with exit code"),
+            "{}",
+            response.output
+        );
+        assert!(!descriptor.destination.exists());
     }
 
     #[test]

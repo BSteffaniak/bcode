@@ -87,6 +87,9 @@ fn clone_result_rows(
             .filter(|_| show_destination(context))
             .map(|value| Span::styled(format!("→ {}", context.display_path(value)), style.value)),
         text(payload, "git_ref").map(|value| Span::styled(value.to_owned(), style.value)),
+        text(payload, "commit")
+            .and_then(|commit| commit.get(..12))
+            .map(|commit| Span::styled(commit.to_owned(), style.value)),
         text(payload, "artifact_scope").map(|value| Span::styled(value.to_owned(), style.value)),
     ]
     .into_iter()
@@ -299,6 +302,7 @@ mod tests {
             "repo": "bcode",
             "clone_url": "https://github.com/bmorphism/bcode.git",
             "path": "/tmp/bcode",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
             "already_exists": false
         });
         let rows = bcode_plugin_sdk::tui::PluginTuiVisualAdapter::rows(
@@ -314,5 +318,6 @@ mod tests {
         let rendered = rows.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(rendered.contains("Repository clone"), "{rendered}");
         assert!(rendered.contains("bmorphism/bcode"), "{rendered}");
+        assert!(rendered.contains("0123456789ab"), "{rendered}");
     }
 }

@@ -20,8 +20,10 @@ bcode_forge_models = { workspace = true }
 bcode_git = { workspace = true }
 bcode_git_live = { workspace = true }
 bcode_git_ui = { workspace = true, optional = true }
+bcode_model_provider_runtime = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
 bcode_tool = { workspace = true }
+bcode_tool_runtime = { workspace = true }
 bcode_tui_components = { workspace = true, features = [
     "tool-card",
 ], optional = true }
@@ -32,13 +34,15 @@ clap = { workspace = true, optional = true, features = ["derive", "std"] }
 globset = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "time"] }
 
 [dev-dependencies]
 async-trait    = { workspace = true }
 bcode_workflow = { workspace = true, features = ["testing"] }
 futures        = { workspace = true, features = ["executor"] }
-tempfile       = { workspace = true }
 tokio          = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [features]
