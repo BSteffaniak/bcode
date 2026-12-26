@@ -1731,6 +1731,21 @@ async fn a_save_replaces_the_file_whole_and_keeps_its_link_and_permissions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_failed_keeps_telling_why() {
+    let fixture = Fixture::new();
+    // The store's directory cannot be made: a file is in its place.
+    std::fs::write(fixture.root.join("store"), "in the way").expect("write");
+    let host = fixture.host("daemon-a");
+    let reason = |failure: bcode_workflow_ui::HostError| failure.message;
+    let request = CatalogRequest { workspace: None };
+    let first = reason(client(&host).catalog(&request).await.unwrap_err());
+    assert!(first.contains("did not start"), "{first}");
+    host.stop();
+    let after = reason(client(&host).catalog(&request).await.unwrap_err());
+    assert_eq!(after, first, "the end of its thread hides nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plugin_templates_are_cataloged_and_run_with_params() {
     let fixture = Fixture::new();
     let host = fixture.host("daemon-a");

@@ -314,6 +314,14 @@ impl Shared {
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
     }
 
+    /// Note that the engine's thread is done. A failure stays, so its reason is still told.
+    fn end(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*state, State::Failed(_)) {
+            *state = State::Stopped;
+        }
+    }
+
     fn current(&self) -> Result<Option<Arc<Hosted>>, ServiceFailure> {
         match &*self.state.lock().unwrap_or_else(PoisonError::into_inner) {
             State::Starting => Ok(None),
@@ -545,7 +553,7 @@ fn host_thread(shared: &Arc<Shared>, options: HostOptions) {
         }
     };
     runtime.block_on(run_host(Arc::clone(shared), options));
-    shared.set(State::Stopped);
+    shared.end();
     runtime.shutdown_timeout(Duration::from_secs(1));
 }
 
