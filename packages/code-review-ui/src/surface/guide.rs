@@ -409,8 +409,6 @@ fn assessed_groups(
     bcode_code_review::guide::sources::with_legacy_pairs(sources, workspace, heads)
 }
 
-/// Read version `wanted` of `guide_id`, or its current version when `wanted` is absent or
-/// the guide does not have it.
 /// The pages attached to `version`, for a pages guide's version; none otherwise.
 async fn read_pages(
     services: &ReviewServices,
@@ -454,6 +452,8 @@ async fn pages_guide_id(
     None
 }
 
+/// Read version `wanted` of `guide_id`, or its current version when `wanted` is absent or
+/// the guide does not have it.
 async fn read_version(
     services: &ReviewServices,
     scope: &NoteScope,

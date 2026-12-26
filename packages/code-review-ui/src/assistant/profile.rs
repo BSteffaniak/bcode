@@ -578,7 +578,6 @@ read tools). Record what you find with code_review.guide.write record_checks per
 check per claim with status supported, unsupported or unclear and a short note. Never rewrite, \
 remove or reorder content: checks are the only thing you may write.";
 
-/// The profile's instructions.
 /// Where the guide paragraph of [`INSTRUCTIONS`] goes.
 const GUIDES_SLOT: &str = "{guides}";
 

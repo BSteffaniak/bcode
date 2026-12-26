@@ -165,7 +165,7 @@ pub struct ContextBlock {
 /// turn runs with.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TurnRequest {
-    /// Exactly what the user typed.
+    /// The message itself: what the user typed, or a prompt the app wrote.
     pub text: String,
     /// Context blocks, stored or request-only.
     pub context: Vec<ContextBlock>,
@@ -230,7 +230,8 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
-    /// The listed option for `provider`'s `model_id`, when listed.
+    /// The option for `provider`'s `model_id` without an account, as [`Self::find_account`]
+    /// finds it.
     #[must_use]
     pub fn find(&self, provider: Option<&str>, model_id: &str) -> Option<&ModelOption> {
         self.find_account(provider, model_id, None)

@@ -304,8 +304,9 @@ impl ReviewSurface {
     ///
     /// # Errors
     ///
-    /// * The target names another review, a layer, file or thread this review does not have,
-    ///   or nothing at all.
+    /// * The review is still loading.
+    /// * The target names another review, a layer, file, version or thread this review does
+    ///   not have (or has not loaded yet), or nothing at all.
     /// * The thread or file is hidden by the comparison or by hidden resolved threads (the
     ///   refusal says which call shows it).
     pub fn assistant_go_to(&mut self, target: &GoTo, host: &UiContext) -> Result<String, String> {
@@ -645,8 +646,10 @@ impl ReviewSurface {
     ///
     /// # Errors
     ///
-    /// * An unknown baseline, view or mark option; a baseline missing its time; versions of a
-    ///   pull request the review does not have or whose history is not loaded yet.
+    /// * Nothing to change, or more than one grouping setting.
+    /// * An unknown baseline, view or mark option; a baseline missing its time or push; versions
+    ///   or pushes the review does not have or whose history is not loaded yet.
+    /// * A series view or member the review's series cannot show.
     pub fn assistant_set_comparison(
         &mut self,
         change: &ComparisonChange,
@@ -1015,7 +1018,6 @@ impl ReviewSurface {
     }
 }
 
-/// The stack view `text` names (`one_pr`, `all_prs`, `whole`).
 /// The grouping `change` asks for, from whichever one of `all_layers`, `series_view` and
 /// `stack_view` it passes.
 ///
@@ -1054,6 +1056,8 @@ fn requested_grouping(
     }))
 }
 
+/// The stack view `text` names (`one_member` or `one_pr`, `all_members` or `all_prs`,
+/// `combined` or `whole`).
 fn parse_stack_view(text: &str) -> Option<StackView> {
     match text {
         "one_member" | "one_pr" => Some(StackView::OneLayer),

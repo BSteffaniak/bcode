@@ -374,7 +374,10 @@ pub async fn save_default(
 ///
 /// # Errors
 ///
-/// * Bcode refused the model or the effort (the session keeps Bcode's default).
+/// * The store could not be read.
+/// * The default names an account without both a provider and a model.
+/// * Bcode refused the model (the session keeps Bcode's default) or the effort (a model
+///   already set stays).
 pub async fn apply_default(
     services: &ReviewServices,
     repo: PathBuf,

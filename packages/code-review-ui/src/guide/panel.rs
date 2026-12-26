@@ -414,8 +414,6 @@ impl<'a> GuidePanelView<'a> {
         self
     }
 
-    /// The rows below the banner the outline and the current section share, when both show,
-    /// with the split's limits set for this outline.
     /// Rows of the banner and of the fan-out progress shown in `height` rows: progress rows
     /// only while [`MIN_SECTION_ROWS`] rows stay for the rest, dropped from the bottom first.
     fn top_rows(&self, height: u16) -> (u16, u16) {
@@ -427,6 +425,8 @@ impl<'a> GuidePanelView<'a> {
         (banner, progress)
     }
 
+    /// The rows below the banner and progress that the outline and the current section share,
+    /// when both show, with the split's limits set for this outline.
     fn split_area(&self, width: u16, height: u16) -> Option<Rect> {
         let (banner, progress) = self.top_rows(height);
         let top = banner + progress;

@@ -85,7 +85,11 @@ pub enum Invocation {
 ///
 /// # Errors
 ///
-/// * [`CliError::Review`] when the repository path does not exist.
+/// * [`CliError::Review`] when the repository path does not exist, or path selectors are
+///   given and the path is not in a git repository, or a selector does not parse, leaves the
+///   repository, or names nothing.
+/// * [`CliError::Io`] when path selectors are given and the current directory or the
+///   repository root cannot be read.
 pub fn invocation(command: Option<ReviewCommand>) -> Result<Invocation, CliError> {
     let Some(command) = command else {
         return Ok(Invocation::Open {

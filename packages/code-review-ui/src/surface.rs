@@ -1767,9 +1767,6 @@ impl ReviewSurface {
         }
     }
 
-    /// Save the workspace's presentation state when it changed and the workspace is durable.
-    /// Whether nothing is left to save: no workspace save and no annotation call is running
-    /// or queued.
     /// Whether leaving should first offer saving: the review is transient and has drafts, AI
     /// questions, or suggestions.
     fn offers_save(&self) -> bool {
@@ -1855,6 +1852,8 @@ impl ReviewSurface {
         workspace
     }
 
+    /// Whether nothing is left to save: no workspace save and no annotation call is running
+    /// or queued.
     fn close_ready(&self) -> bool {
         self.save == SaveState::Idle && self.notes.pending() == 0
     }
@@ -5770,8 +5769,6 @@ fn switch_layout(review: &mut Review, mode: LayoutMode) {
     }
 }
 
-/// `key` in a re-opened document: the same item when it exists, else its file's header (line
-/// content is not resident in a fresh document).
 /// Layers of the deepest stack among `opened`'s sources, when any source is a stack.
 fn deepest_stack(opened: &Opened) -> Option<usize> {
     opened
@@ -5782,6 +5779,8 @@ fn deepest_stack(opened: &Opened) -> Option<usize> {
         .max()
 }
 
+/// `key` in a re-opened document: the same item when it exists, else its file's header (line
+/// content is not resident in a fresh document).
 fn carried_key(doc: &ReviewDocument, key: &ItemKey) -> Option<ItemKey> {
     doc.map_key(key)
         .filter(|key| doc.index_of(key).is_some())

@@ -176,11 +176,11 @@ pub fn provider_message(provider: &str, error: &ProviderCallError) -> String {
 /// Message shown when no review-source provider is enabled.
 pub const NO_PROVIDER: &str = "Pull request and stack reviews need a review-source provider plugin, and none is enabled. Every other source type still works.";
 
-/// The enabled providers with `capable` capabilities, first one first.
+/// The first enabled provider that is `capable`.
 ///
 /// # Errors
 ///
-/// Returns a message when the plugin services cannot be listed or no provider qualifies.
+/// Returns [`NO_PROVIDER`] when no provider qualifies.
 pub fn provider(
     services: &ReviewServices,
     capable: impl Fn(&ProviderRoute) -> bool,

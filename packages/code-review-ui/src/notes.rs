@@ -834,8 +834,6 @@ impl ReviewNotes {
         self.touch();
     }
 
-    /// Add a draft at once and queue its save. A reply joins `thread_id`; a new thread gets a
-    /// local thread id until saved. Returns the local comment id.
     /// The thread a draft added as `local` was saved under, once saved (the most recent
     /// saves are remembered).
     #[must_use]
@@ -843,6 +841,8 @@ impl ReviewNotes {
         self.saved_threads.get(local).map(String::as_str)
     }
 
+    /// Add a draft at once and queue its save. A reply joins `thread_id`; a new thread gets a
+    /// local thread id until saved. Returns the local comment id.
     pub fn add_draft(
         &mut self,
         anchor: DraftAnchor,
