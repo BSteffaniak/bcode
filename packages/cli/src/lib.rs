@@ -2112,10 +2112,11 @@ fn print_onboarding_preview(
     options: &OnboardOptions,
 ) {
     let summary = bcode_settings::SetupConfigSummary::from_config(config);
-    let shell = bcode_tui::onboarding::OnboardingShell::from_reconciliation(
+    let mut shell = bcode_tui::onboarding::OnboardingShell::from_reconciliation(
         &[],
         &summary.reconciliation_input(),
     );
+    shell.show_selection(config);
     let readiness = bcode_settings::setup_readiness_report(shell.sections(), &[]);
     println!("Bcode setup\n");
     println!(

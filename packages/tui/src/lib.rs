@@ -78,6 +78,7 @@ pub(crate) mod managed_flow;
 mod managed_progress_tests;
 mod onboarding_program;
 pub(crate) mod onboarding_render;
+mod onboarding_state;
 pub(crate) mod page_bridge;
 pub(crate) mod page_proposals;
 pub(crate) mod palette_flow;
@@ -324,6 +325,7 @@ async fn run_setup_in_shell(
     let summary = bcode_settings::SetupConfigSummary::from_config(&config);
     let mut shell = onboarding::OnboardingShell::load(&store, &summary)?;
     shell.set_credential_discovery_enabled(discovery_enabled);
+    shell.show_selection(&config);
     let recommendations = if discovery_enabled {
         store.setup_recommendations()?
     } else {

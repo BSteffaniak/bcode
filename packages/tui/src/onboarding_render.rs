@@ -8,7 +8,7 @@ use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::prelude::{Line, Span, Style};
 use bmux_tui::style::Modifier;
 
-use super::onboarding::OnboardingShell;
+use super::onboarding::{OnboardingSectionDetail, OnboardingShell};
 use super::theme::PresentedTheme;
 
 const HERO_HEIGHT: u16 = 4;
@@ -87,15 +87,7 @@ pub fn render_onboarding_with_keymap(
 
     let board_area = onboarding_board_area(area);
     render_setup_map_panel(shell, board_area, map_area, frame, theme);
-    render_detail_panel(
-        &model.focused_detail.title,
-        &model.focused_detail.story,
-        &model.focused_detail.status,
-        &model.focused_detail.actions,
-        detail_area,
-        frame,
-        theme,
-    );
+    render_detail_panel(&model.focused_detail, detail_area, frame, theme);
 
     if let Some(panel) = model.degraded_panel {
         let degraded_y = area.y.saturating_add(area.height).saturating_sub(5);
@@ -269,19 +261,16 @@ fn render_confirmation_modal(
 }
 
 fn render_detail_panel(
-    title: &str,
-    story: &str,
-    status: &str,
-    actions: &[String],
+    detail: &OnboardingSectionDetail,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
     theme: &PresentedTheme,
 ) {
     render_box(area, "Story Card", theme.border, frame);
     let lines = [
-        format!("◇ {title}"),
-        format!("status: {}", status_badge(status)),
-        story.to_owned(),
+        format!("◇ {}", detail.title),
+        format!("status: {}", status_badge(&detail.status)),
+        detail.story.clone(),
         "actions:".to_owned(),
     ];
     let mut y = area.y.saturating_add(1);
@@ -301,7 +290,7 @@ fn render_detail_panel(
         );
         y = y.saturating_add(1);
     }
-    for action in actions {
+    for action in &detail.actions {
         if y >= area.y.saturating_add(area.height).saturating_sub(1) {
             return;
         }
@@ -317,6 +306,41 @@ fn render_detail_panel(
         );
         y = y.saturating_add(1);
     }
+    let y = y.saturating_add(1);
+    let bottom = area.bottom().saturating_sub(1);
+    render_notes(
+        &detail.notes,
+        Rect::new(
+            area.x.saturating_add(2),
+            y,
+            area.width.saturating_sub(4),
+            bottom.saturating_sub(y),
+        ),
+        frame,
+        theme,
+    );
+}
+
+/// Wrap `notes` into `area`; what does not fit is cut off.
+fn render_notes(notes: &[String], area: Rect, frame: &mut PaintCx<'_, '_>, theme: &PresentedTheme) {
+    use bmux_tui::component::{Component, Constraints, LayoutCx};
+    use bmux_tui::composition::TextBlock;
+    use bmux_tui::prelude::{Text, TextWrap};
+    if notes.is_empty() || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let lines: Vec<Line> = notes
+        .iter()
+        .map(|note| Line::from_spans(vec![Span::styled(note.clone(), theme.text)]))
+        .collect();
+    let block = TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::Word);
+    let layout = block.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
+    frame.with_child(
+        i32::from(area.x),
+        i64::from(area.y),
+        LocalRect::new(0, 0, area.width, area.height),
+        |cx| block.paint(&layout, cx),
+    );
 }
 
 fn render_status_line(text: &str, y: u16, area: Rect, style: Style, frame: &mut PaintCx<'_, '_>) {
@@ -390,6 +414,27 @@ fn status_badge(status: &str) -> String {
     format!("⟦{status}⟧")
 }
 
+/// The text of the whole screen, with the cells of a row joined.
+#[cfg(test)]
+pub fn rendered(shell: &OnboardingShell, width: u16, height: u16) -> String {
+    let theme = super::theme::resolve_configured_theme(
+        &bcode_config::TuiConfig::default(),
+        std::path::Path::new("."),
+    );
+    let mut buffer = bmux_tui::buffer::Buffer::empty(Rect::new(0, 0, width, height));
+    render_onboarding(
+        shell,
+        &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+        &SettingsDbHealth::Available,
+        None,
+        &theme,
+    );
+    (0..height)
+        .filter_map(|y| buffer.row_symbols(y))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +472,40 @@ mod tests {
         assert!(render_selected(&shell).contains("> secure vault"));
         shell.focus_previous();
         assert!(render_selected(&shell).contains("> detection"));
+    }
+
+    #[test]
+    fn notes_wrap_inside_their_panel() {
+        let theme = crate::theme::resolve_configured_theme(
+            &bcode_config::TuiConfig::default(),
+            std::path::Path::new("."),
+        );
+        let notes = [
+            "Selected: 模型 👩‍💻 cafe\u{301} (saved by Bcode).".to_owned(),
+            "[model]".to_owned(),
+        ];
+        let whole = Rect::new(0, 0, 40, 12);
+        for (width, height) in [(0, 5), (1, 5), (2, 1), (12, 3), (20, 8)] {
+            let area = Rect::new(3, 2, width, height);
+            let mut buffer = Buffer::empty(whole);
+            render_notes(
+                &notes,
+                area,
+                &mut PaintCx::new(&mut Frame::new(&mut buffer)),
+                &theme,
+            );
+            for y in 0..whole.height {
+                let row = buffer.row_symbols(y).unwrap_or_default();
+                let inside = (area.y..area.bottom()).contains(&y);
+                assert!(inside || row.trim().is_empty(), "{area:?} {y}: {row:?}");
+                assert!(row.starts_with("   ") || row.trim().is_empty(), "{row:?}");
+            }
+            if (width, height) == (20, 8) {
+                let text: Vec<_> = (0..whole.height)
+                    .filter_map(|y| buffer.row_symbols(y))
+                    .collect();
+                assert!(text.iter().any(|row| row.contains("[model]")), "{text:?}");
+            }
+        }
     }
 }

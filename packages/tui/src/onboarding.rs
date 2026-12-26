@@ -11,8 +11,11 @@ use crate::setup_board::{
     BoardConnection, BoardSpot, SetupBoard, SetupBoardOutcome, SetupBoardState,
 };
 
+/// First of the notes that end with configuration lines: a small terminal cuts the lines off.
+const SEE_LINES: &str = "Run `bcode auth status` to see the lines to add.";
+
 /// First-run onboarding shell state for the setup-map vertical slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct OnboardingShell {
     sections: Vec<ReconciledSetupSection>,
     focused_index: usize,
@@ -20,6 +23,9 @@ pub struct OnboardingShell {
     pending_confirmation: Option<OnboardingPendingConfirmation>,
     board_state: SetupBoardState,
     credential_discovery_enabled: bool,
+    /// What selects the model, or what the last apply saved outside the configuration.
+    notes: Vec<String>,
+    static_plugins: fn() -> Vec<bcode_plugin::StaticBundledPlugin>,
 }
 
 /// Automated onboarding walkthrough smoke-test report.
@@ -119,6 +125,9 @@ pub struct OnboardingSectionDetail {
     pub status: String,
     /// Suggested actions for this section.
     pub actions: Vec<String>,
+    /// Where the model selection comes from, or what the last apply saved. The same in every
+    /// section.
+    pub notes: Vec<String>,
 }
 
 /// Text render snapshot for the onboarding setup shell.
@@ -144,6 +153,7 @@ impl OnboardingRenderModel {
     pub fn snapshot_text(&self) -> String {
         let mut lines = self.map_lines.clone();
         lines.extend(self.footer_lines.clone());
+        lines.extend(self.focused_detail.notes.clone());
         if let Some(panel) = &self.degraded_panel {
             lines.push(panel.message.clone());
         }
@@ -222,6 +232,8 @@ impl OnboardingShell {
             pending_confirmation: None,
             board_state: SetupBoardState::new(focused_section_id),
             credential_discovery_enabled: false,
+            notes: Vec::new(),
+            static_plugins: crate::static_bundled_plugins,
         }
     }
 
@@ -235,6 +247,18 @@ impl OnboardingShell {
     /// until set.
     pub const fn set_credential_discovery_enabled(&mut self, enabled: bool) {
         self.credential_discovery_enabled = enabled;
+    }
+
+    /// Show which model and account `config` selects, and where that choice comes from.
+    pub fn show_selection(&mut self, config: &bcode_config::BcodeConfig) {
+        self.notes =
+            bcode_config::startup::explain(config, &bcode_config::ProcessConfigEnvironment)
+                .unwrap_or_else(|error| {
+                    vec![format!("The model selection cannot be shown: {error}")]
+                });
+        if self.notes.len() > 1 {
+            self.notes.insert(0, SEE_LINES.to_owned());
+        }
     }
 
     /// Return reconciled setup sections.
@@ -571,8 +595,8 @@ impl OnboardingShell {
         };
         let secure_import_plans =
             bcode_settings::secure_import_plans_from_detection(&detection_entries);
-        let selection_notes = match apply_draft_to_user_config(&draft) {
-            Ok(notes) => notes,
+        let applied_draft = match apply_draft_to_user_config(&draft, self.static_plugins) {
+            Ok(applied) => applied,
             Err(error) => {
                 // Keep the setup open, so that the file can be corrected and the plan applied again.
                 self.status_message = Some(format!("Setup plan not applied: {error}"));
@@ -598,9 +622,20 @@ impl OnboardingShell {
             applied.applied_actions.len(),
             applied.skipped_actions.len()
         );
-        for note in selection_notes {
+        for note in applied_draft.selection_notes {
             message.push_str(". ");
             message.push_str(note.trim_end_matches('.'));
+        }
+        if let Some(saved) = applied_draft.saved_in_state {
+            // The status is one line; the details stay in the section panel.
+            message = format!(
+                "Your configuration is read-only; the choice was saved in Bcode's state. {} {message}",
+                saved.effect()
+            );
+            self.notes = vec![SEE_LINES.to_owned()];
+            self.notes.extend(saved.messages());
+        } else {
+            self.show_selection(&config);
         }
         self.status_message = Some(message);
         Ok(OnboardingActionOutcome::Selected(SetupSectionId::Launch))
@@ -784,6 +819,7 @@ impl OnboardingShell {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            notes: self.notes.clone(),
         }
     }
 
@@ -950,11 +986,20 @@ fn setup_section_id_from_str(value: &str) -> Option<SetupSectionId> {
         .find(|section| section.as_str() == value)
 }
 
-/// Returns what the setup commands tell the user about the account selection.
+/// What applying the draft's providers did.
+#[derive(Default)]
+struct AppliedDraft {
+    /// What the setup commands tell the user about the account selection.
+    selection_notes: Vec<String>,
+    /// The choice in effect after a read-only configuration, which is the last provider's.
+    saved_in_state: Option<bcode_config::SavedInState>,
+}
+
 fn apply_draft_to_user_config(
     draft: &bcode_settings::OnboardingDraftSetup,
-) -> Result<Vec<String>, bcode_config::ConfigError> {
-    let mut notes = Vec::new();
+    static_plugins: fn() -> Vec<bcode_plugin::StaticBundledPlugin>,
+) -> Result<AppliedDraft, bcode_config::ConfigError> {
+    let mut applied = AppliedDraft::default();
     for provider in &draft.providers {
         let result = match provider.as_str() {
             "openai-compatible" | "openrouter" | "xai" => {
@@ -963,19 +1008,30 @@ fn apply_draft_to_user_config(
                     "xai" => "xai",
                     _ => "openai",
                 };
-                bcode_config::set_openai_compatible_sshenv_auth_mode(
+                let account = draft
+                    .auth_profiles
+                    .iter()
+                    .next()
+                    .map_or("default", String::as_str);
+                let written = bcode_config::set_openai_compatible_sshenv_auth_mode(
                     provider_name,
-                    draft
-                        .auth_profiles
-                        .iter()
-                        .next()
-                        .cloned()
-                        .unwrap_or_else(|| "default".to_owned()),
+                    account.to_owned(),
                     bcode_config::default_auth_vault_path(),
                     draft.model_profile.clone(),
                     bcode_config::AuthMode::ApiKey,
                     None,
-                )?
+                );
+                match written {
+                    Err(bcode_config::ConfigError::ReadOnly { .. }) => {
+                        crate::onboarding_state::remember_provider(
+                            provider_name,
+                            account,
+                            draft.model_profile.as_deref(),
+                            &static_plugins(),
+                        )?
+                    }
+                    written => written?,
+                }
             }
             "bedrock" => bcode_config::set_bedrock_model_profile(
                 draft.model_profile.as_deref().unwrap_or("default"),
@@ -987,9 +1043,10 @@ fn apply_draft_to_user_config(
             )?,
             _ => continue,
         };
-        notes.extend(result.selection_notes);
+        applied.selection_notes.extend(result.selection_notes);
+        applied.saved_in_state = result.saved_in_state;
     }
-    Ok(notes)
+    Ok(applied)
 }
 
 #[cfg(test)]
@@ -1057,7 +1114,142 @@ mod tests {
         check_shell_actions_and_render_model();
     }
 
-    /// Applying to a file that cannot be written says so and leaves the setup open.
+    #[cfg(unix)]
+    fn openai_compatible() -> Vec<bcode_plugin::StaticBundledPlugin> {
+        vec![bcode_plugin::StaticBundledPlugin::from_definition(
+            include_str!("../../../plugins/openai-compatible-provider-plugin/bcode-plugin.toml"),
+            bcode_openai_compatible_provider_plugin::plugin_definition,
+        )]
+    }
+
+    /// Toggle the provider, apply the plan and confirm it.
+    #[cfg(unix)]
+    fn apply_plan(shell: &mut OnboardingShell, store: &SettingsStore) -> OnboardingActionOutcome {
+        shell
+            .handle_action(OnboardingInputAction::ApplyPlan, store, 1)
+            .expect("confirmation");
+        shell
+            .handle_action(OnboardingInputAction::Confirm, store, 2)
+            .expect("applied plan")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_for_a_read_only_configuration_is_saved_in_state() {
+        if std::env::var_os("BCODE_ONBOARDING_CONFIG_TEST_CHILD").is_none() {
+            let root = tempfile::tempdir().expect("child config root");
+            let status =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args([
+                        "--exact",
+                        "onboarding::tests::a_plan_for_a_read_only_configuration_is_saved_in_state",
+                        "--nocapture",
+                    ])
+                    .env("BCODE_ONBOARDING_CONFIG_TEST_CHILD", "1")
+                    .env("BCODE_CONFIG", root.path().join("bcode.toml"))
+                    .env("BCODE_STATE_DIR", root.path().join("state"))
+                    .env_remove("BCODE_AUTH_SUBSCRIPTIONS")
+                    .status()
+                    .expect("isolated onboarding test");
+            assert!(status.success());
+            return;
+        }
+        check_read_only_plan();
+    }
+
+    #[cfg(unix)]
+    fn check_read_only_plan() {
+        const CONFIGURED: &str = "# from Nix\n[plugins]\nenabled = ['bcode.openai-compatible']\n";
+        let (temp, store, config_path) = isolated_config_store();
+        let generated = temp.path().join("generated.toml");
+        let set = |text: &str| {
+            let _ = std::fs::remove_file(&generated);
+            std::fs::write(&generated, text).expect("generated config");
+            let mut mode = std::fs::metadata(&generated)
+                .expect("metadata")
+                .permissions();
+            mode.set_readonly(true);
+            std::fs::set_permissions(&generated, mode).expect("read-only config");
+        };
+        set(CONFIGURED);
+        std::os::unix::fs::symlink(&generated, &config_path).expect("linked config");
+
+        let mut shell = OnboardingShell::load(&store, &SetupConfigSummary::default())
+            .expect("shell should load");
+        shell.static_plugins = openai_compatible;
+        for action in [
+            OnboardingInputAction::ToggleProvider,
+            OnboardingInputAction::SelectModelProfile,
+        ] {
+            shell.handle_action(action, &store, 0).expect("draft");
+        }
+        assert_eq!(
+            apply_plan(&mut shell, &store),
+            OnboardingActionOutcome::Selected(SetupSectionId::Launch)
+        );
+
+        let status = shell.status_message().expect("status").to_owned();
+        assert!(status.contains("saved in Bcode's state"), "{status}");
+        assert!(status.contains("New sessions use it"), "{status}");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("config"),
+            CONFIGURED
+        );
+        assert!(config_path.is_symlink());
+        let config = bcode_config::load_config().expect("config loads");
+        let selection = config.resolved_model_selection();
+        assert_eq!(
+            selection.provider_plugin_id.as_deref(),
+            Some("bcode.openai-compatible")
+        );
+        assert_eq!(selection.auth_profile.as_deref(), Some("openai"));
+        assert!(selection.model_id.is_some_and(|model| model != "default"));
+        let shown = shell
+            .render_model(&SettingsDbHealth::Available, None)
+            .snapshot_text();
+        for expected in [
+            "startup.toml",
+            "subscriptions.json",
+            "[model]",
+            "[auth.profiles.openai]",
+        ] {
+            assert!(shown.contains(expected), "{expected} in {shown}");
+        }
+        assert!(crate::onboarding_render::rendered(&shell, 80, 24).contains("bcode auth status"));
+        // Another provider of a later plan gets an account of its own.
+        let mut draft = store.onboarding_draft_setup().expect("draft");
+        draft.providers = std::iter::once("xai".to_owned()).collect();
+        store
+            .save_onboarding_draft_setup(&draft, 3)
+            .expect("second draft");
+        apply_plan(&mut shell, &store);
+        let second = bcode_config::load_config().expect("config loads");
+        assert_eq!(
+            second.resolved_model_selection().auth_profile.as_deref(),
+            Some("xai")
+        );
+        // A setup opened later tells where the choice is from.
+        shell.show_selection(&config);
+        assert!(
+            shell.notes[1].contains("saved by Bcode in"),
+            "{:?}",
+            shell.notes
+        );
+
+        // What the configuration selects wins, and the setup says so.
+        set(&format!(
+            "{CONFIGURED}[model]\nprovider_plugin_id = 'example.provider'\nmodel_id = 'declared'\n"
+        ));
+        apply_plan(&mut shell, &store);
+        let status = shell.status_message().expect("status");
+        assert!(
+            status.contains("your configuration wins and selects example.provider / declared"),
+            "{status}"
+        );
+    }
+
+    /// Applying to a file that cannot be written, when nothing can be saved in state either, says
+    /// so and leaves the setup open. Here no plugin provides the draft's provider.
     fn check_read_only_apply(
         shell: &mut OnboardingShell,
         store: &SettingsStore,
@@ -1079,7 +1271,7 @@ mod tests {
             );
         }
         let status = shell.status_message.clone().expect("status message");
-        assert!(status.contains("read-only"), "{status}");
+        assert!(status.contains("not applied"), "{status}");
         std::fs::set_permissions(config_path, writable).expect("writable config");
     }
 
