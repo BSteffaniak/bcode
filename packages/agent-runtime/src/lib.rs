@@ -87,7 +87,8 @@ pub enum RuntimeError {
     /// Provider operation failed before it could be represented as a model event.
     #[error("provider invocation failed: {0}")]
     ProviderInvocation(String),
-    /// Provider execution panicked; side effects or resource release cannot be verified.
+    /// Provider execution panicked or its cleanup could not be confirmed; side effects or resource
+    /// release cannot be verified.
     ///
     /// Automatic retry and fallback must not repeat this ambiguous execution.
     #[error("provider execution is unverified: {0}")]
@@ -144,7 +145,9 @@ pub enum RuntimeError {
         /// Maximum consecutive identical batches permitted.
         limit: u32,
     },
-    /// A host extension failed while observing canonical orchestration.
+    /// A host extension or the surrounding orchestration failed, for example when a planner gives
+    /// up before any attempt without an error, a structured-output finalization round requests a
+    /// tool, or a stream worker is interrupted.
     #[error("host extension failed: {0}")]
     HostExtension(String),
     /// A tool was requested but no executor could handle it.
@@ -333,6 +336,9 @@ const fn provider_stop_termination() -> AgentLoopTerminationReason {
 }
 
 /// Read-only state offered to an application stop condition after each provider round.
+///
+/// When structured output needs a tool-free finalization round, the condition is consulted only
+/// after that round.
 #[derive(Debug, Clone, Copy)]
 pub struct AgentLoopStopContext<'a> {
     /// Zero-based provider round that just completed.
@@ -383,14 +389,16 @@ impl AgentLoopStopPredicate {
 /// Completed text-generation turn response.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AgentTurnResponse {
-    /// Accumulated assistant text.
+    /// Assistant text accumulated during the last provider round; text from earlier rounds of a
+    /// provider/tool loop is found only in `events`.
     pub text: String,
     /// Provider-reported stop reason, when the provider finished normally.
     pub stop_reason: Option<StopReason>,
     /// Aggregated provider-reported usage across every completed provider round in this agent turn.
     ///
-    /// Each token bucket is summed with saturation only when every completed round reported that
-    /// bucket; otherwise it remains unknown. Estimated tokens are never mixed into this value.
+    /// Rounds that reported no usage at all are left out. Each token bucket is summed with
+    /// saturation only when every round that reported usage included that bucket; otherwise it
+    /// remains unknown. Estimated tokens are never mixed into this value.
     pub usage: Option<TokenUsage>,
     /// Total turn latency in milliseconds.
     pub latency_ms: u64,
@@ -418,7 +426,8 @@ pub enum AgentRuntimeEvent {
     TextDelta(String),
     /// A dedicated tool-free round is starting to produce the authoritative structured result.
     StructuredOutputFinalizationStarted,
-    /// Legacy untyped reasoning text delta.    ///
+    /// Legacy untyped reasoning text delta.
+    ///
     /// This compatibility event loses representation kind, part identity, order, and lifecycle.
     /// New providers and consumers should use [`Self::ReasoningActivity`].
     ReasoningDelta(String),
@@ -466,7 +475,8 @@ pub enum AgentRuntimeEvent {
     },
     /// Provider warning.
     Warning(String),
-    /// Provider error.
+    /// Provider error. This runtime does not emit it; it reports provider errors as a
+    /// [`RuntimeError`] instead.
     ProviderError {
         /// Provider-specific error code.
         code: String,
@@ -482,7 +492,8 @@ pub enum AgentRuntimeEvent {
         /// Total turn latency in milliseconds when the finish event was emitted.
         latency_ms: u64,
     },
-    /// Turn was cancelled.
+    /// The provider reported that its turn was cancelled. Cancellation detected by the runtime
+    /// itself is reported only as [`RuntimeError::Cancelled`].
     Cancelled,
 }
 
@@ -1112,7 +1123,11 @@ impl ToolResultPolicy {
         self
     }
 
-    /// Register an exact sensitive value to replace before any tool text reaches the model.
+    /// Register an exact sensitive value to keep out of model-visible tool results.
+    ///
+    /// Matches in result output, text content, and inline image source paths are replaced. Image
+    /// content whose data, MIME type, or referenced paths contain the value is omitted. Artifact
+    /// IDs and reference keys of image references are not checked.
     ///
     /// Empty values are ignored. Values remain application-owned and are not written into the
     /// model result or transformation report.
@@ -1129,7 +1144,8 @@ impl ToolResultPolicy {
 /// Auditable transformations applied only to a model-visible tool result.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolResultTransform {
-    /// Number of sensitive-value occurrences replaced.
+    /// Number of sensitive-value occurrences replaced, or found in image content that was
+    /// therefore omitted.
     pub redaction_count: usize,
     /// Number of text fields truncated at a UTF-8 boundary.
     pub truncated_text_fields: usize,
@@ -1137,7 +1153,8 @@ pub struct ToolResultTransform {
     pub omitted_content_items: usize,
     /// Number of unsafe or oversized reference fields omitted from model context.
     pub omitted_reference_fields: usize,
-    /// Number of oversized inline binary fields omitted from model context.
+    /// Number of inline images omitted from model context because they were oversized or
+    /// contained a sensitive value.
     pub omitted_binary_fields: usize,
 }
 
@@ -1150,7 +1167,8 @@ pub struct ToolExecutionOutput {
     pub invocation: ToolInvocationResponse,
     /// Auditable model-boundary transformations; the invocation response remains unchanged.
     pub model_transform: ToolResultTransform,
-    /// Normalized runtime events emitted for this execution.
+    /// Normalized runtime events for this execution. `ToolCallFinished` is listed here but is not
+    /// published to the turn's event sink again.
     pub events: Vec<AgentRuntimeEvent>,
 }
 
@@ -1159,7 +1177,8 @@ pub struct ToolExecutionOutput {
 pub enum ToolCallSettlement {
     /// Invocation was never dispatched; cancellation cannot conceal tool effects.
     NeverDispatched,
-    /// The dispatched invocation future returned, including its cleanup.
+    /// The dispatched invocation future returned, including its cleanup, without marking its
+    /// settlement unresolved.
     Settled,
     /// Physical effects have not been proven settled. Missing evidence defaults here.
     #[default]
@@ -1194,7 +1213,8 @@ pub trait ToolRoundObserver: Send + Sync {
         Ok(())
     }
 
-    /// Observe one successful tool result before it is added to provider continuation context.
+    /// Observe the output of one call that returned a response, including a response reporting a
+    /// tool error, before it is added to provider continuation context.
     ///
     /// # Errors
     ///
@@ -1252,6 +1272,10 @@ pub enum ProviderRoundPlan {
 /// Host extension for retry, recovery, compaction, and complete provider-request rebuilding.
 pub trait ProviderRoundPlanner: Send + Sync {
     /// Plan one provider attempt without moving product policy into the runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when planning fails; the runtime then ends the loop with that error.
     fn plan_round<'a>(
         &'a self,
         context: ProviderRoundPlanContext<'a>,
@@ -1332,6 +1356,11 @@ pub trait ToolInvoker: Send + Sync {
     /// Implementations must only inspect the request, opaque host context, and tool-owned state;
     /// they must not mutate external state, start externally visible work, or require cleanup.
     /// The runtime bounds this future by the configured preparation timeout and turn cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the call cannot be prepared. It becomes that call's outcome, and the
+    /// rest of the batch proceeds.
     fn prepare_tool<'a>(
         &'a self,
         tool: &'a RegisteredTool,
@@ -1354,6 +1383,11 @@ pub trait ToolInvoker: Send + Sync {
     ///
     /// The runtime emits the canonical started and terminal lifecycle stages around this future.
     /// Implementations may emit only progress and waiting lifecycle updates through `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when execution fails. The runtime reports it as
+    /// [`RuntimeError::ToolExecution`], or as [`RuntimeError::Cancelled`] if the turn has closed.
     fn invoke_tool<'a>(
         &'a self,
         tool: &'a RegisteredTool,
@@ -1391,6 +1425,12 @@ pub enum ToolAuthorizationDecision {
 /// Host-injected authorization coordinator that evaluates a complete prepared batch.
 pub trait ToolAuthorizationCoordinator: Send + Sync {
     /// Authorize every request and return decisions in matching order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the batch cannot be authorized; no call in it is then invoked. The
+    /// runtime rejects a response of the wrong length with
+    /// [`RuntimeError::InvalidBatchResponse`].
     fn authorize_batch<'a>(
         &'a self,
         requests: &'a [ToolAuthorizationRequest],
@@ -1561,6 +1601,11 @@ pub struct RuntimePermissionRequest {
 /// Tool permission hook used before sensitive execution.
 pub trait PermissionPolicy: Send + Sync {
     /// Evaluate one requested tool call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the call cannot be evaluated; through this crate's authorization
+    /// adapters that fails authorization of the whole batch.
     fn evaluate_tool_call<'a>(
         &'a self,
         request: &'a RuntimePermissionRequest,
@@ -1649,6 +1694,9 @@ pub trait ProviderRequestIdentitySource: std::fmt::Debug + Send + Sync {
 }
 
 /// Reusable runtime for one or more agent turns.
+///
+/// Clones share turn ownership: only one turn is active at a time, and starting another cancels
+/// the previous one.
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     stream_buffer_capacity: NonZeroUsize,
@@ -1765,6 +1813,10 @@ impl AgentRuntime {
     /// Allocate and activate the runtime's next monotonic turn scope.
     ///
     /// Any prior runtime-owned scope is synchronously closed before this method returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the runtime's turn generation space is exhausted.
     #[must_use]
     pub fn begin_turn_scope(
         &self,
@@ -1775,7 +1827,8 @@ impl AgentRuntime {
         self.turns.begin_turn(turn_id, events, capabilities)
     }
 
-    /// Return the runtime's active turn generation, when one has been allocated.
+    /// Return the generation of the turn the runtime currently holds; `None` before the first turn
+    /// and after the latest one is completed or released.
     #[must_use]
     pub fn active_turn_generation(&self) -> Option<TurnGeneration> {
         self.turns.active_generation()
@@ -1794,6 +1847,10 @@ impl AgentRuntime {
     }
 
     /// Stream a complete provider/tool conversation through one canonical scoped event surface.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the selected async runtime, which is needed to spawn the worker.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn run_streaming_provider_tool_loop<P>(
@@ -1877,6 +1934,10 @@ impl AgentRuntime {
     ///
     /// Returns an error when provider execution, tool orchestration, host observation, scope
     /// completion, cancellation, or the whole-turn timeout fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the runtime's turn generation space is exhausted.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_provider_tool_loop<P, C, A, I, O, R>(
         &self,
@@ -1947,7 +2008,8 @@ impl AgentRuntime {
     ///
     /// # Errors
     ///
-    /// Returns an error under the same conditions as [`Self::run_provider_tool_loop`].
+    /// Returns an error under the same conditions as [`Self::run_provider_tool_loop`], except that
+    /// this method does not complete the scope.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_lines)]
     pub async fn run_provider_tool_loop_in_scope<P, C, A, I, O, R>(
@@ -2316,6 +2378,10 @@ impl AgentRuntime {
     ///
     /// Returns an error when provider invocation fails, the provider reports an error, the turn is
     /// cancelled, or the timeout expires.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the runtime's turn generation space is exhausted.
     pub async fn run_text_turn<P>(
         &self,
         provider: &mut P,
@@ -2328,6 +2394,10 @@ impl AgentRuntime {
     }
 
     /// Run a stateless text-generation turn and stream normalized events as they arrive.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the selected async runtime, which is needed to spawn the worker.
     #[must_use]
     pub fn run_streaming_text_turn<P>(
         &self,

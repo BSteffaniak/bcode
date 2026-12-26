@@ -90,8 +90,9 @@ impl InProcessProviderEventSink {
     ///
     /// # Errors
     ///
-    /// Returns an error when the event is adapter-owned, the turn is terminal, or
-    /// the configured event-count capacity is exhausted.
+    /// Returns an error when the event is adapter-owned, the turn is terminal, the
+    /// configured event-count capacity is exhausted, or the event exceeds the byte
+    /// limit or cannot be encoded.
     pub fn emit(&self, event: ProviderTurnEvent) -> Result<(), InProcessProviderEmitError> {
         if is_adapter_owned_event(&event) {
             return Err(InProcessProviderEmitError::AdapterOwnedEvent);
@@ -122,6 +123,11 @@ pub enum InProcessProviderEmitError {
 /// polling lifecycle, cancellation races, and cleanup required by [`ModelProviderInvoker`].
 pub trait InProcessModelProvider: Send + Sync + 'static {
     /// Run one provider round.
+    ///
+    /// # Errors
+    ///
+    /// The future returns a [`ProviderError`] when the round fails; the adapter delivers it as
+    /// the turn's error event.
     fn run_turn(
         &self,
         request: ModelTurnRequest,
@@ -198,6 +204,9 @@ where
     /// Close admission and acknowledge release without a timer.
     ///
     /// Admission closes on call, even if the returned future is never polled.
+    ///
+    /// # Errors
+    /// Never fails; the signature matches [`ModelProviderInvoker::shutdown_wait`].
     pub fn shutdown_wait(&mut self) -> RuntimeFuture<'_, ()> {
         self.closed = true;
         Box::pin(async { Ok(()) })

@@ -154,7 +154,7 @@ impl ScriptedProviderTurn {
         self
     }
 
-    /// Append a deterministic Tokio-clock delay.
+    /// Append a deterministic delay on the selected Switchy runtime clock.
     #[must_use]
     pub fn delay(mut self, delay: Duration) -> Self {
         self.actions.push_back(ScriptedProviderAction::Delay(delay));
@@ -188,10 +188,7 @@ pub struct CapturedProviderRequest {
     pub request: ModelTurnRequest,
 }
 
-/// Expected fields for one captured provider request.
-///
-/// Unconfigured fields are ignored. Configured fields use exact equality, making continuation and
-/// middleware assertions concise without hiding the complete captured request.
+/// Expectation for one field of a captured provider request: ignored, or an exact value.
 #[derive(Debug, Clone, Default, PartialEq)]
 enum Expected<T> {
     #[default]
@@ -200,6 +197,9 @@ enum Expected<T> {
 }
 
 /// Exact, opt-in field expectations for one captured provider request.
+///
+/// Unconfigured fields are ignored. Configured fields use exact equality, making continuation and
+/// middleware assertions concise without hiding the complete captured request.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptedRequestExpectation {
     provider_plugin_id: Expected<Option<String>>,
@@ -467,7 +467,8 @@ const fn assert_call_count(
 /// Deterministic in-process implementation of the production provider boundary.
 ///
 /// Clones share scripts and captures, which allows a probe to outlive a provider moved into an
-/// SDK stream or provider factory. Each `run_turn` consumes exactly one configured turn.
+/// SDK stream or provider factory. A `run_turn` call consumes one configured turn when first
+/// polled, unless the provider has been shut down.
 #[derive(Debug, Clone)]
 pub struct ScriptedProvider {
     state: Arc<Mutex<ScriptedProviderState>>,

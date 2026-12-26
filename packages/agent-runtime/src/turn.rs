@@ -167,7 +167,8 @@ impl TurnScopeOwner {
         )
     }
 
-    /// Return the currently active generation, when any turn has been allocated.
+    /// Return the generation of the turn this owner currently holds; `None` before the first turn
+    /// and after the latest one is completed or released.
     #[must_use]
     pub fn active_generation(&self) -> Option<TurnGeneration> {
         let generation = self.active_generation.load(Ordering::Acquire);
@@ -315,7 +316,8 @@ pub enum ScopedTurnEvent {
 /// asynchronous publication, it must carry the originating `TurnScope` and re-check it at its own
 /// final publication boundary.
 pub trait TurnEventSink: Send + Sync {
-    /// Accept an event whose turn scope is currently running.
+    /// Accept an event from a running turn scope, or a `Cancelled` invocation lifecycle event after
+    /// the scope has closed for cancellation.
     ///
     /// Returns `false` when the sink can no longer accept publication.
     fn emit(&self, event: ScopedTurnEvent) -> bool;
@@ -323,8 +325,9 @@ pub trait TurnEventSink: Send + Sync {
 
 /// Neutral host persistence seam for accepted scoped runtime events.
 ///
-/// The host sink calls this seam for runtime events, lifecycle events, and durable contributions.
-/// Transient contributions bypass persistence and are never passed to implementations.
+/// The host sink calls this seam for runtime events, lifecycle events, presentation updates, and
+/// durable contributions. Transient contributions bypass persistence and are never passed to
+/// implementations.
 ///
 /// Implementations must synchronously accept or reject the event. Durable storage may complete
 /// asynchronously after acceptance, but the implementation is responsible for owning any data it
@@ -794,8 +797,8 @@ impl TurnControl {
 
     /// Register an opaque cancellation handle while the turn remains running.
     ///
-    /// If cancellation already won the race, the handle is signalled immediately and is not
-    /// retained.
+    /// If the turn is no longer running, because it was cancelled or completed, the handle is
+    /// signalled immediately and is not retained, and this returns `false`.
     pub fn register_cancellation(
         &self,
         invocation_id: impl Into<String>,
