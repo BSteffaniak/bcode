@@ -17,7 +17,8 @@ use tower::ServiceExt;
 
 use crate::{
     AppState, ExplainOptions, Route, SessionRoutingState, app_state, build_app,
-    build_app_with_api_key_and_introspection, explain, merge_configured_resource_pools, plan_route,
+    build_app_with_api_key_and_introspection, build_runtime_routing_state, explain,
+    merge_configured_resource_pools, plan_route,
 };
 
 /// A provider that keeps the requests it gets.
@@ -1000,4 +1001,60 @@ async fn explain_can_force_the_judge_and_a_later_message() {
     let forced = explain_with(true, true).await;
     assert!(forced.features.is_first_message);
     assert_eq!(forced.selected_model.as_str(), "fair");
+}
+
+/// The upstream model that a configuration picks for a prompt if no provider reports its models.
+fn picked(config: &BrouterConfig, prompt: &str) -> String {
+    let request = serde_json::from_value(json!({
+        "model": "auto",
+        "messages": [{"role": "user", "content": prompt}],
+    }))
+    .expect("the request is valid");
+    let router = build_runtime_routing_state(config, Vec::new(), None).router;
+    let selected = router
+        .route_chat(&request, true)
+        .expect("a model should fit")
+        .selected_model;
+    router
+        .models()
+        .iter()
+        .find(|model| model.id == selected)
+        .expect("the router knows the model that it selects")
+        .upstream_model
+        .clone()
+}
+
+/// The fallback catalog adds models to a provider, which must not replace a configured one.
+#[test]
+fn catalog_models_do_not_win_over_a_configured_model() {
+    let config = serde_json::from_value::<BrouterConfig>(json!({
+        "providers": {"openai": {"base_url": "https://api.openai.com/v1"}},
+        "models": {"strong_cloud": {
+            "provider": "openai",
+            "model": "gpt-4.1",
+            "context_window": 128_000,
+            "input_cost_per_million": 2.0,
+            "output_cost_per_million": 8.0,
+            "quality": 90,
+            "capabilities": ["chat", "code", "json", "tools"],
+        }},
+    }))
+    .expect("the configuration is valid");
+    let models = build_runtime_routing_state(&config, Vec::new(), None).router;
+    assert!(models.models().len() > 1, "the catalog adds models");
+
+    let long = "word ".repeat(40_000);
+    for prompt in ["Hello there", "Write a Rust function", long.as_str()] {
+        assert_eq!(picked(&config, prompt), "gpt-4.1", "{prompt:.40}");
+    }
+}
+
+#[test]
+fn the_example_config_sends_code_to_its_strong_model() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../brouter.example.toml");
+    let config = brouter_config::load_config(&path).expect("the example should load");
+
+    for prompt in ["Hello there", "Write a Rust function"] {
+        assert_eq!(picked(&config, prompt), "gpt-4.1", "{prompt}");
+    }
 }
