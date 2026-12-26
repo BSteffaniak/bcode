@@ -120,15 +120,18 @@ pub(super) fn usable_overrides(
         let is_host = host_scopes.contains(scope.as_str());
         let mut kept = BTreeMap::new();
         for (key, action) in bindings {
+            let is_sequence = key.split_whitespace().count() > 1;
             let problem = if action.is_empty() {
-                None
+                (is_host && is_sequence).then(|| {
+                    "cannot be unbound, because this scope takes no key sequences".to_owned()
+                })
             } else if !scopes
                 .get(scope.as_str())
                 .is_some_and(|known| known.contains(action.as_str()))
             {
                 misplaced(&scopes, scope, action)
                     .map(|reason| format!("is bound to {action:?}, which {reason}"))
-            } else if is_host && key.split_whitespace().count() > 1 {
+            } else if is_host && is_sequence {
                 // The host's own screens act on single keys.
                 Some(format!(
                     "cannot trigger {action:?}, because this scope takes no key sequences"
@@ -378,6 +381,7 @@ mod tests {
                 "ctrl+r" = "app.exit"
                 "ctrl+nope" = "vox.toggle"
                 "g g" = "vox.toggle"
+                "x x" = "none"
                 "#
             ),
             [
@@ -387,6 +391,7 @@ mod tests {
                  a scope, such as [tui.keybindings.chat]",
                 "chat: \"g g\" cannot trigger \"vox.toggle\", because this scope takes no key \
                  sequences",
+                "chat: \"x x\" cannot be unbound, because this scope takes no key sequences",
             ]
         );
     }
