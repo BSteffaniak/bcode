@@ -123,7 +123,8 @@ fn wrong_version(plugin: &str, interface: &str, version: u32) -> Diagnostic {
 /// Templates are read from every enabled provider of `workflow-template/v1`; a template
 /// whose source does not parse is skipped with a warning. Validation is left to discovery,
 /// which reports a template's problems on its catalog entry. Findings from reading a source
-/// that parses, such as unknown fields, are dropped.
+/// that parses, such as unknown fields, become warnings here; the template stays usable without
+/// them.
 pub async fn collect_contributions(
     services: &Arc<dyn PluginServices>,
     linked: &[LinkedRuntime],
@@ -306,12 +307,23 @@ async fn collect_templates(
         }
         for (index, descriptor) in description.templates.into_iter().enumerate() {
             match crate::representation::parse(&descriptor.source, descriptor.format) {
-                Ok(document) => templates.push(Template {
-                    source: TemplateSource {
-                        plugin: plugin.clone(),
-                    },
-                    workflow: document.workflow,
-                }),
+                Ok(document) => {
+                    diagnostics.extend(document.diagnostics.iter().map(|finding| {
+                        Diagnostic::warning(
+                            finding.code.clone(),
+                            format!(
+                                "template {} from plugin {plugin}: {finding}",
+                                document.workflow.name
+                            ),
+                        )
+                    }));
+                    templates.push(Template {
+                        source: TemplateSource {
+                            plugin: plugin.clone(),
+                        },
+                        workflow: document.workflow,
+                    });
+                }
                 Err(errors) => {
                     let reasons: Vec<String> =
                         errors.into_iter().map(|error| error.message).collect();
