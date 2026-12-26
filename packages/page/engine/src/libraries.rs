@@ -4,7 +4,7 @@
 //! * **Loading.** [`PageLibraries::load`] reads a page's libraries through the host's
 //!   [`LibraryReader`] (the session artifact references of the page's artifact), in bounded
 //!   ranges, verifies each against its digest and caps it at the configured library size.
-//!   Hosts call it off the draw path (layout runs on a blocking worker).
+//!   It blocks, also as part of a layout: call it off the draw path.
 //! * **Sharing.** Verified bytes are cached by digest for the process, within
 //!   [`MAX_CACHED_LIBRARY_BYTES`] (least recently used first out), so a library used by many
 //!   pages is read once. The script engine compiles a library once per process too: its
@@ -45,9 +45,9 @@ pub trait LibraryReader: Send + Sync {
 #[cfg(feature = "client")]
 /// Reads page libraries through the daemon's bounded session artifact ranges.
 ///
-/// The page artifact's references serve its libraries from the session's page store. Layout
-/// calls it from blocking workers, never the draw path. A read blocks on the runtime, so it
-/// panics when made from an asynchronous task.
+/// The page artifact's references serve its libraries from the session's page store. A read
+/// blocks on the runtime, so it panics when made from an asynchronous task. A layout reads on
+/// the thread that calls it.
 #[derive(Clone)]
 pub struct ClientLibraryReader {
     client: bcode_client::BcodeClient,

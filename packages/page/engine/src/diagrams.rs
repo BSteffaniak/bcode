@@ -2,14 +2,15 @@
 //!
 //! A page's diagram blocks (`<pre class="mermaid">`, see [`bcode_page::diagrams`]) are drawn
 //! before the page loads, so the page itself needs no script: the drawing is laid out like
-//! any other markup, in the terminal, a browser view and an export alike.
+//! any other markup. A browser view or an export shows the source unless the host draws the
+//! page first ([`DiagramRenderer::expand_schemes`]).
 //!
 //! * **Forms.** With graphics a diagram is self-contained SVG ([`DiagramForm::Svg`]), laid out
 //!   and rasterized like any inline SVG. Without graphics it is `bmux_mermaid`'s box-drawing
 //!   cell grid ([`DiagramForm::Cells`]), a preformatted block colored in the page's palette,
 //!   so terminals that show no images still show the diagram rather than its source.
-//! * **Off the draw path.** Hosts reach it through [`crate::PageLayoutWorker::layout`] and live
-//!   jobs, which run on blocking tasks.
+//! * **Off the draw path.** Drawing runs on the calling thread, also through
+//!   [`crate::PageLayoutWorker::layout`]: call it from a blocking task.
 //! * **Cached by content.** Drawings are kept by the digest of their source, theme and form
 //!   (bounded), and expanded pages by their rendering key, so a section laid out again at
 //!   another width or redrawn reuses them.
@@ -293,9 +294,9 @@ impl DiagramRenderer {
 
     /// `page` with its diagram blocks drawn as SVG in both `light` and `dark` palettes, for a
     /// reader whose color scheme is not known (a browser view or an export): each block
-    /// becomes both drawings ([`bcode_page::style::schemed_diagram`]), and the page's browser
-    /// stylesheet shows one. The page's own diagram theme is not used. `page` itself when it
-    /// has none.
+    /// becomes both drawings ([`bcode_page::style::schemed_diagram`]), and both show unless the
+    /// page carries [`bcode_page::style::browser_stylesheet`]. The page's own diagram theme is
+    /// not used. `page` itself when it has no diagram blocks.
     #[must_use]
     pub fn expand_schemes(
         &self,

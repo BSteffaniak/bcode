@@ -1,8 +1,8 @@
 //! Live pages: scripts, input forwarding, ticks and the `bcode` bridge.
 //!
 //! * **Engine hooks.** Every document gets the `bcode` bridge object (`window.bcode.send`),
-//!   console output goes to the debug log (never the terminal), and `localStorage` of pages
-//!   whose policy persists storage is kept under the session's page store
+//!   console output goes to the log ([`LogConsole`]), and `localStorage` of pages whose policy
+//!   persists storage is kept under the session's page store
 //!   (`pages/storage/<page-id>.json`, bounded by the page storage limit).
 //! * **Live work.** Input for a focused page and ticks of visible scripted pages run as one
 //!   bounded job at a time outside drawing ([`LiveWork::run`]): the job dispatches the queued
@@ -87,7 +87,10 @@ impl PageEngineConfig {
     }
 }
 
-/// Console output of pages: the debug log, never the terminal.
+/// Logs the console output of pages, never to the terminal.
+///
+/// Only the first line of a message is logged: errors and warnings at debug level, the rest at
+/// trace level.
 pub struct LogConsole;
 
 impl bmux_html::ConsoleSink for LogConsole {

@@ -8,15 +8,15 @@
 //!
 //! * **Layout.** [`PageLayoutWorker`] loads a page into a `bmux_html` document (cached per
 //!   page rendering, bounded), lays it out at a width with a light or dark color scheme and
-//!   rasterizes its image islands when the terminal shows images. Hosts call it off the draw
-//!   path. Engine panics are caught by the engine and reported as error snapshots; the worker
-//!   keeps their messages out of the terminal.
+//!   rasterizes its image islands when the terminal shows images. It blocks: call it off the
+//!   draw path. Engine panics are caught by the engine and reported as error snapshots; the
+//!   worker keeps their messages out of the terminal.
 //! * **Diagrams.** A page's Mermaid blocks are drawn natively by `bmux_mermaid` before it
 //!   loads ([`diagrams`]): as SVG with graphics, as a box-drawing text grid without, cached by
 //!   content. No script or JS engine is involved.
 //! * **Libraries.** Fetched scripts and stylesheets a page references by digest load through
 //!   [`libraries::PageLibraries`] (the host's [`libraries::LibraryReader`], verified, cached
-//!   for the process within a memory budget) before the page loads, off the draw path.
+//!   for the process within a memory budget) before the page loads.
 //! * **Policy.** A page's own policy and `[page]` configuration decide whether its scripts run
 //!   ([`PageEngineConfig`]); the terminal installs no network resolver.
 //! * **Streaming pages.** A page still being written lays out through
@@ -88,7 +88,7 @@ struct WorkerInner {
     streams: streaming::Streams,
 }
 
-/// Lays pages out and runs them with the `bmux_html` engine, outside drawing.
+/// Lays pages out and runs them with the `bmux_html` engine, blocking the caller.
 #[derive(Clone)]
 pub struct PageLayoutWorker {
     inner: Arc<WorkerInner>,
@@ -153,8 +153,8 @@ impl PageLayoutWorker {
     }
 
     /// A worker over `engine` under `config` (`[page] js` and `[page.limits]`). Every document
-    /// gets the `bcode` bridge object, logs its console to the debug log and persists
-    /// `localStorage` when its policy asks for it ([`live`]).
+    /// gets the `bcode` bridge object, logs its console and persists `localStorage` when its
+    /// policy asks for it ([`live`]).
     #[must_use]
     pub fn with_engine_config(engine: bmux_html::HtmlEngine, config: PageEngineConfig) -> Self {
         install_panic_hook();
