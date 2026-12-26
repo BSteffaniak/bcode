@@ -344,8 +344,8 @@ impl PrunedSource {
         })
     }
 
-    /// A source reporting to `sink` that compares watched directories' entries (names,
-    /// sizes and modification times) every `interval` instead of using native events.
+    /// A source reporting to `sink` that compares watched directories' entries (names and
+    /// modification times in whole seconds) every `interval` instead of using native events.
     ///
     /// # Errors
     /// * [`SourceError`] when its polling thread cannot start.

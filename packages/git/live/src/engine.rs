@@ -59,6 +59,9 @@ pub enum Request {
     /// Scan every worktree fully.
     Full,
     /// Check the index and `HEAD` of every worktree, as after running a git command.
+    ///
+    /// Without watching, changes to files alone (as by `git restore`) are found only by
+    /// [`Self::Full`].
     Check,
     /// Count the client's own worktree's lines this way from now on.
     Counts(CountsMode),
