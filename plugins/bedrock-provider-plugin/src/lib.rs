@@ -4163,8 +4163,8 @@ impl BedrockTransport {
 
     /// Whether this transport talks to the Mantle endpoint rather than Bedrock Runtime.
     ///
-    /// Mantle has no Bedrock control-plane discovery API, so configured model membership is
-    /// authoritative for every Mantle flavor.
+    /// Mantle has no Bedrock control-plane discovery API, so model lists for every Mantle flavor
+    /// come from the configured models and the catalog, not from discovery.
     const fn is_mantle(self) -> bool {
         matches!(self, Self::MantleAnthropic | Self::MantleOpenAi)
     }
@@ -5226,12 +5226,13 @@ async fn cached_or_new_discovery(
 /// Discovery is normally warmed at plugin activation, so this wait only matters on the very
 /// first picker open (or after a profile switch) and keeps the picker path bounded.
 const PICKER_DISCOVERY_WAIT: Duration = Duration::from_millis(1500);
-/// How long a recorded discovery failure suppresses new control-plane discovery attempts.
+/// How long a recorded discovery failure suppresses new control-plane discovery attempts by a
+/// picker that has no cached model list.
 ///
 /// Every model request build lists models several times. When live discovery fails (for example
 /// a Bedrock API key without control-plane access, or an offline host), re-running the paginated
 /// discovery calls on each list would add a full network round trip per call while the host still
-/// expands membership from the bundled catalog. The picker therefore retries a failure at most
+/// expands membership from the bundled catalog. Such a picker therefore retries a failure at most
 /// once per cooldown; `validate_config` is not suppressed and runs discovery again.
 const DISCOVERY_FAILURE_RETRY_COOLDOWN: Duration = Duration::from_mins(1);
 
