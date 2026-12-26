@@ -394,7 +394,8 @@ pub struct PullRequestsConfig {
     /// Seconds between refreshes while the client is open, at least 30 (also refreshed after
     /// fetch, pull and push).
     pub refresh_seconds: u64,
-    /// Remote whose host and repository are asked about.
+    /// Remote whose host and repository are asked about; if it is missing or its URL names no
+    /// repository, the first remote whose URL does.
     pub remote: String,
     /// GitHub Enterprise hosts to treat as GitHub.
     pub enterprise_hosts: Vec<String>,
@@ -656,7 +657,8 @@ pub struct CustomCommand {
     #[serde(default = "default_custom_scope")]
     pub scope: String,
     /// Shell command template. Placeholders: `{file}`, `{branch}`, `{commit}`, `{remote}`,
-    /// `{tag}`, `{stash}`, `{current_branch}`, `{repo}` and `{prompt.<name>}`.
+    /// `{tag}`, `{stash}`, `{current_branch}`, `{repo}` and `{prompt.<name>}`. Values are
+    /// inserted already shell-quoted (`''` when there is none), so do not quote placeholders.
     pub command: String,
     /// Help text.
     #[serde(default)]
@@ -762,7 +764,9 @@ pub struct LoadedConfig {
     /// Files whose change may change the theme: configuration candidates of both families,
     /// present or not, and the user state file.
     pub appearance_files: Vec<PathBuf>,
-    /// Problems found while loading; defaults are used for affected sections.
+    /// Problems found while loading.
+    ///
+    /// One invalid or unknown git UI setting leaves all of [`Self::ui`] at its defaults.
     pub diagnostics: Vec<String>,
     /// bcode user configuration directory.
     pub config_dir: PathBuf,

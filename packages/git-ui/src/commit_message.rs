@@ -126,7 +126,8 @@ pub fn subscription(files: Vec<PathBuf>) -> Subscription<Msg> {
 }
 
 /// A filesystem watcher on the folders holding `files` (which may not exist yet), sending one
-/// unit per relevant event. `None` when nothing could be watched.
+/// unit per relevant event. Files whose folder does not exist are skipped. `None` when nothing
+/// could be watched.
 #[must_use]
 pub fn watch(
     files: &[PathBuf],

@@ -30,7 +30,8 @@ pub struct RunOptions {
     /// Host capabilities.
     pub host: Arc<dyn GitUiHost>,
     /// Message for the first commit editor of the session; the binaries pass
-    /// `$BCODE_GIT_COMMIT_MSG` (see [`commit_message_from_env`]).
+    /// `$BCODE_GIT_COMMIT_MSG` (see [`commit_message_from_env`]). Ignored unless
+    /// `commit.prefill` is on and `commit.sources` includes `env`.
     pub commit_message: Option<String>,
     /// Where panel layouts are remembered; `None` uses the default state directory. When
     /// set, cached pull requests are kept in its `pull-requests` directory too.

@@ -8,7 +8,9 @@ use crate::popup::MenuItem;
 /// What a host contribution relates to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostContext {
-    /// Staged changes about to be committed.
+    /// Neither a commit nor a file in the Files panel is selected.
+    ///
+    /// Nothing need be staged.
     StagedChanges,
     /// A selected commit.
     Commit(String),
@@ -18,12 +20,14 @@ pub enum HostContext {
 
 /// Host-provided capabilities. Every method has a neutral default.
 pub trait GitUiHost: Send + Sync {
-    /// Host name shown in the UI chrome.
+    /// Host name shown in the command palette's title.
     fn name(&self) -> String {
         "bcode git".to_owned()
     }
 
     /// Extra menu entries for a context, appended to the command palette.
+    ///
+    /// Their hotkeys do not select them, as typing filters the palette.
     fn menu_items(&self, _context: &HostContext) -> Vec<MenuItem> {
         Vec::new()
     }
