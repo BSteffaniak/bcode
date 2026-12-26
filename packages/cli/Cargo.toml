@@ -101,6 +101,7 @@ sshenv_vault = { workspace = true, features = ["windows-dpapi"] }
 sshenv_vault = { workspace = true }
 
 [dev-dependencies]
+bcode_compressed_session_search_plugin = { workspace = true, features = ["testing"] }
 bcode_hello_plugin = { workspace = true }
 switchy            = { workspace = true, features = ["database"] }
 tempfile           = { workspace = true }
