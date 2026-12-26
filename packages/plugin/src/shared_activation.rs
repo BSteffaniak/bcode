@@ -1274,7 +1274,7 @@ impl ProductHostJob {
         Ok(index)
     }
 
-    /// Read a bounded page of idempotent operation keys, including ack tombstones.
+    /// Read a page of at most 100 idempotent operation keys, including ack tombstones.
     /// The returned index remains meaningful only through this job capability.
     ///
     /// # Errors
