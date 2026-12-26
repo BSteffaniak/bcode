@@ -8,9 +8,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BCODE_TESSERACT_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=BCODE_LEPTONICA_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=BCODE_TESSERACT_LIB_DIR");
-    println!("cargo:rerun-if-env-changed=BCODE_TESSERACT_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=BCODE_LEPTONICA_LIB_DIR");
-    println!("cargo:rerun-if-env-changed=BCODE_LEPTONICA_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=BCODE_TESSDATA_PREFIX");
     println!("cargo:rerun-if-env-changed=BCODE_TESSERACT_ARTIFACT_CACHE");
     println!("cargo:rerun-if-env-changed=BCODE_TESSERACT_SOURCE_CACHE");

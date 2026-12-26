@@ -119,7 +119,9 @@ impl AppState {
                     "cursor_gap" => (StatusCode::GONE, "cursor_gap"),
                     "turn_unavailable" => (StatusCode::NOT_FOUND, "turn_unavailable"),
                     "capacity_exhausted" => (StatusCode::TOO_MANY_REQUESTS, "capacity_exhausted"),
-                    "invalid_request" => (StatusCode::BAD_REQUEST, "invalid_request"),
+                    "invalid_request" | "start_envelope_rejected" => {
+                        (StatusCode::BAD_REQUEST, "invalid_request")
+                    }
                     "cleanup_pending" => (StatusCode::CONFLICT, "cleanup_pending"),
                     _ => (StatusCode::SERVICE_UNAVAILABLE, "model_host_failed"),
                 };

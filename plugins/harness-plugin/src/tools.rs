@@ -48,7 +48,7 @@ fn advanced_definition(op: &str) -> ToolDefinition {
         ),
         "interrupt" => (
             format!(
-                "Request interruption of a delegated external agent session's active turn. Simple form: session_id. Acknowledgement is not settlement; poll harness.result. Advanced form: {ADVANCED_DESCRIPTION}"
+                "Request interruption of the active turn of a delegated child session, a Bcode child or an external agent. Simple form: session_id. Acknowledgement is not settlement; poll harness.result. Advanced form: {ADVANCED_DESCRIPTION}"
             ),
             json!({"type":"object", "additionalProperties":false, "properties": {
                 "session_id": {"type":"string", "description":"Delegated child session_id."},

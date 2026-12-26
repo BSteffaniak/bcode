@@ -19,7 +19,7 @@ use bcode_plugin_sdk::{ServiceCancellation, ServiceResponse};
 use bmux_plugin_sdk::author::{self, Call, Declarations, Plugin};
 use bmux_plugin_sdk::typed_dispatch::TypedServiceEventSink;
 use model::contract::v1::ModelProvider;
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde::{Serialize, de::DeserializeOwned};
 use setup::contract::auth_broker_setup;
 use std::{
@@ -159,11 +159,19 @@ impl Broker {
                 .header("content-type", "application/json")
                 .body(body);
         }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| "broker_transport_failed")?;
-        if !response.status().is_success() {
+        let mut response = request.send().await.map_err(|error| {
+            if error.is_connect() {
+                "broker_unreachable"
+            } else {
+                "broker_transport_failed"
+            }
+        })?;
+        let status = response.status();
+        // A server or gateway error, or a timeout, may follow after the broker acted on the request.
+        if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
+            return Err("broker_request_refused");
+        }
+        if !status.is_success() {
             return Err("broker_request_rejected");
         }
         if response
@@ -246,6 +254,19 @@ fn start_body(request: &model::ModelTurnRequest) -> Result<StartBody, Failure> {
     .validate_public()
     .map_err(|_| "broker_invalid_normalized_request")?;
     Ok(body)
+}
+/// Whether a failed start proves that the broker started nothing: the request never left, or the
+/// broker refused it.
+fn proves_nothing_started(failure: Failure) -> bool {
+    matches!(
+        failure,
+        "broker_request_refused"
+            | "broker_unreachable"
+            | "broker_lease_expired"
+            | "broker_request_too_large"
+            | "broker_transport_unavailable"
+            | "invalid_broker_route"
+    )
 }
 fn turn_path(id: &str, operation: &str) -> Result<String, Failure> {
     if id.is_empty()
@@ -536,9 +557,22 @@ impl AuthBrokerProviderPlugin {
             state.reserve_start(request_id, broker.expires_at)?;
         }
         // An uncertain remote start retains its bounded reservation. Never automatically retry.
-        let started: wire::StartResponse = self
+        let started: wire::StartResponse = match self
             .remote(broker.clone(), "/v1/turns".to_owned(), Some(body))
-            .await?;
+            .await
+        {
+            Ok(started) => started,
+            Err(failure) => {
+                if proves_nothing_started(failure) {
+                    self.state
+                        .lock()
+                        .map_err(|_| "broker_state_unavailable")?
+                        .starts
+                        .remove(request_id);
+                }
+                return Err(failure);
+            }
+        };
         turn_path(&started.turn_id, "poll")?;
         let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
         if state.turns.contains_key(&started.turn_id) {

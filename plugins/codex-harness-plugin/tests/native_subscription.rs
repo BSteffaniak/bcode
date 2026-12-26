@@ -1,11 +1,8 @@
 #![cfg(unix)]
 //! Opt-in exact-version subscription acceptance through the production session API.
-//! No native transcript or account identity is printed. Background settlement and
-//! subsequent conditional start remain unproven, even after a successful turn.
-use bcode_codex_harness_plugin::{
-    session::CodexSession,
-    transport::{CodexError, Launch},
-};
+//! No native transcript or account identity is printed. Background settlement
+//! remains unproven, even after a successful turn.
+use bcode_codex_harness_plugin::{session::CodexSession, transport::Launch};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessCompleteness, HarnessContinuation,
     HarnessDeliveryState, HarnessObservationKind, HarnessPlacement, HarnessSessionBinding,
@@ -113,7 +110,7 @@ fn isolated_invocation() {
 }
 
 #[test]
-#[ignore = "explicit opt-in: spends one existing ChatGPT subscription turn on exact Codex 0.164.0"]
+#[ignore = "explicit opt-in: spends two existing ChatGPT subscription turns on exact Codex 0.164.0"]
 fn installed_native_subscription_exact_first_turn() {
     if std::env::var_os(CHILD).is_none() {
         isolated_invocation();
@@ -269,13 +266,19 @@ fn installed_native_subscription_exact_first_turn() {
     let mut subsequent = retained_submission.clone();
     subsequent.submission_id = uuid::Uuid::new_v4().to_string();
     subsequent.attempt_id = uuid::Uuid::new_v4().to_string();
-    assert!(matches!(
-        session.submit(&subsequent),
-        Err(CodexError::Unsupported)
-    ));
+    // The first turn's completion was observed, so the next one is admitted.
+    let next = session
+        .submit(&subsequent)
+        .expect("native later submission failed");
+    assert!(
+        next.state == HarnessDeliveryState::NativeAccepted,
+        "native later turn/start not accepted"
+    );
+    assert!(next.submission_id == subsequent.submission_id);
+    assert!(next.native_request_id != receipt.native_request_id);
     eprintln!(
         "native_codex version=0.164.0 sha256_verified=true chatgpt=true ephemeral=true \
          exact_acceptance=true final_item=true terminal=completed settlement_proven=false \
-         subsequent_start=unsupported tool_observed=false"
+         subsequent_start=accepted tool_observed=false"
     );
 }

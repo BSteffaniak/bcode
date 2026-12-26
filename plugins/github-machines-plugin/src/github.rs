@@ -583,7 +583,7 @@ impl Github {
             _ => (
                 MachineState::Starting,
                 Some(
-                    "waiting for a free runner; your account's other jobs may come first"
+                    "waiting for a free runner; other jobs of the repository's owner may come first"
                         .to_owned(),
                 ),
             ),
