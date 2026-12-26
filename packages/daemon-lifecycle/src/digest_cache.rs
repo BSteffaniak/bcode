@@ -256,18 +256,39 @@ fn sha256_from_start(file: &mut fs::File, path: &Path) -> Result<String, DaemonL
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Whether this process is a Cargo test harness: its executable sits in a target profile's
-/// `deps` directory, where Cargo builds unit and integration test binaries.
+/// Whether this process is a Cargo test harness: its executable sits where Cargo builds unit and
+/// integration test binaries.
 fn cargo_test_harness() -> bool {
     static HARNESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HARNESS.get_or_init(|| {
-        std::env::current_exe().is_ok_and(|executable| {
-            executable
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == "deps")
-        })
+        std::env::current_exe().is_ok_and(|executable| is_cargo_build_output(&executable))
     })
+}
+
+/// Whether Cargo compiled to `executable` itself, rather than linking or copying a finished
+/// program there: `PROFILE/deps/NAME-HASH`, or `PROFILE/build/PACKAGE/HASH/out/NAME-HASH` since
+/// Rust 1.101.
+fn is_cargo_build_output(executable: &Path) -> bool {
+    let Some(directory) = executable.parent() else {
+        return false;
+    };
+    if directory.file_name().is_some_and(|name| name == "deps") {
+        return true;
+    }
+    let unit = directory.parent();
+    let build = unit.and_then(Path::parent).and_then(Path::parent);
+    directory.file_name().is_some_and(|name| name == "out")
+        && build
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "build")
+        && unit
+            .and_then(Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .zip(executable.file_stem().and_then(std::ffi::OsStr::to_str))
+            .is_some_and(|(hash, name)| {
+                name.strip_suffix(hash)
+                    .is_some_and(|name| name.ends_with('-'))
+            })
 }
 
 /// The persistent cache under `state_dir`, unless that would be the user's real state.
@@ -369,6 +390,23 @@ mod tests {
     /// Let a just-written file settle, so its digest may be reused.
     fn settle() {
         std::thread::sleep(super::COARSE_SETTLE + std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn test_binaries_are_recognized_in_every_layout_of_cargo() {
+        let output = |path: &str| super::is_cargo_build_output(std::path::Path::new(path));
+        assert!(output("/work/target/debug/deps/bcode_cli-2dd560d0ae9ed157"));
+        assert!(output(
+            "/work/target/debug/build/bcode_cli/2dd560d0ae9ed157/out/bcode_cli-2dd560d0ae9ed157"
+        ));
+        assert!(output(
+            "/work/target/debug/build/bcode_cli/2dd560d0ae9ed157/out/bcode_cli-2dd560d0ae9ed157.exe"
+        ));
+        // Finished programs, and programs that a build script or a person put in an `out` folder.
+        assert!(!output("/work/target/debug/bcode"));
+        assert!(!output("/home/someone/.local/bin/bcode"));
+        assert!(!output("/work/build/bcode/release/out/bcode"));
+        assert!(!output("/out/bcode-2dd560d0ae9ed157"));
     }
 
     /// Test binaries derive their artifact identity through this cache: they must never
