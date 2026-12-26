@@ -66,7 +66,8 @@ fn write(path: &Path, days: &Days) -> std::io::Result<()> {
 }
 
 impl Usage {
-    /// Keep the record in `file`. A damaged record is replaced: it only informs.
+    /// Keep the record in `file`. An unreadable or damaged record counts as empty and is later
+    /// overwritten, which also starts daily limits over.
     #[must_use]
     pub fn open(file: PathBuf) -> Self {
         let days = std::fs::read(&file)
@@ -173,6 +174,9 @@ impl Meter {
     }
 
     /// Take the next part of the answer.
+    ///
+    /// No tokens are read from an event line, or an answer that is not an event stream, over
+    /// 16 MiB.
     pub fn read(&mut self, chunk: &[u8]) {
         if !self.events {
             self.keep(chunk);

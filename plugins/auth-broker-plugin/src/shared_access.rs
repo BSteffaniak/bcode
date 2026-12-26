@@ -30,7 +30,7 @@ const CLIENT_WAIT: Duration = Duration::from_secs(45);
 /// Short-lived upstream access. The token never appears in `Debug` output.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccessToken {
-    /// Bearer value sent upstream.
+    /// The secret itself, such as a bearer token or API key.
     pub token: String,
     /// Absolute UNIX-seconds expiry.
     pub expires_at: u64,
