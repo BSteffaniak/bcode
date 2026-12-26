@@ -20,6 +20,7 @@ env = "OPENAI_API_KEY"
 
 [plugins.config."bcode.auth-broker".serve]
 bind = "127.0.0.1:8080"
+trusted_tls_ingress = false
 
 [plugins.config."bcode.auth-broker".serve.relay]
 origin = "https://broker.example"
@@ -34,7 +35,9 @@ base_url = "https://api.openai.com"
 header = "bearer"      # or "api_key" for `x-api-key`, as Anthropic uses
 ```
 
-Start it with `bcode plugin call auth-broker/v1 serve --daemon`. `serve.audience` and `serve.allow`
+With Bcode's daemon running (`bcode server run`), start it with
+`bcode --request-timeout-secs 2592000 plugin call auth-broker/v1 serve --daemon`. The broker serves
+only while that call is open, and the default timeout ends it after 15 seconds. `serve.audience` and `serve.allow`
 are needed only for the model gateway. The client commands (`init`, `token`, `connect`,
 `machines`) are described in the [client plugin](../auth-broker-provider-plugin/README.md).
 
@@ -90,7 +93,9 @@ Commits keep whatever author Git is configured with.
 ### Other services, and limiting requests
 
 Any HTTPS API that takes a bearer token or `x-api-key` can be offered. `routes` limits what
-machines may ask of it. This lets a machine on boat.dev change its own timer and nothing else:
+machines may ask of it: each entry is a method or `*`, a space, and a path below `base_url` in which
+`*` stands for any one part. This lets a machine on boat.dev look at itself and change its own timer,
+and nothing else:
 
 ```toml
 [plugins.config."bcode.auth-broker".credential_grants.boat]
@@ -182,7 +187,7 @@ subject = "repo:owner/repository:ref:refs/heads/main"
 Launch using the selected executable/config/state root:
 
 ```text
-bcode plugin call auth-broker/v1 serve --daemon
+bcode --request-timeout-secs 2592000 plugin call auth-broker/v1 serve --daemon
 ```
 
 Missing/malformed admission disables the gateway rather than breaking unrelated daemon startup.
@@ -202,10 +207,19 @@ fit the bounded reader. Credentials must use sshenv, no auth pool, and explicit 
 come from sshenv's cryptographic entropy source. Identity values are zeroizing host memory and
 never enter wire contracts or broker-plugin config. The directory retains an exclusive owner.
 
-**Enrollment/migration launcher gap:** normal `bcode auth login` writes a legacy vault, not this
-retained custody directory. Existing authentication alone is therefore not yet the complete
-connect-once path. An explicit authorized enrollment/import command must initialize retained
-custody through the provider-auth lifecycle APIs; this server does not guess, migrate or create it.
+**Enrollment:** normal `bcode auth login` writes a legacy vault, not this retained custody
+directory. Initialize it with the explicit command, in an interactive terminal:
+
+```text
+bcode auth broker-setup initialize --provider openai --profile broker-owner \
+  --directory /var/lib/bcode/broker-custody --identity-file /run/credentials/bcode/age-identity \
+  --recipient <public age recipient>
+```
+
+The profile must already set `provider_id`, `owner_plugin_id`, a subscription sign-in `scheme`,
+`backend = "sshenv"` and `settings.device_seal = "off"`. The command asks you to type `CONNECT`.
+`bcode auth broker-setup reconnect` (stop the broker first; type `RECONNECT`) and `readiness` take
+the same arguments without `--recipient`. This server does not migrate or create custody itself.
 
 The server adapter uses centralized profile/target resolution and the existing provider-owned
 start bridge. Provider refresh begin/commit remains on that provider bridge; the broker never
