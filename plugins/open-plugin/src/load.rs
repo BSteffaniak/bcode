@@ -8,8 +8,7 @@
 //!   ones are skipped unless [`Transport`] admits them. What a fetched stylesheet references on
 //!   its own origin is fetched with it, without asking, unless denied. These checks apply to
 //!   the referenced URL: a redirect from it to another `https` URL is followed. Fetched
-//!   subresources are inlined into the document, so the engine needs no network for them,
-//!   except those in `srcset` or SVG image `href`s, which are left as paths nothing serves.
+//!   subresources are inlined into the document, so the engine needs no network for them.
 //! * Files next to an opened file (relative references) are read from its directory, never
 //!   outside it.
 //! * Runtime requests (`fetch()`, `XMLHttpRequest`) of a page opened from a URL reach its own
@@ -290,9 +289,7 @@ impl Loaded {
 }
 
 /// Fetch the allowed subresources of `page` (and the asked ones when `allow_asked`) and
-/// inline them into the document (but see the [module](self) on `srcset` and SVG images).
-///
-/// Fetching is bounded by [`FetchLimits::default`]; `[page.limits] library_mb` is not applied.
+/// inline them into the document. `limits` bounds the fetching.
 #[must_use]
 pub fn finish(
     page: Fetched,
@@ -300,6 +297,7 @@ pub fn finish(
     allow_asked: bool,
     rules: &SourceRules,
     fetcher: &dyn Fetcher,
+    limits: FetchLimits,
 ) -> Loaded {
     let mut issues = plan.skipped;
     let mut approved: BTreeSet<String> = plan.allowed.into_iter().collect();
@@ -319,7 +317,7 @@ pub fn finish(
         rules,
         &page.transport(),
         fetcher,
-        FetchLimits::default(),
+        limits,
     );
     issues.extend(localized.issues);
     let assets: BTreeMap<String, (String, Vec<u8>)> = localized
@@ -496,6 +494,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["https://no.example/d.png", "http://plain.example/e.png"]
         );
+    }
+
+    /// Answers every request with a script of this size.
+    struct Script(usize);
+
+    impl Fetcher for Script {
+        fn fetch(
+            &self,
+            url: &Url,
+            _transport: &Transport,
+            max_bytes: u64,
+            _timeout: Duration,
+        ) -> Result<bcode_page::resources::Fetched, String> {
+            if self.0 as u64 > max_bytes {
+                return Err(format!("it is larger than {max_bytes} bytes"));
+            }
+            Ok(bcode_page::resources::Fetched {
+                bytes: vec![b';'; self.0],
+                content_type: Some("text/javascript".to_owned()),
+                url: url.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn the_configured_library_size_bounds_fetched_scripts() {
+        let load = |library_mb| {
+            let mut config = bcode_config::PageConfig::default();
+            config.limits.library_mb = library_mb;
+            let fetched = Fetched {
+                target: Target::Stdin,
+                html: r#"<script src="/lib.js"></script>"#.to_owned(),
+                origin: Origin::Web(Url::parse("https://site.example/").unwrap()),
+            };
+            let rules = SourceRules::default();
+            let plan = plan(&fetched, &rules);
+            finish(
+                fetched,
+                plan,
+                false,
+                &rules,
+                &Script(3 * 1024 * 1024 / 2),
+                crate::render::EngineSettings::of(&config).fetch,
+            )
+        };
+        let small = load(1);
+        assert_eq!((small.fetched, small.issues.len()), (0, 1));
+        let large = load(2);
+        assert_eq!((large.fetched, large.issues.len()), (1, 0));
     }
 
     #[test]

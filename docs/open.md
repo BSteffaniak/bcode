@@ -90,6 +90,9 @@ labelled box. Use `-i` to see graphics.
 js = "on"                  # off: no page scripts in `bcode open` either
 open_origin_fetch = true   # pages opened from a URL may fetch() their own origin
 
+[page.limits]
+library_mb = 12            # largest fetched script or stylesheet (at most 16)
+
 [page.sources]             # subresources on other hosts
 allow = ["cdn.jsdelivr.net"]
 deny = []

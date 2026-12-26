@@ -11,6 +11,7 @@ use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::prelude::{Line, Span, Style};
 
 use crate::load::Loaded;
+use bcode_page::resources::FetchLimits;
 
 /// Most rows a printed page has.
 pub const MAX_PRINTED_ROWS: u32 = 20_000;
@@ -28,6 +29,8 @@ pub struct EngineSettings {
     pub limits: bmux_html::models::ResourceLimits,
     /// Whether a page opened from a URL may request its own origin at runtime.
     pub origin_fetch: bool,
+    /// Bounds of fetching a page's subresources (`[page.limits] library_mb`).
+    pub fetch: FetchLimits,
 }
 
 impl Default for EngineSettings {
@@ -36,6 +39,7 @@ impl Default for EngineSettings {
             scripts: true,
             limits: bmux_html::models::ResourceLimits::default(),
             origin_fetch: true,
+            fetch: FetchLimits::default(),
         }
     }
 }
@@ -53,6 +57,7 @@ impl EngineSettings {
                 ..bmux_html::models::ResourceLimits::default()
             },
             origin_fetch: config.open_origin_fetch,
+            fetch: FetchLimits::with_library_mb(config.limits.library_mb),
         }
     }
 }

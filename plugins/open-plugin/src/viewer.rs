@@ -266,6 +266,7 @@ impl Viewer {
             allow_asked,
             &self.rules,
             self.fetcher.as_ref(),
+            self.settings.fetch,
         );
         let document = match crate::render::load_document(
             &self.engine,

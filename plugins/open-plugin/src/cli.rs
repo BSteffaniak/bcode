@@ -105,7 +105,14 @@ fn run(cli: OpenCli) -> io::Result<()> {
     }
     let document = crate::load::fetch_document(&target, fetcher.as_ref())?;
     let plan = crate::load::plan(&document, &config.rules);
-    let loaded = crate::load::finish(document, plan, false, &config.rules, fetcher.as_ref());
+    let loaded = crate::load::finish(
+        document,
+        plan,
+        false,
+        &config.rules,
+        fetcher.as_ref(),
+        config.settings.fetch,
+    );
     report_issues(&mut io::stderr().lock(), &loaded.issues);
     let width = cli.width.unwrap_or_else(|| {
         if stdout_is_terminal {
