@@ -469,9 +469,9 @@ pub struct ServerState {
     host_failures: host_failure_observers::HostFailureObservers,
     client_tools: client_tools::ClientToolRegistry,
     request_only_contexts: turn_context::RequestOnlyContexts,
-    /// Serializes imports of named files, so two imports of the same conversation cannot both
-    /// miss the other and create it twice.
-    session_file_imports: Mutex<()>,
+    /// Serializes session imports, so two imports of the same conversation cannot both miss the
+    /// other and create it twice.
+    session_imports: Mutex<()>,
     startup_plugin_selection: bcode_plugin::PluginSelection,
     default_plugin_ids: Vec<String>,
     session_search_enabled: bool,
@@ -2010,7 +2010,7 @@ impl ServerState {
             host_failures: host_failure_observers::HostFailureObservers::default(),
             client_tools: client_tools::ClientToolRegistry::default(),
             request_only_contexts: turn_context::RequestOnlyContexts::default(),
-            session_file_imports: Mutex::new(()),
+            session_imports: Mutex::new(()),
             startup_plugin_selection: init.startup_plugin_selection,
             default_plugin_ids: init.default_plugin_ids,
             session_search_enabled: init.session_search_enabled,
@@ -31969,9 +31969,14 @@ async fn persist_model_tool_batch_results(
     batch: bcode_agent_runtime::ToolBatchExecutionOutput,
     cancel_state: &TurnCancelState,
 ) -> tool_host_retry::ToolBatchOutcome {
-    persist_model_tool_batch_results_with(state, session_id, calls, batch, cancel_state, |input| {
-        append_tool_finished_event_inner(state, session_id, input)
-    })
+    Box::pin(persist_model_tool_batch_results_with(
+        state,
+        session_id,
+        calls,
+        batch,
+        cancel_state,
+        |input| append_tool_finished_event_inner(state, session_id, input),
+    ))
     .await
 }
 

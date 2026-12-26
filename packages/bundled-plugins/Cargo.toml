@@ -46,6 +46,8 @@ bcode_model_plugin                      = { workspace = true, optional = true }
 bcode_ocr_plugin                        = { workspace = true, optional = true }
 bcode_open_plugin                       = { workspace = true, optional = true }
 bcode_openai_compatible_provider_plugin = { workspace = true, optional = true }
+bcode_claude_code_session_import_plugin = { workspace = true, optional = true }
+bcode_codex_session_import_plugin       = { workspace = true, optional = true }
 bcode_opencode_session_import_plugin    = { workspace = true, optional = true }
 bcode_page_plugin                       = { workspace = true, optional = true }
 bcode_pi_session_import_plugin          = { workspace = true, optional = true }
@@ -176,6 +178,12 @@ static-bundled-ocr-plugin = ["dep:bcode_ocr_plugin", "bcode_ocr_plugin/tui"]
 static-bundled-openai-compatible-provider-plugin = [
     "dep:bcode_openai_compatible_provider_plugin",
 ]
+static-bundled-claude-code-session-import-plugin = [
+    "dep:bcode_claude_code_session_import_plugin",
+]
+static-bundled-codex-session-import-plugin = [
+    "dep:bcode_codex_session_import_plugin",
+]
 static-bundled-opencode-session-import-plugin = [
     "dep:bcode_opencode_session_import_plugin",
 ]
@@ -228,6 +236,8 @@ static-bundled-plugins-without-lua = [
     "static-bundled-s3-store-plugin",
     "static-bundled-ssh-plugin",
     "static-bundled-machines-plugin",
+    "static-bundled-claude-code-session-import-plugin",
+    "static-bundled-codex-session-import-plugin",
     "static-bundled-opencode-session-import-plugin",
     "static-bundled-pi-session-import-plugin",
     "static-bundled-sdk-session-import-plugin",

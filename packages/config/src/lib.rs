@@ -2089,6 +2089,14 @@ pub struct SessionImportConfig {
     #[config_doc(nested)]
     #[serde(default)]
     pub opencode: OpenCodeSessionImportConfig,
+    /// Claude Code session import configuration.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub claude_code: ClaudeCodeSessionImportConfig,
+    /// Codex session import configuration.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub codex: CodexSessionImportConfig,
     /// Default-on `ChatGPT` history synchronization policy.
     #[config_doc(nested)]
     #[serde(default)]
@@ -2103,6 +2111,8 @@ impl Default for SessionImportConfig {
             hide_already_imported: true,
             pi: PiSessionImportConfig::default(),
             opencode: OpenCodeSessionImportConfig::default(),
+            claude_code: ClaudeCodeSessionImportConfig::default(),
+            codex: CodexSessionImportConfig::default(),
             chatgpt: ChatGptSessionImportConfig::default(),
         }
     }
@@ -2166,7 +2176,20 @@ impl Default for ChatGptSessionImportProfileConfig {
 
 #[cfg(test)]
 mod chatgpt_import_policy_tests {
-    use super::SessionImportConfig;
+    use super::{SessionImportConfig, SessionImportPathMode};
+
+    #[test]
+    fn claude_code_and_codex_import_are_configured_on_their_own() {
+        let policy: SessionImportConfig = toml::from_str(
+            "[claude_code]\nenabled = false\n[codex]\npath_mode = 'custom_only'\npaths = ['/logs']\n",
+        )
+        .unwrap();
+        assert!(!policy.claude_code.enabled);
+        assert!(policy.codex.enabled);
+        assert_eq!(policy.codex.path_mode, SessionImportPathMode::CustomOnly);
+        assert_eq!(policy.codex.paths, [std::path::PathBuf::from("/logs")]);
+        assert!(policy.pi.enabled);
+    }
 
     #[test]
     fn default_on_includes_new_profiles_and_round_trips() {
@@ -2394,6 +2417,56 @@ pub struct OpenCodeSessionImportConfig {
 }
 
 impl Default for OpenCodeSessionImportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paths: Vec::new(),
+            path_mode: SessionImportPathMode::DefaultsAndCustom,
+        }
+    }
+}
+
+/// Claude Code session import configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "claude_code")]
+pub struct ClaudeCodeSessionImportConfig {
+    /// Whether Claude Code session import is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Additional Claude Code session roots to scan.
+    #[serde(default)]
+    pub paths: Vec<PathBuf>,
+    /// Path selection mode for Claude Code session import.
+    #[serde(default)]
+    pub path_mode: SessionImportPathMode,
+}
+
+impl Default for ClaudeCodeSessionImportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            paths: Vec::new(),
+            path_mode: SessionImportPathMode::DefaultsAndCustom,
+        }
+    }
+}
+
+/// Codex session import configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "codex")]
+pub struct CodexSessionImportConfig {
+    /// Whether Codex session import is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Additional Codex session roots to scan.
+    #[serde(default)]
+    pub paths: Vec<PathBuf>,
+    /// Path selection mode for Codex session import.
+    #[serde(default)]
+    pub path_mode: SessionImportPathMode,
+}
+
+impl Default for CodexSessionImportConfig {
     fn default() -> Self {
         Self {
             enabled: true,

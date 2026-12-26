@@ -55,6 +55,8 @@ use thiserror::Error;
 const DEFAULT_CLIENT_IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CLIENT_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// An import reads and stores a whole conversation, which can be hundreds of megabytes.
+const IMPORT_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 const LONG_POLL_TRANSPORT_GRACE: Duration = Duration::from_secs(5);
 
 pub use bcode_ipc::SessionProgressSnapshot;
@@ -4192,11 +4194,14 @@ impl BcodeClient {
         external_session_id: impl Into<String>,
     ) -> Result<(SessionSummary, Vec<SessionImportWarning>), ClientError> {
         match self
-            .send_request(Request::ImportExternalSession {
-                source_id: source_id.into(),
-                external_session_id: external_session_id.into(),
-                working_directory: Some(current_working_directory()),
-            })
+            .send_request_with_timeout(
+                Request::ImportExternalSession {
+                    source_id: source_id.into(),
+                    external_session_id: external_session_id.into(),
+                    working_directory: Some(current_working_directory()),
+                },
+                self.request_timeout.max(IMPORT_REQUEST_TIMEOUT),
+            )
             .await?
         {
             ResponsePayload::ExternalSessionImported { session, warnings } => {
@@ -4225,12 +4230,15 @@ impl BcodeClient {
     ) -> Result<(SessionSummary, Vec<SessionImportWarning>), ClientError> {
         let current = current_working_directory();
         match self
-            .send_request(Request::ImportSessionFile {
-                source_id: source_id.into(),
-                path: resolve_path_from(Some(path), &current),
-                working_directory: resolve_path_from(Some(working_directory), &current),
-                origin,
-            })
+            .send_request_with_timeout(
+                Request::ImportSessionFile {
+                    source_id: source_id.into(),
+                    path: resolve_path_from(Some(path), &current),
+                    working_directory: resolve_path_from(Some(working_directory), &current),
+                    origin,
+                },
+                self.request_timeout.max(IMPORT_REQUEST_TIMEOUT),
+            )
             .await?
         {
             ResponsePayload::ExternalSessionImported { session, warnings } => {
@@ -8974,6 +8982,79 @@ mod client_timeout_tests {
         server.await.unwrap();
     }
 
+    /// The daemon needs longer than the client's usual request timeout to answer an import.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_import_request_outlasts_the_usual_timeout() {
+        use bcode_session_import::application::{ApplicationImportRequest, ImportApplication as _};
+        const USUAL: Duration = Duration::from_millis(500);
+        let directory = tempfile::tempdir().unwrap();
+        let socket_directory = directory.path().join("ipc");
+        crate::ipc_test_support::create_socket_directory(&socket_directory).unwrap();
+        let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_directory.join("import.sock"));
+        let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let mut stream = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    while let Ok(request) = bcode_ipc::recv_envelope(&mut stream).await {
+                        let response = match bcode_ipc::decode_request(&request.payload).unwrap() {
+                            bcode_ipc::Request::ImportExternalSession { .. }
+                            | bcode_ipc::Request::ImportSessionFile { .. } => {
+                                tokio::time::sleep(USUAL * 2).await;
+                                bcode_ipc::Response::Err(bcode_ipc::ErrorResponse {
+                                    code: "answered".into(),
+                                    message: "late".into(),
+                                })
+                            }
+                            _ => bcode_ipc::Response::Ok(bcode_ipc::ResponsePayload::Hello {
+                                protocol_version: bcode_ipc::ProtocolVersion(
+                                    bcode_ipc::CURRENT_PROTOCOL_VERSION,
+                                ),
+                                client_id: bcode_session_models::ClientId::new(),
+                                daemon: matching_daemon_status(),
+                            }),
+                        };
+                        let envelope =
+                            bcode_ipc::response_envelope(request.request_id, &response).unwrap();
+                        bcode_ipc::send_envelope(&mut stream, &envelope)
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let client = BcodeClient::new(endpoint)
+            .with_runtime_context(None)
+            .with_request_timeout(USUAL);
+        let through_application = client
+            .import_session(ApplicationImportRequest {
+                source_id: "test".into(),
+                external_session_id: "long".into(),
+                working_directory: directory.path().to_path_buf(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(through_application.code, "answered");
+        for result in [
+            client.import_external_session("test", "long").await,
+            client
+                .import_session_file(
+                    "test",
+                    directory.path().into(),
+                    directory.path().into(),
+                    None,
+                )
+                .await,
+        ] {
+            assert!(
+                matches!(&result, Err(ClientError::Server { code, .. }) if code == "answered"),
+                "{result:?}"
+            );
+        }
+        server.abort();
+    }
+
     pub fn matching_daemon_status() -> bcode_ipc::DaemonStatus {
         let (_path, digest) = bcode_daemon_lifecycle::current_executable_identity()
             .expect("current executable identity");
@@ -12481,11 +12562,14 @@ impl bcode_session_import::application::ImportApplication for BcodeClient {
         bcode_session_import::application::ImportApplicationFailure,
     > {
         match self
-            .send_request(Request::ImportExternalSession {
-                source_id: request.source_id,
-                external_session_id: request.external_session_id,
-                working_directory: Some(request.working_directory),
-            })
+            .send_request_with_timeout(
+                Request::ImportExternalSession {
+                    source_id: request.source_id,
+                    external_session_id: request.external_session_id,
+                    working_directory: Some(request.working_directory),
+                },
+                self.request_timeout.max(IMPORT_REQUEST_TIMEOUT),
+            )
             .await
         {
             Ok(ResponsePayload::ExternalSessionImported { session, warnings }) => Ok(
