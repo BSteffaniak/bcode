@@ -15,6 +15,9 @@ use s3::Bucket;
 use std::future::{Future, ready};
 
 /// The store in the user's bucket.
+///
+/// Links expire after a week at most, even when a longer life is asked for. No part of a file's
+/// name between slashes may be empty or start with `.`.
 #[derive(Default)]
 pub struct S3StorePlugin;
 
