@@ -90,7 +90,8 @@ pub struct TuiOptions {
     pub store: PathBuf,
     #[arg(skip = 8_u64 * 1024 * 1024)]
     pub max_document_bytes: u64,
-    /// Explicit secret-safe report destination; never overwritten or written implicitly.
+    /// Explicit secret-safe report destination; never overwritten or written implicitly. While it
+    /// exists, the interactive application adds a number to the name: `report-1.json`.
     #[arg(long)]
     pub diagnostic_report: Option<PathBuf>,
     #[arg(long)]
@@ -977,6 +978,26 @@ impl Error {
             _ => None,
         }
     }
+}
+
+/// The first name for a report that is free: `path` itself, or one with a number before its
+/// extension.
+#[cfg(feature = "tui")]
+pub fn available_report(path: &Path) -> PathBuf {
+    let numbered = |number: u32| {
+        let mut name = path.file_stem().unwrap_or_default().to_owned();
+        name.push(format!("-{number}"));
+        if let Some(extension) = path.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        path.with_file_name(name)
+    };
+    std::iter::once(path.to_path_buf())
+        .chain((1..10_000).map(numbered))
+        .find(|candidate| candidate.symlink_metadata().is_err())
+        // A path that is taken still fails through the normal no-clobber write contract.
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn check_report_destination(path: &Path) -> Result<(), Error> {

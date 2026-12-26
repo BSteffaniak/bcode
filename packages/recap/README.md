@@ -138,7 +138,8 @@ Explicit `--diagnostic-report` export now uses report version 2, including fixed
 aggregate measurements that survive bounded event-log eviction. Readers must dispatch on
 the report version; version 1 has no measurement aggregate. Counts distinguish SDK
 invocations from provider acceptance, and unavailable token usage remains unknown.
-No raw source, prompts or credentials are included in these measurements.
+No raw source, prompts or credentials are included in these measurements. A report is never
+overwritten: the TUI writes one for each operation and adds a number to the names after the first.
 
 Adaptive scene/transcript sampling improves visual evidence, but sampled frames do not
 prove complete visual coverage or motion understanding. The recap does not list inspection

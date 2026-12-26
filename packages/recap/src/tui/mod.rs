@@ -273,7 +273,12 @@ impl App {
         let cancel = Cancellation::default()
             .observed(std::sync::Arc::new(ActivityObserver(self.activity.clone())));
         let self_cancel = cancel.clone();
-        let options = self.options.clone();
+        let mut options = self.options.clone();
+        // Each operation writes its own report.
+        options.diagnostic_report = options
+            .diagnostic_report
+            .as_deref()
+            .map(application::available_report);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let task = tokio::spawn(async move {
             let progress = tx.clone();

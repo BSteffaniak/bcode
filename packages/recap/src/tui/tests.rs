@@ -668,6 +668,28 @@ fn quit_shortcuts_are_global_in_editors_buttons_and_tiny_viewports() {
 }
 
 #[tokio::test]
+async fn every_operation_writes_its_own_report() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = App::new(TuiOptions {
+        store: directory.path().join("store"),
+        diagnostic_report: Some(directory.path().join("report.json")),
+        ..TuiOptions::default()
+    });
+    let reports =
+        ["report.json", "report-1.json", "report-2.json"].map(|name| directory.path().join(name));
+    for (index, report) in reports.iter().enumerate() {
+        let _ = app.admit(Request::Export {
+            id: "missing".into(),
+            options: crate::cli::OutputOptions::default(),
+        });
+        app.active.take().unwrap().task.await.unwrap();
+        assert!(report.is_file(), "{}", report.display());
+        let written = reports.iter().filter(|report| report.exists()).count();
+        assert_eq!(written, index + 1);
+    }
+}
+
+#[tokio::test]
 async fn quit_shortcuts_cancel_active_work_and_wait_for_settlement() {
     use bmux_tui_runtime::Lifecycle;
     for key in quit_keys() {
