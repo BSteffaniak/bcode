@@ -212,7 +212,8 @@ impl Catalog {
         self.entries.iter().filter(move |entry| entry.name == name)
     }
 
-    /// The package named `name` that is selected for runs: the first in precedence order.
+    /// The first package named `name` in precedence order. Readiness is not considered:
+    /// whether an export can run is told by its entry (see [`Self::runnable`]).
     #[must_use]
     pub fn package(&self, name: &str) -> Option<&CatalogPackage> {
         self.packages.iter().find(|package| package.name == name)

@@ -101,7 +101,7 @@ impl TaskState {
         }
     }
 
-    /// The checkpoint of a non-final state.
+    /// The checkpoint of a `pending`, `running`, `waiting` or `sleeping` state.
     #[must_use]
     pub const fn checkpoint(&self) -> Option<&Value> {
         match self {

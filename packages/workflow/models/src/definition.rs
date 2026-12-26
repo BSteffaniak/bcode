@@ -5,7 +5,8 @@
 //! round-trips through any serde format unchanged.
 //!
 //! Expressions are CEL source text. They are bounded and deterministic over `input`, `params`,
-//! `steps.<key>.output`, `item`, `index`, `iteration` and `previous`.
+//! `steps.<key>.output`, `item`, `index`, `iteration` and `previous`. A loop's `until` also sees
+//! `output`, and a trigger binding's mappings see `event` and `trigger`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -229,14 +230,15 @@ impl TriggerBinding {
     }
 }
 
-/// Maps a step to data partitions. Reserved for partitioned pipelines.
+/// Maps a step to data partitions. Reserved for partitioned pipelines: the engine records the
+/// partition key on the step's task and its output, but does not fan out by it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionMapping {
     /// Evaluates to the step's partition key.
     pub key: Expr,
 }
 
-/// One step of a definition. Every step becomes a task.
+/// One step of a definition. Every step that is not skipped becomes a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     /// The step's key, unique within its block.
@@ -410,14 +412,14 @@ pub enum AgentContext {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentResponse {
-    /// The final text.
+    /// An object holding the final `text`, the `session_id` and the `turn_id`.
     #[default]
     Text,
     /// Structured output matching a schema, with bounded correction.
     Schema {
         /// The schema.
         schema: Schema,
-        /// Maximum correction rounds.
+        /// Maximum correction rounds; 2 when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_corrections: Option<u32>,
     },
@@ -434,7 +436,8 @@ pub struct ToolPolicy {
     /// Tools allowed; all when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
-    /// Tools denied.
+    /// Tools denied. Agent sessions take an allow list only, so validation rejects an agent step
+    /// that lists any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
 }
@@ -527,10 +530,10 @@ pub enum Exhaustion {
 pub struct LoopStep {
     /// What runs per iteration. It sees `iteration` and `previous`.
     pub body: Body,
-    /// Stop once this holds. It sees `output` and `iteration`.
+    /// Stop once this holds. It sees `output`, `iteration` and `previous`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Expr>,
-    /// Maximum iterations.
+    /// Maximum iterations; no maximum when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<u32>,
     /// Behavior when `max` is reached.
@@ -557,7 +560,7 @@ pub struct WaitStep {
     /// Evaluates to the wait's key; the step key when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_key: Option<Expr>,
-    /// Schema of the signal value.
+    /// Schema of the signal value. Validation requires it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Schema>,
     /// Evaluates to the text shown to whoever answers the gate, such as a question.

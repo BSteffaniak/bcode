@@ -59,8 +59,8 @@ impl RunStatus {
 
 /// The durable execution authority over a run, as stored on the run header.
 ///
-/// An owner acquires a run by committing `epoch + 1`, allowed only when the run is unowned, the
-/// holder released it, or its heartbeat expired.
+/// An owner acquires an active run by committing `epoch + 1`, allowed only when the run is
+/// unowned, the holder released it, its heartbeat expired, or the owner already holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseState {
     /// The current holder.
@@ -149,7 +149,8 @@ pub struct AdmissionPolicy {
     pub retry: Option<RetryPolicy>,
 }
 
-/// The task in another run that started this run through a `call` step.
+/// The task in another run that started this run: a `call` step's task, or a task that
+/// submitted it as a child run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunParent {
     /// The calling run.
@@ -169,7 +170,7 @@ pub struct RunRecord {
     pub status: RunStatus,
     /// The run's root task.
     pub root_task: TaskId,
-    /// The calling task, for a run started by a `call` step.
+    /// The calling task, for a child run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<RunParent>,
     /// The root of the run's call tree; itself for a top-level run.
@@ -243,7 +244,8 @@ pub struct Submission {
     /// Resubmitting with the same key returns the existing run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<IdempotencyKey>,
-    /// Policy overrides; unset fields fall back to the definition and engine defaults.
+    /// Policy overrides; unset fields fall back to the definition and engine defaults. A
+    /// `priority` of 0 counts as unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<AdmissionPolicy>,
     /// The partition the run executes.

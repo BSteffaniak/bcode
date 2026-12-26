@@ -2,8 +2,10 @@
 //!
 //! This is a pure transform of an owned [`Workflow`] into a [`RunGraph`], with no I/O, so every
 //! consumer (the engine's catalog discovery, previews and editors) projects outlines the same
-//! way. Keys follow the engine's live projection: a top-level step is keyed by its own key, and
-//! a step inside a `map` or `loop` body, or declared by a `script`, by `<owner>/<key>`.
+//! way. A top-level step is keyed by its own key, and a step inside a `map` or `loop` body, or
+//! declared by a `script`, by `<owner>/<key>`. In the engine's live projection, outlined body
+//! steps stand in until elements (`<owner>[<index>]`) or iterations (`<owner>#<iteration>`)
+//! exist.
 
 use std::collections::{BTreeMap, BTreeSet};
 

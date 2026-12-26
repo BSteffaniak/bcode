@@ -17,8 +17,8 @@
 //! * trigger bindings, events, webhook deliveries and health ([`BindingId`],
 //!   [`TriggerEvent`], [`WebhookDelivery`], [`TriggerStatus`]);
 //! * a script's declared [`ScriptOutline`];
-//! * the [`contract`]s through which plugins contribute step kinds, trigger kinds and script
-//!   runtimes;
+//! * the [`contract`]s through which plugins contribute step kinds, trigger kinds, script
+//!   runtimes and templates;
 //! * [`Diagnostic`]s about definitions and sources.
 //!
 //! The records clients read through the workflow service are declared in BPDL (the
@@ -30,7 +30,7 @@
 //!
 //! The engine that executes these lives in `bcode_workflow`.
 
-/// The workflow plugin contracts generated from `bpdl/workflow-contracts.bpdl`.
+/// The workflow plugin contracts and data model generated from `bpdl/workflow-contracts.bpdl`.
 #[allow(
     clippy::all,
     clippy::pedantic,

@@ -79,7 +79,7 @@ pub struct TriggerCursor {
     /// Advances made so far. Each advance must carry the stored revision plus one.
     #[serde(default)]
     pub revision: u64,
-    /// The event that last advanced it, if an event did.
+    /// The latest event that advanced it, if any did. An advance without an event keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event: Option<String>,
 }
