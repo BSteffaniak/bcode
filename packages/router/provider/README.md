@@ -26,9 +26,13 @@ Requests to `open-ai-compatible` providers and their answers pass through. For `
 `openai-codex` they are translated: text, images, system and developer messages, function tools,
 tool choice, tool calls and results, JSON schemas, finish reasons, refusals and usage.
 
-What a provider has no equivalent for gives `ProviderError::UnsupportedRequest`, with one
-exception: the ChatGPT/Codex backend accepts no output limit, so `max_tokens` and
-`max_completion_tokens` are left out there. The log has one warning per model about it.
+What a provider has no equivalent for gives `ProviderError::UnsupportedRequest`, with these
+exceptions:
+
+* The ChatGPT/Codex backend accepts no output limit, so `max_tokens` and
+  `max_completion_tokens` are left out there. The log has one warning per model about it.
+* `anthropic` requests have no `temperature` while `reasoning_effort` enables thinking.
+* Hints such as `seed` and `user`, and fields this crate does not know, are left out silently.
 
 | Request                                                        | `anthropic` | `openai-codex` |
 | -------------------------------------------------------------- | ----------- | -------------- |
@@ -50,7 +54,8 @@ or breaks off, it ends with an `error` event and a stream error instead.
 
 A config loaded with `brouter_config::load_config` has presets applied, chosen by `preset` or else
 the provider id: `openrouter`, `openai`, `anthropic`, `ollama` or `deepseek`. A preset overrides
-`kind` and fills in an unset `base_url` and, except for `ollama`, `api_key_env`.
+`kind` and fills in an unset `base_url` and, except for `ollama`, `api_key_env`. The provider id
+chooses no preset if `kind` is `anthropic` or `openai-codex` and the preset has another kind.
 
 ## Credentials
 
