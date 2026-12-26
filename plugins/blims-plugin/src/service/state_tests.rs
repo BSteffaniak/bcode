@@ -1,5 +1,5 @@
 //! The company's state through its operations, on a real database: what they record is what a
-//! rebuild from the event log gives.
+//! rebuild from the event log gives, and databases that older versions left behind recover.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use switchy_database::query::{FilterableQuery as _, where_eq};
 use switchy_database::{Database, DatabaseValue};
 use switchy_database_connection::SqliteAccess;
 
@@ -16,7 +17,8 @@ use crate::wire::{Command, CommandContext};
 use crate::{
     BlimsCommand, BlimsEventPayload, BlimsOperationSummary, BlimsStateError, CommandSubmitRequest,
     DATABASE_FILE_NAME, DEFAULT_STATE_ROOT, EventContext, append_event, create_company_state,
-    create_core_tables, initialize_schema, submit_command, with_database,
+    create_core_tables, initialize_schema, insert_event, seed_core_rows, submit_command,
+    with_database,
 };
 
 /// A company in a directory of its own, removed at the end of the test.
@@ -101,7 +103,7 @@ impl Office {
         .map(|_| ())
     }
 
-    /// Record events directly.
+    /// Record events directly, as older versions left them.
     fn record(&self, payloads: Vec<(&'static str, BlimsEventPayload)>) {
         with_database(&self.directory, move |database| {
             Box::pin(async move {
@@ -142,20 +144,24 @@ impl Office {
     /// Fail unless the rows are what the event log alone gives.
     fn assert_rebuilds(&self, after: &str) {
         let kept = self.rows();
-        let events = kept["events"].clone();
+        // The leases of workers go with the log: they tell a claimed operation from a stuck one.
+        let copied = ["events", "operation_leases"].map(|table| (table, kept[table].clone()));
         let rows = connected(None, async |database| {
             create_core_tables(database).await.unwrap();
-            for row in &events {
-                let mut insert = database.insert("events");
-                for (column, value) in row {
-                    insert = insert.value(column, value.clone());
+            for (table, rows) in &copied {
+                for row in rows {
+                    let mut insert = database.insert(table);
+                    for (column, value) in row {
+                        insert = insert.value(column, value.clone());
+                    }
+                    insert.execute(database).await.unwrap();
                 }
-                insert.execute(database).await.unwrap();
             }
             initialize_schema(database).await.unwrap();
             tables(database).await
         });
-        for (table, kept) in kept {
+        // Turso adds tables of its own to a database, which the new one does not have.
+        for (table, rows) in rows {
             // Workers' coordination, which no event tells, and the schema's own record.
             if matches!(
                 table.as_str(),
@@ -163,7 +169,7 @@ impl Office {
             ) {
                 continue;
             }
-            assert_eq!(kept, rows[&table], "`{table}` after {after}");
+            assert_eq!(kept[&table], rows, "`{table}` after {after}");
         }
     }
 }
@@ -774,6 +780,141 @@ fn a_worker_does_not_complete_a_command_it_cannot_run() {
     let report = office.query::<client::SchedulerTickEndpoint>(json!({"worker_id": "worker"}));
     assert_eq!(report.failed.len(), 1);
     assert_eq!(office.operation("op-approve").status, "failed");
+}
+
+/// An older version recorded only the selection of a world, and the next opening brought the
+/// starter rooms back. The player may have moved to one of them since.
+#[test]
+fn a_lost_world_recovers() {
+    for (moved_to, player) in [("whiteboard", "garage-bay"), ("debug-bench", "debug-bench")] {
+        let office = Office::open();
+        office.record(vec![
+            (
+                "world.starter_office_selected",
+                BlimsEventPayload::StarterOfficeSelected {
+                    template_id: "hacker-garage".to_string(),
+                    theme: "Hacker Garage".to_string(),
+                    player_room_id: "garage-bay".to_string(),
+                },
+            ),
+            (
+                "player.moved",
+                BlimsEventPayload::PlayerMoved {
+                    room_id: moved_to.to_string(),
+                },
+            ),
+        ]);
+        let world = office.query::<client::ProjectionWorldGetEndpoint>(json!({}));
+        assert_eq!(world.template_id, "hacker-garage");
+        assert_eq!(world.rooms.len(), 4);
+        assert!(world.rooms.iter().any(|room| room.id == "garage-bay"));
+        let interactions = office.query::<client::WorldAvailableInteractionsEndpoint>(json!({}));
+        assert_eq!(interactions.room_id, player);
+
+        let recovered = office.latest_event_id();
+        assert_eq!(office.latest_event_id(), recovered, "it recovers once");
+        office.assert_rebuilds("recovery");
+    }
+}
+
+/// The `bcode` binary of older versions wrote the database with Turso, which leaves its rows in a
+/// write-ahead log.
+#[test]
+fn a_database_that_turso_wrote_recovers() {
+    let office = Office::empty();
+    let path = office
+        .directory
+        .join(DEFAULT_STATE_ROOT)
+        .join(DATABASE_FILE_NAME);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let database = switchy_database_connection::init_turso_local(Some(&path))
+                .await
+                .unwrap();
+            create_core_tables(database.as_ref()).await.unwrap();
+            let transaction = database.begin_transaction().await.unwrap();
+            seed_core_rows(&*transaction).await.unwrap();
+            let context = EventContext::of_operation("older");
+            let selected = BlimsEventPayload::StarterOfficeSelected {
+                template_id: "hacker-garage".to_string(),
+                theme: "Hacker Garage".to_string(),
+                player_room_id: "garage-bay".to_string(),
+            };
+            for (kind, payload) in [
+                ("world.starter_office_selected", selected),
+                submitted("waiting", "company.tick.scheduled"),
+            ] {
+                insert_event(&*transaction, &context, kind, kind.to_string(), &payload)
+                    .await
+                    .unwrap();
+            }
+            transaction.commit().await.unwrap();
+        });
+    assert!(path.with_extension("sqlite-wal").exists());
+
+    let world = office.query::<client::ProjectionWorldGetEndpoint>(json!({}));
+    assert_eq!(world.template_id, "hacker-garage");
+    assert_eq!(world.rooms.len(), 4);
+    assert_eq!(world.agents.len(), 3);
+    office.submit("move", move_to("debug-bench")).unwrap();
+    assert_eq!(office.operation("op-waiting").status, "queued");
+    office.assert_rebuilds("Turso");
+}
+
+/// An older version left a failed command running without a lease, and changed the rows of claimed
+/// operations without an event.
+#[test]
+fn stuck_operations_recover_and_unrecorded_ones_keep_their_state() {
+    let office = Office::open();
+    let running = (
+        "operation.status_set",
+        BlimsEventPayload::OperationStatusSet {
+            operation_id: "op-stuck".to_string(),
+            status: "running".to_string(),
+            error: None,
+        },
+    );
+    office.record(vec![
+        submitted("stuck", "world.move_player"),
+        running,
+        submitted("done", "company.tick.scheduled"),
+        submitted("claimed", "company.tick.scheduled"),
+        submitted("waiting", "company.tick.scheduled"),
+    ]);
+    connected(Some(&office.directory), async |database| {
+        for (id, status) in [("op-done", "completed"), ("op-claimed", "running")] {
+            database
+                .update("operations")
+                .value("status", status)
+                .filter(Box::new(where_eq("id", id)))
+                .execute(database)
+                .await
+                .unwrap();
+        }
+        database
+            .insert("operation_leases")
+            .value("operation_id", "op-claimed")
+            .value("worker_id", "worker")
+            .value("lease_expires_at_ms", i64::MAX)
+            .value("heartbeat_at_ms", 0_i64)
+            .execute(database)
+            .await
+            .unwrap();
+    });
+
+    let stuck = office.operation("op-stuck");
+    assert_eq!(stuck.status, "failed");
+    assert_ne!(stuck.error, "");
+    assert_eq!(office.operation("op-done").status, "completed");
+    assert_eq!(office.operation("op-claimed").status, "running");
+    assert_eq!(office.operation("op-waiting").status, "queued");
+    office.assert_rebuilds("recovery");
+
+    let claimed = office.query::<client::OperationClaimNextEndpoint>(json!({"worker_id": "other"}));
+    assert_eq!(claimed.unwrap().id, "op-waiting");
 }
 
 /// Each call has a connection of its own. All of them read before they write.

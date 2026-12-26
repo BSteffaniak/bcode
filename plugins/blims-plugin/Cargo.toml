@@ -45,6 +45,9 @@ tokio = { workspace = true, features = ["rt", "time"] }
 bcode_bpdl_build = { workspace = true }
 
 [dev-dependencies]
+# Tests write a database as the `bcode` binary of older versions did. They also run with the
+# backends of the product then, which other crates turn on.
+switchy_database_connection = { workspace = true, features = ["turso"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

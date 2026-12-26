@@ -34,8 +34,8 @@ pub use service::BlimsPlugin;
 use bcode_plugin_sdk::path::display;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -2237,6 +2237,7 @@ async fn initialize_schema(database: &dyn Database) -> Result<(), BlimsStateErro
         Box::pin(async move {
             create_core_tables(database).await?;
             seed_core_rows(database).await?;
+            record_missing_events(database).await?;
             rebuild_projections_from_database(database).await?;
             Ok(())
         })
@@ -5090,6 +5091,86 @@ async fn rebuild_projections_from_database(
     let state = replay_events(&events)?;
     apply_projection_state(database, &state).await?;
     Ok(state.report(events.len()))
+}
+
+/// Record what [`missing_events`] finds in a database that an older version wrote to.
+async fn record_missing_events(database: &dyn Database) -> Result<(), BlimsStateError> {
+    let recovery = EventContext {
+        correlation: "recovery".to_string(),
+        causation: "recovery".to_string(),
+        expected_latest: None,
+    };
+    let state = replay_events(&load_event_stream(database).await?)?;
+    for (kind, summary, payload) in missing_events(database, &state).await? {
+        insert_event(database, &recovery, kind, summary, &payload).await?;
+    }
+    Ok(())
+}
+
+/// The events that older versions did not record, so that a database they left behind recovers:
+///
+/// * the rooms and objects of a selected world
+/// * what a worker did with an operation, which only the operation's row tells
+/// * the failure of a command that left its operation running without a lease, where no worker
+///   can take it
+async fn missing_events(
+    database: &dyn Database,
+    state: &ProjectionState,
+) -> Result<Vec<(&'static str, String, BlimsEventPayload)>, BlimsStateError> {
+    let mut events = Vec::new();
+    if let Some(world) = &state.world
+        && let Some(mut template) = find_starter_world_template(&world.template_id)
+        && !template
+            .rooms
+            .iter()
+            .all(|room| state.rooms.get(&room.id).is_some())
+    {
+        if template
+            .rooms
+            .iter()
+            .any(|room| room.id == world.player_room_id)
+        {
+            template.player_room_id.clone_from(&world.player_room_id);
+        }
+        events.extend(world_selection_events(template));
+    }
+
+    let stored = load_operations(database)
+        .await?
+        .into_iter()
+        .map(|operation| (operation.id.clone(), operation))
+        .collect::<BTreeMap<_, _>>();
+    let leased = database
+        .select("operation_leases")
+        .columns(&["operation_id"])
+        .execute(database)
+        .await?
+        .iter()
+        .map(|lease| required_text(lease, "operation_id"))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for operation in state.operations.iter() {
+        // Without a row, such as after losing the projections, the events are all there is.
+        let current = stored.get(&operation.id).unwrap_or(operation);
+        if current.status == BlimsOperationStatus::Running.as_str() && !leased.contains(&current.id)
+        {
+            events.push(operation_status_event(
+                &current.id,
+                BlimsOperationStatus::Failed,
+                "The command did not finish. Submit it again if it is still needed.",
+            ));
+        } else if current.status != operation.status || current.error != operation.error {
+            events.push((
+                "operation.status_set",
+                format!("Operation {} is {}.", current.id, current.status),
+                BlimsEventPayload::OperationStatusSet {
+                    operation_id: current.id.clone(),
+                    status: current.status.clone(),
+                    error: Some(current.error.clone()).filter(|error| !error.is_empty()),
+                },
+            ));
+        }
+    }
+    Ok(events)
 }
 
 /// An event of the log with the time it was recorded, which is the time its projections carry.
@@ -8043,10 +8124,20 @@ impl<T: Projected> Index<T> {
         }
     }
 
+    fn get(&self, id: &str) -> Option<&T> {
+        self.positions
+            .get(id)
+            .map(|position| &self.records[*position])
+    }
+
     fn get_mut(&mut self, id: &str) -> Option<&mut T> {
         self.positions
             .get(id)
             .map(|position| &mut self.records[*position])
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.records.iter()
     }
 
     const fn len(&self) -> usize {
