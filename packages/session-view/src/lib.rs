@@ -28645,6 +28645,108 @@ mod tests {
     }
 
     #[test]
+    fn suspended_runtime_work_is_inactive_until_it_starts_again() {
+        let session_id = SessionId::new();
+        let work_id = bcode_session_models::WorkId::new("work-suspended");
+        let started = SessionEventKind::RuntimeWorkStarted {
+            work_id: work_id.clone(),
+            kind: bcode_session_models::RuntimeWorkKind::Tool,
+            label: "resumable".to_owned(),
+            tool_call_id: None,
+            plugin_id: None,
+            service_interface: None,
+            operation: None,
+            parent_work_id: None,
+            started_at_ms: Some(10),
+            cancellable: true,
+        };
+        let mut view = BoundedParityView::new();
+        view.apply_event(&event(session_id, 1, started.clone()));
+        view.apply_event(&event(
+            session_id,
+            2,
+            SessionEventKind::RuntimeWorkFinished {
+                work_id: work_id.clone(),
+                status: bcode_session_models::RuntimeWorkStatus::Suspended,
+                finished_at_ms: Some(20),
+                message: None,
+            },
+        ));
+        assert_eq!(
+            view.snapshot().runtime_work,
+            [] as [bcode_session_view_models::RuntimeWorkView; 0]
+        );
+
+        view.apply_event(&event(session_id, 3, started));
+        assert_eq!(view.snapshot().runtime_work.len(), 1);
+        assert_eq!(view.snapshot().runtime_work[0].work_id, work_id);
+    }
+
+    #[test]
+    fn child_card_keeps_its_link_while_observed_activity_changes() {
+        use bcode_session_models::{
+            SessionActivity, SessionActivityCoverage, SessionActivityPage, SessionActivityState,
+        };
+        let session_id = SessionId::new();
+        let child_id = SessionId::new();
+        let mut view = SessionView::new();
+        view.apply_event(&event(
+            session_id,
+            1,
+            SessionEventKind::SessionChildPublished {
+                child_id,
+                title: Some("fix [parser]\n\nthen test".to_owned()),
+            },
+        ));
+        let card = |view: &SessionView| {
+            let TranscriptViewItemKind::SystemMessage { message } =
+                &view.snapshot().transcript.items[0].kind
+            else {
+                panic!("child card expected");
+            };
+            message.text.clone()
+        };
+        // The title is untrusted text: it can neither end the link nor start a new paragraph.
+        let link = format!("[fix \\[parser\\]  then test](#bcode-session-{child_id})");
+        assert!(card(&view).contains(&link), "{}", card(&view));
+
+        view.observe_child_card_activity(
+            &SessionActivityPage {
+                own: SessionActivity {
+                    session_id,
+                    parent_id: None,
+                    states: vec![SessionActivityState::Idle],
+                    evidence: None,
+                },
+                descendants: vec![SessionActivity {
+                    session_id: child_id,
+                    parent_id: Some(session_id),
+                    states: vec![SessionActivityState::Running],
+                    evidence: None,
+                }],
+                next_after: None,
+                coverage: SessionActivityCoverage::Complete,
+                observed_at_ms: 1_000,
+                issues: vec![],
+            },
+            3_000,
+        );
+        let observed = card(&view);
+        assert!(observed.contains(&link), "{observed}");
+        assert!(
+            observed.contains("Published · running · observed 2s ago"),
+            "{observed}"
+        );
+
+        // A lost watch is unknown activity, never the last observed one.
+        view.invalidate_child_card_activity();
+        let invalidated = card(&view);
+        assert!(invalidated.contains(&link), "{invalidated}");
+        assert!(invalidated.contains("activity unknown"), "{invalidated}");
+        assert!(!invalidated.contains("running"), "{invalidated}");
+    }
+
+    #[test]
     fn terminal_runtime_work_without_visible_start_leaves_no_history() {
         let session_id = SessionId::new();
         let work_id = bcode_session_models::WorkId::new("work-terminal-only");

@@ -1136,6 +1136,33 @@ fn withdrawn_interactions_stop_pending_without_a_notice() {
 }
 
 #[test]
+fn a_full_pending_list_drops_the_oldest_request() {
+    let mut fixture = Fixture::new();
+    let mut pair = Pair::new();
+    pair.durable(&fixture.configured());
+    let requests = (0..=crate::external_projection::MAX_PENDING_EXTERNAL_INTERACTIONS)
+        .map(|index| format!("approval-{index}"))
+        .collect::<Vec<_>>();
+    for request in &requests {
+        let page = fixture.page(vec![(
+            request.as_str(),
+            HarnessObservationKind::Interaction {
+                interaction: fixture.interaction(GENERATION, request),
+            },
+        )]);
+        pair.durable(&page);
+    }
+    let pending = pair
+        .ordinary
+        .snapshot()
+        .pending_external_interactions
+        .iter()
+        .map(|pending| pending.request_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(pending, requests[1..]);
+}
+
+#[test]
 fn direct_interaction_records_are_resolved_by_response_records() {
     let mut fixture = Fixture::new();
     let mut pair = Pair::new();
