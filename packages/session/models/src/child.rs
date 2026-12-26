@@ -75,7 +75,7 @@ pub struct SessionActivityQuery {
     pub scope: SessionActivityScope,
     /// Exclusive continuation identity.
     pub after: Option<SessionId>,
-    /// Observation work budget.
+    /// Observation work budget, between one and 128.
     pub limit: usize,
 }
 

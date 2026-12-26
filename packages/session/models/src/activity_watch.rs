@@ -15,6 +15,9 @@ pub struct SessionActivityTarget {
 }
 
 /// Loaded frontend scope. Change scope by closing and opening a new watch.
+///
+/// It needs at least one target. Each query `limit` is between one and 128, and together they
+/// total at most 512, counting one extra per activity query.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionActivityWatchScope {
     /// At most 16 selected activity queries.

@@ -166,6 +166,9 @@ impl RequestContextOccupancy {
     }
 
     /// Reconcile one observation into the authoritative occupancy for `context_epoch`.
+    ///
+    /// An observation of another epoch, or an exact count that does not confirm the request of
+    /// `current`, is ignored and `current` is returned.
     #[must_use]
     pub fn reconcile(
         current: Option<&Self>,

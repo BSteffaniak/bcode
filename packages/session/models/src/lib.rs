@@ -2775,11 +2775,14 @@ pub const MAX_SESSION_HISTORY_READ_EVENTS: usize = 1_000;
 pub struct SessionHistoryQuery {
     #[serde(default)]
     pub cursor: Option<SessionHistoryCursor>,
+    /// At most [`MAX_SESSION_HISTORY_READ_EVENTS`]; zero reads as one.
     pub limit: usize,
     pub direction: SessionHistoryDirection,
 }
 
 /// Query for a bounded canonical history window around one event sequence.
+///
+/// [`Self::event_limit`] must not exceed [`MAX_SESSION_HISTORY_READ_EVENTS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHistoryAroundQuery {
     /// Canonical sequence at the center of the requested window.
@@ -2842,6 +2845,7 @@ pub struct SessionInspectionQuery {
     pub category: SessionInspectionCategory,
     #[serde(default)]
     pub cursor: Option<SessionHistoryCursor>,
+    /// At most [`MAX_SESSION_INSPECTION_EVENTS`]; zero reads as one.
     pub limit: usize,
     pub direction: SessionHistoryDirection,
 }
@@ -3487,7 +3491,8 @@ impl TurnAdmissionMetadata {
     /// Returns an error when:
     ///
     /// * the execution-options schema version is unsupported, or too old for a field in use;
-    /// * the producer or idempotency key is empty or too long, or a key has no producer;
+    /// * the producer is too long, the idempotency key is empty or too long, or a key has no
+    ///   non-empty producer;
     /// * execution correlation, agent, provider, model or reasoning values are empty, too long
     ///   or otherwise invalid;
     /// * the historical context, tool allowlist, pre-approved tools, structured output request,
