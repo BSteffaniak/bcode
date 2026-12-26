@@ -11,8 +11,9 @@
 //! * rediscovers the trigger roots periodically and rebinds their triggers when they change;
 //! * runs the loopback webhook listener when the configuration enables it.
 //!
-//! What the registrations left out (disabled plugins, skipped contributions) is logged when the
-//! engine starts and reported with every catalog as catalog-level diagnostics.
+//! What the registrations skipped (plugins that did not answer, unusable contributions) is
+//! logged when the engine starts and reported with every catalog as catalog-level diagnostics.
+//! Disabled plugins are not reported.
 //!
 //! Stopping releases every run and binding lease, so another daemon takes the runs over at
 //! once instead of waiting for the leases to expire.

@@ -56,8 +56,14 @@ pub struct WorkflowConfig {
     pub repositories: Vec<PathBuf>,
     /// Workspaces whose `.bcode/workflows` and `workflows` definitions have their triggers
     /// bound. Triggers in the configured, user and repository roots are always bound.
+    ///
+    /// All of them share one catalog: a name that two workspaces define in the same directory is
+    /// ambiguous, and neither definition's triggers are bound.
     pub trigger_workspaces: Vec<PathBuf>,
     /// Trigger bindings added to catalog workflows.
+    ///
+    /// A workspace's own workflow is found only when [`Self::trigger_workspaces`] lists the
+    /// workspace; a binding of a workflow that is not found never runs.
     pub bindings: Vec<ConfiguredBinding>,
     /// The loopback webhook listener, which the hosting engine runs while it is up. Off by
     /// default.

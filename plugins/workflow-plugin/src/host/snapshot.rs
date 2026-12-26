@@ -64,8 +64,8 @@ fn gates(tasks: &[TaskRecord]) -> Vec<Gate> {
     gates
 }
 
-/// The child session an agent task runs in: memoed while it runs, recorded in its result or
-/// error once it ended.
+/// The child session an agent task runs in: memoed while it runs; once it ended, known only
+/// from a `text` response's result or an error that names it.
 fn child_session(task: &TaskRecord) -> Option<String> {
     if task.kind != AGENT_KIND {
         return None;

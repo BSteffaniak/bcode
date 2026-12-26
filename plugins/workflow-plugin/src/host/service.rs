@@ -382,7 +382,8 @@ async fn register(
         })
 }
 
-/// What the agents of the catalog entry a start would run will likely ask about. Read-only.
+/// What the agents of the catalog entry a start would run will likely ask about. Pins the
+/// entry's definition in the store, as a start does.
 async fn preview_approvals(
     hosted: &Hosted,
     request: PreviewApprovalsRequest,

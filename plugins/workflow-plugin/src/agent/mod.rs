@@ -63,7 +63,9 @@
 //! other failure is `terminal`.
 //!
 //! An abort cancels the child's turn and ends the task as aborted. Detaching the run from its
-//! session changes nothing here.
+//! session changes nothing for a step whose turn was admitted. A step that starts after another
+//! daemon took the detached run over has no session to use: `fork` and `shared` then fail
+//! (`agent_context_requires_session`), and `fresh` creates a top-level session.
 //!
 //! # Pre-approved tools
 //!

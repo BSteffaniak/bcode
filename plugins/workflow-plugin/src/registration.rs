@@ -88,7 +88,7 @@ impl Registrations {
         &self.triggers
     }
 
-    /// Everything skipped or disabled, and why.
+    /// Everything skipped, and why. Disabled plugins are not reported.
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
