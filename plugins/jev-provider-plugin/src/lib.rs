@@ -3,7 +3,9 @@
 #![allow(clippy::multiple_crate_versions)]
 
 //! `TypeSafe` Jev adapter for Bcode's provider-neutral judgement interface.
-//! Credentials and HTTP payloads are private to this plugin; errors never include upstream bodies.
+//! Credentials are never captured in diagnostics; errors never include upstream bodies.
+//! Judgement request and response JSON is captured, after structural redaction, only while deep
+//! X-Ray observation is active.
 
 mod diagnostics;
 
