@@ -2,10 +2,7 @@
 use super::*;
 use bcode_hello_plugin::contract::{self, client};
 use bcode_plugin_sdk::definition::invocation_services::{Artifact, Exchange, HostAnswer};
-use bcode_plugin_sdk::{
-    InvocationHost, SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES, SensitiveCredential,
-    ServiceCancellation,
-};
+use bcode_plugin_sdk::{InvocationHost, SensitiveCredential, ServiceCancellation};
 use bcode_tool::{ToolArtifactWriteResolution, ToolExchangeResolution};
 use bmux_plugin_sdk::TypedServiceEndpoint;
 use std::sync::Mutex;
@@ -373,7 +370,7 @@ fn assert_artifacts_are_joined_and_bounded(plugin: &LoadedPlugin) {
             &ServiceCancellation::default(),
         )
     };
-    let most = SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES;
+    let most = bcode_plugin_sdk::definition::invocation_services::MAX_ARTIFACT_BYTES;
     for byte_len in [0, 1_500_000, most] {
         assert_eq!(
             store(byte_len),

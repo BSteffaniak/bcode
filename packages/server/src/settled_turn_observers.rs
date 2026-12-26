@@ -655,9 +655,7 @@ pub async fn answer_judgement_call(
     interrupts: [&ServiceCancellation; 2],
 ) -> Option<Result<ServiceBridgeResponse, String>> {
     let interrupted = || interrupts.iter().any(|signal| signal.is_cancelled());
-    let ServiceBridgeRequest::InvokeService(request) = request else {
-        return Some(Err("review capability is unavailable".into()));
-    };
+    let ServiceBridgeRequest::InvokeService(request) = request;
     if !bcode_model::judgement::is_optional_judge(
         request.route_id.as_deref(),
         &request.interface_id,

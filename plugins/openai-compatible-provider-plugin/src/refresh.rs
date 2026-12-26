@@ -66,7 +66,7 @@ where
         }) => {
             return Err(provider_error(code, ProviderErrorCategory::Auth, message));
         }
-        response => response,
+        response @ ServiceBridgeResponse::Service(_) => response,
     };
     let ServiceBridgeResponse::Service(bcode_tool::ToolInvocationServiceResolution::Responded {
         payload,
@@ -287,7 +287,7 @@ mod tests {
         let result = runtime.block_on(async move {
             refresh(settings, &context, "invocation", &ServiceCancellation::default(),
                 move |request| {
-                    let ServiceBridgeRequest::InvokeService(request) = request else { panic!("host service") };
+                    let ServiceBridgeRequest::InvokeService(request) = request;
                     host_events.lock().expect("events").push(request.operation.clone());
                     if request.operation == host_contract::OP_BEGIN_REFRESH.as_str() {
                         let begin: AuthRefreshBeginRequest = serde_json::from_value::<host_contract::client::BeginRefreshRequest>(request.payload).expect("begin").request;
@@ -365,7 +365,7 @@ mod tests {
         let error = runtime.block_on(async move {
             refresh(settings, &context, "invocation", &ServiceCancellation::default(),
                 move |request| {
-                    let ServiceBridgeRequest::InvokeService(request) = request else { panic!("host service") };
+                    let ServiceBridgeRequest::InvokeService(request) = request;
                     host_calls.lock().expect("events").push(request.operation);
                     Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "attempt": "host-attempt"})))
                 },
@@ -389,7 +389,7 @@ mod tests {
         let error = runtime.block_on(async move {
             refresh(settings, &context, "invocation", &ServiceCancellation::default(),
                 |request| {
-                    let ServiceBridgeRequest::InvokeService(request) = request else { panic!("host service") };
+                    let ServiceBridgeRequest::InvokeService(request) = request;
                     if request.operation == host_contract::OP_BEGIN_REFRESH.as_str() {
                         Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "attempt": "host-attempt"})))
                     } else {
@@ -412,7 +412,7 @@ mod tests {
         let error = runtime.block_on(async move {
             refresh(settings, &context, "invocation", &cancellation,
                 move |request| {
-                    let ServiceBridgeRequest::InvokeService(request) = request else { panic!("host service") };
+                    let ServiceBridgeRequest::InvokeService(request) = request;
                     host_calls.lock().expect("events").push(request.operation);
                     Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "attempt": "host-attempt"})))
                 },
@@ -437,7 +437,7 @@ mod tests {
         let result = runtime.block_on(async move {
             refresh(settings, &context, "invocation", &cancellation,
                 |request| {
-                    let ServiceBridgeRequest::InvokeService(request) = request else { panic!("host service") };
+                    let ServiceBridgeRequest::InvokeService(request) = request;
                     if request.operation == host_contract::OP_BEGIN_REFRESH.as_str() {
                         Ok(responded(serde_json::json!({"schema_version": AUTH_CREDENTIAL_UPDATE_SCHEMA_VERSION, "attempt": "host-attempt"})))
                     } else {

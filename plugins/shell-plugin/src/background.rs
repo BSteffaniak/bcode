@@ -376,7 +376,9 @@ fn register(
             message,
             ..
         }) => Err(format!("the host refused the background job: {message}")),
-        _ => Err("the host does not run background jobs for this invocation".into()),
+        ServiceBridgeResponse::Service(_) => {
+            Err("the host does not run background jobs for this invocation".into())
+        }
     }
 }
 

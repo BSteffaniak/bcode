@@ -35,25 +35,29 @@ alike.
 
 Configuration, credentials, workspace grants and the host's callbacks are **not** accepted
 from a request's payload. `definition::product_invocation(&Call)` (or
-`tool_service::invocation_context` for a tool) asks the host that made the call for them: it
-queries `invocation-host/v1` (`definition::invocation_host`, declared in
-`bpdl/invocation-host.bpdl`) operation `invocation-context` through the invocation's own
-host port. A call without one fails closed. The host is responsible for
-cancellation/admission fencing and capability lifetime.
+`tool_service::invocation_context` for a tool) asks the host that made the call for them
+through the invocation's own host port. A call without one fails closed. Every service is
+declared in `bpdl/invocation-host.bpdl` (`definition::invocation_host`), and none of the
+asynchronous ones takes an invocation id: the host answers for the invocation the call
+arrived through.
 
-`ProductHostBridge::request` supplies a safe Rust-native invocation port through
-`ServiceBridge::from_owned`. The bridge retains operation-family validation,
-request/response bounds and cancellation checks. A response exceeding its bound
-never causes the side effect to be retried. The host port must implement normal
-operation authorization and end-to-end cancellation of in-progress work.
+| Interface | Author's side | Answered |
+| --- | --- | --- |
+| `invocation-settings/v1` | `context.config` | at once, from memory; it holds no secret |
+| `invocation-credential/v1` | `context.host.credential`, `.configured_credentials` | asynchronously; at most four reads an invocation |
+| `invocation-artifacts/v1` | `context.host.write_artifact` | asynchronously; at most 6 MiB, sent in pieces |
+| `invocation-input/v1` | `context.host.receive_input` | asynchronously |
+| `invocation-exchange/v1` | `context.host.exchange` | asynchronously |
+| `invocation-host/v1` | `context.bridge` | blocking; nested host services only |
 
-`SharedProductHostBridge(PluginHostServices)` concretely routes these operations
-through M6's shared host invocation port using capability `bcode.product`, interface
-`invocation-host/v1`, kind `Command`, and operation `exchange`, `receive-input`,
-`invoke-service`, or `write-artifact`. Each call carries the operation's checked request
-frame and is answered with its response frame; the existing
-`ServiceBridgeRequest`/`ServiceBridgeResponse` values cross inside them as JSON. Host
-wiring must supply this dispatch contract and bind it to the actual invocation. Runtime admission is enforced by the retained shared port.
+A host implements `InvocationHost`; an operation it leaves out has the answer of a host
+without that service (no artifact store, closed input, no compatible consumer). Awaiting an
+answer never blocks the thread that polls the plugin. Cancellation ends a wait with the
+outcome `cancelled`; whether an artifact was stored or a question shown by then is not known.
+
+`ServiceBridge::request` blocks its caller until the host answers, so call it from a thread of
+your own. A response exceeding its bound never causes the side effect to be retried. One call
+of any service carries at most 1 MiB.
 
 `ServiceCancellation::from_shared` retains live cancellation. Blocking compatibility
 waiters poll shared cancellation at bounded intervals because the shared SDK's

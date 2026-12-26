@@ -207,7 +207,7 @@ fn discover(
         ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled) => {
             Err("cancelled")
         }
-        _ => Err("search_unavailable"),
+        ServiceBridgeResponse::Service(_) => Err("search_unavailable"),
     }
 }
 

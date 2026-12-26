@@ -75,7 +75,7 @@ impl HostExecutor {
                 eprintln!("recap_model_host: {category}");
                 Err(ModelError::Unavailable)
             }
-            _ => Err(ModelError::Unavailable),
+            ServiceBridgeResponse::Service(_) => Err(ModelError::Unavailable),
         }
     }
 }

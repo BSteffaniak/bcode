@@ -591,8 +591,9 @@ async fn drive_service_bridge_owned<T>(
                     if let Some((caller, id)) = &model_owner { state.model_host.cancel_owner(caller, id).await; }
                     return result;
                 };
-                let response = if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) = &bridge_call.request
-                    && request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR
+                let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
+                    &bridge_call.request;
+                let response = if request.interface_id == bcode_model::host_operation::contract::INTERFACE_ID_STR
                 {
                     let result = match &model_owner {
                         Some((caller, id)) if request.invocation_id == *id && !bridge_call.cancellation.is_cancelled() => {
@@ -603,16 +604,12 @@ async fn drive_service_bridge_owned<T>(
                         },
                     };
                     Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
-                } else if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
-                    &bridge_call.request
-                    && request.interface_id
+                } else if request.interface_id
                         == bcode_provider_auth_models::grants_contract::INTERFACE_ID_STR
                 {
                     let result = granted_credential(state, model_owner.as_ref(), request).await;
                     Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
-                } else if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
-                    &bridge_call.request
-                    && bcode_model::judgement::is_optional_judge(
+                } else if bcode_model::judgement::is_optional_judge(
                         request.route_id.as_deref(),
                         &request.interface_id,
                         &request.operation,
@@ -635,8 +632,7 @@ async fn drive_service_bridge_owned<T>(
                         ) => result,
                     };
                     Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(result))
-                } else if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) = &bridge_call.request
-                    && request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
+                } else if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
                 {
                     match &command_owner {
                         Some((producer, invocation_id, command_id))
@@ -757,15 +753,14 @@ mod tests {
         let (response, received) = std::sync::mpsc::sync_channel(1);
         sender
             .send(crate::ServerPluginBridgeCall {
-                request: bcode_plugin_sdk::ServiceBridgeRequest::Exchange(
-                    bcode_tool::ToolExchangeRequest {
+                request: bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(
+                    bcode_tool::ToolInvocationServiceRequest {
                         invocation_id: "test-invocation".to_owned(),
-                        exchange_id: "test-exchange".to_owned(),
-                        producer_id: "test".to_owned(),
-                        schema: "test.exchange".to_owned(),
-                        schema_version: 1,
+                        request_id: "test-request".to_owned(),
+                        route_id: None,
+                        interface_id: "test/v1".to_owned(),
+                        operation: "run".to_owned(),
                         payload: serde_json::Value::Null,
-                        response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
                     },
                 ),
                 cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
@@ -781,10 +776,9 @@ mod tests {
             assert!(std::future::Future::poll(driver.as_mut(), &mut context).is_pending());
             assert_eq!(
                 received.try_recv().expect("queued request answered"),
-                Err(
-                    "command invocation bridge supports nested application services only"
-                        .to_owned()
-                )
+                Ok(bcode_plugin_sdk::ServiceBridgeResponse::Service(
+                    bcode_tool::ToolInvocationServiceResolution::Unsupported
+                ))
             );
             complete.send(42).expect("complete invocation");
             driver.await.expect("invocation result")

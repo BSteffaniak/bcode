@@ -125,7 +125,9 @@ impl AppState {
                 };
                 Err(error(status, public))
             }
-            _ => Err(error(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable")),
+            ServiceBridgeResponse::Service(_) => {
+                Err(error(StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"))
+            }
         }
     }
 }

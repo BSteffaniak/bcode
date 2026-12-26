@@ -44,9 +44,7 @@ impl ProductHostBridge for FakeHost {
         &self,
         request: &ServiceBridgeRequest,
     ) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-        let ServiceBridgeRequest::InvokeService(request) = request else {
-            return Err(ServiceBridgeError::Unavailable);
-        };
+        let ServiceBridgeRequest::InvokeService(request) = request;
         assert_eq!(request.interface_id, host_contract::INTERFACE_ID_STR);
         if request.operation == host_contract::OP_INPUT_WAITING.as_str() {
             let waiting = self

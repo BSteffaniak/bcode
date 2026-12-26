@@ -28,7 +28,7 @@ mod test_backend;
 
 use bcode_plugin_sdk::{
     CURRENT_PLUGIN_ABI_VERSION, NativeEventContext, NativeServiceContext, PluginConfigContext,
-    PluginEvent, SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES, SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
+    PluginEvent, SERVICE_BRIDGE_MAX_REQUEST_BYTES, SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
     SERVICE_BRIDGE_STATUS_CANCELLED, SERVICE_BRIDGE_STATUS_FAILED,
     SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT, SERVICE_BRIDGE_STATUS_OK,
     SERVICE_BRIDGE_STATUS_RESPONSE_TOO_LARGE, ServiceBridgeRequest, ServiceBridgeResponse,
@@ -242,7 +242,7 @@ extern "C" fn service_bridge_callback(
     if request_ptr.is_null()
         || output_len.is_null()
         || user_data.is_null()
-        || request_len > SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES
+        || request_len > SERVICE_BRIDGE_MAX_REQUEST_BYTES
     {
         return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
     }
@@ -283,9 +283,6 @@ fn service_bridge_callback_with_state(
     let Ok(request) = serde_json::from_slice::<ServiceBridgeRequest>(request) else {
         return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
     };
-    if request_len > request.max_encoded_bytes() {
-        return SERVICE_BRIDGE_STATUS_INVALID_ARGUMENT;
-    }
     let Ok(response) = (state.on_bridge)(request, state.cancellation.clone()) else {
         return SERVICE_BRIDGE_STATUS_FAILED;
     };
@@ -1556,7 +1553,7 @@ impl LoadedPlugin {
             operation,
             payload,
             on_event,
-            |request, _| answer_without_host(&request),
+            |_, _| Err("invocation bridge is unavailable".to_string()),
             &bcode_plugin_sdk::ServiceCancellation::default(),
         )
     }
@@ -1869,26 +1866,12 @@ impl LoadedPlugin {
     }
 }
 
-/// Answer a plugin's request to its host in an invocation that has none.
-fn answer_without_host(request: &ServiceBridgeRequest) -> Result<ServiceBridgeResponse, String> {
-    match request {
-        // Nobody can send it any. It can still do its work.
-        ServiceBridgeRequest::ReceiveInput { .. } => Ok(ServiceBridgeResponse::Input(
-            bcode_tool::ToolInvocationInputResolution::Closed,
-        )),
-        _ => Err("invocation bridge is unavailable".to_string()),
-    }
-}
-
 /// Errors from plugin discovery, loading, lifecycle, invocation and event delivery.
 #[derive(Debug, Error)]
 pub enum PluginLoadError {
     /// The plugin cannot serve a notification stream for the requested interface.
     #[error("plugin '{plugin_id}' cannot serve a notification stream: {reason}")]
     NotificationStreamUnsupported { plugin_id: String, reason: String },
-    /// The selected invocation bridge cannot be used by the plugin executor.
-    #[error("plugin '{plugin_id}' does not support asynchronous invocation bridges")]
-    UnsupportedAsyncBridge { plugin_id: String },
     /// An event dispatcher failed delivery or termination; the retained cause is stable.
     #[error("plugin '{plugin_id}' event dispatcher cleanup failed: {source}")]
     EventDispatcherCleanup {
@@ -2764,16 +2747,9 @@ fn next_plugin_invocation_id() -> PluginInvocationId {
 
 type BridgeResult = Result<ServiceBridgeResponse, String>;
 
-enum InvocationBridgeHandler {
-    Synchronous(
-        Arc<
-            dyn Fn(ServiceBridgeRequest, bcode_plugin_sdk::ServiceCancellation) -> BridgeResult
-                + Send
-                + Sync,
-        >,
-    ),
-    Asynchronous(bcode_plugin_sdk::AsyncServiceBridge),
-}
+type InvocationBridgeHandler = dyn Fn(ServiceBridgeRequest, bcode_plugin_sdk::ServiceCancellation) -> BridgeResult
+    + Send
+    + Sync;
 
 /// Thread-safe request/reply handler attached to one plugin invocation.
 #[derive(Clone)]
@@ -2799,17 +2775,6 @@ impl PluginInvocationBridge {
         self
     }
 
-    fn require_synchronous(&self, plugin_id: &str) -> Result<(), PluginLoadError> {
-        match self.handler.as_ref() {
-            InvocationBridgeHandler::Synchronous(_) => Ok(()),
-            InvocationBridgeHandler::Asynchronous(_) => {
-                Err(PluginLoadError::UnsupportedAsyncBridge {
-                    plugin_id: plugin_id.to_owned(),
-                })
-            }
-        }
-    }
-
     /// Create a bridge from a thread-safe request handler.
     #[must_use]
     pub fn new(
@@ -2824,60 +2789,7 @@ impl PluginInvocationBridge {
         Self {
             credentials: None,
             host: None,
-            handler: Arc::new(InvocationBridgeHandler::Synchronous(Arc::new(handler))),
-        }
-    }
-
-    /// Create an owned asynchronous bridge handler without selecting an executor.
-    ///
-    /// Runtime host invocations require a synchronous handler and refuse this one with
-    /// [`PluginLoadError::UnsupportedAsyncBridge`].
-    ///
-    /// Each returned future retains its request state until completion or drop. The handler
-    /// owns cancellation and cleanup policy; callers must retain admitted work as required.
-    #[must_use]
-    pub fn new_async<F, Fut>(handler: F) -> Self
-    where
-        F: Fn(ServiceBridgeRequest, bcode_plugin_sdk::ServiceCancellation) -> Fut
-            + Send
-            + Sync
-            + 'static,
-        Fut: std::future::Future<Output = Result<ServiceBridgeResponse, String>> + Send + 'static,
-    {
-        Self {
-            credentials: None,
-            host: None,
-            handler: Arc::new(InvocationBridgeHandler::Asynchronous(
-                bcode_plugin_sdk::AsyncServiceBridge::new(move |request, cancellation| {
-                    let future = handler(request, cancellation);
-                    async move {
-                        future
-                            .await
-                            .map_err(|_| bcode_plugin_sdk::ServiceBridgeError::Host { status: -1 })
-                    }
-                }),
-            )),
-        }
-    }
-
-    /// Execute an asynchronous host bridge request without a synchronous fallback.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if this bridge is synchronous or the handler rejects the request.
-    pub async fn request_async(
-        &self,
-        request: ServiceBridgeRequest,
-        cancellation: bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<ServiceBridgeResponse, String> {
-        match self.handler.as_ref() {
-            InvocationBridgeHandler::Asynchronous(handler) => handler
-                .request(request, cancellation)
-                .await
-                .map_err(|error| error.to_string()),
-            InvocationBridgeHandler::Synchronous(_) => {
-                Err("bridge requires synchronous execution".to_owned())
-            }
+            handler: Arc::new(handler),
         }
     }
 
@@ -2891,12 +2803,7 @@ impl PluginInvocationBridge {
         request: ServiceBridgeRequest,
         cancellation: bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceBridgeResponse, String> {
-        match self.handler.as_ref() {
-            InvocationBridgeHandler::Synchronous(handler) => handler(request, cancellation),
-            InvocationBridgeHandler::Asynchronous(_) => {
-                Err("bridge requires asynchronous execution".to_owned())
-            }
-        }
+        (self.handler)(request, cancellation)
     }
 }
 
@@ -4770,9 +4677,6 @@ impl PluginRuntimeHost {
         bridge: Option<PluginInvocationBridge>,
         config: Option<ResolvedPluginConfig>,
     ) -> Result<ServiceResponse, PluginLoadError> {
-        if let Some(bridge) = &bridge {
-            bridge.require_synchronous(plugin_id)?;
-        }
         let interface_id = interface_id.into();
         let operation = operation.into();
         let executor = self
@@ -4889,9 +4793,6 @@ impl PluginRuntimeHost {
         scope: PluginInvocationScope,
         bridge: Option<PluginInvocationBridge>,
     ) -> Result<StreamingServiceInvocation, PluginLoadError> {
-        if let Some(bridge) = &bridge {
-            bridge.require_synchronous(plugin_id)?;
-        }
         let interface_id = interface_id.into();
         let operation = operation.into();
         let executor = self
@@ -6709,20 +6610,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn an_invocation_without_a_host_can_do_without_input() {
-        let request = ServiceBridgeRequest::ReceiveInput {
-            invocation_id: "call-1".to_string(),
-            timeout_ms: Some(1),
-        };
-        assert!(matches!(
-            super::answer_without_host(&request),
-            Ok(ServiceBridgeResponse::Input(
-                bcode_tool::ToolInvocationInputResolution::Closed
-            ))
-        ));
-    }
-
-    #[test]
     fn claude_code_manifest_presents_native_tools_without_diagnostics() {
         let manifest: PluginManifest = toml::from_str(include_str!(
             "../../../plugins/claude-code-plugin/bcode-plugin.toml"
@@ -8197,63 +8084,14 @@ library = "libexample_plugin.dylib"
 
     #[allow(clippy::unnecessary_wraps)]
     fn hello_bridge_response(
-        request: ServiceBridgeRequest,
+        _: ServiceBridgeRequest,
         _: bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceBridgeResponse, String> {
-        Ok(match request {
-            ServiceBridgeRequest::Exchange(_) => {
-                ServiceBridgeResponse::Exchange(bcode_tool::ToolExchangeResolution::Responded {
-                    payload: serde_json::json!({"answer": true}),
-                })
-            }
-            ServiceBridgeRequest::ReceiveInput { .. } => {
-                ServiceBridgeResponse::Input(bcode_tool::ToolInvocationInputResolution::Closed)
-            }
-            ServiceBridgeRequest::InvokeService(_) => ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Responded {
-                    payload: serde_json::json!({"nested": true}),
-                },
-            ),
-            ServiceBridgeRequest::WriteArtifact(request) => {
-                ServiceBridgeResponse::Artifact(bcode_tool::ToolArtifactWriteResolution::Written {
-                    artifact_id: request.artifact_id,
-                    byte_len: u64::try_from(request.bytes.len()).unwrap_or(u64::MAX),
-                    reference: serde_json::json!({"stored": true}),
-                })
-            }
-        })
-    }
-
-    #[tokio::test]
-    async fn invocation_bridge_async_waits_and_rejects_execution_mismatch() {
-        let request = || ServiceBridgeRequest::ReceiveInput {
-            invocation_id: "bridge-test".to_owned(),
-            timeout_ms: None,
-        };
-        let bridge = PluginInvocationBridge::new_async(|request, cancellation| async move {
-            tokio::task::yield_now().await;
-            hello_bridge_response(request, cancellation)
-        });
-        assert!(
-            bridge
-                .request(request(), bcode_plugin_sdk::ServiceCancellation::default())
-                .is_err()
-        );
-        assert_eq!(
-            bridge
-                .request_async(request(), bcode_plugin_sdk::ServiceCancellation::default())
-                .await
-                .unwrap(),
-            ServiceBridgeResponse::Input(bcode_tool::ToolInvocationInputResolution::Closed)
-        );
-        let synchronous =
-            PluginInvocationBridge::new(|_, _| panic!("must not invoke synchronous handler"));
-        assert!(
-            synchronous
-                .request_async(request(), bcode_plugin_sdk::ServiceCancellation::default())
-                .await
-                .is_err()
-        );
+        Ok(ServiceBridgeResponse::Service(
+            bcode_tool::ToolInvocationServiceResolution::Responded {
+                payload: serde_json::json!({"nested": true}),
+            },
+        ))
     }
 
     fn assert_hello_plugin_bridge_and_cancellation(plugin: &Arc<LoadedPlugin>) {
@@ -8456,65 +8294,6 @@ library = "libexample_plugin.dylib"
     }
 
     #[tokio::test]
-    async fn synchronous_runtime_rejects_async_bridge_before_service_dispatch() {
-        let host = load_bundled_host(&[bundled_hello_registration()]).unwrap();
-        let runtime = PluginRuntimeHost::from(host);
-        let bridge = PluginInvocationBridge::new_async(|_, _| async {
-            panic!("unsupported bridge must never run")
-        });
-        let result = runtime
-            .invoke_service_with_bridge_scoped(
-                "example.hello",
-                "example-hello/v1",
-                "emit-event",
-                hello_request::<EmitEventEndpoint>(),
-                PluginInvocationScope::Global,
-                Some(bridge.clone()),
-            )
-            .await;
-        assert!(matches!(
-            result,
-            Err(PluginLoadError::UnsupportedAsyncBridge { .. })
-        ));
-        let json = runtime
-            .invoke_service_response_with_bridge_scoped_cancellable(
-                "example.hello",
-                "example-hello/v1",
-                "emit-event",
-                hello_request::<EmitEventEndpoint>(),
-                PluginInvocationScope::Global,
-                Some(bridge.clone()),
-                Duration::from_secs(5),
-                &bcode_plugin_sdk::ServiceCancellation::default(),
-            )
-            .await;
-        assert!(matches!(
-            json,
-            Err(PluginServiceCallError::Invoke(
-                PluginLoadError::UnsupportedAsyncBridge { .. }
-            ))
-        ));
-        let streaming = runtime
-            .invoke_service_with_events_and_bridge_scoped(
-                "example.hello",
-                "example-hello/v1",
-                "emit-event",
-                hello_request::<EmitEventEndpoint>(),
-                PluginInvocationScope::Global,
-                Some(bridge),
-            )
-            .await;
-        assert!(matches!(
-            streaming,
-            Err(PluginLoadError::UnsupportedAsyncBridge { .. })
-        ));
-        drop(streaming);
-        let status = runtime.executors.get("example.hello").unwrap().status();
-        drop(runtime);
-        assert_eq!(status.completed, 0);
-    }
-
-    #[tokio::test]
     async fn scoped_timeout_propagates_cancellation_to_static_plugin() {
         let host = load_bundled_host(&[bundled_hello_registration()])
             .expect("static hello host should load");
@@ -8550,9 +8329,7 @@ library = "libexample_plugin.dylib"
         let observed = Arc::clone(&calls);
         let bridge = PluginInvocationBridge::new(move |request, cancellation| {
             assert!(!cancellation.is_cancelled());
-            let ServiceBridgeRequest::InvokeService(request) = request else {
-                panic!("unexpected bridge operation")
-            };
+            let ServiceBridgeRequest::InvokeService(request) = request;
             assert_eq!(request.invocation_id, "hello-invocation");
             observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(ServiceBridgeResponse::Service(
@@ -9361,8 +9138,7 @@ library = "libexample_plugin.dylib"
         bcode_plugin_sdk::ServiceCancellation,
     ) -> Result<ServiceBridgeResponse, String>
     + Send {
-        |request, _| {
-            assert!(matches!(request, ServiceBridgeRequest::InvokeService(_)));
+        |_, _| {
             Ok(ServiceBridgeResponse::Service(
                 bcode_tool::ToolInvocationServiceResolution::Unsupported,
             ))
@@ -12512,8 +12288,8 @@ library = "libexample_plugin.dylib"
         let mut on_bridge = |_, _: bcode_plugin_sdk::ServiceCancellation| {
             let payload = b"nested-progress";
             service_event_callback(payload.as_ptr(), payload.len(), event_handle);
-            Ok(ServiceBridgeResponse::Exchange(
-                bcode_tool::ToolExchangeResolution::Responded {
+            Ok(ServiceBridgeResponse::Service(
+                bcode_tool::ToolInvocationServiceResolution::Responded {
                     payload: serde_json::Value::Null,
                 },
             ))
@@ -12523,15 +12299,15 @@ library = "libexample_plugin.dylib"
             cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
         };
         let bridge_registration = CallbackRegistration::new(&mut bridge_state);
-        let request = ServiceBridgeRequest::Exchange(bcode_tool::ToolExchangeRequest {
-            invocation_id: "nested-invocation".to_string(),
-            exchange_id: "nested-exchange".to_string(),
-            producer_id: "producer".to_string(),
-            schema: "example.exchange".to_string(),
-            schema_version: 1,
-            payload: serde_json::Value::Null,
-            response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
-        });
+        let request =
+            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
+                invocation_id: "nested-invocation".to_string(),
+                request_id: "nested-request".to_string(),
+                route_id: None,
+                interface_id: "example/v1".to_string(),
+                operation: "run".to_string(),
+                payload: serde_json::Value::Null,
+            });
         let request = serde_json::to_vec(&request).expect("request encodes");
         let mut response = vec![0_u8; 1024];
         let mut response_len = 0;

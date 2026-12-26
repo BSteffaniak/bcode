@@ -368,7 +368,7 @@ fn persist_fake_refreshed_token(
         }) => Err(fake_persist_error(format!(
             "host credential update failed ({code}): {message}"
         ))),
-        other => Err(fake_persist_error(format!(
+        other @ ServiceBridgeResponse::Service(_) => Err(fake_persist_error(format!(
             "unexpected host credential update response: {other:?}"
         ))),
     }

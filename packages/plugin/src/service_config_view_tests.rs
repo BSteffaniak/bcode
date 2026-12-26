@@ -224,22 +224,6 @@ async fn absent_configuration_never_falls_back_and_async_bridge_remains_rejected
             .is_err()
     );
     drop(empty);
-    let configured = view(&runtime, "configured");
-    let bridge = PluginInvocationBridge::new_async(|_, _| async { panic!("must not execute") });
-    assert!(matches!(
-        configured
-            .invoke_service_with_bridge_scoped(
-                "view-test",
-                "view-test",
-                "inspect",
-                Vec::new(),
-                PluginInvocationScope::Global,
-                Some(bridge),
-            )
-            .await,
-        Err(PluginLoadError::UnsupportedAsyncBridge { .. })
-    ));
-    drop(configured);
     runtime.deactivate_all().await.unwrap();
     drop(runtime);
 }

@@ -14,7 +14,7 @@ interface_id = "example-hello/v1"
 name         = "Hello Echo"
 
 [[services]]
-description  = "One tool that uses every bridge operation of its invocation"
+description  = "One tool that uses every host service of its invocation"
 interface_id = "tool/v2"
 name         = "Hello tool"
 

@@ -583,10 +583,7 @@ mod tests {
         user_data: *mut std::ffi::c_void,
     ) -> i32 {
         let bytes = unsafe { std::slice::from_raw_parts(input_ptr, input_len) };
-        let ServiceBridgeRequest::InvokeService(request) = serde_json::from_slice(bytes).unwrap()
-        else {
-            panic!("expected central optional request");
-        };
+        let ServiceBridgeRequest::InvokeService(request) = serde_json::from_slice(bytes).unwrap();
         assert_eq!(
             request.interface_id,
             judgement::application_contract::INTERFACE_ID_STR

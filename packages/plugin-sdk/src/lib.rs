@@ -117,10 +117,6 @@ pub type ServiceCancellationWaitCallback = extern "C" fn(u64, *mut c_void) -> bo
 
 /// Maximum encoded bridge request accepted by the native ABI.
 pub const SERVICE_BRIDGE_MAX_REQUEST_BYTES: usize = 1024 * 1024;
-/// Maximum encoded artifact write. An artifact carries file content, such as an image, so it
-/// may be larger than other requests; it crosses the native ABI in parts where one call is
-/// bounded to less.
-pub const SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES: usize = 6 * 1024 * 1024;
 /// Maximum encoded bridge response accepted by the native ABI.
 pub const SERVICE_BRIDGE_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Bridge request completed successfully.
@@ -1296,46 +1292,16 @@ impl TransientProgressPublisher {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServiceBridgeRequest {
-    /// Request a correlated external exchange.
-    Exchange(bcode_tool::ToolExchangeRequest),
-    /// Wait for the next unsolicited invocation input.
-    ReceiveInput {
-        invocation_id: String,
-        /// `None` waits without a timeout.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        timeout_ms: Option<u64>,
-    },
     /// Invoke a nested host service.
     InvokeService(bcode_tool::ToolInvocationServiceRequest),
-    /// Write one bounded host artifact.
-    WriteArtifact(bcode_tool::ToolArtifactWriteRequest),
-}
-
-impl ServiceBridgeRequest {
-    /// Largest encoding of this request the host accepts.
-    #[must_use]
-    pub const fn max_encoded_bytes(&self) -> usize {
-        match self {
-            Self::WriteArtifact(_) => SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES,
-            Self::Exchange(_) | Self::ReceiveInput { .. } | Self::InvokeService(_) => {
-                SERVICE_BRIDGE_MAX_REQUEST_BYTES
-            }
-        }
-    }
 }
 
 /// Renderer- and transport-neutral response returned through the native invocation bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServiceBridgeResponse {
-    /// Resolution of an exchange request.
-    Exchange(bcode_tool::ToolExchangeResolution),
-    /// Resolution of an input wait.
-    Input(bcode_tool::ToolInvocationInputResolution),
     /// Resolution of a nested service request.
     Service(bcode_tool::ToolInvocationServiceResolution),
-    /// Resolution of an artifact write.
-    Artifact(bcode_tool::ToolArtifactWriteResolution),
 }
 
 /// Error returned by a native invocation bridge request.
@@ -1351,11 +1317,6 @@ pub enum ServiceBridgeError {
     RequestTooLarge { actual: usize, maximum: usize },
     /// Host bridge failed.
     Host { status: i32 },
-    /// Host returned a response for a different bridge operation family.
-    UnexpectedResponse {
-        expected: &'static str,
-        actual: &'static str,
-    },
     /// Response exceeded the ABI bound.
     ResponseTooLarge { required: usize, maximum: usize },
     /// Response decoding failed.
@@ -1373,10 +1334,6 @@ impl std::fmt::Display for ServiceBridgeError {
                 "bridge request contains {actual} bytes but maximum is {maximum}"
             ),
             Self::Host { status } => write!(formatter, "host bridge failed with status {status}"),
-            Self::UnexpectedResponse { expected, actual } => write!(
-                formatter,
-                "host bridge returned {actual} response for {expected} request"
-            ),
             Self::ResponseTooLarge { required, maximum } => write!(
                 formatter,
                 "bridge response requires {required} bytes but maximum is {maximum}"
@@ -1387,29 +1344,6 @@ impl std::fmt::Display for ServiceBridgeError {
 }
 
 impl std::error::Error for ServiceBridgeError {}
-
-type AsyncBridgeFuture = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<ServiceBridgeResponse, ServiceBridgeError>> + Send>,
->;
-
-/// Owned, in-process asynchronous request/reply bridge.
-///
-/// This Rust contract requires a matching SDK build; it is not part of the native ABI.
-/// Each request owns its correlation scope. Handlers must cooperate with cancellation and
-/// retain any separately spawned work until cleanup is acknowledged. No executor is selected.
-#[derive(Clone)]
-pub struct AsyncServiceBridge {
-    handler:
-        Arc<dyn Fn(ServiceBridgeRequest, ServiceCancellation) -> AsyncBridgeFuture + Send + Sync>,
-}
-
-impl std::fmt::Debug for AsyncServiceBridge {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AsyncServiceBridge")
-            .finish_non_exhaustive()
-    }
-}
 
 // Count encoded bytes without allocating a second copy of an untrusted payload.
 // Stop serialization at the limit; an oversized result is a lower bound, not an exact size.
@@ -1462,77 +1396,6 @@ mod bridge_size_tests {
             super::bounded_bridge_size(&"x".repeat(100_000), 16).unwrap(),
             17
         );
-    }
-}
-
-struct AbandonedAsyncBridgeRequest(Option<ServiceCancellation>);
-
-impl Drop for AbandonedAsyncBridgeRequest {
-    fn drop(&mut self) {
-        if let Some(cancellation) = &self.0 {
-            cancellation.cancel();
-        }
-    }
-}
-
-impl AsyncServiceBridge {
-    /// Create a bridge from an owned asynchronous handler.
-    #[must_use]
-    pub fn new<F, Fut>(handler: F) -> Self
-    where
-        F: Fn(ServiceBridgeRequest, ServiceCancellation) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<ServiceBridgeResponse, ServiceBridgeError>>
-            + Send
-            + 'static,
-    {
-        Self {
-            handler: Arc::new(move |request, cancellation| {
-                Box::pin(handler(request, cancellation))
-            }),
-        }
-    }
-
-    /// Await a bounded, correlated reply without a synchronous fallback.
-    ///
-    /// Cancellation is checked before handler admission and after completion; the handler
-    /// receives the same cancellation signal to wake its own pending work. Dropping an admitted
-    /// request before its handler returns cancels that signal, including other work sharing it.
-    /// This requests cleanup; it does not acknowledge release of separately spawned work.
-    /// Size validation stops at the limit without allocating encoded payloads; oversized
-    /// error sizes are lower bounds rather than exact encoded lengths.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for cancellation, encoding failure, oversized payloads, handler failure,
-    /// or a reply from a different operation family.
-    pub async fn request(
-        &self,
-        request: ServiceBridgeRequest,
-        cancellation: ServiceCancellation,
-    ) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-        if cancellation.is_cancelled() {
-            return Err(ServiceBridgeError::Cancelled);
-        }
-        let maximum = request.max_encoded_bytes();
-        let actual = bounded_bridge_size(&request, maximum)?;
-        if actual > maximum {
-            return Err(ServiceBridgeError::RequestTooLarge { actual, maximum });
-        }
-        let mut abandonment = AbandonedAsyncBridgeRequest(Some(cancellation.clone()));
-        let response = (self.handler)(request.clone(), cancellation.clone()).await;
-        abandonment.0 = None;
-        if cancellation.is_cancelled() {
-            return Err(ServiceBridgeError::Cancelled);
-        }
-        let response = response?;
-        let required = bounded_bridge_size(&response, SERVICE_BRIDGE_MAX_RESPONSE_BYTES)?;
-        if required > SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
-            return Err(ServiceBridgeError::ResponseTooLarge {
-                required,
-                maximum: SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
-            });
-        }
-        validate_bridge_response_kind(&request, response)
     }
 }
 
@@ -1600,10 +1463,8 @@ impl ServiceBridge {
     ///
     /// Each call is its own correlation scope: the callback must return exactly one matching
     /// response synchronously. Encoded requests are limited to
-    /// [`SERVICE_BRIDGE_MAX_REQUEST_BYTES`] (artifact writes to
-    /// [`SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES`]) and responses to
-    /// [`SERVICE_BRIDGE_MAX_RESPONSE_BYTES`]. A response from a different operation family is
-    /// rejected.
+    /// [`SERVICE_BRIDGE_MAX_REQUEST_BYTES`] and responses to
+    /// [`SERVICE_BRIDGE_MAX_RESPONSE_BYTES`].
     ///
     /// # Errors
     ///
@@ -1618,7 +1479,7 @@ impl ServiceBridge {
             return Err(ServiceBridgeError::Cancelled);
         }
         if let Some(owned) = &self.owned {
-            let maximum = request.max_encoded_bytes();
+            let maximum = SERVICE_BRIDGE_MAX_REQUEST_BYTES;
             let request_bytes = bounded_bridge_size(request, maximum)?;
             if request_bytes > maximum {
                 return Err(ServiceBridgeError::RequestTooLarge {
@@ -1639,15 +1500,15 @@ impl ServiceBridge {
                     maximum: SERVICE_BRIDGE_MAX_RESPONSE_BYTES,
                 });
             }
-            return validate_bridge_response_kind(request, response);
+            return Ok(response);
         }
         let callback = self.callback.ok_or(ServiceBridgeError::Unavailable)?;
         let encoded = serde_json::to_vec(request)
             .map_err(|error| ServiceBridgeError::Encode(error.to_string()))?;
-        if encoded.len() > request.max_encoded_bytes() {
+        if encoded.len() > SERVICE_BRIDGE_MAX_REQUEST_BYTES {
             return Err(ServiceBridgeError::RequestTooLarge {
                 actual: encoded.len(),
-                maximum: request.max_encoded_bytes(),
+                maximum: SERVICE_BRIDGE_MAX_REQUEST_BYTES,
             });
         }
         let mut output = vec![0; SERVICE_BRIDGE_MAX_RESPONSE_BYTES];
@@ -1675,48 +1536,9 @@ impl ServiceBridge {
             return Err(ServiceBridgeError::Host { status });
         }
         output.truncate(output_len);
-        let response = serde_json::from_slice(&output)
-            .map_err(|error| ServiceBridgeError::Decode(error.to_string()))?;
-        validate_bridge_response_kind(request, response)
+        serde_json::from_slice(&output)
+            .map_err(|error| ServiceBridgeError::Decode(error.to_string()))
     }
-}
-
-fn validate_bridge_response_kind(
-    request: &ServiceBridgeRequest,
-    response: ServiceBridgeResponse,
-) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-    let valid = matches!(
-        (request, &response),
-        (
-            ServiceBridgeRequest::Exchange(_),
-            ServiceBridgeResponse::Exchange(_)
-        ) | (
-            ServiceBridgeRequest::ReceiveInput { .. },
-            ServiceBridgeResponse::Input(_)
-        ) | (
-            ServiceBridgeRequest::InvokeService(_),
-            ServiceBridgeResponse::Service(_)
-        ) | (
-            ServiceBridgeRequest::WriteArtifact(_),
-            ServiceBridgeResponse::Artifact(_)
-        )
-    );
-    if valid {
-        return Ok(response);
-    }
-    let expected = match request {
-        ServiceBridgeRequest::Exchange(_) => "exchange",
-        ServiceBridgeRequest::ReceiveInput { .. } => "input",
-        ServiceBridgeRequest::InvokeService(_) => "service",
-        ServiceBridgeRequest::WriteArtifact(_) => "artifact",
-    };
-    let actual = match response {
-        ServiceBridgeResponse::Exchange(_) => "exchange",
-        ServiceBridgeResponse::Input(_) => "input",
-        ServiceBridgeResponse::Service(_) => "service",
-        ServiceBridgeResponse::Artifact(_) => "artifact",
-    };
-    Err(ServiceBridgeError::UnexpectedResponse { expected, actual })
 }
 
 unsafe impl Send for ServiceBridge {}
@@ -3202,24 +3024,12 @@ mod tests {
         requests
             .lock()
             .expect("request lock should not be poisoned")
-            .push(request.clone());
-        let response =
-            match &request {
-                ServiceBridgeRequest::Exchange(_) => {
-                    ServiceBridgeResponse::Exchange(bcode_tool::ToolExchangeResolution::Responded {
-                        payload: serde_json::json!({"answer": true}),
-                    })
-                }
-                ServiceBridgeRequest::ReceiveInput { .. } => {
-                    ServiceBridgeResponse::Input(bcode_tool::ToolInvocationInputResolution::Closed)
-                }
-                ServiceBridgeRequest::InvokeService(_) => ServiceBridgeResponse::Service(
-                    bcode_tool::ToolInvocationServiceResolution::Unsupported,
-                ),
-                ServiceBridgeRequest::WriteArtifact(_) => ServiceBridgeResponse::Artifact(
-                    bcode_tool::ToolArtifactWriteResolution::TooLarge { max_bytes: 42 },
-                ),
-            };
+            .push(request);
+        let response = ServiceBridgeResponse::Service(
+            bcode_tool::ToolInvocationServiceResolution::Responded {
+                payload: serde_json::json!({"answer": true}),
+            },
+        );
         let encoded = serde_json::to_vec(&response).expect("response should encode");
         assert!(encoded.len() <= output_capacity);
         unsafe {
@@ -3229,29 +3039,34 @@ mod tests {
         SERVICE_BRIDGE_STATUS_OK
     }
 
+    fn nested_request(invocation_id: &str) -> ServiceBridgeRequest {
+        ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
+            invocation_id: invocation_id.to_string(),
+            request_id: "service".to_string(),
+            route_id: None,
+            interface_id: "example/v1".to_string(),
+            operation: "run".to_string(),
+            payload: serde_json::Value::Null,
+        })
+    }
+
     #[test]
-    fn service_bridge_round_trips_neutral_exchange_payload() {
+    fn service_bridge_round_trips_neutral_service_payload() {
         let requests = Mutex::new(Vec::<ServiceBridgeRequest>::new());
         let bridge = ServiceBridge::new(
             Some(bridge_callback),
             (&raw const requests).cast_mut().cast::<c_void>(),
             ServiceCancellation::default(),
         );
-        let request = ServiceBridgeRequest::Exchange(bcode_tool::ToolExchangeRequest {
-            invocation_id: "invoke".to_string(),
-            exchange_id: "exchange".to_string(),
-            producer_id: "producer".to_string(),
-            schema: "example.exchange".to_string(),
-            schema_version: 1,
-            payload: serde_json::Value::Null,
-            response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
-        });
+        let request = nested_request("invoke");
 
         let response = bridge.request(&request).expect("bridge should respond");
 
         assert!(matches!(
             response,
-            ServiceBridgeResponse::Exchange(bcode_tool::ToolExchangeResolution::Responded { .. })
+            ServiceBridgeResponse::Service(
+                bcode_tool::ToolInvocationServiceResolution::Responded { .. }
+            )
         ));
         assert_eq!(
             requests
@@ -3263,49 +3078,6 @@ mod tests {
     }
 
     #[test]
-    fn service_bridge_supports_all_request_families() {
-        let requests = Mutex::new(Vec::<ServiceBridgeRequest>::new());
-        let bridge = ServiceBridge::new(
-            Some(bridge_callback),
-            (&raw const requests).cast_mut().cast::<c_void>(),
-            ServiceCancellation::default(),
-        );
-        let input = ServiceBridgeRequest::ReceiveInput {
-            invocation_id: "invoke".to_string(),
-            timeout_ms: None,
-        };
-        let service =
-            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: "invoke".to_string(),
-                request_id: "service".to_string(),
-                route_id: None,
-                interface_id: "example/v1".to_string(),
-                operation: "run".to_string(),
-                payload: serde_json::Value::Null,
-            });
-        let artifact = ServiceBridgeRequest::WriteArtifact(bcode_tool::ToolArtifactWriteRequest {
-            invocation_id: "invoke".to_string(),
-            artifact_id: "artifact".to_string(),
-            content_type: "text/plain".to_string(),
-            bytes: b"hello".to_vec(),
-            metadata: serde_json::Value::Null,
-        });
-
-        assert!(matches!(
-            bridge.request(&input),
-            Ok(ServiceBridgeResponse::Input(_))
-        ));
-        assert!(matches!(
-            bridge.request(&service),
-            Ok(ServiceBridgeResponse::Service(_))
-        ));
-        assert!(matches!(
-            bridge.request(&artifact),
-            Ok(ServiceBridgeResponse::Artifact(_))
-        ));
-    }
-
-    #[test]
     fn service_bridge_rejects_cancelled_invocation_before_callback() {
         let requests = Mutex::new(Vec::<ServiceBridgeRequest>::new());
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -3314,10 +3086,7 @@ mod tests {
             (&raw const requests).cast_mut().cast::<c_void>(),
             ServiceCancellation::new(cancelled),
         );
-        let request = ServiceBridgeRequest::ReceiveInput {
-            invocation_id: "invoke".to_string(),
-            timeout_ms: None,
-        };
+        let request = nested_request("invoke");
 
         assert_eq!(
             bridge.request(&request),
@@ -3331,74 +3100,6 @@ mod tests {
         );
     }
 
-    extern "C" fn mismatched_bridge_callback(
-        _request_ptr: *const u8,
-        _request_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        _user_data: *mut c_void,
-    ) -> i32 {
-        let response =
-            ServiceBridgeResponse::Exchange(bcode_tool::ToolExchangeResolution::Cancelled);
-        let encoded = serde_json::to_vec(&response).expect("response should encode");
-        assert!(encoded.len() <= output_capacity);
-        unsafe {
-            *output_len = encoded.len();
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-        }
-        SERVICE_BRIDGE_STATUS_OK
-    }
-
-    #[test]
-    fn async_bridge_abandonment_cancels_only_admitted_pending_requests() {
-        use std::future::Future as _;
-        let bridge = super::AsyncServiceBridge::new(|_, _| std::future::pending());
-        let request = || ServiceBridgeRequest::ReceiveInput {
-            invocation_id: "invocation".into(),
-            timeout_ms: None,
-        };
-        let cancellation = ServiceCancellation::default();
-        drop(bridge.request(request(), cancellation.clone()));
-        assert!(!cancellation.is_cancelled());
-        let mut pending = Box::pin(bridge.request(request(), cancellation.clone()));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(pending.as_mut().poll(&mut context).is_pending());
-        drop(pending);
-        assert!(cancellation.is_cancelled());
-
-        let completed = super::AsyncServiceBridge::new(|_, _| async {
-            Err(super::ServiceBridgeError::Cancelled)
-        });
-        let cancellation = ServiceCancellation::default();
-        let mut ready = Box::pin(completed.request(request(), cancellation.clone()));
-        assert!(ready.as_mut().poll(&mut context).is_ready());
-        drop(ready);
-        assert!(!cancellation.is_cancelled());
-    }
-
-    #[test]
-    fn service_bridge_rejects_response_from_wrong_operation_family() {
-        let requests = Mutex::new(Vec::<ServiceBridgeRequest>::new());
-        let bridge = ServiceBridge::new(
-            Some(mismatched_bridge_callback),
-            (&raw const requests).cast_mut().cast::<c_void>(),
-            ServiceCancellation::default(),
-        );
-        let request = ServiceBridgeRequest::ReceiveInput {
-            invocation_id: "invoke".to_string(),
-            timeout_ms: None,
-        };
-
-        assert_eq!(
-            bridge.request(&request),
-            Err(super::ServiceBridgeError::UnexpectedResponse {
-                expected: "input",
-                actual: "exchange",
-            })
-        );
-    }
-
     #[test]
     fn service_bridge_rejects_request_over_fixed_bound() {
         let requests = Mutex::new(Vec::<ServiceBridgeRequest>::new());
@@ -3407,10 +3108,7 @@ mod tests {
             (&raw const requests).cast_mut().cast::<c_void>(),
             ServiceCancellation::default(),
         );
-        let request = ServiceBridgeRequest::ReceiveInput {
-            invocation_id: "x".repeat(super::SERVICE_BRIDGE_MAX_REQUEST_BYTES),
-            timeout_ms: None,
-        };
+        let request = nested_request(&"x".repeat(super::SERVICE_BRIDGE_MAX_REQUEST_BYTES));
 
         assert!(matches!(
             bridge.request(&request),

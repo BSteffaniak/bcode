@@ -4583,22 +4583,11 @@ async fn execute_plugin_tool(
     let plugin_scope = bcode_plugin::PluginInvocationScope::session(session_id.to_string())
         .with_turn_id(scope.turn().turn_id())
         .with_work_id(scope.invocation_id());
-    let invocation_scope = scope.clone();
-    let handle = tokio::runtime::Handle::try_current().map_err(|_| RuntimeError::ToolExecution {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| RuntimeError::ToolExecution {
         tool_name: descriptor.tool_name.clone(),
         message: "embedded plugin bridge requires a native Tokio runtime; no compatible execution host is configured".to_owned(),
     })?;
-    let host_runtime = handle.clone();
-    let bridge = bcode_plugin::PluginInvocationBridge::new(move |request, _| {
-        drive_plugin_bridge_callback(
-            &handle,
-            route_plugin_bridge_request(&invocation_scope, request),
-        )
-    })
-    .with_host(Arc::new(plugin_invocation_host::ScopeHost::new(
-        scope.clone(),
-        host_runtime,
-    )));
+    let bridge = scope_bridge(scope, runtime);
     let mut invocation = plugins
         .invoke_service_with_events_and_bridge_scoped(
             plugin_id,
@@ -4675,6 +4664,24 @@ impl bcode_agent_runtime::InvocationCancellation for PluginInvocationCancellatio
     }
 }
 
+/// The nested services and the host services of one plugin invocation within `scope`.
+#[cfg(feature = "embedded-plugins")]
+fn scope_bridge(
+    scope: &InvocationScope,
+    runtime: tokio::runtime::Handle,
+) -> bcode_plugin::PluginInvocationBridge {
+    let host = plugin_invocation_host::ScopeHost::new(scope.clone(), runtime.clone());
+    let scope = scope.clone();
+    bcode_plugin::PluginInvocationBridge::new(move |request, _| {
+        let ServiceBridgeRequest::InvokeService(request) = request;
+        drive_plugin_bridge_callback(&runtime, async {
+            let resolution = scope.invoke_service(request).await;
+            Ok(ServiceBridgeResponse::Service(resolution))
+        })
+    })
+    .with_host(Arc::new(host))
+}
+
 // The bridge is synchronous, but its caller may be polling a native plugin
 // future on a Tokio worker. Never nest Handle::block_on on that thread. Scope
 // the worker so borrowed invocation authority cannot outlive the callback.
@@ -4729,40 +4736,6 @@ mod plugin_bridge_callback_tests {
             drive_plugin_bridge_callback(&handle, async { Err("later callback".to_owned()) });
         assert!(matches!(result, Err(message) if message == "later callback"));
     }
-}
-
-#[cfg(feature = "embedded-plugins")]
-async fn route_plugin_bridge_request(
-    scope: &InvocationScope,
-    request: ServiceBridgeRequest,
-) -> std::result::Result<ServiceBridgeResponse, String> {
-    Ok(match request {
-        ServiceBridgeRequest::Exchange(request) => {
-            ServiceBridgeResponse::Exchange(scope.request_exchange(request).await)
-        }
-        ServiceBridgeRequest::ReceiveInput {
-            invocation_id,
-            timeout_ms,
-        } => {
-            if invocation_id != scope.invocation_id() {
-                return Err("input request invocation ID does not match runtime scope".to_string());
-            }
-            let receive = scope.receive_input();
-            ServiceBridgeResponse::Input(if let Some(timeout_ms) = timeout_ms {
-                tokio::time::timeout(Duration::from_millis(timeout_ms), receive)
-                    .await
-                    .unwrap_or(ToolInvocationInputResolution::TimedOut)
-            } else {
-                receive.await
-            })
-        }
-        ServiceBridgeRequest::InvokeService(request) => {
-            ServiceBridgeResponse::Service(scope.invoke_service(request).await)
-        }
-        ServiceBridgeRequest::WriteArtifact(request) => {
-            ServiceBridgeResponse::Artifact(scope.write_artifact(request).await)
-        }
-    })
 }
 
 #[cfg(all(feature = "embedded-plugins", feature = "config"))]
@@ -4828,52 +4801,51 @@ fn provider_invocation_bridge(
         Arc<dyn bcode_provider_auth::operations::AuthCredentialCustody>,
     >,
 ) -> bcode_plugin::PluginInvocationBridge {
-    bcode_plugin::PluginInvocationBridge::new(move |request, _| {
-        let ServiceBridgeRequest::InvokeService(request) = request else {
-            return Ok(ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Unsupported,
-            ));
-        };
-        if request.invocation_id != invocation_id {
-            return Ok(ServiceBridgeResponse::Service(
-                bcode_tool::ToolInvocationServiceResolution::Failed {
-                    code: "invocation_id_mismatch".to_owned(),
-                    message: "service request does not belong to the provider invocation"
-                        .to_owned(),
-                },
-            ));
-        }
-        #[cfg(feature = "config")]
-        let current_inputs = if let Some(store) = &auth_store {
-            match (store.snapshot(), auth_inputs.as_deref()) {
-                (Ok(snapshot), Some((config, _))) => Some((config.clone(), snapshot.subscriptions)),
-                _ => {
-                    return Ok(ServiceBridgeResponse::Service(
-                        bcode_tool::ToolInvocationServiceResolution::Failed {
-                            code: "auth_state_unavailable".to_owned(),
-                            message: "authentication state is unavailable".to_owned(),
-                        },
-                    ));
-                }
+    bcode_plugin::PluginInvocationBridge::new(
+        move |ServiceBridgeRequest::InvokeService(request), _| {
+            if request.invocation_id != invocation_id {
+                return Ok(ServiceBridgeResponse::Service(
+                    bcode_tool::ToolInvocationServiceResolution::Failed {
+                        code: "invocation_id_mismatch".to_owned(),
+                        message: "service request does not belong to the provider invocation"
+                            .to_owned(),
+                    },
+                ));
             }
-        } else {
-            None
-        };
-        #[cfg(feature = "config")]
-        let resolution = provider_auth_bridge_resolution(
-            &plugins,
-            &caller_plugin_id,
-            request,
-            current_inputs.as_ref().or(auth_inputs.as_deref()),
-            custody.as_deref(),
-        );
-        #[cfg(not(feature = "config"))]
-        let resolution = {
-            let _ = (&plugins, &caller_plugin_id, request);
-            bcode_tool::ToolInvocationServiceResolution::Unsupported
-        };
-        Ok(ServiceBridgeResponse::Service(resolution))
-    })
+            #[cfg(feature = "config")]
+            let current_inputs = if let Some(store) = &auth_store {
+                match (store.snapshot(), auth_inputs.as_deref()) {
+                    (Ok(snapshot), Some((config, _))) => {
+                        Some((config.clone(), snapshot.subscriptions))
+                    }
+                    _ => {
+                        return Ok(ServiceBridgeResponse::Service(
+                            bcode_tool::ToolInvocationServiceResolution::Failed {
+                                code: "auth_state_unavailable".to_owned(),
+                                message: "authentication state is unavailable".to_owned(),
+                            },
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(feature = "config")]
+            let resolution = provider_auth_bridge_resolution(
+                &plugins,
+                &caller_plugin_id,
+                request,
+                current_inputs.as_ref().or(auth_inputs.as_deref()),
+                custody.as_deref(),
+            );
+            #[cfg(not(feature = "config"))]
+            let resolution = {
+                let _ = (&plugins, &caller_plugin_id, request);
+                bcode_tool::ToolInvocationServiceResolution::Unsupported
+            };
+            Ok(ServiceBridgeResponse::Service(resolution))
+        },
+    )
 }
 
 /// Provider invoker backed by a loaded Bcode plugin runtime.

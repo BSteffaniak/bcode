@@ -18,9 +18,7 @@ use super::invocation_host::{
     response_frame,
 };
 use crate::{
-    PluginCredentialError, PluginCredentialSelection,
-    SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES as MAX_ARTIFACT_BYTES, SensitiveCredential,
-    ServiceCancellation,
+    PluginCredentialError, PluginCredentialSelection, SensitiveCredential, ServiceCancellation,
 };
 use bcode_tool::{
     ToolArtifactWriteResolution, ToolExchangeResolution, ToolInvocationInputResolution,
@@ -43,6 +41,9 @@ use input_contract::client::{ReceiveEndpoint, ReceiveRequest};
 
 /// Largest credential read request.
 const MAX_CREDENTIAL_REQUEST_BYTES: usize = 8192;
+
+/// Largest content of one artifact, such as an image.
+pub const MAX_ARTIFACT_BYTES: usize = 6 * 1024 * 1024;
 
 /// Artifact content one call carries: with its frame it stays below the bound of a call.
 const ARTIFACT_PART_BYTES: usize = 640 * 1024;

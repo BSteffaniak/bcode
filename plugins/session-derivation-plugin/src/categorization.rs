@@ -597,10 +597,7 @@ mod tests {
             let captured = callback.captured.into_inner().unwrap();
             assert_eq!(captured.len(), 1);
             let ServiceBridgeRequest::InvokeService(invocation) =
-                serde_json::from_slice(&captured[0]).unwrap()
-            else {
-                panic!("expected optional application invocation");
-            };
+                serde_json::from_slice(&captured[0]).unwrap();
             assert_eq!(
                 invocation.operation,
                 judgement::application_contract::OP_OPTIONAL_JUDGE.as_str()

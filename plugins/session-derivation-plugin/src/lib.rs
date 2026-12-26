@@ -398,7 +398,9 @@ fn call_derivation_service<E: TypedServiceEndpoint>(
         ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Cancelled) => {
             Err("session derivation cancelled".to_owned())
         }
-        _ => Err("session derivation service unavailable".to_owned()),
+        ServiceBridgeResponse::Service(_) => {
+            Err("session derivation service unavailable".to_owned())
+        }
     }
 }
 

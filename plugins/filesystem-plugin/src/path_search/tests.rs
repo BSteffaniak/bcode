@@ -697,9 +697,7 @@ extern "C" fn grant_bridge(
     // SAFETY: test retains the immutable grant for the whole callback.
     let grant = unsafe { &*user_data.cast::<SearchPathsGrant>() };
     let request: ServiceBridgeRequest = serde_json::from_slice(request).unwrap();
-    let ServiceBridgeRequest::InvokeService(request) = request else {
-        panic!("unexpected bridge family");
-    };
+    let ServiceBridgeRequest::InvokeService(request) = request;
     assert_eq!(request.interface_id, PATH_SEARCH_AUTHORIZATION_INTERFACE);
     assert_eq!(request.invocation_id, "");
     let payload = if request.operation == contract::OP_AUTHORIZE.as_str() {

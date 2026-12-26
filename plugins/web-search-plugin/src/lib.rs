@@ -1099,11 +1099,7 @@ fn search_model_native(
             },
         ))
         .map_err(|error| WebError::InvalidRequest(error.to_string()))?;
-    let ServiceBridgeResponse::Service(response) = response else {
-        return Err(WebError::InvalidRequest(
-            "model-native search returned unexpected bridge response".to_string(),
-        ));
-    };
+    let ServiceBridgeResponse::Service(response) = response;
     let payload = match response {
         ToolInvocationServiceResolution::Responded { payload } => payload,
         ToolInvocationServiceResolution::Cancelled => return Err(WebError::Cancelled),
@@ -3941,9 +3937,7 @@ mod tests {
         let request = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
         let request: ServiceBridgeRequest =
             serde_json::from_slice(request).expect("bridge request decodes");
-        let ServiceBridgeRequest::InvokeService(request) = request else {
-            panic!("expected nested service request");
-        };
+        let ServiceBridgeRequest::InvokeService(request) = request;
         assert_eq!(request.invocation_id, "call-native");
         assert_eq!(request.route_id.as_deref(), Some("test-provider-route"));
         assert_eq!(

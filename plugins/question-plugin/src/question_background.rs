@@ -275,7 +275,6 @@ fn call(
     });
     match bridge.request(&request) {
         Ok(ServiceBridgeResponse::Service(resolution)) => Ok(resolution),
-        Ok(_) => Err("the host returned an unexpected response".to_owned()),
         Err(error) => Err(format!("the host could not be reached: {error}")),
     }
 }

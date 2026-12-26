@@ -2,16 +2,10 @@
 use bcode_plugin_sdk::definition::invocation_services::{
     self, Artifact, ConfiguredCredentials, ConfiguredName, Exchange, HostAnswer, InvocationServices,
 };
-use bcode_plugin_sdk::definition::{
-    ProductHostOutcome, ProductInvocationSettings, invocation_host,
-};
-use bcode_plugin_sdk::{
-    PluginCredentialError, PluginCredentialSelection, SensitiveCredential, ServiceBridgeRequest,
-    ServiceBridgeResponse,
-};
+use bcode_plugin_sdk::definition::{ProductInvocationSettings, invocation_host};
+use bcode_plugin_sdk::{PluginCredentialError, PluginCredentialSelection, SensitiveCredential};
 use bcode_tool::{
-    ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolExchangeResolution,
-    ToolInvocationInputResolution,
+    ToolArtifactWriteResolution, ToolExchangeResolution, ToolInvocationInputResolution,
 };
 use bmux_plugin_sdk::HostServiceDispatch;
 use std::sync::Arc;
@@ -94,7 +88,6 @@ impl ConfiguredSource {
 /// only on its newly allocated invocation; never bind it instance-wide.
 pub struct InvocationDispatch {
     binding: Binding,
-    partial: PartialArtifact,
     services: Arc<InvocationServices>,
 }
 
@@ -212,15 +205,12 @@ pub fn bound_services(
     .with_async(move |request| asynchronous.invoke_async(&async_scope, request))
 }
 
-/// The artifact this invocation is sending in parts, and how many have arrived.
-type PartialArtifact = std::sync::Mutex<Option<(usize, ToolArtifactWriteRequest)>>;
 impl InvocationDispatch {
     #[must_use]
     pub fn new(binding: Binding, authority: HostAuthority) -> Self {
         let cancellation = binding.context.cancellation.clone();
         Self {
             binding,
-            partial: std::sync::Mutex::new(None),
             services: Arc::new(InvocationServices::new(Arc::new(AuthorizedHost::new(
                 authority,
                 cancellation,
@@ -273,7 +263,7 @@ impl HostServiceDispatch for InvocationDispatch {
         if invocation_services::serves(request.interface) {
             return Err(protocol("this invocation service is asynchronous"));
         }
-        dispatch_bound(&self.binding, &self.partial, &request)
+        dispatch_bound(&self.binding, &request)
     }
 
     fn invoke_async(
@@ -303,58 +293,9 @@ impl HostServiceDispatch for InvocationDispatch {
         })
     }
 }
-enum Joined {
-    Complete(ToolArtifactWriteRequest),
-    /// The answer to a part that others follow.
-    Waiting(ProductHostOutcome),
-}
-
-/// Add one part to the artifact being received. Parts arrive in order; a first part replaces an
-/// artifact that was never completed.
-fn join_artifact_part(
-    partial: &PartialArtifact,
-    part: invocation_host::ArtifactPart,
-    artifact: ToolArtifactWriteRequest,
-) -> bmux_plugin_sdk::Result<Joined> {
-    let mut held = partial
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let whole = if part.index == 0 {
-        artifact
-    } else {
-        let (received, mut whole) = held
-            .take()
-            .ok_or_else(|| protocol("artifact part without a beginning"))?;
-        if received != part.index
-            || whole.artifact_id != artifact.artifact_id
-            || whole.invocation_id != artifact.invocation_id
-            || whole.bytes.len().saturating_add(artifact.bytes.len())
-                > bcode_plugin_sdk::SERVICE_BRIDGE_MAX_ARTIFACT_REQUEST_BYTES
-        {
-            return Err(protocol("artifact parts do not fit together"));
-        }
-        whole.bytes.extend_from_slice(&artifact.bytes);
-        whole
-    };
-    if part.last {
-        return Ok(Joined::Complete(whole));
-    }
-    let received = ServiceBridgeResponse::Artifact(ToolArtifactWriteResolution::Written {
-        artifact_id: whole.artifact_id.clone(),
-        byte_len: u64::try_from(whole.bytes.len()).unwrap_or(u64::MAX),
-        reference: serde_json::Value::Null,
-    });
-    *held = Some((part.index + 1, whole));
-    drop(held);
-    Ok(Joined::Waiting(ProductHostOutcome::Responded {
-        response: received,
-    }))
-}
-
 /// Answer one admitted synchronous call.
 fn dispatch_bound(
     binding: &Binding,
-    partial: &PartialArtifact,
     request: &bmux_plugin_sdk::HostServiceRequest<'_>,
 ) -> bmux_plugin_sdk::Result<Vec<u8>> {
     if request.interface == invocation_host::settings_contract::INTERFACE_ID_STR {
@@ -369,18 +310,8 @@ fn dispatch_bound(
         })
         .map_err(|_| protocol("invocation settings encoding failed"));
     }
-    let product_request =
-        match invocation_host::decode_artifact_part(request.operation, request.payload) {
-            Some((part, artifact)) => match join_artifact_part(partial, part, artifact)? {
-                Joined::Complete(artifact) => ServiceBridgeRequest::WriteArtifact(artifact),
-                Joined::Waiting(received) => {
-                    return invocation_host::outcome_response(&received)
-                        .map_err(|_| protocol("product host response encoding failed"));
-                }
-            },
-            None => invocation_host::decode_bridge_call(request.operation, request.payload)
-                .ok_or_else(|| protocol("invalid invocation host operation"))?,
-        };
+    let product_request = invocation_host::decode_service_call(request.operation, request.payload)
+        .ok_or_else(|| protocol("invalid invocation host operation"))?;
     let outcome = match binding.context.bridge.request(&product_request) {
         // Proven rejection before dispatch stays a typed port rejection, so the
         // author sees cancellation without the host call poisoning its port.
@@ -491,8 +422,8 @@ mod tests {
     }
     static SETTINGS_OPERATION: bmux_plugin_sdk::OperationId =
         invocation_host::settings_contract::OP_READ;
-    static EXCHANGE_OPERATION: bmux_plugin_sdk::OperationId =
-        invocation_host::contract::OP_EXCHANGE;
+    static SERVICE_OPERATION: bmux_plugin_sdk::OperationId =
+        invocation_host::contract::OP_INVOKE_SERVICE;
     static SETTINGS_REQUEST: std::sync::LazyLock<Vec<u8>> =
         std::sync::LazyLock::new(|| invocation_host::settings_request().expect("settings frame"));
     fn request() -> bmux_plugin_sdk::HostServiceRequest<'static> {
@@ -648,15 +579,15 @@ mod tests {
         use bcode_plugin_sdk::{
             ServiceBridge, ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse,
         };
-        let request = ServiceBridgeRequest::Exchange(bcode_tool::ToolExchangeRequest {
-            invocation_id: "phase-test".to_string(),
-            exchange_id: "exchange".to_string(),
-            producer_id: "producer".to_string(),
-            schema: "test".to_string(),
-            schema_version: 1,
-            payload: serde_json::Value::Null,
-            response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
-        });
+        let request =
+            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
+                invocation_id: "phase-test".to_string(),
+                request_id: "nested".to_string(),
+                route_id: None,
+                interface_id: "test/v1".to_string(),
+                operation: "run".to_string(),
+                payload: serde_json::Value::Null,
+            });
         let calls = std::sync::atomic::AtomicUsize::new(0);
         for (cancel_before, handler_fails) in [(true, false), (false, false), (false, true)] {
             let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
@@ -669,8 +600,8 @@ mod tests {
                 if handler_fails {
                     return Err("post-effect outcome unavailable".to_string());
                 }
-                Ok(ServiceBridgeResponse::Exchange(
-                    bcode_tool::ToolExchangeResolution::Responded {
+                Ok(ServiceBridgeResponse::Service(
+                    bcode_tool::ToolInvocationServiceResolution::Responded {
                         payload: serde_json::json!({"committed": true}),
                     },
                 ))
@@ -697,7 +628,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!(result, Ok(ServiceBridgeResponse::Exchange(_))),
+                    matches!(result, Ok(ServiceBridgeResponse::Service(_))),
                     "successful post-effect reply survives concurrent cancellation"
                 );
             }
@@ -777,7 +708,7 @@ mod tests {
             "the invocation host takes command semantics only"
         );
         let mut bridge_query = request();
-        bridge_query.operation = EXCHANGE_OPERATION.as_str();
+        bridge_query.operation = SERVICE_OPERATION.as_str();
         assert!(
             first_dispatch.invoke(&first, bridge_query).is_err(),
             "a settings request cannot masquerade as a bridge effect"

@@ -141,6 +141,17 @@ fn rejected_event_does_not_advance_publisher_authority() {
     assert_eq!(primary.revision(), 0);
 }
 
+fn nested_request() -> crate::ServiceBridgeRequest {
+    crate::ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
+        invocation_id: "call".to_owned(),
+        request_id: "nested".to_owned(),
+        route_id: None,
+        interface_id: "example/v1".to_owned(),
+        operation: "read".to_owned(),
+        payload: serde_json::Value::Null,
+    })
+}
+
 #[derive(Debug, Default)]
 struct HostCalls(AtomicUsize);
 impl crate::ProductHostBridge for HostCalls {
@@ -149,8 +160,8 @@ impl crate::ProductHostBridge for HostCalls {
         _request: &crate::ServiceBridgeRequest,
     ) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::ServiceBridgeResponse::Input(
-            bcode_tool::ToolInvocationInputResolution::Closed,
+        Ok(crate::ServiceBridgeResponse::Service(
+            bcode_tool::ToolInvocationServiceResolution::Unsupported,
         ))
     }
 }
@@ -160,10 +171,7 @@ fn owned_bridge_checks_cancellation_and_invokes_host_once() {
     let calls = Arc::new(HostCalls::default());
     let cancellation = ServiceCancellation::default();
     let bridge = crate::ServiceBridge::from_owned(calls.clone(), cancellation.clone());
-    let request = crate::ServiceBridgeRequest::ReceiveInput {
-        invocation_id: "call".to_owned(),
-        timeout_ms: Some(0),
-    };
+    let request = nested_request();
     assert!(bridge.request(&request).is_ok());
     assert_eq!(calls.0.load(Ordering::SeqCst), 1);
     cancellation.cancel();
@@ -182,8 +190,8 @@ impl crate::ProductHostBridge for LargeHostReply {
         _request: &crate::ServiceBridgeRequest,
     ) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(crate::ServiceBridgeResponse::Input(
-            bcode_tool::ToolInvocationInputResolution::Failed {
+        Ok(crate::ServiceBridgeResponse::Service(
+            bcode_tool::ToolInvocationServiceResolution::Failed {
                 code: "large".to_owned(),
                 message: "x".repeat(crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES + 1),
             },
@@ -195,10 +203,7 @@ impl crate::ProductHostBridge for LargeHostReply {
 fn oversized_owned_response_does_not_reexecute_effects() {
     let calls = Arc::new(LargeHostReply::default());
     let bridge = crate::ServiceBridge::from_owned(calls.clone(), ServiceCancellation::default());
-    let request = crate::ServiceBridgeRequest::ReceiveInput {
-        invocation_id: "call".to_owned(),
-        timeout_ms: Some(0),
-    };
+    let request = nested_request();
     assert!(matches!(
         bridge.request(&request),
         Err(crate::ServiceBridgeError::ResponseTooLarge { .. })
@@ -222,12 +227,12 @@ fn injected_shared_host_resolves_context_and_preserves_live_ports() {
         }
         assert_eq!(
             request.operation,
-            invocation_host::contract::OP_RECEIVE_INPUT.as_str()
+            invocation_host::contract::OP_INVOKE_SERVICE.as_str()
         );
         Ok(
             invocation_host::outcome_response(&ProductHostOutcome::Responded {
-                response: crate::ServiceBridgeResponse::Input(
-                    bcode_tool::ToolInvocationInputResolution::Closed,
+                response: crate::ServiceBridgeResponse::Service(
+                    bcode_tool::ToolInvocationServiceResolution::Unsupported,
                 ),
             })
             .unwrap(),
@@ -241,23 +246,10 @@ fn injected_shared_host_resolves_context_and_preserves_live_ports() {
         callback_execution: None,
     });
     let resolved = product_invocation(&call).unwrap();
-    assert!(
-        resolved
-            .bridge
-            .request(&crate::ServiceBridgeRequest::ReceiveInput {
-                invocation_id: "caller-value-not-authority".to_owned(),
-                timeout_ms: Some(0),
-            })
-            .is_ok()
-    );
+    assert!(resolved.bridge.request(&nested_request()).is_ok());
     cancellation.cancel();
     assert_eq!(
-        resolved
-            .bridge
-            .request(&crate::ServiceBridgeRequest::ReceiveInput {
-                invocation_id: "caller-value-not-authority".to_owned(),
-                timeout_ms: Some(0),
-            }),
+        resolved.bridge.request(&nested_request()),
         Err(crate::ServiceBridgeError::Cancelled)
     );
 }
@@ -487,51 +479,26 @@ fn selected_descriptor_advertises_frontend_contract_from_declared_factory() {
 #[test]
 #[allow(clippy::result_large_err)] // Shared SDK host callback fixes its external error type.
 fn dispatched_bridge_failure_reaches_the_author_as_a_bridge_error() {
-    let services = bmux_plugin_sdk::definition::PluginHostServices::new(|request| {
-        let operation = request.operation;
-        if request.interface == invocation_host::settings_contract::INTERFACE_ID_STR {
-            return Ok(
-                invocation_host::settings_response(&ProductInvocationSettings {
-                    config: PluginConfigContext::default(),
-                    transient_progress_limits: TransientProgressLimits::default(),
-                })
-                .unwrap(),
-            );
-        }
-        let outcome = if operation == invocation_host::contract::OP_EXCHANGE.as_str() {
-            ProductHostOutcome::from_result(Err(crate::ServiceBridgeError::Host {
-                status: crate::SERVICE_BRIDGE_STATUS_FAILED,
-            }))
-        } else if operation == invocation_host::contract::OP_INVOKE_SERVICE.as_str() {
-            ProductHostOutcome::from_result(Err(crate::ServiceBridgeError::Cancelled))
-        } else {
-            return Err(bmux_plugin_sdk::PluginError::InvocationCancelled);
-        };
-        Ok(invocation_host::outcome_response(&outcome).unwrap())
-    });
-    let bridge = SharedProductHostBridge(services);
-    let exchange = crate::ServiceBridgeRequest::Exchange(bcode_tool::ToolExchangeRequest {
-        invocation_id: "call".to_owned(),
-        exchange_id: "exchange".to_owned(),
-        producer_id: "producer".to_owned(),
-        schema: "test".to_owned(),
-        schema_version: 1,
-        payload: serde_json::Value::Null,
-        response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
-    });
-    assert_eq!(
-        crate::ProductHostBridge::request(&bridge, &exchange),
-        Err(crate::ServiceBridgeError::Host {
-            status: crate::SERVICE_BRIDGE_STATUS_FAILED
-        })
-    );
-    let input = crate::ServiceBridgeRequest::ReceiveInput {
-        invocation_id: "call".to_owned(),
-        timeout_ms: Some(0),
+    let answered = |answer: Result<ProductHostOutcome, bmux_plugin_sdk::PluginError>| {
+        let answer = std::sync::Mutex::new(Some(answer));
+        let bridge = SharedProductHostBridge(bmux_plugin_sdk::definition::PluginHostServices::new(
+            move |_| {
+                let answer = answer.lock().unwrap().take().expect("one call");
+                answer.map(|outcome| invocation_host::outcome_response(&outcome).unwrap())
+            },
+        ));
+        crate::ProductHostBridge::request(&bridge, &nested_request())
     };
+    let failed = crate::ServiceBridgeError::Host {
+        status: crate::SERVICE_BRIDGE_STATUS_FAILED,
+    };
+    for error in [failed, crate::ServiceBridgeError::Cancelled] {
+        let outcome = ProductHostOutcome::from_result(Err(error.clone()));
+        assert_eq!(answered(Ok(outcome)), Err(error));
+    }
     // A typed rejection before dispatch stays an author-visible cancellation.
     assert_eq!(
-        crate::ProductHostBridge::request(&bridge, &input),
+        answered(Err(bmux_plugin_sdk::PluginError::InvocationCancelled)),
         Err(crate::ServiceBridgeError::Cancelled)
     );
 }

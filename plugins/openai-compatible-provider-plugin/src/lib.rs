@@ -9226,7 +9226,7 @@ fn credential_update_result(
                 "host credential update was cancelled",
             ))
         }
-        _ => Err(provider_error(
+        ServiceBridgeResponse::Service(_) => Err(provider_error(
             "token_refresh_persist_failed",
             ProviderErrorCategory::Auth,
             "host credential update is unavailable",

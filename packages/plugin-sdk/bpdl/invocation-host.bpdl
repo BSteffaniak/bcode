@@ -1,19 +1,18 @@
-/// The product host operations an admitted plugin invocation reaches through BMUX's
-/// invocation-bound host port: its resolved settings, and the bridge's exchange, input,
-/// nested service and artifact operations. The host verifies the live invocation for
-/// every call; payloads never select their own authority. The bridge requests and
-/// resolutions are the tool models' JSON.
+/// The product host services an admitted plugin invocation reaches through BMUX's
+/// invocation-bound host port: its settings, artifacts, input, exchanges, credentials and
+/// nested host services. The host verifies the live invocation for every call and answers for
+/// that invocation; payloads never select their own authority.
 plugin bcode.invocation_host version 1;
 
 import auth = bcode.provider_auth_managed;
 
 capability PRODUCT = bcode.product;
 
-/// Invocation settings and bridge operations. Every operation is a command.
+/// Nested host services: a call blocks until the host answers it.
 @capability(PRODUCT)
 @interface-version(1)
 interface invocation-host {
-    /// The outcome of one dispatched bridge operation. A bridge that fails after
+    /// The outcome of one dispatched call. A bridge that fails after
     /// dispatch is a product outcome the author observes, not a port failure.
     @tag("outcome")
     variant host-outcome {
@@ -31,26 +30,8 @@ interface invocation-host {
         },
     }
 
-    /// Wait for the next unsolicited invocation input.
-    @strict
-    record receive-input-request {
-        /// The invocation.
-        invocation_id: string,
-        /// Longest wait, in milliseconds.
-        timeout_ms: u64?,
-    }
-
-    /// Request a correlated external exchange (a `ToolExchangeRequest`).
-    command exchange(request: json) -> host-outcome;
-
-    /// Wait for the next unsolicited invocation input.
-    command receive-input(request: receive-input-request) -> host-outcome;
-
     /// Invoke a nested host service (a `ToolInvocationServiceRequest`).
     command invoke-service(request: json) -> host-outcome;
-
-    /// Write one bounded host artifact (a `ToolArtifactWriteRequest`).
-    command write-artifact(request: json) -> host-outcome;
 }
 
 /// The admitted invocation's settings, answered from the host's memory. They carry no

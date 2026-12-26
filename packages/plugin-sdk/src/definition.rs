@@ -266,20 +266,20 @@ fn resolve_invocation(
     })
 }
 
-impl SharedProductHostBridge {
-    fn call(
+impl crate::ProductHostBridge for SharedProductHostBridge {
+    fn request(
         &self,
-        operation: &str,
-        payload: &[u8],
+        request: &crate::ServiceBridgeRequest,
     ) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
+        let payload = invocation_host::service_call(request)?;
         let response = self
             .0
             .invoke(bmux_plugin_sdk::HostServiceRequest::new(
                 invocation_host::CAPABILITY,
                 bmux_plugin_sdk::ServiceKind::Command,
                 invocation_host::contract::INTERFACE_ID_STR,
-                operation,
-                payload,
+                invocation_host::contract::OP_INVOKE_SERVICE.as_str(),
+                &payload,
             ))
             .map_err(|error| match error {
                 // Typed rejection before dispatch: no effects occurred.
@@ -293,35 +293,6 @@ impl SharedProductHostBridge {
                 crate::ServiceBridgeError::Decode("invalid product host response".to_owned())
             })?
             .into_result()
-    }
-}
-
-impl crate::ProductHostBridge for SharedProductHostBridge {
-    fn request(
-        &self,
-        request: &crate::ServiceBridgeRequest,
-    ) -> Result<crate::ServiceBridgeResponse, crate::ServiceBridgeError> {
-        if let crate::ServiceBridgeRequest::WriteArtifact(artifact) = request
-            && let Some(parts) = invocation_host::artifact_part_calls(artifact)
-        {
-            let mut answer = Err(crate::ServiceBridgeError::Unavailable);
-            for part in parts {
-                let (operation, payload) = part?;
-                answer = self.call(&operation, &payload);
-                // Every part is answered as written; anything else settles the artifact.
-                if !matches!(
-                    answer,
-                    Ok(crate::ServiceBridgeResponse::Artifact(
-                        bcode_tool::ToolArtifactWriteResolution::Written { .. }
-                    ))
-                ) {
-                    break;
-                }
-            }
-            return answer;
-        }
-        let (operation, payload) = invocation_host::bridge_call(request)?;
-        self.call(&operation, &payload)
     }
 }
 

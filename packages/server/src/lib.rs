@@ -30227,7 +30227,7 @@ async fn invoke_optional_feature_raw(
                         } else { ToolInvocationServiceResolution::Unsupported };
                         Ok(ServiceBridgeResponse::Service(resolution))
                     }
-                    _ => Err("advisory service capability is unavailable".into()),
+                    ServiceBridgeRequest::InvokeService(_) => Err("advisory service capability is unavailable".into()),
                 };
                 let _ = call.response.send(response);
             }
@@ -31933,18 +31933,6 @@ fn server_model_provider_bridge_with_custody(
                     .to_string(),
             },
         )),
-        ServiceBridgeRequest::Exchange(_) => Ok(ServiceBridgeResponse::Exchange(
-            ToolExchangeResolution::NoCompatibleConsumer,
-        )),
-        ServiceBridgeRequest::ReceiveInput { .. } => Ok(ServiceBridgeResponse::Input(
-            ToolInvocationInputResolution::Closed,
-        )),
-        ServiceBridgeRequest::WriteArtifact(_) => Ok(ServiceBridgeResponse::Artifact(
-            ToolArtifactWriteResolution::Failed {
-                code: "unsupported".to_string(),
-                message: "model provider turns do not write session artifacts".to_string(),
-            },
-        )),
     })
 }
 
@@ -32577,28 +32565,9 @@ async fn resolve_server_plugin_bridge_request(
     call: &bcode_model::ToolCall,
     plugin_id: &str,
     request: ServiceBridgeRequest,
-    inputs: &Mutex<mpsc::Receiver<ToolInvocationInput>>,
     cancel_state: &TurnCancelState,
 ) -> Result<ServiceBridgeResponse, String> {
     Ok(match request {
-        ServiceBridgeRequest::Exchange(request) => {
-            let broker = ServerExchangeBroker::new(state, session_id, call, cancel_state);
-            ServiceBridgeResponse::Exchange(broker.request(request).await)
-        }
-        ServiceBridgeRequest::ReceiveInput {
-            invocation_id,
-            timeout_ms,
-        } => {
-            let router = ServerInputRouter::new(&call.id, inputs, cancel_state);
-            let receive = router.receive(&invocation_id);
-            ServiceBridgeResponse::Input(if let Some(timeout_ms) = timeout_ms {
-                tokio::time::timeout(Duration::from_millis(timeout_ms), receive)
-                    .await
-                    .unwrap_or(ToolInvocationInputResolution::TimedOut)
-            } else {
-                receive.await
-            })
-        }
         ServiceBridgeRequest::InvokeService(request)
             if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR =>
         {
@@ -32671,9 +32640,6 @@ async fn resolve_server_plugin_bridge_request(
             let router = ServerServiceRouter::new(state, session_id, call, cancel_state);
             ServiceBridgeResponse::Service(router.invoke(request).await)
         }
-        ServiceBridgeRequest::WriteArtifact(request) => ServiceBridgeResponse::Artifact(
-            write_plugin_artifact(state, session_id, call, cancel_state, request).await?,
-        ),
     })
 }
 
@@ -33111,7 +33077,6 @@ async fn invoke_plugin_tool_transport(
             }, if bridge_requests.is_some() => {
                 if let Some(bridge_call) = bridge_call {
                     let plugin_id = &plugin_id;
-                    let input_receiver = &input_receiver;
                     bridge_resolutions.push(async move {
                         let resolution = resolve_server_plugin_bridge_request(
                             state,
@@ -33119,7 +33084,6 @@ async fn invoke_plugin_tool_transport(
                             call,
                             plugin_id,
                             bridge_call.request,
-                            input_receiver,
                             cancel_state,
                         ).await;
                         let _ = bridge_call.response.send(resolution);
@@ -36553,9 +36517,8 @@ async fn resolve_authenticated_command_plugin_bridge_request(
     request: ServiceBridgeRequest,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> Result<ServiceBridgeResponse, String> {
-    if let ServiceBridgeRequest::InvokeService(call) = &request
-        && call.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR
-    {
+    let ServiceBridgeRequest::InvokeService(call) = &request;
+    if call.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR {
         if cancellation.is_cancelled() {
             return Ok(ServiceBridgeResponse::Service(
                 ToolInvocationServiceResolution::Cancelled,
@@ -36619,11 +36582,7 @@ async fn resolve_session_plugin_application_request(
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
     settled_observer: bool,
 ) -> Result<ServiceBridgeResponse, String> {
-    let ServiceBridgeRequest::InvokeService(request) = request else {
-        return Err(
-            "command invocation bridge supports nested application services only".to_owned(),
-        );
-    };
+    let ServiceBridgeRequest::InvokeService(request) = request;
     if request.interface_id == bcode_plugin_sdk::managed_session::INTERFACE_ID_STR {
         return Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
             code: "managed_session_authenticated_caller_required".into(),
@@ -43378,15 +43337,15 @@ library = "test"
     #[test]
     fn server_plugin_bridge_round_trips_requests_without_async_runtime_blocking() {
         let (sender, mut requests) = mpsc::unbounded_channel();
-        let request = ServiceBridgeRequest::Exchange(ToolExchangeRequest {
-            invocation_id: "call".to_string(),
-            exchange_id: "exchange".to_string(),
-            producer_id: "test".to_string(),
-            schema: "test.exchange".to_string(),
-            schema_version: 1,
-            payload: serde_json::Value::Null,
-            response_policy: bcode_tool::ToolExchangeResponsePolicy::Required,
-        });
+        let request =
+            ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
+                invocation_id: "call".to_string(),
+                request_id: "nested".to_string(),
+                route_id: None,
+                interface_id: "test/v1".to_string(),
+                operation: "run".to_string(),
+                payload: serde_json::Value::Null,
+            });
         let worker = std::thread::spawn(move || {
             request_server_plugin_bridge(
                 &sender,
@@ -43397,8 +43356,8 @@ library = "test"
         });
         let call = requests.blocking_recv().expect("bridge request");
         call.response
-            .send(Ok(ServiceBridgeResponse::Exchange(
-                ToolExchangeResolution::Responded {
+            .send(Ok(ServiceBridgeResponse::Service(
+                ToolInvocationServiceResolution::Responded {
                     payload: serde_json::json!({"ok": true}),
                 },
             )))
@@ -43406,7 +43365,7 @@ library = "test"
 
         assert!(matches!(
             worker.join().expect("bridge worker"),
-            ServiceBridgeResponse::Exchange(ToolExchangeResolution::Responded { payload })
+            ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded { payload })
                 if payload == serde_json::json!({"ok": true})
         ));
     }
@@ -67976,7 +67935,9 @@ library = "libbcode_shell_plugin.dylib"
                 code,
                 ..
             }) => code,
-            other => panic!("expected failed service resolution, got {other:?}"),
+            other @ ServiceBridgeResponse::Service(_) => {
+                panic!("expected failed service resolution, got {other:?}")
+            }
         };
         let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
 
@@ -68017,40 +67978,11 @@ library = "libbcode_shell_plugin.dylib"
         assert_eq!(
             failed_code(
                 foreign_bridge
-                    .request(update_request("turn-1", "fake"), cancellation.clone())
+                    .request(update_request("turn-1", "fake"), cancellation)
                     .expect("bridge")
             ),
             "auth_owner_mismatch"
         );
-
-        // Tool-invocation capabilities are not available to provider turns.
-        assert!(matches!(
-            owner_bridge
-                .request(
-                    ServiceBridgeRequest::ReceiveInput {
-                        invocation_id: "turn-1".to_owned(),
-                        timeout_ms: None,
-                    },
-                    cancellation.clone(),
-                )
-                .expect("bridge"),
-            ServiceBridgeResponse::Input(ToolInvocationInputResolution::Closed)
-        ));
-        assert!(matches!(
-            owner_bridge
-                .request(
-                    ServiceBridgeRequest::WriteArtifact(ToolArtifactWriteRequest {
-                        invocation_id: "turn-1".to_owned(),
-                        artifact_id: "rejected".to_owned(),
-                        content_type: "text/plain".to_owned(),
-                        bytes: b"no".to_vec(),
-                        metadata: serde_json::Value::Null,
-                    }),
-                    cancellation,
-                )
-                .expect("bridge"),
-            ServiceBridgeResponse::Artifact(ToolArtifactWriteResolution::Failed { .. })
-        ));
         drop(state);
     }
 

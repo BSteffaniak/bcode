@@ -2,8 +2,8 @@
 //! BMUX's invocation-bound host port, declared in `bpdl/invocation-host.bpdl`.
 //!
 //! A host call names the contract's interface and operation and carries the operation's
-//! checked request frame; the host answers with its response frame. The bridge requests and
-//! resolutions stay the hand-written tool-model types and cross as their JSON; the settings
+//! checked request frame; the host answers with its response frame. The bridge request and
+//! resolution stay the hand-written tool-model types and cross as their JSON; the settings
 //! and outcome convert to and from the contract records here.
 
 use super::{ProductHostOutcome, ProductInvocationSettings};
@@ -25,10 +25,7 @@ pub mod bpdl {
 /// Interface identity, operations and endpoints of `invocation-host/v1`.
 pub use bpdl::invocation_host as contract;
 
-use contract::client::{
-    ExchangeEndpoint, ExchangeRequest, InvokeServiceEndpoint, InvokeServiceRequest,
-    ReceiveInputEndpoint, ReceiveInputRequest, WriteArtifactEndpoint, WriteArtifactRequest,
-};
+use contract::client::{InvokeServiceEndpoint, InvokeServiceRequest};
 
 /// Interface identity, operations and endpoints of `invocation-settings/v1`.
 pub use bpdl::invocation_settings as settings_contract;
@@ -125,150 +122,33 @@ pub fn decode_settings(payload: &[u8]) -> bmux_plugin_sdk::Result<ProductInvocat
     })
 }
 
-/// The bridge operation `request` is sent as, and its request frame.
+/// The `invoke-service` request frame carrying `request`.
 ///
 /// # Errors
 ///
 /// Returns an encode error when the request cannot be encoded.
-pub fn bridge_call(
-    request: &ServiceBridgeRequest,
-) -> Result<(String, Vec<u8>), ServiceBridgeError> {
-    match request {
-        ServiceBridgeRequest::Exchange(request) => Ok((
-            contract::OP_EXCHANGE.as_str().to_owned(),
-            crate::endpoint_request_payload::<ExchangeEndpoint>(&ExchangeRequest {
-                request: serde_json::to_value(request).map_err(encode_error)?,
-            })
-            .map_err(encode_error)?,
-        )),
-        ServiceBridgeRequest::ReceiveInput {
-            invocation_id,
-            timeout_ms,
-        } => Ok((
-            contract::OP_RECEIVE_INPUT.as_str().to_owned(),
-            crate::endpoint_request_payload::<ReceiveInputEndpoint>(&ReceiveInputRequest {
-                request: contract::ReceiveInputRequest {
-                    invocation_id: invocation_id.clone(),
-                    timeout_ms: *timeout_ms,
-                },
-            })
-            .map_err(encode_error)?,
-        )),
-        ServiceBridgeRequest::InvokeService(request) => Ok((
-            contract::OP_INVOKE_SERVICE.as_str().to_owned(),
-            crate::endpoint_request_payload::<InvokeServiceEndpoint>(&InvokeServiceRequest {
-                request: serde_json::to_value(request).map_err(encode_error)?,
-            })
-            .map_err(encode_error)?,
-        )),
-        ServiceBridgeRequest::WriteArtifact(request) => Ok((
-            contract::OP_WRITE_ARTIFACT.as_str().to_owned(),
-            crate::endpoint_request_payload::<WriteArtifactEndpoint>(&WriteArtifactRequest {
-                request: serde_json::to_value(request).map_err(encode_error)?,
-            })
-            .map_err(encode_error)?,
-        )),
-    }
-}
-
-/// Artifact content one call carries: with base64 and its frame it stays below the bound of a
-/// single native call.
-const ARTIFACT_PART_BYTES: usize = 640 * 1024;
-
-/// Position of one call in an artifact write sent in parts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ArtifactPart {
-    /// Zero-based position.
-    pub index: usize,
-    /// Whether this part completes the artifact.
-    pub last: bool,
-}
-
-/// The calls that carry an artifact too large for a single one; `None` when one call holds it.
-///
-/// A call that cannot be encoded is an error in its place.
-#[must_use]
-pub fn artifact_part_calls(
-    request: &bcode_tool::ToolArtifactWriteRequest,
-) -> Option<impl Iterator<Item = Result<(String, Vec<u8>), ServiceBridgeError>> + '_> {
-    let count = request.bytes.len().div_ceil(ARTIFACT_PART_BYTES);
-    (count > 1).then(|| {
-        request
-            .bytes
-            .chunks(ARTIFACT_PART_BYTES)
-            .enumerate()
-            .map(move |(index, bytes)| {
-                let mut value = serde_json::to_value(bcode_tool::ToolArtifactWriteRequest {
-                    invocation_id: request.invocation_id.clone(),
-                    artifact_id: request.artifact_id.clone(),
-                    content_type: request.content_type.clone(),
-                    bytes: bytes.to_vec(),
-                    metadata: request.metadata.clone(),
-                })
-                .map_err(encode_error)?;
-                value["part"] = serde_json::to_value(ArtifactPart {
-                    index,
-                    last: index + 1 == count,
-                })
-                .map_err(encode_error)?;
-                Ok((
-                    contract::OP_WRITE_ARTIFACT.as_str().to_owned(),
-                    crate::endpoint_request_payload::<WriteArtifactEndpoint>(
-                        &WriteArtifactRequest { request: value },
-                    )
-                    .map_err(encode_error)?,
-                ))
-            })
+pub fn service_call(request: &ServiceBridgeRequest) -> Result<Vec<u8>, ServiceBridgeError> {
+    let ServiceBridgeRequest::InvokeService(request) = request;
+    crate::endpoint_request_payload::<InvokeServiceEndpoint>(&InvokeServiceRequest {
+        request: serde_json::to_value(request).map_err(encode_error)?,
     })
+    .map_err(encode_error)
 }
 
-/// Read one part of an artifact write; `None` when the call is not one.
+/// Read a call of `operation` carrying `payload`; `None` when it is not `invoke-service` with
+/// its request frame.
 #[must_use]
-pub fn decode_artifact_part(
-    operation: &str,
-    payload: &[u8],
-) -> Option<(ArtifactPart, bcode_tool::ToolArtifactWriteRequest)> {
-    if operation != contract::OP_WRITE_ARTIFACT.as_str() {
+pub fn decode_service_call(operation: &str, payload: &[u8]) -> Option<ServiceBridgeRequest> {
+    if operation != contract::OP_INVOKE_SERVICE.as_str() {
         return None;
     }
-    let call = crate::decode_endpoint_request_payload::<WriteArtifactEndpoint>(payload).ok()?;
-    let part = serde_json::from_value(call.request.get("part")?.clone()).ok()?;
-    Some((part, serde_json::from_value(call.request).ok()?))
+    let call = crate::decode_endpoint_request_payload::<InvokeServiceEndpoint>(payload).ok()?;
+    serde_json::from_value(call.request)
+        .ok()
+        .map(ServiceBridgeRequest::InvokeService)
 }
 
-/// Read a bridge call of `operation` carrying `payload`; `None` when `operation` is not a
-/// bridge operation of the contract or `payload` is not its request frame.
-///
-/// A part of an artifact write reads as a whole write, so try [`decode_artifact_part`] first.
-#[must_use]
-pub fn decode_bridge_call(operation: &str, payload: &[u8]) -> Option<ServiceBridgeRequest> {
-    if operation == contract::OP_EXCHANGE.as_str() {
-        let call = crate::decode_endpoint_request_payload::<ExchangeEndpoint>(payload).ok()?;
-        serde_json::from_value(call.request)
-            .ok()
-            .map(ServiceBridgeRequest::Exchange)
-    } else if operation == contract::OP_RECEIVE_INPUT.as_str() {
-        let call = crate::decode_endpoint_request_payload::<ReceiveInputEndpoint>(payload).ok()?;
-        Some(ServiceBridgeRequest::ReceiveInput {
-            invocation_id: call.request.invocation_id,
-            timeout_ms: call.request.timeout_ms,
-        })
-    } else if operation == contract::OP_INVOKE_SERVICE.as_str() {
-        let call = crate::decode_endpoint_request_payload::<InvokeServiceEndpoint>(payload).ok()?;
-        serde_json::from_value(call.request)
-            .ok()
-            .map(ServiceBridgeRequest::InvokeService)
-    } else if operation == contract::OP_WRITE_ARTIFACT.as_str() {
-        let call = crate::decode_endpoint_request_payload::<WriteArtifactEndpoint>(payload).ok()?;
-        serde_json::from_value(call.request)
-            .ok()
-            .map(ServiceBridgeRequest::WriteArtifact)
-    } else {
-        None
-    }
-}
-
-/// The bridge operations' response frame carrying `outcome`.
+/// The `invoke-service` response frame carrying `outcome`.
 ///
 /// # Errors
 ///
@@ -284,14 +164,14 @@ pub fn outcome_response(outcome: &ProductHostOutcome) -> bmux_plugin_sdk::Result
     response_frame(&outcome)
 }
 
-/// Read a bridge operation's response frame.
+/// Read the `invoke-service` response frame.
 ///
 /// # Errors
 ///
 /// Returns an error when `payload` is not the frame or its resolution does not read back.
 pub fn decode_outcome(payload: &[u8]) -> bmux_plugin_sdk::Result<ProductHostOutcome> {
     Ok(
-        match crate::decode_endpoint_response_payload::<ExchangeEndpoint>(payload)? {
+        match crate::decode_endpoint_response_payload::<InvokeServiceEndpoint>(payload)? {
             contract::HostOutcome::Responded { response } => ProductHostOutcome::Responded {
                 response: serde_json::from_value(response).map_err(|error| json_error(&error))?,
             },
@@ -311,12 +191,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bridge_calls_and_outcomes_cross_by_operation() {
-        let requests = [
-            ServiceBridgeRequest::ReceiveInput {
-                invocation_id: "call".into(),
-                timeout_ms: Some(5),
-            },
+    fn service_calls_and_outcomes_cross_by_operation() {
+        let request =
             ServiceBridgeRequest::InvokeService(bcode_tool::ToolInvocationServiceRequest {
                 invocation_id: "call".into(),
                 request_id: "nested".into(),
@@ -324,22 +200,21 @@ mod tests {
                 interface_id: "example/v1".into(),
                 operation: "read".into(),
                 payload: serde_json::json!({"a": 1}),
-            }),
-        ];
-        for request in requests {
-            let (operation, payload) = bridge_call(&request).unwrap();
-            assert_eq!(decode_bridge_call(&operation, &payload), Some(request));
-            assert_eq!(
-                decode_bridge_call(contract::OP_EXCHANGE.as_str(), &payload),
-                None
-            );
+            });
+        let payload = service_call(&request).unwrap();
+        let operation = contract::OP_INVOKE_SERVICE;
+        let operation = operation.as_str();
+        assert_eq!(decode_service_call(operation, &payload), Some(request));
+        assert_eq!(decode_service_call(operation, &[]), None);
+        for removed in ["exchange", "receive-input", "write-artifact", "read"] {
+            assert_eq!(decode_service_call(removed, &payload), None);
         }
         for outcome in [
             ProductHostOutcome::Cancelled,
             ProductHostOutcome::Failed { status: 7 },
             ProductHostOutcome::Responded {
-                response: crate::ServiceBridgeResponse::Input(
-                    bcode_tool::ToolInvocationInputResolution::Closed,
+                response: crate::ServiceBridgeResponse::Service(
+                    bcode_tool::ToolInvocationServiceResolution::Unsupported,
                 ),
             },
         ] {

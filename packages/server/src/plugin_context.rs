@@ -824,7 +824,7 @@ fn route<'a>(
                                 route_nested(state, bound, request, depth + 1).await
                             }
                         }
-                        _ => denied(),
+                        ServiceBridgeRequest::InvokeService(_) => denied(),
                     };
                     let _sent = call.response.send(Ok(ServiceBridgeResponse::Service(result)));
                 }

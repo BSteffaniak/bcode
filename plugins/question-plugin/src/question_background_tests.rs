@@ -15,9 +15,7 @@ impl ProductHostBridge for FakeHost {
         &self,
         request: &ServiceBridgeRequest,
     ) -> Result<ServiceBridgeResponse, ServiceBridgeError> {
-        let ServiceBridgeRequest::InvokeService(request) = request else {
-            return Err(ServiceBridgeError::Unavailable);
-        };
+        let ServiceBridgeRequest::InvokeService(request) = request;
         self.requests.lock().unwrap().push(request.clone());
         Ok(ServiceBridgeResponse::Service(self.resolution.clone()))
     }

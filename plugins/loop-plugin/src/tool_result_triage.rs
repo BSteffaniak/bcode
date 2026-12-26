@@ -360,10 +360,7 @@ mod tests {
         user_data: *mut c_void,
     ) -> i32 {
         let bytes = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let ServiceBridgeRequest::InvokeService(request) = serde_json::from_slice(bytes).unwrap()
-        else {
-            panic!("expected application access")
-        };
+        let ServiceBridgeRequest::InvokeService(request) = serde_json::from_slice(bytes).unwrap();
         assert_eq!(
             request.interface_id,
             judgement::application_contract::INTERFACE_ID_STR
