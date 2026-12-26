@@ -62,7 +62,7 @@ pub enum ReviewSourceError {
     /// No repository was given and no git remote names one, or its host is not served.
     #[error("{0}")]
     UnsupportedRepository(String),
-    /// No GitHub credentials were found.
+    /// No GitHub credentials were found, or GitHub rejected them.
     #[error("{0}")]
     Unauthenticated(String),
     /// The pull request was not found in the repository, or cannot start a stack because its
@@ -75,7 +75,7 @@ pub enum ReviewSourceError {
     /// A git command that checks, fetches, or updates commits and references failed.
     #[error("fetch failed: {0}")]
     Fetch(String),
-    /// GitHub could not be reached or answered with an error.
+    /// Asking GitHub failed in a way no other variant names.
     #[error("{0}")]
     Failed(String),
     /// The caller stopped wanting the answer.
@@ -165,6 +165,10 @@ impl From<ReviewSourceError> for ProviderCallError {
 
 /// GitHub as a [`ReviewSourceProvider`]: pull requests through `bcode_forge` (the HTTPS API,
 /// falling back to `gh`), commits through `git fetch` into review-owned references.
+///
+/// Long answers are cut without notice: a listing holds the 100 most recently updated open pull
+/// requests, a push history the newest 100 items, and a conversation the first 100 threads (100
+/// comments each), the last 100 reviews and conversation comments, and the first 100 checks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitHubReviewSource;
 
@@ -633,7 +637,7 @@ fn parse_pull_query(query: &str) -> PullQuery<'_> {
     PullQuery::Branch(query)
 }
 
-/// The `review_source.pulls.get` answer for `numbers` from what GitHub `found`: open pull
+/// The `pulls-get` answer for `numbers` from what GitHub `found`: open pull
 /// requests (drafts included) as summaries, everything else as not open.
 fn pulls_get_response(
     repository: &Repository,
@@ -1050,8 +1054,9 @@ impl StackBranches for ForgeBranches<'_> {
 ///   chain are reported as siblings. Below `start`, when several open pull requests share a
 ///   head branch, the most recently updated one is used.
 /// * Cycles are guarded: the chain stops at the first repeated pull request, with a warning.
-/// * With `max_layers`, chains are cut at that many layers with a warning: below `start` first,
-///   then above it. Without it the whole stack is walked (cycles still end the walk).
+/// * With `max_layers`, the chain is cut at that many layers with a warning, keeping layers
+///   below `start` before those above it. Without it the whole stack is walked (cycles still end
+///   the walk).
 ///
 /// # Errors
 ///
