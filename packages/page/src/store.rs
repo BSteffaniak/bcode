@@ -11,15 +11,16 @@
 //!   sources/<sha256 of URL>.json   which asset an external resource was fetched into
 //! ```
 //!
-//! Versions are allocated by exclusive file creation, so writers in different processes never
-//! replace each other's versions. Writers within one process share a temporary file name and
-//! are not protected from each other. Reads are bounded: one page directory listing, one record, or one
-//! asset of bounded size.
+//! Versions are allocated by exclusive file creation and written through temporary files no two
+//! writers share, so concurrent writers (threads or processes) never replace or change each
+//! other's versions. Reads are bounded: one page directory listing, one record, or one asset of
+//! bounded size.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bcode_page_models::{
     AssetDigest, AssetRef, PageId, PageOwner, PagePolicy, PageRef, PageVersion, PageVersionRecord,
@@ -29,6 +30,9 @@ use crate::fence::PageFence;
 
 /// Largest page HTML [`PageStore::append`] accepts, in bytes (checked before sanitizing).
 pub const MAX_PAGE_HTML_BYTES: usize = 8 * 1024 * 1024;
+/// Largest encoded version record [`PageStore::append`] writes and [`PageStore::get`] reads, in
+/// bytes.
+pub const MAX_PAGE_RECORD_BYTES: usize = 2 * MAX_PAGE_HTML_BYTES;
 /// Largest stored asset.
 pub const MAX_ASSET_BYTES: usize = 16 * 1024 * 1024;
 /// Most new assets one draft may supply; those carried over from the previous version do not
@@ -211,7 +215,7 @@ impl PageStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if bytes.len() > MAX_PAGE_HTML_BYTES * 2 {
+        if bytes.len() > MAX_PAGE_RECORD_BYTES {
             return Err(PageStoreError::TooLarge(format!(
                 "page record {page_id} {version} exceeds the stored-page bound"
             )));
@@ -388,12 +392,10 @@ impl PageStore {
 
     /// Append a new version: sanitize the HTML, store assets, write the record.
     ///
-    /// A record that exceeds twice [`MAX_PAGE_HTML_BYTES`] once sanitized and encoded as JSON
-    /// is still written, but [`Self::get`] rejects it.
-    ///
     /// # Errors
     ///
-    /// Returns an error when the HTML, an asset or the number of new assets exceeds its bound,
+    /// Returns an error when the HTML, an asset, the number of new assets or the encoded record
+    /// ([`MAX_PAGE_RECORD_BYTES`]) exceeds its bound,
     /// an asset is invalid, the latest version cannot be read, or an asset or the record cannot
     /// be written.
     pub fn append(&self, draft: PageDraft) -> Result<PageVersionRecord, PageStoreError> {
@@ -441,6 +443,11 @@ impl PageStore {
             };
             let bytes = serde_json::to_vec_pretty(&record)
                 .map_err(|error| PageStoreError::Corrupt(error.to_string()))?;
+            if bytes.len() > MAX_PAGE_RECORD_BYTES {
+                return Err(PageStoreError::TooLarge(format!(
+                    "the stored page exceeds {MAX_PAGE_RECORD_BYTES} bytes"
+                )));
+            }
             match write_exclusive(&dir.join(format!("v{}.json", version.0)), &bytes) {
                 Ok(()) => return Ok(record),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -611,8 +618,7 @@ impl PageStore {
         format!("pages/assets/{}", digest.0)
     }
 
-    /// A self-contained `.html` export of a stored version, made by [`crate::export_html`]
-    /// (which leaves `bc-*` elements unexpanded).
+    /// A self-contained `.html` export of a stored version, made by [`crate::export_html`].
     ///
     /// # Errors
     ///
@@ -627,17 +633,28 @@ impl PageStore {
     }
 }
 
-fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+/// Write `bytes` to a new temporary file next to `path`, which no other writer uses.
+fn write_temporary(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{}-{number}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            // Left behind by an earlier process with this ID.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
+    Ok(tmp)
+}
+
+fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = write_temporary(path, bytes)?;
     // A hard link fails when the target exists, so a version is never replaced.
     let linked = fs::hard_link(&tmp, path);
     let _ = fs::remove_file(&tmp);
@@ -645,17 +662,10 @@ fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)
+    let tmp = write_temporary(path, bytes)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 #[cfg(test)]
@@ -707,6 +717,86 @@ mod tests {
                 latest: PageVersion(2)
             }]
         );
+    }
+
+    #[test]
+    fn many_threads_never_change_a_finished_version() {
+        const WRITERS: u8 = 16;
+        const ROUNDS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::for_artifact_root(dir.path());
+        let target = dir.path().join("v1.json");
+        for round in 0..ROUNDS {
+            // Every thread writes the same version: one wins, and what it wrote stays.
+            let _ = fs::remove_file(&target);
+            let barrier = std::sync::Barrier::new(usize::from(WRITERS));
+            let winners = std::thread::scope(|scope| {
+                let writers = (0..WRITERS)
+                    .map(|writer| {
+                        let (barrier, target) = (&barrier, &target);
+                        scope.spawn(move || {
+                            let bytes = vec![b'a' + writer; 64 * 1024];
+                            barrier.wait();
+                            write_exclusive(target, &bytes).ok().map(|()| bytes)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                writers
+                    .into_iter()
+                    .filter_map(|writer| writer.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(winners.len(), 1, "round {round}");
+            assert!(
+                fs::read(&target).unwrap() == winners[0],
+                "round {round}: the version is what its writer wrote"
+            );
+        }
+
+        // Through the store, each append gets a version of its own that reads back as written.
+        let records = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (store, records) = (&store, &records);
+                scope.spawn(move || {
+                    let html = format!("<p>{writer}</p>").repeat(500);
+                    let record = store.append(draft("busy", &html)).unwrap();
+                    records.lock().unwrap().push(record);
+                });
+            }
+        });
+        let id = PageId::new("busy").unwrap();
+        assert_eq!(
+            store.versions(&id).unwrap(),
+            (1..=u32::from(WRITERS))
+                .map(PageVersion)
+                .collect::<Vec<_>>()
+        );
+        for record in records.into_inner().unwrap() {
+            assert_eq!(store.get(&id, record.version).unwrap().unwrap(), record);
+        }
+        assert_eq!(
+            fs::read_dir(dir.path().join("pages/p/busy"))
+                .unwrap()
+                .count(),
+            usize::from(WRITERS),
+            "no temporary file is left"
+        );
+    }
+
+    #[test]
+    fn a_version_that_could_not_be_read_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::for_artifact_root(dir.path());
+        // JSON writes such a control character as six bytes.
+        let html = "\u{1}".repeat(MAX_PAGE_RECORD_BYTES / 6 + 1);
+        assert!(html.len() <= MAX_PAGE_HTML_BYTES);
+        assert!(matches!(
+            store.append(draft("big", &html)),
+            Err(PageStoreError::TooLarge(_))
+        ));
+        let id = PageId::new("big").unwrap();
+        assert!(store.latest(&id).unwrap().is_none());
     }
 
     #[test]
