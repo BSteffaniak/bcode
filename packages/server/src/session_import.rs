@@ -734,7 +734,8 @@ fn imported_session_event_kind(
 /// # Errors
 ///
 /// Returns an error if session import is disabled, no provider can load the
-/// requested session, or native Bcode session creation fails.
+/// requested session, the session catalog cannot be loaded (an earlier import could then not be
+/// ruled out), or native Bcode session creation fails.
 #[allow(clippy::too_many_lines)]
 pub async fn import_external_session(
     state: &ServerState,
@@ -750,6 +751,14 @@ pub async fn import_external_session(
     let (plugin_id, _) = routes
         .get(source_id)
         .ok_or_else(|| "unknown_import_source".to_owned())?;
+    // One import at a time, against the fully loaded catalog: an earlier import of the same
+    // session is always found, so it is never created twice.
+    let _serialized = state.session_imports.lock().await;
+    state
+        .sessions
+        .wait_catalog_loaded()
+        .await
+        .map_err(|_| "the session catalog could not be loaded".to_owned())?;
     if let Some(existing) = all_cached_sessions(state)
         .await
         .into_iter()
@@ -835,7 +844,7 @@ pub async fn import_external_session(
 
 /// Why importing a named file failed.
 ///
-/// Codes are stable. After `session_import_failed` a partly imported session can remain.
+/// Codes are stable. A failed import leaves no session behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportFileError {
     /// Stable failure code.
@@ -896,7 +905,7 @@ pub async fn import_session_file(
     let digest = import_content_digest(&importable.events)?;
     // One file import at a time, against the fully loaded catalog: an earlier import of the
     // same conversation is always found, so it is never created twice.
-    let _serialized = state.session_file_imports.lock().await;
+    let _serialized = state.session_imports.lock().await;
     state.sessions.wait_catalog_loaded().await.map_err(|_| {
         ImportFileError::new(
             "session_import_catalog_unavailable",
@@ -1254,6 +1263,13 @@ pub async fn call_import_service(
     ))
 }
 
+/// Ask the selected sources for their sessions.
+///
+/// A source that fails is skipped and reported by a row with the status `Unavailable`.
+///
+/// # Errors
+/// Rejects an unknown source and a provider that answers for a source it does not own. A failure
+/// is an error only when the request names the source.
 async fn aggregate_discovery(
     state: &ServerState,
     routes: &ImportSourceRoutes,
@@ -1275,14 +1291,22 @@ async fn aggregate_discovery(
     };
     let mut sessions = Vec::new();
     for plugin_id in selected {
-        let discovery = provider_discover(state, &plugin_id, request.clone())
-            .await
-            .map_err(|_| {
-                import_service_error(
+        let Ok(discovery) = provider_discover(state, &plugin_id, request.clone()).await else {
+            if request.source_id.is_some() {
+                return Err(import_service_error(
                     "session_import_unavailable",
                     "session import discovery failed",
-                )
-            })?;
+                ));
+            }
+            tracing::warn!(%plugin_id, "import discovery skipped a source that failed");
+            sessions.extend(
+                routes
+                    .values()
+                    .filter(|(owner, _)| owner == &plugin_id)
+                    .map(|(_, source)| unavailable_source(source)),
+            );
+            continue;
+        };
         for session in discovery.sessions {
             if routes
                 .get(&session.source_id)
@@ -1298,17 +1322,112 @@ async fn aggregate_discovery(
                 .as_ref()
                 .is_none_or(|source| source == &session.source_id)
             {
-                if sessions.len() >= 1024 {
-                    return Err(import_service_error(
-                        "session_import_response_limit",
-                        "aggregated session import discovery exceeds the public response budget",
-                    ));
-                }
                 sessions.push(session);
             }
         }
     }
-    Ok(DiscoverImportableSessionsResponse { sessions })
+    Ok(DiscoverImportableSessionsResponse {
+        sessions: newest_within_budget(sessions, request.include_diagnostics),
+    })
+}
+
+/// The row that reports a source whose discovery failed, without the provider's own message.
+fn unavailable_source(
+    source: &bcode_session_import::ImportSourceInfo,
+) -> bcode_session_import::ImportableSessionSummary {
+    source_report(
+        &source.source_id,
+        &source.display_name,
+        "unavailable",
+        bcode_session_import::ImportableSessionStatus::Unavailable,
+        bcode_session_import::ImportWarning::new(
+            "source_unavailable",
+            format!("{} sessions could not be read", source.display_name),
+        ),
+    )
+}
+
+/// A row that tells something about a source and is not a session.
+fn source_report(
+    source_id: &str,
+    source_display_name: &str,
+    kind: &str,
+    status: bcode_session_import::ImportableSessionStatus,
+    warning: bcode_session_import::ImportWarning,
+) -> bcode_session_import::ImportableSessionSummary {
+    bcode_session_import::ImportableSessionSummary {
+        source_id: source_id.to_owned(),
+        source_display_name: source_display_name.to_owned(),
+        external_session_id: format!("diagnostic:{kind}"),
+        locator: String::new(),
+        title: Some(warning.message.clone()),
+        working_directory: None,
+        created_at_ms: None,
+        updated_at_ms: None,
+        message_count: None,
+        status,
+        warnings: vec![warning],
+    }
+}
+
+/// Keep the newest sessions that fit the public response budget.
+///
+/// Other agents can hold thousands of sessions, and one such source must not make discovery fail
+/// for all. A session that is left out can still be imported by its id. With diagnostics, a row
+/// says how many were left out.
+fn newest_within_budget(
+    mut sessions: Vec<bcode_session_import::ImportableSessionSummary>,
+    include_diagnostics: bool,
+) -> Vec<bcode_session_import::ImportableSessionSummary> {
+    use bcode_session_import::ImportableSessionStatus;
+    /// Leaves room for the omission row and the response's own framing.
+    const MAX_SUMMARY_BYTES: usize = 240 * 1024;
+    const MAX_SESSIONS: usize = 1023;
+
+    // Diagnostic rows come first, so that they are never the ones left out.
+    sessions.sort_by_key(|session| {
+        (
+            session.status == ImportableSessionStatus::Available,
+            std::cmp::Reverse(session.updated_at_ms),
+        )
+    });
+    let mut bytes = 0_usize;
+    let kept = sessions
+        .iter()
+        .take(MAX_SESSIONS)
+        .take_while(|session| {
+            // JSON is never smaller than the response encoding of the same summary.
+            bytes = bytes.saturating_add(
+                serde_json::to_vec(session).map_or(MAX_SUMMARY_BYTES, |json| json.len()),
+            );
+            bytes <= MAX_SUMMARY_BYTES
+        })
+        .count();
+    let omitted = sessions.split_off(kept);
+    if let Some(first) = omitted.first() {
+        tracing::warn!(
+            omitted = omitted.len(),
+            "import discovery returned only the newest sessions"
+        );
+        if include_diagnostics {
+            let message = format!(
+                "{} older session(s) are not listed; import them by id",
+                omitted.len()
+            );
+            sessions.push(source_report(
+                &first.source_id,
+                &first.source_display_name,
+                "omitted",
+                ImportableSessionStatus::Diagnostic,
+                bcode_session_import::ImportWarning::counted(
+                    "omitted_sessions",
+                    message,
+                    u64::try_from(omitted.len()).unwrap_or(u64::MAX),
+                ),
+            ));
+        }
+    }
+    sessions
 }
 
 fn encode_import_service_response<E>(
@@ -2051,6 +2170,165 @@ mod tests {
             .unwrap();
         }
     }
+
+    /// The `OpenCode` source, whose sessions cannot be read.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct UnreadableImportFixture;
+
+    #[cfg(unix)]
+    impl Plugin for UnreadableImportFixture {
+        fn declare(d: &mut Declarations<Self>) {
+            d.provide::<dyn contract::v1::SessionImport>();
+        }
+    }
+
+    #[cfg(unix)]
+    impl contract::v1::SessionImport for UnreadableImportFixture {
+        async fn list_sources(
+            &self,
+            _cx: &Call,
+        ) -> author::Result<bcode_session_import::ListImportSourcesResponse> {
+            let source = FixtureSource {
+                pi: false,
+                advertise_pi: false,
+            };
+            Ok(SessionImportService::list_sources(&source).await)
+        }
+
+        fn discover_sessions(
+            &self,
+            _cx: &Call,
+            _request: bcode_session_import::DiscoverImportableSessionsRequest,
+        ) -> impl Future<
+            Output = author::Result<
+                Result<
+                    bcode_session_import::DiscoverImportableSessionsResponse,
+                    bcode_session_import::ImportFailure,
+                >,
+            >,
+        > + Send {
+            std::future::ready(Ok(Err(bcode_session_import::ImportFailure::new(
+                "discover_failed",
+                "private-fixture-secret",
+            ))))
+        }
+
+        fn load_session(
+            &self,
+            _cx: &Call,
+            _request: bcode_session_import::LoadImportableSessionRequest,
+        ) -> impl Future<
+            Output = author::Result<
+                Result<
+                    bcode_session_import::ImportableSession,
+                    bcode_session_import::ImportFailure,
+                >,
+            >,
+        > + Send {
+            std::future::ready(Err(author::Error::service("unexpected_call", "not loaded")))
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_skips_and_reports_a_source_that_fails() {
+        use bcode_session_import::ImportableSessionStatus;
+        const PI_MANIFEST: &str =
+            include_str!("../../../plugins/pi-session-import-plugin/bcode-plugin.toml");
+        const OPENCODE_MANIFEST: &str =
+            include_str!("../../../plugins/opencode-session-import-plugin/bcode-plugin.toml");
+        let pi = bcode_plugin::StaticBundledPlugin::from_definition(PI_MANIFEST, || {
+            import_definition::<ImportFixture<true>>(PI_MANIFEST)
+        });
+        let unreadable =
+            bcode_plugin::StaticBundledPlugin::from_definition(OPENCODE_MANIFEST, || {
+                import_definition::<UnreadableImportFixture>(OPENCODE_MANIFEST)
+            });
+        let state = fixture_import_state(
+            &[pi, unreadable],
+            std::collections::BTreeSet::from([
+                "bcode.pi-session-import".into(),
+                "bcode.opencode-session-import".into(),
+            ]),
+        );
+        let discover = |source| {
+            let frame = discover_frame(source);
+            let state = &state;
+            async move {
+                super::call_import_service(state, contract::OP_DISCOVER_SESSIONS.as_str(), &frame)
+                    .await
+            }
+        };
+        let response = discover(None).await.unwrap();
+        let sessions = answer::<client::DiscoverSessionsEndpoint>(&response.payload)
+            .unwrap()
+            .sessions;
+        let rows = sessions
+            .iter()
+            .map(|row| (row.source_id.as_str(), row.status))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                ("opencode", ImportableSessionStatus::Unavailable),
+                ("pi", ImportableSessionStatus::Available),
+            ]
+        );
+        assert_eq!(sessions[0].warnings[0].code, "source_unavailable");
+        assert!(!format!("{sessions:?}").contains("private-fixture-secret"));
+
+        assert!(discover(Some("pi")).await.is_ok());
+        let failure = discover(Some("opencode")).await.unwrap_err();
+        assert_eq!(failure.code, "session_import_unavailable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_of_thousands_of_sessions_keeps_the_newest_within_the_budget() {
+        let sessions = (0..5_000_u64)
+            .map(|index| {
+                let mut summary = fixture_import_summary("pi");
+                summary.external_session_id = index.to_string();
+                summary.title = Some("t".repeat(120));
+                summary.updated_at_ms = Some(index);
+                summary
+            })
+            .collect::<Vec<_>>();
+        let few = super::newest_within_budget(sessions[..3].to_vec(), true);
+        assert_eq!(few.len(), 3);
+
+        let kept = super::newest_within_budget(sessions.clone(), false);
+        assert!(kept.len() > 500, "{}", kept.len());
+        let ids = kept
+            .iter()
+            .map(|session| session.external_session_id.clone())
+            .collect::<Vec<_>>();
+        let newest = (0..5_000_u64)
+            .rev()
+            .take(kept.len())
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, newest);
+
+        let reported = super::newest_within_budget(sessions, true);
+        let row = reported.last().unwrap();
+        assert_eq!(
+            row.status,
+            bcode_session_import::ImportableSessionStatus::Diagnostic
+        );
+        assert_eq!(
+            row.warnings[0].count,
+            Some(u64::try_from(5_001 - reported.len()).unwrap())
+        );
+        assert!(
+            super::encode_import_service_response::<client::DiscoverSessionsEndpoint>(&Ok(
+                bcode_session_import::DiscoverImportableSessionsResponse { sessions: reported }
+            ))
+            .is_ok()
+        );
+    }
+
     #[test]
     fn history_snapshot_requires_unique_source_message_provenance() {
         let event = bcode_session_import::ImportableSessionEvent {
