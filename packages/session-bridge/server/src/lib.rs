@@ -6,9 +6,10 @@
 //!
 //! `bcode session-bridge --stdio` runs [`serve`] on its stdin and stdout with an ordinary,
 //! exact-match [`BcodeClient`] of its own daemon. [`serve`] speaks the versioned bridge protocol
-//! of [`bcode_session_bridge_models`] and turns every request into a daemon application
-//! operation; the bridge has no session behavior of its own. Observation snapshots are projected
-//! into the protocol's stable view ([`view::project`]).
+//! of [`bcode_session_bridge_models`] and turns requests into daemon application operations
+//! (`hello`, stopping an observation and `open_command` are answered by the bridge itself); the
+//! bridge has no session behavior of its own. Observation snapshots are projected into the
+//! protocol's stable view ([`view::project`]).
 //!
 //! The bridge lives as long as its input: at end of input it stops its observations and closes
 //! its tool provider connection, which drops the application's registrations and claims. Turns
@@ -94,10 +95,12 @@ struct Bridge {
 
 /// Serve the bridge protocol on `reader`/`writer` until `reader` ends.
 ///
+/// Requests still in progress when serving ends are abandoned without a response.
+///
 /// # Errors
 ///
-/// Returns an error when reading the input fails. Output failures end serving quietly, since the
-/// application is gone.
+/// Returns an error when reading the input fails. Output failures are not reported: writing
+/// stops and later frames are discarded, but serving continues until the input ends.
 pub async fn serve<R, W>(
     reader: R,
     writer: W,
@@ -237,7 +240,6 @@ fn error(code: &str, message: &str) -> BridgeError {
     }
 }
 
-/// A daemon failure keeps its stable code; transport failures become `bcode_unavailable`.
 /// A feedback call's item as a bridge response.
 fn feedback_item(
     result: Result<bcode_feedback_models::FeedbackItem, bcode_feedback_client::FeedbackClientError>,
@@ -247,6 +249,7 @@ fn feedback_item(
         .map_err(|failure| feedback::error(&failure))
 }
 
+/// A daemon failure keeps its stable code; any other client failure becomes `bcode_unavailable`.
 fn client_error(failure: ClientError) -> BridgeError {
     match failure {
         ClientError::Server { code, message } => BridgeError { code, message },

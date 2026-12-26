@@ -2,7 +2,8 @@
 //!
 //! [`project`] maps the daemon's renderer-neutral [`SessionViewSnapshot`] into the bridge's
 //! versioned [`SessionView`]. Every item keeps display text, so a kind the bridge protocol has
-//! no name for still reads as [`ViewItemKind::Other`], and every text is bounded.
+//! no name for still reads as [`ViewItemKind::Other`]. Item texts, tool arguments and results,
+//! streaming reasoning and the last turn's message are bounded.
 
 use bcode_session_bridge_models::{
     LastTurn, MAX_ITEM_TEXT_BYTES, MAX_TOOL_TEXT_BYTES, PendingPermission, SessionView,

@@ -77,7 +77,8 @@ impl Bridge {
     /// the daemon's dispatcher delivers it later, even after this application is gone; the
     /// response says so through the item's `triage_dispatch` and `triage_error`. With `claim`,
     /// the intake session is claimed for this bridge's registered tools before the turn
-    /// starts, so the intake agent can call them; a failed claim does not stop triage.
+    /// starts, so the intake agent can call them; a failed claim does not stop triage. With
+    /// `skip_triage`, the item is recorded as skipping triage and nothing is delivered.
     pub(crate) async fn feedback_submit(
         &self,
         item: &RecordFeedbackRequest,
