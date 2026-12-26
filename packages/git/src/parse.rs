@@ -13,8 +13,9 @@ use crate::GitError;
 
 /// Field separator used in custom `--format` strings.
 pub const FIELD: char = '\u{1f}';
-/// Record separator used in custom `--format` strings.
-pub const RECORD: char = '\u{1e}';
+/// Record separator used in custom `--format` strings: the one character that commit subjects,
+/// names and reflog messages cannot contain, so nobody can forge a record with them.
+pub const RECORD: char = '\0';
 
 /// Parse `git status --porcelain=v2 --branch -z` output.
 ///
@@ -126,7 +127,7 @@ fn tracked_entry(
 }
 
 /// `git log` format matching [`parse_log`].
-pub const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ct%x1f%D%x1f%s%x1e";
+pub const LOG_FORMAT: &str = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ct%x1f%D%x1f%s%x00";
 
 /// Parse output produced with [`LOG_FORMAT`].
 ///
@@ -159,7 +160,7 @@ pub fn parse_log(output: &str) -> Result<Vec<Commit>, GitError> {
 }
 
 /// `for-each-ref` format matching [`parse_branches`].
-pub const BRANCH_FORMAT: &str = "--format=%(HEAD)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(committerdate:unix)%1f%(worktreepath)%1f%(contents:subject)%1e";
+pub const BRANCH_FORMAT: &str = "--format=%(HEAD)%1f%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(committerdate:unix)%1f%(worktreepath)%1f%(contents:subject)%00";
 
 /// Parse branches produced with [`BRANCH_FORMAT`].
 ///
@@ -219,7 +220,7 @@ fn parse_track(track: &str) -> (u32, u32, bool) {
 
 /// `for-each-ref` format matching [`parse_remote_branches`].
 pub const REMOTE_BRANCH_FORMAT: &str =
-    "--format=%(refname)%1f%(objectname)%1f%(committerdate:unix)%1f%(contents:subject)%1e";
+    "--format=%(refname)%1f%(objectname)%1f%(committerdate:unix)%1f%(contents:subject)%00";
 
 /// Parse remote-tracking branches produced with [`REMOTE_BRANCH_FORMAT`]. Symbolic `HEAD`
 /// entries are skipped.
@@ -254,7 +255,7 @@ pub fn parse_remote_branches(output: &str) -> Result<Vec<RemoteBranch>, GitError
 }
 
 /// `for-each-ref` format matching [`parse_tags`].
-pub const TAG_FORMAT: &str = "--format=%(refname:short)%1f%(objecttype)%1f%(objectname)%1f%(*objectname)%1f%(creatordate:unix)%1f%(contents:subject)%1e";
+pub const TAG_FORMAT: &str = "--format=%(refname:short)%1f%(objecttype)%1f%(objectname)%1f%(*objectname)%1f%(creatordate:unix)%1f%(contents:subject)%00";
 
 /// Parse tags produced with [`TAG_FORMAT`].
 ///
@@ -284,7 +285,7 @@ pub fn parse_tags(output: &str) -> Result<Vec<Tag>, GitError> {
 }
 
 /// `stash list` format matching [`parse_stashes`].
-pub const STASH_FORMAT: &str = "--format=%H%x1f%ct%x1f%gs%x1e";
+pub const STASH_FORMAT: &str = "--format=%H%x1f%ct%x1f%gs%x00";
 
 /// Parse stash entries produced with [`STASH_FORMAT`].
 ///
@@ -309,7 +310,7 @@ pub fn parse_stashes(output: &str) -> Result<Vec<StashEntry>, GitError> {
 }
 
 /// `log -g` format matching [`parse_reflog`].
-pub const REFLOG_FORMAT: &str = "--format=%gd%x1f%H%x1f%h%x1f%ct%x1f%gs%x1e";
+pub const REFLOG_FORMAT: &str = "--format=%gd%x1f%H%x1f%h%x1f%ct%x1f%gs%x00";
 
 /// Parse reflog entries produced with [`REFLOG_FORMAT`].
 ///
@@ -594,7 +595,7 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs\0\
 
     #[test]
     fn parses_log_records_with_unicode_and_refs() {
-        let output = "abc\u{1f}ab\u{1f}p1 p2\u{1f}名前\u{1f}e@x\u{1f}10\u{1f}11\u{1f}HEAD -> main, tag: v1\u{1f}subject \u{1f} with sep\u{1e}\n";
+        let output = "abc\u{1f}ab\u{1f}p1 p2\u{1f}名前\u{1f}e@x\u{1f}10\u{1f}11\u{1f}HEAD -> main, tag: v1\u{1f}subject \u{1f} with sep\0\n";
         let commits = parse_log(output).unwrap();
         assert_eq!(commits.len(), 1);
         assert!(commits[0].is_merge());

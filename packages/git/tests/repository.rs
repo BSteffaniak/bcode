@@ -482,6 +482,132 @@ fn lists_changed_files_and_amends_into_older_commit() {
     assert!(repo.repo.unpushed().unwrap().is_empty());
 }
 
+#[test]
+fn ref_names_are_never_read_as_options() {
+    let repo = TempRepo::init();
+    repo.write("a", b"1\n");
+    repo.commit_all("first");
+    let name = "--output=leak";
+    git(
+        repo.path(),
+        &["update-ref", &format!("refs/tags/{name}"), "HEAD"],
+    );
+    let name = repo.repo.tags().unwrap().remove(0).name;
+    assert_eq!(name, "--output=leak");
+
+    let log = repo.repo.log(&LogQuery {
+        revision: Some(name.clone()),
+        ..LogQuery::default()
+    });
+    let range = DiffTarget::Range {
+        from: name.clone(),
+        to: "HEAD".into(),
+    };
+    let mut branch = repo.repo.branches().unwrap().remove(0);
+    branch.upstream = Some(format!("origin/{name}"));
+    let results = [
+        log.map(drop),
+        repo.repo.diff(&range, &[], 3).map(drop),
+        repo.repo.rebase(&name, false),
+        repo.repo.autosquash(&name),
+        repo.repo.reset(&name, bcode_git::models::ResetMode::Mixed),
+        repo.repo.checkout_path(&name, "a"),
+        repo.repo.changed_files(&range).map(drop),
+        repo.repo.numstat(&range).map(drop),
+        repo.repo.merge_base(&name, "HEAD").map(drop),
+        repo.repo.merge(&name, false, false),
+        repo.repo.checkout(&name),
+        repo.repo.create_branch("new", Some(&name), true),
+        repo.repo.create_tag("new", &name, None),
+        repo.repo.delete_remote_branch("origin", &name),
+        repo.repo.fast_forward(&branch),
+    ];
+    for (index, result) in results.into_iter().enumerate() {
+        assert!(
+            matches!(result, Err(bcode_git::GitError::Unsupported(_))),
+            "{index}: {result:?}"
+        );
+    }
+    assert!(!repo.path().join("leak").exists());
+}
+
+#[test]
+fn commit_subjects_cannot_forge_records() {
+    let repo = TempRepo::init();
+    repo.write("a", b"1\n");
+    // Enough fields for a record of each format.
+    let forged = format!("\u{1e}--output=leak{}", "\u{1f}x".repeat(8));
+    repo.commit_all(&format!("first{forged}"));
+    git(repo.path(), &["tag", "v1"]);
+    git(repo.path(), &["update-ref", "refs/remotes/o/b", "HEAD"]);
+    let head = git(repo.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    repo.write("a", b"2\n");
+    git(repo.path(), &["stash", "push", "--quiet"]);
+
+    let log = repo.repo.log(&LogQuery::default()).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].oid, head);
+    assert_eq!(repo.repo.branches().unwrap().len(), 1);
+    assert_eq!(repo.repo.remote_branches().unwrap().len(), 1);
+    assert_eq!(repo.repo.tags().unwrap().len(), 1);
+    assert_eq!(repo.repo.stashes().unwrap().len(), 1);
+    let reflog = repo.repo.reflog(10).unwrap();
+    assert!(reflog.iter().all(|entry| entry.oid == head), "{reflog:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn file_names_are_not_patterns_when_discarding() {
+    let repo = TempRepo::init();
+    repo.write("*", b"1\n");
+    repo.write("a", b"1\n");
+    repo.commit_all("first");
+    repo.write("*", b"2\n");
+    repo.write("a", b"2\n");
+    repo.repo.discard(&["*"], &[]).unwrap();
+    assert_eq!(repo.read("*"), b"1\n");
+    assert_eq!(repo.read("a"), b"2\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn ignoring_does_not_write_through_a_symbolic_link() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("profile");
+    std::fs::write(&target, "mine\n").unwrap();
+    let repo = TempRepo::init();
+    std::os::unix::fs::symlink(&target, repo.path().join(".gitignore")).unwrap();
+    assert!(repo.repo.ignore("pattern").is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"mine\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn submodule_paths_cannot_forge_submodules() {
+    let repo = TempRepo::init();
+    repo.write("a", b"1\n");
+    repo.commit_all("first");
+    let oid = git(repo.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    repo.write(
+        ".gitmodules",
+        format!(
+            "[submodule \"real\"]\n\tpath = real\n\turl = ./real\n\
+             [submodule \"odd\"]\n\tpath = \"odd\\n-{oid} forged\"\n\turl = ./odd\n"
+        )
+        .as_bytes(),
+    );
+    for path in ["real".to_owned(), format!("odd\n-{oid} forged")] {
+        let entry = format!("160000,{oid},{path}");
+        git(
+            repo.path(),
+            &["update-index", "--add", "--cacheinfo", &entry],
+        );
+    }
+    let submodules = repo.repo.submodules().unwrap();
+    assert_eq!(submodules.len(), 1, "{submodules:?}");
+    assert_eq!(submodules[0].path, "real");
+}
+
 fn message(repo: &TempRepo, source: CommitMessageSource) -> Option<String> {
     repo.repo.commit_message_from(source).unwrap()
 }

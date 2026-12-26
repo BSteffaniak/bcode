@@ -556,8 +556,8 @@ impl Repository {
                 "--no-ext-diff".into(),
                 "--find-renames".into(),
                 context_arg.into(),
-                from.into(),
-                to.into(),
+                not_option(from)?.into(),
+                not_option(to)?.into(),
             ]),
         }
         if !paths.is_empty() {
@@ -619,10 +619,14 @@ impl Repository {
                 "--include-untracked",
                 selector,
             ])?,
-            DiffTarget::Range { from, to } => {
-                self.runner
-                    .read(["diff", "--name-status", "-z", "--find-renames", from, to])?
-            }
+            DiffTarget::Range { from, to } => self.runner.read([
+                "diff",
+                "--name-status",
+                "-z",
+                "--find-renames",
+                not_option(from)?,
+                not_option(to)?,
+            ])?,
             DiffTarget::Staged => {
                 self.runner
                     .read(["diff", "--cached", "--name-status", "-z", "--find-renames"])?
@@ -682,8 +686,8 @@ impl Repository {
                 "--numstat",
                 "-z",
                 "--find-renames",
-                from,
-                to,
+                not_option(from)?,
+                not_option(to)?,
             ])?,
             DiffTarget::Untracked => {
                 return Err(GitError::Unsupported(
@@ -821,7 +825,7 @@ impl Repository {
     /// # Errors
     /// * [`GitError`] when the path does not exist in the revision or git fails.
     pub fn checkout_path(&self, revision: &str, path: &str) -> Result<(), GitError> {
-        self.with_paths(&["checkout", revision], &[path])
+        self.with_paths(&["checkout", not_option(revision)?], &[path])
     }
 
     /// Commit the staged changes into an older commit (`git commit --fixup` plus autosquash).
@@ -869,7 +873,7 @@ impl Repository {
     /// # Errors
     /// * [`GitError`] when git fails.
     pub fn merges_since(&self, base: Option<&str>) -> Result<usize, GitError> {
-        let range = since(base);
+        let range = since(base)?;
         let output = self.runner.read(["rev-list", "--merges", &range, "--"])?;
         Ok(output.lines().count())
     }
@@ -911,7 +915,8 @@ impl Repository {
         if query.all {
             args.push("--all".into());
         } else {
-            args.push(query.revision.clone().unwrap_or_else(|| "HEAD".into()));
+            let revision = query.revision.as_deref().unwrap_or("HEAD");
+            args.push(not_option(revision)?.to_owned());
         }
         if query.path.is_some() {
             args.insert(0, LITERAL_PATHS.into());
@@ -1054,9 +1059,17 @@ impl Repository {
         if !self.root().join(".gitmodules").exists() {
             return Ok(Vec::new());
         }
-        Ok(parse::parse_submodules(
-            &self.runner.read(["submodule", "status"])?,
-        ))
+        let mut submodules = parse::parse_submodules(&self.runner.read(["submodule", "status"])?);
+        // A line break in a submodule's path forges a line naming any directory, which may hold
+        // files that git takes for a repository with its own configuration. Keep real ones.
+        let index = self.runner.read(["ls-files", "--stage", "-z"])?;
+        let paths: BTreeSet<&str> = index
+            .split('\0')
+            .filter_map(|entry| entry.strip_prefix("160000 ")?.split_once('\t'))
+            .map(|(_, path)| path)
+            .collect();
+        submodules.retain(|submodule| paths.contains(submodule.path.as_str()));
+        Ok(submodules)
     }
 
     /// File content at a revision (`HEAD:path`), the index (`:path`), or `None` when absent.
@@ -1092,7 +1105,7 @@ impl Repository {
     pub fn merge_base(&self, left: &str, right: &str) -> Result<String, GitError> {
         Ok(self
             .runner
-            .read(["merge-base", left, right])?
+            .read(["merge-base", not_option(left)?, not_option(right)?])?
             .trim()
             .to_owned())
     }
@@ -1301,8 +1314,16 @@ impl Repository {
     ///
     /// # Errors
     /// * [`GitError::Io`] when the file cannot be written.
+    /// * [`GitError::Unsupported`] when it is a symbolic link, which git does not follow either.
     pub fn ignore(&self, pattern: &str) -> Result<(), GitError> {
-        Self::append_line(&self.root().join(".gitignore"), pattern)
+        let path = self.root().join(".gitignore");
+        // The repository's authors choose where a link points, which can be outside of it.
+        if path.is_symlink() {
+            return Err(GitError::Unsupported(
+                ".gitignore is a symbolic link".into(),
+            ));
+        }
+        Self::append_line(&path, pattern)
     }
 
     /// Append a pattern to `.git/info/exclude`.
@@ -1549,7 +1570,9 @@ impl Repository {
     /// # Errors
     /// * [`GitError`] when git fails.
     pub fn reset(&self, target: &str, mode: ResetMode) -> Result<(), GitError> {
-        self.runner.write(["reset", mode.flag(), target]).map(drop)
+        self.runner
+            .write(["reset", mode.flag(), not_option(target)?])
+            .map(drop)
     }
 
     /// Create a `fixup!` commit for `oid` from the staged changes.
@@ -1582,7 +1605,7 @@ impl Repository {
         base: Option<&str>,
         todo: &[RebaseTodoItem],
     ) -> Result<(), GitError> {
-        let output = self.runner.read(["rev-list", &since(base), "--"])?;
+        let output = self.runner.read(["rev-list", &since(base)?, "--"])?;
         let current: BTreeSet<&str> = output.lines().collect();
         if current != todo.iter().map(|item| item.oid.as_str()).collect() {
             return Err(head_moved());
@@ -1667,7 +1690,7 @@ impl Repository {
         } else {
             "--no-rebase-merges"
         };
-        let args = ["rebase", "--autostash", merges, upstream];
+        let args = ["rebase", "--autostash", merges, not_option(upstream)?];
         self.runner
             .run(&GitInvocation::write(args).env("GIT_EDITOR", "true"))
             .map(drop)
@@ -1788,7 +1811,9 @@ impl Repository {
     /// # Errors
     /// * [`GitError`] when local changes would be overwritten or git fails.
     pub fn checkout(&self, target: &str) -> Result<(), GitError> {
-        self.runner.write(["checkout", target]).map(drop)
+        self.runner
+            .write(["checkout", not_option(target)?])
+            .map(drop)
     }
 
     /// Check out a remote branch as a new tracking local branch.
@@ -1817,7 +1842,7 @@ impl Repository {
         } else {
             vec!["branch", name]
         };
-        args.extend(start);
+        args.extend(start.map(not_option).transpose()?);
         self.runner.write(args).map(drop)
     }
 
@@ -1844,7 +1869,7 @@ impl Repository {
     /// * [`GitError`] when the push fails.
     pub fn delete_remote_branch(&self, remote: &str, name: &str) -> Result<(), GitError> {
         self.runner
-            .write(["push", remote, "--delete", name])
+            .write(["push", remote, "--delete", not_option(name)?])
             .map(drop)
     }
 
@@ -1861,7 +1886,7 @@ impl Repository {
         if no_ff {
             args.push("--no-ff");
         }
-        args.push(target);
+        args.push(not_option(target)?);
         self.runner.write(args).map(drop)
     }
 
@@ -1899,7 +1924,8 @@ impl Repository {
         let (remote, remote_branch) = upstream
             .split_once('/')
             .ok_or_else(|| GitError::Unsupported(format!("unexpected upstream {upstream}")))?;
-        self.runner.write(["fetch", remote, remote_branch])?;
+        self.runner
+            .write(["fetch", remote, not_option(remote_branch)?])?;
         if branch.is_head {
             return self
                 .runner
@@ -2063,6 +2089,7 @@ impl Repository {
         target: &str,
         message: Option<&str>,
     ) -> Result<(), GitError> {
+        let target = not_option(target)?;
         let invocation = message.map_or_else(
             || GitInvocation::write(["tag", name, target]),
             |message| {
@@ -2392,8 +2419,11 @@ impl Repository {
 }
 
 /// The commits of `HEAD` that `base` lacks, as a revision range.
-fn since(base: Option<&str>) -> String {
-    base.map_or_else(|| "HEAD".to_owned(), |base| format!("{base}..HEAD"))
+fn since(base: Option<&str>) -> Result<String, GitError> {
+    base.map_or_else(
+        || Ok("HEAD".to_owned()),
+        |base| Ok(format!("{}..HEAD", not_option(base)?)),
+    )
 }
 
 fn head_moved() -> GitError {
@@ -2446,6 +2476,18 @@ fn stash_conflict(error: GitError) -> GitError {
         },
         other => other,
     }
+}
+
+/// `name`, unless git would read it as an option. A remote can hold refs with such names, and
+/// options such as `--output=<file>` and `--exec=<command>` write files and run commands.
+/// `-`, the previous branch, is fine.
+fn not_option(name: &str) -> Result<&str, GitError> {
+    if name.starts_with('-') && name != "-" {
+        return Err(GitError::Unsupported(format!(
+            "git would read the name {name} as an option"
+        )));
+    }
+    Ok(name)
 }
 
 fn shell_quote(value: &str) -> String {
