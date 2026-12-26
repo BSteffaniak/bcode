@@ -32,7 +32,8 @@ pub struct StartupReport {
     pub elapsed_us: u64,
     /// Time not covered by any measured interval (overlaps counted once).
     pub unattributed_us: u64,
-    /// Events omitted because the bounded phase capacity was exhausted.
+    /// Nonzero when the bounded phase capacity was exhausted. Collection of phases then stops, so
+    /// this does not count every omitted phase.
     pub dropped_phases: u64,
     /// Bounded low-cardinality workload counts; absent in older schema-1 reports.
     #[serde(default)]
@@ -133,6 +134,9 @@ pub fn phase(name: &'static str) -> Phase {
 }
 
 /// Start a phase for a plugin ID or diagnostic launch ID. Invalid subjects are omitted.
+///
+/// The guard records nothing if collection is not initialized, [`ready`] has been called, phase
+/// capacity is exhausted, or the queue does not accept the phase.
 #[must_use]
 pub fn phase_for(name: &'static str, subject: &str) -> Phase {
     let Some(recorder) = RECORDER.get() else {
@@ -202,6 +206,8 @@ pub fn completed_interval(name: &'static str, start: Instant, end: Instant) {
 }
 
 /// Record a readiness milestone without redefining application readiness.
+///
+/// New phases and counts are no longer collected afterwards.
 pub fn ready() {
     if let Some(recorder) = RECORDER.get() {
         recorder
@@ -237,7 +243,9 @@ fn micros(duration: std::time::Duration) -> u64 {
 /// Storage is capped at 32 process reports of 512 KiB, plus fixed lock/temp files.
 ///
 /// # Errors
-/// Returns an error for unavailable/unsafe storage, exhausted active slots, or worker creation.
+/// Returns an error for unavailable/unsafe storage, exhausted active slots, an existing report in
+/// the chosen slot that cannot be read or is unsupported, an initial report that exceeds the byte
+/// budget, or worker creation.
 pub fn initialize(root: &Path, started: Instant, artifact: String) -> io::Result<()> {
     if RECORDER.get().is_some() {
         return Ok(());

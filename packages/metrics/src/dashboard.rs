@@ -93,9 +93,10 @@ pub struct MetricSort {
 pub enum MetricFilterTarget {
     /// Metric name.
     Metric,
-    /// Metric kind.
+    /// Metric kind, compared as its lowercase variant name.
     Kind,
-    /// Dashboard domain.
+    /// Dashboard domain, compared as its lowercase variant name. Events are never classified as
+    /// `overview`.
     Domain,
     /// Event integer value.
     Value,
@@ -111,7 +112,7 @@ pub enum MetricFilterOp {
     Equals,
     /// Target does not equal value.
     NotEquals,
-    /// Target contains value.
+    /// Target contains value as a case-sensitive substring; never matches the numeric event value.
     Contains,
     /// Target exists.
     Exists,
@@ -167,7 +168,10 @@ pub struct MetricsDashboardQuery {
     /// Text search across metric names and labels.
     #[serde(default)]
     pub search: Option<String>,
-    /// Maximum rows to return per domain.
+    /// Maximum rows to return per domain; zero is treated as one.
+    ///
+    /// Before grouping, each domain is already cut to the 100 metric-and-label rows with the
+    /// largest maximum, so a limit above 100 returns no more.
     #[serde(default = "default_query_limit")]
     pub limit: usize,
 }
@@ -221,6 +225,7 @@ const fn default_query_limit() -> usize {
     100
 }
 
+/// Dashboard view of a metrics report: overall health, analysis and per-domain summaries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsDashboardData {
     /// Report generation timestamp in Unix milliseconds.
@@ -279,7 +284,8 @@ pub struct MetricSeries {
 /// Dashboard table row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricTableRow {
-    /// Metric name.
+    /// Metric name. Rows regrouped by a query hold the label key (for one label), `labels` (for
+    /// several) or `domain` instead, except when grouped by metric.
     pub metric: String,
     /// Row label/group.
     pub group: String,
@@ -1031,6 +1037,9 @@ struct RowAccumulator {
 }
 
 /// Return label keys that appear to be high-cardinality in the report.
+///
+/// A key qualifies when the report's events hold at least `threshold` distinct values for it; each
+/// key maps to that number of values.
 #[must_use]
 pub fn high_cardinality_label_keys(
     report: &MetricsReport,

@@ -54,7 +54,9 @@ pub fn current_metrics_context() -> MetricsContext {
         .unwrap_or_default()
 }
 
-/// Run a future with ambient metrics labels applied to all recording calls.
+/// Run a future with ambient metrics labels for the recording calls made within it.
+///
+/// Methods that use exact labels, and aggregate-only measurements, do not apply them.
 ///
 /// Existing task-local labels are preserved unless `context` explicitly overrides them.
 pub async fn scope_metrics_context<F, T>(context: MetricsContext, future: F) -> T
@@ -86,9 +88,13 @@ impl Default for MetricsRegistry {
 /// Persistent metrics event-log configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsEventLogConfig {
-    /// Maximum size for one JSONL segment before rotating.
+    /// Size at which a JSONL segment is rotated. It is checked after each batch is written, so a
+    /// segment can exceed it.
     pub segment_max_bytes: u64,
     /// Maximum total bytes to retain across closed JSONL segments and the active segment.
+    ///
+    /// A value below `segment_max_bytes` is raised to it. Only closed segments are deleted to meet
+    /// this budget.
     pub total_max_bytes: u64,
     /// Maximum bytes to read while building a recent event report.
     pub recent_read_max_bytes: u64,
@@ -107,7 +113,8 @@ impl Default for MetricsEventLogConfig {
 /// Health counters for queued persistent metric events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsPersistenceStatus {
-    /// Number of events rejected because the bounded queue was full or disconnected.
+    /// Number of events rejected because the bounded queue was full or disconnected, or because
+    /// the writer had been shut down.
     pub dropped_events: u64,
     /// Whether the background writer observed a persistence failure.
     pub writer_failed: bool,
@@ -127,9 +134,10 @@ pub struct MetricsSnapshot {
 /// Derived performance analysis for a metrics report.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsAnalysis {
-    /// Slowest histogram metrics by cumulative observed value.
+    /// Up to 25 histogram metrics with the largest cumulative observed value, in any unit.
     pub hotspots: Vec<MetricHotspot>,
-    /// Slowest recent metric streams grouped by metric name and exact label set.
+    /// Up to 25 groups of recent histogram events, by metric name and exact label set, with the
+    /// largest cumulative value.
     #[serde(default)]
     pub label_hotspots: Vec<MetricLabelHotspot>,
     /// Metrics that look suspicious based on simple threshold heuristics.
@@ -211,7 +219,7 @@ pub struct MetricDescriptor {
     /// Optional human-readable description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Label names observed for this metric.
+    /// Label names predefined for this metric or observed on it.
     #[serde(default)]
     pub label_keys: Vec<String>,
 }
@@ -561,7 +569,7 @@ pub struct DatabaseMetrics {
     backend: String,
 }
 
-/// RAII timer that records elapsed milliseconds when explicitly observed.
+/// Timer that reports elapsed milliseconds when asked; it records no metric itself.
 #[derive(Debug)]
 pub struct MetricsTimer {
     started_at: Instant,
@@ -685,6 +693,10 @@ impl DatabaseMetrics {
 
     /// Record one completed database operation.
     ///
+    /// Every call updates the unlabeled `database.operation.total` counter and
+    /// `database.operation.duration_ms` histogram. Only failed operations, and those taking at
+    /// least 100 ms, also emit a labeled `database.operation.timeline` event.
+    ///
     /// `table` and `transaction` must be low-cardinality identifiers selected by code. Operation
     /// names are closed enum variants; callers must not pass SQL, query values, paths, IDs, or
     /// user-bearing content in the remaining labels.
@@ -787,6 +799,14 @@ impl MetricsContext {
 
 impl MetricsRegistry {
     /// Load a metrics report from a persisted metrics event-log directory or legacy file hint.
+    ///
+    /// Events queued by this process for the same root are flushed first. The snapshot and
+    /// descriptors are rebuilt from only the events returned, which are limited by `max_events`
+    /// and `config.recent_read_max_bytes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a writer thread is needed for this root and cannot be started.
     #[must_use]
     pub fn report_from_event_log_path(
         event_log_path: impl AsRef<Path>,
@@ -826,14 +846,25 @@ impl MetricsRegistry {
 
     /// Create a metrics registry that persists timeline events near `event_log_path`.
     ///
-    /// Paths ending in a file name such as `events.jsonl` are treated as legacy-compatible hints;
+    /// Paths with an extension, such as `events.jsonl`, are treated as legacy-compatible hints;
     /// segmented metrics are stored in the parent directory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a writer thread is needed for this root and cannot be started.
     #[must_use]
     pub fn with_event_log(event_log_path: impl Into<PathBuf>) -> Self {
         Self::with_event_log_config(event_log_path, MetricsEventLogConfig::default())
     }
 
     /// Create a metrics registry that persists timeline events with explicit log settings.
+    ///
+    /// Registries in one process that use the same root share a writer, which keeps the `config`
+    /// it was started with until it is shut down.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a writer thread is needed for this root and cannot be started.
     #[must_use]
     pub fn with_event_log_config(
         event_log_path: impl Into<PathBuf>,
@@ -850,7 +881,9 @@ impl MetricsRegistry {
         }
     }
 
-    /// Return a copy of this registry with a different recent-event report cap.
+    /// Set the recent-event report cap and return this registry.
+    ///
+    /// The cap is shared with every clone of this registry. Zero selects the default of 10,000.
     #[must_use]
     pub fn with_max_events(self, max_events: usize) -> Self {
         if let MetricsRegistryInner::Enabled(inner) = &self.inner
@@ -873,7 +906,10 @@ impl MetricsRegistry {
         current_metrics_context()
     }
 
-    /// Run a future with ambient labels applied to all metrics recorded in this async task.
+    /// Run a future with ambient labels for the metrics recorded within it.
+    ///
+    /// As with [`scope_metrics_context`], exact-label and aggregate-only recording does not apply
+    /// them. A disabled registry runs the future without adding the labels.
     pub async fn in_context<F, T>(&self, context: MetricsContext, future: F) -> T
     where
         F: Future<Output = T>,
@@ -973,7 +1009,9 @@ impl MetricsRegistry {
         self.add_counter_with_labels(key, value, MetricLabels::new());
     }
 
-    /// Add `value` to a labeled counter.
+    /// Add `value` to a counter, with labels on its timeline event.
+    ///
+    /// The aggregate counter is keyed by name only, not by label set.
     pub fn add_counter_with_labels(
         &self,
         key: impl Into<String>,
@@ -1081,7 +1119,9 @@ impl MetricsRegistry {
         self.set_gauge_with_labels(key, value, MetricLabels::new());
     }
 
-    /// Set a labeled gauge value.
+    /// Set a gauge value, with labels on its timeline event.
+    ///
+    /// The aggregate gauge is keyed by name only, so each label set overwrites the same value.
     pub fn set_gauge_with_labels(&self, key: impl Into<String>, value: i64, labels: MetricLabels) {
         let MetricsRegistryInner::Enabled(inner) = &self.inner else {
             return;
@@ -1107,7 +1147,9 @@ impl MetricsRegistry {
         self.record_histogram_with_labels(key, value, MetricLabels::new());
     }
 
-    /// Record a labeled histogram sample.
+    /// Record a histogram sample, with labels on its timeline event.
+    ///
+    /// The aggregate histogram is keyed by name only, not by label set.
     pub fn record_histogram_with_labels(
         &self,
         key: impl Into<String>,
@@ -1488,6 +1530,8 @@ impl MetricsSpan {
     }
 
     /// Finish this span with an outcome label.
+    ///
+    /// Only the first finish records; later calls and dropping the span do nothing.
     pub fn finish_with_outcome(&mut self, outcome: &impl ToString) {
         if self.finished {
             return;
