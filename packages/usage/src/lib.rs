@@ -14,7 +14,7 @@ pub mod summary;
 #[cfg(feature = "index")]
 mod time_index;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Exact captured grouping identity.
 #[must_use]
@@ -165,7 +165,8 @@ fn csv_cell(value: &str) -> String {
 
 /// Export normalized request estimates without mixing currencies or treating unknown cost as zero.
 ///
-/// Only `report.requests` is exported, so an accumulated summary yields just the header.
+/// Only `report.requests` is exported, so an accumulated summary yields just the header; its
+/// rows come from [`export_models_csv`].
 #[must_use]
 pub fn export_csv(report: &UsageReport) -> String {
     use std::fmt::Write;
@@ -198,6 +199,55 @@ pub fn export_csv(report: &UsageReport) -> String {
     output
 }
 
+/// Export one row of known totals per model, with one cost column per currency of the report.
+///
+/// A model without an estimate in a currency has an empty cell there, never zero.
+#[must_use]
+pub fn export_models_csv(report: &UsageReport) -> String {
+    let currencies: BTreeSet<&str> = report
+        .models
+        .iter()
+        .flat_map(|row| row.totals.cost_micros.keys().map(String::as_str))
+        .collect();
+    let mut output = String::from(
+        "provider,model,requests,priced_requests,incomplete_token_requests,input_tokens,\
+         output_tokens,cache_read_tokens,cache_write_tokens,",
+    );
+    for currency in &currencies {
+        output.push_str(&csv_cell(&format!("cost_micros_{currency}")));
+        output.push(',');
+    }
+    output.push_str("coverage\r\n");
+    for UsageModelRow { model, totals } in &report.models {
+        let mut cells = vec![
+            csv_cell(model.provider.as_deref().unwrap_or("")),
+            csv_cell(model.model.as_deref().unwrap_or("")),
+        ];
+        cells.extend(
+            [
+                totals.requests,
+                totals.priced_requests,
+                totals.incomplete_token_requests,
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.cache_read_tokens,
+                totals.cache_write_tokens,
+            ]
+            .map(|count| count.to_string()),
+        );
+        cells.extend(currencies.iter().map(|currency| {
+            totals
+                .cost_micros
+                .get(*currency)
+                .map_or_else(String::new, u64::to_string)
+        }));
+        cells.push(csv_cell(&report.coverage));
+        output.push_str(&cells.join(","));
+        output.push_str("\r\n");
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +274,41 @@ mod tests {
     fn csv_escapes_quotes_and_formulas() {
         assert_eq!(csv_cell("=1+1"), "\"'=1+1\"");
         assert_eq!(csv_cell("a,\"b\""), "\"a,\"\"b\"\"\"");
+    }
+    #[test]
+    fn model_rows_keep_currencies_apart_and_unknown_cost_empty() {
+        let row = |model: &str, cost: &[(&str, u64)]| UsageModelRow {
+            model: UsageModel {
+                provider: Some("p".into()),
+                model: Some(model.into()),
+            },
+            totals: UsageTotals {
+                requests: 2,
+                input_tokens: 7,
+                cost_micros: cost
+                    .iter()
+                    .map(|(currency, micros)| ((*currency).to_owned(), *micros))
+                    .collect(),
+                ..UsageTotals::default()
+            },
+        };
+        let report = UsageReport {
+            revision: 1,
+            version: USAGE_VERSION,
+            totals: UsageTotals::default(),
+            models: vec![row("=a", &[("EUR", 3), ("USD", 5)]), row("b", &[])],
+            buckets: Vec::new(),
+            requests: Vec::new(),
+            next_after: None,
+            coverage: "whole range".into(),
+        };
+        assert_eq!(
+            export_models_csv(&report),
+            "provider,model,requests,priced_requests,incomplete_token_requests,input_tokens,\
+             output_tokens,cache_read_tokens,cache_write_tokens,\"cost_micros_EUR\",\
+             \"cost_micros_USD\",coverage\r\n\
+             \"p\",\"'=a\",2,0,0,7,0,0,0,3,5,\"whole range\"\r\n\
+             \"p\",\"b\",2,0,0,7,0,0,0,,,\"whole range\"\r\n"
+        );
     }
 }
