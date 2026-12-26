@@ -85,6 +85,9 @@ pub struct SessionState {
         BTreeMap<bcode_session_models::ModelScopeKey, RememberedReasoning>,
     pub(crate) reasoning_by_model_order: Vec<bcode_session_models::ModelScopeKey>,
     pub(crate) current_agent: Option<String>,
+    /// Skills activated and not deactivated since, as of the event before `next_sequence`.
+    /// `None` when the stored set could not be read.
+    pub(crate) active_skills: Option<BTreeSet<bcode_skill_models::SkillId>>,
     pub(crate) latest_compaction_sequence: Option<u64>,
     pub(crate) context_epoch: u64,
     pub(crate) context_occupancy: Option<bcode_session_models::RequestContextOccupancy>,
@@ -160,6 +163,7 @@ impl SessionState {
             reasoning_by_model: BTreeMap::new(),
             reasoning_by_model_order: Vec::new(),
             current_agent: None,
+            active_skills: Some(BTreeSet::new()),
             latest_compaction_sequence: None,
             context_epoch: 0,
             context_occupancy: None,
@@ -179,6 +183,7 @@ impl SessionState {
 
     pub(crate) fn from_db_state(
         state: db::SessionDbState,
+        active_skills: Option<BTreeSet<bcode_skill_models::SkillId>>,
         created_at_ms: u64,
         updated_at_ms: u64,
     ) -> Self {
@@ -236,6 +241,7 @@ impl SessionState {
             reasoning_by_model: state.reasoning_by_model,
             reasoning_by_model_order: state.reasoning_by_model_order,
             current_agent: state.current_agent,
+            active_skills,
             latest_compaction_sequence: state.latest_compaction_sequence,
             context_epoch: state.latest_compaction_sequence.unwrap_or_default(),
             context_occupancy: None,
@@ -477,6 +483,16 @@ impl SessionState {
             }
             SessionEventKind::AgentChanged { agent_id } => {
                 self.current_agent = Some(agent_id.clone());
+            }
+            SessionEventKind::SkillActivated { skill_id, .. } => {
+                if let Some(active) = &mut self.active_skills {
+                    active.insert(skill_id.clone());
+                }
+            }
+            SessionEventKind::SkillDeactivated { skill_id, .. } => {
+                if let Some(active) = &mut self.active_skills {
+                    active.remove(skill_id);
+                }
             }
             SessionEventKind::ContextCompacted {
                 compacted_through_sequence,

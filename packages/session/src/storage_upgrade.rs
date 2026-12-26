@@ -93,6 +93,7 @@ pub const SCHEMA_STEPS: &[SchemaStep] = &[
     crate::db_durable_interaction_storage::SCHEMA_STEPS[6],
     crate::db_durable_interaction_storage::SCHEMA_STEPS[7],
     crate::db_durable_interaction_storage::SCHEMA_STEPS[8],
+    crate::db_active_skills::SCHEMA_STEP,
 ];
 
 /// A projection added after writer epoch 31, maintained by the builds that know it.
@@ -129,6 +130,7 @@ pub static EXTENSION_PROJECTIONS: &[&dyn ExtensionProjection] = &[
     &crate::db_durable_interaction_storage::InteractionExchangeLocators,
     &crate::db_durable_interaction_storage::TurnContinuations,
     &crate::db_durable_interaction_storage::DurableInteractions,
+    &crate::db_active_skills::ActiveSkills,
 ];
 
 /// Apply the schema steps the session lacks, in one transaction.

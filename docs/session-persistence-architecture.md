@@ -1061,6 +1061,26 @@ unaffected. Reads stay bounded and non-mutating:
 
 Session titles still derive from the first accepted submission, whoever produced it.
 
+### Active skills
+
+The skills active in a session (activated, and not deactivated since) are derived from its
+`skill_activated` and `skill_deactivated` events. The `active_skills` extension projection (version
+1, schema step `active_skills.table`, table `active_skills`) keeps one row per active skill, and the
+session actor loads the set when it opens the session. The daemon keeps no other copy: attaching,
+at whatever window, never changes the set, and activation and deactivation take effect with their
+event.
+
+Reads stay bounded and non-mutating, and never report an incomplete set:
+
+* The loaded set answers while it reflects the canonical tail. When another daemon appended while
+  this one had released the session, the projection answers.
+* With a checkpoint behind the canonical tail, or none (a session this build has not yet opened for
+  writing), the skill events after it are folded in through the event-type index, in pages. No other
+  event is read.
+* A checkpoint ahead of the tail, or an unreadable row or event, is an error of the active skills
+  alone: the session still opens, attaches and reads. Tool calls are denied, and changing the model
+  is refused, rather than judged as if no skill were active.
+
 ### Automatic upgrade on open
 
 First load keeps its exclusive upgrade path and runs, in order, under maintenance ownership:

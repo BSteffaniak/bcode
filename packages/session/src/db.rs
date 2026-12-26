@@ -4420,6 +4420,31 @@ impl SessionDb {
         Ok((count, summary))
     }
 
+    /// Return the skills active at the canonical tail, without replaying history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the projection is ahead of history, or rows cannot be read.
+    pub async fn active_skills(
+        &self,
+    ) -> SessionDbResult<std::collections::BTreeSet<bcode_skill_models::SkillId>> {
+        crate::db_active_skills::active_skills(&**self.db, self.session_id).await
+    }
+
+    /// The active skills for a session's loaded state, or `None` when they cannot be read.
+    ///
+    /// The session stays usable without them; only asking for its active skills fails.
+    pub(crate) async fn loadable_active_skills(
+        &self,
+    ) -> Option<std::collections::BTreeSet<bcode_skill_models::SkillId>> {
+        self.active_skills()
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(session_id = %self.session_id, %error, "active skills are unreadable");
+            })
+            .ok()
+    }
+
     /// Return the user's own inputs, oldest first, from the input-history projections.
     ///
     /// Producer submissions (those whose admission carries a turn origin) are left out wherever

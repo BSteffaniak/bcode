@@ -207,7 +207,7 @@ use bcode_session_models::{
     SessionHistoryDirection, SessionHistoryPage, SessionHistoryQuery, SessionHistoryWindow,
     SessionId, SessionInspectionPage, SessionInspectionQuery, WorkId,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -1553,6 +1553,12 @@ impl SessionHandle {
         self.send(SessionCommand::CurrentAgentSelection).await
     }
 
+    pub async fn active_skills(
+        &self,
+    ) -> Result<BTreeSet<bcode_skill_models::SkillId>, SessionError> {
+        self.send(SessionCommand::ActiveSkills).await?
+    }
+
     pub async fn set_current_agent(&self, agent_id: String) -> Result<(), SessionError> {
         self.send(|reply| SessionCommand::SetCurrentAgent { agent_id, reply })
             .await?
@@ -2107,6 +2113,7 @@ enum SessionCommand {
         fail_fast: bool,
     },
     CurrentRuntimeSelection(oneshot::Sender<crate::SessionRuntimeSelection>),
+    ActiveSkills(oneshot::Sender<Result<BTreeSet<bcode_skill_models::SkillId>, SessionError>>),
     CurrentModelSelection(oneshot::Sender<(Option<String>, Option<String>)>),
     CurrentReasoningSelection(oneshot::Sender<(Option<String>, Option<String>)>),
     RememberedReasoningForModel {
@@ -3500,6 +3507,10 @@ impl SessionActor {
                 let _ = reply.send(self.state.current_agent.clone());
                 false
             }),
+            SessionCommand::ActiveSkills(reply) => Box::pin(async move {
+                let _ = reply.send(self.active_skills().await);
+                false
+            }),
             SessionCommand::SetCurrentAgent { agent_id, reply } => Box::pin(async move {
                 self.set_current_agent(agent_id);
                 let _ = reply.send(Ok(()));
@@ -3959,7 +3970,9 @@ impl SessionActor {
             .updated_at_ms
             .or_else(|| activity_bounds.map(|(_, updated_at_ms)| updated_at_ms))
             .unwrap_or(summary_updated_at_ms);
-        let state = SessionState::from_db_state(db_state, created_at_ms, updated_at_ms);
+        let active_skills = db.loadable_active_skills().await;
+        let state =
+            SessionState::from_db_state(db_state, active_skills, created_at_ms, updated_at_ms);
         self.replace_persisted_state(state);
         Ok(())
     }
@@ -4080,7 +4093,9 @@ impl SessionActor {
             .updated_at_ms
             .or_else(|| activity_bounds.map(|(_, updated_at_ms)| updated_at_ms))
             .unwrap_or(summary_updated_at_ms);
-        let state = SessionState::from_db_state(db_state, created_at_ms, updated_at_ms);
+        let active_skills = db.loadable_active_skills().await;
+        let state =
+            SessionState::from_db_state(db_state, active_skills, created_at_ms, updated_at_ms);
         self.replace_persisted_state(state);
         Ok(())
     }
@@ -6019,6 +6034,27 @@ impl SessionActor {
             checkpoint: None,
             expected: expected_last_sequence,
         })
+    }
+
+    /// The active skills at the canonical tail.
+    ///
+    /// The loaded set answers while it reflects the tail. It does not when another daemon
+    /// appended while this one had released the session, or when only the catalog summary is
+    /// loaded. The projection answers then, and when no set could be loaded.
+    async fn active_skills(
+        &mut self,
+    ) -> Result<BTreeSet<bcode_skill_models::SkillId>, SessionError> {
+        let loaded_through = self.state.next_sequence.checked_sub(1);
+        let loaded = self.state.active_skills.clone();
+        if let Some(db) = self.existing_session_db().await? {
+            return match loaded {
+                Some(active) if db.last_event_sequence().await? == loaded_through => Ok(active),
+                _ => Ok(db.active_skills().await?),
+            };
+        }
+        loaded
+            .filter(|_| self.store.is_none())
+            .ok_or(SessionError::NotFound(self.state.summary.id))
     }
 
     async fn input_history(&mut self) -> Result<Vec<SessionInputHistoryEntry>, SessionError> {

@@ -58,6 +58,7 @@ mod context;
 pub mod context_recovery;
 mod current_schema;
 pub mod db;
+pub(crate) mod db_active_skills;
 pub(crate) mod db_artifact;
 pub(crate) mod db_connection;
 pub(crate) mod db_context;
@@ -1220,6 +1221,7 @@ impl SessionManager {
             .unwrap_or(created_at_ms);
         Ok(SessionState::from_db_state(
             db_state,
+            db.loadable_active_skills().await,
             created_at_ms,
             updated_at_ms,
         ))
@@ -1839,6 +1841,7 @@ impl SessionManager {
             reasoning_by_model: BTreeMap::new(),
             reasoning_by_model_order: Vec::new(),
             current_agent: None,
+            active_skills: Some(BTreeSet::new()),
             latest_compaction_sequence: None,
             context_epoch: 0,
             context_occupancy: None,
@@ -3597,6 +3600,23 @@ impl SessionManager {
     ) -> Result<Option<String>, SessionError> {
         let handle = self.session_handle(session_id).await?;
         handle.current_agent_selection().await
+    }
+
+    /// Return the skills active in the session: activated, and not deactivated since.
+    ///
+    /// The set loads when the session opens and follows its canonical events, whichever daemon
+    /// appended them. Attaching, detaching and releasing the session do not change it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] when the session does not exist, or a storage error when
+    /// the set cannot be read, which leaves the rest of the session usable. An error never means
+    /// that no skill is active.
+    pub async fn active_skills(
+        &self,
+        session_id: SessionId,
+    ) -> Result<BTreeSet<bcode_skill_models::SkillId>, SessionError> {
+        self.session_handle(session_id).await?.active_skills().await
     }
 
     /// Return whether the actor currently holds a runtime lease.
