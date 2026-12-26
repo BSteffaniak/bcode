@@ -52,6 +52,9 @@ interface feedback {
         @default audits: u64,
         /// Of those, where its verdict differed.
         @default audit_disagreements: u64,
+        /// Values of the report policy's configuration that are wrong, each with the default
+        /// used instead.
+        @default policy_problems: list<string>,
     }
 
     /// Notices that were shown, or that can never be shown.

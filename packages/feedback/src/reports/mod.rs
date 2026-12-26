@@ -340,6 +340,8 @@ impl FeedbackStore {
                         .where_eq("audit_verdict", "disagree"),
                 )
                 .await?,
+                // The store does not read the configuration; its caller adds what is wrong there.
+                policy_problems: Vec::new(),
             })
         })
     }

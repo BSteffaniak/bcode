@@ -4,7 +4,7 @@ use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::contract::{self, client};
 use bcode_feedback_models::wire::{Operation, Wire as _};
 use bcode_feedback_models::{
-    Actor, AppRepository, AppRepositoryRequest, DetachFeedbackRequest,
+    Actor, AppRepository, AppRepositoryRequest, DetachFeedbackRequest, FeedbackStats,
     INCOMPATIBLE_INTAKE_CONFIG_KEY, IncompatibleIntake, IntakePolicy, NoteFeedbackRequest,
     REPOS_CONFIG_KEY, ReportFeedbackRequest, ReportReceipt, ResolveFeedbackRequest,
     SetFeedbackStatusRequest,
@@ -38,8 +38,7 @@ macro_rules! stored {
                     context: &NativeServiceContext,
                     $asked: Self::Asked,
                 ) -> author::Result<Self::Answer> {
-                    let $policy = &policy::report_policy(context)
-                        .map_err(|message| author::Error::service("invalid_config", message))?;
+                    let $policy = &feedback.policy(context).policy;
                     let $now = now_ms();
                     let opened = feedback.store().map_err(|error| store_error(&error))?;
                     let $store: &FeedbackStore = &opened;
@@ -108,8 +107,25 @@ stored! {
     };
     PendingNoticesEndpoint => |store, query, _, _| store.pending_notices(query.limit);
     NoticesShownEndpoint => |store, request, _, _| store.notices_shown(&request.reports);
-    StatsEndpoint => |store, (), _, _| store.stats();
     SettleReportsEndpoint => |store, (), policy, now| store.settle_received(policy, now);
+}
+
+/// Statistics, with what is wrong with the configured report policy.
+impl Serve for client::StatsEndpoint {
+    fn serve(
+        feedback: &Feedback,
+        context: &NativeServiceContext,
+        (): (),
+    ) -> author::Result<FeedbackStats> {
+        let stats = feedback
+            .store()
+            .and_then(|store| store.stats())
+            .map_err(|error| store_error(&error))?;
+        Ok(FeedbackStats {
+            policy_problems: feedback.policy(context).problems,
+            ..stats
+        })
+    }
 }
 
 /// File a report, unless configuration turns reports of its kind off.
@@ -119,8 +135,7 @@ impl Serve for client::ReportEndpoint {
         context: &NativeServiceContext,
         request: ReportFeedbackRequest,
     ) -> author::Result<ReportReceipt> {
-        let policy = policy::report_policy(context)
-            .map_err(|message| author::Error::service("invalid_config", message))?;
+        let policy = feedback.policy(context).policy;
         policy::check_reports_enabled(context, request.reporter.kind)
             .map_err(|message| author::Error::service("forbidden", message))?;
         feedback

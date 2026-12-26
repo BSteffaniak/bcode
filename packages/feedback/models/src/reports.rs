@@ -995,6 +995,10 @@ pub struct FeedbackStats {
     pub audits: u64,
     /// Of those, where its verdict differed.
     pub audit_disagreements: u64,
+    /// Values of the report policy's configuration that are wrong, each with the default used
+    /// instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_problems: Vec<String>,
 }
 
 /// Limits and thresholds for reports, from plugin configuration.

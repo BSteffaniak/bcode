@@ -690,15 +690,72 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
         "forbidden"
     );
 
-    let invalid = service_with_config::<client::StatsEndpoint>(
-        &plugin,
-        &(),
-        json!({"attach_threshold": 0.2, "review_threshold": 0.5}),
-    );
-    assert_eq!(invalid.unwrap_err(), "invalid_config");
     let receipt = report(json!({"max_new_per_session": 0})).unwrap();
     // A detector report without a session is only held by the daily cap.
     assert_eq!(receipt.state, bcode_feedback_models::ReportState::Filed);
+}
+
+#[test]
+fn invalid_policy_values_are_reported_and_replaced_by_defaults() {
+    let defaults = bcode_feedback_models::ReportPolicy::default();
+    let read = |config: Value| crate::policy::report_policy(&context(config));
+
+    let one_wrong = read(json!({"max_new_per_day": "many", "max_new_per_session": 7}));
+    assert_eq!(one_wrong.policy.max_new_per_session, 7, "the rest applies");
+    assert_eq!(one_wrong.policy.max_new_per_day, defaults.max_new_per_day);
+    assert_eq!(one_wrong.problems.len(), 1);
+    for part in ["max_new_per_day", "many", "20"] {
+        assert!(
+            one_wrong.problems[0].contains(part),
+            "{:?}",
+            one_wrong.problems
+        );
+    }
+
+    let misordered = read(json!({"attach_threshold": 0.2, "review_threshold": 0.5}));
+    assert_eq!(misordered.policy, defaults);
+    assert_eq!(misordered.problems.len(), 1);
+
+    let all_wrong = read(json!({
+        "max_new_per_session": -1,
+        "max_new_per_day": 1.5,
+        "attach_threshold": 1001,
+        "review_threshold": 1.1,
+        "audit_sample": [],
+    }));
+    assert_eq!(all_wrong.policy, defaults);
+    assert_eq!(all_wrong.problems.len(), 5);
+
+    assert_eq!(
+        read(json!({"attach_threshold": 0.9})).problems,
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn an_invalid_policy_value_stops_nothing_and_shows_in_the_statistics() {
+    let (_dir, plugin) = plugin();
+    let item = record_sensitive(&plugin);
+    let config = json!({"attach_threshold": 0.2, "review_threshold": 0.5});
+    let read: FeedbackItem = service_with_config::<client::GetEndpoint>(
+        &plugin,
+        &json!({"id": item.id}),
+        config.clone(),
+    )
+    .unwrap();
+    assert_eq!(read.id, item.id);
+    let stats = service_with_config::<client::StatsEndpoint>(&plugin, &(), config.clone()).unwrap();
+    assert_eq!(stats.policy_problems.len(), 1);
+    assert!(stats.policy_problems[0].contains("attach_threshold"));
+    let filed = report_with(
+        &plugin,
+        Value::Null,
+        json!({"title": "t", "what_happened": "w"}),
+        config,
+    );
+    assert!(!filed.is_error, "{}", filed.output);
+    let corrected = service::<client::StatsEndpoint>(&plugin, &()).unwrap();
+    assert_eq!(corrected.policy_problems, Vec::<String>::new());
 }
 
 #[test]

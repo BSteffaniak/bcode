@@ -113,10 +113,7 @@ fn run_reporting(
     {
         return Some(Err(message));
     }
-    let policy = match crate::policy::report_policy(context) {
-        Ok(policy) => policy,
-        Err(message) => return Some(Err(message)),
-    };
+    let policy = feedback.policy(context).policy;
     let store = match feedback.store() {
         Ok(store) => store,
         Err(error) => return Some(Err(error.to_string())),

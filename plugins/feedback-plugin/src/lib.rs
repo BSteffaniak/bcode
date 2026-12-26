@@ -66,6 +66,8 @@ struct Feedback {
     /// An explicit state location instead of the process default.
     state_dir: Option<PathBuf>,
     store: Mutex<Option<FeedbackStore>>,
+    /// What was last logged as wrong with the configured report policy.
+    logged_problems: Mutex<Vec<String>>,
 }
 
 /// The open store, held for one operation: operations take turns.
@@ -94,19 +96,31 @@ impl Feedback {
         Ok(OpenStore(store))
     }
 
+    /// The configured report policy. What is wrong with it is logged once, and again whenever
+    /// that changes.
+    fn policy(&self, context: &NativeServiceContext) -> policy::ConfiguredPolicy {
+        let configured = policy::report_policy(context);
+        let mut logged = self
+            .logged_problems
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *logged != configured.problems {
+            for problem in &configured.problems {
+                tracing::warn!(%problem, "feedback: invalid report policy value");
+            }
+            logged.clone_from(&configured.problems);
+        }
+        drop(logged);
+        configured
+    }
+
     /// File a host-observed failure as a detector report, unless detectors are off. Never an
     /// error for the host: failures are logged.
     fn observe_failure(&self, context: &NativeServiceContext, failure: &host_failure::HostFailure) {
         if policy::switched_off(context, bcode_feedback_models::DETECTORS_CONFIG_KEY) {
             return;
         }
-        let policy = match policy::report_policy(context) {
-            Ok(policy) => policy,
-            Err(error) => {
-                tracing::warn!(%error, "feedback: detector report skipped");
-                return;
-            }
-        };
+        let policy = self.policy(context).policy;
         let now = now_ms();
         match self.store() {
             Ok(store) => {

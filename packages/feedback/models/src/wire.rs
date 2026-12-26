@@ -84,6 +84,7 @@ impl From<FeedbackStats> for wire::FeedbackStats {
             llm_tokens: value.llm_tokens,
             audits: value.audits,
             audit_disagreements: value.audit_disagreements,
+            policy_problems: value.policy_problems,
         }
     }
 }
@@ -108,6 +109,7 @@ impl TryFrom<wire::FeedbackStats> for FeedbackStats {
             llm_tokens: value.llm_tokens,
             audits: value.audits,
             audit_disagreements: value.audit_disagreements,
+            policy_problems: value.policy_problems,
         })
     }
 }
