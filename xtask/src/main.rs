@@ -2421,7 +2421,7 @@ fn notarize_macos_archive(archive: &Path) -> Result<()> {
     let team_id = nonempty_env("APPLE_TEAM_ID")
         .ok_or_else(|| format_error("APPLE_TEAM_ID is required when APPLE_ID is set"))?;
 
-    run_command(
+    run_sensitive_command(
         Command::new("xcrun")
             .arg("notarytool")
             .arg("submit")
@@ -2433,6 +2433,11 @@ fn notarize_macos_archive(archive: &Path) -> Result<()> {
             .arg("--team-id")
             .arg(team_id)
             .arg("--wait"),
+        &format!(
+            "xcrun notarytool submit {} --apple-id <redacted> --password <redacted> \
+             --team-id <redacted> --wait",
+            archive.display()
+        ),
     )
 }
 
@@ -4790,6 +4795,60 @@ mod tests {
         assert_eq!(archive_extension(TargetKind::Windows), "zip");
         assert_eq!(archive_extension(TargetKind::Macos), "zip");
         assert_eq!(archive_extension(TargetKind::Linux), "tar.gz");
+    }
+
+    /// The Apple account goes to `xcrun` and into nothing that the release command prints.
+    #[cfg(unix)]
+    #[test]
+    fn notarizing_prints_no_secret() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const NAME: &str = "tests::notarizing_prints_no_secret";
+        const ARCHIVE: &str = "BCODE_TEST_NOTARIZE_ARCHIVE";
+        // The variables are read from the environment, so the command runs in another process.
+        if let Some(archive) = env::var_os(ARCHIVE) {
+            match notarize_macos_archive(Path::new(&archive)) {
+                Ok(()) => println!("notarized"),
+                Err(error) => println!("error: {error} {error:?}"),
+            }
+            return;
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let tool = directory.path().join("xcrun");
+        fs::write(
+            &tool,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$0.args\"\nexit \"$XCRUN_STATUS\"\n",
+        )
+        .expect("tool");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("mode");
+        let present = directory.path().display().to_string();
+        let absent = directory.path().join("absent").display().to_string();
+        for (path, status, outcome) in [
+            (&present, "0", "notarized"),
+            (&present, "1", "error: command failed"),
+            (&absent, "0", "error: failed to run"),
+        ] {
+            let output = Command::new(env::current_exe().expect("test program"))
+                .args([NAME, "--exact", "--nocapture"])
+                .env(ARCHIVE, "bcode.zip")
+                .env("PATH", format!("{path}:/usr/bin:/bin"))
+                .env("XCRUN_STATUS", status)
+                .env("APPLE_CODESIGN_IDENTITY", "identity")
+                .env("APPLE_ID", "marker-account")
+                .env("APPLE_APP_SPECIFIC_PASSWORD", "marker-password")
+                .env("APPLE_TEAM_ID", "marker-team")
+                .output()
+                .expect("run");
+            let printed = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(printed.contains(outcome), "{printed}");
+            assert!(printed.contains("notarytool submit bcode.zip"), "{printed}");
+            assert!(!printed.contains("marker-"), "{printed}");
+        }
+        let passed = fs::read_to_string(tool.with_extension("args")).expect("arguments");
+        assert!(passed.contains("--password\nmarker-password\n"), "{passed}");
     }
 
     #[test]
