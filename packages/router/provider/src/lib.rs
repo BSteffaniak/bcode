@@ -86,6 +86,11 @@ impl Default for ProviderClient {
 
 impl ProviderClient {
     /// Creates a provider client.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the underlying HTTP client cannot be initialized, for
+    /// example because no TLS backend is available.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -98,8 +103,14 @@ impl ProviderClient {
     /// # Errors
     ///
     /// Returns an error when the provider is missing, required configuration is
-    /// missing, authentication is unavailable, or the provider HTTP request
-    /// fails.
+    /// missing, authentication is unavailable, or a catalog, account, or token
+    /// refresh HTTP request fails. Failed OpenAI Codex usage requests are not
+    /// errors; if no usage data is obtained, the snapshot carries a warning.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an OpenAI Codex usage payload contains a timestamp too large
+    /// to be represented as a [`Duration`].
     pub async fn introspect(
         &self,
         registry: &ProviderRegistry,
@@ -129,11 +140,14 @@ impl ProviderClient {
 
     /// Forwards a chat completion request to the selected upstream model.
     ///
+    /// A non-success upstream status is returned as a [`ProviderResponse`], not
+    /// as an error.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the selected provider is missing, unsupported,
-    /// lacks required configuration, has a missing API key environment variable,
-    /// or the HTTP request fails.
+    /// Returns an error when the selected provider is missing, lacks required
+    /// configuration, its credentials cannot be resolved or refreshed, or the
+    /// HTTP request fails or times out.
     pub async fn chat_completions(
         &self,
         registry: &ProviderRegistry,
@@ -163,16 +177,24 @@ impl ProviderClient {
         }
     }
 
-    /// Forwards a chat completion request and returns the raw upstream response.
+    /// Forwards a chat completion request and returns the response as a stream.
     ///
     /// This is used for streaming responses where the server must proxy the
-    /// upstream byte stream without buffering it first.
+    /// upstream byte stream without buffering it first. OpenAI-compatible bytes
+    /// are passed through unchanged. Successful Anthropic and OpenAI Codex
+    /// streams are converted to OpenAI-style server-sent events. Each Anthropic
+    /// chunk is converted on its own, so an event split across chunks is lost.
+    ///
+    /// The configured timeout limits only the wait for the initial response,
+    /// except for Anthropic, where it also limits reading the stream. A
+    /// non-success upstream status is returned in the
+    /// [`ProviderStreamResponse`], not as an error.
     ///
     /// # Errors
     ///
-    /// Returns an error when the selected provider is missing, unsupported,
-    /// lacks required configuration, has a missing API key environment variable,
-    /// or the HTTP request fails.
+    /// Returns an error when the selected provider is missing, lacks required
+    /// configuration, its credentials cannot be resolved or refreshed, or the
+    /// HTTP request fails or times out.
     pub async fn chat_completions_response(
         &self,
         registry: &ProviderRegistry,
@@ -206,11 +228,14 @@ impl ProviderClient {
 
     /// Forwards an embeddings request to an OpenAI-compatible upstream.
     ///
+    /// A non-success upstream status is returned as a [`ProviderResponse`], not
+    /// as an error.
+    ///
     /// # Errors
     ///
     /// Returns an error when the selected provider is missing, unsupported,
-    /// lacks required configuration, has a missing API key environment variable,
-    /// or the HTTP request fails.
+    /// lacks required configuration, its API key cannot be resolved, or the
+    /// HTTP request fails or times out.
     pub async fn embeddings(
         &self,
         registry: &ProviderRegistry,
@@ -909,12 +934,17 @@ pub(crate) async fn send_provider_request(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderResponse {
     pub status: u16,
+    /// Response body, or a JSON string holding the raw text if it is not JSON.
+    /// Successful Anthropic and OpenAI Codex responses are converted to the
+    /// OpenAI chat completion shape.
     pub body: Value,
 }
 
 /// Provider streaming response payload.
 pub struct ProviderStreamResponse {
     pub status: u16,
+    /// Body chunks. See [`ProviderClient::chat_completions_response`] for when
+    /// they are converted from the upstream format.
     pub stream: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>>,
 }
 
@@ -925,23 +955,32 @@ pub enum ProviderError {
     UnknownProvider { provider_id: String },
     #[error("provider {provider_id} requires base_url")]
     MissingBaseUrl { provider_id: String },
+    /// Not currently returned by this crate; an API key that cannot be
+    /// resolved is reported as [`ProviderError::Auth`].
     #[error("provider {provider_id} requires environment variable {env_var}")]
     MissingApiKey {
         provider_id: String,
         env_var: String,
     },
+    /// The provider kind does not support the requested operation; `kind` names
+    /// both, for example `anthropic embeddings`.
     #[error("provider {provider_id} kind {kind} is not implemented yet")]
     UnsupportedProviderKind { provider_id: String, kind: String },
+    /// An upstream catalog or account request returned a non-success status.
     #[error("provider {provider_id} introspection failed: {message}")]
     Introspection {
         provider_id: String,
         message: String,
     },
+    /// Credentials could not be resolved, refreshed, or stored.
     #[error("provider {provider_id} authentication failed: {message}")]
     Auth {
         provider_id: String,
         message: String,
     },
+    /// No initial response arrived in time in
+    /// [`ProviderClient::chat_completions_response`]. Other timeouts are
+    /// reported as [`ProviderError::Http`].
     #[error("upstream HTTP request timed out after {timeout_ms} ms")]
     Timeout { timeout_ms: u64 },
     #[error("upstream HTTP request failed: {0}")]
