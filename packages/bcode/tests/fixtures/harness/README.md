@@ -2,11 +2,9 @@
 
 ## Status and boundaries
 
-These are test sources, not passing-test or native-compatibility evidence. No
-build, formatting, test, native agent, login, provider request or architecture
-check was run during the implementation wave.
+These are test sources, not native-compatibility evidence.
 
-`harness_cli_acceptance.rs` now uses **concrete lane-11 CLI and IPC contracts**:
+`harness_cli_acceptance.rs` uses the concrete CLI and IPC contracts:
 `harness start/observe/send/respond/cancel/reconcile --request FILE` and
 `harness history SESSION --after CURSOR --limit N`. It writes the actual
 `ManagedSessionCall` JSON (`session_id`, association hints, and `harness` typed
@@ -20,10 +18,8 @@ The application tests require `app` and
 a Python 3 executable resolved from the controlled test PATH or explicit absolute
 `BCODE_HARNESS_FIXTURE_PYTHON`. Resolution verifies existence/executable mode and
 canonicalizes before subprocess environment clearing; missing Python fails rather
-than skips. The coordinator owns plugin bundling and all real application
-wiring. Missing canonical admission is a test failure, not a skip or a fallback
-to direct plugin calls. Build/run only after the coordinator lifts the initial
-validation restriction.
+than skips. Missing canonical admission is a test failure, not a skip or a fallback
+to direct plugin calls.
 
 ## Isolated real application setup
 
@@ -155,8 +151,7 @@ The Claude marker field is `state`, matching the current Rust protocol library.
 These tests prove fault-input behavior only; do not count them as host acceptance.
 Two additional native tests prove empty initialize output, absence of pre-user
 identity, first-user-only system/init, and rejection of dummy prompts. The
-application suite now contains nine tests when `daemon-client` and Unix are available;
-new terminal coverage remains unexecuted by this lane.
+application suite now contains nine tests when `daemon-client` and Unix are available.
 
 ## Dedicated client-terminal handoff acceptance
 
