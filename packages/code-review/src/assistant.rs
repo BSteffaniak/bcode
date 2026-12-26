@@ -66,7 +66,8 @@ pub const MAX_CONTENT_LINES: u32 = 2_000;
 pub const DEFAULT_CONTENT_LINES: u32 = 400;
 /// Threads listed at most.
 pub const MAX_THREADS: usize = 200;
-/// Bytes of one local comment or suggestion body a listing returns at most.
+/// Bytes of one local comment or suggestion body a listing returns at most, and of a suggestion's
+/// rationale when it is saved.
 pub const MAX_BODY_BYTES: usize = 4 * 1024;
 /// Bytes of a comment, reply, or suggestion an agent may write.
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;

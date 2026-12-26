@@ -114,7 +114,8 @@ pub enum SurfaceStyle {
     /// Tools and group headers sit on the canvas.
     #[default]
     Flat,
-    /// Tools and group headers sit on the raised surface (`surface.raised`).
+    /// Group headers, and tools without a container of their own, sit on the raised surface
+    /// (`surface.raised`), when the theme defines it.
     Layered,
 }
 

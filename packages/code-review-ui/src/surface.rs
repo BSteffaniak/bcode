@@ -412,7 +412,7 @@ struct Review {
     threads: RefCell<ThreadRows>,
     threads_state: RefCell<TreeViewState>,
     /// Commit sides each source resolved to, recorded as the pass when the reviewer completes it
-    /// or publishes.
+    /// or publishes, or when an unsaved review is saved.
     revisions: BTreeMap<String, bcode_code_review_models::ReviewedRevision>,
 }
 

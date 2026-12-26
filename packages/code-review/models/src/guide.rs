@@ -552,7 +552,7 @@ pub struct AreaTokens {
 /// One planned area of a fan-out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationArea {
-    /// Area id, such as a package root; for a layer not its source id, which is [`Self::layer`].
+    /// Area id, such as a package root or `layer-101`; a layer's source id is in [`Self::layer`].
     pub area_id: String,
     /// Display title.
     pub title: String,

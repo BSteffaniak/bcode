@@ -16,7 +16,8 @@ fn load(enabled: &[&str]) -> bcode_plugin::PluginHost {
     super::test_host::load_selected(&selected).expect("bundled plugins activate")
 }
 
-/// Services the check below skips, although their plugins are ported like the others.
+/// Services still on the product plugin runtime, which leaves unknown operations to the plugin.
+/// The harnesses answer them with their typed rejection. An entry goes when its plugin is ported.
 const UNPORTED: &[(&str, &str)] = &[
     ("bcode.antigravity-harness", "harness-tool-queue/v1"),
     ("bcode.codex-harness", "harness-tool-queue/v1"),

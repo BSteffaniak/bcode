@@ -4,9 +4,9 @@
 //! 1. **Checklist**: readiness (viewed files, unviewed and open threads with the first three
 //!    of each, resolved threads, drafts) and every thread with an include toggle (`space`).
 //! 2. **Publisher**: review-source providers that take reviews of their own pull requests,
-//!    built-in publishers (`publishers-list`), and external `review-publisher/v1` publishers
-//!    for other providers, with capability labels. A publisher of the
-//!    review's pull-request provider is preselected, else `markdown_file`.
+//!    built-in publishers (`publishers-list`), and external `review-publisher/v1` publishers,
+//!    except those for the pull requests of such a provider, with capability labels. A publisher
+//!    of the review's pull-request provider is preselected, else `markdown_file`.
 //! 3. **Options**: the publisher's options schema as a form. When the publisher publishes the
 //!    review's pull requests, the target comes from the sources and is shown, not asked for.
 //! 4. **Preview**: the publisher's preview of every bundle (one per pull request when the

@@ -9745,7 +9745,8 @@ mod scheduler_tests {
 #[path = "appearance_picker_flow_tests.rs"]
 mod appearance_picker_flow_tests;
 
-/// Open the model switcher, or only ask the user to wait while a turn is running.
+/// Open the model switcher, or only ask the user to wait while a turn is running, a managed
+/// conversation is not ready for input, or an external interaction is pending.
 pub fn request_execution_picker(chat: &mut ActiveChat, state: &mut ChatLoopState) {
     if !matches!(chat.app.activity(), super::activity::ActivityState::Idle)
         || (chat.app.managed_execution_session().is_some() && !chat.app.managed_input_ready())

@@ -41,8 +41,8 @@ pub struct GenerateRequest {
     /// Source identity (independent of document revision), under the same rules as `id`.
     pub source_id: String,
     /// Source title, kept as provenance unless acquisition reports one, which takes
-    /// precedence. The model creates the editorial title, except in Detailed passages, which
-    /// keep the source title.
+    /// precedence. The model creates the recap's title, except in default Detailed recaps, which
+    /// keep the source title; their passage titles still come from the model.
     pub source_title: String,
     /// Local video or validated `YouTube` location.
     pub input: SourceInput,

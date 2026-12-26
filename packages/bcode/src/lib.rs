@@ -7171,7 +7171,7 @@ pub enum FrontendEvent {
         stop_reason: StopReason,
         /// Provider usage of the round when available.
         usage: Option<TokenUsage>,
-        /// Turn latency in milliseconds.
+        /// Latency of the round in milliseconds.
         latency_ms: u64,
     },
     /// Turn was cancelled.

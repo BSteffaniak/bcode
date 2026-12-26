@@ -1224,7 +1224,8 @@ impl PromptCacheMode {
 
     /// Return whether this mode requests [`PromptCacheFeature::ConversationPrefix`].
     ///
-    /// Hosts place cache points in messages in every enabled mode, not only when this is true.
+    /// Where the model supports explicit cache points, hosts may place them in messages in any
+    /// enabled mode, not only when this is true.
     #[must_use]
     pub const fn cache_conversation_prefix(self) -> bool {
         matches!(self, Self::Aggressive)

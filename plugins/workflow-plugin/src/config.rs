@@ -57,8 +57,9 @@ pub struct WorkflowConfig {
     /// Workspaces whose `.bcode/workflows` and `workflows` definitions have their triggers
     /// bound. Triggers in the configured, user and repository roots are always bound.
     ///
-    /// All of them share one catalog: a name that two workspaces define in the same directory is
-    /// ambiguous, and neither definition's triggers are bound.
+    /// All of them share one catalog. A name defined in the `.bcode/workflows` of two workspaces,
+    /// or in the `workflows` of two, is ambiguous, and neither definition's triggers are bound. A
+    /// definition in any `.bcode/workflows` shadows one of the same name in any `workflows`.
     pub trigger_workspaces: Vec<PathBuf>,
     /// Trigger bindings added to catalog workflows.
     ///
