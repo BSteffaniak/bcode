@@ -29,6 +29,9 @@ brouter-proxy up
 `--no-build`, it builds `brouter`, then runs the `brouter` binary next to
 `brouter-proxy`, or the one on `PATH` if there is none there.
 
+`brouter` needs a model provider: set a provider variable such as `OPENROUTER_API_KEY`,
+or pass a config file with `--config`. See [Build and run](../README.md#build-and-run).
+
 ## CLI
 
 | Command                 | Description                                      |
