@@ -34,7 +34,7 @@ use thiserror::Error;
 use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
-/// Hard per-observation retention bounds. Invalid configuration fails at attach.
+/// Hard hub-wide and per-observation resource bounds. Invalid configuration fails at attach.
 #[derive(Clone, Debug)]
 pub struct XrayConfig {
     /// Maximum simultaneous observations; capacity is released on drop.
@@ -111,7 +111,8 @@ pub enum XrayError {
     /// Internal state is poisoned and cannot safely be used.
     #[error("X-ray engine unavailable")]
     Unavailable,
-    /// A nonblocking registry operation encountered contention.
+    /// A nonblocking operation encountered contention, exhausted pending payload
+    /// staging limits, or awaits an earlier payload publication.
     #[error("X-ray producer busy; no capture retained")]
     Busy,
     /// Cutoff is established but admitted publishers or ingress remain unresolved.
@@ -513,7 +514,8 @@ impl XrayHub {
         Ok(!state.observers.is_empty())
     }
 
-    /// Whether an exact session retains any observation or pending payload drain.
+    /// Whether an exact session retains any observation, including finalized streams
+    /// still draining.
     ///
     /// # Errors
     /// Returns invalid identity, busy or unavailable registry state.
@@ -836,8 +838,9 @@ impl XrayHub {
     /// calling; this does not claim automatic redaction. Returns None when unobserved.
     ///
     /// # Errors
-    /// Returns invalid identity/content type, oversized input, busy or unavailable state,
-    /// or `PayloadProgressExhausted` before publication when the generation is full.
+    /// Returns invalid identity/content type or oversized input; `Busy` on lock
+    /// contention or poisoning, or exhausted pending payload staging limits; or
+    /// `PayloadProgressExhausted` before publication when the generation is full.
     pub fn capture_payload(
         &self,
         correlation: &XrayCorrelation,
@@ -870,7 +873,8 @@ impl XrayHub {
     /// Rejects unsupported versions, unavailable/foreign/shallow observations, missing or
     /// evicted payloads, zero/oversized lengths, overflow and offsets beyond EOF.
     /// Returns `PayloadProgressExhausted` on inconsistent/exhausted progress arithmetic.
-    /// Returns `Busy` rather than unavailable if a prior FIFO publication is unresolved.
+    /// Returns `Busy` rather than unavailable if a prior FIFO publication is unresolved,
+    /// and `Unavailable` if engine state is poisoned.
     pub fn read_payload(
         &self,
         request: &XrayReadPayloadRequest,
@@ -944,7 +948,7 @@ impl XrayHub {
     /// payload Arcs are owned by each concurrent reader, separately from cache limits.
     ///
     /// # Errors
-    /// Returns the same version, scope, range and unavailable errors as
+    /// Returns the same version, scope, range, progress and unavailable errors as
     /// [`Self::read_payload`]; unresolved publication is awaited instead of `Busy`.
     pub async fn read_payload_complete(
         &self,
@@ -1070,7 +1074,8 @@ impl XrayObservation {
     /// No consumer lock is held across await. Callers should enforce their own deadline.
     ///
     /// # Errors
-    /// Returns unavailable state/observation or exhausted sequence space. Pending
+    /// Returns unavailable state/observation, exhausted sequence space, or
+    /// `PayloadProgressExhausted` for invalid payload progress arithmetic. Pending
     /// admission is awaited rather than returned as an error.
     pub async fn finalize_complete(&mut self) -> Result<XrayFinalization, XrayError> {
         loop {
@@ -1436,7 +1441,8 @@ impl CaptureContext {
     ///
     /// External events are bounded to 64 KiB and 64 JSON
     /// levels before crossing the adapter; the host must impose its own negotiated
-    /// bounds as well. Invalid/oversized data produces an explicit omission instead.
+    /// bounds as well. Invalid/oversized data produces an explicit omission instead,
+    /// but an external event with invalid correlation is silently dropped.
     pub fn emit(&self, domain: &str, name: &str, data: serde_json::Value, sensitive: bool) {
         self.emit_with_capture(domain, name, data, sensitive, None);
     }
@@ -1497,14 +1503,15 @@ impl CaptureContext {
 
     /// Capture explicit sanitized diagnostic bytes under this originating session.
     ///
-    /// External event-only sinks do not retain bytes: an active deep sink receives
-    /// `capture.payload_omitted`, and the caller receives an explicit unsupported error.
+    /// External sinks without a payload callback use [`XrayCaptureSink::capture_payload`],
+    /// which by default retains nothing. When that method or the callback reports
+    /// [`XrayError::PayloadCaptureUnsupported`], `capture.payload_omitted` is emitted and
+    /// the caller receives that error.
     ///
     /// # Errors
-    /// Hub errors are described in [`XrayHub::capture_payload`]. Payload-capable external
-    /// sinks propagate host callback errors after validating identity and content type.
-    /// Event-only sinks return [`XrayError::PayloadCaptureUnsupported`] when deep capture
-    /// is active, otherwise None.
+    /// Hub errors are described in [`XrayHub::capture_payload`]. External sinks return
+    /// None unless deep capture is active; otherwise they reject invalid identity or
+    /// content type and propagate sink or callback errors.
     pub fn capture_payload(
         &self,
         content_type: &str,

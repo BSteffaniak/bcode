@@ -39,17 +39,20 @@ pub trait RecordingSink: Send {
     /// Persist one ordered envelope.
     ///
     /// # Errors
-    /// Rejects incompatible/foreign/unordered data, exhausted bounds or failed IO.
+    /// Rejects incompatible/foreign/unordered data, closed recordings, exhausted bounds
+    /// or failed IO.
     fn append(&mut self, envelope: &XrayEnvelope) -> Result<(), RecordingError>;
     /// Register an observed payload reference, including one unavailable for export.
     ///
     /// # Errors
-    /// Rejects foreign, conflicting, unsupported or oversized references.
+    /// Rejects foreign, conflicting, unsupported or oversized references, closed
+    /// recordings, exhausted bounds or failed IO.
     fn expect_payload(&mut self, reference: &XrayPayloadRef) -> Result<(), RecordingError>;
     /// Persist a complete bounded payload; partial ranges must be assembled by caller.
     ///
     /// # Errors
-    /// Rejects length/digest mismatches, invalid references, bounds or failed IO.
+    /// Rejects length/digest mismatches, invalid or conflicting references, closed
+    /// recordings, bounds or failed IO.
     fn store_payload(
         &mut self,
         reference: &XrayPayloadRef,
@@ -58,7 +61,8 @@ pub trait RecordingSink: Send {
     /// Flush after receiving the matching terminal control envelope.
     ///
     /// # Errors
-    /// Rejects absent/conflicting finalization and reports local persistence failure.
+    /// Rejects absent/conflicting finalization and closed recordings, and reports local
+    /// persistence failure.
     fn finalize(
         &mut self,
         boundary: &XrayFinalization,
@@ -73,9 +77,13 @@ pub trait RecordingSink: Send {
 /// Resource policy for this recording, not a total session limit.
 #[derive(Clone, Debug)]
 pub struct RecordingOptions {
+    /// Maximum serialized bytes of one envelope, excluding its newline.
     pub max_event_bytes: usize,
+    /// Maximum bytes of each payload.
     pub max_payload_bytes: usize,
+    /// Maximum registered payload references, whether or not their bytes are stored.
     pub max_payloads: usize,
+    /// Maximum combined event and payload file bytes; the manifest is not counted.
     pub max_bundle_bytes: u64,
     /// Upper bound for the serialized manifest, including reference metadata.
     pub max_manifest_bytes: usize,
@@ -99,7 +107,9 @@ impl Default for RecordingOptions {
 pub enum RecordingState {
     Recording,
     Finalized,
+    /// Closed without finalization, explicitly or by dropping the recorder.
     Interrupted,
+    /// Closed by a persistence failure or an exhausted bundle-wide bound.
     Failed,
 }
 
@@ -145,7 +155,8 @@ pub struct RecordingManifest {
     /// Domain `*_omitted` controls, retained without claiming full evidence.
     pub omitted_events: u64,
     pub finalization: Option<XrayFinalization>,
-    /// True only for a finalized, gap-free recording with all registered payloads.
+    /// True only for a finalized initial segment with no gaps, omissions, drops or
+    /// evictions, and with all registered payloads.
     /// Does not mean full-session coverage or canonical execution completeness.
     pub evidence_complete: bool,
     /// Fixed diagnostic code only; never an OS error, path, or payload text.
@@ -163,6 +174,7 @@ pub enum RecordingError {
     InvalidInput,
     #[error("recording input order or finalization is invalid")]
     InvalidOrder,
+    /// Data disagrees with its declared length, digest, counts or references.
     #[error("recording payload integrity mismatch")]
     Integrity,
     #[error("recording resource bound exceeded")]
@@ -177,11 +189,11 @@ impl From<io::Error> for RecordingError {
     }
 }
 
-/// JSONL plus content-addressed payload bundle in a newly created private directory.
+/// JSONL plus digest-named payload bundle in a newly created private directory.
 ///
 /// Destination must be absolute and absent, with existing non-symlink ancestors.
-/// Unix descriptor-relative no-follow operations pin the bundle against path swaps.
-/// Other platforms fail closed. Never automatically resumes or repairs a bundle.
+/// Handle-relative no-follow operations (Unix and Windows) pin the bundle against
+/// path swaps. Never automatically resumes or repairs a bundle.
 pub struct JsonlBundleRecorder {
     directory: bcode_confined_fs::Dir,
     payload_directory: bcode_confined_fs::Dir,
@@ -198,8 +210,9 @@ impl JsonlBundleRecorder {
     /// Create a fresh bundle. Never overwrites an existing destination.
     ///
     /// # Errors
-    /// Rejects non-absolute/traversing/symlink paths, unsupported platforms, invalid
-    /// options and IO failures. An incomplete private directory may remain on failure.
+    /// Rejects non-absolute/traversing/symlink paths, invalid identities or options,
+    /// an initial manifest over its bound and IO failures. An incomplete private
+    /// directory may remain on failure.
     pub fn create(
         destination: &Path,
         observation_id: &str,
@@ -873,7 +886,7 @@ mod confined {
     use bcode_confined_fs::{Creation, Dir, OpenOptions, RenameMode};
     use std::path::Component;
 
-    /// Splits an absolute path into its root and normal components, refusing `.` and `..`.
+    /// Splits an absolute path into its root and normal components, refusing `..`.
     fn components(
         path: &Path,
     ) -> Result<(std::path::PathBuf, Vec<&std::ffi::OsStr>), RecordingError> {
