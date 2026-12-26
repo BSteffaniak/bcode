@@ -9,10 +9,10 @@
 //! * [`DiscoveryContributor`]: local evidence (git history, a stacking tool's metadata) about how
 //!   branches relate, plus notes about them. Hints only.
 //!
-//! Built-in implementations are libraries the review links and calls in-process; the same
-//! implementations are served to Bcode's plugins as the generated `review-source/v1` and
-//! `review-discovery/v1` contracts' checked frames ([`serve_review_source`],
-//! [`serve_discovery`]), and a plugin's provider can be called through the trait
+//! Built-in implementations are libraries the review links and calls in-process; Bcode's plugins
+//! serve the same implementations through the generated `review-source/v1` and
+//! `review-discovery/v1` contracts. [`serve_review_source`] and [`serve_discovery`] answer those
+//! contracts' checked frames directly, and a plugin's provider can be called through the trait
 //! ([`RemoteReviewSource`], [`RemoteDiscovery`]). Methods block (they run git and talk to the
 //! network); callers run them on blocking threads, which is also how calls proceed in parallel.
 //! See `docs/review-loading-architecture.md`.
@@ -36,7 +36,7 @@ pub use bmux_plugin_sdk::TypedServiceEndpoint;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Error code: the operation is not one the interface defines.
+/// Error code: the operation is not one the interface defines, or the provider does not serve it.
 pub const ERROR_UNSUPPORTED_OPERATION: &str = "unsupported_operation";
 /// Error code: the request could not be read.
 pub const ERROR_INVALID_REQUEST: &str = "invalid_request";
@@ -44,7 +44,8 @@ pub const ERROR_INVALID_REQUEST: &str = "invalid_request";
 /// A failed provider or contributor call: a stable error code and a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCallError {
-    /// Stable error code (for review sources, the `REVIEW_SOURCE_ERROR_*` codes).
+    /// Stable error code (for review sources, the `REVIEW_SOURCE_ERROR_*` codes, or this crate's
+    /// [`ERROR_UNSUPPORTED_OPERATION`] and [`ERROR_INVALID_REQUEST`]).
     pub code: String,
     /// Human-readable message.
     pub message: String,
@@ -312,8 +313,9 @@ fn unsupported<P: ReviewSourceProvider + ?Sized>(provider: &P, what: &str) -> Pr
 ///
 /// # Errors
 /// [`ERROR_INVALID_REQUEST`] for a request that is not the operation's frame,
-/// [`ERROR_UNSUPPORTED_OPERATION`] for an operation the contract does not define, else the
-/// provider's failure.
+/// [`ERROR_UNSUPPORTED_OPERATION`] for an operation the contract does not define,
+/// [`REVIEW_SOURCE_ERROR_FAILED`] when the response cannot be encoded, else the provider's
+/// failure.
 pub fn serve_review_source(
     provider: &dyn ReviewSourceProvider,
     operation: &str,
@@ -428,8 +430,9 @@ macro_rules! review_source_provider {
 ///
 /// # Errors
 /// [`ERROR_INVALID_REQUEST`] for a request that is not the operation's frame,
-/// [`ERROR_UNSUPPORTED_OPERATION`] for an operation the contract does not define, else the
-/// contributor's failure.
+/// [`ERROR_UNSUPPORTED_OPERATION`] for an operation the contract does not define,
+/// [`REVIEW_SOURCE_ERROR_FAILED`] when the response cannot be encoded, else the contributor's
+/// failure.
 pub fn serve_discovery(
     contributor: &dyn DiscoveryContributor,
     operation: &str,
@@ -454,8 +457,8 @@ pub type ServiceCall = Box<dyn Fn(&str, Vec<u8>) -> ProviderResult<Vec<u8>> + Se
 /// Answer `E` with `answer`: decode its checked request frame, encode the response's.
 ///
 /// # Errors
-/// [`ERROR_INVALID_REQUEST`] for a payload that is not `E`'s request frame, else `answer`'s
-/// failure.
+/// [`ERROR_INVALID_REQUEST`] for a payload that is not `E`'s request frame,
+/// [`REVIEW_SOURCE_ERROR_FAILED`] when the response cannot be encoded, else `answer`'s failure.
 pub fn serve<E: TypedServiceEndpoint>(
     payload: &[u8],
     answer: impl FnOnce(E::Request) -> ProviderResult<E::Response>,
@@ -497,7 +500,8 @@ pub fn request_frame<E: TypedServiceEndpoint>(request: &E::Request) -> ProviderR
 /// The response `E`'s checked response frame carries.
 ///
 /// # Errors
-/// [`REVIEW_SOURCE_ERROR_FAILED`] when `payload` is not `E`'s response frame.
+/// [`REVIEW_SOURCE_ERROR_FAILED`] when `payload` is not a checked response frame or what it
+/// carries cannot be decoded as `E`'s response.
 pub fn response_of<E: TypedServiceEndpoint>(payload: &[u8]) -> ProviderResult<E::Response> {
     bmux_plugin_sdk::service_contract::decode_response(payload)
         .and_then(bmux_plugin_sdk::decode_service_message)
