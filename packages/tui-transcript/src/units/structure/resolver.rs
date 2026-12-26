@@ -55,6 +55,9 @@ pub struct StructureConfig {
     /// Whether hidden reasoning renders nothing at all (an explicit user choice applied
     /// before the visibility floor); other hidden units leave a count marker.
     pub reasoning_suppressed: bool,
+    /// Child-session depth of the shown session, the `depth` fact of every unit (`0` for a
+    /// session without a parent).
+    pub depth: u16,
 }
 
 impl Default for StructureConfig {
@@ -65,6 +68,7 @@ impl Default for StructureConfig {
             target_fields: Arc::new(DeclaredTargetFields::new()),
             uses_last_in_turn: false,
             reasoning_suppressed: false,
+            depth: 0,
         }
     }
 }
@@ -77,6 +81,7 @@ impl std::fmt::Debug for StructureConfig {
             .field("target_fields", &self.target_fields.len())
             .field("uses_last_in_turn", &self.uses_last_in_turn)
             .field("reasoning_suppressed", &self.reasoning_suppressed)
+            .field("depth", &self.depth)
             .finish()
     }
 }
@@ -92,6 +97,7 @@ impl StructureConfig {
         self.target_fields.hash(&mut hasher);
         self.uses_last_in_turn.hash(&mut hasher);
         self.reasoning_suppressed.hash(&mut hasher);
+        self.depth.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -570,6 +576,7 @@ impl StructureResolver {
 
     fn entry(&self, item: &TranscriptViewItem, turn: u64) -> Entry {
         let mut facts = item_facts(item);
+        facts.depth = self.config.depth;
         facts.turn = self.turns.recency(item);
         facts.last_in_turn = self.turns.last_in_turn(item);
         if let Some(fields) = facts

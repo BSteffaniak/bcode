@@ -307,6 +307,29 @@ impl HeaderSegment {
     }
 }
 
+/// Suffix that makes a noun beside `count` plural (`plural` header and template field).
+#[must_use]
+pub const fn plural_suffix(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// Whether a header field names the thing a unit is about, so that `plural` can follow it.
+#[must_use]
+pub fn is_noun_field(field: &str) -> bool {
+    matches!(field, "tool" | "label")
+}
+
+/// Add the `plural` field to a field-list header.
+///
+/// The suffix joins the word before it (`tool`, `plural` reads `files`). `noun` says whether the
+/// field listed just before drew such a word ([`is_noun_field`]); without one, as after `count`,
+/// `status` or a `tool` that has no value, nothing is added.
+pub fn push_plural(segments: &mut [HeaderSegment], noun: bool, count: usize) {
+    if noun && let Some(segment) = segments.last_mut() {
+        segment.text.push_str(plural_suffix(count));
+    }
+}
+
 /// Compose a header row that fits `width` cells: optional segments drop lowest priority
 /// first, then truncatable segments shorten with an ellipsis (`ChromeLine`, cell widths).
 #[must_use]
@@ -335,8 +358,8 @@ pub fn header_row(line: Line) -> TextBlock {
 /// One header row from a header `template`.
 ///
 /// Literal text takes `literal`; each registered header field takes the text and style `field`
-/// returns for it. Unregistered names and fields without a value render empty, and control
-/// characters render as spaces, so the row is always one line.
+/// returns for it. Unregistered names and fields without a value render empty, as does a `plural`
+/// right after one of them, and control characters render as spaces, so the row is always one line.
 #[must_use]
 pub fn template_line(
     template: &str,
@@ -355,15 +378,20 @@ pub fn template_line(
             .collect()
     };
     let mut spans = Vec::new();
+    let mut empty_field = false;
     for token in bcode_presentation_policy::template_parts(template) {
         match token {
             bcode_presentation_policy::TemplateToken::Literal(text) => {
+                empty_field = false;
                 spans.push(span(single_line(text), literal));
             }
             bcode_presentation_policy::TemplateToken::Field(name) => {
-                if bcode_presentation_policy::models::HEADER_FIELDS.contains(&name)
-                    && let Some((text, style)) = field(name)
-                {
+                let value = (bcode_presentation_policy::models::HEADER_FIELDS.contains(&name)
+                    && !(name == "plural" && empty_field))
+                    .then(|| field(name))
+                    .flatten();
+                empty_field = value.is_none();
+                if let Some((text, style)) = value {
                     spans.push(span(single_line(&text), style));
                 }
             }

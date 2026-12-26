@@ -308,10 +308,27 @@ pub struct ManagedSessionSettings {
 /// Status indicator shown while the session runs in permission bypass.
 pub const PERMISSION_BYPASS_INDICATOR: &str = "DANGER: PERMISSION BYPASS ACTIVE";
 
+/// Pause before a failed lookup of a session's ancestors is tried again.
+const SESSION_DEPTH_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Failed lookups of one session's ancestors that are tried again.
+const SESSION_DEPTH_RETRIES: u8 = 3;
+
+/// The child-session depth of one session, and the state of its lookup.
+#[derive(Debug, Clone, Copy)]
+struct SessionDepth {
+    session_id: SessionId,
+    depth: u16,
+    retries_left: u8,
+    /// When a failed lookup may be tried again.
+    retry_at: Option<Instant>,
+}
+
 /// State owned by the terminal user interface.
 #[derive(Debug, Clone)]
 pub struct BmuxApp {
     child_request_fence: crate::child_request_fence::ChildRequestFence,
+    /// Child-session depth read for a session; absent until its ancestors were looked up.
+    session_depth: Option<SessionDepth>,
     child_watch: ChildWatchPresentation,
     monitor_refresh: MonitorRefresh,
     child_activity: Option<bcode_session_models::SessionActivityPage>,
@@ -534,6 +551,7 @@ impl BmuxApp {
     ) -> Self {
         Self {
             child_request_fence: crate::child_request_fence::ChildRequestFence::default(),
+            session_depth: None,
             child_watch: ChildWatchPresentation::default(),
             monitor_refresh: MonitorRefresh::default(),
             child_activity: None,
@@ -1508,6 +1526,70 @@ impl BmuxApp {
     #[must_use]
     pub(crate) const fn child_watch_navigation(&self) -> SessionId {
         self.child_watch.navigation
+    }
+
+    /// The shown session and its direct parent, when it is a child session.
+    fn child_session(&self) -> Option<(SessionId, SessionId)> {
+        let summary = self.session_view.snapshot().session_summary.as_ref()?;
+        Some((summary.id, summary.parent_id?))
+    }
+
+    /// Child-session depth of the shown session (`min_depth` in presentation rules): `0`
+    /// without a parent, and at least `1` for a child whose ancestors are not known yet.
+    #[must_use]
+    pub fn session_depth(&self) -> u16 {
+        self.child_session().map_or(0, |(id, _)| {
+            self.session_depth
+                .filter(|known| known.session_id == id)
+                .map_or(1, |known| known.depth.max(1))
+        })
+    }
+
+    /// The lookup of the shown child session's ancestors: once per session, and again some time
+    /// after a failure.
+    pub(crate) fn take_session_depth_request(
+        &mut self,
+        now: Instant,
+    ) -> Option<super::effects::TuiEffect> {
+        let (session_id, parent_id) = self.child_session()?;
+        match &mut self.session_depth {
+            Some(known) if known.session_id == session_id => {
+                known.retry_at.take_if(|at| *at <= now)?;
+            }
+            depth => {
+                *depth = Some(SessionDepth {
+                    session_id,
+                    depth: 1,
+                    retries_left: SESSION_DEPTH_RETRIES,
+                    retry_at: None,
+                });
+            }
+        }
+        Some(super::effects::TuiEffect::LoadSessionDepth {
+            session_id,
+            parent_id,
+        })
+    }
+
+    /// Accept the depth read for `session_id`; a result for another session is dropped.
+    pub(crate) fn apply_session_depth(&mut self, session_id: SessionId, depth: u16) {
+        if let Some(known) = &mut self.session_depth
+            && known.session_id == session_id
+        {
+            known.depth = depth;
+        }
+    }
+
+    /// Note that the depth of `session_id` could not be read, and allow a limited number of
+    /// further lookups.
+    pub(crate) fn session_depth_failed(&mut self, session_id: SessionId, now: Instant) {
+        if let Some(known) = &mut self.session_depth
+            && known.session_id == session_id
+            && known.retries_left > 0
+        {
+            known.retries_left -= 1;
+            known.retry_at = Some(now + SESSION_DEPTH_RETRY_DELAY);
+        }
     }
 
     /// Compact activity for observed children, never an inferred subtree total.

@@ -154,3 +154,80 @@ fn render_inputs_are_applied_once_and_follow_changes() {
         Some(&true)
     );
 }
+
+#[test]
+fn a_child_sessions_depth_reaches_the_structure_rules() {
+    let session = bcode_session_models::SessionId::new();
+    let parent = bcode_session_models::SessionId::new();
+    let mut app = BmuxApp::new_with_history(Some(session), &[], &[]);
+    let mut host = TranscriptV2Host::new();
+    let at = Instant::now();
+    let mut summary = crate::tests::session_summary(session);
+    app.apply_session_summary(&summary);
+    let _ = host.sync_render_inputs(&mut app, at);
+    assert_eq!(host.engine().structure().config().depth, 0);
+    assert!(
+        app.take_session_depth_request(at).is_none(),
+        "a root session"
+    );
+
+    summary.parent_id = Some(parent);
+    app.apply_session_summary(&summary);
+    assert!(host.sync_render_inputs(&mut app, at));
+    assert_eq!(
+        host.engine().structure().config().depth,
+        1,
+        "a child is at least one deep before its ancestors are known"
+    );
+    assert!(matches!(
+        app.take_session_depth_request(at),
+        Some(crate::effects::TuiEffect::LoadSessionDepth { session_id, parent_id })
+            if session_id == session && parent_id == parent
+    ));
+    assert!(app.take_session_depth_request(at).is_none(), "asked once");
+
+    app.apply_session_depth(parent, 7);
+    assert!(!host.sync_render_inputs(&mut app, at), "another session");
+    app.apply_session_depth(session, 2);
+    assert!(host.sync_render_inputs(&mut app, at));
+    assert_eq!(host.engine().structure().config().depth, 2);
+    drop(app);
+}
+
+#[test]
+fn a_failed_depth_lookup_is_retried_a_few_times() {
+    let session = bcode_session_models::SessionId::new();
+    let mut app = BmuxApp::new_with_history(Some(session), &[], &[]);
+    let mut summary = crate::tests::session_summary(session);
+    summary.parent_id = Some(bcode_session_models::SessionId::new());
+    app.apply_session_summary(&summary);
+    let mut now = Instant::now();
+    assert!(app.take_session_depth_request(now).is_some());
+
+    let mut retries = 0;
+    loop {
+        app.session_depth_failed(session, now);
+        assert!(app.take_session_depth_request(now).is_none(), "not at once");
+        now += std::time::Duration::from_secs(60);
+        if app.take_session_depth_request(now).is_none() {
+            break;
+        }
+        retries += 1;
+        assert!(retries < 10, "the retries end");
+    }
+    assert!(retries > 0);
+    assert_eq!(app.session_depth(), 1);
+
+    // A lookup that succeeds after a failure is final.
+    let mut app = BmuxApp::new_with_history(Some(session), &[], &[]);
+    app.apply_session_summary(&summary);
+    assert!(app.take_session_depth_request(now).is_some());
+    app.session_depth_failed(session, now);
+    now += std::time::Duration::from_secs(60);
+    assert!(app.take_session_depth_request(now).is_some());
+    app.apply_session_depth(session, 2);
+    now += std::time::Duration::from_secs(60);
+    assert!(app.take_session_depth_request(now).is_none());
+    assert_eq!(app.session_depth(), 2);
+    drop(app);
+}
