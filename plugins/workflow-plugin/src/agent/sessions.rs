@@ -207,7 +207,7 @@ pub trait AgentSessions: Send + Sync {
     async fn activity(&self, session: &str) -> Result<Activity, SessionError>;
 
     /// Cancel `turn` if it is still running, or whatever runs in `session` when the turn is
-    /// unknown. With `clear_queue`, the session's queued work is dropped too; a session the
+    /// unknown. Only then does `clear_queue` drop the session's queued work too; a session the
     /// step shares with someone else keeps theirs.
     ///
     /// # Errors
@@ -396,7 +396,8 @@ impl Drop for ReleaseGuard {
 /// [`AgentSessions`] over a session application.
 ///
 /// [`AgentSessions::turn_result`] reads at most the latest 1024 history events: a turn that
-/// finished before them reads as still running.
+/// finished before them reads as still running, and one that started before them lacks its
+/// earlier text.
 pub struct ApplicationSessions<A> {
     application: A,
     release: Option<Release>,
