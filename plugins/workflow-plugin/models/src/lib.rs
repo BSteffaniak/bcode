@@ -15,7 +15,8 @@
 //! Plugin services answer requests; they do not push. Live views are long polls with a cursor:
 //!
 //! * [`WatchRunRequest`] waits until a run has commits after `after_seq` and returns them
-//!   (bounded) with a fresh [`ui::RunSnapshot`];
+//!   (bounded) with a fresh [`ui::RunSnapshot`]. `head_seq` as the next cursor skips the
+//!   commits that `more_commits` reports; to read them, use the last returned commit's `seq`;
 //! * [`WatchRunsRequest`] and [`WatchCatalogRequest`] wait until the run list or catalog
 //!   revision differs from `after_revision` and return the new value.
 //!
@@ -92,12 +93,12 @@ pub const MAX_RUN_LIST: u32 = 500;
 pub mod error {
     /// The request payload did not decode.
     pub const INVALID_REQUEST: &str = "invalid_request";
-    /// The request was understood and refused: an invalid definition or input, an unknown
-    /// target, a plan edit touching started work.
+    /// The request was understood and refused: an invalid definition or input, a plan edit
+    /// touching started work.
     pub const REJECTED: &str = "rejected";
     /// The named run, task, definition, binding or file does not exist.
     pub const NOT_FOUND: &str = "not_found";
-    /// The operation needs the run's lease, which another daemon holds.
+    /// The operation needs the run's lease, which the answering daemon does not hold.
     pub const NOT_OWNER: &str = "not_owner";
     /// The engine is not running in this process (it is starting, stopped, disabled or failed
     /// to start).
