@@ -1,8 +1,8 @@
 //! Cloning one version of a repository, and checking what a directory holds.
 //!
 //! A clone is made in a directory of its own beside the destination, checked there, and only then
-//! renamed into place, so a destination never holds an unfinished clone. A destination that exists
-//! is only read: it is used again when it holds the requested remote and ref.
+//! renamed into place, so a destination never holds an unfinished clone. A destination that is not
+//! empty is only read: it is used again when it holds the requested remote and ref.
 
 use crate::GitError;
 use bcode_plugin_sdk::ServiceCancellation;
