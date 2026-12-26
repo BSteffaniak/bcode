@@ -35,7 +35,10 @@ pub const REVIEW_PATHS_FIND_MAX_LIMIT: u32 = 50;
 pub const REVIEW_DIAGNOSTIC_LISTING_TRUNCATED: &str = "listing_truncated";
 
 impl PathSelector {
-    /// Parse the selector syntax (see the module documentation).
+    /// Parse the selector syntax.
+    ///
+    /// It is `path`, `folder/`, `path:START-END`, `path:LINE`, or a glob: any text with `*`, `?` or
+    /// `[`, unless `\` escapes them.
     ///
     /// # Errors
     ///

@@ -882,7 +882,10 @@ pub enum ProvisionalOrigin {
 pub struct Citation {
     /// Id within the version (`c1`).
     pub id: String,
-    /// The source (layer) cited; `None` for repository context outside the sources.
+    /// The source (layer) cited, or read from for repository context
+    /// ([`CitationRelation::OutsideReview`]).
+    ///
+    /// `None` when no source could be resolved, and for repository context in older guides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
     /// Repository-relative path.
