@@ -608,7 +608,7 @@ fn bounded(text: &str, max: usize) -> String {
     text[..end].to_owned()
 }
 
-/// Estimated cost as `$0.0123` (US dollars) or `0.0123 EUR`, the largest total first.
+/// Estimated cost as `$0.0123` (US dollars) or `0.0123 EUR`, the largest total only.
 fn cost_label(totals: &std::collections::BTreeMap<String, u64>) -> Option<String> {
     let (currency, micros) = totals
         .iter()

@@ -239,7 +239,7 @@ pub struct PathPicker {
     rows: Vec<Row>,
     focus: usize,
     scroll: usize,
-    /// Row index of the last toggled row (start of a range selection).
+    /// Id of the last toggled row (start of a range selection).
     anchor: Option<String>,
     tree_state: RefCell<TreeViewState>,
     /// Rows of the tree as last laid out.

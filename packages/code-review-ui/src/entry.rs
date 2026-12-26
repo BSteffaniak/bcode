@@ -33,7 +33,7 @@ pub enum Entry {
     Home,
     /// A transient review of `sources`.
     Sources {
-        /// Review title; the first source's label when absent.
+        /// Review title; [`default_title`] when absent.
         #[serde(default)]
         title: Option<String>,
         /// Source kinds, in order.

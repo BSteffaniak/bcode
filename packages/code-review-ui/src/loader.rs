@@ -304,8 +304,8 @@ pub struct Opened {
     pub fingerprints: Vec<(String, ReviewPatchIdsResponse)>,
     /// The viewed state stored for an unsaved review's target, when asked for.
     pub stored_viewed: Option<ReviewWorkspace>,
-    /// Every source is listed; when `false`, some inputs are loading groups and a complete
-    /// [`Opened`] follows.
+    /// Every source is listed; when `false`, the others follow as [`Message::Arrived`] or
+    /// [`Message::SourceFailed`], and [`Message::Filled`] ends them.
     pub complete: bool,
     /// What each source cut to its file limit says (see
     /// [`bcode_code_review_models::listing_truncated_message`]).
@@ -1061,8 +1061,9 @@ pub async fn save_workspace(
     Ok(())
 }
 
-/// The record an unsaved review's viewed state is stored in: its viewed files and marks under
-/// its transient scope id, without presentation or review-pass state.
+/// The record an unsaved review's viewed state is stored in: its viewed files and marks and its
+/// dismissed notices under its transient scope id, without other presentation or review-pass
+/// state.
 #[must_use]
 pub fn transient_viewed_record(
     transient: &bcode_code_review_models::ReviewWorkspace,

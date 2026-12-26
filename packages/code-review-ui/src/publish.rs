@@ -3,8 +3,9 @@
 //!
 //! 1. **Checklist**: readiness (viewed files, unviewed and open threads with the first three
 //!    of each, resolved threads, drafts) and every thread with an include toggle (`space`).
-//! 2. **Publisher**: built-in publishers (`publishers-list`) and every external
-//!    `review-publisher/v1` publisher, with capability labels. A publisher of the
+//! 2. **Publisher**: review-source providers that take reviews of their own pull requests,
+//!    built-in publishers (`publishers-list`), and external `review-publisher/v1` publishers
+//!    for other providers, with capability labels. A publisher of the
 //!    review's pull-request provider is preselected, else `markdown_file`.
 //! 3. **Options**: the publisher's options schema as a form. When the publisher publishes the
 //!    review's pull requests, the target comes from the sources and is shown, not asked for.
@@ -81,7 +82,7 @@ pub struct Preset {
 }
 
 /// The publisher of `manifest`'s provider: its own reviews of its pull requests, with the
-/// verdicts it accepts (`preset` first).
+/// verdicts it accepts (`preset`, when accepted, is the default).
 #[must_use]
 pub fn provider_entry(
     manifest: &bcode_code_review_models::ReviewSourceProviderManifest,
@@ -1012,8 +1013,10 @@ pub struct HeldReplyDraft {
     pub comment_id: String,
 }
 
-/// Discover built-in and external publishers; external publishers that do not answer are
-/// left out.
+/// Discover provider, built-in, and external publishers.
+///
+/// External publishers that do not answer, or that publish to a provider taking reviews of its
+/// own pull requests, are left out.
 pub async fn discover(services: ReviewServices) -> Vec<PublisherEntry> {
     // A provider that reviews its own pull requests comes first; plugin publishers for the same
     // provider's pull requests are then left out (they publish the same reviews).

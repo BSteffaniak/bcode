@@ -61,7 +61,7 @@ pub struct RunOptions {
     pub path: PathBuf,
     /// Loaded configuration.
     pub config: LoadedConfig,
-    /// Host capabilities; `None` uses a [`StandaloneHost`] over the default Bcode daemon.
+    /// Host capabilities; `None` uses a [`StandaloneHost`] over `bcode`.
     pub host: Option<Arc<dyn ReviewHost>>,
     /// What the app opens first.
     pub entry: Entry,

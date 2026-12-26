@@ -1,6 +1,6 @@
 //! A pull request's card: the top of its page, before its files.
 //!
-//! The document's [`SourceIntroItem`], ending in the same torn break as between files. See
+//! The document's [`SourceIntroItem`], ending in the same break as between files. See
 //! `docs/review-forge-conversation.md` and `docs/review-file-separation.md`.
 //!
 //! * The title and author (unless a stack layer's banner already names it).

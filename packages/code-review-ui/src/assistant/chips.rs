@@ -3,8 +3,8 @@
 //!
 //! Chips are indivisible: each is placed whole, measured by its BMUX text width, left to right
 //! with one cell between, on at most [`MAX_ROWS`] rows. When they do not fit, the short labels
-//! (glyphs) are used, then chips are dropped from the lowest priority up; the model chip is
-//! dropped last, and alone it is cut to the width. Painting and pointer regions both come from
+//! (glyphs) are used, then chips are dropped from the lowest priority up; the last one left is
+//! cut to the width. Painting and pointer regions both come from
 //! the one [`ChipPlan`], so a chip's region is exactly the cells it painted.
 
 use super::profile::Category;

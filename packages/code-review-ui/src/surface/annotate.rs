@@ -146,7 +146,7 @@ impl ReviewSurface {
         }));
     }
 
-    /// Start the next queued annotation call and the next queued question.
+    /// Start the next queued annotation call and every queued question.
     pub(super) fn pump_notes(&mut self, host: &UiContext) {
         if let Some(mutation) = self.notes.start_next() {
             let scope = self.note_scope();

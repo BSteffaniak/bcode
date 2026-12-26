@@ -4,7 +4,7 @@
 //! * The first row names the comparison (`Changes since you last looked · 4m ago`) and the view
 //!   options on; a click opens the comparison menu.
 //! * With one pull request (or one layer at a time) the next row says what its comparison found,
-//!   plainly when nothing changed (`No changes since you last looked (4m ago) · only rebased`);
+//!   plainly when nothing changed (`No changes since you last looked (4m ago): only rebased`);
 //!   with every layer it sums the layers up.
 //! * Rows then say what the comparison hides (pull requests without real changes, files the same
 //!   as at the baseline) and how to show it again; a click on such a row does.
@@ -193,7 +193,7 @@ impl ReviewSurface {
         })
     }
 
-    /// What every source's comparison found, and the pull requests left out.
+    /// What every source's comparison found, summed up.
     fn sources_legend(&self) -> Vec<LegendRow> {
         let theme = &self.theme;
         let counts = self.compare_counts();

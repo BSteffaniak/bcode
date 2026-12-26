@@ -125,7 +125,7 @@ fn stored(setup: &Setup, guide_id: &str) -> (GuideStatus, GenerationState) {
     )
 }
 
-/// A new-side changed line the review shows, with its text.
+/// A new-side line the review shows: its path and number.
 fn cited_line(setup: &Setup) -> (String, u32) {
     let review = setup.app().review().expect("review");
     let doc = review.document().expect("document");

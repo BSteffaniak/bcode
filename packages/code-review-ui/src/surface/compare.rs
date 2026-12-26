@@ -641,8 +641,8 @@ impl ReviewSurface {
             .flatten()
     }
 
-    /// Whether the review compares its sources: it has pull requests, or other sources a
-    /// completed pass recorded.
+    /// Whether the review compares its sources: it has pull requests, or other sources showing
+    /// a diff between two commits.
     pub(super) fn compares_pulls(&self) -> bool {
         self.comparing.started
             && (!self.layer_sources().is_empty() || !self.plain_sources().is_empty())
@@ -2168,7 +2168,7 @@ impl ReviewSurface {
 /// What a comparison found across the review's layers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompareCounts {
-    /// Sources of the review that are compared (pull requests and others).
+    /// Sources of the review that can be compared (pull requests and others).
     pub layers: usize,
     /// Of those, sources that are not pull requests.
     pub others: usize,

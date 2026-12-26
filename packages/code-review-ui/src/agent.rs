@@ -187,7 +187,7 @@ pub struct AskContext {
     pub threads_on: String,
     /// File path, or the review-level marker.
     pub path: String,
-    /// Old and new line ranges.
+    /// Old-side range.
     pub old: Option<(u32, u32)>,
     /// New-side range.
     pub new: Option<(u32, u32)>,

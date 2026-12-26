@@ -680,7 +680,7 @@ impl ReviewSurface {
         }
     }
 
-    /// Next unviewed file, else the next open thread.
+    /// Next unviewed file, else the next unviewed thread or answer, else the next open thread.
     pub(super) fn attention_next(&mut self) {
         let Some(review) = self.review.as_mut() else {
             return;

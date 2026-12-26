@@ -22,7 +22,8 @@
 //!   Selecting a file in the tree moves the cursor to its header, and the tree selection follows
 //!   the cursor's file.
 //! * **Refresh.** `r` and terminal focus regain compare `sources-token`; a changed token
-//!   re-opens the review, keeping expansions, the cursor, the top item, and the tree state.
+//!   re-opens the review (one with pull requests or stacks always re-opens), keeping expansions,
+//!   the cursor, the top item, and the tree state.
 
 use super::agent::AgentStreams;
 use super::chrome::{self, HeaderModel, HeaderPart, HeaderPlan, Status, Toasts};
@@ -410,7 +411,8 @@ struct Review {
     dirty_files: BTreeSet<FileRef>,
     threads: RefCell<ThreadRows>,
     threads_state: RefCell<TreeViewState>,
-    /// Commit sides each source resolved to, recorded as the pass when the review closes.
+    /// Commit sides each source resolved to, recorded as the pass when the reviewer completes it
+    /// or publishes.
     revisions: BTreeMap<String, bcode_code_review_models::ReviewedRevision>,
 }
 

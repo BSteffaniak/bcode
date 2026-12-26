@@ -55,7 +55,7 @@ const DETAIL_DELTAS_BYTES: usize = 2_048;
 const DETAIL_LAYERS: usize = 32;
 /// Files changed since the baseline listed in the detail block.
 const DETAIL_CHANGED_FILES: usize = 40;
-/// Hidden files listed in the detail block.
+/// Hidden files the detail block says [`CURRENT_VIEW_TOOL`] names at most.
 const DETAIL_HIDDEN_FILES: usize = 20;
 
 /// What the user is looking at.

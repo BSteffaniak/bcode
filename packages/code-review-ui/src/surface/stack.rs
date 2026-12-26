@@ -4,23 +4,23 @@
 //!   whole-stack source. The view picks which one shows; the other is left out of the document as
 //!   an alternate ([`ReviewDocument::set_alternate_sources`]): hidden, and not counted in totals
 //!   or viewed progress.
-//! * The rail is a BMUX `tab_bar` row under the header, shown when the review has stack or
-//!   stack-layer sources: one tab per layer (`#101 Title`, its position in the stack, viewed
-//!   progress cells and `viewed/files`, and its draft threads), then one for the whole stack. The
-//!   tab the cursor is in is selected. Labels degrade as the row narrows: full, then compact
+//! * The rail is a BMUX `tab_bar` row under the header, shown when the review has a stack or a
+//!   series of selected commits: one tab per layer (`#101 Title`, its position in the stack,
+//!   viewed progress cells and `viewed/files`, and its draft threads), then one for the whole
+//!   stack. The tab the cursor is in is selected. Labels degrade as the row narrows: full, then compact
 //!   (`#101 2/5 ●1`), then the numbers only; tabs that still do not fit are cut by the bar.
 //! * `.`/`,` (and clicks) step to the next/previous layer. Leaving a layer remembers the cursor
 //!   in it; entering one returns to its remembered position (else its header). The positions
 //!   are kept in the workspace's `presentation.layer_positions`. Entering a layer from the
 //!   whole-stack view shows that layer alone; clicking the whole-stack tab shows the whole stack.
 //! * Views, cycled by `shift+o`: one layer at a time (the default: the document is focused on
-//!   the current layer with [`ReviewDocument::set_focus`], so the diff and the file panel hold
-//!   that pull request alone); every layer in one document, where each layer starts with a
-//!   banner, the file panel keeps only the current layer's group open, and a strip under the rail
-//!   names the layer the cursor is in; and the whole stack as one diff, labeled by layer. The
-//!   choice is kept in `presentation.stack_view`.
+//!   the current layer with [`ReviewDocument::set_hidden_groups`], so the diff and the file
+//!   panel hold that pull request alone); every layer in one document, where each layer starts
+//!   with a banner, the file panel keeps only the current layer's group open, and a strip under
+//!   the rail names the layer the cursor is in; and the whole stack as one diff, labeled by
+//!   layer. The choice is kept in `presentation.stack_view`.
 //!
-//! [`ReviewDocument::set_focus`]: bcode_code_review::document::ReviewDocument::set_focus
+//! [`ReviewDocument::set_hidden_groups`]: bcode_code_review::document::ReviewDocument::set_hidden_groups
 //! [`ReviewDocument::set_alternate_sources`]: bcode_code_review::document::ReviewDocument::set_alternate_sources
 
 use super::ReviewSurface;
@@ -48,7 +48,7 @@ const FOLD_ID: &str = "\u{1}hidden";
 /// One tab of the rail.
 #[derive(Debug, Clone)]
 pub struct RailEntry {
-    /// Workspace source id of the layer's group.
+    /// Selector of the tab's group (its workspace source id for a pull request).
     pub source_id: String,
     /// Where entering the layer lands without a remembered position.
     pub home: ItemKey,

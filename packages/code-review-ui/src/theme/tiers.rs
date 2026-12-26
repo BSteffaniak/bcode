@@ -45,7 +45,7 @@ const DIM_CONTRAST: f64 = 2.0;
 const ON_ACCENT_CONTRAST: f64 = 4.5;
 /// Least OKLCH hue difference between the accent and the second accent.
 const ALT_HUE_FROM_ACCENT: f64 = 40.0;
-/// Least OKLCH hue difference between the second accent and the success, error and info
+/// Least OKLCH hue difference between the second accent and the success, warning, error and info
 /// colors.
 const ALT_HUE_FROM_STATES: f64 = 20.0;
 /// Least OKLCH chroma for a color to have a hue at all.

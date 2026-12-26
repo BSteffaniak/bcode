@@ -3,7 +3,7 @@
 //! [`TestBackend`] owns [`ReviewServices`] over a private state directory, so stored-state
 //! operations (drafts, threads, AI exchanges, suggestions, workspaces) go to the real store the
 //! daemon plugin also serves. Its [`ScriptedHost`] records sessions instead of creating them
-//! and serves the optional fake provider and publisher plugins. Calls answer on the calling
+//! and serves the optional fake publisher plugin. Calls answer on the calling
 //! task, so scenarios observe completions in a fixed order.
 
 use std::sync::Arc;

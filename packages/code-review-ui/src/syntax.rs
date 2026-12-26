@@ -380,8 +380,9 @@ impl SyntaxStore {
     }
 }
 
-/// Highlight `text` with `highlighter` on the blocking pool, [`HIGHLIGHT_STEP_LINES`] lines per
-/// step.
+/// Highlight `text` with `highlighter`, [`HIGHLIGHT_STEP_LINES`] lines per step.
+///
+/// It blocks until done, so call it on the blocking pool.
 ///
 /// `publish` receives the lines highlighted after the first step when more remain (marked
 /// incomplete), then the whole result (marked complete). Stops without publishing the rest when

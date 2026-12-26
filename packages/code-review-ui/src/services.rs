@@ -6,8 +6,8 @@
 //!   shared [`ReviewData`];
 //! * stored review state (workspaces, drafts and threads, AI exchanges, suggestions, publish
 //!   records, imports) through a [`ReviewStore`];
-//! * review-source providers, publishers, and importers through the host's plugin services
-//!   ([`ReviewServices::transport`]).
+//! * review-source providers, publishers, and importers that plugins serve through the host's
+//!   plugin services ([`ReviewServices::transport`]); built-in ones run in this process.
 //!
 //! Every request type implements [`Operation`], so a call is `services.call(request).await` and
 //! the response type follows from the request. Calls run on the blocking pool (repository reads

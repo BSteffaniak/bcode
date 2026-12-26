@@ -60,7 +60,6 @@ fn surface(fixture: &GitFixture, target: ReviewTarget, config: ReviewViewConfig)
     .with_scroll_motion(std::time::Duration::ZERO)
 }
 
-/// Render and settle until the surface issues no more work and the screen stops changing.
 /// Thread settings that keep every card under its line, for tests about the cards themselves
 /// rather than the comment gutter.
 fn inline_cards() -> crate::config::conversation::ConversationConfig {
@@ -69,6 +68,7 @@ fn inline_cards() -> crate::config::conversation::ConversationConfig {
     config
 }
 
+/// Render and settle until the surface issues no more work and the screen stops changing.
 fn stable(scenario: &mut Scenario<ReviewSurface>) -> Screen {
     let mut previous = scenario.frame();
     for _ in 0..64 {

@@ -14,7 +14,7 @@
 //! │ This couples the parser to the storage layer …                              │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
 //! │ you · 1d ago                                                        • new   │
-//! ╰─ Reply · Resolve · Open ↗ ──────────────────────────────── outdated · L12 ─╯
+//! ╰─ Reply · Resolve · Open ↗ ─────────────────────────────────────────── L12 ─╯
 //! ```
 
 use super::{ActionCells, ItemAction, ItemRows, ThreadAction};
@@ -59,7 +59,7 @@ pub struct Card<'a> {
     pub sections: Vec<Section>,
     /// Buttons.
     pub buttons: Vec<(&'a str, ItemAction)>,
-    /// Right end of the footer (the line reference, outdated).
+    /// Right end of the footer (the line reference).
     pub footer: Vec<Span>,
     /// Frame style (by the thread's state).
     pub border: Style,

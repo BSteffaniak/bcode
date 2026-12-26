@@ -5,8 +5,8 @@
 //!   assistant starts one with `bcode.code-review.guide_fan_out`, which Bcode's permission rules
 //!   ask about unless allowed. The app plans the review, and above `confirm_above_tokens` asks
 //!   the reviewer to confirm the estimate (children × tokens × the model's price) first.
-//! * **Running.** The app starts the guide version (for a stack stepped through with at least
-//!   three layers, a stack guide and one layer guide per layer), records the areas in the
+//! * **Running.** The app starts the guide version (for a stack split by layer, a stack guide
+//!   and one layer guide per layer), records the areas in the
 //!   version's fan-out progress, and creates one child session of the assistant's conversation
 //!   per area with the conversation's model and effort, bound to the review with an `Area`
 //!   grant (`Generate` on its own layer guide), at most `max_parallel` at once; the rest wait.
@@ -1640,8 +1640,8 @@ impl ReviewSurface {
     // What shows
     // ----------------------------------------------------------------------------------------
 
-    /// The fan-out as the panel and the card show it: the one running, one waiting for
-    /// confirmation, or the guide's unfinished one to resume.
+    /// The fan-out as the panel and the card show it: one waiting for confirmation, the one
+    /// running, or the guide's last one, to resume when unfinished.
     pub(super) fn fan_out_view(&self) -> Option<FanOutView> {
         let fan = &self.guide.fan_out;
         let key = |action: &str| self.action_keys.get(action).cloned().unwrap_or_default();

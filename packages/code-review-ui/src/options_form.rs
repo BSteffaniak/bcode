@@ -105,7 +105,7 @@ pub struct OptionsForm {
 
 impl OptionsForm {
     /// The form for `schema` (`{"properties": {...}, "required": [...]}`); string and boolean
-    /// properties become fields, in the schema's order.
+    /// properties become fields, in the order of their keys.
     #[must_use]
     pub fn from_schema(schema: &serde_json::Value) -> Self {
         let required: Vec<&str> = schema

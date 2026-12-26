@@ -3,7 +3,7 @@
 //! * **Pull request cards**, in the document before each pull request's files (see
 //!   [`super::super::rows::card`]): the top of the pull request's page, its description, each
 //!   reviewer's verdict (and whether it still applies after later pushes), who is still asked,
-//!   failing checks, and the conversation, ending in a torn break before the files. Everything
+//!   failing checks, and the conversation, ending in a break before the files. Everything
 //!   in it is a button.
 //! * **The pull request bar**, under the rail: the current pull request's status line, with the
 //!   same buttons; clicking its status goes to the card.
@@ -1134,7 +1134,7 @@ impl ReviewSurface {
         Ok("posting the comment…")
     }
 
-    /// Go to the newest new thread of `key`, else open its overview.
+    /// Go to a new thread of `key`, else open its overview.
     fn show_new(&mut self, key: &PullKey) {
         let pull = key.id();
         let thread = self

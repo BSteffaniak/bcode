@@ -1,5 +1,6 @@
-//! A picker for the new-review wizard: a BMUX `picker_frame` with an optional query input over a
-//! BMUX `menu` of one-row items (or a BMUX `empty_state` when there is nothing to pick).
+//! A picker for the new-review wizard and the review's menus: a BMUX `picker_frame` with an
+//! optional query input over a BMUX `menu` of one-row items (or a BMUX `empty_state` when there
+//! is nothing to pick).
 //!
 //! The owner supplies the items (filtered locally or answered by a paged service search) and
 //! reacts to [`PickerOutcome`]s. The picker keeps the layout it was painted with; pointer events

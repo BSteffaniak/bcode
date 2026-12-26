@@ -3,8 +3,8 @@
 //! * [`ScriptedHost`] implements [`ReviewHost`] with captured effects: a clipboard, counted
 //!   redraw requests, spawned tasks that run only when the harness asks
 //!   ([`ScriptedHost::run_until_idle`]), recorded sessions and messages, followed sessions the
-//!   test feeds ([`ScriptedHost::session_view`]), and optional fake provider and publisher
-//!   plugins. It also carries the keymap (the review's declared defaults plus overrides) and
+//!   test feeds ([`ScriptedHost::session_view`]), and an optional fake publisher plugin. It
+//!   also carries the keymap (the review's declared defaults plus overrides) and
 //!   the diff layout preference a scenario's [`UiContext`] uses.
 //! * [`Scenario`] owns a screen, the host, and a tokio current-thread runtime. It routes input,
 //!   settles async work, and renders frames into a BMUX test buffer at an explicit terminal
@@ -600,7 +600,8 @@ impl ScriptedHost {
         self
     }
 
-    /// Serve `provider` as the only review-source provider plugin.
+    /// Keep `provider` for [`Self::provider`]; `TestBackend::with_provider` also registers it
+    /// with the services.
     ///
     /// # Panics
     ///
