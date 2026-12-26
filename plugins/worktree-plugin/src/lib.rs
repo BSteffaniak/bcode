@@ -195,8 +195,9 @@ fn worktree_command(id: &str, title: &str, description: &str) -> CommandContribu
 struct WorktreePreparationDescriptor {
     #[serde(default)]
     cwd: Option<PathBuf>,
-    #[serde(default)]
-    remove_path: Option<PathBuf>,
+    /// The `path` argument, resolved against `cwd`: the worktree to create or remove.
+    #[serde(default, alias = "remove_path")]
+    path: Option<PathBuf>,
 }
 
 fn worktree_workspace_root(
@@ -263,7 +264,7 @@ fn worktree_preparation_descriptor(
         ),
         None => workspace_root,
     };
-    let remove_path = arguments
+    let path = arguments
         .get("path")
         .and_then(serde_json::Value::as_str)
         .map(PathBuf::from)
@@ -272,14 +273,12 @@ fn worktree_preparation_descriptor(
                 Ok(path)
             } else {
                 cwd.as_ref()
-                    .ok_or_else(|| {
-                        "Worktree relative remove path requires a prepared cwd".to_owned()
-                    })
+                    .ok_or_else(|| "Worktree relative path requires a prepared cwd".to_owned())
                     .map(|cwd| cwd.join(path))
             }
         })
         .transpose()?;
-    Ok(WorktreePreparationDescriptor { cwd, remove_path })
+    Ok(WorktreePreparationDescriptor { cwd, path })
 }
 
 fn worktree_policy_operation(
@@ -292,7 +291,7 @@ fn worktree_policy_operation(
         "worktree.create" => bcode_plugin_sdk::ToolPolicyOperation::Mutating,
         "worktree.remove" => bcode_plugin_sdk::ToolPolicyOperation::Write {
             paths: descriptor
-                .remove_path
+                .path
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .into_iter()
@@ -473,6 +472,9 @@ fn invoke_create(
         return tool_error("worktree.create preparation descriptor is missing cwd".to_string());
     };
     request.cwd = Some(cwd.clone());
+    if descriptor.path.is_some() {
+        request.path.clone_from(&descriptor.path);
+    }
     let config_paths = bcode_config::default_config_paths_from(&cwd);
     let config = match bcode_config::load_config_from_paths(&config_paths) {
         Ok(config) => config,
@@ -501,10 +503,8 @@ fn invoke_remove(
     let Some(cwd) = descriptor.cwd.clone() else {
         return tool_error("worktree.remove preparation descriptor is missing cwd".to_string());
     };
-    let Some(path) = descriptor.remove_path.clone() else {
-        return tool_error(
-            "worktree.remove preparation descriptor is missing remove path".to_string(),
-        );
+    let Some(path) = descriptor.path.clone() else {
+        return tool_error("worktree.remove preparation descriptor is missing path".to_string());
     };
     request.cwd = Some(cwd.clone());
     request.path = path;
@@ -557,7 +557,7 @@ fn create_definition() -> ToolDefinition {
             "properties": {
                 "name": { "type": "string" },
                 "cwd": { "type": "string" },
-                "path": { "type": "string" },
+                "path": { "type": "string", "description": "Where to create the worktree, instead of the configured root. A relative path starts at cwd." },
                 "branch": { "type": "string" },
                 "new_branch": { "type": "string" },
                 "base_ref": { "type": "string", "enum": ["auto", "default_branch", "head"] },
@@ -579,7 +579,7 @@ fn remove_definition() -> ToolDefinition {
             "required": ["path"],
             "properties": {
                 "cwd": { "type": "string" },
-                "path": { "type": "string" },
+                "path": { "type": "string", "description": "The worktree to remove. A relative path starts at cwd." },
                 "force": { "type": "boolean" }
             }
         }),
@@ -718,7 +718,7 @@ mod tests {
                     .expect("Worktree descriptor");
             assert_eq!(descriptor.cwd, Some(PathBuf::from("/tmp/workspace")));
             if definition.name == "worktree.remove" {
-                assert_eq!(descriptor.remove_path, Some(PathBuf::from("/tmp/worktree")));
+                assert_eq!(descriptor.path, Some(PathBuf::from("/tmp/worktree")));
                 assert_eq!(
                     policy.operation,
                     bcode_plugin_sdk::ToolPolicyOperation::Write {
@@ -756,7 +756,7 @@ mod tests {
             Some(PathBuf::from("/tmp/workspace/nested/repository"))
         );
         assert_eq!(
-            descriptor.remove_path,
+            descriptor.path,
             Some(PathBuf::from(
                 "/tmp/workspace/nested/repository/../worktree"
             ))
@@ -811,7 +811,7 @@ mod tests {
         let workspaces = tempfile::tempdir().expect("worktree directory");
         let descriptor = WorktreePreparationDescriptor {
             cwd: Some(repo.path().to_path_buf()),
-            remove_path: None,
+            path: None,
         };
         for (index, arguments) in [
             serde_json::json!({
@@ -859,11 +859,46 @@ mod tests {
     }
 
     #[test]
+    fn worktree_create_and_remove_resolve_a_relative_path_alike() {
+        let repo = committed_repository();
+        let nested = repo.path().join("nested");
+        std::fs::create_dir(&nested).expect("nested directory");
+        let arguments = serde_json::json!({
+            "name": "relative", "path": "../made", "base_ref": "head", "no_setup": true,
+        });
+        let descriptor = |definition: ToolDefinition| {
+            worktree_preparation_descriptor(&bcode_tool::ToolPreparationRequest {
+                invocation: bcode_tool::ToolInvocationDescriptor {
+                    invocation_id: "call".to_owned(),
+                    tool_name: definition.name,
+                    arguments: arguments.clone(),
+                },
+                host_context: workspace_context(&nested),
+            })
+            .expect("preparation")
+        };
+
+        let created = invoke_create(
+            &create_invocation(arguments.clone()),
+            &descriptor(create_definition()),
+        );
+        assert!(!created.is_error, "{}", created.output);
+        assert!(repo.path().join("made/README.md").is_file());
+
+        let removed = invoke_remove(
+            &create_invocation(serde_json::json!({"path": "../made"})),
+            &descriptor(remove_definition()),
+        );
+        assert!(!removed.is_error, "{}", removed.output);
+        assert!(!repo.path().join("made").exists());
+    }
+
+    #[test]
     fn worktree_create_still_refuses_conflicting_or_missing_arguments() {
         let repo = committed_repository();
         let descriptor = WorktreePreparationDescriptor {
             cwd: Some(repo.path().to_path_buf()),
-            remove_path: None,
+            path: None,
         };
         let conflicting = invoke_create(
             &create_invocation(serde_json::json!({
@@ -899,7 +934,7 @@ mod tests {
         let descriptor = worktree_preparation_descriptor(&request).expect("preparation");
 
         assert_eq!(descriptor.cwd, Some(PathBuf::from("/tmp/workspace")));
-        assert_eq!(descriptor.remove_path, None);
+        assert_eq!(descriptor.path, None);
     }
 
     #[test]

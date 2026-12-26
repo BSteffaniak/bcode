@@ -2043,7 +2043,29 @@ fn resolve_path_from(
             }
         },
     );
-    path.canonicalize().unwrap_or(path)
+    canonical_as_far_as_it_exists(&path)
+}
+
+/// `path` with symbolic links, `.` and `..` resolved, also when its last components do not exist.
+///
+/// A worktree to create does not exist yet and one to remove may be gone, but the daemon compares
+/// both with the resolved paths that Git reports.
+fn canonical_as_far_as_it_exists(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let mut resolved = canonical_as_far_as_it_exists(parent);
+    match path.components().next_back() {
+        Some(std::path::Component::ParentDir) => {
+            resolved.pop();
+        }
+        Some(component) => resolved.push(component),
+        None => {}
+    }
+    resolved
 }
 
 // A remembered environment account is materialized into normalized authentication by
@@ -4317,7 +4339,7 @@ impl BcodeClient {
     }
 
     /// List Git worktrees for the repository at `request.cwd`, or at the caller's working
-    /// directory when unset.
+    /// directory when unset. A relative path is resolved against the caller's working directory.
     ///
     /// # Errors
     ///
@@ -4335,6 +4357,9 @@ impl BcodeClient {
 
     /// Start an idempotent daemon-owned worktree creation operation.
     ///
+    /// `request.cwd` defaults to the caller's working directory, against which a relative `cwd`
+    /// and a relative `path` are resolved.
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or rejects the operation.
@@ -4344,6 +4369,7 @@ impl BcodeClient {
         mut request: WorktreeCreateRequest,
     ) -> Result<WorktreeCreateOperationStatus, ClientError> {
         request.cwd = Some(resolve_caller_path(request.cwd));
+        request.path = request.path.map(|path| resolve_caller_path(Some(path)));
         match self
             .send_request(Request::WorktreeCreateStart {
                 operation_id,
@@ -4448,6 +4474,9 @@ impl BcodeClient {
 
     /// Remove a Git worktree.
     ///
+    /// `request.cwd` defaults to the caller's working directory, against which a relative `cwd`
+    /// and a relative `path` are resolved.
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon cannot be reached or rejects the request.
@@ -4456,6 +4485,7 @@ impl BcodeClient {
         mut request: WorktreeRemoveRequest,
     ) -> Result<WorktreeRemoveResponse, ClientError> {
         request.cwd = Some(resolve_caller_path(request.cwd));
+        request.path = resolve_caller_path(Some(request.path));
         match self.send_request(Request::RemoveWorktree(request)).await? {
             ResponsePayload::WorktreeRemoved(response) => Ok(response),
             _ => Err(ClientError::UnexpectedResponse),
@@ -10271,6 +10301,35 @@ mod client_timeout_tests {
             resolve_path_from(Some("/tmp/explicit".into()), caller_cwd),
             Path::new("/tmp/explicit")
         );
+    }
+
+    #[test]
+    fn caller_paths_that_do_not_exist_are_resolved_as_far_as_they_do() {
+        let root = tempfile::tempdir().expect("root");
+        let root = root.path().canonicalize().expect("canonical root");
+        let caller_cwd = root.join("caller");
+        std::fs::create_dir(&caller_cwd).expect("caller directory");
+
+        for (path, expected) in [
+            ("../gone", root.join("gone")),
+            ("./gone/nested", caller_cwd.join("gone/nested")),
+            ("gone/../other", caller_cwd.join("other")),
+            ("..", root.clone()),
+        ] {
+            assert_eq!(
+                resolve_path_from(Some(path.into()), &caller_cwd),
+                expected,
+                "{path}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&caller_cwd, root.join("link")).expect("link");
+            assert_eq!(
+                resolve_path_from(Some("../link/gone".into()), &caller_cwd),
+                caller_cwd.join("gone")
+            );
+        }
     }
 
     #[test]

@@ -1762,6 +1762,193 @@ fn worktree_commands_report_daemon_failure_without_json() {
     }
 }
 
+/// The daemon runs in a directory where the caller's relative paths name other places.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)] // One ordered journey; splitting it would start more daemons.
+fn worktree_commands_act_where_the_caller_is_not_where_the_daemon_runs() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let repo = root.join("work/repo");
+    let daemon_directory = root.join("daemon/home");
+    let bin = root.join("bin");
+    for directory in [&repo, &daemon_directory, &bin] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let git = |arguments: &[&str]| {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Bcode Test",
+                "-c",
+                "user.email=bcode@example.test",
+            ])
+            .args(arguments)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    };
+    git(&["init", "--quiet", "--initial-branch", "main"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "initial"]);
+
+    let plugins = "[plugins]\ndefault = \"none\"\n";
+    std::fs::write(daemon_directory.join("bcode.toml"), plugins).unwrap();
+    std::fs::write(
+        repo.join("bcode.toml"),
+        format!("{plugins}[worktree.setup]\ndirenv_allow = true\n"),
+    )
+    .unwrap();
+    // A stand-in for direnv records what it is asked to trust.
+    let trusted = root.join("trusted.log");
+    std::fs::write(
+        bin.join("direnv"),
+        format!("#!/bin/sh\necho \"$1 $2\" >> '{}'\n", trusted.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("direnv"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join(".envrc"), "above every worktree\n").unwrap();
+
+    let command = |directory: &std::path::Path| {
+        let mut command = isolated_cli(&root);
+        command.current_dir(directory).env(
+            "PATH",
+            format!("{}:/usr/local/bin:/usr/bin:/bin", bin.display()),
+        );
+        command
+    };
+    let log_path = root.join("daemon.log");
+    let mut daemon = ForegroundDaemon::new(
+        command(&daemon_directory)
+            .args(["server", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    daemon.wait_until_ready(&log_path, || {
+        run_cli_command(
+            command(&repo),
+            &["server", "startup-probe"],
+            Stdio::piped(),
+            Stdio::null(),
+        )
+    });
+    let run = |directory: &std::path::Path, arguments: &[&str]| {
+        let output = run_cli_command(command(directory), arguments, Stdio::piped(), Stdio::null());
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    // From the daemon's directory, `../feature` is this other worktree.
+    let other = root.join("daemon/feature");
+    git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "other",
+        other.to_str().unwrap(),
+    ]);
+    let feature = root.join("work/feature");
+    let created = run(
+        &repo,
+        &[
+            "worktree",
+            "create",
+            "feature",
+            "--path",
+            "../feature",
+            "--json",
+        ],
+    );
+    assert_eq!(created["path"], serde_json::json!(feature));
+    assert!(feature.join(".git").is_file());
+
+    let listed = run(
+        &root.join("work"),
+        &["worktree", "list", "--cwd", "repo", "--json"],
+    );
+    assert_eq!(listed["worktrees"].as_array().unwrap().len(), 3, "{listed}");
+
+    let removed = run(
+        &repo,
+        &["worktree", "remove", "../feature", "--yes", "--json"],
+    );
+    assert_eq!(removed["path"], serde_json::json!(feature));
+    assert!(!feature.exists());
+    assert!(other.join(".git").is_file(), "the other worktree stays");
+
+    // So does the registration of a worktree whose directory is already gone.
+    let gone = root.join("work/gone");
+    run(
+        &repo,
+        &["worktree", "create", "gone", "--path", "../gone", "--json"],
+    );
+    assert!(repo.join(".git/worktrees/gone").exists());
+    std::fs::remove_dir_all(&gone).unwrap();
+    let removed = run(&repo, &["worktree", "remove", "../gone", "--yes", "--json"]);
+    assert_eq!(removed["path"], serde_json::json!(gone));
+    assert!(!repo.join(".git/worktrees/gone").exists());
+
+    // Names without Latin letters get their own directory, and their session starts there.
+    let mut paths = std::collections::BTreeSet::new();
+    for name in ["修正", "設定", "---"] {
+        let created = run(
+            &repo,
+            &["worktree", "create", "--new-session", "--json", "--", name],
+        );
+        let path = std::path::PathBuf::from(created["path"].as_str().unwrap());
+        assert_eq!(path.parent(), Some(repo.join(".bcode/worktrees").as_path()));
+        assert_eq!(created["session"]["working_directory"], created["path"]);
+        assert!(paths.insert(path), "{name}: {created}");
+    }
+    assert!(
+        !trusted.exists(),
+        "no .envrc above a worktree is trusted: {}",
+        std::fs::read_to_string(&trusted).unwrap_or_default()
+    );
+
+    // Setup shares the main worktree's ignored .envrc through a link.
+    let envrc = repo.join(".envrc");
+    let setup = repo.join("worktree.config.toml");
+    std::fs::write(&envrc, "the repository's own\n").unwrap();
+    std::fs::write(&setup, "symlinks = [\".envrc\"]\n").unwrap();
+    let linked = run(&repo, &["worktree", "create", "linked", "--json"]);
+    let linked_envrc = std::path::Path::new(linked["path"].as_str().unwrap()).join(".envrc");
+    assert_eq!(std::fs::read_link(&linked_envrc).unwrap(), envrc);
+    std::fs::remove_file(&setup).unwrap();
+
+    git(&["add", ".envrc"]);
+    git(&["commit", "--quiet", "-m", "environment"]);
+    let own = run(&repo, &["worktree", "create", "with environment", "--json"]);
+    let allowed = format!(
+        "allow {}\nallow {}/.envrc\n",
+        linked_envrc.display(),
+        own["path"].as_str().unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&trusted).unwrap(), allowed);
+    assert_eq!(own.get("warnings"), None);
+
+    // A committed link to another file is not trusted, and the user is told.
+    std::fs::remove_file(&envrc).unwrap();
+    std::os::unix::fs::symlink(root.join(".envrc"), &envrc).unwrap();
+    git(&["add", ".envrc"]);
+    git(&["commit", "--quiet", "-m", "link"]);
+    let elsewhere = run(&repo, &["worktree", "create", "elsewhere", "--json"]);
+    assert_eq!(std::fs::read_to_string(&trusted).unwrap(), allowed);
+    let warning = elsewhere["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("direnv allow"), "{warning}");
+    drop(daemon);
+}
+
 #[test]
 fn worktree_removal_requires_confirmation_before_daemon_access() {
     let fixture = tempfile::tempdir().expect("worktree fixture");
