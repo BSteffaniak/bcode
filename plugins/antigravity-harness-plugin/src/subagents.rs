@@ -29,7 +29,7 @@ const SLICE: Duration = Duration::from_millis(100);
 const DISCOVERY_GRACE: Duration = Duration::from_secs(10);
 /// Consecutive failed polls before reporting the API unavailable.
 const FAILURES_BEFORE_UNAVAILABLE: u32 = 3;
-/// Per-call loopback timeout.
+/// Loopback timeout for connecting and for each read and write, not for a whole call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Queued answers retained before new ones are refused.
 const MAX_QUEUED_ANSWERS: usize = 64;
@@ -48,7 +48,7 @@ pub struct SubagentView {
 /// What the session reads from the bridge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BridgeUpdate {
-    /// Snapshot version; unchanged versions carry no new information.
+    /// Version of `subagents` only; the other fields can change without it.
     pub version: u64,
     /// Latest descendant subagents.
     pub subagents: Vec<SubagentView>,

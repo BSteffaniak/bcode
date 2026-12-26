@@ -114,7 +114,7 @@ impl Owner {
 #[derive(Default)]
 pub(crate) struct PluginState {
     owners: BTreeMap<String, Owner>,
-    /// Client-terminal `agy acp --login` flows prepared through terminal-auth; never replayed.
+    /// Client-terminal `agy acp --login` flows begun by `AuthBegin`; never replayed.
     terminal_flows: BTreeMap<String, HarnessInstance>,
     /// Short-TTL cache for verified native versions, keyed by `(executable, config_namespace)`.
     cached_inspect: BTreeMap<(String, String), (Instant, String)>,

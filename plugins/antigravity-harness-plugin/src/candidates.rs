@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 const MAX_PATH_BYTES: usize = 16 * 1024;
-/// Per-candidate bound for the version probe and readiness inspection.
+/// Bound on the version probe and on each request of the readiness inspection.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct SearchEnvironment {

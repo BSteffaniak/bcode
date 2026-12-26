@@ -93,7 +93,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Client for `port` on 127.0.0.1 with a per-call `timeout`.
+    /// Client for `port` on 127.0.0.1; `timeout` bounds connecting and each read and write.
     #[must_use]
     pub const fn new(port: u16, timeout: Duration) -> Self {
         Self { port, timeout }

@@ -26,8 +26,10 @@ pub struct InstanceConfig {
     pub executable: String,
     /// Absolute native Gemini directory (`--gemini-dir`, configuration and credential namespace).
     pub gemini_dir: String,
-    /// Version reported by `agy --version` when the instance was prepared. Opening a session does
-    /// not check it.
+    /// Version reported by `agy --version` when the instance was prepared.
+    ///
+    /// Opening a new session does not check it, but the recovery preflight refuses to resume a
+    /// session bound to another version, and the client refuses a login if `agy` reports another.
     pub exact_version: String,
 }
 
