@@ -80,7 +80,9 @@ exchange, small and large reads, a failed command, a running command, and a
 pending permission) rendered through the same structural pipeline, including
 your `[[presentation.rules]]` and the visibility floor. Palette rows mark the
 current selection and tag user, project, and explicit themes with their
-origin; **Theme default** in the profile column clears the profile overlay.
+origin; **Theme default** in the profile column removes the profile overlay.
+Saved, it also replaces a configured `[tui.theme] profile` (`/profile reset`
+forgets the saved choice, so the configured profile applies again).
 Clicking a row selects it and focuses its column, and the mouse wheel moves
 the selection of the column under the pointer; releasing the mouse never
 applies. When candidate themes were skipped, the bottom row names the first
