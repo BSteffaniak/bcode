@@ -57,7 +57,9 @@ impl BuildInfo {
     /// # Errors
     ///
     /// Returns an error when the version, Git commit, or digest is empty, too
-    /// long, or contains characters outside its normalized representation.
+    /// long, or contains characters outside its normalized representation. The
+    /// version allows up to 64 ASCII alphanumerics, `.`, `-` or `+`; the commit
+    /// up to 40 hexadecimal digits; the digest up to [`SHORT_DIGEST_LEN`].
     pub fn new(
         version: impl Into<String>,
         mode: BuildMode,
@@ -119,8 +121,10 @@ impl BuildInfo {
     ///
     /// # Errors
     ///
-    /// Returns an error when a fact is empty, too long, or contains unsafe
-    /// control characters, or when the release timestamp/channel is invalid.
+    /// Returns an error when a fact or the release channel is empty, too long, or
+    /// contains control characters, or when the timestamp is zero or past the
+    /// year 9999. The limits in bytes are 128 for the target and each feature,
+    /// 64 for the profile and release channel, and 512 for the compiler.
     pub fn with_diagnostics(
         mut self,
         target: impl Into<String>,
