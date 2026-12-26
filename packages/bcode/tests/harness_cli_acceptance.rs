@@ -1474,6 +1474,114 @@ fn registered_installation_is_released_on_stop_and_resumed_after_restart() {
     cli.stop();
 }
 
+#[cfg(feature = "static-bundled-harness-plugin")]
+impl Cli {
+    /// Start a session of the only harness, as somebody would who knows just the tool's name.
+    fn start_unattended(&self, message: &str) -> String {
+        let directory = self.root.path().to_str().unwrap();
+        let started = self.run(
+            &self.config,
+            &[
+                "session",
+                "start",
+                "--harness=claude-code",
+                "--model=Claude Fixture",
+                "--name=Unattended",
+                "--cwd",
+                directory,
+                "--json",
+                message,
+            ],
+        );
+        assert!(started.ok, "{} {}", started.output, self.daemon_warnings());
+        started.value["session_id"].as_str().unwrap().to_owned()
+    }
+
+    /// Wait until the session does `wanted`, as `bcode session activity` tells it.
+    fn await_activity(&self, session: &str, wanted: impl Fn(&[&str]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let activity = self.run(&self.config, &["session", "activity", session, "--json"]);
+            let states = activity.value["own"]["states"].as_array().cloned();
+            let states = states.unwrap_or_default();
+            let states: Vec<_> = states.iter().filter_map(Value::as_str).collect();
+            if wanted(&states) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{}", activity.output);
+        }
+    }
+
+    fn await_effect(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.native.join(format!("{name}.effect")).exists() {
+            assert!(Instant::now() < deadline, "{name} never happened");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn at_rest(states: &[&str]) -> bool {
+    !states.is_empty()
+        && !states.iter().any(|state| {
+            state.ends_with("_wait") || ["running", "queued", "unknown"].contains(state)
+        })
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_harness_works_on_messages_without_a_terminal_also_after_its_daemon_ended() {
+    let cli = Cli::registered("multi_turn");
+    let session = cli.start_unattended("turn-1");
+    cli.await_effect("turn-1");
+    cli.await_activity(&session, at_rest);
+    let send = |message: &str| {
+        let sent = cli.run(&cli.config, &["send", &session, message, "--json"]);
+        assert!(sent.ok, "{} {}", sent.output, cli.daemon_warnings());
+        cli.await_effect(message);
+        cli.await_activity(&session, at_rest);
+    };
+    send("turn-2");
+    cli.stop();
+    cli.await_daemon_exit();
+    // What moves to another computer: the sessions, and which daemons ran them.
+    let state = cli.root.path().join("state");
+    let moved = cli.root.path().join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    for kept in ["sessions", "daemon-execution-lifetimes", "plugins"] {
+        std::fs::rename(state.join(kept), moved.join(kept)).unwrap();
+    }
+    std::fs::remove_dir_all(&state).unwrap();
+    std::fs::rename(&moved, &state).unwrap();
+    // On its own, because a daemon can take most of a command's time here to start.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let started = cli.run(&cli.config, &["server", "start"]);
+        if started.ok {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", started.output);
+    }
+    send("turn-3");
+    let refused = cli.run(&cli.config, &["send", &session, "turn-4", "--steering"]);
+    assert!(!refused.ok && refused.output.contains("--steering"));
+    cli.stop();
+}
+
+#[test]
+#[cfg(feature = "static-bundled-harness-plugin")]
+fn a_question_waits_in_an_unattended_session_until_somebody_cancels() {
+    let cli = Cli::registered("question");
+    let session = cli.start_unattended("fixture-only");
+    cli.await_activity(&session, |states| states.contains(&"input_wait"));
+    let cancelled = cli.run(&cli.config, &["cancel", &session]);
+    assert!(cancelled.ok, "{}", cancelled.output);
+    cli.await_effect("interrupt");
+    cli.await_activity(&session, at_rest);
+    cli.stop();
+}
+
 #[test]
 fn mid_session_model_and_permission_mode_changes_are_acknowledged() {
     let cli = Cli::new("multi_turn");

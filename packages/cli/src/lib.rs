@@ -3663,6 +3663,17 @@ enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Start a session with its first message, without a terminal, and print its ID.
+    ///
+    /// Returns once the agent has the message. The agent goes on working. Look at it with
+    /// `bcode tui ID`, send it more with `bcode send ID`, and see whether it works or waits
+    /// for an answer with `bcode session activity ID`.
+    Start(unattended::StartOptions),
+    /// Give a harness agent the message on standard input and stay attached while it works.
+    #[command(hide = true)]
+    Attend {
+        session_id: SessionId,
+    },
     Create {
         name: Option<String>,
         /// Create the session in this working directory instead of the current directory.
@@ -6381,6 +6392,8 @@ fn dispatch_non_ranking_session_command(
             Box::pin(describe_skill(skill_id, json)).await?;
             Ok(())
         }),
+        SessionCommand::Start(options) => Box::pin(unattended::start(options)),
+        SessionCommand::Attend { session_id } => Box::pin(unattended::attend(session_id)),
         SessionCommand::Create {
             name,
             cwd,
@@ -9925,6 +9938,7 @@ mod external_execution;
 mod harness;
 mod headless;
 mod startup;
+mod unattended;
 
 fn auth_providers() -> Result<(), CliError> {
     let mut host = load_cli_plugin_host()?;
@@ -18875,6 +18889,16 @@ async fn cancel_session_turn(
     turn_id: Option<String>,
     json: bool,
 ) -> Result<(), CliError> {
+    if unattended::is_harness_session(session_id).await? {
+        if turn_id.is_some() {
+            return Err(CliError::InvalidArguments(
+                "a harness has no Bcode turns to name; cancel what its agent does now without a turn"
+                    .to_owned(),
+            ));
+        }
+        let cancelled = Box::pin(unattended::cancel(session_id, clear_queue)).await?;
+        return print_cancellation_result("turn", cancelled, json);
+    }
     let client = BcodeClient::default_endpoint();
     let cancelled = if let Some(turn_id) = turn_id {
         client
@@ -19341,6 +19365,31 @@ struct TurnObservationOptions {
     cancellation_grace: Option<std::time::Duration>,
 }
 
+impl SendOptions {
+    /// The message, if a harness can take it with these options.
+    fn harness_message(self) -> Result<String, CliError> {
+        let unsupported = [
+            (
+                self.placement == Some(bcode_session_models::SubmissionPlacement::Steer),
+                "--steering",
+            ),
+            (self.idempotency_key.is_some(), "--idempotency-key"),
+            (self.background, "--background"),
+            (self.observation.is_some(), "--wait"),
+            (
+                self.launch_options != bcode_tui::TuiLaunchOptions::default(),
+                "an execution mode",
+            ),
+        ];
+        if let Some((_, option)) = unsupported.iter().find(|(given, _)| *given) {
+            return Err(CliError::InvalidArguments(format!(
+                "a message to a harness session cannot have {option}"
+            )));
+        }
+        self.input.read()
+    }
+}
+
 impl PromptInput {
     fn read(self) -> Result<String, CliError> {
         let supplied = usize::from(self.message.is_some())
@@ -19498,6 +19547,11 @@ fn write_follow_up_disposition(
 }
 
 async fn send_message(session_id: SessionId, options: SendOptions) -> Result<(), CliError> {
+    if unattended::is_harness_session(session_id).await? {
+        let json = options.json;
+        let text = options.harness_message()?;
+        return Box::pin(unattended::send(session_id, &text, json)).await;
+    }
     send_message_with_client(&BcodeClient::default_endpoint(), session_id, options).await
 }
 

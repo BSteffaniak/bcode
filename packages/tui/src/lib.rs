@@ -39,7 +39,7 @@ pub mod model_switcher;
 mod model_switcher_host;
 mod native_setup;
 pub use execution_flow::{ExecutionPickerRequest, run_native_setup_in_shell};
-pub use native_setup::NativeSetupOutcome;
+pub use native_setup::{NativeSetupOutcome, harness_instance};
 pub(crate) mod exit_state;
 pub(crate) mod filtered_list;
 pub(crate) mod foreground;

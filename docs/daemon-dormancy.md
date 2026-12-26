@@ -58,6 +58,11 @@ counting it would keep a daemon alive forever for a context that never returns. 
 for the next daemon, and the idle watcher's log lines report how many sessions hold it
 (`blocked_pending_input`).
 
+An agent of a harness that was started without a terminal has a client all the same: a small `bcode`
+process that stays attached until it is done (see
+[agents without a terminal](managed-external-sessions.md#agents-without-a-terminal)). It does not
+keep the daemon alive, and does not start one that ended.
+
 Connected clients are not work. A connection says that a client might want something, not that
 the daemon is doing anything. The same holds for what a connection subscribes to: catalog and
 session watches, multiplexed window, activity and glance subscriptions, and plugin notification

@@ -184,6 +184,17 @@ bcode send "$session_id" --file prompt.md --json
 printf '%s' 'Inspect current status' | bcode send "$session_id" --stdin --json
 ```
 
+Start a session and submit its first message in one step, with Bcode's own agent or with the agent
+of a harness:
+
+```sh
+session_id="$(bcode session start 'Implement the requested change' --model model-id)"
+bcode session start --stdin --harness claude-code --model opus --cwd ./workspace --json <task.md
+```
+
+See [agents without a terminal](managed-external-sessions.md#agents-without-a-terminal) for what
+`start`, `send` and `cancel` do with a harness.
+
 Queue an explicit follow-up instead of requesting ordinary durable admission:
 
 ```sh

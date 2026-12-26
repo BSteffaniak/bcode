@@ -3364,7 +3364,7 @@ fn config_home_for_daemon(config_dir: &Path) -> PathBuf {
 fn daemon_command(exe: &Path, resources: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(exe);
     command.env(BCODE_ARTIFACT_RESOURCES_ENV, resources);
-    detach_daemon_process(&mut command);
+    detach_process(&mut command);
     configure_daemon_config(
         &mut command,
         bcode_config::process_exclusive_config_path().as_deref(),
@@ -3607,7 +3607,7 @@ fn open_startup_log(path: &Path) -> std::io::Result<fs::File> {
 }
 
 /// Detach the child from the launching terminal, not merely its stdio handles.
-fn detach_daemon_process(command: &mut tokio::process::Command) {
+pub fn detach_process(command: &mut tokio::process::Command) {
     #[cfg(unix)]
     // SAFETY: setsid is async-signal-safe and touches no Rust state in the
     // post-fork child. The child starts a new session before exec, so terminal
@@ -3631,7 +3631,7 @@ fn detach_daemon_process(command: &mut tokio::process::Command) {
 async fn daemon_child_has_a_new_session_and_process_group() {
     let mut command = tokio::process::Command::new("sleep");
     command.arg("10").kill_on_drop(true);
-    detach_daemon_process(&mut command);
+    detach_process(&mut command);
     let mut child = command.spawn().expect("spawn detached child");
     let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits");
     // SAFETY: read-only process identity queries for the child we just spawned.
@@ -5389,7 +5389,7 @@ mod startup_lock_tests {
                 .unwrap();
         super::write_startup_owner(&owner.file, &pending).unwrap();
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        super::detach_daemon_process(&mut command);
+        super::detach_process(&mut command);
         let mut child = command
             .args([
                 "startup_lock_tests::startup_descriptor_handoff_child",

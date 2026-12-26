@@ -142,6 +142,37 @@ identities a bounded number of times; an uncertain outcome is never re-sent. A c
 held input and withdraw one before it is sent; withdrawal and release are serialized, so an
 input is either withdrawn or sent, never both. A definite refusal never blocks later input.
 
+## Agents without a terminal
+
+`bcode session start` starts a session with its first message and returns once the agent has it.
+It prints the session's ID.
+
+```sh
+bcode session start --harness claude-code --model opus --cwd ~/web 'Fix the failing test'
+bcode send ID 'Also update the docs'   # another message, queued while the agent is busy
+bcode session activity ID              # running, permission_wait, input_wait, idle, ...
+bcode cancel ID                        # end what it does now
+bcode tui ID                           # look at it, answer it, go on by hand
+```
+
+* **Which agent.** `--harness` names an instance that is set up in Bcode, or a tool: `claude-code`
+  is the only instance of `bcode.claude-code`. A tool that is installed and signed in but not set up
+  in Bcode is set up by this, as first-run setup would. Without `--harness`, Bcode's own agent
+  works, with `--provider` and `--model` or its usual model.
+* **Which model.** One that the harness lists, by its ID or shown name. An unknown one starts
+  nothing, and the error lists what there is.
+* **It keeps going.** The daemon delivers permission decisions and queued input to a native agent
+  only while a client is attached (see [dormancy](daemon-dormancy.md)). A small process of `bcode`
+  is that client. It outlives the shell and an SSH connection, and ends when the agent has nothing
+  left to do. A question or a permission that needs somebody waits in the session meanwhile.
+* **Permissions are the usual ones.** Nothing is approved that would not be in a terminal. What the
+  agent of the session (`build`, unless changed) may do without asking is set in
+  [`[agent.ID.permission]`](permissions.md#config-shape), and applies to native agents as described
+  below. Everything else waits for an answer.
+* **`send` resumes.** A session whose native agent was let go, or whose daemon ended, is resumed
+  first. `--steering`, `--wait`, `--background` and `--idempotency-key` are for Bcode's own agent
+  and refused here.
+
 ## Agents in native conversations
 
 A native conversation uses the same Bcode agents as any conversation:

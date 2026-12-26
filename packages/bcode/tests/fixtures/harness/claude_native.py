@@ -259,9 +259,10 @@ def main():
     else:
         raise ValueError()
     mark(root, "stream-started")
-    # The library supplies a retained native UUID on new and resume paths.
-    session = next(arg.split("=", 1)[1] for arg in sys.argv
-                   if arg.startswith(("--session-id=", "--resume=")))
+    # The library supplies a retained native UUID on new and resume paths, and none when it only
+    # asks for the models.
+    session = next((arg.split("=", 1)[1] for arg in sys.argv
+                    if arg.startswith(("--session-id=", "--resume="))), None)
     frame = receive()
     if frame.get("request", {}).get("subtype") != "initialize":
         raise ValueError()

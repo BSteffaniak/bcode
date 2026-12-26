@@ -425,6 +425,139 @@ async fn native_catalog_config(
     Ok((config, None))
 }
 
+/// Whether `name` means the harness of `plugin_id`: its whole identity, or the readable end of it
+/// (`claude-code` for `bcode.claude-code`).
+fn names_harness(name: &str, plugin_id: &str) -> bool {
+    name == plugin_id || plugin_id.rsplit(['.', '/', ':']).next() == Some(name)
+}
+
+/// The one of `found` that somebody means with `name`, or nothing when there is none.
+fn only<T>(
+    name: &str,
+    mut found: Vec<T>,
+    label: impl Fn(&T) -> String,
+) -> Result<Option<T>, CliError> {
+    if found.len() > 1 {
+        let names = found.iter().map(label).collect::<Vec<_>>().join(", ");
+        return Err(CliError::Io(std::io::Error::other(format!(
+            "\"{name}\" is more than one harness here: {names}. Name one that is set up in Bcode"
+        ))));
+    }
+    Ok(found.pop())
+}
+
+/// The harness that somebody named.
+///
+/// That is the instance set up in Bcode under that name, or the only one of that tool. A tool that
+/// is installed on this computer and not set up in Bcode yet is set up now, as the terminal's setup
+/// does it, because its name says that it is wanted.
+///
+/// # Errors
+///
+/// Returns an error when there is no such harness, when several could be meant, or when the one
+/// that is installed cannot be used.
+pub async fn harness_instance(
+    name: &str,
+) -> Result<bcode_harness_models::HarnessInstance, CliError> {
+    let mut instances = crate::execution_flow::configured_instances().await?;
+    if let Some(instance) = instances.remove(name) {
+        return Ok(instance);
+    }
+    let of_the_tool = instances
+        .into_values()
+        .filter(|instance| names_harness(name, &instance.plugin_id))
+        .collect();
+    if let Some(instance) = only(name, of_the_tool, |instance| instance.instance_id.clone())? {
+        return Ok(instance);
+    }
+    let (found, _) = candidates().await?;
+    let known = found
+        .iter()
+        .map(|candidate| candidate.plugin_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut installed = found
+        .into_iter()
+        .filter(|candidate| names_harness(name, &candidate.plugin_id))
+        .collect::<Vec<_>>();
+    // Of several installations of one tool, the first is the one that a shell runs.
+    installed.dedup_by(|later, first| later.plugin_id == first.plugin_id);
+    let Some(candidate) = only(name, installed, |candidate| candidate.plugin_id.clone())? else {
+        let known = known.into_iter().collect::<Vec<_>>().join(", ");
+        let known = if known.is_empty() {
+            "none".to_owned()
+        } else {
+            known
+        };
+        return Err(CliError::Io(std::io::Error::other(format!(
+            "there is no harness \"{name}\" on this computer (installed: {known})"
+        ))));
+    };
+    let unusable = match candidate.readiness {
+        HarnessCandidateReadiness::LoginRequired => Some("is not signed in. Sign in to it first"),
+        HarnessCandidateReadiness::Unsupported => {
+            Some("has a version that Bcode does not work with")
+        }
+        HarnessCandidateReadiness::ExistingNativeLogin | HarnessCandidateReadiness::Unknown => None,
+    };
+    if let Some(reason) = unusable {
+        return Err(CliError::Io(std::io::Error::other(format!(
+            "the harness \"{name}\" {reason}"
+        ))));
+    }
+    register(candidate).await
+}
+
+/// Set an installation up in Bcode without asking anybody.
+async fn register(
+    candidate: HarnessInstallationCandidate,
+) -> Result<bcode_harness_models::HarnessInstance, CliError> {
+    let client = bcode_client::ManagedSessionClient::default_endpoint();
+    let snapshot = client.native_registration_snapshot().await?;
+    let (config, existing) = native_catalog_config(&candidate).await?;
+    if let Some(instance) = existing {
+        return Ok(instance);
+    }
+    let request = preparation(&config, candidate);
+    let (prepared, _) = prepare(&config, &request).await?;
+    commit(&client, request, snapshot.revision, &prepared).await?;
+    Ok(prepared.native.instance)
+}
+
+/// The request that readies `candidate` under a readable name that is still free.
+fn preparation(
+    config: &BcodeConfig,
+    candidate: HarnessInstallationCandidate,
+) -> HarnessPrepareCandidateRequest {
+    HarnessPrepareCandidateRequest {
+        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        instance_id: friendly_instance_id(config, &candidate.plugin_id),
+        candidate,
+    }
+}
+
+/// Have the daemon keep `prepared`, if nothing changed since `revision`.
+async fn commit(
+    client: &bcode_client::ManagedSessionClient,
+    request: HarnessPrepareCandidateRequest,
+    revision: String,
+    prepared: &NativeSetup,
+) -> Result<(), CliError> {
+    client
+        .commit_native_registration(
+            bcode_plugin_sdk::managed_session::ManagedRegistrationCommitRequest {
+                prepare: request,
+                expected_revision: revision,
+                expected_registration: bcode_harness_models::Registration {
+                    instance: prepared.native.instance.clone(),
+                    adapter_settings: prepared.native.adapter_settings.clone(),
+                },
+            },
+        )
+        .await?;
+    Ok(())
+}
+
 async fn configure(
     shell: &mut crate::TerminalShell,
     candidate: HarnessInstallationCandidate,
@@ -439,17 +572,8 @@ async fn configure(
         }
         return Ok(true);
     }
-    let request = HarnessPrepareCandidateRequest {
-        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-        request_id: uuid::Uuid::new_v4().to_string(),
-        instance_id: friendly_instance_id(&config, &candidate.plugin_id),
-        candidate,
-    };
+    let request = preparation(&config, candidate);
     let (prepared, _) = prepare(&config, &request).await?;
-    let registration = bcode_harness_models::Registration {
-        instance: prepared.native.instance.clone(),
-        adapter_settings: prepared.native.adapter_settings.clone(),
-    };
     let outcome = crate::run_execution_confirmation_in_shell(shell, crate::QuickOnboardingInput {
         choices: vec![crate::QuickConnectionChoice {
             label: "Save and continue".into(),
@@ -465,15 +589,7 @@ async fn configure(
     if fresh != prepared {
         return Err(unavailable("installation changed"));
     }
-    client
-        .commit_native_registration(
-            bcode_plugin_sdk::managed_session::ManagedRegistrationCommitRequest {
-                prepare: request,
-                expected_revision: snapshot.revision,
-                expected_registration: registration,
-            },
-        )
-        .await?;
+    commit(&client, request, snapshot.revision, &prepared).await?;
     let instance = prepared.native.instance;
     // Already signed in: go straight to choosing a model.
     if signed_in {
@@ -579,6 +695,23 @@ mod tests {
             ]
         );
         assert_eq!(agent_name("Pi"), "Pi");
+    }
+
+    #[test]
+    fn a_harness_is_named_by_its_tool_unless_that_could_mean_several() {
+        assert!(names_harness("native", "example.native"));
+        assert!(names_harness("example.native", "example.native"));
+        assert!(!names_harness("example", "example.native"));
+        assert!(!names_harness("", "example.native"));
+
+        let one_of = |found: &[&str]| {
+            only("native", found.to_vec(), |name| (*name).to_owned())
+                .map(|found| found.map(str::to_owned))
+        };
+        assert_eq!(one_of(&[]).unwrap(), None);
+        assert_eq!(one_of(&["primary"]).unwrap().as_deref(), Some("primary"));
+        let several = one_of(&["primary", "work"]).unwrap_err().to_string();
+        assert!(several.contains("primary, work"), "{several}");
     }
 
     fn proposal() -> (
