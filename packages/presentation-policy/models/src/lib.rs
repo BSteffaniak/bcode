@@ -231,7 +231,7 @@ impl SizeBucket {
     }
 }
 
-/// Bucketed wall-clock duration, so running units change facts only at boundaries.
+/// Bucketed wall-clock duration of a finished unit; running units have none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DurationBucket {
     /// Under one second.
@@ -452,7 +452,7 @@ pub enum Disclosure {
     /// Header and full body.
     #[default]
     Expanded,
-    /// Header and a one-line summary.
+    /// Header and a one-line summary, or for groups one row per member.
     Summary,
     /// Header only.
     Collapsed,
