@@ -1,8 +1,14 @@
 # GitHub agents
 
 Runs many agents at once in GitHub workflows, one for each package of a repository, and opens one pull
-request with what they changed. Bundled are jobs that keep READMEs (`readme`) and Rust documentation
-(`rustdoc`) accurate.
+request with what they changed. These jobs are bundled:
+
+| Job | |
+| --- | --- |
+| `readme` | corrects READMEs that say something wrong |
+| `rustdoc` | corrects Rust documentation that misleads, and changes nothing else |
+| `security` | fixes security holes that the code proves, and reports those it cannot fix alone |
+| `tests` | adds tests for behavior that matters and has none, and changes nothing else |
 
 ## Use it
 
@@ -14,8 +20,9 @@ gh workflow run agents-rustdoc.yml  # or start it on the Actions page
 ```
 
 `init` needs the GitHub CLI (`gh`), signed in with the right to change the repository, and for a Claude
-subscription also Claude Code (`claude`). It commits the workflows `agents-readme.yml` and
-`agents-rustdoc.yml` to the repository on GitHub; `--jobs NAME,...` names other jobs.
+subscription also Claude Code (`claude`). It commits a workflow for each bundled job to the repository
+on GitHub, such as `agents-rustdoc.yml`; `--jobs NAME,...` names other jobs. None of them runs until
+somebody starts it.
 
 `init` shows what the agents can sign in with and lets you add, replace and remove it. Run it again at
 any time: what is right already stays. `--sign-in` and `--sign-out` do the same without the list; both
@@ -66,7 +73,8 @@ Once one has it, `latest` or the tag of a release saves the build.
 
 ### What the checks need
 
-A job's checks can compile the packages and run their tests. Name what that needs beyond GitHub's Ubuntu runner in `setup`:
+The checks of `security` and `tests` compile the packages and run their tests. Name what that needs
+beyond GitHub's Ubuntu runner in `setup`:
 
 ```yaml
       setup: sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev
@@ -99,7 +107,7 @@ packages are left for the next run.
 
 | Input | |
 | --- | --- |
-| `job` | `readme`, `rustdoc` or one of your own |
+| `job` | `readme`, `rustdoc`, `security`, `tests` or one of your own |
 | `packages`, `all` | which packages, instead of those that changed |
 | `guidance` | what the agents should observe besides, for this run |
 | `model` | Claude model |
@@ -109,8 +117,8 @@ packages are left for the next run.
 
 ## Security problems that stay unfixed
 
-A run on a public repository can be read by everyone: its pull request, log and reports. What a job
-with `confidential = true` finds and does not fix is therefore not in them. The pull request says that there is
+A run on a public repository can be read by everyone: its pull request, log and reports. What the job
+`security` finds and does not fix is therefore not in them. The pull request says that there is
 something, and the details are encrypted with [age](https://age-encryption.org) for the one who started
 the run, with the ed25519 or RSA keys of their GitHub account. The pull request has the commands to
 read it, which work for seven days. A run stops before any agent begins if there is no such key. On a

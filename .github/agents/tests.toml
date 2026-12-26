@@ -1,0 +1,2 @@
+extends = "tests"
+context = ["AGENTS.md"]

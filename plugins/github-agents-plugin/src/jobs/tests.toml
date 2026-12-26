@@ -1,0 +1,49 @@
+check = [
+    "cargo clippy -p {package} --all-targets --keep-going -- --no-deps -D warnings",
+    "cargo test -p {package} --no-fail-fast",
+]
+commit = "test({package}): cover behavior that had no test"
+edits = ["src/**/*.rs", "tests/**"]
+minutes = 45
+needs = "src"
+only_tests = true
+prompt = '''
+Find behavior of the package `{package}` in `{path}` that matters and has no test, and add tests for it.
+
+Read the code and all of its tests first. Behavior deserves a test when all of this is true:
+
+* Somebody relies on it: a user, another package, or data that was stored before.
+* It could break in a likely change to the code without anybody noticing soon.
+* No test would fail then. Look in other packages too, which may test it through this one.
+
+Look at decisions, limits, errors, order, what is stored and read again, and what happens when something
+is missing, empty or comes twice.
+
+Before you keep a test, name to yourself a mistake that somebody could make in the code, that this test
+finds and no other does. If there is none, remove the test. In particular these are not worth one:
+
+* What the compiler already ensures, constants, defaults, and functions that only pass something on.
+* A test that repeats the code's own steps to know what to expect.
+* A test in which stand-ins replace so much that it tests them.
+* A test that breaks when the code is written differently and still does the same.
+* A higher count or coverage.
+
+Test what the package does, through the most public way that is practical. Write tests as this package
+does already: the same place, helpers, style and names. They must not depend on time, on the order in
+which they run, on the network or on the machine. A few good ones are better than many.
+
+Expect what the code should do by its documentation, its names and its callers, not what it happens to
+do. When you find that it does something else, that is a defect: report it at the end, with the input
+and what comes out. Never add a test that fails, and never one that takes the wrong behavior as right.
+The package's lints and tests run when you are done. If a test of yours fails then, find out whether the
+test or the code is wrong. Correct the test, or remove it and report the defect.
+
+Finding nothing that is worth a test is a good and common result, but only after you looked: an
+important gap that you overlook is as bad as a needless test.
+
+Change only tests: files in `{path}/tests`, and in `{path}/src` what has `#[cfg(test)]`. A new file in
+`src` needs a `#[cfg(test)] mod` that declares it. Everything else, comments too, must stay exactly as it
+is. Leave the tests that are there as they are, and add no dependencies.
+'''
+tidy = "cargo fmt -p {package}"
+title = "Missing tests"

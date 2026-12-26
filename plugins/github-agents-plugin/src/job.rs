@@ -7,10 +7,17 @@ use std::path::Path;
 /// Where a repository describes its jobs.
 pub const DIRECTORY: &str = ".github/agents";
 
-const BUNDLED: [(&str, &str); 2] = [
+const BUNDLED: [(&str, &str); 4] = [
     ("readme", include_str!("jobs/readme.toml")),
     ("rustdoc", include_str!("jobs/rustdoc.toml")),
+    ("security", include_str!("jobs/security.toml")),
+    ("tests", include_str!("jobs/tests.toml")),
 ];
+
+/// The names of the jobs that come with Bcode.
+pub fn bundled_names() -> impl Iterator<Item = &'static str> {
+    BUNDLED.iter().map(|(name, _)| *name)
+}
 
 /// One job, done for each part of a repository by an agent of its own.
 #[derive(Clone, Debug, Deserialize)]

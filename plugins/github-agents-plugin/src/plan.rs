@@ -293,6 +293,13 @@ mod tests {
         std::fs::write(root.join("one/src/lib.rs"), "/// B.\npub fn a() {}\n").expect("file");
         commit(root, &format!("docs of a picked part\n\n{JOB} rustdoc"));
         assert_eq!(names(root, &Selection::Changed), ["one_models", "two"]);
+        std::fs::write(root.join("one/src/lib.rs"), "pub fn c() {}\n").expect("file");
+        commit(root, &format!("a fix\n\n{JOB} security"));
+        assert_eq!(
+            names(root, &Selection::Changed),
+            ["one", "one_models", "two"],
+            "another job changed the code"
+        );
         assert_eq!(names(root, &Selection::Named(vec!["one".into()])), ["one"]);
         let job = Job::load(root, "rustdoc").expect("job");
         assert!(

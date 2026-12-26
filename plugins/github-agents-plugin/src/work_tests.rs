@@ -228,6 +228,89 @@ fn a_repair_gets_one_chance_and_is_told_what_was_done() {
     assert_eq!(reports[0].note, "All of it.");
 }
 
+/// What the bundled checks make of real packages. The agent adds a wrong test to two of them, of which
+/// one has a failing test already, and a right one to the third.
+#[test]
+fn the_bundled_checks_find_what_is_new() {
+    let mut fake = fake();
+    let root = fake.root.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = ['good', 'code', 'same']\nresolver = '2'\n",
+    )
+    .expect("workspace");
+    for (name, tests) in [
+        ("good", ""),
+        ("code", "#[test]\nfn old() {\n    panic!();\n}\n"),
+        ("same", "#[test]\nfn old() {\n    panic!();\n}\n"),
+    ] {
+        let place = root.join(name);
+        std::fs::write(
+            place.join("Cargo.toml"),
+            format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n"),
+        )
+        .expect("manifest");
+        std::fs::write(place.join("src/lib.rs"), "//! Has nothing.\n").expect("file");
+        std::fs::create_dir(place.join("tests")).expect("directory");
+        std::fs::write(place.join("tests/old.rs"), tests).expect("file");
+    }
+    std::fs::write(root.join(".gitignore"), "agent\ntarget\n").expect("file");
+    git(root, &["add", "-A"]).expect("add");
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "packages",
+        ],
+    )
+    .expect("commit");
+    let program = root.join("agent");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+case $(cat) in
+*'package `same`'*) echo '#[test] fn new() { }' >same/tests/new.rs ;;
+*'package `code`'*) echo '#[test] fn new() { panic!() }' >code/tests/new.rs ;;
+*) echo '#[test] fn new() { panic!() }' >good/tests/new.rs ;;
+esac
+echo '{"result":"Done."}'
+"#,
+    )
+    .expect("agent");
+    fake.agents.program = program;
+    let mut job = Job::load(fake.root.path(), "tests").expect("job");
+    job.prompt = "the package `{package}`".to_owned();
+    let place = tempfile::tempdir().expect("reports");
+    let reports = work_on(
+        &fake,
+        &job,
+        &["good", "code", "same"],
+        3,
+        None,
+        place.path(),
+    );
+    let [code, good, same] = reports.as_slice() else {
+        panic!("{reports:?}");
+    };
+    assert_eq!(code.state, State::Failed, "{code:?}");
+    assert!(
+        code.note.contains("this is new:\ntest new ... FAILED\n"),
+        "{code:?}"
+    );
+    assert_eq!(good.state, State::Failed, "{good:?}");
+    assert_eq!(same.state, State::Changed, "{same:?}");
+    assert_eq!(same.unchecked, ["cargo test -p same --no-fail-fast"]);
+    assert!(
+        same.patch.contains("+fn new() {}"),
+        "it is tidied: {same:?}"
+    );
+}
+
 #[test]
 fn a_check_that_failed_before_discards_nothing_and_is_named() {
     let fake = fake();

@@ -1,0 +1,51 @@
+check = [
+    "cargo clippy -p {package} --all-targets --keep-going -- --no-deps -D warnings",
+    "cargo test -p {package} --no-fail-fast",
+]
+commit = "fix({package}): close a security hole"
+confidential = true
+edits = ["src/**", "tests/**"]
+minutes = 45
+needs = "src"
+prompt = '''
+Look for security problems in the package `{package}` in `{path}`, and fix those that are real.
+
+A problem is real when the code shows all of this:
+
+* **Who and where:** input that somebody controls who should not have the power it gives them, and the
+  place where it enters.
+* **The way:** each step from there to the harm. Follow it through callers and other packages, because
+  what prevents it may be far away.
+* **The harm:** what they can read, change, run or stop that they could not otherwise.
+
+Begin where something comes in from outside, such as the network, files that others wrote, other
+processes or accounts, and follow it. Then look at what protects: sign-ins, permissions, secrets,
+cryptography and unsafe code.
+
+Before you keep a change, name to yourself who does what, and what they gain by it. If you cannot, undo
+the change. In particular these are no reasons:
+
+* The one who gives the input could do the harm anyway, as with a user's own settings, commands and files.
+* A caller could use a function wrongly, but none does and its documentation does not invite it.
+* One more limit, check or layer would be safer, but nothing gets through without it.
+* A failure that hits only the one who causes it.
+* Versions of dependencies, lints, style, or a rule that code of this kind usually follows.
+
+Change as little as closes the hole, where it is. What honest users and other packages rely on has to
+work as before. Add a test that fails without the fix, in the way the package tests already, unless that
+takes more than the fix is worth.
+
+Some real problems are not yours to fix: those that need another design, a change that honest users
+notice, or a change in another package. Leave that code as it is. Report the problem at the end, with
+who, the way and the harm in one line. Report one in another package only if input gets there through
+this one, as the others are looked at too.
+
+Finding nothing is a good and common result, but only after you followed what comes in: a hole that you
+overlook is as bad as a needless change.
+
+Change files in `{path}/src` and `{path}/tests` only, and add no dependencies. The package's lints and
+tests run when you are done.
+'''
+tidy = "cargo fmt -p {package}"
+title = "Security fixes"
+verify = "cargo check --workspace --all-targets"

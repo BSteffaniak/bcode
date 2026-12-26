@@ -5,7 +5,7 @@ use crate::{
     finish::{self, Verified},
     git::git,
     init::{self, Changes, SignIn},
-    job::{Job, Part},
+    job::{self, Job, Part},
     plan::{self, Selection},
     seal::Readers,
     work::{State, Work},
@@ -37,7 +37,7 @@ enum Operation {
         /// The repository, as OWNER/REPOSITORY [default: the one of this directory].
         repository: Option<String>,
         /// Jobs to have a workflow for.
-        #[arg(long, value_delimiter = ',', default_values = ["readme", "rustdoc"])]
+        #[arg(long, value_delimiter = ',', default_values_t = job::bundled_names().map(str::to_owned))]
         jobs: Vec<String>,
         /// Sign in with this, replacing only its own secret, without the list. May be repeated.
         #[arg(long, value_enum)]
@@ -48,7 +48,7 @@ enum Operation {
     },
     /// Select the parts to work on and spread them over runners.
     Plan {
-        /// The job: a file in `.github/agents`, or `readme` or `rustdoc`.
+        /// The job: a file in `.github/agents`, or `readme`, `rustdoc`, `security` or `tests`.
         job: String,
         /// Only these packages, separated by commas.
         #[arg(long, value_delimiter = ',', conflicts_with = "all")]

@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       job:
-        description: A job in .github/agents, or `readme` or `rustdoc`
+        description: A job in .github/agents, or `readme`, `rustdoc`, `security` or `tests`
         type: string
         required: true
       packages:
