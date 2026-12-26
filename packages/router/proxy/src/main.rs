@@ -3,11 +3,19 @@
 //! Accepts `/v1/*` requests from clients (pi, opencode, etc.) and forwards to any
 //! LLM backend (brouter, `OpenAI`, etc.) while adding trace IDs and structured logging.
 //!
+//! It listens on all interfaces (`0.0.0.0`) without authentication. Only `GET`, `POST`, `PUT`,
+//! `PATCH` and `DELETE` are forwarded; other methods get status 405.
+//!
+//! The client's `Host` header is forwarded too, so a backend that checks it may reject requests.
+//!
 //! Configuration via environment variables:
 //! - `PROXY_PORT` - Port to listen on (default: 8581; `serve` only, `--port` overrides)
 //! - `PROXY_BACKEND` - Backend URL to forward to (default: `http://127.0.0.1:8582`;
 //!   `serve` only, `--backend` overrides)
 //! - `PROXY_MAX_REQUEST_BODY_BYTES` - Request body limit (default: 67108864; `0` disables)
+//!
+//! A `PROXY_PORT` or `PROXY_MAX_REQUEST_BODY_BYTES` that does not parse as a number in range is
+//! silently replaced by the default.
 
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
@@ -60,6 +68,9 @@ enum ProxyCommand {
         backend: Option<String>,
     },
     /// Builds and starts brouter as a child process, plus the proxy, with multiplexed logs.
+    ///
+    /// Needs Cargo and must be run inside the Bcode repository. Without `--no-build`, the
+    /// `brouter` next to this executable, or else on `PATH`, is started after a debug build.
     Up {
         /// Path to the brouter TOML config passed to the backend.
         #[arg(long)]
