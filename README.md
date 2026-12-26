@@ -113,7 +113,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 
 ## Project status
 
-Bcode is under active development at `0.0.1-alpha.0`. There are no published binaries or crates yet. Release automation currently targets ARM64 and x86-64 macOS, ARM64 and x86-64 Linux, and x86-64 Windows.
+Bcode is under active development at `0.0.1-alpha.1`. There are no published binaries or crates yet. Release automation currently targets ARM64 and x86-64 macOS, ARM64 and x86-64 Linux, and x86-64 Windows.
 
 See [Contributing](CONTRIBUTING.md) for development and validation guidance and [Security](SECURITY.md) for private vulnerability reporting. Use [GitHub Issues](https://github.com/BSteffaniak/bcode/issues) for non-sensitive bugs and focused proposals.
 
