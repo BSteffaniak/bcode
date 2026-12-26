@@ -855,6 +855,8 @@ enum Detail {
     Brief,
     /// Status, short title, and the failure or what the first pending prompt asks.
     Minimal,
+    /// As [`Self::Minimal`], but `harness.result` has the ID that answering the prompt needs.
+    Unidentified,
     /// Identity, status and the number of pending prompts.
     Status,
 }
@@ -874,7 +876,7 @@ fn child_entry(child: &NativeChildSummary, allowance: usize, detail: Detail) -> 
         .into_iter()
         .take(match detail {
             Detail::Shared => WAIT_PENDING,
-            Detail::Brief | Detail::Minimal => 1,
+            Detail::Brief | Detail::Minimal | Detail::Unidentified => 1,
             Detail::Status => 0,
         })
         .map(|pending| compact_pending(pending, pending_cap))
@@ -900,10 +902,9 @@ fn child_entry(child: &NativeChildSummary, allowance: usize, detail: Detail) -> 
     }
     let shown = child.pending.len();
     let mut entry = serde_json::to_value(&child).unwrap_or(Value::Null);
-    if detail >= Detail::Minimal
+    if detail == Detail::Unidentified
         && let Some(pending) = entry.get_mut("pending").and_then(Value::as_array_mut)
     {
-        // The parent cannot answer the prompt, so what is asked matters more than its identity.
         for pending in pending.iter_mut().filter_map(Value::as_object_mut) {
             pending.remove("request_id");
         }
@@ -934,6 +935,7 @@ fn fit_children(mut children: Vec<NativeChildSummary>, budget: usize) -> Vec<Val
             Detail::Shared,
             Detail::Brief,
             Detail::Minimal,
+            Detail::Unidentified,
             Detail::Status,
         ] {
             entries = children
@@ -1463,12 +1465,52 @@ mod tests {
             assert_eq!(entry["status"], "needs_attention");
             assert_eq!(entry["latest_result_truncated"], true);
             assert_eq!(entry["pending_omitted"], 3);
+            // `harness.respond` needs it.
+            assert_eq!(
+                entry["pending"][0]["request_id"],
+                child.pending[0].request_id
+            );
             assert!(
                 entry["pending"][0]["arguments_preview"]
                     .as_str()
                     .unwrap()
                     .starts_with("command:")
             );
+        }
+    }
+
+    #[test]
+    fn a_list_too_long_for_request_ids_still_says_what_is_asked() {
+        let children = (0..4)
+            .map(|index| {
+                let mut child = long_summary(index);
+                child.latest_result = None;
+                child.pending = vec![NativePendingInteraction {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    kind: bcode_session_models::delegation::NativePendingKind::Permission,
+                    tool_name: None,
+                    prompt: None,
+                    arguments_preview: Some("make".into()),
+                    policy_reason: None,
+                    resources: Vec::new(),
+                    request_schema: None,
+                    request_json: None,
+                }];
+                child
+            })
+            .collect::<Vec<_>>();
+        // The caps on texts have their smallest value in lists this short.
+        let size = |detail| {
+            let entries = children.iter().map(|child| child_entry(child, 0, detail));
+            Value::Array(entries.collect()).to_string().len()
+        };
+        let with_ids = size(Detail::Minimal);
+        assert!(size(Detail::Unidentified) < with_ids);
+        for (budget, identified) in [(with_ids, true), (with_ids - 1, false)] {
+            for entry in fit_children(children.clone(), budget) {
+                assert_eq!(entry["pending"][0]["arguments_preview"], "make");
+                assert_eq!(entry["pending"][0]["request_id"].is_string(), identified);
+            }
         }
     }
 
