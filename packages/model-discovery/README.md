@@ -13,6 +13,12 @@ cargo run -p bcode_model_discovery -- xai --output target/model-live/xai.json
 
 `--output` is required for both commands.
 
+To merge the snapshots into built catalog artifacts, pass their directory to `--live`:
+
+```sh
+cargo run -p bcode_model_catalog -- build --output target/model-catalog --live target/model-live
+```
+
 ### `bedrock`
 
 Uses the standard AWS SDK credential chain to call `ListFoundationModels`. Regions come from
